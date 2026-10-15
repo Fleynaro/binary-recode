@@ -1,6 +1,6 @@
-// Module purpose: This module loads invocation JSON for the standalone generated test executable. It allocates
-// bounded aligned objects, fixes normalized pointers, routes references through a scoped context, and compares
-// actual edited-function results without copying expected target outputs into execution state.
+// Module purpose: This module loads historical SDK invocations and adapts linked schema-driven snapshots for the
+// standalone generated test executable. It allocates bounded aligned objects, fixes normalized pointers, routes
+// references through a scoped context, dispatches call effects, and compares edited results without oracle repair.
 module;
 
 #define NOMINMAX
@@ -11,6 +11,7 @@ module;
 export module recode.patch.snapshot_test_runtime;
 
 import recode.patch;
+import recode.patch.snapshot_schema_adapter;
 import std;
 
 export namespace recode::patch {
@@ -109,6 +110,14 @@ template <class Return, class... Arguments> struct FunctionTraits<Return (*)(Arg
 
 } // namespace snapshot_runtime_detail
 
+/// Selects how much of a portable snapshot is checked at each mocked-call boundary.
+enum class SnapshotValidationMode : std::uint8_t {
+    /// Checks only the target function's required final outputs after replay; this is the generated-test default.
+    non_strict,
+    /// Checks target deltas and callee inputs at every mock before applying that mock's recorded effect and result.
+    strict
+};
+
 /// Owns one hermetic invocation, aligned object arena, and ordered mock cursor for a generated test adapter.
 class SnapshotTestRuntime final : public SnapshotTestContext {
 public:
@@ -116,13 +125,16 @@ public:
     /// @param snapshot_file JSON file containing exactly one invocation record.
     /// @param target_identity Stable snapshot identity metadata; it never resolves a process or executable address.
     /// @param prototype_fingerprint Normalized source prototype expected by the adapter.
+    /// @param validation_mode Per-mock boundary checking policy for portable snapshots; legacy snapshots remain strict.
     /// @return An owned test runtime ready for one call to run.
     /// @throws std::runtime_error When the file, schema, target, ABI, or object graph is invalid.
     [[nodiscard]] static std::unique_ptr<SnapshotTestRuntime> open(const std::filesystem::path& snapshot_file,
                                                                    SnapshotFunctionIdentity target_identity,
-                                                                   std::string_view prototype_fingerprint) {
+                                                                   std::string_view prototype_fingerprint,
+                                                                   SnapshotValidationMode validation_mode =
+                                                                       SnapshotValidationMode::non_strict) {
         return std::unique_ptr<SnapshotTestRuntime>{
-            new SnapshotTestRuntime{snapshot_file, std::move(target_identity), prototype_fingerprint}};
+            new SnapshotTestRuntime{snapshot_file, std::move(target_identity), prototype_fingerprint, validation_mode}};
     }
 
     /// Releases every RAII-owned allocation after the test scope and generated function have returned.
@@ -152,19 +164,29 @@ public:
         if (has_run_)
             throw std::runtime_error{"A snapshot runtime can execute its invocation only once."};
         has_run_ = true;
+        if (portable_snapshot_ && Traits::argument_count != snapshot_.at("arguments").size())
+            throw std::runtime_error{"Portable snapshot argument count differs from the compiled function prototype."};
         clear_snapshot_trampoline_error();
-        ScopedSnapshotTestContext scope{*this};
-        if constexpr (std::is_void_v<Return>) {
-            invoke_with_materialized_arguments<FunctionPointer>(function,
-                                                                std::make_index_sequence<Traits::argument_count>{});
-            rethrow_snapshot_trampoline_error();
-            finish_and_compare(nullptr, 0U, false);
-        } else {
-            Return result = invoke_with_materialized_arguments<FunctionPointer>(
-                function, std::make_index_sequence<Traits::argument_count>{});
-            rethrow_snapshot_trampoline_error();
-            finish_and_compare(std::addressof(result), sizeof(Return), std::is_pointer_v<Return>);
-            return result;
+        install_external_import_hooks();
+        try {
+            ScopedSnapshotTestContext scope{*this};
+            if constexpr (std::is_void_v<Return>) {
+                invoke_with_materialized_arguments<FunctionPointer>(function,
+                                                                    std::make_index_sequence<Traits::argument_count>{});
+                rethrow_snapshot_trampoline_error();
+                finish_and_compare(nullptr, 0U, false);
+                restore_external_import_hooks();
+            } else {
+                Return result = invoke_with_materialized_arguments<FunctionPointer>(
+                    function, std::make_index_sequence<Traits::argument_count>{});
+                rethrow_snapshot_trampoline_error();
+                finish_and_compare(std::addressof(result), sizeof(Return), std::is_pointer_v<Return>);
+                restore_external_import_hooks();
+                return result;
+            }
+        } catch (...) {
+            restore_external_import_hooks_noexcept();
+            throw;
         }
     }
 
@@ -183,14 +205,16 @@ public:
         const auto& expected = calls.at(next_mock_);
         if (!identity_matches(expected.at("callee"), target))
             throw std::runtime_error{"Edited function called an unexpected callee or changed recorded call order."};
-        verify_call_arguments(expected, arguments);
         active_mock_arguments_ = arguments;
         active_mock_ordinal_ =
             static_cast<std::uint32_t>(snapshot_runtime_detail::unsigned_field(expected, "callOrdinal"));
+        verify_mock_boundary(expected, arguments);
         // Only state observed across this callee boundary is restored; target-owned computations remain untouched.
         apply_memory_values(expected.at("effects"), arguments);
         if (expected.contains("pointerEffects"))
             apply_pointer_edges(expected.at("pointerEffects"));
+        if (expected.contains("functionPointerEffects"))
+            apply_function_pointer_relocations(expected.at("functionPointerEffects"));
         auto result = decode_mock_result(expected, return_type);
         ++next_mock_;
         active_mock_arguments_ = {};
@@ -215,18 +239,26 @@ public:
         const auto& expected = calls.at(next_mock_);
         const auto& target = trampoline_targets_[static_cast<std::size_t>(target_index)];
         const auto& expected_target = expected.at("callee");
-        if (!module_matches(expected_target.at("module"), target.module) ||
-            snapshot_runtime_detail::unsigned_field(expected_target, "relativeEntry") != target.relative_entry)
+        // Imported calls have no RVA; their ordered mock identity is the validated DLL basename plus export name.
+        const bool target_identity_matches = expected_target.contains("symbol")
+                                                 ? target.symbol == expected_target.at("symbol").get<std::string>()
+                                                 : target.symbol.empty() &&
+                                                       snapshot_runtime_detail::unsigned_field(expected_target,
+                                                                                               "relativeEntry") ==
+                                                           target.relative_entry;
+        if (!module_matches(expected_target.at("module"), target.module) || !target_identity_matches)
             throw std::runtime_error{"Edited function selected an unexpected indirect callee or changed call order."};
         auto arguments = read_trampoline_arguments(expected, frame);
-        verify_call_arguments(expected, arguments);
         active_mock_arguments_ = arguments;
         active_mock_ordinal_ =
             static_cast<std::uint32_t>(snapshot_runtime_detail::unsigned_field(expected, "callOrdinal"));
+        verify_mock_boundary(expected, arguments);
         // Restore only recorded callee-owned changes before returning its value to the unchanged call expression.
         apply_memory_values(expected.at("effects"), arguments);
         if (expected.contains("pointerEffects"))
             apply_pointer_edges(expected.at("pointerEffects"));
+        if (expected.contains("functionPointerEffects"))
+            apply_function_pointer_relocations(expected.at("functionPointerEffects"));
         const auto result = expected.at("result");
         frame.integer_result = 0U;
         frame.floating_result.fill(0U);
@@ -342,19 +374,62 @@ private:
         std::unique_ptr<void, ExecutableMemoryDeleter> memory{nullptr};
     };
 
+    /// Stores one temporarily redirected import-address-table slot and its original page protection.
+    struct ImportSlotPatch final {
+        /// Loaded executable's IAT slot that points to the imported function.
+        std::uintptr_t* slot{};
+        /// Original OS import address restored when the snapshot invocation exits.
+        std::uintptr_t original_address{};
+        /// Page protection observed before this slot was made writable.
+        DWORD original_protection{};
+    };
+
     /// Parses, validates, allocates, and initializes input memory for one invocation.
     /// @param snapshot_file JSON input retained only for concise diagnostics.
     /// @param target_identity Stable snapshot identity metadata, never a call target.
     /// @param prototype_fingerprint Expected source prototype identity.
     explicit SnapshotTestRuntime(const std::filesystem::path& snapshot_file, SnapshotFunctionIdentity target_identity,
-                                 std::string_view prototype_fingerprint)
-        : snapshot_file_(snapshot_file), snapshot_(read_snapshot(snapshot_file)) {
+                                 std::string_view prototype_fingerprint, SnapshotValidationMode validation_mode)
+        : snapshot_file_(snapshot_file), snapshot_(read_snapshot(snapshot_file)), validation_mode_(validation_mode) {
+        if (snapshot_.value("format", std::string{}) == "recode.schema_function_snapshot") {
+            const auto recording_schema = read_recording_schema(snapshot_file_, snapshot_);
+            snapshot_ = snapshot_runtime_detail::Json::parse(
+                adapt_schema_function_snapshot(snapshot_.dump(), recording_schema.dump(), prototype_fingerprint));
+            portable_snapshot_ = true;
+        }
         validate_header(target_identity, prototype_fingerprint);
         allocate_objects();
         // Pointer paths must resolve into the allocated graph before ordinary entry bytes are restored.
         apply_pointer_edges(snapshot_.at("pointerEdges"));
         apply_memory_values(snapshot_.at("inputs"), {});
         apply_function_pointer_relocations();
+    }
+
+    /// Resolves and reads the relative recording-schema sidecar without traversing symbolic links.
+    /// @param snapshot_file Portable snapshot path whose directory owns the schema reference.
+    /// @param snapshot Parsed portable invocation containing the relative schemaPath field.
+    /// @return Parsed recording schema required to interpret portable cells and ABI bindings.
+    /// @throws std::runtime_error When the reference escapes its directory or the sidecar is missing or linked.
+    [[nodiscard]] static snapshot_runtime_detail::Json read_recording_schema(
+        const std::filesystem::path& snapshot_file, const snapshot_runtime_detail::Json& snapshot) {
+        const auto relative_text = snapshot.at("schemaPath").get<std::string>();
+        const std::filesystem::path relative{relative_text};
+        if (relative.empty() || relative.is_absolute() || relative.has_root_name() || relative.has_root_directory() ||
+            std::ranges::any_of(relative, [](const auto& component) {
+                return component == ".." || component == ".";
+            }))
+            throw std::runtime_error{"Portable snapshot schemaPath must be a safe relative path."};
+        auto candidate = snapshot_file.parent_path();
+        std::error_code error;
+        for (const auto& component : relative) {
+            candidate /= component;
+            const auto status = std::filesystem::symlink_status(candidate, error);
+            if (error || std::filesystem::is_symlink(status))
+                throw std::runtime_error{"Portable recording schema is missing or uses a symbolic link."};
+        }
+        if (!std::filesystem::is_regular_file(candidate, error) || error)
+            throw std::runtime_error{"Portable recording-schema sidecar is not a regular file."};
+        return read_snapshot(candidate);
     }
 
     /// Reads actual positional arguments from the raw register frame and caller stack using the recorded ABI kinds.
@@ -371,10 +446,12 @@ private:
         for (std::size_t index = 0U; index < values.size(); ++index) {
             const auto& value = values.at(index);
             const auto kind = value.at("kind").get<std::string>();
-            const bool pointer = kind == "object_pointer" || kind == "null_pointer";
-            const auto expected_bytes =
-                pointer ? std::vector<std::uint8_t>{} : snapshot_runtime_detail::byte_array(value.at("bytes"));
-            const auto width = pointer ? sizeof(std::uintptr_t) : expected_bytes.size();
+            const bool pointer = kind == "object_pointer" || kind == "null_pointer" || kind == "opaque_address";
+            const bool function_pointer = kind == "function_pointer";
+            const bool address_value = pointer || function_pointer;
+            const auto expected_bytes = address_value ? std::vector<std::uint8_t>{}
+                                                      : snapshot_runtime_detail::byte_array(value.at("bytes"));
+            const auto width = address_value ? sizeof(std::uintptr_t) : expected_bytes.size();
             if (width == 0U || width > sizeof(std::uint64_t))
                 throw std::runtime_error{"Snapshot trampoline argument has an unsupported scalar width."};
             const auto type = value.at("typeFingerprint").get<std::string>();
@@ -419,6 +496,147 @@ private:
             code.push_back(static_cast<std::uint8_t>((value >> (byte * 8U)) & 0xffU));
     }
 
+    /// Temporarily redirects named external imports to the ordered mock dispatcher used by indirect calls.
+    /// @throws std::runtime_error When the executable has no matching named import or an IAT slot cannot be patched.
+    void install_external_import_hooks() {
+        try {
+            const auto& calls = snapshot_.at("mockCalls");
+            std::map<std::pair<std::string, std::string>, std::string> imports;
+            for (const auto& call : calls) {
+                const auto& callee = call.at("callee");
+                if (callee.contains("symbol")) {
+                    const auto module = callee.at("module").get<std::string>();
+                    const auto symbol = callee.at("symbol").get<std::string>();
+                    imports.try_emplace(
+                        std::pair{snapshot_runtime_detail::normalize_snapshot_module_name(module), symbol}, module);
+                }
+            }
+            for (const auto& [key, module] : imports) {
+                const auto& symbol = key.second;
+                auto* trampoline = runtime_trampoline_for(module, 0U, symbol);
+                patch_import_slots(module, symbol, reinterpret_cast<std::uintptr_t>(trampoline));
+            }
+        } catch (...) {
+            restore_external_import_hooks_noexcept();
+            throw;
+        }
+    }
+
+    /// Finds every matching named IAT entry in the generated test executable and redirects it to one mock thunk.
+    /// @param module Recorded imported DLL basename; comparison is case-insensitive and path independent.
+    /// @param symbol Exact imported symbol name from the trace schema.
+    /// @param replacement Address of the invocation-local Windows x64 mock trampoline.
+    /// @throws std::runtime_error When the PE import directory is malformed or no matching import slot exists.
+    void patch_import_slots(std::string_view module, std::string_view symbol, std::uintptr_t replacement) {
+        const auto executable = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+        if (executable == 0U)
+            throw std::runtime_error{"Snapshot test could not identify its executable for imported-call replay."};
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(executable);
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0)
+            throw std::runtime_error{"Snapshot test executable has an invalid DOS image header."};
+        const auto nt_offset = static_cast<std::uintptr_t>(dos->e_lfanew);
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(executable + nt_offset);
+        if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
+            nt->OptionalHeader.SizeOfImage < nt_offset + sizeof(*nt))
+            throw std::runtime_error{"Snapshot test executable has an invalid Windows x64 image header."};
+        const auto image_size = static_cast<std::uintptr_t>(nt->OptionalHeader.SizeOfImage);
+        const auto& directory = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+        const auto directory_begin = static_cast<std::uintptr_t>(directory.VirtualAddress);
+        const auto directory_size = static_cast<std::uintptr_t>(directory.Size);
+        if (directory_begin == 0U || directory_size < sizeof(IMAGE_IMPORT_DESCRIPTOR) ||
+            directory_begin > image_size || directory_size > image_size - directory_begin)
+            throw std::runtime_error{"Snapshot test executable has no bounded Windows import directory."};
+        const auto normalized_module = snapshot_runtime_detail::normalize_snapshot_module_name(module);
+        const auto* first = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(executable + directory_begin);
+        const auto descriptor_count = directory_size / sizeof(IMAGE_IMPORT_DESCRIPTOR);
+        std::size_t matched_slots{};
+        for (std::size_t descriptor_index = 0U; descriptor_index < descriptor_count; ++descriptor_index) {
+            const auto& descriptor = first[descriptor_index];
+            if (descriptor.Name == 0U)
+                break;
+            if (descriptor.Name >= image_size)
+                throw std::runtime_error{"Snapshot test executable contains an out-of-range import module name."};
+            const auto* imported_module = reinterpret_cast<const char*>(executable + descriptor.Name);
+            const auto module_name_limit = image_size - descriptor.Name;
+            const auto* module_name_end = static_cast<const char*>(
+                std::memchr(imported_module, '\0', static_cast<std::size_t>(module_name_limit)));
+            if (module_name_end == nullptr)
+                throw std::runtime_error{"Snapshot test executable contains an unterminated import module name."};
+            if (snapshot_runtime_detail::normalize_snapshot_module_name(
+                    std::string_view{imported_module, static_cast<std::size_t>(module_name_end - imported_module)}) !=
+                normalized_module)
+                continue;
+            if (descriptor.OriginalFirstThunk == 0U || descriptor.FirstThunk == 0U ||
+                descriptor.OriginalFirstThunk >= image_size || descriptor.FirstThunk >= image_size)
+                throw std::runtime_error{"Snapshot external import has no bounded name and address tables."};
+            const auto* names = reinterpret_cast<const IMAGE_THUNK_DATA64*>(executable + descriptor.OriginalFirstThunk);
+            auto* addresses = reinterpret_cast<IMAGE_THUNK_DATA64*>(executable + descriptor.FirstThunk);
+            const auto max_thunks = std::min((image_size - descriptor.OriginalFirstThunk) / sizeof(*names),
+                                             (image_size - descriptor.FirstThunk) / sizeof(*addresses));
+            for (std::uintptr_t thunk_index = 0U;
+                 thunk_index < max_thunks && names[thunk_index].u1.AddressOfData != 0U; ++thunk_index) {
+                // Ordinal-only imports cannot be matched to the trace's stable DLL/export identity.
+                if (IMAGE_SNAP_BY_ORDINAL64(names[thunk_index].u1.Ordinal))
+                    continue;
+                const auto name_rva = names[thunk_index].u1.AddressOfData;
+                if (name_rva >= image_size || name_rva > image_size - sizeof(WORD))
+                    throw std::runtime_error{"Snapshot test executable contains an out-of-range imported symbol."};
+                const auto* import_name = reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(executable + name_rva);
+                const auto symbol_name_rva = name_rva + offsetof(IMAGE_IMPORT_BY_NAME, Name);
+                const auto* imported_symbol = reinterpret_cast<const char*>(executable + symbol_name_rva);
+                const auto symbol_name_limit = image_size - symbol_name_rva;
+                const auto* symbol_name_end = static_cast<const char*>(
+                    std::memchr(imported_symbol, '\0', static_cast<std::size_t>(symbol_name_limit)));
+                if (symbol_name_end == nullptr)
+                    throw std::runtime_error{"Snapshot test executable contains an unterminated imported symbol."};
+                if (std::string_view{imported_symbol, static_cast<std::size_t>(symbol_name_end - imported_symbol)} != symbol)
+                    continue;
+                auto* slot = reinterpret_cast<std::uintptr_t*>(std::addressof(addresses[thunk_index].u1.Function));
+                DWORD original_protection{};
+                if (VirtualProtect(slot, sizeof(*slot), PAGE_READWRITE, &original_protection) == 0)
+                    throw std::runtime_error{"Windows could not make an external import slot writable for snapshot replay."};
+                import_slot_patches_.push_back(ImportSlotPatch{slot, *slot, original_protection});
+                *slot = replacement;
+                DWORD ignored_protection{};
+                if (VirtualProtect(slot, sizeof(*slot), original_protection, &ignored_protection) == 0)
+                    throw std::runtime_error{"Windows could not restore external import-slot protection after snapshot setup."};
+                ++matched_slots;
+            }
+        }
+        if (matched_slots == 0U)
+            throw std::runtime_error{"Snapshot requires imported function '" + std::string{module} + "!" +
+                                     std::string{symbol} + "', but the test executable has no matching named import."};
+    }
+
+    /// Restores every patched import slot and reports a failed memory-protection or pointer restoration operation.
+    /// @throws std::runtime_error When Windows prevents restoring a slot or its prior protection.
+    void restore_external_import_hooks() {
+        std::string failure;
+        for (auto iterator = import_slot_patches_.rbegin(); iterator != import_slot_patches_.rend(); ++iterator) {
+            DWORD writable_protection{};
+            if (VirtualProtect(iterator->slot, sizeof(*iterator->slot), PAGE_READWRITE, &writable_protection) == 0) {
+                failure = "Windows could not make an external import slot writable during snapshot cleanup.";
+                continue;
+            }
+            *iterator->slot = iterator->original_address;
+            DWORD ignored_protection{};
+            if (VirtualProtect(iterator->slot, sizeof(*iterator->slot), iterator->original_protection,
+                               &ignored_protection) == 0)
+                failure = "Windows could not restore an external import-slot page protection after snapshot replay.";
+        }
+        if (!failure.empty())
+            throw std::runtime_error{std::move(failure)};
+        import_slot_patches_.clear();
+    }
+
+    /// Makes a best-effort cleanup attempt while an earlier replay error is already propagating.
+    void restore_external_import_hooks_noexcept() noexcept {
+        try {
+            restore_external_import_hooks();
+        } catch (...) {
+        }
+    }
+
     /// Allocates one W^X Windows x64 thunk that saves arguments, calls the shared bridge, and restores the result.
     /// @param target_index Invocation-local identity token passed to the shared mock dispatcher.
     /// @return Owned RX code page whose entry obeys the ordinary Windows x64 function-call convention.
@@ -461,12 +679,51 @@ private:
         return trampoline;
     }
 
+    /// Reuses one executable bridge for a stable module-relative callback identity.
+    /// @param module Stable callback module basename from the snapshot.
+    /// @param relative_entry Image-relative callback entry, never a loaded process address.
+    /// @return Private executable trampoline whose dispatch identity matches the callback.
+    /// @throws std::runtime_error When Windows cannot allocate or protect the trampoline page.
+    [[nodiscard]] void* runtime_trampoline_for(std::string module, std::uint64_t relative_entry,
+                                               std::string symbol = {}) {
+        const auto key = std::tuple{snapshot_runtime_detail::normalize_snapshot_module_name(module), relative_entry,
+                                    symbol};
+        auto target_index = trampoline_target_indexes_.find(key);
+        if (target_index == trampoline_target_indexes_.end()) {
+            const auto index = static_cast<std::uint64_t>(trampoline_targets_.size());
+            auto trampoline = create_runtime_trampoline(index);
+            trampoline_targets_.push_back(SnapshotFunctionIdentity{.module = std::move(module),
+                                                                   .relative_entry = relative_entry,
+                                                                   .symbol = std::move(symbol)});
+            runtime_trampolines_.push_back(std::move(trampoline));
+            target_index = trampoline_target_indexes_.emplace(key, index).first;
+        }
+        return runtime_trampolines_.at(static_cast<std::size_t>(target_index->second)).memory.get();
+    }
+
+    /// Resolves one runtime trampoline address back to the stable callback identity stored in the snapshot.
+    /// @param address Executable pointer value observed at a mock-call boundary inside this runtime.
+    /// @return Stable identity when the value is one of this invocation's registered trampolines.
+    [[nodiscard]] std::optional<SnapshotFunctionIdentity>
+    function_identity_for_trampoline(std::uintptr_t address) const {
+        for (std::size_t index = 0U; index < runtime_trampolines_.size(); ++index)
+            if (reinterpret_cast<std::uintptr_t>(runtime_trampolines_[index].memory.get()) == address)
+                return trampoline_targets_.at(index);
+        return std::nullopt;
+    }
+
     /// Replaces each trace executable pointer with a cached trampoline while leaving all other arena bytes untouched.
     /// @throws std::runtime_error When slot metadata is invalid or an executable bridge cannot be created.
     void apply_function_pointer_relocations() {
         if (!snapshot_.contains("functionPointers"))
             return;
-        const auto& references = snapshot_.at("functionPointers");
+        apply_function_pointer_relocations(snapshot_.at("functionPointers"));
+    }
+
+    /// Rewrites a selected set of recorded code-pointer slots to invocation-local mock trampolines.
+    /// @param references Pointer slots to relocate at entry or after one mock effect.
+    /// @throws std::runtime_error When a slot is out of bounds or a trampoline cannot be created.
+    void apply_function_pointer_relocations(const snapshot_runtime_detail::Json& references) {
         if (!references.is_array())
             throw std::runtime_error{"Snapshot executable pointer relocation collection must be an array."};
         for (const auto& reference : references) {
@@ -477,18 +734,7 @@ private:
             const auto& target = reference.at("target");
             const auto module = target.at("module").get<std::string>();
             const auto relative_entry = snapshot_runtime_detail::unsigned_field(target, "relativeEntry");
-            const auto key = std::pair{snapshot_runtime_detail::normalize_snapshot_module_name(module), relative_entry};
-            auto target_index = trampoline_target_indexes_.find(key);
-            if (target_index == trampoline_target_indexes_.end()) {
-                const auto index = static_cast<std::uint64_t>(trampoline_targets_.size());
-                auto trampoline = create_runtime_trampoline(index);
-                trampoline_targets_.push_back(
-                    SnapshotFunctionIdentity{.module = module, .relative_entry = relative_entry});
-                runtime_trampolines_.push_back(std::move(trampoline));
-                target_index = trampoline_target_indexes_.emplace(key, index).first;
-            }
-            void* trampoline_address =
-                runtime_trampolines_.at(static_cast<std::size_t>(target_index->second)).memory.get();
+            void* trampoline_address = runtime_trampoline_for(module, relative_entry);
             std::memcpy(source.bytes.get() + static_cast<std::size_t>(offset), std::addressof(trampoline_address),
                         sizeof(trampoline_address));
         }
@@ -535,7 +781,7 @@ private:
             throw std::runtime_error{"Snapshot target module or RVA no longer matches the edited function."};
         const auto& abi = snapshot_.at("abi");
         const auto actual_prototype = abi.at("prototypeFingerprint").get<std::string>();
-        if (actual_prototype != prototype_fingerprint)
+        if (!snapshot_.at("abi").value("portableSchema", false) && actual_prototype != prototype_fingerprint)
             throw std::runtime_error{
                 "Snapshot prototype is stale; regenerate after refreshing the function signature."};
         if (snapshot_runtime_detail::unsigned_field(abi, "pointerWidth") != sizeof(void*) * 8U ||
@@ -695,9 +941,20 @@ private:
             if (pointer == nullptr)
                 throw std::runtime_error{"Snapshot cannot bind a reference argument to null."};
             return static_cast<Argument>(*pointer);
+        } else if constexpr (std::is_pointer_v<Value> && std::is_function_v<std::remove_pointer_t<Value>>) {
+            const auto& value = values.at(index);
+            const auto kind = value.at("kind").get<std::string>();
+            if (kind == "null_pointer")
+                return static_cast<Value>(nullptr);
+            if (kind != "function_pointer" || !value.contains("functionTarget") ||
+                !value.at("functionTarget").is_object())
+                throw std::runtime_error{
+                    "Snapshot function-pointer argument has no stable analyzed callback identity."};
+            const auto& target = value.at("functionTarget");
+            const auto module = target.at("module").get<std::string>();
+            const auto relative_entry = snapshot_runtime_detail::unsigned_field(target, "relativeEntry");
+            return reinterpret_cast<Value>(runtime_trampoline_for(module, relative_entry));
         } else if constexpr (std::is_pointer_v<Value>) {
-            static_assert(!std::is_function_v<std::remove_pointer_t<Value>>,
-                          "Function-pointer arguments require an explicit generated adapter.");
             return static_cast<Value>(value_pointer(values.at(index)));
         } else if constexpr (std::is_integral_v<Value> && sizeof(Value) == sizeof(std::uintptr_t)) {
             const auto& value = values.at(index);
@@ -804,6 +1061,8 @@ private:
                 if (base != nullptr)
                     break;
             }
+        } else if (root_kind == "arena_object") {
+            base = allocation(snapshot_runtime_detail::unsigned_field(root, "objectId")).bytes.get();
         } else if (root_kind == "mock_argument") {
             const auto ordinal = snapshot_runtime_detail::unsigned_field(root, "callOrdinal");
             const auto index = snapshot_runtime_detail::unsigned_field(root, "callArgumentIndex");
@@ -964,7 +1223,21 @@ private:
             throw std::runtime_error{"Mock call argument count differs from the recorded caller boundary."};
         for (std::size_t index = 0U; index < values.size(); ++index) {
             const auto kind = values.at(index).at("kind").get<std::string>();
-            if (kind == "object_pointer" || kind == "null_pointer") {
+            // Absolute addresses not covered by a portable object reference cannot be compared after ASLR rebasing.
+            if (kind == "opaque_address")
+                continue;
+            if (kind == "function_pointer") {
+                if (actual[index].representation.size() != sizeof(std::uintptr_t))
+                    throw std::runtime_error{"Mock callback argument has an unsupported executable pointer width."};
+                std::uintptr_t address{};
+                std::memcpy(std::addressof(address), actual[index].representation.data(), sizeof(address));
+                const auto identity = function_identity_for_trampoline(address);
+                const auto& expected_target = values.at(index).at("functionTarget");
+                if (!identity || !module_matches(expected_target.at("module"), identity->module) ||
+                    snapshot_runtime_detail::unsigned_field(expected_target, "relativeEntry") !=
+                        identity->relative_entry)
+                    throw std::runtime_error{"Mock callback argument differs in stable function identity."};
+            } else if (kind == "object_pointer" || kind == "null_pointer") {
                 if (!actual[index].is_pointer_value)
                     throw std::runtime_error{"Mock expected a pointer at an edited non-pointer call site."};
                 if (kind == "null_pointer") {
@@ -983,6 +1256,24 @@ private:
                 throw std::runtime_error{"Mock scalar argument differs from the recorded value."};
             }
         }
+    }
+
+    /// Applies the selected strictness policy to one mock boundary before its recorded effects are installed.
+    /// @param expected Adapted mock call carrying ABI arguments and optional portable state checks.
+    /// @param actual Actual arguments from the edited call or captured x64 trampoline frame.
+    /// @throws std::runtime_error When strict checks find a caller, callee, or argument mismatch.
+    void verify_mock_boundary(const snapshot_runtime_detail::Json& expected,
+                              std::span<const SnapshotDispatchArgument> actual) {
+        const bool strict = !portable_snapshot_ || validation_mode_ == SnapshotValidationMode::strict;
+        if (!strict)
+            return;
+        verify_call_arguments(expected, actual);
+        if (!portable_snapshot_)
+            return;
+        compare_memory_values(expected.at("strictCallerValues"));
+        compare_pointer_edge_values(expected.at("strictCallerReferences"));
+        compare_memory_values(expected.at("strictCalleeValues"));
+        compare_pointer_edge_values(expected.at("strictCalleeReferences"));
     }
 
     /// Converts a recorded mock result to the type-erased representation consumed by a typed SDK reference.
@@ -1095,9 +1386,14 @@ private:
             // Function-pointer slots are rewritten to private trampolines before execution; their callee identity is
             // verified by mock dispatch, so comparing them as ordinary object pointers would compare the trampoline
             // address with the trace's original code address and reject a valid replay.
+            const snapshot_runtime_detail::Json no_function_pointer_slots = snapshot_runtime_detail::Json::array();
+            const auto& function_pointer_slots = snapshot_.contains("functionPointerSlots")
+                                                     ? snapshot_.at("functionPointerSlots")
+                                                 : snapshot_.contains("functionPointers")
+                                                     ? snapshot_.at("functionPointers")
+                                                     : no_function_pointer_slots;
             const bool is_relocated_function_pointer =
-                snapshot_.contains("functionPointers") &&
-                std::ranges::any_of(snapshot_.at("functionPointers"), [&](const auto& function_pointer) {
+                std::ranges::any_of(function_pointer_slots, [&](const auto& function_pointer) {
                     return snapshot_runtime_detail::unsigned_field(function_pointer, "sourceObjectId") ==
                                source_object_id &&
                            snapshot_runtime_detail::unsigned_field(function_pointer, "sourceOffset") == source_offset;
@@ -1123,6 +1419,32 @@ private:
         }
     }
 
+    /// Compares pointer identities at an intermediate boundary without changing the arena bytes.
+    /// @param edges Expected source slots and null/object targets from one strict mock boundary.
+    /// @throws std::runtime_error When an actual pointer does not match the recorded arena identity.
+    void compare_pointer_edge_values(const snapshot_runtime_detail::Json& edges) const {
+        for (const auto& edge : edges) {
+            const auto source_object_id = snapshot_runtime_detail::unsigned_field(edge, "sourceObjectId");
+            const auto source_offset = snapshot_runtime_detail::unsigned_field(edge, "sourceOffset");
+            const auto& source = allocation(source_object_id);
+            if (source_offset > source.size || sizeof(void*) > source.size - source_offset)
+                throw std::runtime_error{"Strict mock pointer check exceeds its source arena allocation."};
+            void* actual{};
+            std::memcpy(std::addressof(actual), source.bytes.get() + static_cast<std::size_t>(source_offset),
+                        sizeof(actual));
+            const auto& expected = edge.at("target");
+            if (expected.is_null()) {
+                if (actual != nullptr)
+                    throw std::runtime_error{"Strict mock boundary expected a null pointer."};
+                continue;
+            }
+            const auto normalized = normalize_pointer(actual);
+            if (!normalized || normalized->first != snapshot_runtime_detail::unsigned_field(expected, "objectId") ||
+                normalized->second != snapshot_runtime_detail::unsigned_field(expected, "offset"))
+                throw std::runtime_error{"Strict mock pointer differs from the recorded object identity."};
+        }
+    }
+
     /// Snapshot source path retained for stable, concise load errors.
     std::filesystem::path snapshot_file_;
     /// Parsed JSON object holding exactly one invocation.
@@ -1140,7 +1462,13 @@ private:
     /// Executable code pages whose index matches the cached target identity token.
     std::vector<RuntimeTrampoline> runtime_trampolines_;
     /// Normalized module/RVA keys ensure repeated function-pointer slots reuse one executable thunk.
-    std::map<std::pair<std::string, std::uint64_t>, std::uint64_t> trampoline_target_indexes_;
+    std::map<std::tuple<std::string, std::uint64_t, std::string>, std::uint64_t> trampoline_target_indexes_;
+    /// Temporarily redirected IAT entries restored before this invocation's executable thunks are released.
+    std::vector<ImportSlotPatch> import_slot_patches_;
+    /// Selected portable snapshot per-call verification behavior; historical snapshots retain their strict contract.
+    SnapshotValidationMode validation_mode_{SnapshotValidationMode::non_strict};
+    /// Marks an internal adapted portable record so final and mock paths use portable-specific checks.
+    bool portable_snapshot_{};
     /// Prevents replaying this invocation more than once.
     bool has_run_{};
 };
@@ -1152,15 +1480,18 @@ export namespace recode::patch::test {
 
 /// Discovers and runs every JSON snapshot in deterministic filename order against one compiled function.
 /// @tparam Function Edited function with a fixed, non-variadic free-function prototype.
-/// @param snapshot_directory Directory containing one schema-v1 JSON document per observed invocation.
+/// @param snapshot_directory Directory containing legacy invocations or portable snapshots and their schema sidecars.
 /// @param target_identity Stable module basename and image-relative RVA used only to validate snapshot ownership.
 /// @param prototype_fingerprint Backend-generated ABI token compiled into this test adapter.
+/// @param validation_mode Portable per-mock validation policy; defaults to final-output checks only.
 /// @return Number of invocation snapshots successfully executed and compared.
 /// @throws std::runtime_error When the directory is unavailable, empty, or contains an invalid/failing snapshot.
 template <auto Function>
 [[nodiscard]] std::size_t run_all_snapshots(const std::filesystem::path& snapshot_directory,
                                             SnapshotFunctionIdentity target_identity,
-                                            std::string_view prototype_fingerprint) {
+                                            std::string_view prototype_fingerprint,
+                                            SnapshotValidationMode validation_mode =
+                                                SnapshotValidationMode::non_strict) {
     std::error_code error;
     const auto root_status = std::filesystem::symlink_status(snapshot_directory, error);
     if (error || std::filesystem::is_symlink(root_status) || !std::filesystem::is_directory(root_status))
@@ -1189,7 +1520,7 @@ template <auto Function>
     if (snapshots.empty())
         throw std::runtime_error{"No JSON snapshots were found; record a TTD invocation before running tests."};
     for (const auto& path : snapshots)
-        SnapshotTestRuntime::open(path, target_identity, prototype_fingerprint)->run(Function);
+        SnapshotTestRuntime::open(path, target_identity, prototype_fingerprint, validation_mode)->run(Function);
     return snapshots.size();
 }
 

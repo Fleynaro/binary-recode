@@ -28,6 +28,9 @@ UI state.
 - [`abi_register_evidence.cppm`](abi_register_evidence.cppm) retains storage-level entry and call-boundary evidence.
 - [`pcode_opcode.cppm`](pcode_opcode.cppm) defines the portable P-Code operation vocabulary and conservative effect
   classifications.
+- [`test_snapshot_schema.cppm`](test_snapshot_schema.cppm) defines caller-prepared object paths, ABI bindings, arrays,
+  access roles, imported callee identities, and invocation limits; [`schema_function_snapshot.cppm`](schema_function_snapshot.cppm)
+  defines the address-free BASE/call-delta/LEAVE record returned by the schema-driven service.
 
 Addresses, functions, instructions, storage locations, and type descriptors are defined in their corresponding
 `*.cppm` modules. [`domain.cppm`](domain.cppm) exports the public aggregate module, and

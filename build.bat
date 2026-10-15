@@ -164,9 +164,9 @@ if /I "%MODE%"=="ttd_replay" (
     set "TEST_FILTER=^win_ttd_tests$"
     goto mode_selected
 )
-if /I "%MODE%"=="ttd_analysis" (
-    set "BUILD_TARGET=win_ttd_analysis_tests"
-    set "TEST_FILTER=^win_ttd_analysis_tests$"
+if /I "%MODE%"=="test_snapshots" (
+    set "BUILD_TARGET=recode_test_snapshots schema_snapshot_tests test_snapshot_fixture"
+    set "TEST_FILTER=^(schema_snapshot_tests|test_snapshot_fixture)$"
     goto mode_selected
 )
 if /I "%MODE%"=="ttd_all" (
@@ -442,7 +442,7 @@ if "%RUN_TESTS%"=="0" (
     if /I "%MODE%"=="decompiler" set "BUILD_TARGET=recode_decompiler_frontend decompiler_cli"
     if /I "%MODE%"=="debugger" set "BUILD_TARGET=recode_win_dbg_eng"
     if /I "%MODE%"=="ttd_replay" set "BUILD_TARGET=recode_win_ttd_replay"
-    if /I "%MODE%"=="ttd_analysis" set "BUILD_TARGET=recode_win_ttd_analysis"
+    if /I "%MODE%"=="test_snapshots" set "BUILD_TARGET=recode_test_snapshots"
     if /I "%MODE%"=="trace_recorder" set "BUILD_TARGET=recode_ttd_recorder"
     if /I "%MODE%"=="analyzer" set "BUILD_TARGET=analyzer"
     if /I "%MODE%"=="constant_propagation" set "BUILD_TARGET=analyzer_constant_propagation"

@@ -1,0 +1,195 @@
+{
+  "abi": {
+    "architecture": "x86:LE:64:default",
+    "byteOrder": 1,
+    "callingConvention": "windows-x64",
+    "pointerBytes": 8,
+    "stackPointerRegister": "rsp"
+  },
+  "callSites": [
+    {
+      "calleeKey": "fixture.sort",
+      "continuation": {
+        "module": "fixture.exe",
+        "relativeAddress": 1,
+        "symbol": ""
+      },
+      "instruction": {
+        "module": "fixture.exe",
+        "relativeAddress": 0,
+        "symbol": ""
+      },
+      "mode": 0,
+      "siteKey": "call.0"
+    }
+  ],
+  "callees": [
+    {
+      "calleeKey": "fixture.sort",
+      "enterSchemaId": "fixture.sort.enter",
+      "identity": {
+        "module": "fixture.exe",
+        "relativeAddress": 2048,
+        "symbol": ""
+      },
+      "leaveSchemaId": "fixture.sort.leave"
+    }
+  ],
+  "enterSchemaId": "target.enter",
+  "leaveSchemaId": "target.leave",
+  "limits": {
+    "defaultArrayElements": 3,
+    "maximumCalls": 4096,
+    "maximumMemoryBytes": 1048576,
+    "maximumObjects": 256,
+    "maximumPathSteps": 64
+  },
+  "returnSites": [
+    {
+      "module": "fixture.exe",
+      "relativeAddress": 1,
+      "symbol": ""
+    }
+  ],
+  "schemaVersion": 1,
+  "schemas": [
+    {
+      "bindings": [
+        {
+          "argumentIndex": 0,
+          "bindingId": "fixture.sort.arg.0",
+          "encoding": 3,
+          "register": "rcx",
+          "registerByteOffset": 0,
+          "role": "argument",
+          "stackPointerOffset": null,
+          "typeId": "i32_array",
+          "width": 8
+        }
+      ],
+      "cells": [
+        {
+          "cellId": "fixture.sort.arg_memory.0.value",
+          "countBindingId": "fixture.sort.arg.4",
+          "countKind": 1,
+          "elementWidth": 1,
+          "encoding": 0,
+          "fixedCount": 1,
+          "maximumCount": 3,
+          "objectId": "fixture.sort.arg_memory.0",
+          "offset": 0,
+          "read": true,
+          "stride": 1,
+          "write": true
+        }
+      ],
+      "fingerprint": "high-pcode-callee-enter-v1",
+      "objects": [
+        {
+          "alignment": 1,
+          "base": {
+            "root": {
+              "kind": 0,
+              "module": "",
+              "objectId": "",
+              "register": "rcx",
+              "relativeAddress": null,
+              "schemaId": "",
+              "symbol": ""
+            },
+            "steps": []
+          },
+          "countBindingId": "fixture.sort.arg.4",
+          "elementStride": 1,
+          "extentKind": 1,
+          "fixedBytes": 0,
+          "maximumElements": 3,
+          "nullPolicy": 1,
+          "objectId": "fixture.sort.arg_memory.0"
+        }
+      ],
+      "phase": 1,
+      "schemaId": "fixture.sort.enter"
+    },
+    {
+      "bindings": [],
+      "cells": [
+        {
+          "cellId": "fixture.sort.arg_memory.0.value",
+          "countBindingId": "",
+          "countKind": 2,
+          "elementWidth": 1,
+          "encoding": 0,
+          "fixedCount": 1,
+          "maximumCount": 3,
+          "objectId": "fixture.sort.arg_memory.0",
+          "offset": 0,
+          "read": false,
+          "stride": 1,
+          "write": true
+        }
+      ],
+      "fingerprint": "high-pcode-callee-leave-v1",
+      "objects": [
+        {
+          "alignment": 1,
+          "base": {
+            "root": {
+              "kind": 2,
+              "module": "",
+              "objectId": "fixture.sort.arg_memory.0",
+              "register": "",
+              "relativeAddress": null,
+              "schemaId": "fixture.sort.enter",
+              "symbol": ""
+            },
+            "steps": []
+          },
+          "countBindingId": "",
+          "elementStride": 1,
+          "extentKind": 2,
+          "fixedBytes": 0,
+          "maximumElements": 3,
+          "nullPolicy": 1,
+          "objectId": "fixture.sort.arg_memory.0"
+        }
+      ],
+      "phase": 2,
+      "schemaId": "fixture.sort.leave"
+    },
+    {
+      "bindings": [
+        {
+          "argumentIndex": 0,
+          "bindingId": "target.arg.0",
+          "encoding": 3,
+          "register": "rcx",
+          "registerByteOffset": 0,
+          "role": "argument",
+          "stackPointerOffset": null,
+          "typeId": "i32_array",
+          "width": 8
+        }
+      ],
+      "cells": [],
+      "fingerprint": "high-pcode-enter-v1",
+      "objects": [],
+      "phase": 0,
+      "schemaId": "target.enter"
+    },
+    {
+      "bindings": [],
+      "cells": [],
+      "fingerprint": "high-pcode-leave-v1",
+      "objects": [],
+      "phase": 3,
+      "schemaId": "target.leave"
+    }
+  ],
+  "target": {
+    "module": "fixture.exe",
+    "relativeAddress": 0,
+    "symbol": ""
+  },
+  "targetKey": "fixture.4096"
+}

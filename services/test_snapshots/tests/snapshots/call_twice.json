@@ -1,0 +1,138 @@
+{
+  "format": "recode.schema_function_snapshot",
+  "version": 1,
+  "targetKey": "fixture_call_twice",
+  "schemaId": "target.enter",
+  "schemaFingerprint": "e638de4d0650c2bf",
+  "abi": {
+    "architecture": "x86_64",
+    "pointerBytes": 8,
+    "byteOrder": "little",
+    "callingConvention": "windows_x64"
+  },
+  "assurance": {
+    "schemaCoverage": "declared_complete",
+    "concurrency": "isolated"
+  },
+  "arguments": [
+    {
+      "id": "arg.seed",
+      "typeId": "i32",
+      "value": {
+        "kind": "bytes",
+        "hex": "03000000"
+      }
+    }
+  ],
+  "layout": {
+    "objects": [],
+    "aliases": [],
+    "cells": [],
+    "targetCells": []
+  },
+  "base": [],
+  "calls": [
+    {
+      "ordinal": 0,
+      "siteKey": "scale.0",
+      "calleeKey": "scale",
+      "callerDelta": {
+        "byteChanges": [],
+        "referenceChanges": []
+      },
+      "calleeEnter": {
+        "bindings": [
+          {
+            "id": "arg.value",
+            "typeId": "i32",
+            "value": {
+              "kind": "bytes",
+              "hex": "03000000"
+            }
+          }
+        ],
+        "values": [],
+        "writeCells": []
+      },
+      "calleeLeave": {
+        "bindings": [
+          {
+            "id": "result",
+            "typeId": "i32",
+            "value": {
+              "kind": "bytes",
+              "hex": "06000000"
+            }
+          }
+        ],
+        "values": [],
+        "writeCells": []
+      },
+      "effect": {
+        "byteChanges": [],
+        "referenceChanges": []
+      }
+    },
+    {
+      "ordinal": 1,
+      "siteKey": "scale.1",
+      "calleeKey": "scale",
+      "callerDelta": {
+        "byteChanges": [],
+        "referenceChanges": []
+      },
+      "calleeEnter": {
+        "bindings": [
+          {
+            "id": "arg.value",
+            "typeId": "i32",
+            "value": {
+              "kind": "bytes",
+              "hex": "04000000"
+            }
+          }
+        ],
+        "values": [],
+        "writeCells": []
+      },
+      "calleeLeave": {
+        "bindings": [
+          {
+            "id": "result",
+            "typeId": "i32",
+            "value": {
+              "kind": "bytes",
+              "hex": "08000000"
+            }
+          }
+        ],
+        "values": [],
+        "writeCells": []
+      },
+      "effect": {
+        "byteChanges": [],
+        "referenceChanges": []
+      }
+    }
+  ],
+  "postCalls": [],
+  "finalDelta": {
+    "byteChanges": [],
+    "referenceChanges": []
+  },
+  "leave": {
+    "bindings": [
+      {
+        "id": "result",
+        "typeId": "i32",
+        "value": {
+          "kind": "bytes",
+          "hex": "12000000"
+        }
+      }
+    ],
+    "values": [],
+    "writeCells": []
+  },
+  "completion": "normal_return"
+}

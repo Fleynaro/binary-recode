@@ -1,0 +1,131 @@
+{
+  "abi": {
+    "architecture": "x86:LE:64:default",
+    "byteOrder": 1,
+    "callingConvention": "windows-x64",
+    "pointerBytes": 8,
+    "stackPointerRegister": "rsp"
+  },
+  "callSites": [
+    {
+      "calleeKey": "kernel32.GetTickCount",
+      "continuation": {
+        "module": "fixture.exe",
+        "relativeAddress": 1,
+        "symbol": ""
+      },
+      "instruction": {
+        "module": "fixture.exe",
+        "relativeAddress": 0,
+        "symbol": ""
+      },
+      "mode": 0,
+      "siteKey": "call.0"
+    }
+  ],
+  "callees": [
+    {
+      "calleeKey": "kernel32.GetTickCount",
+      "enterSchemaId": "kernel32.GetTickCount.enter",
+      "identity": {
+        "module": "kernel32.dll",
+        "relativeAddress": null,
+        "symbol": "GetTickCount"
+      },
+      "leaveSchemaId": "kernel32.GetTickCount.leave"
+    }
+  ],
+  "enterSchemaId": "target.enter",
+  "leaveSchemaId": "target.leave",
+  "limits": {
+    "defaultArrayElements": 3,
+    "maximumCalls": 4096,
+    "maximumMemoryBytes": 1048576,
+    "maximumObjects": 256,
+    "maximumPathSteps": 64
+  },
+  "returnSites": [
+    {
+      "module": "fixture.exe",
+      "relativeAddress": 1,
+      "symbol": ""
+    }
+  ],
+  "schemaVersion": 1,
+  "schemas": [
+    {
+      "bindings": [
+        {
+          "argumentIndex": 0,
+          "bindingId": "kernel32.GetTickCount.arg.0",
+          "encoding": 3,
+          "register": "rcx",
+          "registerByteOffset": 0,
+          "role": "argument",
+          "stackPointerOffset": null,
+          "typeId": "void_pointer",
+          "width": 8
+        }
+      ],
+      "cells": [],
+      "fingerprint": "high-pcode-callee-enter-v1",
+      "objects": [],
+      "phase": 1,
+      "schemaId": "kernel32.GetTickCount.enter"
+    },
+    {
+      "bindings": [
+        {
+          "argumentIndex": null,
+          "bindingId": "kernel32.GetTickCount.result",
+          "encoding": 0,
+          "register": "xmm0",
+          "registerByteOffset": 0,
+          "role": "result",
+          "stackPointerOffset": null,
+          "typeId": "float64",
+          "width": 8
+        }
+      ],
+      "cells": [],
+      "fingerprint": "high-pcode-callee-leave-v1",
+      "objects": [],
+      "phase": 2,
+      "schemaId": "kernel32.GetTickCount.leave"
+    },
+    {
+      "bindings": [
+        {
+          "argumentIndex": 0,
+          "bindingId": "target.arg.0",
+          "encoding": 3,
+          "register": "rcx",
+          "registerByteOffset": 0,
+          "role": "argument",
+          "stackPointerOffset": null,
+          "typeId": "void_pointer",
+          "width": 8
+        }
+      ],
+      "cells": [],
+      "fingerprint": "high-pcode-enter-v1",
+      "objects": [],
+      "phase": 0,
+      "schemaId": "target.enter"
+    },
+    {
+      "bindings": [],
+      "cells": [],
+      "fingerprint": "high-pcode-leave-v1",
+      "objects": [],
+      "phase": 3,
+      "schemaId": "target.leave"
+    }
+  ],
+  "target": {
+    "module": "fixture.exe",
+    "relativeAddress": 0,
+    "symbol": ""
+  },
+  "targetKey": "fixture.4096"
+}

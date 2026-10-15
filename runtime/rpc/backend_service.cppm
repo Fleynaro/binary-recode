@@ -1,5 +1,6 @@
 // Module Purpose: Routes JSON-RPC requests into project, analysis, debugger, and trace-recording services, and
 // prepares bounded snapshot ABI candidates from analyzed metadata or identity-matched PDB procedure/member records.
+// Snapshot target facts stay private here because only RPC orchestration combines project facts into recorder schemas.
 // It owns transport-to-domain validation and serialization while coordinators and providers own runtime behavior.
 export module recode.runtime.rpc.backend_service;
 
@@ -33,11 +34,13 @@ import recode.runtime.rpc.service.source.resolution;
 import recode.runtime.rpc.service.source.tree;
 import recode.runtime.rpc.debugger_sessions;
 import recode.runtime.rpc.high_pcode_simplifier;
+import recode.runtime.rpc.snapshot_abi;
 import recode.runtime.rpc.trace_recording;
 import recode.runtime.rpc.analyzer_test_fixture;
 import recode.service.debugger.win_ttd.recorder;
-import recode.service.debugger.win_ttd.analysis.trace_test_snapshot_extractor;
-import recode.service.debugger.win_ttd.analysis.trace_test_snapshot_abi;
+import recode.service.debugger.win_ttd;
+import recode.service.test_snapshots.high_pcode_schema;
+import recode.service.test_snapshots.snapshot_json;
 import analyzer_pdb_universal;
 import pe_loader;
 import analyzer;
@@ -52,7 +55,9 @@ namespace project = recode::runtime::project;
 namespace telemetry = recode::observability::telemetry;
 namespace trace_model = recode::core::trace_recording;
 namespace ttd_recorder = recode::services::debugger::win_ttd::recorder;
-namespace ttd_analysis = recode::services::debugger::win_ttd::analysis;
+namespace win_ttd = recode::services::debugger::win_ttd;
+namespace test_snapshots = recode::services::test_snapshots;
+namespace runtime_snapshot_abi = recode::runtime::rpc::snapshot_abi;
 namespace pdb_universal = recode::pdb::universal;
 // The PE loader intentionally exports the portable namespace `pe` at module scope.
 namespace pe = ::pe;
@@ -91,12 +96,75 @@ using recode::runtime::rpc::service::source::TypeRendering;
 namespace recode::runtime::rpc {
 namespace {
 
+namespace snapshot_facts {
+
+/// Describes canonical analyzed type details needed while the RPC layer builds a snapshot schema.
+/// This is kept private to backend orchestration because no service or provider consumes the unresolved ABI facts.
+struct SnapshotAbiTypeFacts {
+    /// Resolved primitive, aggregate, or pointer kind from the analyzed type graph.
+    core::DataTypeKind kind{core::DataTypeKind::unknown};
+    /// Exact argument or return width from the analyzed type catalog, in bytes.
+    std::uint32_t size{};
+    /// Signedness used when interpreting scalar bytes described by this type.
+    bool signed_value{};
+    /// Resolved immediate pointee kind used to size pointer-reachable objects.
+    core::DataTypeKind pointee_kind{core::DataTypeKind::unknown};
+    /// Immediate pointee width in bytes; schema preparation separately bounds discovered objects.
+    std::uint32_t pointee_size{};
+    /// Required alignment of the immediate pointee type when the analyzed descriptor provides it.
+    std::uint32_t pointee_alignment{};
+    /// Signedness used when interpreting scalar bytes reached through this pointer.
+    bool pointee_signed{};
+    /// Stable analyzed identity of the immediate pointee type.
+    std::string pointee_fingerprint;
+};
+
+/// Supplies one same-image or imported function ABI candidate for a discovered call boundary.
+struct SnapshotCallTargetFacts {
+    /// Stable module-relative identity; imported targets use the caller image's import-slot RVA.
+    core::SnapshotFunctionIdentity identity;
+    /// Canonical callee signature whose storage locations describe supported arguments and returns.
+    core::FunctionSignature signature;
+    /// Resolved parameter facts in the callee signature's ordinal order.
+    std::vector<SnapshotAbiTypeFacts> parameter_types;
+    /// Resolved callee return facts, including void when the target has no return value.
+    SnapshotAbiTypeFacts return_type;
+    /// Original PE import module for imported targets; empty for same-image candidates.
+    std::string external_module;
+    /// Exact PE import symbol for imported targets; empty for same-image candidates.
+    std::string external_symbol;
+};
+
+/// Bundles the analyzed function and candidate callee facts used only to prepare its snapshot schema.
+struct SnapshotTargetFacts {
+    /// Canonical analyzed function, including its stable project identity and signature.
+    core::FunctionSnapshot function;
+    /// Stable module-relative identity used to construct schema address selectors.
+    core::SnapshotFunctionIdentity identity;
+    /// Target architecture identifier required by the snapshot ABI schema.
+    std::string architecture;
+    /// Target pointer width in bits.
+    std::uint8_t pointer_width{};
+    /// Calling convention identifier from the analyzed function signature.
+    std::string calling_convention;
+    /// Resolved parameter facts in function signature ordinal order.
+    std::vector<SnapshotAbiTypeFacts> parameter_types;
+    /// Resolved function return facts, including void.
+    SnapshotAbiTypeFacts return_type;
+    /// Same-image and imported ABI candidates used to resolve callee schema boundaries.
+    std::vector<SnapshotCallTargetFacts> call_targets;
+    /// Backend-resolved directory where generated test snapshot artifacts are stored.
+    std::filesystem::path snapshot_directory;
+};
+
+} // namespace snapshot_facts
+
 /// Binds a supported PDB source spelling to the bounded ABI descriptor consumed by the TTD validator.
 struct SnapshotPdbType {
     /// Synthetic stable identifier used only in the generated snapshot signature, never persisted as a project type.
     core::DataTypeId type_id;
     /// Width, signedness, and immediate pointee facts proven by the PDB spelling and type table.
-    core::contracts::TraceTestSnapshotAbiType abi_type;
+    snapshot_facts::SnapshotAbiTypeFacts abi_type;
 };
 
 /// Removes source qualifiers and aggregate keywords that do not change a value's Windows x64 storage shape.
@@ -156,43 +224,43 @@ struct SnapshotPdbType {
         return std::nullopt;
 
     // Windows x64 uses LLP64 widths, so `long` remains four bytes even though the target process is 64-bit.
-    const auto scalar = [](std::string_view name) -> std::optional<core::contracts::TraceTestSnapshotAbiType> {
+    const auto scalar = [](std::string_view name) -> std::optional<snapshot_facts::SnapshotAbiTypeFacts> {
         using Kind = core::DataTypeKind;
         if (name == "void")
-            return core::contracts::TraceTestSnapshotAbiType{.kind = Kind::void_type};
+            return snapshot_facts::SnapshotAbiTypeFacts{.kind = Kind::void_type};
         if (name == "bool")
-            return core::contracts::TraceTestSnapshotAbiType{.kind = Kind::boolean, .size = 1U};
+            return snapshot_facts::SnapshotAbiTypeFacts{.kind = Kind::boolean, .size = 1U};
         if (name == "char" || name == "signed char")
-            return core::contracts::TraceTestSnapshotAbiType{.kind = Kind::signed_integer,
+            return snapshot_facts::SnapshotAbiTypeFacts{.kind = Kind::signed_integer,
                                                               .size = 1U,
                                                               .signed_value = true};
         if (name == "unsigned char" || name == "byte")
-            return core::contracts::TraceTestSnapshotAbiType{.kind = Kind::unsigned_integer, .size = 1U};
+            return snapshot_facts::SnapshotAbiTypeFacts{.kind = Kind::unsigned_integer, .size = 1U};
         if (name == "short" || name == "short int" || name == "signed short" || name == "signed short int")
-            return core::contracts::TraceTestSnapshotAbiType{.kind = Kind::signed_integer,
+            return snapshot_facts::SnapshotAbiTypeFacts{.kind = Kind::signed_integer,
                                                               .size = 2U,
                                                               .signed_value = true};
         if (name == "unsigned short" || name == "unsigned short int" || name == "wchar_t" ||
             name == "char16_t")
-            return core::contracts::TraceTestSnapshotAbiType{.kind = Kind::unsigned_integer, .size = 2U};
+            return snapshot_facts::SnapshotAbiTypeFacts{.kind = Kind::unsigned_integer, .size = 2U};
         if (name == "int" || name == "signed" || name == "signed int" || name == "long" ||
             name == "long int" || name == "__int32")
-            return core::contracts::TraceTestSnapshotAbiType{.kind = Kind::signed_integer,
+            return snapshot_facts::SnapshotAbiTypeFacts{.kind = Kind::signed_integer,
                                                               .size = 4U,
                                                               .signed_value = true};
         if (name == "unsigned" || name == "unsigned int" || name == "unsigned long" ||
             name == "unsigned long int" || name == "unsigned __int32" || name == "char32_t")
-            return core::contracts::TraceTestSnapshotAbiType{.kind = Kind::unsigned_integer, .size = 4U};
+            return snapshot_facts::SnapshotAbiTypeFacts{.kind = Kind::unsigned_integer, .size = 4U};
         if (name == "long long" || name == "long long int" || name == "__int64" || name == "int64_t")
-            return core::contracts::TraceTestSnapshotAbiType{.kind = Kind::signed_integer,
+            return snapshot_facts::SnapshotAbiTypeFacts{.kind = Kind::signed_integer,
                                                               .size = 8U,
                                                               .signed_value = true};
         if (name == "unsigned long long" || name == "unsigned __int64" || name == "uint64_t")
-            return core::contracts::TraceTestSnapshotAbiType{.kind = Kind::unsigned_integer, .size = 8U};
+            return snapshot_facts::SnapshotAbiTypeFacts{.kind = Kind::unsigned_integer, .size = 8U};
         if (name == "float")
-            return core::contracts::TraceTestSnapshotAbiType{.kind = Kind::floating_point, .size = 4U};
+            return snapshot_facts::SnapshotAbiTypeFacts{.kind = Kind::floating_point, .size = 4U};
         if (name == "double")
-            return core::contracts::TraceTestSnapshotAbiType{.kind = Kind::floating_point, .size = 8U};
+            return snapshot_facts::SnapshotAbiTypeFacts{.kind = Kind::floating_point, .size = 8U};
         return std::nullopt;
     };
 
@@ -213,13 +281,13 @@ struct SnapshotPdbType {
                                                              : core::DataTypeKind::unknown;
             if (kind == core::DataTypeKind::unknown)
                 return std::nullopt;
-            pointee = core::contracts::TraceTestSnapshotAbiType{.kind = kind, .size = aggregate->size};
+            pointee = snapshot_facts::SnapshotAbiTypeFacts{.kind = kind, .size = aggregate->size};
         }
         if (pointee->size == 0U || pointee->size > 64U * 1024U)
             return std::nullopt;
         return SnapshotPdbType{
             .type_id = core::DataTypeId{"undefined8"},
-            .abi_type = core::contracts::TraceTestSnapshotAbiType{
+            .abi_type = snapshot_facts::SnapshotAbiTypeFacts{
                 .kind = core::DataTypeKind::pointer,
                 .size = 8U,
                 .pointee_kind = pointee->kind,
@@ -250,7 +318,7 @@ struct SnapshotPdbType {
     if (named_type != pdb.types.end())
         return SnapshotPdbType{
             .type_id = core::DataTypeId{"undefined" + std::to_string(named_type->size)},
-            .abi_type = core::contracts::TraceTestSnapshotAbiType{
+            .abi_type = snapshot_facts::SnapshotAbiTypeFacts{
                 .kind = core::DataTypeKind::enumeration,
                 .size = named_type->size,
             },
@@ -267,7 +335,7 @@ struct SnapshotPdbType {
 /// @param include_member_receiver Whether to materialize a PDB-sized receiver for a root or resolved direct call.
 /// @return Bounded scalar/pointer direct and member call targets; malformed, missing, mismatched, or unsupported
 /// records are omitted without changing the project model.
-[[nodiscard]] std::vector<core::contracts::TraceTestSnapshotCallTarget>
+[[nodiscard]] std::vector<snapshot_facts::SnapshotCallTargetFacts>
 snapshot_pdb_call_targets(const std::filesystem::path& binary, const std::string& module,
                           std::uint64_t expected_image_base,
                           std::optional<std::uint64_t> selected_entry = std::nullopt,
@@ -339,7 +407,7 @@ snapshot_pdb_call_targets(const std::filesystem::path& binary, const std::string
         }
     }
 
-    std::vector<core::contracts::TraceTestSnapshotCallTarget> call_targets;
+    std::vector<snapshot_facts::SnapshotCallTargetFacts> call_targets;
     std::set<std::uint64_t> included_rvas;
     const auto& sections = image->sections();
     // Builds one bounded callable ABI row from `symbol`, `return_spelling`, and `parameter_spellings`;
@@ -375,7 +443,7 @@ snapshot_pdb_call_targets(const std::filesystem::path& binary, const std::string
         signature.calling_convention = core::CallingConvention{"windows-x64", {}};
         signature.this_call = member_function;
         signature.return_type = return_type->type_id;
-        std::vector<core::contracts::TraceTestSnapshotAbiType> parameter_types;
+        std::vector<snapshot_facts::SnapshotAbiTypeFacts> parameter_types;
         const bool explicit_member_receiver = member_function && include_member_receiver;
         parameter_types.reserve(parameter_spellings.size() + static_cast<std::size_t>(explicit_member_receiver));
         if (explicit_member_receiver) {
@@ -407,7 +475,7 @@ snapshot_pdb_call_targets(const std::filesystem::path& binary, const std::string
             return;
         // Prefer member evidence when aliases share an RVA; it is the only record that proves the implicit receiver.
         included_rvas.insert(rva);
-        call_targets.push_back(core::contracts::TraceTestSnapshotCallTarget{
+        call_targets.push_back(snapshot_facts::SnapshotCallTargetFacts{
             .identity = {module, rva},
             .signature = std::move(signature),
             .parameter_types = std::move(parameter_types),
@@ -447,7 +515,7 @@ snapshot_pdb_call_targets(const std::filesystem::path& binary, const std::string
 /// @param expected_image_base Preferred image base used by the canonical analysis view.
 /// @return Bounded ABI candidates for supported Kernel32 APIs, or an empty vector when the PE identity is stale.
 /// @post Imported identities retain the IAT RVA but no loaded-module name; replay resolves the forwarded export.
-[[nodiscard]] std::vector<core::contracts::TraceTestSnapshotCallTarget>
+[[nodiscard]] std::vector<snapshot_facts::SnapshotCallTargetFacts>
 snapshot_kernel_api_import_call_targets(const std::filesystem::path& binary, std::uint64_t expected_image_base) {
     auto image = pe::PeLoader::load_file(binary);
     if (!image || image->optional_header().image_base != expected_image_base)
@@ -460,7 +528,7 @@ snapshot_kernel_api_import_call_targets(const std::filesystem::path& binary, std
                 character = static_cast<char>(character - 'A' + 'a');
         return value;
     };
-    std::vector<core::contracts::TraceTestSnapshotCallTarget> call_targets;
+    std::vector<snapshot_facts::SnapshotCallTargetFacts> call_targets;
     std::set<std::uint64_t> included_iat_rvas;
     for (const auto& descriptor : image->imports()) {
         const auto imported_module = normalize_name(descriptor.dll_name);
@@ -473,10 +541,10 @@ snapshot_kernel_api_import_call_targets(const std::filesystem::path& binary, std
 
             core::FunctionSignature signature;
             signature.calling_convention = core::CallingConvention{"windows-x64", {}};
-            std::vector<core::contracts::TraceTestSnapshotAbiType> parameter_types;
-            core::contracts::TraceTestSnapshotAbiType return_type{.kind = core::DataTypeKind::void_type};
+            std::vector<snapshot_facts::SnapshotAbiTypeFacts> parameter_types;
+            snapshot_facts::SnapshotAbiTypeFacts return_type{.kind = core::DataTypeKind::void_type};
             const auto add_parameter = [&](std::string name, std::string type_id,
-                                           core::contracts::TraceTestSnapshotAbiType abi_type,
+                                           snapshot_facts::SnapshotAbiTypeFacts abi_type,
                                            std::uint64_t register_offset) {
                 const auto ordinal = static_cast<std::uint32_t>(parameter_types.size());
                 signature.parameters.push_back(core::FunctionParameter{
@@ -487,11 +555,11 @@ snapshot_kernel_api_import_call_targets(const std::filesystem::path& binary, std
                 });
                 parameter_types.push_back(std::move(abi_type));
             };
-            const auto unsigned_4 = core::contracts::TraceTestSnapshotAbiType{
+            const auto unsigned_4 = snapshot_facts::SnapshotAbiTypeFacts{
                 .kind = core::DataTypeKind::unsigned_integer, .size = 4U};
-            const auto unsigned_8 = core::contracts::TraceTestSnapshotAbiType{
+            const auto unsigned_8 = snapshot_facts::SnapshotAbiTypeFacts{
                 .kind = core::DataTypeKind::unsigned_integer, .size = 8U};
-            const auto signed_4 = core::contracts::TraceTestSnapshotAbiType{
+            const auto signed_4 = snapshot_facts::SnapshotAbiTypeFacts{
                 .kind = core::DataTypeKind::signed_integer, .size = 4U, .signed_value = true};
             const auto normalized_symbol = normalize_name(symbol.name);
             if (normalized_symbol == "gettickcount" || normalized_symbol == "getcurrentprocessid" ||
@@ -513,7 +581,7 @@ snapshot_kernel_api_import_call_targets(const std::filesystem::path& binary, std
             } else if (normalized_symbol == "getsystemtimeasfiletime") {
                 // FILETIME has two DWORD fields, so its output extent remains exactly eight bytes.
                 add_parameter("lpSystemTimeAsFileTime", "undefined8",
-                              core::contracts::TraceTestSnapshotAbiType{
+                              snapshot_facts::SnapshotAbiTypeFacts{
                                   .kind = core::DataTypeKind::pointer,
                                   .size = 8U,
                                   .pointee_kind = core::DataTypeKind::structure,
@@ -528,7 +596,7 @@ snapshot_kernel_api_import_call_targets(const std::filesystem::path& binary, std
                 add_parameter("uBytes", "undefined8", unsigned_8, 16U);
                 signature.return_type = core::DataTypeId{"undefined8"};
                 signature.return_storage = {core::StorageLocation{"register", 0U, 8U}};
-                return_type = core::contracts::TraceTestSnapshotAbiType{
+                return_type = snapshot_facts::SnapshotAbiTypeFacts{
                     .kind = core::DataTypeKind::pointer,
                     .size = 8U,
                     // Replay replaces this minimum byte view with the size proven by LocalAlloc's second argument.
@@ -540,7 +608,7 @@ snapshot_kernel_api_import_call_targets(const std::filesystem::path& binary, std
             } else {
                 continue;
             }
-            call_targets.push_back(core::contracts::TraceTestSnapshotCallTarget{
+            call_targets.push_back(snapshot_facts::SnapshotCallTargetFacts{
                 .identity = {"", symbol.iat_slot_rva},
                 .signature = std::move(signature),
                 .parameter_types = std::move(parameter_types),
@@ -551,6 +619,40 @@ snapshot_kernel_api_import_call_targets(const std::filesystem::path& binary, std
         }
     }
     return call_targets;
+}
+
+/// Resolves an analyzed image-relative entry against the module's actual TTD load base.
+/// @param session Open replay session whose module list describes the trace's current process address space.
+/// @param module_name Stable executable module basename stored with the analyzed function.
+/// @param relative_entry PE image-relative entry from project analysis.
+/// @return Runtime instruction address used for trace breakpoints and invocation discovery.
+/// @errors Returns provider errors, resource_mismatch when the image is absent, or invalid_argument for an out-of-image
+/// entry or address overflow.
+[[nodiscard]] core::Result<core::Address>
+resolve_snapshot_runtime_entry(core::contracts::IBaseDebugSession& session, std::string_view module_name,
+                               std::uint64_t relative_entry) {
+    const auto modules = session.modules();
+    if (!modules)
+        return std::unexpected(modules.error());
+    const auto normalize = [](std::string value) {
+        value = std::filesystem::path{std::move(value)}.filename().string();
+        std::ranges::transform(value, value.begin(), [](unsigned char character) {
+            return static_cast<char>(std::tolower(character));
+        });
+        return value;
+    };
+    const auto normalized_name = normalize(std::string{module_name});
+    const auto module = std::ranges::find_if(*modules, [&](const auto& candidate) {
+        return normalize(candidate.name) == normalized_name;
+    });
+    if (module == modules->end())
+        return std::unexpected(core::Error::make(core::DiagnosticCode::resource_mismatch,
+                                                 "The selected executable module is not loaded in the TTD trace."));
+    if (relative_entry >= module->size ||
+        relative_entry > std::numeric_limits<std::uint64_t>::max() - module->base.offset)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "The analyzed function entry falls outside the loaded TTD module."));
+    return core::Address{module->base.space, module->base.offset + relative_entry};
 }
 
 } // namespace
@@ -575,8 +677,7 @@ public:
         : function_generation_configuration_(std::move(function_generation_configuration)),
           runtime_(std::make_shared<project::RuntimeCore>()), debug_sessions_(debugger_hosting),
           trace_recording_(create_trace_recorder()),
-          hypothesis_snapshot_leases_(std::make_shared<HypothesisSnapshotLeaseRegistry>()),
-          trace_test_snapshots_(create_trace_test_snapshot_service()) {}
+          hypothesis_snapshot_leases_(std::make_shared<HypothesisSnapshotLeaseRegistry>()) {}
 
     /// Starts the standard backend with an explicitly resolved function-generation policy.
     /// @param function_generation_configuration Validated startup threshold loaded from the backend environment.
@@ -675,7 +776,7 @@ public:
         if (method.starts_with("traceRecorder/"))
             return trace_recording_rpc(method, params);
         if (method.starts_with("traceTestSnapshot/"))
-            return trace_test_snapshot_rpc(method, params);
+            return schema_trace_test_snapshot_rpc(method, params);
         if (method.starts_with("runtimePatch/"))
             return runtime_patch_rpc(method, params);
         if (method.starts_with("debug/")) {
@@ -847,16 +948,6 @@ private:
         return std::move(*recorder);
     }
 
-    /// Creates the optional Windows TTD extractor behind the portable core contract.
-    /// @return A service whose requests report unsupported when the Replay SDK is unavailable.
-    [[nodiscard]] static std::shared_ptr<core::contracts::ITraceTestSnapshotService>
-    create_trace_test_snapshot_service() {
-        const auto service = ttd_analysis::create_win_ttd_function_test_snapshot_service();
-        if (!service)
-            throw std::runtime_error{"The Windows TTD snapshot service could not be initialized."};
-        return *service;
-    }
-
     /// Converts a UTF-8 RPC path to the current platform's filesystem representation.
     [[nodiscard]] static std::filesystem::path trace_path(std::string_view value) {
         return std::filesystem::u8path(value.begin(), value.end());
@@ -874,7 +965,7 @@ private:
         return std::ranges::none_of(relative, [](const auto& component) { return component == ".."; });
     }
 
-    /// Computes the backend-owned prototype token used to reject stale generated snapshots.
+    /// Computes a stable token representing the canonical function prototype and ABI layout.
     /// @param signature Canonical function signature including ordered ABI storage assignments.
     /// @return Stable FNV-1a token for the return type, parameter types, calling convention, and ABI shape.
     [[nodiscard]] static std::string prototype_fingerprint(const core::FunctionSignature& signature) {
@@ -949,15 +1040,15 @@ private:
         return canonical_candidate;
     }
 
-    /// Builds one extraction target solely from current backend analysis and an existing editable test folder.
+    /// Resolves schema-preparation facts from current backend analysis and an editable generated test folder.
     /// @param function Canonical analyzed function selected by stable backend identity.
     /// @param query Read-only canonical project view used to resolve parameter and return types.
     /// @param create_test_folder Whether the backend may create the implied generated `build/tests` directory.
-    /// @return Fully validated TTD target, or no value when bulk selection should skip a function without tests.
+    /// @return Validated snapshot target facts, or no value when bulk selection should skip a function without tests.
     /// @post Creates missing generated test directories only when `create_test_folder` is true.
     /// @throws RpcError When metadata is stale, a path escapes the function's generated tree, or filesystem access
     /// fails.
-    [[nodiscard]] std::optional<core::contracts::TraceTestSnapshotTarget>
+    [[nodiscard]] std::optional<snapshot_facts::SnapshotTargetFacts>
     trace_test_snapshot_target(const core::FunctionSnapshot& function,
                                const std::shared_ptr<const core::contracts::IProjectQuery>& query,
                                bool create_test_folder) const {
@@ -998,20 +1089,19 @@ private:
             throw RpcError{-32602,
                            "The function has no analyzed prototype. Refresh its signature before creating tests."};
         auto signature = *resolved_signature;
-        auto prototype = prototype_fingerprint(signature);
         // The decompiler may retain a prototype while leaving its calling convention explicitly unknown. For this
         // Windows PE backend, that missing ABI fact has the same verified x64 default as an absent signature and must
-        // not prevent the extractor from deriving positional register storage.
+        // not prevent schema preparation from deriving positional register storage.
         if ((signature.calling_convention.name.empty() || signature.calling_convention.name == "unknown") &&
             project_state_.descriptor.architecture == "x86-64")
             signature.calling_convention = core::CallingConvention{"windows-x64", {}};
-        // The extractor owns the resolved ABI on its target value instead of reading project metadata later.
+        // Keep PDB-repaired ABI facts together so schema preparation does not reread mutable project metadata.
         auto snapshot_function = function;
         snapshot_function.signature = signature;
-        // Resolve one ABI type and its immediate pointee so the TTD service can accept only explicitly bounded
+        // Resolve one ABI type and its immediate pointee so schema preparation can accept only explicitly bounded
         // pointer-to-scalar access; nested pointers and aggregates remain visible as unsupported types.
         const auto type_for = [&](std::string type_id) {
-            core::contracts::TraceTestSnapshotAbiType result;
+            snapshot_facts::SnapshotAbiTypeFacts result;
             for (std::size_t depth = 0; depth < 16U; ++depth) {
                 const auto type = query->data_type(type_id);
                 if (!type)
@@ -1045,7 +1135,7 @@ private:
             }
             return result;
         };
-        std::vector<core::contracts::TraceTestSnapshotAbiType> parameter_types;
+        std::vector<snapshot_facts::SnapshotAbiTypeFacts> parameter_types;
         parameter_types.reserve(signature.parameters.size());
         for (const auto& parameter : signature.parameters)
             parameter_types.push_back(type_for(parameter.type.value()));
@@ -1091,8 +1181,8 @@ private:
         auto return_type = type_for(signature.return_type.value());
         // A sibling PDB with matching PE identity can repair root argument types and omitted returns without
         // changing project metadata; exact-RVA symbols also expose pointer/scalar disagreements hidden by analysis.
-        const auto same_snapshot_abi_type = [](const core::contracts::TraceTestSnapshotAbiType& left,
-                                               const core::contracts::TraceTestSnapshotAbiType& right) {
+        const auto same_snapshot_abi_type = [](const snapshot_facts::SnapshotAbiTypeFacts& left,
+                                               const snapshot_facts::SnapshotAbiTypeFacts& right) {
             return left.kind == right.kind && left.size == right.size && left.signed_value == right.signed_value &&
                    left.pointee_kind == right.pointee_kind && left.pointee_size == right.pointee_size &&
                    left.pointee_alignment == right.pointee_alignment && left.pointee_signed == right.pointee_signed &&
@@ -1191,7 +1281,6 @@ private:
                     }
                     if (root_signature_changed) {
                         snapshot_function.signature = signature;
-                        prototype = prototype_fingerprint(signature);
                     }
                 }
             }
@@ -1267,17 +1356,17 @@ private:
             body_decode_span.result(decoded_complete_body ? "complete" : "partial_or_unavailable");
         }
         // The SDK uses one positional Windows x64 name after any exact-RVA PDB repair establishes receiver metadata.
-        const auto snapshot_calling_convention = ttd_analysis::normalize_windows_x64_calling_convention(
+        const auto snapshot_calling_convention = runtime_snapshot_abi::normalize_windows_x64_calling_convention(
             pointer_width, signature.calling_convention.name, signature.this_call);
-        std::vector<core::contracts::TraceTestSnapshotCallTarget> call_targets;
+        std::vector<snapshot_facts::SnapshotCallTargetFacts> call_targets;
         std::set<std::uint64_t> included_callees;
-        std::optional<std::vector<core::contracts::TraceTestSnapshotCallTarget>> pdb_snapshot_call_targets;
+        std::optional<std::vector<snapshot_facts::SnapshotCallTargetFacts>> pdb_snapshot_call_targets;
         // Direct and indirect call candidates need the same bounded receiver type as root functions. Parse the full
         // PDB lazily once because many snapshots have no imported member callees to normalize.
         const auto pdb_snapshot_target_for = [&](std::uint64_t relative_entry)
-            -> const core::contracts::TraceTestSnapshotCallTarget* {
+            -> const snapshot_facts::SnapshotCallTargetFacts* {
             // Resolves `relative_entry` to the cached, bounded TTD ABI projection. The returned pointer remains valid
-            // until this snapshot extraction finishes; unsupported or absent targets return null.
+            // until schema preparation finishes; unsupported or absent targets return null.
             telemetry::Span member_abi_span{"rpc.trace_test_snapshot.pdb_member_target",
                                             telemetry::current_operation_id(), telemetry::SpanKind::internal, "rpc"};
             if (!pdb_snapshot_call_targets) {
@@ -1319,7 +1408,7 @@ private:
                 continue;
             // A direct callee can have a rendered/recovered C prototype without an analyzer-persisted signature.
             auto callee_signature = effective_function_signature(*callee).value_or(core::FunctionSignature{});
-            std::vector<core::contracts::TraceTestSnapshotAbiType> callee_parameter_types;
+            std::vector<snapshot_facts::SnapshotAbiTypeFacts> callee_parameter_types;
             const auto* pdb_member_target = callee_signature.source == "pdb" && callee_signature.this_call
                                                 ? pdb_snapshot_target_for(callee_rva)
                                                 : nullptr;
@@ -1357,20 +1446,20 @@ private:
                     }
                 }
                 const auto entry_parameters =
-                    ttd_analysis::infer_windows_x64_entry_register_parameters(callee_instructions);
+                    runtime_snapshot_abi::infer_windows_x64_entry_register_parameters(callee_instructions);
                 for (std::size_t ordinal = 0U; ordinal < entry_parameters.size(); ++ordinal) {
                     if (!entry_parameters[ordinal])
                         break;
                     const auto evidence = *entry_parameters[ordinal];
                     if (evidence.value_size == 0U || evidence.value_size > sizeof(std::uint64_t))
                         break;
-                    const auto location = ttd_analysis::locate_windows_x64_argument(
+                    const auto location = runtime_snapshot_abi::locate_windows_x64_argument(
                         ordinal, evidence.floating_point, evidence.value_size,
-                        ttd_analysis::WindowsX64ArgumentBoundary::pre_call);
+                        runtime_snapshot_abi::WindowsX64ArgumentBoundary::pre_call);
                     if (!location || (location->kind !=
-                                          ttd_analysis::WindowsX64ArgumentLocationKind::integer_register &&
+                                          runtime_snapshot_abi::WindowsX64ArgumentLocationKind::integer_register &&
                                       location->kind !=
-                                          ttd_analysis::WindowsX64ArgumentLocationKind::floating_point_register))
+                                          runtime_snapshot_abi::WindowsX64ArgumentLocationKind::floating_point_register))
                         break;
                     const auto type_id = "undefined" + std::to_string(evidence.value_size);
                     callee_signature.parameters.push_back(core::FunctionParameter{
@@ -1380,7 +1469,7 @@ private:
                                                           evidence.value_size}},
                         .ordinal = static_cast<std::uint32_t>(ordinal),
                     });
-                    callee_parameter_types.push_back(core::contracts::TraceTestSnapshotAbiType{
+                    callee_parameter_types.push_back(snapshot_facts::SnapshotAbiTypeFacts{
                         .kind = evidence.floating_point ? core::DataTypeKind::floating_point
                                                         : core::DataTypeKind::unknown,
                         .size = evidence.value_size,
@@ -1395,12 +1484,45 @@ private:
                                                 ? pdb_member_target->return_type
                                                 : type_for(callee_signature.return_type.value());
             included_callees.insert(callee_rva);
-            call_targets.push_back(core::contracts::TraceTestSnapshotCallTarget{
+            call_targets.push_back(snapshot_facts::SnapshotCallTargetFacts{
                 .identity = {module, callee_rva},
                 .signature = std::move(callee_signature),
                 .parameter_types = std::move(callee_parameter_types),
                 .return_type = callee_return_type,
             });
+        }
+        const auto accepts_function_pointer = [](const auto& parameter) {
+            return parameter.kind == core::DataTypeKind::pointer &&
+                   parameter.pointee_kind == core::DataTypeKind::function_definition;
+        };
+        const bool root_accepts_callback = std::ranges::any_of(parameter_types, accepts_function_pointer);
+        const bool direct_callee_accepts_callback = std::ranges::any_of(call_targets, [](const auto& candidate) {
+            return std::ranges::any_of(candidate.parameter_types, [](const auto& parameter) {
+                return parameter.kind == core::DataTypeKind::pointer &&
+                       parameter.pointee_kind == core::DataTypeKind::function_definition;
+            });
+        });
+        if (root_accepts_callback || direct_callee_accepts_callback) {
+            telemetry::Span callback_abi_span{"rpc.trace_test_snapshot.pdb_callback_targets",
+                                              telemetry::current_operation_id(), telemetry::SpanKind::internal, "rpc"};
+            // A callback can enter the target through an indirect call, so retain bounded PDB ABI candidates even
+            // when no statically decoded direct destination identifies them.
+            if (!pdb_snapshot_call_targets) {
+                pdb_snapshot_call_targets = snapshot_pdb_call_targets(
+                    binary, module, query_state_.preferred_image_base, std::nullopt, nullptr, true);
+            }
+            std::size_t appended_callback_target_count{};
+            for (const auto& candidate : *pdb_snapshot_call_targets) {
+                if (included_callees.insert(candidate.identity.relative_entry).second) {
+                    call_targets.push_back(candidate);
+                    ++appended_callback_target_count;
+                }
+            }
+            callback_abi_span.attribute("recode.trace_test_snapshot.pdb_candidate_count",
+                                        static_cast<std::int64_t>(pdb_snapshot_call_targets->size()));
+            callback_abi_span.attribute("recode.trace_test_snapshot.callback_target_count",
+                                        static_cast<std::int64_t>(appended_callback_target_count));
+            callback_abi_span.result(pdb_snapshot_call_targets->empty() ? "no_candidates" : "loaded");
         }
         // PE imports have no analyzed function entry; include only APIs with an exact replay-side ABI adapter.
         for (auto imported_target : snapshot_kernel_api_import_call_targets(binary, query_state_.preferred_image_base)) {
@@ -1477,9 +1599,9 @@ private:
                         auto member_signature = source_signature;
                         member_signature.this_call = true;
                         member_signature.calling_convention = core::CallingConvention{"__thiscall", {}};
-                        std::vector<core::contracts::TraceTestSnapshotAbiType> member_parameter_types;
+                        std::vector<snapshot_facts::SnapshotAbiTypeFacts> member_parameter_types;
                         member_parameter_types.reserve(member_signature.parameters.size() + 1U);
-                        member_parameter_types.push_back(core::contracts::TraceTestSnapshotAbiType{
+                        member_parameter_types.push_back(snapshot_facts::SnapshotAbiTypeFacts{
                             .kind = core::DataTypeKind::pointer,
                             .size = 8U,
                             .pointee_kind = core::DataTypeKind::structure,
@@ -1503,7 +1625,7 @@ private:
                             member_parameter_types.push_back(type_for(parameter.type.value()));
                         }
                         included_callees.insert(candidate_rva);
-                        call_targets.push_back(core::contracts::TraceTestSnapshotCallTarget{
+                        call_targets.push_back(snapshot_facts::SnapshotCallTargetFacts{
                             .identity = {module, candidate_rva},
                             .signature = std::move(member_signature),
                             .parameter_types = std::move(member_parameter_types),
@@ -1526,20 +1648,20 @@ private:
                     if (candidate_instructions.empty())
                         continue;
                     const auto entry_parameters =
-                        ttd_analysis::infer_windows_x64_entry_register_parameters(candidate_instructions);
+                        runtime_snapshot_abi::infer_windows_x64_entry_register_parameters(candidate_instructions);
                     core::FunctionSignature inferred_signature;
                     inferred_signature.calling_convention = core::CallingConvention{"__thiscall", {}};
                     inferred_signature.this_call = true;
                     inferred_signature.return_type = core::DataTypeId{"undefined8"};
                     inferred_signature.return_storage = {core::StorageLocation{"register", 0U, 8U}};
-                    std::vector<core::contracts::TraceTestSnapshotAbiType> inferred_parameter_types;
+                    std::vector<snapshot_facts::SnapshotAbiTypeFacts> inferred_parameter_types;
                     inferred_signature.parameters.push_back(core::FunctionParameter{
                         .name = "this",
                         .type = core::DataTypeId{"undefined8"},
                         .storage = {core::StorageLocation{"register", 8U, 8U}},
                         .ordinal = 0U,
                     });
-                    inferred_parameter_types.push_back(core::contracts::TraceTestSnapshotAbiType{
+                    inferred_parameter_types.push_back(snapshot_facts::SnapshotAbiTypeFacts{
                         .kind = core::DataTypeKind::pointer,
                         .size = 8U,
                         .pointee_kind = core::DataTypeKind::structure,
@@ -1553,12 +1675,12 @@ private:
                         const auto evidence = *entry_parameters[ordinal];
                         if (evidence.value_size == 0U || evidence.value_size > sizeof(std::uint64_t))
                             break;
-                        const auto location = ttd_analysis::locate_windows_x64_argument(
+                        const auto location = runtime_snapshot_abi::locate_windows_x64_argument(
                             ordinal, evidence.floating_point, evidence.value_size,
-                            ttd_analysis::WindowsX64ArgumentBoundary::pre_call);
+                            runtime_snapshot_abi::WindowsX64ArgumentBoundary::pre_call);
                         if (!location ||
-                            (location->kind != ttd_analysis::WindowsX64ArgumentLocationKind::integer_register &&
-                             location->kind != ttd_analysis::WindowsX64ArgumentLocationKind::floating_point_register))
+                            (location->kind != runtime_snapshot_abi::WindowsX64ArgumentLocationKind::integer_register &&
+                             location->kind != runtime_snapshot_abi::WindowsX64ArgumentLocationKind::floating_point_register))
                             break;
                         const auto type_id = "undefined" + std::to_string(evidence.value_size);
                         inferred_signature.parameters.push_back(core::FunctionParameter{
@@ -1568,18 +1690,18 @@ private:
                                                               evidence.value_size}},
                             .ordinal = static_cast<std::uint32_t>(inferred_signature.parameters.size()),
                         });
-                        inferred_parameter_types.push_back(core::contracts::TraceTestSnapshotAbiType{
+                        inferred_parameter_types.push_back(snapshot_facts::SnapshotAbiTypeFacts{
                             .kind = evidence.floating_point ? core::DataTypeKind::floating_point
                                                             : core::DataTypeKind::unknown,
                             .size = evidence.value_size,
                         });
                     }
                     included_callees.insert(candidate_rva);
-                    call_targets.push_back(core::contracts::TraceTestSnapshotCallTarget{
+                    call_targets.push_back(snapshot_facts::SnapshotCallTargetFacts{
                         .identity = {module, candidate_rva},
                         .signature = std::move(inferred_signature),
                         .parameter_types = std::move(inferred_parameter_types),
-                        .return_type = core::contracts::TraceTestSnapshotAbiType{
+                        .return_type = snapshot_facts::SnapshotAbiTypeFacts{
                             .kind = core::DataTypeKind::unknown,
                             .size = 8U,
                         },
@@ -1593,11 +1715,11 @@ private:
                 if (candidate.signature->source == "pdb" && candidate.signature->this_call &&
                     !pdb_member_target)
                     continue;
-                std::vector<core::contracts::TraceTestSnapshotAbiType> candidate_parameter_types;
+                std::vector<snapshot_facts::SnapshotAbiTypeFacts> candidate_parameter_types;
                 auto candidate_signature = *candidate.signature;
                 if (pdb_member_target != nullptr) {
-                    // Use the TTD-only PDB projection for member receivers; canonical signatures remain richer for
-                    // reports, but their named forward declarations do not carry a proven object extent.
+                    // Use the bounded snapshot PDB projection for member receivers; canonical signatures remain
+                    // richer for reports, but their named forward declarations do not carry a proven object extent.
                     candidate_signature = pdb_member_target->signature;
                     candidate_parameter_types = pdb_member_target->parameter_types;
                 } else {
@@ -1606,7 +1728,7 @@ private:
                         candidate_parameter_types.push_back(type_for(parameter.type.value()));
                 }
                 included_callees.insert(candidate_rva);
-                call_targets.push_back(core::contracts::TraceTestSnapshotCallTarget{
+                call_targets.push_back(snapshot_facts::SnapshotCallTargetFacts{
                     .identity = {module, candidate_rva},
                     .signature = std::move(candidate_signature),
                     .parameter_types = std::move(candidate_parameter_types),
@@ -1616,19 +1738,16 @@ private:
                 });
             }
         }
-        return core::contracts::TraceTestSnapshotTarget{
+        return snapshot_facts::SnapshotTargetFacts{
             .function = std::move(snapshot_function),
             .identity =
                 core::SnapshotFunctionIdentity{module, function.key.entry.offset - query_state_.preferred_image_base},
             .architecture = snapshot_architecture,
             .pointer_width = pointer_width,
-            .byte_order = core::SnapshotByteOrder::little_endian,
             .calling_convention = snapshot_calling_convention,
-            .prototype_fingerprint = prototype,
             .parameter_types = std::move(parameter_types),
             .return_type = return_type,
             .call_targets = std::move(call_targets),
-            .instructions = std::move(instructions),
             .snapshot_directory = std::move(snapshot_directory)};
     }
 
@@ -2078,6 +2197,12 @@ private:
             const auto header_relative = GeneratedSourceRepository::function_source_relative_path(function, ".h");
             const auto source_path =
                 std::filesystem::path{project_state_.descriptor.rootPath} / "recode" / canonical_relative;
+            const auto header_path =
+                std::filesystem::path{project_state_.descriptor.rootPath} / "recode" / header_relative;
+            // Large projects intentionally defer whole-tree generation, but this RPC needs the selected function's
+            // canonical source immediately; materialize only that function through the existing interactive path.
+            if (!std::filesystem::is_regular_file(source_path) || !std::filesystem::is_regular_file(header_path))
+                static_cast<void>(refresh_source_entity(object({{"entityId", function_id}})));
             failure_stage = "canonical_source_open";
             std::ifstream source_file{source_path, std::ios::binary};
             if (!source_file)
@@ -2195,18 +2320,518 @@ private:
         }
     }
 
-    /// Creates one or a bulk set of isolated snapshots from the selected project trace.
-    /// @param method RPC operation selecting one function, a selected function batch, or every existing test project.
-    /// @param params Validated trace path, singular or batch function identities, and optional invocation bound.
-    /// @return Aggregate counts and stable per-function diagnostics for the extraction operation.
-    /// @throws RpcError When project state, trace scope, test projects, or ordered replay is invalid.
-    [[nodiscard]] JsonValue trace_test_snapshot_rpc(std::string_view method, const JsonValue& params) {
+    /// Converts one typed ABI row into the width and pointer facts required by High-Pcode schema inference.
+    /// @param type Stable project type identity attached to the function signature.
+    /// @param abi Width, signedness, and immediate pointee facts recovered from project or PDB metadata.
+    /// @param pointer_bytes Target pointer width used only when legacy ABI metadata omits a pointer width.
+    /// @return Snapshot facts used for positional ABI bindings and pointer-reachable capture windows.
+    [[nodiscard]] static test_snapshots::SnapshotSchemaValueFacts
+    snapshot_schema_facts(std::string type, const snapshot_facts::SnapshotAbiTypeFacts& abi,
+                          std::uint8_t pointer_bytes) {
+        const bool pointer = abi.kind == core::DataTypeKind::pointer;
+        const bool code_pointer = pointer && abi.pointee_kind == core::DataTypeKind::function_definition;
+        const auto width = pointer && abi.size == 0U ? pointer_bytes : abi.size;
+        return test_snapshots::SnapshotSchemaValueFacts{
+            .type_id = type.empty() ? "unknown." + std::to_string(abi.size) : std::move(type),
+            .width = width,
+            .pointer = pointer && !code_pointer,
+            .floating_point = abi.kind == core::DataTypeKind::floating_point,
+            .pointee_is_array = abi.pointee_kind == core::DataTypeKind::array,
+            .pointee_element_width = pointer && !code_pointer ? std::max(1U, abi.pointee_size) : 0U,
+            .pointee_read = true,
+            .pointee_write = true,
+            .address_or_bytes = abi.kind == core::DataTypeKind::unknown && width == pointer_bytes,
+            .code_pointer = code_pointer};
+    }
+
+    /// Builds the target and callee schema context from analyzed ABI facts plus one completed decompiler graph.
+    /// @param target Existing generated-test target that supplies stable identity, ABI, and known callees.
+    /// @param query Immutable project view used to validate data and image facts.
+    /// @param operation_id Current RPC operation identity propagated into snapshot telemetry.
+    /// @return Complete context required by `HighPcodeSnapshotService::prepare`.
+    /// @errors Returns invalid_argument for incomplete ABI metadata and unsupported for non-x64 target images.
+    [[nodiscard]] core::Result<test_snapshots::HighPcodeSnapshotContext>
+    high_pcode_snapshot_context(const snapshot_facts::SnapshotTargetFacts& target,
+                                const std::shared_ptr<const core::contracts::IProjectQuery>& query,
+                                core::OperationId operation_id) const {
+        const auto signature = target.function.signature;
+        if (!signature)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Snapshot target has no resolved function signature."));
+        if (target.pointer_width != 64U || target.architecture != "x86:LE:64:default")
+            return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
+                                                     "High-Pcode snapshots currently require Windows x64 functions."));
+        if (signature->parameters.size() != target.parameter_types.size())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_mismatch,
+                                                     "Snapshot ABI parameter metadata no longer matches the function prototype."));
+
+        test_snapshots::HighPcodeSnapshotContext context;
+        context.module = target.identity.module;
+        context.image_base = query_state_.preferred_image_base;
+        context.image_size = 0U;
+        context.recording.operation_id = std::move(operation_id);
+        context.recording.target_key = target.function.key.entity.value();
+        context.recording.target = core::SnapshotAddressSelector{target.identity.module, {},
+                                                                  target.identity.relative_entry};
+        context.recording.abi = core::SnapshotAbiSchema{
+            target.architecture,
+            static_cast<std::uint8_t>(target.pointer_width / 8U),
+            core::debugger::ByteOrder::little,
+            signature->calling_convention.name.empty() || signature->calling_convention.name == "unknown"
+                ? "windows-x64"
+                : signature->calling_convention.name,
+            "rsp"};
+        context.recording.concurrency = core::SnapshotConcurrency::unchecked_shared;
+        context.recording.limits.default_array_elements = 20U;
+        context.recording.limits.maximum_memory_bytes = 1024U * 1024U;
+        context.recording.limits.maximum_objects = 256U;
+        context.recording.limits.maximum_calls = 4096U;
+        context.recording.limits.maximum_path_steps = 64U;
+        context.parameters.reserve(signature->parameters.size());
+        for (std::size_t index = 0U; index < signature->parameters.size(); ++index) {
+            const auto facts = snapshot_schema_facts(signature->parameters[index].type.value(),
+                                                     target.parameter_types[index], context.recording.abi.pointer_bytes);
+            if (facts.width == 0U || facts.width > 64U || facts.type_id.empty())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
+                                                         "Snapshot target parameter has an unsupported ABI width or type."));
+            context.parameters.push_back(facts);
+        }
+        const auto return_facts = snapshot_schema_facts(signature->return_type.value(), target.return_type,
+                                                        context.recording.abi.pointer_bytes);
+        if (target.return_type.kind != core::DataTypeKind::void_type && target.return_type.size != 0U) {
+            if (return_facts.width > 64U || return_facts.type_id.empty())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
+                                                         "Snapshot target return value has an unsupported ABI width or type."));
+            context.result = return_facts;
+        }
+
+        const auto binary = std::filesystem::path{project_state_.descriptor.binaryPath};
+        const auto image = pe::PeLoader::load_file(binary);
+        if (image && image->optional_header().image_base == context.image_base)
+            context.image_size = image->optional_header().size_of_image;
+        if (context.image_size == 0U) {
+            // The PE image size is preferred, but a valid analyzed memory map still bounds same-image global routes
+            // when the binary file is no longer available beside the project.
+            std::uint64_t image_end = context.image_base;
+            for (const auto& region : query->memory_regions())
+                if (region.range.start.space == target.function.key.entry.space &&
+                    region.range.start.offset >= context.image_base)
+                    image_end = std::max(image_end, region.range.end.offset);
+            if (image_end > context.image_base)
+                context.image_size = image_end - context.image_base;
+        }
+
+        std::set<std::uint64_t> seen_callee_addresses;
+        for (const auto& candidate : target.call_targets) {
+            if (candidate.identity.relative_entry > std::numeric_limits<std::uint64_t>::max() - context.image_base ||
+                candidate.parameter_types.size() != candidate.signature.parameters.size())
+                continue;
+            const auto target_address = context.image_base + candidate.identity.relative_entry;
+            if (!seen_callee_addresses.insert(target_address).second)
+                continue;
+            const bool imported = !candidate.external_module.empty() && !candidate.external_symbol.empty();
+            const std::string identity_module = imported ? candidate.external_module : candidate.identity.module;
+            if (identity_module.empty())
+                continue;
+            core::SnapshotAddressSelector identity;
+            if (imported) {
+                identity.module = identity_module;
+                identity.symbol = identity_module + "!" + candidate.external_symbol;
+            } else {
+                identity.module = identity_module;
+                identity.relative_address = candidate.identity.relative_entry;
+            }
+            std::vector<test_snapshots::SnapshotSchemaValueFacts> parameters;
+            parameters.reserve(candidate.signature.parameters.size());
+            bool supported = true;
+            for (std::size_t index = 0U; index < candidate.signature.parameters.size(); ++index) {
+                auto facts = snapshot_schema_facts(candidate.signature.parameters[index].type.value(),
+                                                   candidate.parameter_types[index],
+                                                   context.recording.abi.pointer_bytes);
+                if (facts.width == 0U || facts.width > 64U || facts.type_id.empty()) {
+                    supported = false;
+                    break;
+                }
+                parameters.push_back(std::move(facts));
+            }
+            if (!supported)
+                continue;
+            std::optional<test_snapshots::SnapshotSchemaValueFacts> result;
+            if (candidate.return_type.kind != core::DataTypeKind::void_type && candidate.return_type.size != 0U) {
+                auto facts = snapshot_schema_facts(candidate.signature.return_type.value(), candidate.return_type,
+                                                   context.recording.abi.pointer_bytes);
+                if (facts.width == 0U || facts.width > 64U)
+                    continue;
+                result = std::move(facts);
+            }
+            context.callees.push_back(test_snapshots::HighPcodeSnapshotCallee{
+                target_address,
+                "callee." + std::to_string(candidate.identity.relative_entry),
+                std::move(identity),
+                std::move(parameters),
+                std::move(result)});
+        }
+        return context;
+    }
+
+    /// Attaches completed High-Pcode graphs for known same-image callees that occur in the selected function body.
+    /// @param context Mutable target schema context whose known callees will receive graph provenance when available.
+    /// @param target Selected function metadata used to resolve the analyzed address space.
+    /// @param decompilation Selected function graph used to restrict work to actual direct CALL targets.
+    /// @param query Immutable project view used to resolve a callee entry to its current function identity.
+    /// @return Number of callees whose complete graphs were attached; unresolved callees retain ABI-only schemas.
+    /// @sideeffects Queues interactive decompilation work and records bounded telemetry for fallback cases.
+    [[nodiscard]] std::size_t attach_snapshot_callee_decompilations(
+        test_snapshots::HighPcodeSnapshotContext& context, const snapshot_facts::SnapshotTargetFacts& target,
+        const core::Decompilation& decompilation,
+        const std::shared_ptr<const core::contracts::IProjectQuery>& query) const {
+        telemetry::Span span{"rpc.trace_test_snapshot.callee_decompilation", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "rpc"};
+        std::unordered_set<std::uint64_t> direct_targets;
+        for (const auto& operation : decompilation.pcode_provenance) {
+            if (operation.opcode_value != std::to_underlying(core::PcodeOpcode::call) &&
+                operation.opcode_value != std::to_underlying(core::PcodeOpcode::call_ind))
+                continue;
+            if (operation.call_target_address) {
+                direct_targets.insert(*operation.call_target_address);
+            } else if (!operation.input_varnodes.empty()) {
+                const auto target_value = std::ranges::find(decompilation.varnode_provenance,
+                                                            operation.input_varnodes.front(),
+                                                            &core::DecompilationVarnodeProvenance::create_index);
+                if (target_value != decompilation.varnode_provenance.end() && target_value->space == "const")
+                    direct_targets.insert(target_value->offset);
+            }
+        }
+        std::size_t attached{};
+        for (auto& callee : context.callees) {
+            if (!direct_targets.contains(callee.pcode_target_address) ||
+                callee.identity.module != context.module || callee.pcode_target_address == target.function.key.entry.offset)
+                continue;
+            const core::Address entry{target.function.key.entry.space, callee.pcode_target_address};
+            const auto function = query->function_at(entry);
+            if (!function || function->key == target.function.key)
+                continue;
+            auto task = project_state_.facade->decompile(function->key, core::contracts::WorkPriority::interactive,
+                                                         false);
+            if (!task.valid()) {
+                telemetry::log(telemetry::Severity::warning, "rpc",
+                               "Snapshot callee graph could not be queued; retaining its ABI-only schema",
+                               std::array{telemetry::Field{"recode.snapshot.callee_rva",
+                                                           static_cast<std::int64_t>(callee.identity.relative_address.value_or(0U))},
+                                          telemetry::Field{"recode.snapshot.failure_stage",
+                                                           std::string{"decompile_queue"}}});
+                continue;
+            }
+            auto graph = task.get();
+            if (!graph || graph->status != core::DecompilationStatus::complete || graph->pcode_provenance.empty()) {
+                telemetry::log(telemetry::Severity::warning, "rpc",
+                               "Snapshot callee graph is unavailable; retaining its ABI-only schema",
+                               std::array{telemetry::Field{"recode.snapshot.callee_rva",
+                                                           static_cast<std::int64_t>(callee.identity.relative_address.value_or(0U))},
+                                          telemetry::Field{"recode.snapshot.failure_stage",
+                                                           std::string{"decompile_incomplete"}}});
+                continue;
+            }
+            callee.decompilation = std::make_shared<const core::Decompilation>(std::move(*graph));
+            ++attached;
+        }
+        span.attribute("recode.test_snapshot.callee_decompiled_count", static_cast<std::int64_t>(attached));
+        span.result(attached == 0U ? "abi_only" : "graphs_attached");
+        return attached;
+    }
+
+    /// Prepares automatic capture routes from the function's completed High-Pcode graph.
+    /// @param target Generated-test target supplying function, ABI, and known callee identities.
+    /// @param query Immutable project view used while preparing data and callee schemas.
+    /// @return Fully typed recording request ready for the debugger-independent snapshot service.
+    /// @errors Returns queue, decompilation, schema-generation, or unsupported-target diagnostics.
+    [[nodiscard]] core::Result<core::SnapshotRecordingRequest>
+    prepare_high_pcode_snapshot_request(const snapshot_facts::SnapshotTargetFacts& target,
+                                        const std::shared_ptr<const core::contracts::IProjectQuery>& query) const {
+        auto decompile_task = project_state_.facade->decompile(
+            target.function.key, core::contracts::WorkPriority::interactive, false);
+        if (!decompile_task.valid())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::queue_full,
+                "Decompiler could not queue the selected snapshot target."));
+        auto decompiled = decompile_task.get();
+        if (!decompiled)
+            return std::unexpected(decompiled.error());
+
+        test_snapshots::HighPcodeSnapshotService snapshot_service;
+        auto context = high_pcode_snapshot_context(target, query, telemetry::current_operation_id());
+        if (!context)
+            return std::unexpected(context.error());
+        static_cast<void>(attach_snapshot_callee_decompilations(*context, target, *decompiled, query));
+        return snapshot_service.prepare(*decompiled, std::move(*context));
+    }
+
+    /// Reads and validates one user-selected schema file inside the target's own schema directory.
+    /// @param target Generated-test target whose identity and ABI constrain the custom schema.
+    /// @param filename Direct-child `.json` filename selected through the VS Code schema menu.
+    /// @return Parsed request with the current RPC operation ID attached.
+    /// @errors Returns invalid_argument for unsafe paths, malformed schemas, or target/ABI mismatches; I/O errors are
+    /// returned when the selected file cannot be read safely.
+    [[nodiscard]] core::Result<core::SnapshotRecordingRequest>
+    read_custom_snapshot_schema(const snapshot_facts::SnapshotTargetFacts& target,
+                                std::string_view filename) const {
+        if (filename.empty() || filename.size() > 255U || filename == "." || filename == ".." ||
+            filename.find_first_of("/\\:") != std::string_view::npos || !filename.ends_with(".json"))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Custom snapshot schema must be a direct-child JSON filename.",
+                "Choose a schema from this function's build/tests/snapshots/schemas folder."));
+
+        const auto schema_directory = target.snapshot_directory / "schemas";
+        const auto schema_path = schema_directory / std::filesystem::path{filename};
+        std::error_code error;
+        const auto directory_status = std::filesystem::symlink_status(schema_directory, error);
+        if (error || std::filesystem::is_symlink(directory_status) ||
+            !std::filesystem::is_directory(directory_status))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "The selected function's snapshot schema directory is unavailable or unsafe.",
+                "Create a regular build/tests/snapshots/schemas directory and retry."));
+        const auto file_status = std::filesystem::symlink_status(schema_path, error);
+        if (error || std::filesystem::is_symlink(file_status) || !std::filesystem::is_regular_file(file_status))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "The selected custom snapshot schema is not a regular file.",
+                "Select an existing JSON schema directly inside build/tests/snapshots/schemas."));
+        const auto canonical_directory = std::filesystem::canonical(schema_directory, error);
+        if (error)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
+                                                     "Unable to resolve the custom snapshot schema directory."));
+        const auto canonical_file = std::filesystem::canonical(schema_path, error);
+        if (error || canonical_file.parent_path() != canonical_directory)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "The selected custom snapshot schema resolves outside its schema directory."));
+        const auto size = std::filesystem::file_size(canonical_file, error);
+        if (error || size > 4U * 1024U * 1024U)
+            return std::unexpected(core::Error::make(
+                error ? core::DiagnosticCode::io_failure : core::DiagnosticCode::invalid_argument,
+                "The selected custom snapshot schema is unreadable or exceeds the 4 MiB limit."));
+        std::ifstream input{canonical_file, std::ios::binary};
+        if (!input.is_open())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
+                                                     "Unable to open the selected custom snapshot schema."));
+        const std::string contents{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+        if (input.bad())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
+                                                     "Unable to read the complete custom snapshot schema."));
+
+        auto parsed = test_snapshots::parse_snapshot_recording_schema(contents);
+        if (!parsed)
+            return std::unexpected(parsed.error());
+        const auto same_module = std::ranges::equal(
+            parsed->target.module, target.identity.module, [](char left, char right) {
+                return std::tolower(static_cast<unsigned char>(left)) ==
+                       std::tolower(static_cast<unsigned char>(right));
+            });
+        if (parsed->target_key != target.function.key.entity.value() || !same_module ||
+            !parsed->target.symbol.empty() || parsed->target.relative_address != target.identity.relative_entry ||
+            parsed->abi.architecture != target.architecture ||
+            parsed->abi.pointer_bytes != target.pointer_width / 8U ||
+            parsed->abi.byte_order != core::debugger::ByteOrder::little ||
+            parsed->abi.calling_convention != target.calling_convention ||
+            parsed->abi.stack_pointer_register != "rsp")
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_mismatch,
+                "The selected snapshot schema targets a different function or ABI.",
+                "Use a schema generated for this function, or update its target identity and Windows x64 ABI fields."));
+        parsed->operation_id = telemetry::current_operation_id();
+        return std::move(*parsed);
+    }
+
+    /// Writes a snapshot and a relative link to its generated or user-selected schema. Generated schemas use a stable
+    /// content address beneath `schemas/`, so repeat recordings reuse the same exact document.
+    /// @param directory Canonical generated function snapshot directory validated by the target builder.
+    /// @param operation_id Current operation identity used to avoid clobbering prior snapshots.
+    /// @param ordinal One-based invocation order within this target and trace operation.
+    /// @param request Prepared request whose routes explain the snapshot's memory/global identities.
+    /// @param snapshot Validated portable invocation timeline returned by the recorder.
+    /// @param custom_schema_filename Existing user schema selected from the target's `schemas` directory, if any.
+    /// @return Relative snapshot filename suitable for the frontend response.
+    /// @errors Returns serialization or I/O failure; a failed second commit removes the first artifact.
+    [[nodiscard]] static core::Result<std::filesystem::path>
+    write_schema_snapshot(const std::filesystem::path& directory, std::string_view operation_id,
+                          std::uint64_t ordinal, const core::SnapshotRecordingRequest& request,
+                          const core::SchemaFunctionSnapshot& snapshot,
+                          std::optional<std::string_view> custom_schema_filename = std::nullopt) {
+        std::string safe_operation;
+        safe_operation.reserve(std::min<std::size_t>(operation_id.size(), 64U));
+        for (const unsigned char character : operation_id) {
+            if (safe_operation.size() == 64U)
+                break;
+            safe_operation.push_back(std::isalnum(character) || character == '_' || character == '-'
+                                         ? static_cast<char>(character)
+                                         : '_');
+        }
+        if (safe_operation.empty())
+            safe_operation = "snapshot";
+        auto filename = std::filesystem::path{
+            std::format("snapshot-{}-{:06}.json", safe_operation, ordinal)};
+        auto destination = directory / filename;
+        const auto schema_directory = directory / "schemas";
+        std::error_code error;
+        std::filesystem::create_directories(schema_directory, error);
+        if (error)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
+                                                     "Unable to create the snapshot schema directory."));
+        const auto schema_directory_status = std::filesystem::symlink_status(schema_directory, error);
+        if (error || std::filesystem::is_symlink(schema_directory_status) ||
+            !std::filesystem::is_directory(schema_directory_status))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "The snapshot schema directory must be a regular directory."));
+
+        std::optional<std::string> serialized_schema;
+        std::filesystem::path schema_filename;
+        if (custom_schema_filename) {
+            if (custom_schema_filename->empty() || custom_schema_filename->size() > 255U ||
+                custom_schema_filename->find_first_of("/\\:") != std::string_view::npos ||
+                !custom_schema_filename->ends_with(".json"))
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Custom snapshot schema reference is not a safe JSON filename."));
+            schema_filename = std::filesystem::path{*custom_schema_filename};
+        } else {
+            const auto encoded_schema = test_snapshots::serialize_snapshot_recording_schema(request);
+            if (!encoded_schema)
+                return std::unexpected(encoded_schema.error());
+            serialized_schema = *encoded_schema;
+            // Addressing by canonical content makes identical automatic analyses reuse one immutable file.
+            std::uint64_t schema_hash = 14695981039346656037ULL;
+            for (const unsigned char byte : *serialized_schema) {
+                schema_hash ^= byte;
+                schema_hash *= 1099511628211ULL;
+            }
+            schema_filename = std::filesystem::path{
+                std::format("recording-schema-{:016x}.schema.json", schema_hash)};
+        }
+        const auto schema_destination = schema_directory / schema_filename;
+        auto schema_temporary = schema_destination;
+        schema_temporary += ".tmp";
+        const auto schema_reference = (std::filesystem::path{"schemas"} / schema_filename).generic_string();
+        const auto serialized_snapshot = test_snapshots::serialize_schema_function_snapshot(
+            snapshot, schema_reference);
+        if (!serialized_snapshot)
+            return std::unexpected(serialized_snapshot.error());
+
+        bool snapshot_exists = std::filesystem::exists(destination, error);
+        if (error)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
+                                                     "Unable to check whether the snapshot artifact already exists."));
+        if (snapshot_exists) {
+            // Some direct in-process callers reuse the surrounding operation ID across tests. Keep the natural
+            // operation/ordinal name when unique, then add a process-unique suffix without deleting prior records.
+            static std::atomic_uint64_t collision_sequence{};
+            for (std::uint32_t attempt = 0U; snapshot_exists && attempt < 1024U; ++attempt) {
+                const auto suffix = collision_sequence.fetch_add(1U, std::memory_order_relaxed) + 1U;
+                filename = std::filesystem::path{
+                    std::format("snapshot-{}-{:06}-{:08}.json", safe_operation, ordinal, suffix)};
+                destination = directory / filename;
+                error.clear();
+                snapshot_exists = std::filesystem::exists(destination, error);
+                if (error)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::io_failure,
+                        "Unable to check a collision-safe snapshot artifact name."));
+            }
+            if (snapshot_exists)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "Could not allocate a unique snapshot filename after repeated operation ID collisions."));
+        }
+        const bool schema_exists = std::filesystem::exists(schema_destination, error);
+        if (error)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
+                                                     "Unable to check whether the schema artifact already exists."));
+        if (custom_schema_filename && !schema_exists)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "The selected custom snapshot schema disappeared before commit."));
+        if (schema_exists) {
+            const auto schema_status = std::filesystem::symlink_status(schema_destination, error);
+            if (error || std::filesystem::is_symlink(schema_status) ||
+                !std::filesystem::is_regular_file(schema_status))
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "The snapshot schema artifact must be a regular file."));
+        }
+        if (schema_exists && serialized_schema) {
+            std::ifstream existing_schema{schema_destination, std::ios::binary};
+            const std::string existing_contents{std::istreambuf_iterator<char>{existing_schema},
+                                                std::istreambuf_iterator<char>{}};
+            if (!existing_schema.good() && !existing_schema.eof())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
+                                                         "Unable to read the existing snapshot schema artifact."));
+            if (existing_contents != *serialized_schema)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                         "A snapshot schema artifact with a different body already exists."));
+        }
+
+        // Build both complete temporary files before publishing either name so readers never discover partial JSON.
+        auto temporary = destination;
+        temporary += ".tmp";
+        const auto write_temporary = [](const std::filesystem::path& path,
+                                        std::string_view contents) -> core::Result<void> {
+            std::ofstream output{path, std::ios::binary | std::ios::trunc};
+            if (!output.is_open())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
+                                                         "Unable to create a temporary snapshot artifact file."));
+            output.write(contents.data(), static_cast<std::streamsize>(contents.size()));
+            output.flush();
+            if (!output.good()) {
+                output.close();
+                std::error_code cleanup_error;
+                std::filesystem::remove(path, cleanup_error);
+                return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
+                                                         "Unable to write a complete snapshot artifact file."));
+            }
+            return {};
+        };
+        if (!schema_exists && serialized_schema) {
+            const auto schema_written = write_temporary(schema_temporary, *serialized_schema);
+            if (!schema_written)
+                return std::unexpected(schema_written.error());
+        }
+        const auto snapshot_written = write_temporary(temporary, *serialized_snapshot);
+        if (!snapshot_written) {
+            if (!schema_exists)
+                std::filesystem::remove(schema_temporary, error);
+            return std::unexpected(snapshot_written.error());
+        }
+
+        if (!schema_exists && serialized_schema) {
+            std::filesystem::rename(schema_temporary, schema_destination, error);
+            if (error) {
+                std::filesystem::remove(temporary, error);
+                std::filesystem::remove(schema_temporary, error);
+                return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
+                                                         "Unable to commit the complete snapshot schema artifact."));
+            }
+        }
+        std::filesystem::rename(temporary, destination, error);
+        if (error) {
+            std::filesystem::remove(temporary, error);
+            return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
+                                                     "Unable to commit the complete snapshot record artifact."));
+        }
+        return filename;
+    }
+
+    /// Creates snapshots by decompiling each selected function, preparing its High-Pcode schemas, and recording through
+    /// a Windows TTD replay session.
+    /// @param method RPC operation selecting one function or every function with an existing generated test project.
+    /// @param params Project-owned trace path, optional function identity, and bounded invocation limit.
+    /// @return Aggregate counts and stable per-function outcomes consumed by the existing frontend command.
+    /// @throws RpcError When the project, trace, test project, or request parameters are invalid.
+    [[nodiscard]] JsonValue schema_trace_test_snapshot_rpc(std::string_view method, const JsonValue& params) {
         if (method != "traceTestSnapshot/create" && method != "traceTestSnapshot/createAll")
             throw RpcError{-32601, "Unknown function snapshot method: " + std::string(method)};
         if (!project_state_.facade)
             throw RpcError{-32001, "No project is open."};
         telemetry::Span span{"rpc.trace_test_snapshot", telemetry::current_operation_id(), telemetry::SpanKind::server,
                              "rpc"};
+        const auto started = std::chrono::steady_clock::now();
         const auto trace = validated_snapshot_trace(required_string(params, "tracePath"));
         std::uint64_t invocation_limit{};
         if (const auto* limit = params.find("limit"); limit != nullptr) {
@@ -2215,12 +2840,23 @@ private:
                 throw RpcError{-32602, "Snapshot invocation limit must be an integer from 0 through 100000."};
             invocation_limit = static_cast<std::uint64_t>(limit->integer());
         }
+        std::optional<std::string> custom_schema_file;
+        if (const auto* schema_file = params.find("schemaFile"); schema_file != nullptr) {
+            if (method != "traceTestSnapshot/create" || params.find("functionIds") != nullptr ||
+                !schema_file->is_string())
+                throw RpcError{-32602, "schemaFile requires one functionId on traceTestSnapshot/create."};
+            custom_schema_file = schema_file->string();
+            if (custom_schema_file->empty() || custom_schema_file->size() > 255U ||
+                custom_schema_file->find_first_of("/\\:") != std::string::npos ||
+                !custom_schema_file->ends_with(".json"))
+                throw RpcError{-32602,
+                               "schemaFile must be a direct-child JSON filename in the selected function's schemas folder."};
+        }
+        span.attribute("recode.trace_test_snapshot.schema_mode", custom_schema_file ? "custom" : "high_pcode");
         const auto query = project_state_.facade->query();
         std::vector<const core::FunctionSnapshot*> functions;
         if (method == "traceTestSnapshot/create") {
             if (const auto* function_ids = params.find("functionIds"); function_ids != nullptr) {
-                // A selected batch shares one trace replay, but every requested function must resolve to a test project
-                // so callers cannot mistake a silently omitted function for a completed snapshot target.
                 if (!function_ids->is_array() || function_ids->array().empty() || params.find("functionId") != nullptr)
                     throw RpcError{-32602,
                                    "Snapshot create requires either one functionId or a non-empty functionIds array."};
@@ -2241,189 +2877,195 @@ private:
                 functions.push_back(std::addressof(function));
         }
 
-        core::contracts::TraceTestSnapshotRequest request;
-        request.trace_path = trace;
-        request.invocation_limit_per_target = invocation_limit;
-        request.targets.reserve(functions.size());
-        for (const auto* function : functions) {
-            auto target = trace_test_snapshot_target(*function, query, false);
-            if (!target && method == "traceTestSnapshot/create" && params.find("functionIds") != nullptr)
-                throw RpcError{-32602,
-                               "Create the generated test project for every selected function before batch snapshot creation."};
-            if (!target)
-                continue;
-            request.targets.push_back(std::move(*target));
-        }
-        if (request.targets.empty()) {
-            if (method == "traceTestSnapshot/create")
-                throw RpcError{-32602, "Create tests for this editable function before generating snapshots."};
-            span.attribute("recode.trace_test_snapshot.target_count", std::int64_t{0});
-            span.result("no_test_projects");
-            return object({{"traceFile", path_utf8(trace.filename())},
-                           {"targetsScanned", static_cast<std::int64_t>(functions.size())},
-                           {"targetsWithTests", std::int64_t{0}},
-                           {"targetsProcessed", std::int64_t{0}},
-                           {"targetsCreated", std::int64_t{0}},
-                           {"invocationsScanned", std::int64_t{0}},
-                           {"snapshotsCreated", std::int64_t{0}},
-                           {"invocationsUnsupported", std::int64_t{0}},
-                           {"targetFailures", std::int64_t{0}},
-                           {"targets", JsonValue::Array{}}});
-        }
-        const auto targets_with_tests = request.targets.size();
-
-        core::contracts::OperationContext operation;
-        operation.project = core::ProjectId{project_state_.descriptor.id};
-        operation.read_revision = query->current_revision();
-        operation.operation_id = telemetry::current_operation_id();
-        auto task = trace_test_snapshots_->create_function_test_snapshots(std::move(request), std::move(operation));
-        task.wait();
-        auto extracted = task.get();
-        if (!extracted) {
-            const auto& failure = extracted.error();
-            span.fail("TTD function snapshot extraction failed");
-            telemetry::log(telemetry::Severity::error, "trace_test_snapshot", "TTD function snapshot extraction failed",
-                           std::array{telemetry::Field{"recode.error.category", std::string{"snapshot_extraction"}},
-                                      telemetry::Field{"recode.error.code",
-                                                       std::to_string(static_cast<std::uint16_t>(failure.code))}});
-            if (failure.code == core::DiagnosticCode::invalid_argument)
-                throw RpcError{-32602, failure.message};
-            if (failure.code == core::DiagnosticCode::cancelled)
-                throw RpcError{-32800, failure.message};
-            throw RpcError{-32001, failure.message};
-        }
-
         JsonValue::Array targets;
-        targets.reserve(extracted->targets.size());
-        std::size_t unsupported_target_count{};
-        std::size_t failed_target_count{};
-        const core::SnapshotDiagnostic* first_diagnostic{};
-        // A successful RPC can contain unsupported targets, so summarize target status and its first diagnostic.
-        for (const auto& result : extracted->targets) {
-            if (result.status == core::contracts::TraceTestSnapshotTargetStatus::unsupported)
-                ++unsupported_target_count;
-            else if (result.status == core::contracts::TraceTestSnapshotTargetStatus::failed)
-                ++failed_target_count;
-            if (first_diagnostic == nullptr && !result.diagnostics.empty())
-                first_diagnostic = std::addressof(result.diagnostics.front());
-            const auto function = std::ranges::find_if(query_state_.functions, [&](const auto& candidate) {
-                return candidate.key.entry.offset >= query_state_.preferred_image_base &&
-                       candidate.key.entry.offset - query_state_.preferred_image_base == result.target.relative_entry &&
-                       std::filesystem::path{project_state_.descriptor.binaryPath}.filename().string() ==
-                           result.target.module;
-            });
-            JsonValue::Array diagnostics;
-            diagnostics.reserve(result.diagnostics.size());
-            for (const auto& diagnostic : result.diagnostics)
-                diagnostics.push_back(object({{"code", static_cast<std::int64_t>(diagnostic.code)},
-                                              {"message", diagnostic.message},
-                                              {"remediation", diagnostic.remediation}}));
-            JsonValue::Array snapshot_files;
-            snapshot_files.reserve(result.snapshot_files.size());
-            for (const auto& file : result.snapshot_files)
-                snapshot_files.push_back(path_utf8(file));
-            std::string status;
-            switch (result.status) {
-                case core::contracts::TraceTestSnapshotTargetStatus::created:
-                    status = "created";
-                    break;
-                case core::contracts::TraceTestSnapshotTargetStatus::no_invocations:
-                    status = "no_invocations";
-                    break;
-                case core::contracts::TraceTestSnapshotTargetStatus::unsupported:
-                    status = "unsupported";
-                    break;
-                case core::contracts::TraceTestSnapshotTargetStatus::failed:
-                    status = "failed";
-                    break;
+        std::size_t targets_with_tests{};
+        std::size_t targets_created{};
+        std::size_t invocations_scanned{};
+        std::size_t snapshots_created{};
+        std::size_t invocations_unsupported{};
+        std::size_t target_failures{};
+        const auto maximum_invocations = invocation_limit == 0U ? 100000U : invocation_limit;
+        for (const auto* function : functions) {
+            // Single-target capture owns its output directory and does not require an SDK-generated test adapter; bulk
+            // creation stays scoped to functions whose test output tree was already selected by the caller.
+            auto target = trace_test_snapshot_target(*function, query, method == "traceTestSnapshot/create");
+            if (!target) {
+                if (method == "traceTestSnapshot/create")
+                    throw RpcError{-32602, "Create tests for this editable function before generating snapshots."};
+                continue;
             }
-            targets.push_back(
-                object({{"functionId",
-                         function == query_state_.functions.end() ? std::string{} : function->key.entity.value()},
-                        {"name", function == query_state_.functions.end() ? std::string{} : function->name},
-                        {"module", result.target.module},
-                        {"relativeEntry", std::to_string(result.target.relative_entry)},
-                        {"status", status},
-                        {"invocationsScanned", static_cast<std::int64_t>(result.invocations_scanned)},
-                        {"snapshotsCreated", static_cast<std::int64_t>(result.snapshots_created)},
-                        {"snapshotFiles", std::move(snapshot_files)},
-                        {"diagnostics", std::move(diagnostics)}}));
+            ++targets_with_tests;
+            JsonValue::Array diagnostics;
+            std::vector<std::filesystem::path> snapshot_files;
+            std::size_t target_invocations{};
+            std::size_t target_snapshots{};
+            std::string status{"no_invocations"};
+            const auto append_error = [&](const core::Error& error) {
+                diagnostics.push_back(object({{"code", static_cast<std::int64_t>(error.code)},
+                                              {"message", error.message},
+                                              {"remediation", error.remediation}}));
+            };
+
+            test_snapshots::HighPcodeSnapshotService snapshot_service;
+            // Custom files already contain the complete prepared route graph, so only the automatic choice invokes
+            // decompilation and High-Pcode schema derivation on this recording request.
+            auto prepared = custom_schema_file ? read_custom_snapshot_schema(*target, *custom_schema_file)
+                                               : prepare_high_pcode_snapshot_request(*target, query);
+            if (!prepared) {
+                append_error(prepared.error());
+                status = prepared.error().code == core::DiagnosticCode::unsupported ? "unsupported" : "failed";
+            } else {
+                prepared->operation_id = telemetry::current_operation_id();
+                const auto debugger = win_ttd::create_win_ttd();
+                if (!debugger) {
+                    append_error(debugger.error());
+                    status = "failed";
+                } else {
+                    auto replay = (*debugger)->create_session();
+                    if (!replay) {
+                        append_error(replay.error());
+                        status = "failed";
+                    } else {
+                        auto opened = (*replay)->open_trace(trace);
+                        if (!opened) {
+                            append_error(opened.error());
+                            status = "failed";
+                        } else {
+                            // Resolve the selected analyzed function's RVA through the provider because trace-time
+                            // module bases can differ from the preferred addresses stored in the project model.
+                            const auto runtime_entry = resolve_snapshot_runtime_entry(
+                                **replay, target->identity.module, target->identity.relative_entry);
+                            if (!runtime_entry) {
+                                append_error(runtime_entry.error());
+                                status = "failed";
+                            } else {
+                                const auto& entry = *runtime_entry;
+                                for (std::uint64_t ordinal = 1U; ordinal <= maximum_invocations; ++ordinal) {
+                                    const auto current_ip = (*replay)->instruction_pointer();
+                                    if (!current_ip) {
+                                        append_error(current_ip.error());
+                                        status = "failed";
+                                        break;
+                                    }
+                                    if (*current_ip != entry) {
+                                        const std::array breakpoint{entry};
+                                        const auto stop = (*replay)->continue_to_breakpoint(breakpoint, true);
+                                        if (!stop) {
+                                            append_error(stop.error());
+                                            status = "failed";
+                                            break;
+                                        }
+                                        if (stop->reason == core::replay::StopReason::boundary)
+                                            break;
+                                        if (stop->reason != core::replay::StopReason::watchpoint) {
+                                            append_error(core::Error::make(
+                                                core::DiagnosticCode::resource_mismatch,
+                                                "TTD stopped before the selected function entry."));
+                                            status = "failed";
+                                            break;
+                                        }
+                                    }
+                                    auto active_threads = (*replay)->threads();
+                                    if (!active_threads) {
+                                        append_error(active_threads.error());
+                                        status = "failed";
+                                        break;
+                                    }
+                                    const auto target_thread = std::ranges::find_if(
+                                        *active_threads, [&](const auto& thread) {
+                                            return thread.instruction_pointer == entry;
+                                        });
+                                    if (target_thread == active_threads->end())
+                                        continue;
+                                    auto selected = (*replay)->select_thread(target_thread->id);
+                                    if (!selected) {
+                                        append_error(selected.error());
+                                        status = "failed";
+                                        break;
+                                    }
+                                    ++target_invocations;
+                                    ++invocations_scanned;
+                                    auto captured = snapshot_service.record(**replay, *prepared);
+                                    if (!captured) {
+                                        append_error(captured.error());
+                                        status = captured.error().code == core::DiagnosticCode::unsupported
+                                                     ? "unsupported"
+                                                     : "failed";
+                                        break;
+                                    }
+                                    const auto file = write_schema_snapshot(
+                                        target->snapshot_directory,
+                                        telemetry::current_operation_id().value(), ordinal, *prepared, *captured,
+                                        custom_schema_file ? std::optional<std::string_view>{*custom_schema_file}
+                                                           : std::nullopt);
+                                    if (!file) {
+                                        append_error(file.error());
+                                        status = "failed";
+                                        break;
+                                    }
+                                    snapshot_files.push_back(*file);
+                                    ++target_snapshots;
+                                    ++snapshots_created;
+                                    status = "created";
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (target_snapshots > 0U)
+                ++targets_created;
+            if (status == "failed")
+                ++target_failures;
+            if (status == "unsupported")
+                ++invocations_unsupported;
+            JsonValue::Array snapshot_paths;
+            for (const auto& path : snapshot_files)
+                snapshot_paths.push_back(path_utf8(path));
+            targets.push_back(object({{"functionId", function->key.entity.value()},
+                                      {"name", function->name},
+                                      {"module", target->identity.module},
+                                      {"relativeEntry", std::to_string(target->identity.relative_entry)},
+                                      {"status", status},
+                                      {"invocationsScanned", static_cast<std::int64_t>(target_invocations)},
+                                      {"snapshotsCreated", static_cast<std::int64_t>(target_snapshots)},
+                                      {"snapshotFiles", std::move(snapshot_paths)},
+                                      {"diagnostics", std::move(diagnostics)}}));
         }
-        span.attribute("recode.trace_test_snapshot.target_count",
-                       static_cast<std::int64_t>(extracted->targets_processed));
-        span.attribute("recode.trace_test_snapshot.invocation_count",
-                       static_cast<std::int64_t>(extracted->invocations_scanned));
-        span.attribute("recode.trace_test_snapshot.created_count",
-                       static_cast<std::int64_t>(extracted->snapshots_created));
-        span.attribute("recode.trace_test_snapshot.function_pointer_slots_captured",
-                       static_cast<std::int64_t>(extracted->function_pointer_slots_captured));
+
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - started);
+        span.attribute("recode.trace_test_snapshot.target_count", static_cast<std::int64_t>(targets.size()));
+        span.attribute("recode.trace_test_snapshot.invocation_count", static_cast<std::int64_t>(invocations_scanned));
+        span.attribute("recode.trace_test_snapshot.created_count", static_cast<std::int64_t>(snapshots_created));
         span.attribute("recode.trace_test_snapshot.unsupported_count",
-                       static_cast<std::int64_t>(extracted->invocations_unsupported));
-        span.attribute("recode.trace_test_snapshot.unsupported_target_count",
-                       static_cast<std::int64_t>(unsupported_target_count));
-        span.attribute("recode.trace_test_snapshot.failed_target_count",
-                       static_cast<std::int64_t>(failed_target_count));
-        // Separate extraction outcome from RPC transport success so an empty artifact set is visible in telemetry.
-        const std::string_view result_category = failed_target_count > 0U ? "partial_failure"
-                                                 : unsupported_target_count > 0U
-                                                     ? (extracted->snapshots_created == 0U ? "unsupported" : "partial")
-                                                 : extracted->invocations_scanned == 0U ? "no_invocations"
-                                                 : extracted->snapshots_created == 0U   ? "no_snapshots"
-                                                                                        : "ok";
-        // Stable sentinels preserve a bounded attribute shape when the batch has no diagnostic.
-        const auto diagnostic_code =
-            first_diagnostic == nullptr ? std::int64_t{0} : static_cast<std::int64_t>(first_diagnostic->code);
-        const auto diagnostic_parameter_ordinal = first_diagnostic == nullptr || !first_diagnostic->parameter_ordinal
-                                                      ? std::int64_t{-1}
-                                                      : static_cast<std::int64_t>(*first_diagnostic->parameter_ordinal);
-        const auto diagnostic_parameter_type = first_diagnostic == nullptr || !first_diagnostic->parameter_type_kind
-                                                   ? std::string{"none"}
-                                                   : type_wire_kind(*first_diagnostic->parameter_type_kind);
-        const auto diagnostic_parameter_width = first_diagnostic == nullptr || !first_diagnostic->parameter_width
-                                                    ? std::int64_t{0}
-                                                    : static_cast<std::int64_t>(*first_diagnostic->parameter_width);
-        span.attribute("recode.trace_test_snapshot.result_category", result_category);
-        span.attribute("recode.trace_test_snapshot.first_diagnostic_code", diagnostic_code);
-        span.attribute("recode.trace_test_snapshot.first_diagnostic_parameter_ordinal", diagnostic_parameter_ordinal);
-        span.attribute("recode.trace_test_snapshot.first_diagnostic_parameter_type", diagnostic_parameter_type);
-        span.attribute("recode.trace_test_snapshot.first_diagnostic_parameter_width", diagnostic_parameter_width);
+                       static_cast<std::int64_t>(invocations_unsupported));
+        span.attribute("recode.trace_test_snapshot.failed_target_count", static_cast<std::int64_t>(target_failures));
+        const auto result_category = target_failures > 0U ? "partial_failure"
+                                  : invocations_unsupported > 0U ? "unsupported"
+                                  : invocations_scanned == 0U ? "no_invocations"
+                                  : snapshots_created == 0U ? "no_snapshots"
+                                                            : "ok";
         span.result(result_category);
-        const bool partial_result = unsupported_target_count > 0U || failed_target_count > 0U;
-        telemetry::log(
-            partial_result ? telemetry::Severity::warning : telemetry::Severity::info, "trace_test_snapshot",
-            "TTD function snapshot extraction completed",
-            std::array{telemetry::Field{"recode.trace_test_snapshot.result_category", std::string{result_category}},
-                       telemetry::Field{"recode.trace_test_snapshot.target_count",
-                                        static_cast<std::int64_t>(extracted->targets_processed)},
-                       telemetry::Field{"recode.trace_test_snapshot.created_count",
-                                        static_cast<std::int64_t>(extracted->snapshots_created)},
-                       telemetry::Field{"recode.trace_test_snapshot.function_pointer_slots_captured",
-                                        static_cast<std::int64_t>(extracted->function_pointer_slots_captured)},
-                       telemetry::Field{"recode.trace_test_snapshot.unsupported_count",
-                                        static_cast<std::int64_t>(extracted->invocations_unsupported)},
-                       telemetry::Field{"recode.trace_test_snapshot.unsupported_target_count",
-                                        static_cast<std::int64_t>(unsupported_target_count)},
-                       telemetry::Field{"recode.trace_test_snapshot.failed_target_count",
-                                        static_cast<std::int64_t>(failed_target_count)},
-                       telemetry::Field{"recode.trace_test_snapshot.first_diagnostic_code", diagnostic_code},
-                       telemetry::Field{"recode.trace_test_snapshot.first_diagnostic_parameter_ordinal",
-                                        diagnostic_parameter_ordinal},
-                       telemetry::Field{"recode.trace_test_snapshot.first_diagnostic_parameter_type",
-                                        diagnostic_parameter_type},
-                       telemetry::Field{"recode.trace_test_snapshot.first_diagnostic_parameter_width",
-                                        diagnostic_parameter_width},
-                       telemetry::Field{"recode.trace_test_snapshot.failure_count",
-                                        static_cast<std::int64_t>(extracted->target_failures)}});
+        telemetry::log(target_failures > 0U || invocations_unsupported > 0U ? telemetry::Severity::warning
+                                                                           : telemetry::Severity::info,
+                       "trace_test_snapshot", "High-Pcode TTD snapshot recording completed",
+                       std::array{telemetry::Field{"recode.trace_test_snapshot.result_category",
+                                                   std::string{result_category}},
+                                  telemetry::Field{"recode.trace_test_snapshot.created_count",
+                                                   static_cast<std::int64_t>(snapshots_created)},
+                                  telemetry::Field{"recode.trace_test_snapshot.failed_target_count",
+                                                   static_cast<std::int64_t>(target_failures)}});
         return object({{"traceFile", path_utf8(trace.filename())},
                        {"targetsScanned", static_cast<std::int64_t>(functions.size())},
                        {"targetsWithTests", static_cast<std::int64_t>(targets_with_tests)},
-                       {"targetsProcessed", static_cast<std::int64_t>(extracted->targets_processed)},
-                       {"targetsCreated", static_cast<std::int64_t>(extracted->targets_created)},
-                       {"invocationsScanned", static_cast<std::int64_t>(extracted->invocations_scanned)},
-                       {"snapshotsCreated", static_cast<std::int64_t>(extracted->snapshots_created)},
-                       {"invocationsUnsupported", static_cast<std::int64_t>(extracted->invocations_unsupported)},
-                       {"targetFailures", static_cast<std::int64_t>(extracted->target_failures)},
-                       {"elapsedMs", std::chrono::duration_cast<std::chrono::milliseconds>(extracted->elapsed).count()},
+                       {"targetsProcessed", static_cast<std::int64_t>(targets.size())},
+                       {"targetsCreated", static_cast<std::int64_t>(targets_created)},
+                       {"invocationsScanned", static_cast<std::int64_t>(invocations_scanned)},
+                       {"snapshotsCreated", static_cast<std::int64_t>(snapshots_created)},
+                       {"invocationsUnsupported", static_cast<std::int64_t>(invocations_unsupported)},
+                       {"targetFailures", static_cast<std::int64_t>(target_failures)},
+                       {"elapsedMs", elapsed.count()},
                        {"targets", JsonValue{std::move(targets)}}});
     }
 
@@ -5714,7 +6356,7 @@ private:
         return signature;
     }
 
-    /// Resolves the same analyzed-or-decompiled prototype for metadata and trace snapshot extraction.
+    /// Resolves the same analyzed-or-decompiled prototype for metadata and snapshot schema preparation.
     /// @param function Canonical analyzed function whose ABI is required by a consumer.
     /// @return Stored signature, recovered signature from decompiler C, or no value when neither is available.
     /// @throws Exceptions propagated by the project's decompiler future when source recovery fails unexpectedly.
@@ -6246,8 +6888,6 @@ private:
     TraceRecordingCoordinator trace_recording_;
     /// Process-local read-epoch leases shared across temporary per-request RPC service values.
     std::shared_ptr<HypothesisSnapshotLeaseRegistry> hypothesis_snapshot_leases_;
-    /// Service that owns ordered TTD trace replay for generated function snapshot tests.
-    std::shared_ptr<core::contracts::ITraceTestSnapshotService> trace_test_snapshots_;
     /// Transport callback for best-effort analysis lifecycle updates.
     std::function<void(JsonValue)> analysis_progress_publisher_;
     /// Current project lifecycle and facade state.

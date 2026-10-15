@@ -1,0 +1,173 @@
+{
+  "format": "recode.schema_function_snapshot",
+  "version": 1,
+  "targetKey": "fixture_retarget_and_return",
+  "schemaId": "target.enter",
+  "schemaFingerprint": "49d005a21dc9d43e",
+  "abi": {
+    "architecture": "x86_64",
+    "pointerBytes": 8,
+    "byteOrder": "little",
+    "callingConvention": "windows_x64"
+  },
+  "assurance": {
+    "schemaCoverage": "declared_complete",
+    "concurrency": "isolated"
+  },
+  "arguments": [
+    {
+      "id": "arg.holder",
+      "typeId": "i32**",
+      "value": {
+        "kind": "object_reference",
+        "objectId": "holder",
+        "offset": 0
+      }
+    },
+    {
+      "id": "arg.replacement",
+      "typeId": "i32*",
+      "value": {
+        "kind": "object_reference",
+        "objectId": "replacement",
+        "offset": 0
+      }
+    }
+  ],
+  "layout": {
+    "objects": [
+      {
+        "id": "holder",
+        "byteSize": 8,
+        "alignment": 8,
+        "ownership": "arena"
+      },
+      {
+        "id": "old",
+        "byteSize": 4,
+        "alignment": 4,
+        "ownership": "arena"
+      },
+      {
+        "id": "replacement",
+        "byteSize": 4,
+        "alignment": 4,
+        "ownership": "arena"
+      }
+    ],
+    "aliases": [
+      {
+        "id": "target.enter.holder",
+        "objectId": "holder",
+        "offset": 0
+      },
+      {
+        "id": "target.enter.old",
+        "objectId": "old",
+        "offset": 0
+      },
+      {
+        "id": "target.enter.replacement",
+        "objectId": "replacement",
+        "offset": 0
+      }
+    ],
+    "cells": [
+      {
+        "id": "holder.target",
+        "objectId": "holder",
+        "offset": 0,
+        "elementWidth": 8,
+        "count": 1,
+        "stride": 8,
+        "encoding": "data_pointer",
+        "read": true,
+        "write": true
+      },
+      {
+        "id": "old.value",
+        "objectId": "old",
+        "offset": 0,
+        "elementWidth": 4,
+        "count": 1,
+        "stride": 4,
+        "encoding": "bytes",
+        "read": true,
+        "write": true
+      },
+      {
+        "id": "replacement.value",
+        "objectId": "replacement",
+        "offset": 0,
+        "elementWidth": 4,
+        "count": 1,
+        "stride": 4,
+        "encoding": "bytes",
+        "read": true,
+        "write": false
+      }
+    ],
+    "targetCells": [
+      "holder.target",
+      "old.value",
+      "replacement.value"
+    ]
+  },
+  "base": [
+    {
+      "cellId": "holder.target",
+      "references": [
+        {
+          "kind": "object_reference",
+          "objectId": "old",
+          "offset": 0
+        }
+      ]
+    },
+    {
+      "cellId": "old.value",
+      "hex": "01000000"
+    },
+    {
+      "cellId": "replacement.value",
+      "hex": "09000000"
+    }
+  ],
+  "calls": [],
+  "postCalls": [],
+  "finalDelta": {
+    "byteChanges": [
+      {
+        "cellId": "old.value",
+        "offset": 0,
+        "hex": "02000000"
+      }
+    ],
+    "referenceChanges": [
+      {
+        "cellId": "holder.target",
+        "index": 0,
+        "value": {
+          "kind": "object_reference",
+          "objectId": "replacement",
+          "offset": 0
+        }
+      }
+    ]
+  },
+  "leave": {
+    "bindings": [
+      {
+        "id": "result",
+        "typeId": "i32",
+        "value": {
+          "kind": "bytes",
+          "hex": "09000000"
+        }
+      }
+    ],
+    "values": [],
+    "writeCells": []
+  },
+  "completion": "normal_return"
+}

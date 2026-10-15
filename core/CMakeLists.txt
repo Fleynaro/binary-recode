@@ -44,11 +44,14 @@ set(RECODE_CORE_MODULES
     domain/function_id.cppm
     domain/decompilation.cppm
     domain/debugger.cppm
+    domain/debugger_execution.cppm
     domain/runtime_library.cppm
     domain/replay.cppm
     domain/trace_recording.cppm
     domain/trace_analysis.cppm
-    domain/function_test_snapshot.cppm
+    domain/snapshot_identity.cppm
+    domain/test_snapshot_schema.cppm
+    domain/schema_function_snapshot.cppm
     contracts/contracts.cppm
     contracts/operation.cppm
     contracts/bsim.cppm
@@ -66,11 +69,12 @@ set(RECODE_CORE_MODULES
     contracts/projection.cppm
     contracts/event_bus.cppm
     contracts/resource_manager.cppm
+    contracts/debugger_execution.cppm
     contracts/debugger.cppm
     contracts/runtime_library_loader.cppm
     contracts/trace_recorder.cppm
     contracts/trace_analysis.cppm
-    contracts/trace_test_snapshot.cppm
+    contracts/test_snapshot_recorder.cppm
     events/events.cppm
     events/event.cppm
     events/project_events.cppm

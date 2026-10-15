@@ -287,6 +287,10 @@ struct DecompilationPcodeOperationProvenance {
     std::vector<DecompilationPhiInputProvenance> phi_inputs;
     /// Native LOAD/STORE selector space; absent means the selector was unavailable or not a memory operation.
     std::optional<std::string> memory_space;
+    /// Resolved direct or analyzed indirect callee code space, when native call specifications identify it.
+    std::optional<std::string> call_target_space;
+    /// Resolved absolute callee address used to match the call against portable ABI metadata.
+    std::optional<std::uint64_t> call_target_address;
 };
 
 /// Stores the structured and textual artifacts of one decompiler task.

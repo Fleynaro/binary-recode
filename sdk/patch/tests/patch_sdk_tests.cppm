@@ -40,6 +40,20 @@ struct SnapshotOutput {
     std::int32_t value{};
 };
 
+/// Describes the comparator callback shape used by the direct-function-pointer snapshot fixture.
+using SnapshotCompareFunction = std::int32_t (*)(const std::int32_t*, const std::int32_t*);
+
+/// Sorts a two-element array by dispatching its recorded comparator callback through the runtime trampoline.
+/// @param values Arena-backed pair whose unsorted entry bytes and sorted final bytes are checked independently.
+/// @param compare Callback pointer materialized from a stable module-relative identity in the snapshot.
+/// @return Decimal encoding of the sorted pair, providing a second check beyond the output memory range.
+std::int32_t snapshot_direct_callback_sort_sdk_function(std::int32_t* values, SnapshotCompareFunction compare) {
+    // Swap only when the callback reports descending order so the fixture observes both callback dispatch and sorting.
+    if (compare(values, values + 1) > 0)
+        std::swap(values[0], values[1]);
+    return values[0] * 100 + values[1];
+}
+
 /// Describes one root object whose scalar is reached through a pointer field.
 /// The snapshot fixture uses it to verify nested pointer fixups before entry bytes are materialized.
 struct SnapshotNestedState {
@@ -96,6 +110,54 @@ inline constexpr std::uint64_t snapshot_target_rva = 0x12345U;
 inline constexpr std::uint64_t snapshot_mock_rva = 0xabcU;
 /// Identifies the mocked global used by the fixture function.
 inline constexpr std::uint64_t snapshot_global_rva = 0xdefU;
+
+/// Updates an injected array, dispatches its recorded scalar mock, and returns a result derived from both.
+/// @param values Two-element arena-backed input whose first value is updated before the call.
+/// @param delta Increment applied to the first array element before the mock observes it.
+/// @return Updated first element plus the value returned by the recorded mock.
+std::int32_t snapshot_portable_full_sdk_function(std::int32_t* values, std::int32_t delta) {
+    values[0] += delta;
+    const auto mock = function_reference<std::int32_t (*)(std::int32_t)>(TargetAddress::main_executable(snapshot_mock_rva));
+    return values[0] + mock(values[0]);
+}
+
+/// Calls a named Windows import so the portable snapshot test verifies IAT-based external mock replay.
+/// @param values Two-element arena-backed input whose first value is updated before the imported call.
+/// @param delta Increment applied to the first array element before the mock observes it.
+/// @return Updated first element plus the recorded GetTickCount result.
+std::int32_t snapshot_portable_external_import_sdk_function(std::int32_t* values, std::int32_t delta) {
+    values[0] += delta;
+    return values[0] + static_cast<std::int32_t>(GetTickCount());
+}
+
+/// Alters only a mocked call argument while preserving the target's recorded final outputs.
+/// @param values Two-element arena-backed input mutated exactly as in the portable fixture.
+/// @param delta Increment applied to the first element before the mock call.
+/// @return The same final result as the recorded target because the mock result is replayed by call order.
+std::int32_t snapshot_portable_mismatched_call_sdk_function(std::int32_t* values, std::int32_t delta) {
+    values[0] += delta;
+    const auto mock = function_reference<std::int32_t (*)(std::int32_t)>(TargetAddress::main_executable(snapshot_mock_rva));
+    return values[0] + mock(values[0] + 1);
+}
+
+/// Changes the target's final array state so non-strict replay still has a concrete end-of-function failure.
+/// @param values Two-element arena-backed input whose first value is deliberately over-incremented.
+/// @param delta Requested increment, increased by one to violate the leave snapshot.
+/// @return A value that may match the scalar oracle; final memory must still reject the invocation.
+std::int32_t snapshot_portable_bad_output_sdk_function(std::int32_t* values, std::int32_t delta) {
+    values[0] += delta + 1;
+    const auto mock = function_reference<std::int32_t (*)(std::int32_t)>(TargetAddress::main_executable(snapshot_mock_rva));
+    return values[0] + mock(values[0]);
+}
+
+/// Forwards a materialized callback through a mocked direct callee so stable callback identity can be verified.
+/// @param compare Callback pointer supplied by the snapshot and compared at the direct mock boundary.
+/// @return No value; the test observes only the callback identity accepted by the recorded call contract.
+void snapshot_forward_callback_sdk_function(SnapshotCompareFunction compare) {
+    const auto mock = function_reference<void (*)(SnapshotCompareFunction)>(
+        TargetAddress::main_executable(snapshot_mock_rva));
+    mock(compare);
+}
 
 /// Adds six captured positional inputs so the SDK materializes values from both register and stack ABI positions.
 /// @param first First positional integer input, supplied in RCX.
@@ -534,6 +596,260 @@ private:
 
     /// Temporary invocation file owned until the fixture is destroyed.
     std::filesystem::path path_;
+};
+
+/// Owns one schema-driven snapshot plus its linked recording-schema sidecar for SDK replay tests.
+class PortableSnapshotFixtureFile final {
+public:
+    /// Writes a complete array-and-mock scenario, optionally expressing its callee as a named Windows import.
+    /// @param external_import True to route GetTickCount through the SDK's external import mock path.
+    PortableSnapshotFixtureFile(bool external_import = false)
+        : directory_(std::filesystem::temp_directory_path() /
+                     ("recode-portable-snapshot-" + std::to_string(next_id()))),
+          snapshot_path_(directory_ / "portable.json"), schema_path_(directory_ / "schemas" / "recording-schema.json") {
+        using Json = nlohmann::ordered_json;
+        std::filesystem::create_directories(schema_path_.parent_path());
+        const auto module = test_executable_module_name();
+        Json schema{
+            {"format", "recode.snapshot_recording_schema"},
+            {"version", 1U},
+            {"target", Json{{"key", "sdk-portable-target"},
+                             {"identity", Json{{"module", module}, {"relativeAddress", snapshot_target_rva}}},
+                             {"enterSchemaId", "target.enter"},
+                             {"leaveSchemaId", "target.leave"}}},
+            {"abi", Json{{"architecture", "x86:LE:64:default"},
+                         {"pointerBytes", 8U},
+                         {"byteOrder", "little"},
+                         {"callingConvention", "windows-x64"},
+                         {"stackPointerRegister", "rsp"}}},
+            {"limits", Json{{"defaultArrayElements", 20U},
+                             {"maximumMemoryBytes", 1048576U},
+                             {"maximumObjects", 256U},
+                             {"maximumCalls", 4096U},
+                             {"maximumPathSteps", 64U}}},
+            {"schemas",
+             Json::array({
+                 Json{{"id", "target.enter"},
+                      {"fingerprint", "sdk-target-enter"},
+                      {"phase", "target_enter"},
+                      {"objects", Json::array({Json{{"id", "data"},
+                                                    {"base", Json{{"root", Json{{"kind", "register"}, {"register", "rcx"}}},
+                                                                  {"steps", Json::array()}}},
+                                                    {"extent", Json{{"kind", "fixed"}, {"bytes", 8U}}},
+                                                    {"alignment", 4U},
+                                                    {"onNull", "absent"}}})},
+                      {"bindings", Json::array({
+                                       Json{{"id", "target.arg.0"},
+                                            {"role", "argument"},
+                                            {"typeId", "int32*"},
+                                            {"width", 8U},
+                                            {"encoding", "address_or_bytes"},
+                                            {"location", Json{{"kind", "register"},
+                                                               {"register", "rcx"},
+                                                               {"registerByteOffset", 0U}}},
+                                            {"argumentIndex", 0U}},
+                                       Json{{"id", "target.arg.1"},
+                                            {"role", "argument"},
+                                            {"typeId", "int32"},
+                                            {"width", 4U},
+                                            {"encoding", "bytes"},
+                                            {"location", Json{{"kind", "register"},
+                                                               {"register", "rdx"},
+                                                               {"registerByteOffset", 0U}}},
+                                            {"argumentIndex", 1U}}})},
+                      {"cells", Json::array({Json{{"id", "data.values"},
+                                                   {"objectId", "data"},
+                                                   {"offset", 0U},
+                                                   {"elementWidth", 4U},
+                                                   {"stride", 4U},
+                                                   {"repeat", Json{{"kind", "fixed"}, {"count", 2U}}},
+                                                   {"encoding", "bytes"},
+                                                   {"read", true},
+                                                   {"write", true}}})}},
+                 Json{{"id", "target.leave"},
+                      {"fingerprint", "sdk-target-leave"},
+                      {"phase", "target_leave"},
+                      {"objects", Json::array({Json{{"id", "data"},
+                                                    {"base", Json{{"root", Json{{"kind", "bound_object"},
+                                                                                   {"schemaId", "target.enter"},
+                                                                                   {"objectId", "data"}}},
+                                                                  {"steps", Json::array()}}},
+                                                    {"extent", Json{{"kind", "fixed"}, {"bytes", 8U}}},
+                                                    {"alignment", 4U},
+                                                    {"onNull", "absent"}}})},
+                      {"bindings", Json::array({Json{{"id", "target.result"},
+                                                       {"role", "result"},
+                                                       {"typeId", "int32"},
+                                                       {"width", 4U},
+                                                       {"encoding", "bytes"},
+                                                       {"location", Json{{"kind", "register"},
+                                                                          {"register", "rax"},
+                                                                          {"registerByteOffset", 0U}}}}})},
+                      {"cells", Json::array({Json{{"id", "data.values"},
+                                                   {"objectId", "data"},
+                                                   {"offset", 0U},
+                                                   {"elementWidth", 4U},
+                                                   {"stride", 4U},
+                                                   {"repeat", Json{{"kind", "fixed"}, {"count", 2U}}},
+                                                   {"encoding", "bytes"},
+                                                   {"read", false},
+                                                   {"write", true}}})}},
+                 Json{{"id", "callee.mock.enter"},
+                      {"fingerprint", "sdk-mock-enter"},
+                      {"phase", "before_call"},
+                      {"objects", Json::array()},
+                      {"bindings", Json::array({Json{{"id", "callee.mock.arg.0"},
+                                                       {"role", "argument"},
+                                                       {"typeId", "int32"},
+                                                       {"width", 4U},
+                                                       {"encoding", "bytes"},
+                                                       {"location", Json{{"kind", "register"},
+                                                                          {"register", "rcx"},
+                                                                          {"registerByteOffset", 0U}}},
+                                                       {"argumentIndex", 0U}}})},
+                      {"cells", Json::array()}},
+                 Json{{"id", "callee.mock.leave"},
+                      {"fingerprint", "sdk-mock-leave"},
+                      {"phase", "after_call"},
+                      {"objects", Json::array()},
+                      {"bindings", Json::array({Json{{"id", "callee.mock.result"},
+                                                       {"role", "result"},
+                                                       {"typeId", "int32"},
+                                                       {"width", 4U},
+                                                       {"encoding", "bytes"},
+                                                       {"location", Json{{"kind", "register"},
+                                                                          {"register", "rax"},
+                                                                          {"registerByteOffset", 0U}}}}})},
+                      {"cells", Json::array()}}})},
+            {"callSites", Json::array({Json{{"id", "call.mock"},
+                                             {"instruction", Json{{"module", module}, {"relativeAddress", 0x12350U}}},
+                                             {"continuation", Json{{"module", module}, {"relativeAddress", 0x12355U}}},
+                                             {"calleeKey", "callee.mock"},
+                                             {"mode", "mock"}}})},
+            {"callees", Json::array({Json{{"key", "callee.mock"},
+                                            {"identity", Json{{"module", module}, {"relativeAddress", snapshot_mock_rva}}},
+                                            {"enterSchemaId", "callee.mock.enter"},
+                                            {"leaveSchemaId", "callee.mock.leave"}}})},
+            {"returnSites", Json::array({Json{{"module", module}, {"relativeAddress", 0x12360U}}})}};
+        Json snapshot{
+            {"format", "recode.schema_function_snapshot"},
+            {"version", 1U},
+            {"targetKey", "sdk-portable-target"},
+            {"schemaId", "target.enter"},
+            {"schemaFingerprint", "sdk-target-enter"},
+            {"abi", Json{{"architecture", "x86:LE:64:default"},
+                         {"pointerBytes", 8U},
+                         {"byteOrder", "little"},
+                         {"callingConvention", "windows-x64"}}},
+            {"assurance", Json{{"schemaCoverage", "declared_complete"}, {"concurrency", "unchecked_shared"}}},
+            {"arguments", Json::array({Json{{"id", "target.arg.0"},
+                                             {"typeId", "int32*"},
+                                             {"value", Json{{"kind", "bytes"}, {"hex", "0100000000000000"}}}},
+                                        Json{{"id", "target.arg.1"},
+                                             {"typeId", "int32"},
+                                             {"value", Json{{"kind", "bytes"}, {"hex", "03000000"}}}}})},
+            {"layout", Json{{"objects", Json::array({Json{{"id", "data"},
+                                                            {"byteSize", 8U},
+                                                            {"alignment", 4U},
+                                                            {"ownership", "arena"}}})},
+                             {"aliases", Json::array({Json{{"id", "target.enter.data"},
+                                                            {"objectId", "data"},
+                                                            {"offset", 0U}},
+                                                       Json{{"id", "target.leave.data"},
+                                                            {"objectId", "data"},
+                                                            {"offset", 0U}}})},
+                             {"cells", Json::array({Json{{"id", "data.values"},
+                                                         {"objectId", "data"},
+                                                         {"offset", 0U},
+                                                         {"elementWidth", 4U},
+                                                         {"count", 2U},
+                                                         {"stride", 4U},
+                                                         {"encoding", "bytes"},
+                                                         {"read", true},
+                                                         {"write", true}}})},
+                             {"targetCells", Json::array({"data.values"})}}},
+            {"base", Json::array({Json{{"cellId", "data.values"}, {"hex", "070000000b000000"}}})},
+            {"calls", Json::array({Json{{"ordinal", 0U},
+                                         {"siteKey", "call.mock"},
+                                         {"calleeKey", "callee.mock"},
+                                         {"callerDelta", Json{{"byteChanges", Json::array({Json{{"cellId", "data.values"},
+                                                                                                  {"offset", 0U},
+                                                                                                  {"hex", "0a000000"}}})},
+                                                               {"referenceChanges", Json::array()}}},
+                                         {"calleeEnter", Json{{"bindings", Json::array({Json{{"id", "callee.mock.arg.0"},
+                                                                                                {"typeId", "int32"},
+                                                                                                {"value", Json{{"kind", "bytes"}, {"hex", "0a000000"}}}}})},
+                                                               {"values", Json::array()},
+                                                               {"writeCells", Json::array()}}},
+                                         {"calleeLeave", Json{{"bindings", Json::array({Json{{"id", "callee.mock.result"},
+                                                                                                {"typeId", "int32"},
+                                                                                                {"value", Json{{"kind", "bytes"}, {"hex", "07000000"}}}}})},
+                                                               {"values", Json::array()},
+                                                               {"writeCells", Json::array()}}},
+                                         {"effect", Json{{"byteChanges", Json::array({Json{{"cellId", "data.values"},
+                                                                                              {"offset", 4U},
+                                                                                              {"hex", "2a000000"}}})},
+                                                          {"referenceChanges", Json::array()}}}}})},
+            {"postCalls", Json::array()},
+            {"finalDelta", Json{{"byteChanges", Json::array({Json{{"cellId", "data.values"},
+                                                                    {"offset", 0U},
+                                                                    {"hex", "0a000000"}},
+                                                               Json{{"cellId", "data.values"},
+                                                                    {"offset", 4U},
+                                                                    {"hex", "2a000000"}}})},
+                                 {"referenceChanges", Json::array()}}},
+            {"leave", Json{{"bindings", Json::array({Json{{"id", "target.result"},
+                                                            {"typeId", "int32"},
+                                                            {"value", Json{{"kind", "bytes"}, {"hex", "11000000"}}}}})},
+                            {"values", Json::array({Json{{"cellId", "data.values"}, {"hex", "0a0000002a000000"}}})},
+                            {"writeCells", Json::array({"data.values"})}}},
+            {"completion", "normal_return"},
+            {"schemaPath", "schemas/recording-schema.json"}};
+        if (external_import) {
+            schema["callees"][0]["identity"] = Json{{"module", "KERNEL32.dll"}, {"symbol", "KERNEL32.dll!GetTickCount"}};
+            schema["schemas"][2]["bindings"] = Json::array();
+            snapshot["calls"][0]["calleeEnter"]["bindings"] = Json::array();
+        }
+        write_json(schema_path_, schema);
+        write_json(snapshot_path_, snapshot);
+    }
+
+    /// Removes only the unique temporary directory owned by this fixture.
+    ~PortableSnapshotFixtureFile() {
+        std::error_code error;
+        std::filesystem::remove_all(directory_, error);
+    }
+
+    /// Returns the portable invocation path used by SnapshotTestRuntime.
+    /// @return Snapshot JSON path with a relative recording-schema sidecar.
+    [[nodiscard]] const std::filesystem::path& path() const noexcept {
+        return snapshot_path_;
+    }
+
+private:
+    /// Writes one ordered JSON value and reports fixture setup failures directly to the owning test.
+    /// @param path Destination file inside this fixture's private temporary directory.
+    /// @param value JSON document to serialize with stable indentation.
+    static void write_json(const std::filesystem::path& path, const nlohmann::ordered_json& value) {
+        std::ofstream output{path, std::ios::binary};
+        output << value.dump(2) << '\n';
+        if (!output)
+            throw std::runtime_error{"Unable to write portable SDK snapshot fixture."};
+    }
+
+    /// Generates one process-local unique suffix for parallel fixture ownership.
+    /// @return Monotonically increasing fixture number.
+    [[nodiscard]] static std::uint64_t next_id() noexcept {
+        static std::atomic_uint64_t value{};
+        return value.fetch_add(1U, std::memory_order_relaxed);
+    }
+
+    /// Temporary directory removed by this fixture's destructor.
+    std::filesystem::path directory_;
+    /// Portable invocation file passed to the SDK runtime.
+    std::filesystem::path snapshot_path_;
+    /// Recording schema file referenced by snapshot_path_.
+    std::filesystem::path schema_path_;
 };
 
 /// Owns a no-memory schema-v1 invocation whose ABI values are IEEE binary64 scalars.
@@ -1560,6 +1876,111 @@ TEST(PatchSdkSnapshotRuntimeTests, ReplaysPcodeProvenIntegerAddressThroughArena)
     EXPECT_NO_THROW(runtime->run(&snapshot_opaque_integer_pointer_sdk_function));
 }
 
+/// Replays an analyzed callback argument through an identity-checked trampoline while preserving array boundaries.
+TEST(PatchSdkSnapshotRuntimeTests, ReplaysDirectFunctionPointerArgumentAndSortedArray) {
+    SnapshotFixtureFile fixture;
+    rewrite_snapshot_fixture(fixture.path(), [](nlohmann::ordered_json& document) {
+        using Json = nlohmann::ordered_json;
+        const auto module = test_executable_module_name();
+        const Json argument_root{{"kind", "function_argument"}, {"argumentIndex", 0U},  {"module", ""},
+                                 {"relativeAddress", 0U},       {"threadLocalKey", ""}, {"callOrdinal", 0U},
+                                 {"callArgumentIndex", 0U}};
+        const Json array_pointer{{"kind", "object_pointer"},
+                                 {"typeFingerprint", "type.int4*"},
+                                 {"bytes", Json::array()},
+                                 {"object", Json{{"objectId", 1U}, {"offset", 0U}}},
+                                 {"functionTarget", nullptr}};
+        const Json callback_pointer{{"kind", "function_pointer"},
+                                   {"typeFingerprint", "snapshot.compare*"},
+                                   {"bytes", Json::array()},
+                                   {"object", nullptr},
+                                   {"functionTarget", Json{{"module", module}, {"relativeEntry", snapshot_mock_rva}}}};
+        const auto object_pointer = [](std::uint64_t offset) {
+            return Json{{"kind", "object_pointer"},
+                        {"typeFingerprint", "type.int4*"},
+                        {"bytes", Json::array()},
+                        {"object", Json{{"objectId", 1U}, {"offset", offset}}},
+                        {"functionTarget", nullptr}};
+        };
+        const Json path{{"root", argument_root}, {"steps", Json::array()}, {"byteOffset", 0U}};
+        const Json comparator{{"module", module}, {"relativeEntry", snapshot_mock_rva}};
+
+        document["arguments"] = Json::array({array_pointer, callback_pointer});
+        document["objects"] = Json::array({Json{{"objectId", 1U},
+                                               {"byteSize", 8U},
+                                               {"alignment", 4U},
+                                               {"aliases", Json::array({Json{{"root", argument_root},
+                                                                              {"steps", Json::array()},
+                                                                              {"byteOffset", 0U}}})}}});
+        document["pointerEdges"] = Json::array();
+        document["expectedPointerEdges"] = Json::array();
+        document["functionPointers"] = Json::array();
+        document["inputs"] = Json::array({Json{{"path", path}, {"bytes", {9U, 0U, 0U, 0U, 3U, 0U, 0U, 0U}}}});
+        document["mockCalls"] = Json::array({Json{{"callee", comparator},
+                                                  {"callOrdinal", 0U},
+                                                  {"calleeOccurrence", 0U},
+                                                  {"diagnosticCallsiteAddress", nullptr},
+                                                  {"arguments", Json::array({object_pointer(0U), object_pointer(4U)})},
+                                                  {"argumentVerification", {true, true}},
+                                                  {"verifyArguments", true},
+                                                  {"result", Json{{"kind", "scalar"},
+                                                                   {"typeFingerprint", "type.int4"},
+                                                                   {"bytes", {1U, 0U, 0U, 0U}},
+                                                                   {"object", nullptr}}},
+                                                  {"completion", "normal_return"},
+                                                  {"exceptionType", ""},
+                                                  {"effects", Json::array()}}});
+        document["expectedOutputs"] = Json::array({Json{{"path", path},
+                                                        {"bytes", {3U, 0U, 0U, 0U, 9U, 0U, 0U, 0U}}}});
+        document["expectedReturn"] = Json{{"kind", "scalar"},
+                                          {"typeFingerprint", "type.int4"},
+                                          {"bytes", {53U, 1U, 0U, 0U}},
+                                          {"object", nullptr}};
+    });
+
+    auto runtime = SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "prototype-v1");
+    EXPECT_EQ(runtime->run(&snapshot_direct_callback_sort_sdk_function), 309);
+}
+
+/// Verifies a callback passed through a direct mock boundary by its stable module-relative identity.
+TEST(PatchSdkSnapshotRuntimeTests, VerifiesFunctionPointerArgumentAtDirectMockBoundary) {
+    SnapshotFixtureFile fixture;
+    rewrite_snapshot_fixture(fixture.path(), [](nlohmann::ordered_json& document) {
+        using Json = nlohmann::ordered_json;
+        const auto module = test_executable_module_name();
+        const Json callback_target{{"module", module}, {"relativeEntry", snapshot_mock_rva + 1U}};
+        const Json callback_value{{"kind", "function_pointer"},
+                                  {"typeFingerprint", "snapshot.compare*"},
+                                  {"bytes", Json::array()},
+                                  {"object", nullptr},
+                                  {"functionTarget", callback_target}};
+        const Json mock_call{{"callee", Json{{"module", module}, {"relativeEntry", snapshot_mock_rva}}},
+                             {"callOrdinal", 0U},
+                             {"calleeOccurrence", 0U},
+                             {"diagnosticCallsiteAddress", nullptr},
+                             {"arguments", Json::array({callback_value})},
+                             {"argumentVerification", {true}},
+                             {"verifyArguments", true},
+                             {"result", nullptr},
+                             {"completion", "normal_return"},
+                             {"exceptionType", ""},
+                             {"effects", Json::array()}};
+
+        document["arguments"] = Json::array({callback_value});
+        document["objects"] = Json::array();
+        document["pointerEdges"] = Json::array();
+        document["expectedPointerEdges"] = Json::array();
+        document["functionPointers"] = Json::array();
+        document["inputs"] = Json::array();
+        document["mockCalls"] = Json::array({mock_call});
+        document["expectedOutputs"] = Json::array();
+        document["expectedReturn"] = nullptr;
+    });
+
+    auto runtime = SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "prototype-v1");
+    EXPECT_NO_THROW(runtime->run(&snapshot_forward_callback_sdk_function));
+}
+
 /// Verifies exact floating-point argument reconstruction and return comparison in the generated SDK runner.
 TEST(PatchSdkSnapshotRuntimeTests, ReconstructsAndComparesFloatingPointValues) {
     FloatingPointSnapshotFixtureFile fixture;
@@ -1617,6 +2038,46 @@ TEST(PatchSdkSnapshotRuntimeTests, IncorrectMemoryOutputFailsWithoutOracleRepair
         EXPECT_NE(std::string_view{error.what()}.find("normalized memory path"), std::string_view::npos);
     }
     EXPECT_EQ(last_bad_snapshot_output, 48);
+}
+
+/// Verifies a portable sidecar is loaded, pointer arguments are rebased, base bytes are injected, and mock effects run.
+TEST(PatchSdkSnapshotRuntimeTests, PortableSnapshotInjectsArrayAndAppliesMockEffect) {
+    PortableSnapshotFixtureFile fixture;
+    auto runtime = SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "portable-prototype",
+                                             SnapshotValidationMode::strict);
+
+    EXPECT_EQ(runtime->run(&snapshot_portable_full_sdk_function), 17);
+}
+
+/// Verifies strict mode rejects a changed mock argument while the default non-strict mode still checks final results.
+TEST(PatchSdkSnapshotRuntimeTests, PortableSnapshotStrictnessIsSelectableAndDefaultsToNonStrict) {
+    PortableSnapshotFixtureFile fixture;
+    auto default_runtime = SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "portable-prototype");
+    auto strict_runtime = SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "portable-prototype",
+                                                   SnapshotValidationMode::strict);
+
+    EXPECT_EQ(default_runtime->run(&snapshot_portable_mismatched_call_sdk_function), 17);
+    EXPECT_THROW((static_cast<void>(strict_runtime->run(&snapshot_portable_mismatched_call_sdk_function))),
+                 std::runtime_error);
+}
+
+/// Verifies a KERNEL32 named import is replaced by the ordered mock and its original IAT slot is restored afterward.
+TEST(PatchSdkSnapshotRuntimeTests, PortableSnapshotDispatchesAndRestoresExternalImport) {
+    PortableSnapshotFixtureFile fixture{true};
+    auto runtime = SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "portable-prototype",
+                                             SnapshotValidationMode::strict);
+    const auto before = GetTickCount();
+
+    EXPECT_EQ(runtime->run(&snapshot_portable_external_import_sdk_function), 17);
+    EXPECT_LT(static_cast<DWORD>(GetTickCount() - before), 1000U);
+}
+
+/// Verifies non-strict replay still compares the final written array and does not repair a wrong implementation.
+TEST(PatchSdkSnapshotRuntimeTests, PortableSnapshotNonStrictModeRejectsIncorrectFinalMemory) {
+    PortableSnapshotFixtureFile fixture;
+    auto runtime = SnapshotTestRuntime::open(fixture.path(), snapshot_target_identity(), "portable-prototype");
+
+    EXPECT_THROW((static_cast<void>(runtime->run(&snapshot_portable_bad_output_sdk_function))), std::runtime_error);
 }
 
 /// Verifies the single generated-test entry discovers sorted invocation files and runs each exactly once.

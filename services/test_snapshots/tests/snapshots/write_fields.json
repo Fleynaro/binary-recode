@@ -1,0 +1,138 @@
+{
+  "format": "recode.schema_function_snapshot",
+  "version": 1,
+  "targetKey": "fixture_write_fields",
+  "schemaId": "target.enter",
+  "schemaFingerprint": "e55b70c6956b3446",
+  "abi": {
+    "architecture": "x86_64",
+    "pointerBytes": 8,
+    "byteOrder": "little",
+    "callingConvention": "windows_x64"
+  },
+  "assurance": {
+    "schemaCoverage": "declared_complete",
+    "concurrency": "isolated"
+  },
+  "arguments": [
+    {
+      "id": "arg.input",
+      "typeId": "i32",
+      "value": {
+        "kind": "bytes",
+        "hex": "03000000"
+      }
+    },
+    {
+      "id": "arg.output",
+      "typeId": "i32*",
+      "value": {
+        "kind": "object_reference",
+        "objectId": "output",
+        "offset": 0
+      }
+    },
+    {
+      "id": "arg.guard",
+      "typeId": "i32*",
+      "value": {
+        "kind": "object_reference",
+        "objectId": "guard",
+        "offset": 0
+      }
+    }
+  ],
+  "layout": {
+    "objects": [
+      {
+        "id": "guard",
+        "byteSize": 4,
+        "alignment": 4,
+        "ownership": "arena"
+      },
+      {
+        "id": "output",
+        "byteSize": 4,
+        "alignment": 4,
+        "ownership": "arena"
+      }
+    ],
+    "aliases": [
+      {
+        "id": "target.enter.guard",
+        "objectId": "guard",
+        "offset": 0
+      },
+      {
+        "id": "target.enter.output",
+        "objectId": "output",
+        "offset": 0
+      }
+    ],
+    "cells": [
+      {
+        "id": "guard.value",
+        "objectId": "guard",
+        "offset": 0,
+        "elementWidth": 4,
+        "count": 1,
+        "stride": 4,
+        "encoding": "bytes",
+        "read": true,
+        "write": false
+      },
+      {
+        "id": "output.value",
+        "objectId": "output",
+        "offset": 0,
+        "elementWidth": 4,
+        "count": 1,
+        "stride": 4,
+        "encoding": "bytes",
+        "read": false,
+        "write": true
+      }
+    ],
+    "targetCells": [
+      "guard.value",
+      "output.value"
+    ]
+  },
+  "base": [
+    {
+      "cellId": "guard.value",
+      "hex": "55000000"
+    },
+    {
+      "cellId": "output.value",
+      "hex": "9dffffff"
+    }
+  ],
+  "calls": [],
+  "postCalls": [],
+  "finalDelta": {
+    "byteChanges": [
+      {
+        "cellId": "output.value",
+        "offset": 0,
+        "hex": "07000000"
+      }
+    ],
+    "referenceChanges": []
+  },
+  "leave": {
+    "bindings": [
+      {
+        "id": "result",
+        "typeId": "i32",
+        "value": {
+          "kind": "bytes",
+          "hex": "07000000"
+        }
+      }
+    ],
+    "values": [],
+    "writeCells": []
+  },
+  "completion": "normal_return"
+}

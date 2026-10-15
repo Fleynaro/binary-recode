@@ -1,0 +1,244 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:recode:snapshot-recording-schema:1",
+  "title": "ReCode prepared function snapshot recording schema",
+  "description": "Address-free High-Pcode-derived capture routes and boundaries paired with a recorded function snapshot.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format", "version", "target", "abi", "limits", "schemas", "callSites", "callees", "returnSites"],
+  "properties": {
+    "format": { "const": "recode.snapshot_recording_schema" },
+    "version": { "const": 1 },
+    "target": { "$ref": "#/$defs/target" },
+    "abi": { "$ref": "#/$defs/abi" },
+    "limits": { "$ref": "#/$defs/limits" },
+    "schemas": { "type": "array", "items": { "$ref": "#/$defs/captureSchema" } },
+    "callSites": { "type": "array", "items": { "$ref": "#/$defs/callSite" } },
+    "callees": { "type": "array", "items": { "$ref": "#/$defs/callee" } },
+    "returnSites": { "type": "array", "items": { "$ref": "#/$defs/selector" } }
+  },
+  "$defs": {
+    "id": { "type": "string", "minLength": 1, "maxLength": 256 },
+    "uint": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+    "positive": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+    "selector": {
+      "type": "object", "additionalProperties": false,
+      "required": ["module"],
+      "properties": {
+        "module": { "$ref": "#/$defs/id" },
+        "symbol": { "$ref": "#/$defs/id" },
+        "relativeAddress": { "$ref": "#/$defs/uint" }
+      },
+      "oneOf": [
+        { "required": ["symbol"], "not": { "required": ["relativeAddress"] } },
+        { "required": ["relativeAddress"], "not": { "required": ["symbol"] } }
+      ]
+    },
+    "target": {
+      "type": "object", "additionalProperties": false,
+      "required": ["key", "identity", "enterSchemaId", "leaveSchemaId"],
+      "properties": {
+        "key": { "$ref": "#/$defs/id" },
+        "identity": { "$ref": "#/$defs/selector" },
+        "enterSchemaId": { "$ref": "#/$defs/id" },
+        "leaveSchemaId": { "$ref": "#/$defs/id" }
+      }
+    },
+    "abi": {
+      "type": "object", "additionalProperties": false,
+      "required": ["architecture", "pointerBytes", "byteOrder", "callingConvention", "stackPointerRegister"],
+      "properties": {
+        "architecture": { "$ref": "#/$defs/id" },
+        "pointerBytes": { "enum": [4, 8] },
+        "byteOrder": { "enum": ["little", "big"] },
+        "callingConvention": { "$ref": "#/$defs/id" },
+        "stackPointerRegister": { "$ref": "#/$defs/id" }
+      }
+    },
+    "limits": {
+      "type": "object", "additionalProperties": false,
+      "required": ["defaultArrayElements", "maximumMemoryBytes", "maximumObjects", "maximumCalls", "maximumPathSteps"],
+      "properties": {
+        "defaultArrayElements": { "$ref": "#/$defs/positive" },
+        "maximumMemoryBytes": { "$ref": "#/$defs/positive" },
+        "maximumObjects": { "$ref": "#/$defs/positive" },
+        "maximumCalls": { "$ref": "#/$defs/positive" },
+        "maximumPathSteps": { "$ref": "#/$defs/positive" }
+      }
+    },
+    "addressRoot": {
+      "oneOf": [
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "register"],
+          "properties": { "kind": { "const": "register" }, "register": { "$ref": "#/$defs/id" } }
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "module"],
+          "properties": {
+            "kind": { "const": "module_symbol" }, "module": { "$ref": "#/$defs/id" },
+            "symbol": { "$ref": "#/$defs/id" }, "relativeAddress": { "$ref": "#/$defs/uint" }
+          },
+          "oneOf": [
+            { "required": ["symbol"], "not": { "required": ["relativeAddress"] } },
+            { "required": ["relativeAddress"], "not": { "required": ["symbol"] } }
+          ]
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "schemaId", "objectId"],
+          "properties": {
+            "kind": { "const": "bound_object" }, "schemaId": { "$ref": "#/$defs/id" },
+            "objectId": { "$ref": "#/$defs/id" }
+          }
+        }
+      ]
+    },
+    "addressStep": {
+      "oneOf": [
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "offset"],
+          "properties": { "kind": { "const": "add_offset" }, "offset": { "type": "integer" } }
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind"], "properties": { "kind": { "const": "dereference_pointer" } }
+        }
+      ]
+    },
+    "addressExpression": {
+      "type": "object", "additionalProperties": false,
+      "required": ["root", "steps"],
+      "properties": {
+        "root": { "$ref": "#/$defs/addressRoot" },
+        "steps": { "type": "array", "items": { "$ref": "#/$defs/addressStep" } }
+      }
+    },
+    "extent": {
+      "oneOf": [
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "bytes"],
+          "properties": { "kind": { "const": "fixed" }, "bytes": { "$ref": "#/$defs/uint" } }
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "bindingId", "elementStride", "maximumElements"],
+          "properties": {
+            "kind": { "const": "count_binding" }, "bindingId": { "$ref": "#/$defs/id" },
+            "elementStride": { "$ref": "#/$defs/positive" }, "maximumElements": { "$ref": "#/$defs/positive" }
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "elementStride", "maximumElements"],
+          "properties": {
+            "kind": { "const": "configured_window" }, "elementStride": { "$ref": "#/$defs/positive" },
+            "maximumElements": { "$ref": "#/$defs/positive" }
+          }
+        }
+      ]
+    },
+    "object": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "base", "extent", "alignment", "onNull"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" }, "base": { "$ref": "#/$defs/addressExpression" },
+        "extent": { "$ref": "#/$defs/extent" }, "alignment": { "$ref": "#/$defs/uint" },
+        "onNull": { "enum": ["error", "absent"] }
+      }
+    },
+    "binding": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "role", "typeId", "width", "encoding", "location"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" }, "role": { "$ref": "#/$defs/id" },
+        "argumentIndex": { "$ref": "#/$defs/uint" }, "typeId": { "$ref": "#/$defs/id" },
+        "width": { "$ref": "#/$defs/positive" },
+        "encoding": { "enum": ["bytes", "data_pointer", "code_pointer", "address_or_bytes"] },
+        "location": {
+          "oneOf": [
+            {
+              "type": "object", "additionalProperties": false,
+              "required": ["kind", "register", "registerByteOffset"],
+              "properties": {
+                "kind": { "const": "register" }, "register": { "$ref": "#/$defs/id" },
+                "registerByteOffset": { "$ref": "#/$defs/uint" }
+              }
+            },
+            {
+              "type": "object", "additionalProperties": false,
+              "required": ["kind", "stackPointerOffset"],
+              "properties": { "kind": { "const": "stack" }, "stackPointerOffset": { "type": "integer" } }
+            }
+          ]
+        }
+      }
+    },
+    "repeat": {
+      "oneOf": [
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "count"],
+          "properties": { "kind": { "const": "fixed" }, "count": { "$ref": "#/$defs/uint" } }
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "bindingId", "maximumCount"],
+          "properties": {
+            "kind": { "const": "binding" }, "bindingId": { "$ref": "#/$defs/id" },
+            "maximumCount": { "$ref": "#/$defs/uint" }
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "maximumCount"],
+          "properties": { "kind": { "const": "configured" }, "maximumCount": { "$ref": "#/$defs/uint" } }
+        }
+      ]
+    },
+    "cell": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "objectId", "offset", "elementWidth", "stride", "repeat", "encoding", "read", "write"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" }, "objectId": { "$ref": "#/$defs/id" },
+        "offset": { "$ref": "#/$defs/uint" }, "elementWidth": { "$ref": "#/$defs/positive" },
+        "stride": { "$ref": "#/$defs/positive" }, "repeat": { "$ref": "#/$defs/repeat" },
+        "encoding": { "enum": ["bytes", "data_pointer", "code_pointer", "address_or_bytes"] },
+        "read": { "type": "boolean" }, "write": { "type": "boolean" }
+      },
+      "anyOf": [{ "properties": { "read": { "const": true } } }, { "properties": { "write": { "const": true } } }]
+    },
+    "captureSchema": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "fingerprint", "phase", "objects", "bindings", "cells"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" }, "fingerprint": { "$ref": "#/$defs/id" },
+        "phase": { "enum": ["target_enter", "before_call", "after_call", "target_leave"] },
+        "objects": { "type": "array", "items": { "$ref": "#/$defs/object" } },
+        "bindings": { "type": "array", "items": { "$ref": "#/$defs/binding" } },
+        "cells": { "type": "array", "items": { "$ref": "#/$defs/cell" } }
+      }
+    },
+    "callSite": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "instruction", "continuation", "calleeKey", "mode"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" }, "instruction": { "$ref": "#/$defs/selector" },
+        "continuation": { "$ref": "#/$defs/selector" }, "calleeKey": { "type": "string" },
+        "postCallSchemaId": { "$ref": "#/$defs/id" },
+        "mode": { "enum": ["mock", "passthrough"] }
+      }
+    },
+    "callee": {
+      "type": "object", "additionalProperties": false,
+      "required": ["key", "identity", "enterSchemaId", "leaveSchemaId"],
+      "properties": {
+        "key": { "$ref": "#/$defs/id" }, "identity": { "$ref": "#/$defs/selector" },
+        "enterSchemaId": { "$ref": "#/$defs/id" }, "leaveSchemaId": { "$ref": "#/$defs/id" }
+      }
+    }
+  }
+}

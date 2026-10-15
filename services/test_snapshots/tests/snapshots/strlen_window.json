@@ -1,0 +1,88 @@
+{
+  "format": "recode.schema_function_snapshot",
+  "version": 1,
+  "targetKey": "fixture_strlen",
+  "schemaId": "target.enter",
+  "schemaFingerprint": "1aca54b42ea8cb22",
+  "abi": {
+    "architecture": "x86_64",
+    "pointerBytes": 8,
+    "byteOrder": "little",
+    "callingConvention": "windows_x64"
+  },
+  "assurance": {
+    "schemaCoverage": "bounded_window",
+    "concurrency": "isolated"
+  },
+  "arguments": [
+    {
+      "id": "arg.text",
+      "typeId": "char*",
+      "value": {
+        "kind": "object_reference",
+        "objectId": "text",
+        "offset": 0
+      }
+    }
+  ],
+  "layout": {
+    "objects": [
+      {
+        "id": "text",
+        "byteSize": 8,
+        "alignment": 1,
+        "ownership": "arena"
+      }
+    ],
+    "aliases": [
+      {
+        "id": "target.enter.text",
+        "objectId": "text",
+        "offset": 0
+      }
+    ],
+    "cells": [
+      {
+        "id": "text.bytes",
+        "objectId": "text",
+        "offset": 0,
+        "elementWidth": 1,
+        "count": 8,
+        "stride": 1,
+        "encoding": "bytes",
+        "read": true,
+        "write": false
+      }
+    ],
+    "targetCells": [
+      "text.bytes"
+    ]
+  },
+  "base": [
+    {
+      "cellId": "text.bytes",
+      "hex": "6162630078787878"
+    }
+  ],
+  "calls": [],
+  "postCalls": [],
+  "finalDelta": {
+    "byteChanges": [],
+    "referenceChanges": []
+  },
+  "leave": {
+    "bindings": [
+      {
+        "id": "result",
+        "typeId": "size_t",
+        "value": {
+          "kind": "bytes",
+          "hex": "0300000000000000"
+        }
+      }
+    ],
+    "values": [],
+    "writeCells": []
+  },
+  "completion": "normal_return"
+}

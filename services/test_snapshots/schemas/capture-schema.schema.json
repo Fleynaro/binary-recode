@@ -1,0 +1,232 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:recode:capture-schema:1",
+  "title": "ReCode supplied function-state capture schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "objects", "bindings", "cells"],
+  "properties": {
+    "id": { "$ref": "#/$defs/id" },
+    "objects": { "type": "array", "items": { "$ref": "#/$defs/object" } },
+    "bindings": { "type": "array", "items": { "$ref": "#/$defs/binding" } },
+    "cells": { "type": "array", "items": { "$ref": "#/$defs/cell" } }
+  },
+  "$defs": {
+    "id": { "type": "string", "minLength": 1, "maxLength": 256 },
+    "uint": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+    "signedOffset": { "type": "string", "pattern": "^-?0x[0-9a-f]+$" },
+    "selector": {
+      "oneOf": [
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["moduleKey", "symbol"],
+          "properties": {
+            "moduleKey": { "$ref": "#/$defs/id" },
+            "symbol": { "$ref": "#/$defs/id" }
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["moduleKey", "rva"],
+          "properties": {
+            "moduleKey": { "$ref": "#/$defs/id" },
+            "rva": { "type": "string", "pattern": "^0x[0-9a-f]+$" }
+          }
+        }
+      ]
+    },
+    "root": {
+      "oneOf": [
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "name"],
+          "properties": {
+            "kind": { "const": "register" },
+            "name": { "$ref": "#/$defs/id" }
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "selector"],
+          "properties": {
+            "kind": { "const": "module" },
+            "selector": { "$ref": "#/$defs/selector" }
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "schemaId", "objectId", "offset"],
+          "properties": {
+            "kind": { "const": "bound_object" },
+            "schemaId": { "$ref": "#/$defs/id" },
+            "objectId": { "$ref": "#/$defs/id" },
+            "offset": { "$ref": "#/$defs/uint" }
+          }
+        }
+      ]
+    },
+    "step": {
+      "oneOf": [
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "offset"],
+          "properties": {
+            "kind": { "const": "add" },
+            "offset": { "$ref": "#/$defs/signedOffset" }
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "pointerBytes"],
+          "properties": {
+            "kind": { "const": "dereference" },
+            "pointerBytes": { "enum": [4, 8] }
+          }
+        }
+      ]
+    },
+    "address": {
+      "type": "object", "additionalProperties": false,
+      "required": ["root", "steps"],
+      "properties": {
+        "root": { "$ref": "#/$defs/root" },
+        "steps": { "type": "array", "maxItems": 32, "items": { "$ref": "#/$defs/step" } }
+      }
+    },
+    "count": {
+      "oneOf": [
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "value"],
+          "properties": {
+            "kind": { "const": "fixed" },
+            "value": { "$ref": "#/$defs/uint" }
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "schemaId", "bindingId", "maximum"],
+          "properties": {
+            "kind": { "const": "binding" },
+            "schemaId": { "$ref": "#/$defs/id" },
+            "bindingId": { "$ref": "#/$defs/id" },
+            "maximum": { "$ref": "#/$defs/uint" }
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "key"],
+          "properties": {
+            "kind": { "const": "config" },
+            "key": { "const": "default_array_elements" }
+          }
+        }
+      ]
+    },
+    "extent": {
+      "oneOf": [
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "byteSize"],
+          "properties": {
+            "kind": { "const": "fixed" },
+            "byteSize": { "$ref": "#/$defs/uint" }
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "count", "stride"],
+          "properties": {
+            "kind": { "const": "array" },
+            "count": { "$ref": "#/$defs/count" },
+            "stride": { "type": "integer", "minimum": 1 }
+          }
+        }
+      ]
+    },
+    "object": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "base", "extent", "alignment", "onNull"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "base": { "$ref": "#/$defs/address" },
+        "extent": { "$ref": "#/$defs/extent" },
+        "alignment": { "type": "integer", "minimum": 1 },
+        "onNull": { "enum": ["error", "absent"] }
+      }
+    },
+    "location": {
+      "oneOf": [
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "name", "byteOffset", "width"],
+          "properties": {
+            "kind": { "const": "register" },
+            "name": { "$ref": "#/$defs/id" },
+            "byteOffset": { "$ref": "#/$defs/uint" },
+            "width": { "type": "integer", "minimum": 1 }
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "offset", "width"],
+          "properties": {
+            "kind": { "const": "stack" },
+            "offset": { "$ref": "#/$defs/signedOffset" },
+            "width": { "type": "integer", "minimum": 1 }
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["kind", "schemaId", "objectId", "offset", "width"],
+          "properties": {
+            "kind": { "const": "object_memory" },
+            "schemaId": { "$ref": "#/$defs/id" },
+            "objectId": { "$ref": "#/$defs/id" },
+            "offset": { "$ref": "#/$defs/uint" },
+            "width": { "type": "integer", "minimum": 1 }
+          }
+        }
+      ]
+    },
+    "encoding": { "enum": ["bytes", "data_pointer", "code_pointer"] },
+    "binding": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "role", "typeId", "encoding", "location"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "role": { "enum": ["argument", "receiver", "result", "auxiliary"] },
+        "argumentIndex": { "$ref": "#/$defs/uint" },
+        "typeId": { "$ref": "#/$defs/id" },
+        "encoding": { "$ref": "#/$defs/encoding" },
+        "location": { "$ref": "#/$defs/location" }
+      }
+    },
+    "repeat": {
+      "type": "object", "additionalProperties": false,
+      "required": ["count", "stride"],
+      "properties": {
+        "count": { "$ref": "#/$defs/count" },
+        "stride": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "cell": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "objectId", "offset", "elementWidth", "encoding", "repeat", "read", "write"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "objectId": { "$ref": "#/$defs/id" },
+        "offset": { "$ref": "#/$defs/uint" },
+        "elementWidth": { "type": "integer", "minimum": 1 },
+        "encoding": { "$ref": "#/$defs/encoding" },
+        "repeat": { "$ref": "#/$defs/repeat" },
+        "read": { "type": "boolean" },
+        "write": { "type": "boolean" }
+      },
+      "anyOf": [
+        { "properties": { "read": { "const": true } } },
+        { "properties": { "write": { "const": true } } }
+      ]
+    }
+  }
+}

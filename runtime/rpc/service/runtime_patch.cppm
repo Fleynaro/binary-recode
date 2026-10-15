@@ -503,17 +503,20 @@ private:
                " through the standalone Patch SDK.\nmodule;\n#include <gtest/gtest.h>\n#include \"" +
                function.canonical_header_relative_path + "\"\nexport module recode.generated.snapshot_tests." + suffix +
                ";\nimport std;\nimport recode.patch;\nimport recode.patch.snapshot_test_runtime;\n\n"
-               "/// Runs the recorded invocations through the standalone SDK and reports the first semantic mismatch.\n"
+                "/// Runs all portable snapshot invocations; change this one mode to enable per-mock validation.\n"
+                "[[nodiscard]] std::size_t run_snapshot_tests() {\n"
+                "    constexpr auto validation_mode = recode::patch::SnapshotValidationMode::non_strict;\n"
+                "    return recode::patch::test::run_all_snapshots<&" +
+                function.function_name +
+                ">(\n        std::filesystem::path{__FILE__}.parent_path() / \"snapshots\",\n"
+                "        recode::patch::SnapshotFunctionIdentity{" +
+                cpp_string(function.module_name) + ", " + hex_literal(rva) + "}, " +
+                cpp_string(function.prototype_fingerprint) + ", validation_mode);\n}\n\n"
+                "/// Reports the first semantic mismatch from the generated standalone replay helper.\n"
                "TEST(" +
                suffix +
                ", MatchesRecordedExecutions) {\n    try {\n"
-               "        const auto snapshot_count = recode::patch::test::run_all_snapshots<&" +
-               function.function_name +
-               ">(\n            std::filesystem::path{__FILE__}.parent_path() / \"snapshots\",\n"
-               "            recode::patch::SnapshotFunctionIdentity{" +
-               cpp_string(function.module_name) + ", " + hex_literal(rva) + "}, " +
-               cpp_string(function.prototype_fingerprint) +
-               ");\n        EXPECT_GT(snapshot_count, 0U);\n"
+                "        EXPECT_GT(run_snapshot_tests(), 0U);\n"
                "    } catch (const std::exception& error) {\n        FAIL() << error.what();\n    }\n}\n";
     }
 

@@ -1,0 +1,94 @@
+{
+  "format": "recode.schema_function_snapshot",
+  "version": 1,
+  "targetKey": "fixture_before_after",
+  "schemaId": "target.enter",
+  "schemaFingerprint": "ec44f8824350c874",
+  "abi": {
+    "architecture": "x86_64",
+    "pointerBytes": 8,
+    "byteOrder": "little",
+    "callingConvention": "windows_x64"
+  },
+  "assurance": {
+    "schemaCoverage": "declared_complete",
+    "concurrency": "isolated"
+  },
+  "arguments": [
+    {
+      "id": "arg.state",
+      "typeId": "BeforeAfterState*",
+      "value": {
+        "kind": "object_reference",
+        "objectId": "state",
+        "offset": 0
+      }
+    }
+  ],
+  "layout": {
+    "objects": [
+      {
+        "id": "state",
+        "byteSize": 4,
+        "alignment": 4,
+        "ownership": "arena"
+      }
+    ],
+    "aliases": [
+      {
+        "id": "target.enter.state",
+        "objectId": "state",
+        "offset": 0
+      }
+    ],
+    "cells": [
+      {
+        "id": "state.value",
+        "objectId": "state",
+        "offset": 0,
+        "elementWidth": 4,
+        "count": 1,
+        "stride": 4,
+        "encoding": "bytes",
+        "read": true,
+        "write": true
+      }
+    ],
+    "targetCells": [
+      "state.value"
+    ]
+  },
+  "base": [
+    {
+      "cellId": "state.value",
+      "hex": "0a000000"
+    }
+  ],
+  "calls": [],
+  "postCalls": [],
+  "finalDelta": {
+    "byteChanges": [
+      {
+        "cellId": "state.value",
+        "offset": 0,
+        "hex": "0c000000"
+      }
+    ],
+    "referenceChanges": []
+  },
+  "leave": {
+    "bindings": [
+      {
+        "id": "result",
+        "typeId": "i32",
+        "value": {
+          "kind": "bytes",
+          "hex": "0d000000"
+        }
+      }
+    ],
+    "values": [],
+    "writeCells": []
+  },
+  "completion": "normal_return"
+}

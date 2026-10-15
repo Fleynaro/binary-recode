@@ -141,8 +141,30 @@ private:
 /// composed service calls to reuse the same guarded state. Native ownership is
 /// released in cursor-before-engine order, and Windows symbol state is cleaned up
 /// before either native object is replaced or destroyed.
-class WinTtdReplaySession final : public api::IReplayDebugSession {
+class WinTtdReplaySession final : public api::IReplayDebugSession, public api::IDebugSnapshotExecutionControl {
 public:
+    /// Retains the session cursor lock until the recorder has finished every boundary and state read.
+    class SnapshotExecutionLease final : public api::ISnapshotExecutionLease {
+    public:
+        /// Creates a lease from an already acquired recursive session lock and its release action.
+        /// @param lock Unique lock transferred from `acquire_snapshot_lease`; it remains held for this object's life.
+        /// @param release Callback that clears the provider's activation state before the lock is released.
+        SnapshotExecutionLease(std::unique_lock<std::recursive_mutex> lock, std::function<void()> release)
+            : lock_(std::move(lock)), release_(std::move(release)) {}
+
+        /// Clears pinned execution state while still holding the cursor lock.
+        ~SnapshotExecutionLease() override {
+            if (release_)
+                release_();
+        }
+
+    private:
+        /// Keeps cursor movement and reads exclusive for the complete capture.
+        std::unique_lock<std::recursive_mutex> lock_;
+        /// Resets lease-owned activation state before `lock_` releases the session.
+        std::function<void()> release_;
+    };
+
     /// Creates an unopened replay session with a stable identity and caller options.
     /// @param id Identity allocated by the owning debugger and retained for the session lifetime.
     /// @param options Portable launch/session metadata retained for process descriptions.
@@ -173,6 +195,280 @@ public:
     [[nodiscard]] model::SessionState state() const noexcept override {
         std::scoped_lock lock(mutex_);
         return state_;
+    }
+
+    /// Exposes the optional provider-neutral snapshot execution capability implemented by this replay session.
+    /// @return This session's borrowed execution facet; it remains valid until the replay session is destroyed.
+    [[nodiscard]] api::IDebugSnapshotExecutionControl* snapshot_execution_control() noexcept override {
+        return this;
+    }
+
+    /// Acquires exclusive cursor ownership for a complete schema-driven snapshot recording operation.
+    /// @param thread Optional trace-stable thread identity; an empty value uses TTD's current thread.
+    /// @return A lease that holds the recursive session mutex through all boundaries and reads.
+    /// @errors Returns unsupported without the TTD runtime, conflict when the trace is closed or another lease is
+    /// active, and resource_unavailable when the requested thread is not present at the current replay position.
+    [[nodiscard]] core::Result<std::unique_ptr<api::ISnapshotExecutionLease>>
+    acquire_snapshot_lease(std::optional<model::ThreadId> thread) override {
+        std::unique_lock lock(mutex_);
+#if !defined(RECODE_HAS_TTD_REPLAY)
+        static_cast<void>(thread);
+        return std::unexpected(detail::unsupported());
+#else
+        if (!cursor_)
+            return std::unexpected(detail::not_open());
+        if (snapshot_lease_active_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                     "A snapshot recording lease already owns this TTD session."));
+        const std::string thread_id = thread ? thread->value
+                                             : std::to_string(static_cast<std::uint64_t>(cursor_->GetThreadInfo().UniqueId));
+        const auto native_thread = resolve_thread_id(model::ThreadId{thread_id});
+        if (native_thread == TTD::ThreadId::Invalid ||
+            cursor_->GetThreadInfo(native_thread).UniqueId == TTD::Replay::UniqueThreadId::Invalid)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "TTD cannot select the requested snapshot thread."));
+        selected_thread_ = thread_id;
+        selected_thread_native_ = native_thread;
+        snapshot_thread_ = model::ThreadId{thread_id};
+        snapshot_activation_.reset();
+        snapshot_lease_active_ = true;
+        return std::unique_ptr<api::ISnapshotExecutionLease>{
+            new SnapshotExecutionLease{std::move(lock), [this] {
+                snapshot_activation_.reset();
+                snapshot_lease_active_ = false;
+                snapshot_thread_ = {};
+            }}};
+#endif
+    }
+
+    /// Stops the selected replay thread at a target's first instruction and pins that activation's entry frame.
+    /// @param entry Resolved target function entry address in the generic RAM address space.
+    /// @param thread Optional required thread; it must match the lease's selected thread when supplied.
+    /// @return A target-entry stop token with the thread, trace position, entry stack pointer, and return address bound.
+    /// @errors Returns conflict for a mismatched lease/thread and resource_unavailable when the trace has no later
+    /// matching invocation or its entry frame cannot be read exactly.
+    [[nodiscard]] core::Result<core::SnapshotExecutionStop>
+    start_snapshot_function(core::Address entry, std::optional<model::ThreadId> thread) override {
+        std::scoped_lock lock(mutex_);
+#if !defined(RECODE_HAS_TTD_REPLAY)
+        static_cast<void>(entry);
+        static_cast<void>(thread);
+        return std::unexpected(detail::unsupported());
+#else
+        if (!snapshot_lease_active_ || !cursor_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                     "Snapshot entry requires an active TTD execution lease."));
+        if (entry.space.name() != "ram" || entry.offset == 0U || (thread && *thread != snapshot_thread_))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Snapshot entry must be a non-zero RAM address on the leased thread."));
+        auto current = instruction_pointer(snapshot_thread_);
+        if (!current)
+            return std::unexpected(current.error());
+        if (*current != entry) {
+            const std::array target{entry};
+            auto continued = continue_to_breakpoint(target, true);
+            if (!continued)
+                return std::unexpected(continued.error());
+            if (continued->reason != replay::StopReason::watchpoint)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                         "TTD reached the end of the trace before another target invocation."));
+            current = instruction_pointer(snapshot_thread_);
+            if (!current)
+                return std::unexpected(current.error());
+            if (*current != entry)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                         "TTD execution breakpoint was reached by another thread."));
+        }
+        const auto stack_pointer = snapshot_register_value("rsp");
+        if (!stack_pointer)
+            return std::unexpected(stack_pointer.error());
+        if (*stack_pointer > std::numeric_limits<std::uint64_t>::max() - sizeof(std::uint64_t))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_mismatch,
+                                                     "TTD target entry stack pointer overflows its return-address slot."));
+        auto return_bytes = read_memory(core::Address{core::AddressSpaceId{"ram"}, *stack_pointer}, sizeof(std::uint64_t));
+        if (!return_bytes)
+            return std::unexpected(return_bytes.error());
+        if (!return_bytes->complete())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "TTD could not read the target's complete entry return address."));
+        std::uint64_t return_address{};
+        std::memcpy(&return_address, return_bytes->bytes.values().data(), sizeof(return_address));
+        if (return_address == 0U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_mismatch,
+                                                     "TTD target entry contains a null return address."));
+        const auto position = this->position();
+        if (!position)
+            return std::unexpected(position.error());
+        snapshot_activation_ = SnapshotActivation{*stack_pointer, return_address,
+                                                   std::to_string(snapshot_thread_.value.size()) + ":" +
+                                                       snapshot_thread_.value + ":" + std::to_string(entry.offset) + ":" +
+                                                       std::to_string(position->sequence) + ":" +
+                                                       std::to_string(position->steps)};
+        return make_snapshot_stop(core::SnapshotExecutionBoundaryKind::target_entry, entry);
+#endif
+    }
+
+    /// Continues the leased activation to a caller-supplied static CALL or its own static RET boundary.
+    /// @param current Most recently issued stop token for this target activation.
+    /// @param call_sites Caller-supplied CALL instruction addresses.
+    /// @param return_sites Caller-supplied RET instruction addresses.
+    /// @return A pre-instruction stop at a CALL or the selected activation's RET.
+    /// @errors Returns conflict for stale tokens, resource_unavailable at trace end, and resource_mismatch if TTD
+    /// reports a selected-thread stop outside the declared static boundaries.
+    [[nodiscard]] core::Result<core::SnapshotExecutionStop>
+    continue_snapshot_function(const core::SnapshotExecutionStopToken& current,
+                               std::span<const core::Address> call_sites,
+                               std::span<const core::Address> return_sites) override {
+        std::scoped_lock lock(mutex_);
+#if !defined(RECODE_HAS_TTD_REPLAY)
+        static_cast<void>(current);
+        static_cast<void>(call_sites);
+        static_cast<void>(return_sites);
+        return std::unexpected(detail::unsupported());
+#else
+        auto valid = validate_snapshot_token(current);
+        if (!valid)
+            return std::unexpected(valid.error());
+        std::vector<core::Address> boundaries;
+        boundaries.reserve(call_sites.size() + return_sites.size());
+        boundaries.insert(boundaries.end(), call_sites.begin(), call_sites.end());
+        boundaries.insert(boundaries.end(), return_sites.begin(), return_sites.end());
+        if (boundaries.empty())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Snapshot continuation requires at least one declared CALL or RET."));
+        for (std::size_t attempts = 0U; attempts < 100000U; ++attempts) {
+            auto continued = continue_to_breakpoint(boundaries, true);
+            if (!continued)
+                return std::unexpected(continued.error());
+            if (continued->reason != replay::StopReason::watchpoint)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                         "TTD reached a trace boundary before the next declared CALL or RET."));
+            auto instruction = instruction_pointer(snapshot_thread_);
+            if (!instruction)
+                return std::unexpected(instruction.error());
+            const auto call = std::ranges::find(call_sites, *instruction);
+            if (call != call_sites.end())
+                return make_snapshot_stop(core::SnapshotExecutionBoundaryKind::call_instruction, *instruction);
+            const auto ret = std::ranges::find(return_sites, *instruction);
+            if (ret == return_sites.end())
+                continue;
+            const auto stack_pointer = snapshot_register_value("rsp");
+            if (!stack_pointer)
+                return std::unexpected(stack_pointer.error());
+            // Recursive invocations share the same static RET address; only the original entry RSP identifies this
+            // activation, so inner returns are skipped while searching for the outer frame's boundary.
+            if (*stack_pointer == snapshot_activation_->entry_stack_pointer)
+                return make_snapshot_stop(core::SnapshotExecutionBoundaryKind::target_return, *instruction);
+        }
+        return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                 "TTD exceeded the bounded search for a declared snapshot boundary."));
+#endif
+    }
+
+    /// Steps one selected-thread CALL activation and verifies its exact caller continuation.
+    /// @param current Most recently issued pre-CALL stop token.
+    /// @param call_site Declared CALL instruction that must match the current instruction pointer.
+    /// @param continuation Exact caller instruction address immediately after this CALL.
+    /// @return A call-return stop at the continuation, or a frame-complete stop when a tail call returned through the
+    /// selected target activation to its original caller.
+    /// @errors Returns conflict for stale tokens, resource_mismatch for wrong site/continuation, or provider errors for
+    /// a trace gap, exception, or incomplete call.
+    [[nodiscard]] core::Result<core::SnapshotExecutionStop>
+    step_over_snapshot_call(const core::SnapshotExecutionStopToken& current, core::Address call_site,
+                            core::Address continuation) override {
+        std::scoped_lock lock(mutex_);
+#if !defined(RECODE_HAS_TTD_REPLAY)
+        static_cast<void>(current);
+        static_cast<void>(call_site);
+        static_cast<void>(continuation);
+        return std::unexpected(detail::unsupported());
+#else
+        auto valid = validate_snapshot_token(current);
+        if (!valid)
+            return std::unexpected(valid.error());
+        auto instruction = instruction_pointer(snapshot_thread_);
+        if (!instruction)
+            return std::unexpected(instruction.error());
+        if (*instruction != call_site || call_site.space.name() != "ram" || continuation.space.name() != "ram")
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_mismatch,
+                                                     "TTD call-step request does not match its stopped CALL site."));
+        auto stepped = step_over();
+        if (!stepped)
+            return std::unexpected(stepped.error());
+        if (stepped->reason != replay::StopReason::completed)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "TTD could not complete the selected CALL activation."));
+        instruction = instruction_pointer(snapshot_thread_);
+        if (!instruction)
+            return std::unexpected(instruction.error());
+        if (*instruction != continuation) {
+            // A tail JMP is represented as CALL in some decompiler graphs, but TTD's Step Over treats the JMP as one
+            // instruction and lands at the callee entry. Follow that reused-stack activation until the original
+            // target frame returns instead of mistaking the callee entry for a completed ordinary call.
+            auto tail_return = follow_snapshot_tail_return();
+            if (tail_return)
+                return tail_return;
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_mismatch,
+                "TTD CALL did not return to its supplied continuation or complete the selected frame through a tail call.",
+                tail_return.error().message));
+        }
+        return make_snapshot_stop(core::SnapshotExecutionBoundaryKind::call_return, continuation);
+#endif
+    }
+
+    /// Executes the selected activation's RET and confirms its original caller frame is restored.
+    /// @param current Most recently issued target-return stop token.
+    /// @param return_site Declared RET instruction that must match the current instruction pointer.
+    /// @return A frame-complete stop at the saved return address after the exact RET has executed.
+    /// @errors Returns conflict for stale tokens and resource_mismatch when the return address or restored RSP differs.
+    [[nodiscard]] core::Result<core::SnapshotExecutionStop>
+    finish_snapshot_function(const core::SnapshotExecutionStopToken& current, core::Address return_site) override {
+        std::scoped_lock lock(mutex_);
+#if !defined(RECODE_HAS_TTD_REPLAY)
+        static_cast<void>(current);
+        static_cast<void>(return_site);
+        return std::unexpected(detail::unsupported());
+#else
+        auto valid = validate_snapshot_token(current);
+        if (!valid)
+            return std::unexpected(valid.error());
+        auto instruction = instruction_pointer(snapshot_thread_);
+        if (!instruction)
+            return std::unexpected(instruction.error());
+        const auto stack_pointer = snapshot_register_value("rsp");
+        if (!stack_pointer)
+            return std::unexpected(stack_pointer.error());
+        if (*instruction != return_site || *stack_pointer != snapshot_activation_->entry_stack_pointer ||
+            snapshot_activation_->entry_stack_pointer > std::numeric_limits<std::uint64_t>::max() - sizeof(std::uint64_t))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_mismatch,
+                                                     "TTD return boundary does not belong to the pinned target frame."));
+        auto stepped = step_over();
+        if (!stepped)
+            return std::unexpected(stepped.error());
+        if (stepped->reason != replay::StopReason::completed)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "TTD could not execute the selected target RET."));
+        instruction = instruction_pointer(snapshot_thread_);
+        if (!instruction)
+            return std::unexpected(instruction.error());
+        const auto restored_stack_pointer = snapshot_register_value("rsp");
+        if (!restored_stack_pointer)
+            return std::unexpected(restored_stack_pointer.error());
+        if (instruction->offset != snapshot_activation_->return_address ||
+            *restored_stack_pointer != snapshot_activation_->entry_stack_pointer + sizeof(std::uint64_t)) {
+            // High-Pcode can classify a tail JMP as a return boundary. In that case one-step replay reaches the
+            // tail callee, and the saved target stack/return pair remains authoritative until that callee exits.
+            auto tail_return = follow_snapshot_tail_return();
+            if (tail_return)
+                return tail_return;
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_mismatch,
+                "TTD target RET did not restore its recorded caller continuation or complete through a tail call.",
+                tail_return.error().message));
+        }
+        return make_snapshot_stop(core::SnapshotExecutionBoundaryKind::frame_complete, *instruction);
+#endif
     }
 
     /// Opens a finalized trace and positions a newly owned cursor at its first event.
@@ -824,9 +1120,15 @@ public:
         static constexpr std::array names{"rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "rip",
                                           "r8",  "r9",  "r10", "r11", "r12", "r13", "r14", "r15", "rflags"};
         std::vector<model::Register> result;
+        result.reserve(names.size() + 16U);
         for (const auto name : names)
             result.push_back(model::Register{std::string{name}, name == "rflags" ? 32U : 64U, true, name == "rip",
                                              name == "rsp", name == "rbp", name == "rflags", false});
+        // Floating-point ABI values are read from XMM register prefixes; exposing the complete vector descriptors keeps
+        // discovery and direct reads consistent for every register the snapshot schema builder may select.
+        for (std::size_t index = 0U; index < 16U; ++index)
+            result.push_back(model::Register{"xmm" + std::to_string(index), 128U, true, false, false, false, false,
+                                             true});
         return result;
     }
 
@@ -860,7 +1162,7 @@ public:
                                    name == "rsp",
                                    name == "rbp",
                                    name == "rflags",
-                                   false};
+                                   name.starts_with("xmm")};
         return model::RegisterValue{descriptor, core::Bytes{std::span<const core::Byte>(bytes, byte_count)},
                                     model::ByteOrder::little};
 #endif
@@ -1136,6 +1438,98 @@ public:
     }
 
 private:
+    /// Stores the entry frame facts used to distinguish this activation from recursion at the same static address.
+    struct SnapshotActivation {
+        /// Caller-visible stack pointer captured before the target's first instruction.
+        std::uint64_t entry_stack_pointer{};
+        /// Return PC read from the target's entry stack slot.
+        std::uint64_t return_address{};
+        /// Provider-private identity incorporating thread, entry address, and trace position.
+        std::string identity;
+    };
+
+    /// Reads a numeric register value from the active snapshot thread.
+    /// @param name Lowercase scalar register name supported by this TTD adapter.
+    /// @return Little-endian register value, or the provider diagnostic when the context/register is unavailable.
+    [[nodiscard]] core::Result<std::uint64_t> snapshot_register_value(std::string_view name) const {
+        auto value = read_register(name, snapshot_thread_);
+        if (!value)
+            return std::unexpected(value.error());
+        const auto scalar = value->unsigned_value();
+        if (!scalar)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_mismatch,
+                                                     "TTD snapshot execution requires a complete little-endian scalar register."));
+        return *scalar;
+    }
+
+    /// Follows a reused target stack through a tail callee until the pinned caller PC is restored.
+    /// @return Frame-complete stop at the target's original caller continuation.
+    /// @errors Returns resource_unavailable at a trace boundary or after the bounded search, and propagates underlying
+    /// register/replay diagnostics. Completion is accepted only at the original caller PC with its exact post-return
+    /// stack pointer, even if a tail callee temporarily changes RSP.
+    [[nodiscard]] core::Result<core::SnapshotExecutionStop> follow_snapshot_tail_return() {
+#if defined(RECODE_HAS_TTD_REPLAY)
+        if (!snapshot_activation_ || !cursor_ ||
+            snapshot_activation_->entry_stack_pointer >
+                std::numeric_limits<std::uint64_t>::max() - sizeof(std::uint64_t))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Tail-call completion lacks a valid target activation."));
+        const auto target_stack_after_return = snapshot_activation_->entry_stack_pointer + sizeof(std::uint64_t);
+        constexpr std::uint64_t maximum_search_steps = 1'000'000U;
+        for (std::uint64_t attempt = 0U; attempt < maximum_search_steps; ++attempt) {
+            auto instruction = instruction_pointer(snapshot_thread_);
+            if (!instruction)
+                return std::unexpected(instruction.error());
+            auto stack_pointer = snapshot_register_value("rsp");
+            if (!stack_pointer)
+                return std::unexpected(stack_pointer.error());
+            if (instruction->offset == snapshot_activation_->return_address &&
+                *stack_pointer == target_stack_after_return)
+                return make_snapshot_stop(core::SnapshotExecutionBoundaryKind::frame_complete, *instruction);
+            // A tail callee may allocate its own frame before returning, so intermediate RSP values need not equal
+            // the target entry value. Only the exact saved caller PC plus post-return RSP ends this bounded search.
+            const auto native = cursor_->ReplayForward(TTD::Replay::StepCount{1});
+            const auto step = make_step_result(native, *cursor_);
+            if (step.reason == replay::StopReason::boundary || step.reason == replay::StopReason::error ||
+                step.reason == replay::StopReason::exception)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "TTD reached a trace stop before the tail callee returned the selected target frame."));
+        }
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::resource_unavailable,
+            "TTD exceeded the bounded search for the tail callee to return the selected target frame."));
+#else
+        return std::unexpected(detail::unsupported());
+#endif
+    }
+
+    /// Validates that a supplied stop token is the latest stop owned by this execution lease.
+    /// @param token Opaque token provided to a prior snapshot execution operation.
+    /// @return Empty success for the current token, or conflict if its session, epoch, thread, or activation is stale.
+    [[nodiscard]] core::Result<void>
+    validate_snapshot_token(const core::SnapshotExecutionStopToken& token) const {
+        if (!snapshot_lease_active_ || !snapshot_activation_ ||
+            token.session_identity != std::to_string(id_.value) || token.epoch != snapshot_execution_epoch_ ||
+            token.thread != snapshot_thread_ || token.activation_identity != snapshot_activation_->identity)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                     "TTD snapshot stop token is stale or belongs to another activation."));
+        return {};
+    }
+
+    /// Issues a fresh provider stop token after a verified cursor boundary.
+    /// @param kind Exact boundary category established by the calling operation.
+    /// @param instruction Current instruction address at that boundary.
+    /// @return Stop value whose epoch invalidates the token consumed by the preceding execution operation.
+    [[nodiscard]] core::SnapshotExecutionStop
+    make_snapshot_stop(core::SnapshotExecutionBoundaryKind kind, core::Address instruction) {
+        ++snapshot_execution_epoch_;
+        return core::SnapshotExecutionStop{
+            core::SnapshotExecutionStopToken{std::to_string(id_.value), snapshot_execution_epoch_, snapshot_thread_,
+                                             snapshot_activation_->identity},
+            kind, std::move(instruction)};
+    }
+
 #if defined(RECODE_HAS_TTD_REPLAY)
 #endif
 
@@ -1508,6 +1902,35 @@ private:
             byte_count = sizeof(context.EFlags);
             return reinterpret_cast<const std::uint8_t*>(&context.EFlags);
         }
+        // The Windows x64 calling convention returns floating-point values in XMM0 and may pass floating arguments in
+        // XMM0-XMM3; exposing the full vector registers lets the provider-neutral recorder capture only the declared
+        // scalar-width prefix while preserving the register storage contract.
+        static constexpr std::array<std::string_view, 16U> xmm_names{
+            "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
+            "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15"};
+        for (std::size_t index = 0U; index < xmm_names.size(); ++index) {
+            if (name != xmm_names[index])
+                continue;
+            byte_count = sizeof(M128BIT);
+            switch (index) {
+                case 0U: return reinterpret_cast<const std::uint8_t*>(&context.Xmm0);
+                case 1U: return reinterpret_cast<const std::uint8_t*>(&context.Xmm1);
+                case 2U: return reinterpret_cast<const std::uint8_t*>(&context.Xmm2);
+                case 3U: return reinterpret_cast<const std::uint8_t*>(&context.Xmm3);
+                case 4U: return reinterpret_cast<const std::uint8_t*>(&context.Xmm4);
+                case 5U: return reinterpret_cast<const std::uint8_t*>(&context.Xmm5);
+                case 6U: return reinterpret_cast<const std::uint8_t*>(&context.Xmm6);
+                case 7U: return reinterpret_cast<const std::uint8_t*>(&context.Xmm7);
+                case 8U: return reinterpret_cast<const std::uint8_t*>(&context.Xmm8);
+                case 9U: return reinterpret_cast<const std::uint8_t*>(&context.Xmm9);
+                case 10U: return reinterpret_cast<const std::uint8_t*>(&context.Xmm10);
+                case 11U: return reinterpret_cast<const std::uint8_t*>(&context.Xmm11);
+                case 12U: return reinterpret_cast<const std::uint8_t*>(&context.Xmm12);
+                case 13U: return reinterpret_cast<const std::uint8_t*>(&context.Xmm13);
+                case 14U: return reinterpret_cast<const std::uint8_t*>(&context.Xmm14);
+                case 15U: return reinterpret_cast<const std::uint8_t*>(&context.Xmm15);
+            }
+        }
         return nullptr;
     }
 #endif
@@ -1529,6 +1952,14 @@ private:
     /// Serializes all state and native cursor access; recursive because composed session methods call other guarded
     /// methods.
     mutable std::recursive_mutex mutex_;
+    /// Whether a snapshot lease currently owns cursor movement and reads.
+    bool snapshot_lease_active_{};
+    /// Leased thread whose call/return boundaries belong to the active target activation.
+    model::ThreadId snapshot_thread_;
+    /// Monotonic epoch that invalidates every token after an execution transition.
+    std::uint64_t snapshot_execution_epoch_{};
+    /// Entry stack and return-address identity retained until the exclusive lease is released.
+    std::optional<SnapshotActivation> snapshot_activation_;
 #if defined(RECODE_HAS_TTD_REPLAY)
     /// Native id cached when `selected_thread_` was chosen; cursor movement can make that thread inactive, so explicit
     /// selection or reopen refreshes it.

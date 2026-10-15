@@ -1,0 +1,115 @@
+{
+  "format": "recode.schema_function_snapshot",
+  "version": 1,
+  "targetKey": "fixture_update_object_array",
+  "schemaId": "target.enter",
+  "schemaFingerprint": "12b0c85aa6d53046",
+  "abi": {
+    "architecture": "x86_64",
+    "pointerBytes": 8,
+    "byteOrder": "little",
+    "callingConvention": "windows_x64"
+  },
+  "assurance": {
+    "schemaCoverage": "declared_complete",
+    "concurrency": "isolated"
+  },
+  "arguments": [
+    {
+      "id": "arg.objects",
+      "typeId": "FixtureObject*",
+      "value": {
+        "kind": "object_reference",
+        "objectId": "objects",
+        "offset": 0
+      }
+    }
+  ],
+  "layout": {
+    "objects": [
+      {
+        "id": "objects",
+        "byteSize": 32,
+        "alignment": 4,
+        "ownership": "arena"
+      }
+    ],
+    "aliases": [
+      {
+        "id": "target.enter.objects",
+        "objectId": "objects",
+        "offset": 0
+      }
+    ],
+    "cells": [
+      {
+        "id": "objects.limit",
+        "objectId": "objects",
+        "offset": 8,
+        "elementWidth": 4,
+        "count": 2,
+        "stride": 16,
+        "encoding": "bytes",
+        "read": true,
+        "write": false
+      },
+      {
+        "id": "objects.value",
+        "objectId": "objects",
+        "offset": 0,
+        "elementWidth": 4,
+        "count": 2,
+        "stride": 16,
+        "encoding": "bytes",
+        "read": true,
+        "write": true
+      }
+    ],
+    "targetCells": [
+      "objects.limit",
+      "objects.value"
+    ]
+  },
+  "base": [
+    {
+      "cellId": "objects.limit",
+      "hex": "0a00000014000000"
+    },
+    {
+      "cellId": "objects.value",
+      "hex": "0100000002000000"
+    }
+  ],
+  "calls": [],
+  "postCalls": [],
+  "finalDelta": {
+    "byteChanges": [
+      {
+        "cellId": "objects.value",
+        "offset": 0,
+        "hex": "0b000000"
+      },
+      {
+        "cellId": "objects.value",
+        "offset": 4,
+        "hex": "16000000"
+      }
+    ],
+    "referenceChanges": []
+  },
+  "leave": {
+    "bindings": [
+      {
+        "id": "result",
+        "typeId": "i32",
+        "value": {
+          "kind": "bytes",
+          "hex": "21000000"
+        }
+      }
+    ],
+    "values": [],
+    "writeCells": []
+  },
+  "completion": "normal_return"
+}
