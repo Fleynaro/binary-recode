@@ -2349,7 +2349,10 @@ TEST(GlobalDfgLowPcodeReports, DiscriminatorSelectsVehicleAndPedFields) {
             EXPECT_NE(guard->second.expression.find("const:2:4"), std::string::npos)
                 << "Ped field at byte offset " << *access.normalized_offset << " lost its type == 2 guard: "
                 << guard->second.expression;
-            EXPECT_NE(guard->second.expression.find("!("), std::string::npos)
+            // The guard renderer may encode the false vehicle arm as either a negated equality or normalized !=.
+            const bool rejects_vehicle_tag = guard->second.expression.find("!= const:1:4") != std::string::npos ||
+                                             guard->second.expression.find("!(") != std::string::npos;
+            EXPECT_TRUE(rejects_vehicle_tag)
                 << "Ped field must retain the false edge of the prior vehicle comparison";
         }
     }

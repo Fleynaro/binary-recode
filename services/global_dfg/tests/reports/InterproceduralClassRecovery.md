@@ -299,17 +299,17 @@ Each row is one machine LOAD or STORE. Pointer-chain offsets show the nested der
 | family-actor | actor_access_X / O5 | 8 | LOAD | root | 0x8 | 4 | true | 10, 11 | — | complete |
 | family-actor | actor_constructor / O7 | 4 | STORE | root | 0x8 | 4 | true | none | — | complete |
 | family-actor | player_constructor / O7 | 5 | STORE | root | 0x8 | 4 | true | none | — | complete |
-| family-actor | actor_access_X / O15 | 8 | LOAD | root | 0x10 | 8 | (true && unique:131368:4 == const:10:4) | 10 | — | complete |
-| family-actor | actor_access_X / O26 | 8 | LOAD | root | 0x10 | 8 | ((true && !(unique:131368:4 == const:10:4)) && unique:131368:4 == const:11:4) | 11 | — | complete |
+| family-actor | actor_access_X / O15 | 8 | LOAD | root | 0x10 | 8 | (true && value:v5[unique:131368:4] == const:10:4) | 10 | — | complete |
+| family-actor | actor_access_X / O26 | 8 | LOAD | root | 0x10 | 8 | ((true && value:v5[unique:131368:4] != const:10:4) && value:v5[unique:131368:4] == const:11:4) | 11 | — | complete |
 | family-actor | actor_constructor / O9 | 4 | STORE | root | 0x10 | 8 | true | none | — | complete |
 | family-actor | actor_nested_writer / O2 | 9 | LOAD | root | 0x10 | 8 | true | none | — | complete |
-| family-actor | actor_access_X / O12 | 8 | LOAD | root | 0x30 | 8 | (true && unique:131368:4 == const:10:4) | 10 | — | complete |
-| family-actor | actor_access_X / O20 | 8 | STORE | root | 0x30 | 8 | (true && unique:131368:4 == const:10:4) | 10 | — | complete |
+| family-actor | actor_access_X / O12 | 8 | LOAD | root | 0x30 | 8 | (true && value:v5[unique:131368:4] == const:10:4) | 10 | — | complete |
+| family-actor | actor_access_X / O20 | 8 | STORE | root | 0x30 | 8 | (true && value:v5[unique:131368:4] == const:10:4) | 10 | — | complete |
 | family-actor | player_constructor / O9 | 5 | STORE | root | 0x30 | 8 | true | 10 | — | complete |
-| family-actor | actor_access_X / O23 | 8 | LOAD | root | 0x34 | 4 | ((true && !(unique:131368:4 == const:10:4)) && unique:131368:4 == const:11:4) | 11 | — | complete |
-| family-actor | actor_access_X / O30 | 8 | STORE | root | 0x34 | 4 | ((true && !(unique:131368:4 == const:10:4)) && unique:131368:4 == const:11:4) | 11 | — | complete |
-| family-actor | actor_access_X / O17 | 8 | LOAD | root → 0x10 | 0x24 | 4 | (true && unique:131368:4 == const:10:4) | none | — | complete |
-| family-actor | actor_access_X / O28 | 8 | LOAD | root → 0x10 | 0x24 | 4 | ((true && !(unique:131368:4 == const:10:4)) && unique:131368:4 == const:11:4) | none | — | complete |
+| family-actor | actor_access_X / O23 | 8 | LOAD | root | 0x34 | 4 | ((true && value:v5[unique:131368:4] != const:10:4) && value:v5[unique:131368:4] == const:11:4) | 11 | — | complete |
+| family-actor | actor_access_X / O30 | 8 | STORE | root | 0x34 | 4 | ((true && value:v5[unique:131368:4] != const:10:4) && value:v5[unique:131368:4] == const:11:4) | 11 | — | complete |
+| family-actor | actor_access_X / O17 | 8 | LOAD | root → 0x10 | 0x24 | 4 | (true && value:v5[unique:131368:4] == const:10:4) | none | — | complete |
+| family-actor | actor_access_X / O28 | 8 | LOAD | root → 0x10 | 0x24 | 4 | ((true && value:v5[unique:131368:4] != const:10:4) && value:v5[unique:131368:4] == const:11:4) | none | — | complete |
 | family-actor | actor_nested_writer / O4 | 9 | STORE | root → 0x10 | 0x24 | 4 | true | none | — | complete |
 | family-camera | camera_sample / O2 | 11 | LOAD | root | 0x0 | 4 | true | none | — | complete |
 | family-camera | camera_sample / O5 | 11 | STORE | root | 0x8 | 4 | true | none | — | complete |
@@ -324,21 +324,21 @@ Each row is one machine LOAD or STORE. Pointer-chain offsets show the nested der
 | family-entity | entity_access_X / O5 | 6 | LOAD | root | 0x8 | 4 | true | 1, 2 | — | complete |
 | family-entity | entity_constructor / O7 | 2 | STORE | root | 0x8 | 4 | true | none | — | complete |
 | family-entity | vehicle_constructor / O7 | 3 | STORE | root | 0x8 | 4 | true | none | — | complete |
-| family-entity | entity_access_X / O15 | 6 | LOAD | root | 0x10 | 8 | (true && unique:65832:4 == const:1:4) | 1 | — | complete |
-| family-entity | entity_access_X / O30 | 6 | LOAD | root | 0x10 | 8 | ((true && !(unique:65832:4 == const:1:4)) && unique:65832:4 == const:2:4) | 2 | — | complete |
+| family-entity | entity_access_X / O15 | 6 | LOAD | root | 0x10 | 8 | (true && value:v5[unique:65832:4] == const:1:4) | 1 | — | complete |
+| family-entity | entity_access_X / O30 | 6 | LOAD | root | 0x10 | 8 | ((true && value:v5[unique:65832:4] != const:1:4) && value:v5[unique:65832:4] == const:2:4) | 2 | — | complete |
 | family-entity | entity_constructor / O9 | 2 | STORE | root | 0x10 | 8 | true | none | — | complete |
 | family-entity | entity_nested_writer / O2 | 7 | LOAD | root | 0x10 | 8 | true | none | — | complete |
-| family-entity | entity_access_X / O12 | 6 | LOAD | root | 0x20 | 8 | (true && unique:65832:4 == const:1:4) | 1 | — | complete |
-| family-entity | entity_access_X / O24 | 6 | STORE | root | 0x20 | 8 | (true && unique:65832:4 == const:1:4) | 1 | — | complete |
+| family-entity | entity_access_X / O12 | 6 | LOAD | root | 0x20 | 8 | (true && value:v5[unique:65832:4] == const:1:4) | 1 | — | complete |
+| family-entity | entity_access_X / O24 | 6 | STORE | root | 0x20 | 8 | (true && value:v5[unique:65832:4] == const:1:4) | 1 | — | complete |
 | family-entity | vehicle_constructor / O9 | 3 | STORE | root | 0x20 | 8 | true | 1 | — | complete |
-| family-entity | entity_access_X / O27 | 6 | LOAD | root | 0x24 | 4 | ((true && !(unique:65832:4 == const:1:4)) && unique:65832:4 == const:2:4) | 2 | — | complete |
-| family-entity | entity_access_X / O34 | 6 | STORE | root | 0x24 | 4 | ((true && !(unique:65832:4 == const:1:4)) && unique:65832:4 == const:2:4) | 2 | — | complete |
-| family-entity | entity_access_X / O20 | 6 | LOAD | root | 0x28 | 8 | (true && unique:65832:4 == const:1:4) | 1 | — | complete |
+| family-entity | entity_access_X / O27 | 6 | LOAD | root | 0x24 | 4 | ((true && value:v5[unique:65832:4] != const:1:4) && value:v5[unique:65832:4] == const:2:4) | 2 | — | complete |
+| family-entity | entity_access_X / O34 | 6 | STORE | root | 0x24 | 4 | ((true && value:v5[unique:65832:4] != const:1:4) && value:v5[unique:65832:4] == const:2:4) | 2 | — | complete |
+| family-entity | entity_access_X / O20 | 6 | LOAD | root | 0x28 | 8 | (true && value:v5[unique:65832:4] == const:1:4) | 1 | — | complete |
 | family-entity | vehicle_constructor / O11 | 3 | STORE | root | 0x28 | 8 | true | 1 | — | complete |
-| family-entity | entity_access_X / O17 | 6 | LOAD | root → 0x10 | 0x20 | 4 | (true && unique:65832:4 == const:1:4) | none | — | complete |
-| family-entity | entity_access_X / O32 | 6 | LOAD | root → 0x10 | 0x20 | 4 | ((true && !(unique:65832:4 == const:1:4)) && unique:65832:4 == const:2:4) | none | — | complete |
+| family-entity | entity_access_X / O17 | 6 | LOAD | root → 0x10 | 0x20 | 4 | (true && value:v5[unique:65832:4] == const:1:4) | none | — | complete |
+| family-entity | entity_access_X / O32 | 6 | LOAD | root → 0x10 | 0x20 | 4 | ((true && value:v5[unique:65832:4] != const:1:4) && value:v5[unique:65832:4] == const:2:4) | none | — | complete |
 | family-entity | entity_nested_writer / O4 | 7 | STORE | root → 0x10 | 0x20 | 4 | true | none | — | complete |
-| family-entity | entity_access_X / O22 | 6 | LOAD | root → 0x28 | 0x20 | 8 | (true && unique:65832:4 == const:1:4) | none | — | complete |
+| family-entity | entity_access_X / O22 | 6 | LOAD | root → 0x28 | 0x20 | 8 | (true && value:v5[unique:65832:4] == const:1:4) | none | — | complete |
 | family-recursive-node | recursive_A / O2 | 14 | LOAD | root | 0x8 | 4 | true | none | — | complete |
 | family-stack-argument | fifth_argument_method / O4 | 13 | LOAD | root | 0x40 | 8 | true | none | — | complete |
 
@@ -386,14 +386,14 @@ Caller guards remain separate from each callee-local field guard. The rows below
 
 | Query | Call-site chain | Caller guard | Callee-local guard | Compatibility | Object binding | Context |
 |---|---|---|---|---|---|---|
-| Entity vehicle_value contexts | entity_parameter_B@ram:77824/g:24/call:77824:0 | true | (true && unique:65832:4 == const:1:4) (complete) | unknown | unproven | resolved context |
-| Entity vehicle_value contexts | handle_vehicle@ram:69632/g:18/call:69637:0 | (true && unique:69896:4 == const:1:4) | (true && unique:65832:4 == const:1:4) (complete) | compatible | proven | resolved context |
-| Entity vehicle_value contexts | entity_parameter_B@ram:77824/g:24/call:77824:0<br/>entity_parameter_A@ram:78080/g:25/call:78080:0 | true | (true && unique:65832:4 == const:1:4) (complete) | unknown | unproven | resolved context |
-| Entity ped_value contexts | entity_parameter_B@ram:77824/g:24/call:77824:0 | true | ((true && !(unique:65832:4 == const:1:4)) && unique:65832:4 == const:2:4) (complete) | unknown | unproven | resolved context |
-| Entity ped_value contexts | handle_ped@ram:73728/g:19/call:73733:0 | (true && unique:73992:4 == const:2:4) | ((true && !(unique:65832:4 == const:1:4)) && unique:65832:4 == const:2:4) (complete) | compatible | proven | resolved context |
-| Entity ped_value contexts | entity_parameter_B@ram:77824/g:24/call:77824:0<br/>entity_parameter_A@ram:78080/g:25/call:78080:0 | true | ((true && !(unique:65832:4 == const:1:4)) && unique:65832:4 == const:2:4) (complete) | unknown | unproven | resolved context |
-| Actor player_value contexts | actor_player_guard@ram:135168/g:20/call:135173:0 | (true && unique:135432:4 == const:10:4) | (true && unique:131368:4 == const:10:4) (complete) | compatible | proven | resolved context |
-| Actor npc_value contexts | actor_npc_guard@ram:139264/g:21/call:139269:0 | (true && unique:139528:4 == const:11:4) | ((true && !(unique:131368:4 == const:10:4)) && unique:131368:4 == const:11:4) (complete) | compatible | proven | resolved context |
+| Entity vehicle_value contexts | entity_parameter_B@ram:77824/g:24/call:77824:0 | true | (true && value:v5[unique:65832:4] == const:1:4) (complete) | unknown | unproven | resolved context |
+| Entity vehicle_value contexts | handle_vehicle@ram:69632/g:18/call:69637:0 | (true && value:v2[unique:69896:4] == const:1:4) | (true && value:v5[unique:65832:4] == const:1:4) (complete) | compatible | proven | resolved context |
+| Entity vehicle_value contexts | entity_parameter_B@ram:77824/g:24/call:77824:0<br/>entity_parameter_A@ram:78080/g:25/call:78080:0 | true | (true && value:v5[unique:65832:4] == const:1:4) (complete) | unknown | unproven | resolved context |
+| Entity ped_value contexts | entity_parameter_B@ram:77824/g:24/call:77824:0 | true | ((true && value:v5[unique:65832:4] != const:1:4) && value:v5[unique:65832:4] == const:2:4) (complete) | unknown | unproven | resolved context |
+| Entity ped_value contexts | handle_ped@ram:73728/g:19/call:73733:0 | (true && value:v2[unique:73992:4] == const:2:4) | ((true && value:v5[unique:65832:4] != const:1:4) && value:v5[unique:65832:4] == const:2:4) (complete) | compatible | proven | resolved context |
+| Entity ped_value contexts | entity_parameter_B@ram:77824/g:24/call:77824:0<br/>entity_parameter_A@ram:78080/g:25/call:78080:0 | true | ((true && value:v5[unique:65832:4] != const:1:4) && value:v5[unique:65832:4] == const:2:4) (complete) | unknown | unproven | resolved context |
+| Actor player_value contexts | actor_player_guard@ram:135168/g:20/call:135173:0 | (true && value:v2[unique:135432:4] == const:10:4) | (true && value:v5[unique:131368:4] == const:10:4) (complete) | compatible | proven | resolved context |
+| Actor npc_value contexts | actor_npc_guard@ram:139264/g:21/call:139269:0 | (true && value:v2[unique:139528:4] == const:11:4) | ((true && value:v5[unique:131368:4] != const:10:4) && value:v5[unique:131368:4] == const:11:4) (complete) | compatible | proven | resolved context |
 
 ## Caller-provided stack inputs
 
