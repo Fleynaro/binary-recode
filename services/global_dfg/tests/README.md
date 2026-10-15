@@ -7,6 +7,9 @@ fragments, contextual tag filtering, persistence, scale, telemetry, and report o
 - [BOUNDARY_INTEGRATION_TEST_PLAN.md](BOUNDARY_INTEGRATION_TEST_PLAN.md) proposes ten additional realistic boundary
   scenarios, with priorities, distinct coverage gaps, semantic/traversal assertions, and report requirements.
   It distinguishes confirmed test coverage from source-level risk hypotheses and documented precision limits.
+- [SIMD and packed-bit flow plan](../review/2026-10-15_19-40-57_simd-bit-range-flow-plan.md) proposes sparse bit-range
+  transfer semantics and 16 integration scenarios for wide structure copies, narrow reads, packed fields,
+  arithmetic/writeback, and interprocedural traversal. It is a design proposal, not implemented coverage.
 - [CMakeLists.txt](CMakeLists.txt) creates global_dfg_tests, links the service and GoogleTest, and supplies generated
   and checked-in report roots.
 - [global_dfg_tests.cppm](global_dfg_tests.cppm) covers the portable core contract and service/query behaviors.
