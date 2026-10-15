@@ -15,6 +15,8 @@ struct SnapshotFunctionIdentity final {
     std::string module;
     /// Stable image-relative function entry used only to reject stale snapshots; this is not a callable address.
     std::uint64_t relative_entry{};
+    /// Imported symbol name when the identity represents an external import instead of an image entry.
+    std::string symbol;
 };
 
 /// Carries one compile-time call-site argument to a type-erased mock boundary.

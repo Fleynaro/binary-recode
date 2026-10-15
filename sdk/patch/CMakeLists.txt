@@ -68,7 +68,7 @@ if(RECODE_PATCH_BUILD_TEST_RUNTIME)
     target_sources(recode_patch_test_runtime PUBLIC
         FILE_SET cxx_modules TYPE CXX_MODULES
         BASE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}"
-        FILES snapshot_test_runtime.cppm
+        FILES snapshot_schema_adapter.cppm snapshot_test_runtime.cppm
     )
     add_library(ReCode::PatchTestRuntime ALIAS recode_patch_test_runtime)
     target_compile_features(recode_patch_test_runtime PUBLIC cxx_std_23)
