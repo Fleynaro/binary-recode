@@ -58,7 +58,7 @@ The schema documents and their field constraints are listed in [`services/test_s
 
 The provider-independent recorder tests use compiled fixture functions and a scripted debugger provider. They compare complete JSON output against reviewed snapshots and cover arrays, globals, pointer graphs, classes, nested calls, mock effects, and named Windows imports. The High-Pcode schema tests send hand-authored Low-Pcode through the production decompiler and compare the complete derived schema with checked-in JSON baselines. See [the service test guide](../services/test_snapshots/tests/README.md).
 
-The runtime RPC snapshot golden tests are in [`backend_service_snapshot_tests.cppm`](../runtime/rpc/tests/backend_service_snapshot_tests.cppm). Native Windows TTD replay contract tests are maintained separately in [`replay_contract_tests.cppm`](../services/debugger/win_ttd/tests/replay_contract_tests.cppm).
+The runtime RPC snapshot golden tests are in [`backend_service_snapshot_tests.cppm`](../runtime/rpc/tests/integration/backend_service_snapshot_tests.cppm). Native Windows TTD replay contract tests are maintained separately in [`replay_contract_tests.cppm`](../services/debugger/win_ttd/tests/replay_contract_tests.cppm).
 
 Run the focused suites from the repository root:
 

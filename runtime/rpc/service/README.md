@@ -76,7 +76,7 @@ algorithms live in the `source/` child package.
 - Parent package: [`runtime/rpc`](../README.md).
 - Parent module list: [`runtime/rpc/CMakeLists.txt`](../CMakeLists.txt).
 - Owning tests: [`runtime/rpc/tests`](../tests/README.md), including listing
-  behavior in [`backend_service_integration_tests.cppm`](../tests/backend_service_integration_tests.cppm).
+  behavior in [`backend_service_integration_tests.cppm`](../tests/integration/backend_service_integration_tests.cppm).
 
 ## Ownership and dependencies
 
@@ -95,4 +95,4 @@ The module is registered in the RPC CMake module file set. Use
 `build.bat rpc --test` from the repository root to compile the RPC target and
 run its contract and integration tests. The real-backend integration fixture
 covers function, listing, type, and search endpoint behavior; isolated project endpoint
-contracts live in [`tests/project_endpoint_tests.cppm`](../tests/project_endpoint_tests.cppm).
+contracts live in [`tests/project_endpoint_tests.cppm`](../tests/unit/project_endpoint_tests.cppm).

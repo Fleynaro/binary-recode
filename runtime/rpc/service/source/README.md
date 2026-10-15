@@ -132,9 +132,9 @@ low-priority worker and generation-status endpoint.
 - Backend composition and query adapter:
   [`runtime/rpc/backend_service.cppm`](../../backend_service.cppm).
 - Type layout and generated-source integration tests:
-  [`runtime/rpc/tests/backend_service_integration_tests.cppm`](../../tests/backend_service_integration_tests.cppm).
+  [`runtime/rpc/tests/backend_service_integration_tests.cppm`](../../tests/integration/backend_service_integration_tests.cppm).
 - Direct protocol and algorithm tests:
-  [`runtime/rpc/tests/rpc_tests.cppm`](../../tests/rpc_tests.cppm).
+  [`runtime/rpc/tests/rpc_tests.cppm`](../../tests/unit/rpc_tests.cppm).
 
 ## Ownership and dependencies
 

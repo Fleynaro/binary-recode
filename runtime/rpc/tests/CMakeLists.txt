@@ -9,49 +9,51 @@ target_sources(recode_runtime_rpc_tests PRIVATE
     FILE_SET cxx_modules TYPE CXX_MODULES
     BASE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}"
     FILES
-        debugger_json_tests.cppm
-        function_listing_tests.cppm
-        generated_function_artifact_tests.cppm
-        generated_source_repository_tests.cppm
-        http_protocol_tests.cppm
-        rpc_tests.cppm
-        runtime_patch_artifact_tests.cppm
-        runtime_patch_test_directory.cppm
-        scoped_rpc_project.cppm
-        source_generation_policy_tests.cppm
-        transport_server_tests.cppm
-        type_rendering_tests.cppm
-        backend_service_integration_tests.cppm
-        integration_test_helpers.cppm
-        integration_debug_session_cleanup.cppm
-        integration_runtime_patch_handle.cppm
-        integration_runtime_patch_process.cppm
-        integration_runtime_patch_directory.cppm
-        integration_project_directory.cppm
-        integration_listing_breakpoint_cleanup.cppm
-        integration_attach_target.cppm
-        integration_http_rpc_client.cppm
-        backend_service_project_tests.cppm
-        backend_service_analysis_tests.cppm
-        backend_service_report_tests.cppm
-        backend_service_query_tests.cppm
-        backend_service_source_map_tests.cppm
-        backend_service_source_mutation_tests.cppm
-        backend_service_type_model_tests.cppm
-        backend_service_type_file_tests.cppm
-        backend_service_source_artifact_tests.cppm
-        backend_service_type_edit_tests.cppm
-        backend_service_search_tests.cppm
-        backend_service_transport_tests.cppm
-        backend_service_runtime_patch_tests.cppm
-        backend_service_debugger_tests.cppm
-        backend_service_trace_tests.cppm
-        backend_service_snapshot_tests.cppm
-        pdb_symbol_resolver.cppm
-        debugger_pcode_tests.cppm
-        project_endpoint_tests.cppm
-        trace_recording_tests.cppm
-        json_tests.cppm
+        # Isolated protocol, rendering, policy and adapter contracts with shared unit-test imports.
+        unit/debugger_json_tests.cppm
+        unit/debugger_pcode_tests.cppm
+        unit/function_listing_tests.cppm
+        unit/generated_function_artifact_tests.cppm
+        unit/generated_source_repository_tests.cppm
+        unit/http_protocol_tests.cppm
+        unit/json_tests.cppm
+        unit/project_endpoint_tests.cppm
+        unit/rpc_tests.cppm
+        unit/runtime_patch_artifact_tests.cppm
+        unit/runtime_patch_test_directory.cppm
+        unit/scoped_rpc_project.cppm
+        unit/source_generation_policy_tests.cppm
+        unit/trace_recording_tests.cppm
+        unit/transport_server_tests.cppm
+        unit/type_rendering_tests.cppm
+        # Real-backend scenarios and their shared integration fixture/support modules.
+        integration/backend_service_analysis_tests.cppm
+        integration/backend_service_debugger_tests.cppm
+        integration/backend_service_integration_tests.cppm
+        integration/backend_service_project_tests.cppm
+        integration/backend_service_query_tests.cppm
+        integration/backend_service_report_tests.cppm
+        integration/backend_service_runtime_patch_tests.cppm
+        integration/backend_service_search_tests.cppm
+        integration/backend_service_snapshot_tests.cppm
+        integration/backend_service_source_artifact_tests.cppm
+        integration/backend_service_source_map_tests.cppm
+        integration/backend_service_source_mutation_tests.cppm
+        integration/backend_service_trace_tests.cppm
+        integration/backend_service_transport_tests.cppm
+        integration/backend_service_type_edit_tests.cppm
+        integration/backend_service_type_file_tests.cppm
+        integration/backend_service_type_model_tests.cppm
+        integration/integration_attach_target.cppm
+        integration/integration_debug_session_cleanup.cppm
+        integration/integration_http_rpc_client.cppm
+        integration/integration_listing_breakpoint_cleanup.cppm
+        integration/integration_project_directory.cppm
+        integration/integration_runtime_patch_directory.cppm
+        integration/integration_runtime_patch_handle.cppm
+        integration/integration_runtime_patch_process.cppm
+        integration/integration_test_helpers.cppm
+        integration/pdb_symbol_resolver.cppm
 )
 target_link_libraries(recode_runtime_rpc_tests PRIVATE
     ReCode::RuntimeRpc
@@ -89,7 +91,7 @@ add_custom_command(TARGET recode_runtime_rpc_tests POST_BUILD
 if(WIN32)
     # Resolve the imported target locally so the test can stage the active configuration's DLL beside its fixture.
     find_package(minhook CONFIG REQUIRED)
-    add_executable(recode_runtime_patch_debuggee runtime_patch_debuggee.cpp)
+    add_executable(recode_runtime_patch_debuggee fixtures/runtime_patch_debuggee.cpp)
     target_compile_features(recode_runtime_patch_debuggee PRIVATE cxx_std_23)
     target_compile_definitions(recode_runtime_patch_debuggee PRIVATE UNICODE _UNICODE)
     # PDB-backed source stepping and variable inspection are required by the runtime-patch debug integration fixture.
@@ -100,7 +102,7 @@ if(WIN32)
     target_sources(recode_runtime_patch_test_dll PRIVATE
         FILE_SET cxx_modules TYPE CXX_MODULES
         BASE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}"
-        FILES runtime_patch_test_dll.cppm
+        FILES fixtures/runtime_patch_test_dll.cppm
     )
     target_link_libraries(recode_runtime_patch_test_dll PRIVATE ReCode::PatchSDK)
     target_compile_features(recode_runtime_patch_test_dll PRIVATE cxx_std_23)
@@ -113,21 +115,21 @@ if(WIN32)
     target_sources(recode_runtime_patch_analyzer_test_dll PRIVATE
         FILE_SET cxx_modules TYPE CXX_MODULES
         BASE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}"
-        FILES runtime_patch_analyzer_test_dll.cppm
+        FILES fixtures/runtime_patch_analyzer_test_dll.cppm
     )
     target_link_libraries(recode_runtime_patch_analyzer_test_dll PRIVATE ReCode::PatchSDK)
     target_compile_features(recode_runtime_patch_analyzer_test_dll PRIVATE cxx_std_23)
     target_compile_definitions(recode_runtime_patch_analyzer_test_dll PRIVATE UNICODE _UNICODE)
 
-    add_executable(recode_rpc_attach_debuggee debugger_attach_debuggee.cpp)
+    add_executable(recode_rpc_attach_debuggee fixtures/debugger_attach_debuggee.cpp)
     target_compile_features(recode_rpc_attach_debuggee PRIVATE cxx_std_23)
     target_compile_definitions(recode_runtime_rpc_tests PRIVATE
         RECODE_RUNTIME_RPC_DEBUGGER_FIXTURE_PATH="${CMAKE_CURRENT_BINARY_DIR}/fixtures/debugger_debuggee.exe"
         RECODE_RUNTIME_RPC_ATTACH_FIXTURE_PATH="$<TARGET_FILE:recode_rpc_attach_debuggee>"
         RECODE_RUNTIME_PATCH_DEBUGGEE_PATH="$<TARGET_FILE:recode_runtime_patch_debuggee>"
         RECODE_RUNTIME_PATCH_DLL_PATH="$<TARGET_FILE:recode_runtime_patch_test_dll>"
-        RECODE_RUNTIME_PATCH_DEBUGGEE_SOURCE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/runtime_patch_debuggee.cpp"
-        RECODE_RUNTIME_PATCH_DLL_SOURCE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/runtime_patch_test_dll.cppm"
+        RECODE_RUNTIME_PATCH_DEBUGGEE_SOURCE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/runtime_patch_debuggee.cpp"
+        RECODE_RUNTIME_PATCH_DLL_SOURCE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/runtime_patch_test_dll.cppm"
         RECODE_RUNTIME_PATCH_ANALYZER_DLL_PATH="$<TARGET_FILE:recode_runtime_patch_analyzer_test_dll>"
         RECODE_RUNTIME_PATCH_MINHOOK_RUNTIME_PATH="$<TARGET_FILE:minhook::minhook>"
     )

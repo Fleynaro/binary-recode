@@ -19,7 +19,7 @@ session facade.
   arrays while retaining JSON-RPC invalid-parameter code `-32602`.
 - Parent package: [`runtime/rpc`](../README.md).
 - Parent build configuration: [`runtime/rpc/CMakeLists.txt`](../CMakeLists.txt).
-- Direct regression coverage: [`runtime/rpc/tests/rpc_tests.cppm`](../tests/rpc_tests.cppm).
+- Direct regression coverage: [`runtime/rpc/tests/rpc_tests.cppm`](../tests/unit/rpc_tests.cppm).
 
 ## Dependencies and invariants
 

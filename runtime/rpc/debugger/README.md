@@ -22,7 +22,7 @@ forwarding, replay cursors, and debugger lifecycle remain owned by
   [`runtime/rpc/debugger_worker.cppm`](../debugger_worker.cppm).
 - Wire contract: [`runtime/rpc/API.md`](../API.md).
 - Owning behavior tests:
-  [`runtime/rpc/tests/backend_service_integration_tests.cppm`](../tests/backend_service_integration_tests.cppm).
+  [`runtime/rpc/tests/backend_service_integration_tests.cppm`](../tests/integration/backend_service_integration_tests.cppm).
 
 ## Ownership and dependencies
 
