@@ -1,5 +1,7 @@
-// Module purpose: This module validates and serializes the provider-independent snapshot model as canonical JSON.
-// It keeps exact value bits and normalized object/code references while excluding all loaded addresses and trace data.
+// Module purpose: This module owns the version-one JSON boundary for provider-independent snapshot artifacts.
+// It serializes normalized snapshot observations and prepared recording routes, and parses user-selected recording
+// schemas back into validated typed requests before the recorder starts a debugger provider. Stable object identities,
+// exact value bits, and deterministic field ordering are preserved while process addresses and trace data stay private.
 module;
 
 #include <nlohmann/json.hpp>
@@ -8,6 +10,7 @@ export module recode.service.test_snapshots.snapshot_json;
 
 import std;
 import recode.core;
+import recode.service.test_snapshots.schema_binder;
 
 export namespace recode::services::test_snapshots {
 namespace core = recode::core;
@@ -645,6 +648,361 @@ using Json = nlohmann::ordered_json;
                   {"schemas", std::move(schemas)}, {"callSites", std::move(calls)},
                   {"callees", std::move(callees)}, {"returnSites", std::move(returns)}};
     return document.dump(2) + "\n";
+}
+
+namespace recording_schema_parse_detail {
+using Json = json_detail::Json;
+
+/// Enforces the published schema's closed-object rule before a custom file enters the recorder.
+/// @param value JSON value that must be one object at this schema level.
+/// @param required Required field names for the selected object kind.
+/// @param optional Optional field names accepted for the selected object kind.
+/// @throws std::invalid_argument When a required key is absent or an unknown key is present.
+void require_keys(const Json& value, std::initializer_list<std::string_view> required,
+                 std::initializer_list<std::string_view> optional = {}) {
+    if (!value.is_object())
+        throw std::invalid_argument("schema member must be a JSON object");
+    for (const auto key : required) {
+        if (!value.contains(key))
+            throw std::invalid_argument("schema object is missing required field '" + std::string{key} + "'");
+    }
+    for (const auto& [key, unused] : value.items()) {
+        static_cast<void>(unused);
+        const auto accepted = [&](std::string_view candidate) { return candidate == key; };
+        if (std::ranges::none_of(required, accepted) && std::ranges::none_of(optional, accepted))
+            throw std::invalid_argument("schema object contains unknown field '" + key + "'");
+    }
+}
+
+/// Decodes a module-qualified symbol or RVA without accepting ambiguous selectors.
+/// @param value JSON selector object from the recording schema.
+/// @return Address-free selector used by the provider-independent recorder.
+/// @throws std::invalid_argument When the selector is incomplete or names both forms of identity.
+[[nodiscard]] core::SnapshotAddressSelector selector(const Json& value) {
+    require_keys(value, {"module"}, {"symbol", "relativeAddress"});
+    core::SnapshotAddressSelector result;
+    result.module = value.at("module").get<std::string>();
+    if (value.contains("symbol"))
+        result.symbol = value.at("symbol").get<std::string>();
+    if (value.contains("relativeAddress"))
+        result.relative_address = value.at("relativeAddress").get<std::uint64_t>();
+    if (result.symbol.empty() == !result.relative_address.has_value())
+        throw std::invalid_argument("selector must contain exactly one nonempty symbol or relativeAddress");
+    return result;
+}
+
+/// Decodes one register, module, or previously bound-object root for an address expression.
+/// @param value JSON root object from a prepared capture object.
+/// @return Typed root preserving the exact stable address source.
+/// @throws std::invalid_argument When the selected root kind has invalid fields or is unknown.
+[[nodiscard]] core::SnapshotAddressRoot address_root(const Json& value) {
+    if (!value.is_object() || !value.contains("kind"))
+        throw std::invalid_argument("address root must declare its kind");
+    const auto kind = value.at("kind").get<std::string>();
+    core::SnapshotAddressRoot result;
+    if (kind == "register") {
+        require_keys(value, {"kind", "register"});
+        result.kind = core::SnapshotAddressRootKind::register_value;
+        result.register_name = value.at("register").get<std::string>();
+    } else if (kind == "module_symbol") {
+        require_keys(value, {"kind", "module"}, {"symbol", "relativeAddress"});
+        result.kind = core::SnapshotAddressRootKind::module_symbol;
+        result.module = value.at("module").get<std::string>();
+        if (value.contains("symbol"))
+            result.symbol = value.at("symbol").get<std::string>();
+        if (value.contains("relativeAddress"))
+            result.relative_address = value.at("relativeAddress").get<std::uint64_t>();
+        if (result.symbol.empty() == !result.relative_address.has_value())
+            throw std::invalid_argument("module root must contain exactly one nonempty symbol or relativeAddress");
+    } else if (kind == "bound_object") {
+        require_keys(value, {"kind", "schemaId", "objectId"});
+        result.kind = core::SnapshotAddressRootKind::bound_object;
+        result.schema_id = value.at("schemaId").get<std::string>();
+        result.object_id = value.at("objectId").get<std::string>();
+    } else {
+        throw std::invalid_argument("address root kind must be register, module_symbol, or bound_object");
+    }
+    return result;
+}
+
+/// Decodes one memory address transformation while preserving its signed constant offset.
+/// @param value JSON address step selected by an object route.
+/// @return Typed add-offset or pointer-dereference operation.
+/// @throws std::invalid_argument When the step has an unknown kind or unrelated fields.
+[[nodiscard]] core::SnapshotAddressStep address_step(const Json& value) {
+    if (!value.is_object() || !value.contains("kind"))
+        throw std::invalid_argument("address step must declare its kind");
+    const auto kind = value.at("kind").get<std::string>();
+    if (kind == "add_offset") {
+        require_keys(value, {"kind", "offset"});
+        return {core::SnapshotAddressStepKind::add_offset, value.at("offset").get<std::int64_t>()};
+    }
+    if (kind == "dereference_pointer") {
+        require_keys(value, {"kind"});
+        return {core::SnapshotAddressStepKind::dereference_pointer, 0};
+    }
+    throw std::invalid_argument("address step kind must be add_offset or dereference_pointer");
+}
+
+/// Decodes an explicit memory extent and its configured fallback limits.
+/// @param value JSON extent variant from an object schema.
+/// @return Typed fixed, count-bound, or configured-window extent.
+/// @throws std::invalid_argument When an extent variant is unknown or incomplete.
+[[nodiscard]] core::SnapshotObjectSchema parse_object(const Json& value) {
+    require_keys(value, {"id", "base", "extent", "alignment", "onNull"});
+    core::SnapshotObjectSchema result;
+    result.object_id = value.at("id").get<std::string>();
+    const auto& base = value.at("base");
+    require_keys(base, {"root", "steps"});
+    result.base.root = address_root(base.at("root"));
+    for (const auto& step : base.at("steps"))
+        result.base.steps.push_back(address_step(step));
+
+    const auto& extent = value.at("extent");
+    if (!extent.is_object() || !extent.contains("kind"))
+        throw std::invalid_argument("object extent must declare its kind");
+    const auto extent_kind = extent.at("kind").get<std::string>();
+    if (extent_kind == "fixed") {
+        require_keys(extent, {"kind", "bytes"});
+        result.extent_kind = core::SnapshotExtentKind::fixed;
+        result.fixed_bytes = extent.at("bytes").get<std::uint64_t>();
+    } else if (extent_kind == "count_binding") {
+        require_keys(extent, {"kind", "bindingId", "elementStride", "maximumElements"});
+        result.extent_kind = core::SnapshotExtentKind::count_binding;
+        result.count_binding_id = extent.at("bindingId").get<std::string>();
+        result.element_stride = extent.at("elementStride").get<std::uint32_t>();
+        result.maximum_elements = extent.at("maximumElements").get<std::uint32_t>();
+    } else if (extent_kind == "configured_window") {
+        require_keys(extent, {"kind", "elementStride", "maximumElements"});
+        result.extent_kind = core::SnapshotExtentKind::configured_window;
+        result.element_stride = extent.at("elementStride").get<std::uint32_t>();
+        result.maximum_elements = extent.at("maximumElements").get<std::uint32_t>();
+    } else {
+        throw std::invalid_argument("object extent kind must be fixed, count_binding, or configured_window");
+    }
+    result.alignment = value.at("alignment").get<std::uint32_t>();
+    const auto null_policy = value.at("onNull").get<std::string>();
+    if (null_policy == "error")
+        result.on_null = core::SnapshotNullPolicy::error;
+    else if (null_policy == "absent")
+        result.on_null = core::SnapshotNullPolicy::absent;
+    else
+        throw std::invalid_argument("object onNull must be error or absent");
+    return result;
+}
+
+/// Decodes one register/stack ABI binding with its exact byte slice and normalization policy.
+/// @param value JSON binding object from a capture schema.
+/// @return Typed binding consumed at the declared observation boundary.
+/// @throws std::invalid_argument When storage location or encoding is malformed.
+[[nodiscard]] core::SnapshotBindingSchema parse_binding(const Json& value) {
+    require_keys(value, {"id", "role", "typeId", "width", "encoding", "location"}, {"argumentIndex"});
+    core::SnapshotBindingSchema result;
+    result.binding_id = value.at("id").get<std::string>();
+    result.role = value.at("role").get<std::string>();
+    result.type_id = value.at("typeId").get<std::string>();
+    result.width = value.at("width").get<std::uint32_t>();
+    if (value.contains("argumentIndex"))
+        result.argument_index = value.at("argumentIndex").get<std::uint32_t>();
+    const auto encoding = value.at("encoding").get<std::string>();
+    if (encoding == "bytes")
+        result.encoding = core::SnapshotCellEncoding::bytes;
+    else if (encoding == "data_pointer")
+        result.encoding = core::SnapshotCellEncoding::data_pointer;
+    else if (encoding == "code_pointer")
+        result.encoding = core::SnapshotCellEncoding::code_pointer;
+    else if (encoding == "address_or_bytes")
+        result.encoding = core::SnapshotCellEncoding::address_or_bytes;
+    else
+        throw std::invalid_argument("binding encoding is unknown");
+
+    const auto& location = value.at("location");
+    if (!location.is_object() || !location.contains("kind"))
+        throw std::invalid_argument("binding location must declare its kind");
+    const auto location_kind = location.at("kind").get<std::string>();
+    if (location_kind == "register") {
+        require_keys(location, {"kind", "register", "registerByteOffset"});
+        result.register_name = location.at("register").get<std::string>();
+        result.register_byte_offset = location.at("registerByteOffset").get<std::uint32_t>();
+    } else if (location_kind == "stack") {
+        require_keys(location, {"kind", "stackPointerOffset"});
+        result.stack_pointer_offset = location.at("stackPointerOffset").get<std::int64_t>();
+    } else {
+        throw std::invalid_argument("binding location kind must be register or stack");
+    }
+    return result;
+}
+
+/// Decodes one memory cell, including its fixed, binding-derived, or configured repetition rule.
+/// @param value JSON cell object from a capture schema.
+/// @return Typed memory cell with explicit read/write semantics.
+/// @throws std::invalid_argument When repeat or encoding values are malformed.
+[[nodiscard]] core::SnapshotCellSchema parse_cell(const Json& value) {
+    require_keys(value, {"id", "objectId", "offset", "elementWidth", "stride", "repeat", "encoding", "read",
+                         "write"});
+    core::SnapshotCellSchema result;
+    result.cell_id = value.at("id").get<std::string>();
+    result.object_id = value.at("objectId").get<std::string>();
+    result.offset = value.at("offset").get<std::uint64_t>();
+    result.element_width = value.at("elementWidth").get<std::uint32_t>();
+    result.stride = value.at("stride").get<std::uint32_t>();
+    result.read = value.at("read").get<bool>();
+    result.write = value.at("write").get<bool>();
+    const auto encoding = value.at("encoding").get<std::string>();
+    if (encoding == "bytes")
+        result.encoding = core::SnapshotCellEncoding::bytes;
+    else if (encoding == "data_pointer")
+        result.encoding = core::SnapshotCellEncoding::data_pointer;
+    else if (encoding == "code_pointer")
+        result.encoding = core::SnapshotCellEncoding::code_pointer;
+    else if (encoding == "address_or_bytes")
+        result.encoding = core::SnapshotCellEncoding::address_or_bytes;
+    else
+        throw std::invalid_argument("cell encoding is unknown");
+
+    const auto& repeat = value.at("repeat");
+    if (!repeat.is_object() || !repeat.contains("kind"))
+        throw std::invalid_argument("cell repeat rule must declare its kind");
+    const auto repeat_kind = repeat.at("kind").get<std::string>();
+    if (repeat_kind == "fixed") {
+        require_keys(repeat, {"kind", "count"});
+        result.count_kind = core::SnapshotCountKind::fixed;
+        result.fixed_count = repeat.at("count").get<std::uint32_t>();
+    } else if (repeat_kind == "binding") {
+        require_keys(repeat, {"kind", "bindingId", "maximumCount"});
+        result.count_kind = core::SnapshotCountKind::binding;
+        result.count_binding_id = repeat.at("bindingId").get<std::string>();
+        result.maximum_count = repeat.at("maximumCount").get<std::uint32_t>();
+    } else if (repeat_kind == "configured") {
+        require_keys(repeat, {"kind", "maximumCount"});
+        result.count_kind = core::SnapshotCountKind::configured;
+        result.maximum_count = repeat.at("maximumCount").get<std::uint32_t>();
+    } else {
+        throw std::invalid_argument("cell repeat kind must be fixed, binding, or configured");
+    }
+    return result;
+}
+
+/// Decodes one capture boundary and all of its object, binding, and memory-cell declarations.
+/// @param value JSON capture schema from the version-one recording document.
+/// @return Typed schema preserving array order for deterministic recording output.
+/// @throws std::invalid_argument When the phase or any declared collection is malformed.
+[[nodiscard]] core::SnapshotCaptureSchema parse_capture_schema(const Json& value) {
+    require_keys(value, {"id", "fingerprint", "phase", "objects", "bindings", "cells"});
+    core::SnapshotCaptureSchema result;
+    result.schema_id = value.at("id").get<std::string>();
+    result.fingerprint = value.at("fingerprint").get<std::string>();
+    const auto phase = value.at("phase").get<std::string>();
+    if (phase == "target_enter")
+        result.phase = core::SnapshotObservationPhase::target_enter;
+    else if (phase == "before_call")
+        result.phase = core::SnapshotObservationPhase::before_call;
+    else if (phase == "after_call")
+        result.phase = core::SnapshotObservationPhase::after_call;
+    else if (phase == "target_leave")
+        result.phase = core::SnapshotObservationPhase::target_leave;
+    else
+        throw std::invalid_argument("capture schema phase is unknown");
+    for (const auto& object : value.at("objects"))
+        result.objects.push_back(parse_object(object));
+    for (const auto& binding : value.at("bindings"))
+        result.bindings.push_back(parse_binding(binding));
+    for (const auto& cell : value.at("cells"))
+        result.cells.push_back(parse_cell(cell));
+    return result;
+}
+
+/// Converts one schema file into the typed request accepted by the snapshot recorder.
+/// @param source UTF-8 version-one recording schema document from the selected function's schemas directory.
+/// @return Typed schema that has passed the same semantic binder used before provider execution.
+/// @errors Returns invalid_argument for malformed JSON, unknown fields, unsupported variants, or invalid references.
+[[nodiscard]] core::Result<core::SnapshotRecordingRequest> parse(std::string_view source) {
+    try {
+        const auto document = Json::parse(source);
+        require_keys(document, {"format", "version", "target", "abi", "limits", "schemas", "callSites", "callees",
+                                "returnSites"});
+        if (document.at("format") != "recode.snapshot_recording_schema" || document.at("version") != 1)
+            throw std::invalid_argument("format must be recode.snapshot_recording_schema version 1");
+
+        core::SnapshotRecordingRequest request;
+        const auto& target = document.at("target");
+        require_keys(target, {"key", "identity", "enterSchemaId", "leaveSchemaId"});
+        request.target_key = target.at("key").get<std::string>();
+        request.target = selector(target.at("identity"));
+        request.enter_schema_id = target.at("enterSchemaId").get<std::string>();
+        request.leave_schema_id = target.at("leaveSchemaId").get<std::string>();
+
+        const auto& abi = document.at("abi");
+        require_keys(abi, {"architecture", "pointerBytes", "byteOrder", "callingConvention", "stackPointerRegister"});
+        request.abi.architecture = abi.at("architecture").get<std::string>();
+        request.abi.pointer_bytes = abi.at("pointerBytes").get<std::uint8_t>();
+        request.abi.calling_convention = abi.at("callingConvention").get<std::string>();
+        request.abi.stack_pointer_register = abi.at("stackPointerRegister").get<std::string>();
+        const auto byte_order = abi.at("byteOrder").get<std::string>();
+        if (byte_order == "little")
+            request.abi.byte_order = core::debugger::ByteOrder::little;
+        else if (byte_order == "big")
+            request.abi.byte_order = core::debugger::ByteOrder::big;
+        else
+            throw std::invalid_argument("ABI byteOrder must be little or big");
+
+        const auto& limits = document.at("limits");
+        require_keys(limits, {"defaultArrayElements", "maximumMemoryBytes", "maximumObjects", "maximumCalls",
+                              "maximumPathSteps"});
+        request.limits.default_array_elements = limits.at("defaultArrayElements").get<std::uint32_t>();
+        request.limits.maximum_memory_bytes = limits.at("maximumMemoryBytes").get<std::uint64_t>();
+        request.limits.maximum_objects = limits.at("maximumObjects").get<std::uint32_t>();
+        request.limits.maximum_calls = limits.at("maximumCalls").get<std::uint32_t>();
+        request.limits.maximum_path_steps = limits.at("maximumPathSteps").get<std::uint32_t>();
+        for (const auto& schema : document.at("schemas"))
+            request.schemas.push_back(parse_capture_schema(schema));
+
+        for (const auto& encoded : document.at("callSites")) {
+            require_keys(encoded, {"id", "instruction", "continuation", "calleeKey", "mode"}, {"postCallSchemaId"});
+            core::SnapshotCallSiteSchema site;
+            site.site_key = encoded.at("id").get<std::string>();
+            site.instruction = selector(encoded.at("instruction"));
+            site.continuation = selector(encoded.at("continuation"));
+            site.callee_key = encoded.at("calleeKey").get<std::string>();
+            if (encoded.contains("postCallSchemaId"))
+                site.post_call_schema_id = encoded.at("postCallSchemaId").get<std::string>();
+            const auto mode = encoded.at("mode").get<std::string>();
+            if (mode == "mock")
+                site.mode = core::SnapshotCallMode::mock;
+            else if (mode == "passthrough")
+                site.mode = core::SnapshotCallMode::passthrough;
+            else
+                throw std::invalid_argument("call mode must be mock or passthrough");
+            request.call_sites.push_back(std::move(site));
+        }
+        for (const auto& encoded : document.at("callees")) {
+            require_keys(encoded, {"key", "identity", "enterSchemaId", "leaveSchemaId"});
+            request.callees.push_back(core::SnapshotCalleeSchema{
+                encoded.at("key").get<std::string>(), selector(encoded.at("identity")),
+                encoded.at("enterSchemaId").get<std::string>(), encoded.at("leaveSchemaId").get<std::string>()});
+        }
+        for (const auto& site : document.at("returnSites"))
+            request.return_sites.push_back(selector(site));
+
+        const auto validation = validate_snapshot_request(request);
+        if (!validation)
+            return std::unexpected(validation.error());
+        return request;
+    } catch (const std::exception& error) {
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::invalid_argument,
+            std::string{"Snapshot recording schema is invalid: "} + error.what(),
+            "Repair the selected version-one recording schema and retry snapshot creation."));
+    }
+}
+} // namespace recording_schema_parse_detail
+
+/// Parses a user-editable recording schema and validates all recorder invariants before TTD replay starts.
+/// @param source Complete UTF-8 schema document selected from `build/tests/snapshots/schemas`.
+/// @return Typed request safe to pass to the provider-independent snapshot service.
+/// @errors Returns invalid_argument when JSON shape, enum values, closed-object keys, or schema relationships fail.
+[[nodiscard]] core::Result<core::SnapshotRecordingRequest> parse_snapshot_recording_schema(std::string_view source) {
+    return recording_schema_parse_detail::parse(source);
 }
 
 } // namespace recode::services::test_snapshots

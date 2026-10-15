@@ -94,5 +94,5 @@
     ]
   },
   "completion": "normal_return",
-  "schemaPath": "recording-schema-d8e7b0c8a16db9aa.schema.json"
+  "schemaPath": "schemas/recording-schema-d8e7b0c8a16db9aa.schema.json"
 }

@@ -2533,19 +2533,125 @@ private:
         return attached;
     }
 
-    /// Writes a snapshot and its exact prepared schema as a paired operation-scoped artifact. A collision suffix is
-    /// added only if a caller reuses an operation identity, so one recording never overwrites an older snapshot.
+    /// Prepares automatic capture routes from the function's completed High-Pcode graph.
+    /// @param target Generated-test target supplying function, ABI, and known callee identities.
+    /// @param query Immutable project view used while preparing data and callee schemas.
+    /// @return Fully typed recording request ready for the debugger-independent snapshot service.
+    /// @errors Returns queue, decompilation, schema-generation, or unsupported-target diagnostics.
+    [[nodiscard]] core::Result<core::SnapshotRecordingRequest>
+    prepare_high_pcode_snapshot_request(const core::contracts::TraceTestSnapshotTarget& target,
+                                        const std::shared_ptr<const core::contracts::IProjectQuery>& query) const {
+        auto decompile_task = project_state_.facade->decompile(
+            target.function.key, core::contracts::WorkPriority::interactive, false);
+        if (!decompile_task.valid())
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::queue_full,
+                "Decompiler could not queue the selected snapshot target."));
+        auto decompiled = decompile_task.get();
+        if (!decompiled)
+            return std::unexpected(decompiled.error());
+
+        test_snapshots::HighPcodeSnapshotService snapshot_service;
+        auto context = high_pcode_snapshot_context(target, query, telemetry::current_operation_id());
+        if (!context)
+            return std::unexpected(context.error());
+        static_cast<void>(attach_snapshot_callee_decompilations(*context, target, *decompiled, query));
+        return snapshot_service.prepare(*decompiled, std::move(*context));
+    }
+
+    /// Reads and validates one user-selected schema file inside the target's own schema directory.
+    /// @param target Generated-test target whose identity and ABI constrain the custom schema.
+    /// @param filename Direct-child `.json` filename selected through the VS Code schema menu.
+    /// @return Parsed request with the current RPC operation ID attached.
+    /// @errors Returns invalid_argument for unsafe paths, malformed schemas, or target/ABI mismatches; I/O errors are
+    /// returned when the selected file cannot be read safely.
+    [[nodiscard]] core::Result<core::SnapshotRecordingRequest>
+    read_custom_snapshot_schema(const core::contracts::TraceTestSnapshotTarget& target,
+                                std::string_view filename) const {
+        if (filename.empty() || filename.size() > 255U || filename == "." || filename == ".." ||
+            filename.find_first_of("/\\:") != std::string_view::npos || !filename.ends_with(".json"))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Custom snapshot schema must be a direct-child JSON filename.",
+                "Choose a schema from this function's build/tests/snapshots/schemas folder."));
+
+        const auto schema_directory = target.snapshot_directory / "schemas";
+        const auto schema_path = schema_directory / std::filesystem::path{filename};
+        std::error_code error;
+        const auto directory_status = std::filesystem::symlink_status(schema_directory, error);
+        if (error || std::filesystem::is_symlink(directory_status) ||
+            !std::filesystem::is_directory(directory_status))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "The selected function's snapshot schema directory is unavailable or unsafe.",
+                "Create a regular build/tests/snapshots/schemas directory and retry."));
+        const auto file_status = std::filesystem::symlink_status(schema_path, error);
+        if (error || std::filesystem::is_symlink(file_status) || !std::filesystem::is_regular_file(file_status))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "The selected custom snapshot schema is not a regular file.",
+                "Select an existing JSON schema directly inside build/tests/snapshots/schemas."));
+        const auto canonical_directory = std::filesystem::canonical(schema_directory, error);
+        if (error)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
+                                                     "Unable to resolve the custom snapshot schema directory."));
+        const auto canonical_file = std::filesystem::canonical(schema_path, error);
+        if (error || canonical_file.parent_path() != canonical_directory)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "The selected custom snapshot schema resolves outside its schema directory."));
+        const auto size = std::filesystem::file_size(canonical_file, error);
+        if (error || size > 4U * 1024U * 1024U)
+            return std::unexpected(core::Error::make(
+                error ? core::DiagnosticCode::io_failure : core::DiagnosticCode::invalid_argument,
+                "The selected custom snapshot schema is unreadable or exceeds the 4 MiB limit."));
+        std::ifstream input{canonical_file, std::ios::binary};
+        if (!input.is_open())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
+                                                     "Unable to open the selected custom snapshot schema."));
+        const std::string contents{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+        if (input.bad())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
+                                                     "Unable to read the complete custom snapshot schema."));
+
+        auto parsed = test_snapshots::parse_snapshot_recording_schema(contents);
+        if (!parsed)
+            return std::unexpected(parsed.error());
+        const auto same_module = std::ranges::equal(
+            parsed->target.module, target.identity.module, [](char left, char right) {
+                return std::tolower(static_cast<unsigned char>(left)) ==
+                       std::tolower(static_cast<unsigned char>(right));
+            });
+        if (parsed->target_key != target.function.key.entity.value() || !same_module ||
+            !parsed->target.symbol.empty() || parsed->target.relative_address != target.identity.relative_entry ||
+            parsed->abi.architecture != target.architecture ||
+            parsed->abi.pointer_bytes != target.pointer_width / 8U ||
+            parsed->abi.byte_order != core::debugger::ByteOrder::little ||
+            parsed->abi.calling_convention != target.calling_convention ||
+            parsed->abi.stack_pointer_register != "rsp")
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_mismatch,
+                "The selected snapshot schema targets a different function or ABI.",
+                "Use a schema generated for this function, or update its target identity and Windows x64 ABI fields."));
+        parsed->operation_id = telemetry::current_operation_id();
+        return std::move(*parsed);
+    }
+
+    /// Writes a snapshot and a relative link to its generated or user-selected schema. Generated schemas use a stable
+    /// content address beneath `schemas/`, so repeat recordings reuse the same exact document.
     /// @param directory Canonical generated function snapshot directory validated by the target builder.
     /// @param operation_id Current operation identity used to avoid clobbering prior snapshots.
     /// @param ordinal One-based invocation order within this target and trace operation.
     /// @param request Prepared request whose routes explain the snapshot's memory/global identities.
     /// @param snapshot Validated portable invocation timeline returned by the recorder.
+    /// @param custom_schema_filename Existing user schema selected from the target's `schemas` directory, if any.
     /// @return Relative snapshot filename suitable for the frontend response.
     /// @errors Returns serialization or I/O failure; a failed second commit removes the first artifact.
     [[nodiscard]] static core::Result<std::filesystem::path>
     write_schema_snapshot(const std::filesystem::path& directory, std::string_view operation_id,
                           std::uint64_t ordinal, const core::SnapshotRecordingRequest& request,
-                          const core::SchemaFunctionSnapshot& snapshot) {
+                          const core::SchemaFunctionSnapshot& snapshot,
+                          std::optional<std::string_view> custom_schema_filename = std::nullopt) {
         std::string safe_operation;
         safe_operation.reserve(std::min<std::size_t>(operation_id.size(), 64U));
         for (const unsigned char character : operation_id) {
@@ -2560,27 +2666,50 @@ private:
         auto filename = std::filesystem::path{
             std::format("snapshot-{}-{:06}.json", safe_operation, ordinal)};
         auto destination = directory / filename;
-        const auto serialized_schema = test_snapshots::serialize_snapshot_recording_schema(request);
-        if (!serialized_schema)
-            return std::unexpected(serialized_schema.error());
-        // A content-derived schema name keeps the relative snapshot link deterministic for full-text goldens while
-        // retaining older schemas when a function's prepared access paths change in a later recording.
-        std::uint64_t schema_hash = 14695981039346656037ULL;
-        for (const unsigned char byte : *serialized_schema) {
-            schema_hash ^= byte;
-            schema_hash *= 1099511628211ULL;
+        const auto schema_directory = directory / "schemas";
+        std::error_code error;
+        std::filesystem::create_directories(schema_directory, error);
+        if (error)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
+                                                     "Unable to create the snapshot schema directory."));
+        const auto schema_directory_status = std::filesystem::symlink_status(schema_directory, error);
+        if (error || std::filesystem::is_symlink(schema_directory_status) ||
+            !std::filesystem::is_directory(schema_directory_status))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "The snapshot schema directory must be a regular directory."));
+
+        std::optional<std::string> serialized_schema;
+        std::filesystem::path schema_filename;
+        if (custom_schema_filename) {
+            if (custom_schema_filename->empty() || custom_schema_filename->size() > 255U ||
+                custom_schema_filename->find_first_of("/\\:") != std::string_view::npos ||
+                !custom_schema_filename->ends_with(".json"))
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Custom snapshot schema reference is not a safe JSON filename."));
+            schema_filename = std::filesystem::path{*custom_schema_filename};
+        } else {
+            const auto encoded_schema = test_snapshots::serialize_snapshot_recording_schema(request);
+            if (!encoded_schema)
+                return std::unexpected(encoded_schema.error());
+            serialized_schema = *encoded_schema;
+            // Addressing by canonical content makes identical automatic analyses reuse one immutable file.
+            std::uint64_t schema_hash = 14695981039346656037ULL;
+            for (const unsigned char byte : *serialized_schema) {
+                schema_hash ^= byte;
+                schema_hash *= 1099511628211ULL;
+            }
+            schema_filename = std::filesystem::path{
+                std::format("recording-schema-{:016x}.schema.json", schema_hash)};
         }
-        const auto schema_filename = std::filesystem::path{
-            std::format("recording-schema-{:016x}.schema.json", schema_hash)};
-        const auto schema_destination = directory / schema_filename;
+        const auto schema_destination = schema_directory / schema_filename;
         auto schema_temporary = schema_destination;
         schema_temporary += ".tmp";
+        const auto schema_reference = (std::filesystem::path{"schemas"} / schema_filename).generic_string();
         const auto serialized_snapshot = test_snapshots::serialize_schema_function_snapshot(
-            snapshot, schema_filename.generic_string());
+            snapshot, schema_reference);
         if (!serialized_snapshot)
             return std::unexpected(serialized_snapshot.error());
 
-        std::error_code error;
         bool snapshot_exists = std::filesystem::exists(destination, error);
         if (error)
             return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
@@ -2610,7 +2739,17 @@ private:
         if (error)
             return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
                                                      "Unable to check whether the schema artifact already exists."));
+        if (custom_schema_filename && !schema_exists)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "The selected custom snapshot schema disappeared before commit."));
         if (schema_exists) {
+            const auto schema_status = std::filesystem::symlink_status(schema_destination, error);
+            if (error || std::filesystem::is_symlink(schema_status) ||
+                !std::filesystem::is_regular_file(schema_status))
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "The snapshot schema artifact must be a regular file."));
+        }
+        if (schema_exists && serialized_schema) {
             std::ifstream existing_schema{schema_destination, std::ios::binary};
             const std::string existing_contents{std::istreambuf_iterator<char>{existing_schema},
                                                 std::istreambuf_iterator<char>{}};
@@ -2642,7 +2781,7 @@ private:
             }
             return {};
         };
-        if (!schema_exists) {
+        if (!schema_exists && serialized_schema) {
             const auto schema_written = write_temporary(schema_temporary, *serialized_schema);
             if (!schema_written)
                 return std::unexpected(schema_written.error());
@@ -2654,7 +2793,7 @@ private:
             return std::unexpected(snapshot_written.error());
         }
 
-        if (!schema_exists) {
+        if (!schema_exists && serialized_schema) {
             std::filesystem::rename(schema_temporary, schema_destination, error);
             if (error) {
                 std::filesystem::remove(temporary, error);
@@ -2694,6 +2833,19 @@ private:
                 throw RpcError{-32602, "Snapshot invocation limit must be an integer from 0 through 100000."};
             invocation_limit = static_cast<std::uint64_t>(limit->integer());
         }
+        std::optional<std::string> custom_schema_file;
+        if (const auto* schema_file = params.find("schemaFile"); schema_file != nullptr) {
+            if (method != "traceTestSnapshot/create" || params.find("functionIds") != nullptr ||
+                !schema_file->is_string())
+                throw RpcError{-32602, "schemaFile requires one functionId on traceTestSnapshot/create."};
+            custom_schema_file = schema_file->string();
+            if (custom_schema_file->empty() || custom_schema_file->size() > 255U ||
+                custom_schema_file->find_first_of("/\\:") != std::string::npos ||
+                !custom_schema_file->ends_with(".json"))
+                throw RpcError{-32602,
+                               "schemaFile must be a direct-child JSON filename in the selected function's schemas folder."};
+        }
+        span.attribute("recode.trace_test_snapshot.schema_mode", custom_schema_file ? "custom" : "high_pcode");
         const auto query = project_state_.facade->query();
         std::vector<const core::FunctionSnapshot*> functions;
         if (method == "traceTestSnapshot/create") {
@@ -2747,127 +2899,107 @@ private:
                                               {"remediation", error.remediation}}));
             };
 
-            auto decompile_task = project_state_.facade->decompile(
-                function->key, core::contracts::WorkPriority::interactive, false);
-            if (!decompile_task.valid()) {
-                append_error(core::Error::make(core::DiagnosticCode::queue_full,
-                                               "Decompiler could not queue the selected snapshot target."));
-                status = "failed";
+            test_snapshots::HighPcodeSnapshotService snapshot_service;
+            // Custom files already contain the complete prepared route graph, so only the automatic choice invokes
+            // decompilation and High-Pcode schema derivation on this recording request.
+            auto prepared = custom_schema_file ? read_custom_snapshot_schema(*target, *custom_schema_file)
+                                               : prepare_high_pcode_snapshot_request(*target, query);
+            if (!prepared) {
+                append_error(prepared.error());
+                status = prepared.error().code == core::DiagnosticCode::unsupported ? "unsupported" : "failed";
             } else {
-                auto decompiled = decompile_task.get();
-                if (!decompiled) {
-                    append_error(decompiled.error());
+                prepared->operation_id = telemetry::current_operation_id();
+                const auto debugger = win_ttd::create_win_ttd();
+                if (!debugger) {
+                    append_error(debugger.error());
                     status = "failed";
                 } else {
-                    test_snapshots::HighPcodeSnapshotService snapshot_service;
-                    auto context = high_pcode_snapshot_context(*target, query, telemetry::current_operation_id());
-                    if (!context) {
-                        append_error(context.error());
-                        status = context.error().code == core::DiagnosticCode::unsupported ? "unsupported" : "failed";
+                    auto replay = (*debugger)->create_session();
+                    if (!replay) {
+                        append_error(replay.error());
+                        status = "failed";
                     } else {
-                        static_cast<void>(attach_snapshot_callee_decompilations(*context, *target, *decompiled, query));
-                        auto prepared = snapshot_service.prepare(*decompiled, std::move(*context));
-                        if (!prepared) {
-                            append_error(prepared.error());
-                            status = prepared.error().code == core::DiagnosticCode::unsupported ? "unsupported" : "failed";
+                        auto opened = (*replay)->open_trace(trace);
+                        if (!opened) {
+                            append_error(opened.error());
+                            status = "failed";
                         } else {
-                            const auto debugger = win_ttd::create_win_ttd();
-                            if (!debugger) {
-                                append_error(debugger.error());
+                            // Resolve the selected analyzed function's RVA through the provider because trace-time
+                            // module bases can differ from the preferred addresses stored in the project model.
+                            const auto runtime_entry = resolve_snapshot_runtime_entry(
+                                **replay, target->identity.module, target->identity.relative_entry);
+                            if (!runtime_entry) {
+                                append_error(runtime_entry.error());
                                 status = "failed";
                             } else {
-                                auto replay = (*debugger)->create_session();
-                                if (!replay) {
-                                    append_error(replay.error());
-                                    status = "failed";
-                                } else {
-                                    auto opened = (*replay)->open_trace(trace);
-                                    if (!opened) {
-                                        append_error(opened.error());
+                                const auto& entry = *runtime_entry;
+                                for (std::uint64_t ordinal = 1U; ordinal <= maximum_invocations; ++ordinal) {
+                                    const auto current_ip = (*replay)->instruction_pointer();
+                                    if (!current_ip) {
+                                        append_error(current_ip.error());
                                         status = "failed";
-                                    } else {
-                                        // PE analysis uses the preferred image base, while recorded traces may load the
-                                        // same image elsewhere; resolve its RVA through the debugger before searching.
-                                        const auto runtime_entry = resolve_snapshot_runtime_entry(
-                                            **replay, target->identity.module, target->identity.relative_entry);
-                                        if (!runtime_entry) {
-                                            append_error(runtime_entry.error());
+                                        break;
+                                    }
+                                    if (*current_ip != entry) {
+                                        const std::array breakpoint{entry};
+                                        const auto stop = (*replay)->continue_to_breakpoint(breakpoint, true);
+                                        if (!stop) {
+                                            append_error(stop.error());
                                             status = "failed";
-                                        } else {
-                                        const auto& entry = *runtime_entry;
-                                        std::size_t search_attempts{};
-                                        for (std::uint64_t ordinal = 1U; ordinal <= maximum_invocations; ++ordinal) {
-                                            if (++search_attempts > maximum_invocations)
-                                                break;
-                                            const auto current_ip = (*replay)->instruction_pointer();
-                                            if (!current_ip) {
-                                                append_error(current_ip.error());
-                                                status = "failed";
-                                                break;
-                                            }
-                                            if (*current_ip != entry) {
-                                                const std::array breakpoint{entry};
-                                                const auto stop = (*replay)->continue_to_breakpoint(breakpoint, true);
-                                                if (!stop) {
-                                                    append_error(stop.error());
-                                                    status = "failed";
-                                                    break;
-                                                }
-                                                if (stop->reason == core::replay::StopReason::boundary)
-                                                    break;
-                                                if (stop->reason != core::replay::StopReason::watchpoint) {
-                                                    append_error(core::Error::make(
-                                                        core::DiagnosticCode::resource_mismatch,
-                                                        "TTD stopped before the selected function entry."));
-                                                    status = "failed";
-                                                    break;
-                                                }
-                                            }
-                                            auto active_threads = (*replay)->threads();
-                                            if (!active_threads) {
-                                                append_error(active_threads.error());
-                                                status = "failed";
-                                                break;
-                                            }
-                                            const auto target_thread = std::ranges::find_if(
-                                                *active_threads, [&](const auto& thread) {
-                                                    return thread.instruction_pointer == entry;
-                                                });
-                                            if (target_thread == active_threads->end())
-                                                continue;
-                                            auto selected = (*replay)->select_thread(target_thread->id);
-                                            if (!selected) {
-                                                append_error(selected.error());
-                                                status = "failed";
-                                                break;
-                                            }
-                                            ++target_invocations;
-                                            ++invocations_scanned;
-                                            auto captured = snapshot_service.record(**replay, *prepared);
-                                            if (!captured) {
-                                                append_error(captured.error());
-                                                if (captured.error().code == core::DiagnosticCode::unsupported) {
-                                                    status = "unsupported";
-                                                } else {
-                                                    status = "failed";
-                                                }
-                                                break;
-                                            }
-                                            const auto file = write_schema_snapshot(
-                                                target->snapshot_directory,
-                                                telemetry::current_operation_id().value(), ordinal, *prepared, *captured);
-                                            if (!file) {
-                                                append_error(file.error());
-                                                status = "failed";
-                                                break;
-                                            }
-                                            snapshot_files.push_back(*file);
-                                            ++target_snapshots;
-                                            ++snapshots_created;
-                                            status = "created";
+                                            break;
                                         }
+                                        if (stop->reason == core::replay::StopReason::boundary)
+                                            break;
+                                        if (stop->reason != core::replay::StopReason::watchpoint) {
+                                            append_error(core::Error::make(
+                                                core::DiagnosticCode::resource_mismatch,
+                                                "TTD stopped before the selected function entry."));
+                                            status = "failed";
+                                            break;
                                         }
                                     }
+                                    auto active_threads = (*replay)->threads();
+                                    if (!active_threads) {
+                                        append_error(active_threads.error());
+                                        status = "failed";
+                                        break;
+                                    }
+                                    const auto target_thread = std::ranges::find_if(
+                                        *active_threads, [&](const auto& thread) {
+                                            return thread.instruction_pointer == entry;
+                                        });
+                                    if (target_thread == active_threads->end())
+                                        continue;
+                                    auto selected = (*replay)->select_thread(target_thread->id);
+                                    if (!selected) {
+                                        append_error(selected.error());
+                                        status = "failed";
+                                        break;
+                                    }
+                                    ++target_invocations;
+                                    ++invocations_scanned;
+                                    auto captured = snapshot_service.record(**replay, *prepared);
+                                    if (!captured) {
+                                        append_error(captured.error());
+                                        status = captured.error().code == core::DiagnosticCode::unsupported
+                                                     ? "unsupported"
+                                                     : "failed";
+                                        break;
+                                    }
+                                    const auto file = write_schema_snapshot(
+                                        target->snapshot_directory,
+                                        telemetry::current_operation_id().value(), ordinal, *prepared, *captured,
+                                        custom_schema_file ? std::optional<std::string_view>{*custom_schema_file}
+                                                           : std::nullopt);
+                                    if (!file) {
+                                        append_error(file.error());
+                                        status = "failed";
+                                        break;
+                                    }
+                                    snapshot_files.push_back(*file);
+                                    ++target_snapshots;
+                                    ++snapshots_created;
+                                    status = "created";
                                 }
                             }
                         }

@@ -716,6 +716,60 @@ void compare_full_golden(std::string_view name, std::string_view text) {
 #endif
 }
 
+/// Builds one complete small schema used to verify the public recording-schema JSON round trip.
+/// @return Valid target ENTER/LEAVE schemas with a register-rooted writable memory cell.
+[[nodiscard]] core::SnapshotRecordingRequest recording_schema_parser_fixture() {
+    core::SnapshotRecordingRequest request;
+    request.target_key = "fixture.snapshot-schema-parser";
+    request.target = {"fixture.exe", "target.main", std::nullopt};
+    request.enter_schema_id = "target.enter";
+    request.leave_schema_id = "target.leave";
+    request.return_sites.push_back({"fixture.exe", "target.return", std::nullopt});
+    request.abi = {"x86:LE:64:default", 8U, core::debugger::ByteOrder::little, "windows-x64", "rsp"};
+
+    core::SnapshotCaptureSchema enter;
+    enter.schema_id = request.enter_schema_id;
+    enter.fingerprint = "parser-fixture-enter-v1";
+    enter.phase = core::SnapshotObservationPhase::target_enter;
+    core::SnapshotObjectSchema object;
+    object.object_id = "target.memory";
+    object.base.root.kind = core::SnapshotAddressRootKind::register_value;
+    object.base.root.register_name = "rcx";
+    object.fixed_bytes = 4U;
+    object.extent_kind = core::SnapshotExtentKind::fixed;
+    object.element_stride = 4U;
+    object.maximum_elements = 1U;
+    enter.objects.push_back(object);
+    enter.cells.push_back(core::SnapshotCellSchema{
+        .cell_id = "target.memory.value",
+        .object_id = object.object_id,
+        .offset = 0U,
+        .element_width = 4U,
+        .count_kind = core::SnapshotCountKind::fixed,
+        .fixed_count = 1U,
+        .maximum_count = 1U,
+        .stride = 4U,
+        .read = true,
+        .write = true,
+        .encoding = core::SnapshotCellEncoding::bytes,
+    });
+
+    core::SnapshotCaptureSchema leave;
+    leave.schema_id = request.leave_schema_id;
+    leave.fingerprint = "parser-fixture-leave-v1";
+    leave.phase = core::SnapshotObservationPhase::target_leave;
+    leave.bindings.push_back(core::SnapshotBindingSchema{
+        .binding_id = "result.rax",
+        .role = "result",
+        .type_id = "i32",
+        .register_name = "rax",
+        .width = 4U,
+        .encoding = core::SnapshotCellEncoding::bytes,
+    });
+    request.schemas = {std::move(enter), std::move(leave)};
+    return request;
+}
+
 } // namespace snapshot_test_detail
 
 /// Names the scenario key type so one parameterized fixture executes each compiled function protocol variant.
@@ -763,6 +817,41 @@ TEST_P(SnapshotRecorderGoldenTest, RecordsCompleteSchemaSnapshotText) {
         ASSERT_EQ(snapshot->final_delta.size(), 1U);
         EXPECT_EQ(snapshot->final_delta[0].value.bytes, "0c000000");
     }
+}
+
+/// Verifies a user-editable recording schema parses into the recorder request and serializes to the same canonical text.
+TEST(SnapshotRecordingSchemaJson, ParsesAndValidatesCompleteVersionOneDocument) {
+    const auto request = snapshot_test_detail::recording_schema_parser_fixture();
+    const auto encoded = serialize_snapshot_recording_schema(request);
+    ASSERT_TRUE(encoded) << (encoded ? "" : encoded.error().message);
+
+    const auto parsed = parse_snapshot_recording_schema(*encoded);
+    ASSERT_TRUE(parsed) << (parsed ? "" : parsed.error().message);
+    const auto reencoded = serialize_snapshot_recording_schema(*parsed);
+    ASSERT_TRUE(reencoded) << (reencoded ? "" : reencoded.error().message);
+    EXPECT_EQ(*reencoded, *encoded);
+    EXPECT_EQ(parsed->target_key, request.target_key);
+    EXPECT_EQ(parsed->schemas.size(), 2U);
+    EXPECT_EQ(parsed->schemas.front().cells.front().cell_id, "target.memory.value");
+    EXPECT_TRUE(parsed->schemas.front().cells.front().read);
+    EXPECT_TRUE(parsed->schemas.front().cells.front().write);
+}
+
+/// Rejects unknown fields so misspelled custom capture routes cannot disappear silently during deserialization.
+TEST(SnapshotRecordingSchemaJson, RejectsUnknownFieldsAndUnsupportedVersions) {
+    const auto request = snapshot_test_detail::recording_schema_parser_fixture();
+    const auto encoded = serialize_snapshot_recording_schema(request);
+    ASSERT_TRUE(encoded) << (encoded ? "" : encoded.error().message);
+    auto document = nlohmann::json::parse(*encoded);
+    document["target"]["unexpected"] = true;
+    const auto unknown_field = parse_snapshot_recording_schema(document.dump());
+    EXPECT_FALSE(unknown_field);
+    EXPECT_NE(unknown_field.error().message.find("unknown field"), std::string::npos);
+
+    document["version"] = 2;
+    const auto unsupported_version = parse_snapshot_recording_schema(document.dump());
+    EXPECT_FALSE(unsupported_version);
+    EXPECT_NE(unsupported_version.error().message.find("version 1"), std::string::npos);
 }
 
 /// Verifies invalid request metadata is rejected before a fake provider acquires execution control.

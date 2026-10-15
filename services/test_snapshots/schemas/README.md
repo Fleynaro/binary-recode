@@ -10,13 +10,15 @@ describes the canonical BASE, caller/callee boundary states, deltas, normalized 
 - [function-snapshot.schema.json](function-snapshot.schema.json) is the complete Draft 2020-12 structural contract for
   the emitted recode.schema_function_snapshot version 1 document. The serializer also validates relational invariants
   such as object references, cell roles, patch bounds, and contiguous mock ordinals. Persisted RPC snapshots include a
-  `schemaPath` sibling reference; the property remains optional for in-memory recorder serialization.
+  relative `schemaPath` into their sibling `schemas/` directory; the property remains optional for in-memory recorder
+  serialization.
 - [recording-schema.schema.json](recording-schema.schema.json) describes the separate address-free schema artifact
-  exported next to every RPC snapshot. Its module symbol/RVA roots, pointer steps, cell extents, read/write roles, and
-  callee boundary mappings explain how the recorder formed the observed state.
+  exported under `build/tests/snapshots/schemas`. Its module symbol/RVA roots, pointer steps, cell extents, read/write
+  roles, and callee boundary mappings explain how the recorder formed the observed state. The snapshot service parses
+  this same version-one contract for user-selected schemas and applies the typed request validator before execution.
 - The source definitions and examples are in
   [the provider-independent snapshot plan](../../../tasks/2026-10-14_15-36-11_provider-independent-snapshot-plan.md).
 
 Tests parse the published contracts and compare complete generated snapshot/schema text with reviewed fixed baselines.
-Schema references are relative sibling filenames. No raw process addresses, trace positions, operation IDs, or host paths
-belong in either persisted artifact.
+Schema references are relative `schemas/<filename>` paths. No raw process addresses, trace positions, operation IDs, or
+host paths belong in either persisted artifact.

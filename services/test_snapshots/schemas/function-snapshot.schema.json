@@ -15,9 +15,9 @@
     "schemaId": { "$ref": "#/$defs/id" },
     "schemaFingerprint": { "$ref": "#/$defs/id" },
     "schemaPath": {
-      "description": "Optional for in-memory service output; persisted RPC snapshots reference their adjacent prepared recording schema using a relative sibling path.",
+      "description": "Optional for in-memory service output; persisted RPC snapshots reference a prepared recording schema under the sibling schemas directory.",
       "type": "string",
-      "pattern": "^recording-schema-[0-9a-f]{16}\\.schema\\.json$"
+      "pattern": "^schemas/[^/\\\\:]+\\.json$"
     },
     "abi": { "$ref": "#/$defs/abi" },
     "assurance": { "$ref": "#/$defs/assurance" },

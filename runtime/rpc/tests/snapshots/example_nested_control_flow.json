@@ -489,5 +489,5 @@
     ]
   },
   "completion": "normal_return",
-  "schemaPath": "recording-schema-f09c2f8a7ed63635.schema.json"
+  "schemaPath": "schemas/recording-schema-f09c2f8a7ed63635.schema.json"
 }

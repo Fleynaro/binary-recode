@@ -131,6 +131,7 @@ void compare_snapshot_artifacts(const std::filesystem::path& snapshot_path, std:
     ASSERT_FALSE(schema_reference.empty());
     ASSERT_FALSE(schema_reference.is_absolute()) << schema_reference.string();
     ASSERT_FALSE(schema_reference.has_root_name()) << schema_reference.string();
+    ASSERT_EQ(schema_reference.parent_path(), std::filesystem::path{"schemas"}) << schema_reference.string();
     ASSERT_TRUE(std::ranges::none_of(schema_reference, [](const auto& component) {
         return component == "..";
     })) << schema_reference.string();
@@ -155,7 +156,8 @@ void compare_snapshot_artifacts(const std::filesystem::path& snapshot_path, std:
     EXPECT_TRUE(schema_comparison.success) << schema_comparison.message;
     if (schema_comparison.snapshot_written)
         std::cout << schema_comparison.message << '\n';
-    // Keep the checked-in snapshot's relative link valid as well as its readable, function-named schema golden.
+    // Keep the checked-in snapshot's relative link valid under the separate schema directory as well as its readable,
+    // function-named schema golden.
     const auto linked_schema_comparison = recode::tests::report_snapshots::verify_or_rewrite(
         generated_root / schema_reference, golden_root / schema_reference, schema_text);
     EXPECT_TRUE(linked_schema_comparison.success) << linked_schema_comparison.message;
@@ -170,7 +172,8 @@ protected:
     /// @param function_name Exact function spelling in the checked-in fixture PDB and its TTD recording.
     /// @param golden_name Stable reviewed filename stem stored beneath the test module's snapshots directory.
     /// @return No value; GoogleTest records RPC, file, JSON, and golden comparison failures directly.
-    void capture_and_compare(std::string_view function_name, std::string_view golden_name) {
+    void capture_and_compare(std::string_view function_name, std::string_view golden_name,
+                             bool exercise_schema_choices = false) {
 #if !defined(RECODE_HAS_TTD_REPLAY)
         GTEST_SKIP() << "Microsoft TTD Replay API is unavailable";
 #else
@@ -206,9 +209,59 @@ protected:
         if (!emitted_path.is_absolute())
             emitted_path = test_directory_for_function(function_id) / "snapshots" / emitted_path;
         compare_snapshot_artifacts(emitted_path, golden_name);
+
+        if (exercise_schema_choices) {
+            const auto initial_snapshot = JsonValue::parse(read_snapshot_text(emitted_path));
+            const std::filesystem::path schema_reference{initial_snapshot.at("schemaPath").string()};
+            const auto schema_directory = emitted_path.parent_path() / "schemas";
+            const auto count_schemas = [&] {
+                return static_cast<std::size_t>(std::ranges::count_if(
+                    std::filesystem::directory_iterator{schema_directory}, std::filesystem::directory_iterator{},
+                    [](const auto& entry) { return entry.is_regular_file() && entry.path().extension() == ".json"; }));
+            };
+            ASSERT_EQ(count_schemas(), 1U) << schema_directory.string();
+
+            const auto capture_again = [&](std::optional<std::string_view> schema_file) {
+                JsonValue::Object repeated_request{{"tracePath", JsonValue{project_trace.string()}},
+                                                   {"functionId", JsonValue{function_id}},
+                                                   {"limit", JsonValue{std::int64_t{1}}}};
+                if (schema_file)
+                    repeated_request.emplace("schemaFile", JsonValue{std::string{*schema_file}});
+                const auto repeated_result = service().handle("traceTestSnapshot/create",
+                                                               JsonValue{std::move(repeated_request)});
+                const auto& repeated_target = repeated_result.at("targets").array().front();
+                if (repeated_target.at("status").string() != "created" ||
+                    repeated_target.at("snapshotFiles").array().size() != 1U)
+                    throw std::runtime_error("Repeated or custom-schema snapshot recording did not create one file.");
+                auto repeated_path = std::filesystem::path{
+                    repeated_target.at("snapshotFiles").array().front().string()};
+                if (!repeated_path.is_absolute())
+                    repeated_path = test_directory_for_function(function_id) / "snapshots" / repeated_path;
+                return repeated_path;
+            };
+
+            std::filesystem::path repeated_path;
+            ASSERT_NO_THROW(repeated_path = capture_again(std::nullopt));
+            const auto repeated_snapshot = JsonValue::parse(read_snapshot_text(repeated_path));
+            EXPECT_EQ(repeated_snapshot.at("schemaPath").string(), schema_reference.generic_string());
+            EXPECT_EQ(count_schemas(), 1U)
+                << "Identical automatic High-Pcode preparation must reuse its existing schema file.";
+
+            std::filesystem::path custom_path;
+            ASSERT_NO_THROW(custom_path = capture_again(schema_reference.filename().string()));
+            const auto custom_snapshot = JsonValue::parse(read_snapshot_text(custom_path));
+            EXPECT_EQ(custom_snapshot.at("schemaPath").string(), schema_reference.generic_string());
+            EXPECT_EQ(count_schemas(), 1U)
+                << "Using an existing custom schema must not create a duplicate recording-schema artifact.";
+        }
 #endif
     }
 };
+
+/// Exercises automatic schema reuse and a schema-file replay through the same production TTD snapshot RPC.
+TEST_F(SchemaSnapshotIntegrationTest, SnapshotCreationReusesAutomaticSchemaAndAcceptsCustomSchema) {
+    capture_and_compare("snapshot_nested_leaf", "example_nested_leaf", true);
+}
 
 /// Names one native fixture path and the complete JSON goldens reviewed for its snapshot and prepared schema.
 struct SnapshotExampleCase {

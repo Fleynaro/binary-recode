@@ -76,5 +76,5 @@
     "writeCells": []
   },
   "completion": "normal_return",
-  "schemaPath": "recording-schema-3db3bacbd88273c7.schema.json"
+  "schemaPath": "schemas/recording-schema-3db3bacbd88273c7.schema.json"
 }

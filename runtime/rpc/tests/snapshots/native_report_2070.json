@@ -108,5 +108,5 @@
     "writeCells": []
   },
   "completion": "normal_return",
-  "schemaPath": "recording-schema-df0c54270a95baa8.schema.json"
+  "schemaPath": "schemas/recording-schema-df0c54270a95baa8.schema.json"
 }
