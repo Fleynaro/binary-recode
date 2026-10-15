@@ -328,7 +328,7 @@ private:
     /// @return Lowercase SHA-256 hex or a sanitized provider failure.
     [[nodiscard]] static core::Result<std::string> payload_digest(std::string_view bytes) {
         try {
-            return core::hypothesis_digest_hex(bytes);
+            return core::sha256_digest_hex(bytes);
         } catch (const std::exception&) {
             return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
                                                      "Unable to compute the retained-payload SHA-256 digest"));

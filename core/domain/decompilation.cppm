@@ -297,8 +297,6 @@ struct DecompilationPcodeOperationProvenance {
 struct Decompilation {
     /// Function identity or snapshot to which this value applies.
     FunctionKey function;
-    /// Durable body hypothesis that produced this result, absent for the compatibility decompile path.
-    std::optional<HypothesisId> body_hypothesis;
     /// Project revision captured for consistent read-only work.
     Revision read_revision;
     /// Current lifecycle or completion state.

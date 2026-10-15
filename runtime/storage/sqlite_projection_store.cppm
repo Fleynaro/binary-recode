@@ -6,9 +6,6 @@ import std;
 import recode.core;
 import recode.core.contracts.projection;
 import recode.core.events.event;
-import recode.core.events.hypothesis;
-import recode.core.function_candidates;
-import recode.core.struct_field;
 import recode.runtime.storage.sqlite_connection;
 import recode.runtime.storage.reference_projection;
 import recode.observability.telemetry;
@@ -274,12 +271,7 @@ private:
             return fail(recorded.error());
 
         auto fields = history_fields(event.event_type, event.schema_version, event.payload);
-        const auto related_facts = hypothesis_context_fields(event, fields);
-        if (!related_facts)
-            return fail(related_facts.error());
-        fields.insert(fields.end(), related_facts->begin(), related_facts->end());
         std::vector<core::events::EventHistoryField> previous_type_fields;
-        std::vector<core::events::EventHistoryField> previous_function_metadata_fields;
         bool previous_type_was_removed = false;
         if (event.event_type == "TypeStateChanged") {
             // Replay can start with materialized tables at final state, so only a lower-sequence event is a valid before-state.
@@ -290,13 +282,6 @@ private:
                 previous_type_was_removed = (**previous).first == "TypeRemoved";
                 previous_type_fields = std::move((**previous).second);
             }
-        } else if (event.event_type == "FunctionMetadataStateChanged") {
-            // Metadata snapshots share their own aggregate partition, so a body event can never become their before-state.
-            const auto previous = previous_event_fields(event.aggregate_kind, event.aggregate_id, event.event_type,
-                                                        event.global_sequence);
-            if (!previous)
-                return fail(previous.error());
-            previous_function_metadata_fields = std::move(*previous);
         }
         const auto field = [&](std::string_view name) -> std::string {
             const auto iterator = std::ranges::find(fields, name, &core::events::EventHistoryField::key);
@@ -308,8 +293,7 @@ private:
         const auto idempotency_key = event.idempotency_key;
         const auto searchable_text = history_search_text(event, fields);
         const auto [title, summary] = history_presentation(event, fields);
-        const auto description = history_description(event, fields, previous_type_fields, previous_type_was_removed,
-                                                     previous_function_metadata_fields);
+        const auto description = history_description(event, fields, previous_type_fields, previous_type_was_removed);
         const auto operation_id = field("operation_id");
         const std::vector<std::string> history_values{
             project_->value(), event_id, sequence_key, created_key, event.aggregate_kind, event.aggregate_id,
@@ -410,34 +394,19 @@ private:
                 "flow_target=excluded.flow_target,pcode_count=excluded.pcode_count,source_service=excluded.source_"
                 "service;",
                 values);
-        } else if (event.event_type == "FunctionStateChanged" || event.event_type == "FunctionMetadataStateChanged") {
-            const bool metadata_only = event.event_type == "FunctionMetadataStateChanged";
+        } else if (event.event_type == "FunctionStateChanged") {
             auto entry = number("entry");
-            if (!entry)
-                return fail(entry.error());
-            if (metadata_only) {
-                // The legacy SQL schema has no empty-body row, so an insert uses an entry-only anchor while updates
-                // preserve the prior body bounds instead of accepting a hypothesis-owned range.
-                const std::vector<std::string> values{
-                    field("id"), field("space"), *entry, *entry, field("name"), field("status"), event.source_service};
-                entity_result = connection_->execute(
-                    "INSERT INTO functions(entity_id,space,entry_address,end_address,name,status,source_service) "
-                    "VALUES(?,?,?,?,?,?,?) ON CONFLICT(entity_id) DO UPDATE SET name=excluded.name,"
-                    "status=excluded.status,source_service=excluded.source_service;",
-                    values);
-            } else {
-                auto end = number("end");
-                if (!end)
-                    return fail(end.error());
-                const std::vector<std::string> values{field("id"),     field("space"),      *entry, *end, field("name"),
-                                                      field("status"), event.source_service};
-                entity_result = connection_->execute(
-                    "INSERT INTO functions(entity_id,space,entry_address,end_address,name,status,source_service) "
-                    "VALUES(?,?,?,?,?,?,?) ON CONFLICT(entity_id) DO UPDATE SET space=excluded.space,"
-                    "entry_address=excluded.entry_address,end_address=excluded.end_address,name=excluded.name,"
-                    "status=excluded.status,source_service=excluded.source_service;",
-                    values);
-            }
+            auto end = number("end");
+            if (!entry || !end)
+                return fail(!entry ? entry.error() : end.error());
+            const std::vector<std::string> values{field("id"), field("space"), *entry, *end, field("name"),
+                                                  field("status"), event.source_service};
+            entity_result = connection_->execute(
+                "INSERT INTO functions(entity_id,space,entry_address,end_address,name,status,source_service) "
+                "VALUES(?,?,?,?,?,?,?) ON CONFLICT(entity_id) DO UPDATE SET space=excluded.space,"
+                "entry_address=excluded.entry_address,end_address=excluded.end_address,name=excluded.name,"
+                "status=excluded.status,source_service=excluded.source_service;",
+                values);
         } else if (event.event_type == "SymbolStateChanged") {
             const auto address = field("address");
             const std::vector<std::string> values{field("id"),   address.empty() ? "" : "ram", address,
@@ -684,9 +653,7 @@ public:
         detail.payload_encoding = history_payload_encoding(detail.summary.event_type);
         const bool payload_complete = detail.payload.size() == detail.summary.payload_length;
         detail.fields = history_fields(detail.summary.event_type, detail.summary.schema_version, detail.payload);
-        const bool decoder_supported = detail.payload_encoding != "opaque" &&
-                                       (!is_hypothesis_payload_event(detail.summary.event_type) ||
-                                        !payload_complete || !detail.fields.empty());
+        const bool decoder_supported = detail.payload_encoding != "opaque";
         detail.details_availability = !decoder_supported ? "unsupported" : payload_complete ? "available" : "partial";
         return std::optional<core::events::EventHistoryDetail>{std::move(detail)};
     }
@@ -918,124 +885,17 @@ private:
         return history_fields(event_type, static_cast<std::uint32_t>(*schema_version), row[1]);
     }
 
-    /// Resolves only the candidate facts needed to explain derivation and support lifecycle events.
-    /// @param event Current derivation, activation, or withdrawal whose sequence pins every lookup.
-    /// @param fields Decoded facts identifying the derivation or support activation referenced by the event.
-    /// @return Bounded, human-readable candidate facts; missing historical references remain an honest omission.
-    [[nodiscard]] core::Result<std::vector<core::events::EventHistoryField>> hypothesis_context_fields(
-        const core::events::EventEnvelope& event,
-        const std::vector<core::events::EventHistoryField>& fields) const {
-        using core::events::EventHistoryField;
-        const auto value = [](const std::vector<EventHistoryField>& source, std::string_view key) -> std::string_view {
-            const auto found = std::ranges::find(source, key, &EventHistoryField::key);
-            return found == source.end() ? std::string_view{} : found->value;
-        };
-        if (event.event_type != core::events::derivation_recorded_event_type &&
-            event.event_type != core::events::support_activated_event_type &&
-            event.event_type != core::events::support_withdrawn_event_type)
-            return std::vector<EventHistoryField>{};
-
-        std::string derivation_id;
-        std::string conclusion_id;
-        if (event.event_type == core::events::derivation_recorded_event_type) {
-            derivation_id = event.aggregate_id;
-            conclusion_id = std::string{value(fields, "conclusion hypothesis")};
-        } else if (event.event_type == core::events::support_activated_event_type) {
-            derivation_id = std::string{value(fields, "derivation")};
-        } else {
-            const auto activation = previous_event_fields("support-activation", event.aggregate_id,
-                                                          core::events::support_activated_event_type,
-                                                          event.global_sequence);
-            if (!activation)
-                return std::unexpected(activation.error());
-            derivation_id = std::string{value(*activation, "derivation")};
-        }
-
-        if (conclusion_id.empty() && !derivation_id.empty() &&
-            event.event_type != core::events::derivation_recorded_event_type) {
-            const auto derivation = previous_event_fields("derivation", derivation_id,
-                                                          core::events::derivation_recorded_event_type,
-                                                          event.global_sequence);
-            if (!derivation)
-                return std::unexpected(derivation.error());
-            conclusion_id = std::string{value(*derivation, "conclusion hypothesis")};
-        }
-        if (conclusion_id.empty())
-            return std::vector<EventHistoryField>{};
-
-        const auto hypothesis = previous_event_fields("hypothesis", conclusion_id,
-                                                      core::events::hypothesis_recorded_event_type,
-                                                      event.global_sequence);
-        if (!hypothesis)
-            return std::unexpected(hypothesis.error());
-        static constexpr std::array descriptive_facts{
-            "kind", "candidate byte offset", "candidate storage width bytes", "candidate type interpretation",
-            "candidate has path guard", "candidate guard precision", "candidate has condition context",
-            "candidate body range count", "candidate instruction count", "candidate instruction evidence bytes"};
-        std::vector<EventHistoryField> related;
-        related.reserve(descriptive_facts.size());
-        for (const auto key : descriptive_facts) {
-            const auto fact = value(*hypothesis, key);
-            if (!fact.empty())
-                related.push_back(EventHistoryField{"related hypothesis " + std::string{key}, std::string{fact}});
-        }
-        return related;
-    }
-
-    /// Adds safe summary facts from known meaning-bearing candidate payload codecs.
-    /// @param fields Destination history fields retained for inspector and presentation use.
-    /// @param kind Versioned hypothesis kind that selects a typed payload decoder.
-    /// @param payload_key Canonical opaque bytes owned by the hypothesis identity; bytes are never rendered directly.
-    static void append_hypothesis_payload_facts(std::vector<core::events::EventHistoryField>& fields,
-                                                std::string_view kind, std::string_view payload_key) {
-        const auto append = [&](std::string key, std::string value) {
-            if (fields.size() < 64U && value.size() <= 4096U)
-                fields.push_back(core::events::EventHistoryField{std::move(key), std::move(value)});
-        };
-        if (kind == core::struct_field_hypothesis_kind) {
-            const auto candidate = core::decode_struct_field_hypothesis_payload(payload_key);
-            if (!candidate)
-                return;
-            append("candidate byte offset", std::to_string(candidate->byte_offset));
-            append("candidate storage width bytes", std::to_string(candidate->storage_width_bytes));
-            append("candidate type interpretation",
-                   candidate->field_type
-                       ? std::string{core::type_interpretation_level_name(candidate->field_type->level)}
-                       : std::string{"unknown"});
-        } else if (kind == "FunctionBodyHypothesis.v1") {
-            const auto candidate = core::decode_function_body_hypothesis_payload(payload_key);
-            if (!candidate)
-                return;
-            std::uint64_t evidence_bytes{};
-            for (const auto& instruction : candidate->instruction_evidence)
-                evidence_bytes += static_cast<std::uint64_t>(instruction.bytes.size());
-            append("candidate body range count", std::to_string(candidate->body_ranges.size()));
-            append("candidate instruction count", std::to_string(candidate->instruction_starts.size()));
-            append("candidate instruction evidence bytes", std::to_string(evidence_bytes));
-        }
-    }
-
     /// Identifies durable event kinds whose payload contract is the escaped key/value codec.
     /// @param event_type Exact versioned event spelling from the authoritative envelope.
     /// @return True only when the decoder may safely treat payload bytes as UTF-8 key/value text.
     [[nodiscard]] static bool is_field_payload_event(std::string_view event_type) {
         static constexpr std::array event_types{
             "ProjectCreated", "ProjectInputsChanged", "MemoryStateChanged", "ListingStateChanged",
-            "FunctionStateChanged", "FunctionMetadataStateChanged", "SymbolStateChanged", "TypeStateChanged",
+            "FunctionStateChanged", "SymbolStateChanged", "TypeStateChanged",
             "TypeFileStateChanged", "TypeRemoved", "TypeFileRemoved", "AnalysisRunStateChanged",
-            "LegacyFunctionStateMigrationManifestRecorded", "SemanticAuthorityChanged"};
+            "AnalysisRunStateChanged"};
         return event_type == core::events::analyzer_reference_set_state_changed_event_type ||
                std::ranges::find(event_types, event_type) != event_types.end();
-    }
-
-    /// Identifies typed hypothesis events that require their versioned binary decoder.
-    /// @param event_type Exact event spelling used by the hypothesis event schema registry.
-    /// @return True when payload bytes must never be rendered as UTF-8 text.
-    [[nodiscard]] static bool is_hypothesis_payload_event(std::string_view event_type) {
-        using namespace core::events;
-        return event_type == hypothesis_recorded_event_type || event_type == derivation_recorded_event_type ||
-               event_type == support_activated_event_type || event_type == support_withdrawn_event_type ||
-               event_type == producer_publication_set_recorded_event_type;
     }
 
     /// Returns a stable payload schema label before any bytes cross the RPC boundary.
@@ -1044,8 +904,6 @@ private:
     [[nodiscard]] static std::string history_payload_encoding(std::string_view event_type) {
         if (is_field_payload_event(event_type))
             return "recode-fields-v1";
-        if (is_hypothesis_payload_event(event_type))
-            return "recode-hypothesis-v1";
         return "opaque";
     }
 
@@ -1058,6 +916,7 @@ private:
     history_fields(std::string_view event_type, std::uint32_t schema_version, std::string_view payload) {
         using core::events::EventHistoryField;
         std::vector<EventHistoryField> fields;
+        static_cast<void>(schema_version);
         if (event_type == core::events::analyzer_reference_set_state_changed_event_type) {
             const auto decoded = core::events::decode_fields(payload);
             const auto append = [&](std::string key, std::string_view source_key) {
@@ -1101,56 +960,6 @@ private:
                 fields.push_back(EventHistoryField{key, value});
             return fields;
         }
-        if (!is_hypothesis_payload_event(event_type))
-            return fields;
-
-        auto decoded = core::events::decode_hypothesis_event_payload(event_type, schema_version, payload);
-        if (!decoded)
-            return fields;
-        const auto append = [&](std::string key, std::string value) {
-            if (fields.size() < 64U && value.size() <= 4096U)
-                fields.push_back(EventHistoryField{std::move(key), std::move(value)});
-        };
-        std::visit(
-            [&](const auto& record) {
-                using Record = std::remove_cvref_t<decltype(record)>;
-                if constexpr (std::same_as<Record, core::HypothesisRecord>) {
-                    append("kind", record.identity.kind);
-                    append("subject", record.identity.subject.value());
-                    append("scope", record.identity.scope.value());
-                    append("required reference count", std::to_string(record.identity.required_references.size()));
-                    append_hypothesis_payload_facts(fields, record.identity.kind, record.identity.payload_key);
-                    for (std::size_t index = 0; index < record.identity.required_references.size() && index < 32U;
-                         ++index)
-                        append("required reference " + std::to_string(index + 1U),
-                               record.identity.required_references[index].value());
-                } else if constexpr (std::same_as<Record, core::DerivationRecord>) {
-                    append("conclusion hypothesis", record.conclusion.value());
-                    append("recipe key", record.recipe_key);
-                    append("scope", record.scope.value());
-                    append("premise count", std::to_string(record.premises.size()));
-                    for (std::size_t index = 0; index < record.premises.size() && index < 32U; ++index)
-                        append("premise " + std::to_string(index + 1U), record.premises[index].value());
-                } else if constexpr (std::same_as<Record, core::events::HypothesisSupportActivation>) {
-                    append("derivation", record.derivation_id.value());
-                    append("activation", record.activation_id.value());
-                } else if constexpr (std::same_as<Record, core::events::HypothesisSupportWithdrawal>) {
-                    append("withdrawn activation", record.activation_id.value());
-                } else if constexpr (std::same_as<Record, core::events::HypothesisProducerPublicationSet>) {
-                    append("producer", record.producer_id);
-                    append("producer version", record.producer_version);
-                    append("scope", record.scope.value());
-                    append("read-set fingerprint", record.read_set_fingerprint);
-                    append("activation count", std::to_string(record.activations.size()));
-                    for (std::size_t index = 0; index < record.activations.size() && index < 32U; ++index) {
-                        append("derivation " + std::to_string(index + 1U),
-                               record.activations[index].derivation_id.value());
-                        append("activation " + std::to_string(index + 1U),
-                               record.activations[index].activation_id.value());
-                    }
-                }
-            },
-            *decoded);
         return fields;
     }
 
@@ -1160,8 +969,8 @@ private:
     [[nodiscard]] static bool is_readable_history_field(std::string_view name) {
         static constexpr std::array allowed{
             "name", "old_name", "new_name", "symbol", "namespace", "kind", "type", "status", "state",
-            "mnemonic", "assembly", "reason", "message", "relative_path", "scope", "operation", "authority",
-            "producer", "producer version", "recipe key", "reference count"};
+            "mnemonic", "assembly", "reason", "message", "relative_path", "scope", "operation", "producer",
+            "producer version", "reference count"};
         return std::ranges::find(allowed, name) != allowed.end();
     }
 
@@ -1208,20 +1017,12 @@ private:
             {"MemoryStateChanged", "Update memory region"},
             {"ListingStateChanged", "Update instruction"},
             {"FunctionStateChanged", "Update function"},
-            {"FunctionMetadataStateChanged", "Update function metadata"},
             {"SymbolStateChanged", "Update symbol"},
             {"TypeStateChanged", "Update data type"},
             {"TypeFileStateChanged", "Update type file"},
             {"TypeRemoved", "Remove data type"},
             {"TypeFileRemoved", "Remove type file"},
-            {"AnalysisRunStateChanged", "Update analysis run"},
-            {"LegacyFunctionStateMigrationManifestRecorded", "Import legacy function state"},
-            {"HypothesisRecorded", "Record hypothesis candidate"},
-            {"DerivationRecorded", "Record derivation evidence"},
-            {"HypothesisSupportActivated", "Activate hypothesis support"},
-            {"HypothesisSupportWithdrawn", "Withdraw hypothesis support"},
-            {"HypothesisProducerPublicationSet", "Update producer support set"},
-            {"SemanticAuthorityChanged", "Change semantic authority"}};
+            {"AnalysisRunStateChanged", "Update analysis run"}};
         const auto title = titles.find(event.event_type);
         std::string readable_title = event.event_type == core::events::analyzer_reference_set_state_changed_event_type
                                          ? "Update analyzer references"
@@ -1247,16 +1048,8 @@ private:
             summary = std::string{field("status")};
         } else if (!field("reason").empty()) {
             summary = std::string{field("reason")};
-        } else if (event.event_type == "HypothesisRecorded") {
-            summary = std::string{field("kind")};
-        } else if (event.event_type == "DerivationRecorded") {
-            summary = std::string{field("recipe key")};
-        } else if (event.event_type == "HypothesisProducerPublicationSet") {
-            summary = std::string{field("producer")};
         } else if (event.event_type == core::events::analyzer_reference_set_state_changed_event_type) {
             summary = std::string{field("reference count")} + " analyzer references";
-        } else if (event.event_type == "SemanticAuthorityChanged") {
-            summary = std::string{field("kind")} + " → " + std::string{field("authority")};
         }
         if (summary.size() > 180U)
             summary.resize(180U);
@@ -1686,242 +1479,16 @@ private:
         return description;
     }
 
-    /// Describes a metadata-only function snapshot against the preceding event in its own aggregate partition.
-    /// @param fields Complete decoded function metadata facts from the current event.
-    /// @param previous_fields Facts from the lower-sequence metadata event, or empty for a first-known snapshot.
-    /// @return Bounded prose about signature edits that does not claim a function-body change.
-    [[nodiscard]] static std::string describe_function_metadata(
-        const std::vector<core::events::EventHistoryField>& fields,
-        const std::vector<core::events::EventHistoryField>& previous_fields) {
-        using Field = core::events::EventHistoryField;
-        const auto value = [](const std::vector<Field>& source, std::string_view key) -> std::string_view {
-            const auto found = std::ranges::find(source, key, &Field::key);
-            return found == source.end() ? std::string_view{} : found->value;
-        };
-        const auto has_field = [](const std::vector<Field>& source, std::string_view key) {
-            return std::ranges::find(source, key, &Field::key) != source.end();
-        };
-        const auto readable = [&](const std::vector<Field>& source, std::string_view key) {
-            const auto text = value(source, key);
-            if (text.size() > 180U || std::ranges::any_of(text, [](char raw) {
-                    return static_cast<unsigned char>(raw) < 0x20U;
-                }))
-                return std::string{};
-            return std::string{text};
-        };
-        const auto count = [&](const std::vector<Field>& source, std::string_view key)
-            -> std::optional<std::uint64_t> {
-            const auto text = value(source, key);
-            if (text.empty() || text.size() > 20U ||
-                !std::ranges::all_of(text, [](char digit) { return digit >= '0' && digit <= '9'; }))
-                return std::nullopt;
-            std::uint64_t parsed{};
-            const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), parsed);
-            if (error != std::errc{} || end != text.data() + text.size())
-                return std::nullopt;
-            return parsed;
-        };
-        const auto count_phrase = [](std::uint64_t amount, std::string_view singular, std::string_view plural) {
-            return std::to_string(amount) + " " + std::string{amount == 1U ? singular : plural};
-        };
-        const auto name = readable(fields, "name");
-        const auto calling_convention = readable(fields, "signature.calling_convention");
-        const auto parameter_count = count(fields, "signature.parameter_count");
-        std::string description = previous_fields.empty() ? "Recorded metadata for function" :
-                                                            "Updated metadata for function";
-        if (!name.empty())
-            description += " \"" + name + "\"";
-        if (parameter_count)
-            description += " with " + count_phrase(*parameter_count, "signature parameter", "signature parameters");
-        if (!calling_convention.empty())
-            description += " using the \"" + calling_convention + "\" calling convention";
-
-        if (previous_fields.empty()) {
-            if (parameter_count && *parameter_count > 0U) {
-                const auto shown = std::min<std::uint64_t>(*parameter_count, 4U);
-                for (std::uint64_t index = 0; index < shown; ++index) {
-                    const auto parameter_name = readable(fields, "signature.parameter." + std::to_string(index) + ".name");
-                    if (parameter_name.empty())
-                        continue;
-                    description += index == 0U ? ": " : "; ";
-                    description += "parameter \"" + parameter_name + "\"";
-                }
-                if (*parameter_count > shown)
-                    description += "; and " + count_phrase(*parameter_count - shown, "additional parameter",
-                                                               "additional parameters");
-            }
-            if (has_field(fields, "signature.return_type"))
-                description += "; a return type is recorded";
-            if (value(fields, "signature.no_return") == "1")
-                description += "; marked as no-return";
-            if (value(fields, "signature.variadic") == "1")
-                description += "; accepts variadic arguments";
-            description += ". The separately tracked function body is unchanged by this metadata-only event.";
-            return description;
-        }
-
-        std::vector<std::string> changes;
-        std::size_t change_count{};
-        const auto add_change = [&](std::string change) {
-            ++change_count;
-            if (changes.size() < 4U)
-                changes.push_back(std::move(change));
-        };
-        const auto old_name = readable(previous_fields, "name");
-        if (has_field(previous_fields, "name") && has_field(fields, "name") && old_name != name)
-            add_change(!old_name.empty() && !name.empty()
-                           ? "Renamed the function from \"" + old_name + "\" to \"" + name + "\""
-                           : "Changed the function name");
-        const auto compare_fact = [&](std::string_view key, std::string_view label) {
-            if (has_field(previous_fields, key) && has_field(fields, key) &&
-                value(previous_fields, key) != value(fields, key))
-                add_change("Changed its " + std::string{label});
-        };
-        if (has_field(previous_fields, "signature.calling_convention") &&
-            has_field(fields, "signature.calling_convention") &&
-            value(previous_fields, "signature.calling_convention") != value(fields, "signature.calling_convention")) {
-            const auto previous_convention = readable(previous_fields, "signature.calling_convention");
-            add_change("Changed the calling convention from \"" + previous_convention + "\" to \"" +
-                       calling_convention + "\"");
-        }
-        compare_fact("signature.return_type", "signature return type");
-        compare_fact("signature.no_return", "no-return flag");
-        compare_fact("signature.variadic", "variadic signature flag");
-        compare_fact("signature.inline", "inline signature flag");
-        compare_fact("signature.this_call", "this-call signature flag");
-        compare_fact("signature.comment", "signature comment");
-        compare_fact("signature.source", "signature source metadata");
-        compare_fact("status", "recorded analysis status");
-        compare_fact("signature.parameter_count", "signature parameter count");
-        compare_fact("signature.return_storage_count", "ABI return-storage layout");
-
-        using ParameterFacts = std::map<std::string, std::map<std::string, std::string>>;
-        const auto load_parameters = [&](const std::vector<Field>& source) {
-            ParameterFacts parameters;
-            std::vector<std::string> ordered_ids;
-            const auto amount = count(source, "signature.parameter_count");
-            if (!amount)
-                return std::pair{std::move(parameters), std::move(ordered_ids)};
-            const auto inspected = std::min<std::uint64_t>(*amount, 4096U);
-            static constexpr std::array<std::string_view, 7> properties{
-                "name", "type", "ordinal", "indirect", "comment", "storage_count", "id"};
-            for (std::uint64_t index = 0; index < inspected; ++index) {
-                const auto prefix = "signature.parameter." + std::to_string(index) + ".";
-                const auto id = value(source, prefix + "id");
-                if (id.empty())
-                    continue;
-                auto& facts = parameters[std::string{id}];
-                for (const auto property : properties) {
-                    const auto fact = value(source, prefix + std::string{property});
-                    if (!fact.empty())
-                        facts.emplace(property, fact);
-                }
-                ordered_ids.emplace_back(id);
-            }
-            return std::pair{std::move(parameters), std::move(ordered_ids)};
-        };
-        const auto [old_parameters, old_order] = load_parameters(previous_fields);
-        const auto [new_parameters, new_order] = load_parameters(fields);
-        const bool parameters_comparable = count(previous_fields, "signature.parameter_count").has_value() &&
-                                           count(fields, "signature.parameter_count").has_value();
-        if (!parameters_comparable && count(fields, "signature.parameter_count").value_or(0U) > 0U &&
-            !count(previous_fields, "signature.parameter_count"))
-            add_change("Recorded signature parameters that the prior event schema did not retain");
-        if (parameters_comparable) {
-            for (const auto& id : new_order) {
-                const auto& current = new_parameters.at(id);
-                const auto old = old_parameters.find(id);
-                const auto current_name = current.contains("name") ? current.at("name") : std::string{};
-                if (old == old_parameters.end()) {
-                    add_change("Added signature parameter" +
-                               (current_name.empty() ? std::string{} : " \"" + current_name + "\""));
-                    continue;
-                }
-                const auto& prior = old->second;
-                const auto prior_name = prior.contains("name") ? prior.at("name") : std::string{};
-                if (prior_name != current_name && !prior_name.empty() && !current_name.empty())
-                    add_change("Renamed parameter \"" + prior_name + "\" to \"" + current_name + "\"");
-                const auto display_name = current_name.empty() ? prior_name : current_name;
-                if (prior.contains("type") != current.contains("type") ||
-                    (prior.contains("type") && prior.at("type") != current.at("type")))
-                    add_change("Changed the referenced type of parameter \"" + display_name + "\"");
-                if (prior.contains("ordinal") && current.contains("ordinal") &&
-                    prior.at("ordinal") != current.at("ordinal"))
-                    add_change("Changed the position of parameter \"" + display_name + "\"");
-                if (prior.contains("indirect") != current.contains("indirect") ||
-                    (prior.contains("indirect") && prior.at("indirect") != current.at("indirect")))
-                    add_change("Changed whether parameter \"" + display_name + "\" is passed indirectly");
-                bool storage_changed = prior.contains("storage_count") != current.contains("storage_count") ||
-                                       (prior.contains("storage_count") && current.contains("storage_count") &&
-                                        prior.at("storage_count") != current.at("storage_count"));
-                const auto storage_count = count(fields, "signature.parameter." +
-                                                              std::to_string(std::ranges::find(new_order, id) -
-                                                                             new_order.begin()) +
-                                                              ".storage_count");
-                if (storage_count && *storage_count <= 32U) {
-                    const auto current_index = static_cast<std::size_t>(std::ranges::find(new_order, id) -
-                                                                        new_order.begin());
-                    const auto old_index = static_cast<std::size_t>(std::ranges::find(old_order, id) -
-                                                                    old_order.begin());
-                    for (std::uint64_t piece = 0; piece < *storage_count && !storage_changed; ++piece) {
-                        for (const auto component : {"space", "offset", "size"}) {
-                            const auto suffix = ".storage." + std::to_string(piece) + "." + component;
-                            const auto current_key = "signature.parameter." + std::to_string(current_index) + suffix;
-                            const auto old_key = "signature.parameter." + std::to_string(old_index) + suffix;
-                            if (value(previous_fields, old_key) != value(fields, current_key)) {
-                                storage_changed = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if (storage_changed)
-                    add_change("Changed ABI storage for parameter \"" + display_name + "\"");
-                if (prior.contains("comment") != current.contains("comment") ||
-                    (prior.contains("comment") && prior.at("comment") != current.at("comment")))
-                    add_change("Updated the comment on parameter \"" + display_name + "\"");
-            }
-            for (const auto& id : old_order) {
-                if (new_parameters.contains(id))
-                    continue;
-                const auto& prior = old_parameters.at(id);
-                const auto prior_name = prior.contains("name") ? prior.at("name") : std::string{};
-                add_change("Removed signature parameter" +
-                           (prior_name.empty() ? std::string{} : " \"" + prior_name + "\""));
-            }
-        }
-
-        if (changes.empty()) {
-            description += ". No difference was found in the compared function and signature facts; "
-                           "the prior schema or unrendered metadata may contain details this comparison cannot establish.";
-        } else {
-            description += ": ";
-            for (std::size_t index = 0; index < changes.size(); ++index) {
-                if (index > 0U)
-                    description += "; ";
-                description += changes[index];
-            }
-            if (change_count > changes.size())
-                description += "; and " + std::to_string(change_count - changes.size()) +
-                               " additional recorded changes";
-            description += ".";
-        }
-        description += " This metadata-only event leaves the separately tracked function body unchanged.";
-        return description;
-    }
-
     /// Builds a detailed, bounded explanation of the project state represented by one event.
     /// @param event Committed envelope whose kind identifies the state partition being recorded.
-    /// @param fields Schema-decoded facts, including bounded historical context for support events.
+    /// @param fields Schema-decoded facts used to describe the recorded state change.
     /// @param previous_type_fields The immediately preceding type snapshot facts, when the event changes a type.
     /// @param previous_type_was_removed Whether a removal separates this snapshot from the prior type snapshot.
-    /// @param previous_function_metadata_fields The preceding metadata-only function snapshot, when available.
     /// @return Human-readable state-change explanation, including a cautious fallback for unknown event kinds.
     [[nodiscard]] static std::string history_description(
         const core::events::EventEnvelope& event, const std::vector<core::events::EventHistoryField>& fields,
         const std::vector<core::events::EventHistoryField>& previous_type_fields = {},
-        bool previous_type_was_removed = false,
-        const std::vector<core::events::EventHistoryField>& previous_function_metadata_fields = {}) {
+        bool previous_type_was_removed = false) {
         const auto field = [&](std::string_view name) -> std::string_view {
             const auto iterator = std::ranges::find(fields, name, &core::events::EventHistoryField::key);
             return iterator == fields.end() ? std::string_view{} : iterator->value;
@@ -1945,44 +1512,6 @@ private:
                 return std::string{};
             return std::string{value} + " " + std::string{value == "1" ? singular : plural};
         };
-        const auto is_bounded_decimal = [](std::string_view value) {
-            return !value.empty() && value.size() <= 20U &&
-                   std::ranges::all_of(value, [](char character) { return character >= '0' && character <= '9'; });
-        };
-        const auto candidate_clause = [&](std::string_view kind, std::string_view prefix) {
-            std::string facts;
-            const auto fact = [&](std::string_view name) {
-                return field(std::string{prefix} + std::string{name});
-            };
-            if (kind == core::struct_field_hypothesis_kind) {
-                const auto offset = fact("candidate byte offset");
-                const auto width = fact("candidate storage width bytes");
-                if (is_bounded_decimal(offset))
-                    facts += " at byte offset " + std::string{offset};
-                if (is_bounded_decimal(width) && width != "0")
-                    facts += " with a proposed member width of " + std::string{width} + " bytes";
-                const auto interpretation = readable_value(fact("candidate type interpretation"));
-                if (interpretation == "unknown")
-                    facts += "; its field type is unknown";
-                else if (!interpretation.empty())
-                    facts += "; its field type uses the " + interpretation + " interpretation";
-            } else if (kind == "FunctionBodyHypothesis.v1") {
-                const auto ranges = count_phrase(fact("candidate body range count"), "body range", "body ranges");
-                const auto instructions = count_phrase(fact("candidate instruction count"), "decoded instruction",
-                                                       "decoded instructions");
-                const auto evidence = count_phrase(fact("candidate instruction evidence bytes"), "byte",
-                                                   "bytes");
-                if (!ranges.empty())
-                    facts += " spanning " + ranges;
-                if (!instructions.empty())
-                    facts += (ranges.empty() ? " with " : " and ") + instructions;
-                if (!evidence.empty())
-                    facts += (instructions.empty() && ranges.empty() ? " with " : " backed by ") +
-                             evidence + " of exact decoder evidence";
-            }
-            return facts;
-        };
-
         // Event payloads record the resulting snapshot, not a general before/after pair, so descriptions avoid
         // claiming that an entity was newly created or that a specific old value was replaced unless encoded.
         std::string description;
@@ -2070,8 +1599,6 @@ private:
             if (!field("status").empty())
                 description += "; its recorded analysis status is \"" + readable_field("status") + "\"";
             description += ". This is the function body state represented by this event.";
-        } else if (event.event_type == "FunctionMetadataStateChanged") {
-            description = describe_function_metadata(fields, previous_function_metadata_fields);
         } else if (event.event_type == "SymbolStateChanged") {
             const auto name = readable_field("name");
             const auto name_space = readable_field("namespace");
@@ -2097,115 +1624,12 @@ private:
         } else if (event.event_type == "TypeFileRemoved") {
             description = "Removed a generated type-file binding from the project. "
                            "Its historical event remains in the project log.";
-        } else if (event.event_type == "LegacyFunctionStateMigrationManifestRecorded") {
-            const auto status = readable_field("import_status");
-            description = "Recorded the legacy function and referenced-type import outcome";
-            if (!status.empty())
-                description += " as " + status;
-            const auto function_mappings = count_phrase(field("mapping_count"), "legacy function mapping",
-                                                       "legacy function mappings");
-            const auto type_mappings = count_phrase(field("data_type_mapping_count"), "data-type candidate",
-                                                    "data-type candidates");
-            if (!function_mappings.empty())
-                description += "; created " + function_mappings;
-            if (!type_mappings.empty())
-                description += "; created " + type_mappings;
-            const auto skipped = count_phrase(field("skipped_count"), "function skipped", "functions skipped");
-            const auto unresolved = count_phrase(field("unresolved_type_reference_count"),
-                                                 "unresolved type reference", "unresolved type references");
-            const auto withdrawn = count_phrase(field("withdrawn_support_count"), "stale support withdrawn",
-                                                 "stale supports withdrawn");
-            if (!skipped.empty() && field("skipped_count") != "0")
-                description += "; " + skipped;
-            if (!unresolved.empty() && field("unresolved_type_reference_count") != "0")
-                description += "; retained " + unresolved;
-            if (!withdrawn.empty() && field("withdrawn_support_count") != "0")
-                description += "; " + withdrawn;
-            description += ". The manifest records which legacy rows were imported into shadow hypothesis state.";
         } else if (event.event_type == "AnalysisRunStateChanged") {
             const auto status = readable_field("status");
             description = "Recorded the analysis run status";
             if (!status.empty())
                 description += " as" + named(status);
             description += ". This updates the durable run lifecycle state.";
-        } else if (event.event_type == "HypothesisRecorded") {
-            const auto kind = readable_field("kind");
-            const auto details = candidate_clause(kind, "");
-            if (kind == core::struct_field_hypothesis_kind) {
-                description = "Recorded a structure-field candidate" + details +
-                              ". It remains evidence only and does not change the selected structure declaration.";
-            } else if (kind == "FunctionBodyHypothesis.v1") {
-                description = "Recorded a function-body candidate" + details +
-                              ". It remains an alternative and does not select the project's function body.";
-            } else {
-                description = "Recorded an immutable hypothesis candidate";
-                if (!kind.empty())
-                    description += " of kind" + named(kind);
-                description += " in project evidence history. Recording a candidate alone does not activate its support.";
-            }
-        } else if (event.event_type == "DerivationRecorded") {
-            const auto recipe = readable_field("recipe key");
-            const auto premises = count_phrase(field("premise count"), "premise", "premises");
-            const auto related_kind = readable_field("related hypothesis kind");
-            const auto related_details = candidate_clause(related_kind, "related hypothesis ");
-            description = "Recorded a derivation recipe" + named(recipe);
-            if (!related_kind.empty())
-                description += " for a " +
-                               (related_kind == core::struct_field_hypothesis_kind ? std::string{"structure-field"}
-                                : related_kind == "FunctionBodyHypothesis.v1" ? std::string{"function-body"}
-                                                                              : std::string{"recorded"}) +
-                               " candidate" + related_details;
-            if (!premises.empty())
-                description += " with " + premises;
-            description += ". This adds provenance evidence; a separate activation event determines whether "
-                           "the derivation currently supports its conclusion.";
-        } else if (event.event_type == "HypothesisSupportActivated") {
-            const auto related_kind = readable_field("related hypothesis kind");
-            const auto related_details = candidate_clause(related_kind, "related hypothesis ");
-            description = "Activated support for a recorded derivation";
-            if (!related_kind.empty())
-                description += " backing a " +
-                               (related_kind == core::struct_field_hypothesis_kind ? std::string{"structure-field"}
-                                : related_kind == "FunctionBodyHypothesis.v1" ? std::string{"function-body"}
-                                                                              : std::string{"recorded"}) +
-                               " candidate" + related_details;
-            description += ". Its conclusion can become eligible "
-                           "when the derivation's required premises are also eligible.";
-        } else if (event.event_type == "HypothesisSupportWithdrawn") {
-            const auto related_kind = readable_field("related hypothesis kind");
-            const auto related_details = candidate_clause(related_kind, "related hypothesis ");
-            description = "Withdrew one support activation";
-            if (!related_kind.empty())
-                description += " from a derivation backing a " +
-                               (related_kind == core::struct_field_hypothesis_kind ? std::string{"structure-field"}
-                                : related_kind == "FunctionBodyHypothesis.v1" ? std::string{"function-body"}
-                                                                              : std::string{"recorded"}) +
-                               " candidate" + related_details;
-            description += ". The associated derivation no longer uses this "
-                           "assertion; its conclusion can remain eligible if other active support exists.";
-        } else if (event.event_type == "HypothesisProducerPublicationSet") {
-            const auto producer = readable_field("producer");
-            const auto version = readable_field("producer version");
-            const auto scope = readable_field("scope");
-            const auto activations = count_phrase(field("activation count"), "support activation",
-                                                   "support activations");
-            description = producer.empty() ? "Replaced a completed producer output set"
-                                            : "Replaced the completed output set published by" + named(producer);
-            if (!version.empty())
-                description += " (version \"" + version + "\")";
-            if (!scope.empty())
-                description += " in scope \"" + scope + "\"";
-            if (!activations.empty())
-                description += " with " + activations;
-            description += ". Outputs omitted from the replacement set have their prior support withdrawn.";
-        } else if (event.event_type == "SemanticAuthorityChanged") {
-            auto kind = readable_field("kind");
-            std::ranges::replace(kind, '_', ' ');
-            const auto authority = readable_field("authority");
-            description = "Changed the authority for this resource's " +
-                          (kind.empty() ? std::string{"semantic"} : kind) + " state";
-            description += authority.empty() ? " to the recorded source" : " to" + named(authority);
-            description += ". Reads for this state now follow that authority.";
         } else {
             // Future event kinds keep a useful history sentence without assigning a state effect this presenter
             // cannot verify.

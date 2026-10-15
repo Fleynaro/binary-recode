@@ -711,7 +711,10 @@ void compare_full_golden(std::string_view name, std::string_view text) {
     ASSERT_TRUE(std::filesystem::exists(source)) << "Missing reviewed snapshot golden: " << source.string();
     std::ifstream input(source, std::ios::binary);
     ASSERT_TRUE(input.is_open()) << "Unable to read snapshot golden: " << source.string();
-    const std::string expected{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+    std::string expected{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+    // Source fixtures may use CRLF on Windows, but serializer output has one canonical LF representation.
+    for (std::size_t offset = 0; (offset = expected.find("\r\n", offset)) != std::string::npos;)
+        expected.erase(offset, 1U);
     EXPECT_EQ(expected, text) << "Complete snapshot differs; generated file: " << generated.string();
 #endif
 }

@@ -5,7 +5,7 @@ export module recode.core.events.reference;
 import std;
 import recode.core.address;
 import recode.core.diagnostics;
-import recode.core.hypothesis;
+import recode.core.digest;
 import recode.core.identifiers;
 import recode.core.reference;
 import recode.core.events.event;

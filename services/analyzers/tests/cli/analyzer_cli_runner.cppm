@@ -100,7 +100,6 @@ private:
             context->set_materialize_function_body_bytes(false);
             // Replayable proposal bodies exist for production persistence, but this transient benchmark verifies
             // selected bodies live and discards the context, so retain only compact duplicate-aware counts.
-            context->set_retain_function_candidate_proposals(false);
 
             if (configuration_.oracle_enabled) {
                 oracle = std::make_unique<OracleIndex>(configuration_.oracle_path,
@@ -308,7 +307,6 @@ private:
             {"pdb_symbols", context.pdb_symbols().size()},
             {"pdb_types", context.pdb_types().size()},
             {"external_entries", context.external_entries().size()},
-            {"function_candidate_proposals", context.function_candidate_proposal_count()},
         };
     }
 
@@ -355,7 +353,6 @@ private:
                 {"external_entries", delta.external_entries},
                 {"strings", delta.strings},
                 {"function_start_candidates", delta.function_start_candidates},
-                {"function_candidate_proposals", delta.function_candidate_proposals},
             }},
             {"detail", analyzer.detail},
         };

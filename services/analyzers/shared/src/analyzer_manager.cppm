@@ -163,7 +163,6 @@ private:
         std::size_t external_entries{};
         std::size_t strings{};
         std::size_t candidate_starts{};
-        std::size_t candidate_proposals{};
         std::size_t named_functions{};
         std::size_t committed_signatures{};
         std::size_t no_return_functions{};
@@ -187,7 +186,7 @@ private:
                               context.constant_facts_.size(), context.bookmarks_.size(), context.address_tables_.size(),
                               context.embedded_media_.size(), context.pdb_symbols_.size(), context.pdb_types_.size(),
                               context.data_archives_.size(), context.external_entries_.size(), context.strings_.size(),
-                              context.potential_function_starts_.size(), context.function_candidate_proposal_count_};
+                              context.potential_function_starts_.size()};
         for (const auto& [address, function] : context.functions_) {
             static_cast<void>(address);
             counts.named_functions += function.name_source != SymbolSource::default_source ? 1U : 0U;
@@ -246,8 +245,6 @@ private:
         analyzer.entity_delta.external_entries += delta(after.external_entries, before.external_entries);
         analyzer.entity_delta.strings += delta(after.strings, before.strings);
         analyzer.entity_delta.function_start_candidates += delta(after.candidate_starts, before.candidate_starts);
-        analyzer.entity_delta.function_candidate_proposals +=
-            delta(after.candidate_proposals, before.candidate_proposals);
     }
 
     /// Accumulates monotonic callback time without charging scheduler dispatch or progress serialization.
@@ -290,8 +287,6 @@ private:
         record("strings", counts.strings, previous == nullptr ? 0U : previous->strings);
         record("function_start_candidates", counts.candidate_starts,
                previous == nullptr ? 0U : previous->candidate_starts);
-        record("function_candidate_proposals", counts.candidate_proposals,
-               previous == nullptr ? 0U : previous->candidate_proposals);
         record("named_functions", counts.named_functions, previous == nullptr ? 0U : previous->named_functions);
         record("committed_signatures", counts.committed_signatures,
                previous == nullptr ? 0U : previous->committed_signatures);
@@ -882,7 +877,6 @@ public:
                                      artifacts_after.external_entries != artifacts_before.external_entries ||
                                      artifacts_after.strings != artifacts_before.strings ||
                                      artifacts_after.candidate_starts != artifacts_before.candidate_starts ||
-                                     artifacts_after.candidate_proposals != artifacts_before.candidate_proposals ||
                                      artifacts_after.named_functions != artifacts_before.named_functions ||
                                      artifacts_after.committed_signatures != artifacts_before.committed_signatures ||
                                      artifacts_after.no_return_functions != artifacts_before.no_return_functions ||

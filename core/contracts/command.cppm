@@ -85,14 +85,6 @@ struct RenameFunction {
     std::string source{"user"};
 };
 
-/// Requests a durable user preference for one exact function-body hypothesis.
-struct SelectFunctionCandidate {
-    /// Function entry whose candidate partition contains the requested body interpretation.
-    FunctionKey function;
-    /// Exact supported body hypothesis that the user's selection applies to.
-    HypothesisId candidate;
-};
-
 /// Requests a complete signature replacement.
 struct AssignFunctionSignature {
     /// Function identity or snapshot to which this value applies.
@@ -131,7 +123,7 @@ struct CloseProject {};
 /// Enumerates every command accepted by the runtime dispatcher.
 using CommandPayload =
     std::variant<CreateProject, LoadPrimaryBinary, DecodeInstruction, DecodeInstructionBatch, DecompileFunction,
-                 IdentifyFunction, StartAnalysis, RenameFunction, SelectFunctionCandidate, AssignFunctionSignature,
+                 IdentifyFunction, StartAnalysis, RenameFunction, AssignFunctionSignature,
                  DefineData, CreateFunction, AddReference, SetFlowOverride, CloseProject>;
 
 /// Adds routing and optimistic-concurrency metadata to a command payload.
@@ -180,8 +172,6 @@ enum class CommandStatus : std::uint8_t { completed, queued, cancelled, rejected
                 return "start_analysis";
             else if constexpr (std::is_same_v<Command, RenameFunction>)
                 return "rename_function";
-            else if constexpr (std::is_same_v<Command, SelectFunctionCandidate>)
-                return "select_function_candidate";
             else if constexpr (std::is_same_v<Command, AssignFunctionSignature>)
                 return "assign_function_signature";
             else if constexpr (std::is_same_v<Command, DefineData>)

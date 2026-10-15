@@ -602,21 +602,31 @@ public:
         const auto open_brace = source.find('{');
         if (open_brace == std::string_view::npos)
             return {};
-        auto line_end = open_brace;
-        while (line_end != 0U) {
-            const auto line_start = source.rfind('\n', line_end - 1U);
-            const auto content_start = line_start == std::string_view::npos ? 0U : line_start + 1U;
-            auto declaration = std::string(source.substr(content_start, line_end - content_start));
-            while (!declaration.empty() && std::isspace(static_cast<unsigned char>(declaration.front())))
-                declaration.erase(declaration.begin());
-            while (!declaration.empty() && std::isspace(static_cast<unsigned char>(declaration.back())))
-                declaration.pop_back();
-            if (declaration.empty()) {
-                if (line_start == std::string_view::npos)
-                    break;
-                line_end = line_start;
-                continue;
-            }
+        auto declaration_end = open_brace;
+        while (declaration_end != 0U && std::isspace(static_cast<unsigned char>(source[declaration_end - 1U])))
+            --declaration_end;
+        const auto last_line_break = source.rfind('\n', declaration_end - 1U);
+        auto declaration_start = last_line_break == std::string_view::npos ? 0U : last_line_break + 1U;
+        while (declaration_start != 0U) {
+            const auto previous_line_end = declaration_start - 1U;
+            if (previous_line_end == 0U)
+                break;
+            const auto previous_line_break = source.rfind('\n', previous_line_end - 1U);
+            const auto previous_line_start = previous_line_break == std::string_view::npos ? 0U : previous_line_break + 1U;
+            const auto previous_line = source.substr(previous_line_start, previous_line_end - previous_line_start);
+            const auto first = previous_line.find_first_not_of(" \t\r");
+            if (first == std::string_view::npos || previous_line.substr(first).starts_with("//") ||
+                previous_line.substr(first).starts_with("/*") || previous_line.substr(first).starts_with("*"))
+                break;
+            declaration_start = previous_line_start;
+        }
+        std::string declaration{source.substr(declaration_start, declaration_end - declaration_start)};
+        std::ranges::replace(declaration, '\n', ' ');
+        while (!declaration.empty() && std::isspace(static_cast<unsigned char>(declaration.front())))
+            declaration.erase(declaration.begin());
+        while (!declaration.empty() && std::isspace(static_cast<unsigned char>(declaration.back())))
+            declaration.pop_back();
+        if (!declaration.empty()) {
             auto open_parenthesis = declaration.find('(');
             if (open_parenthesis == std::string::npos)
                 return omit_unknown_calling_convention(std::move(declaration));

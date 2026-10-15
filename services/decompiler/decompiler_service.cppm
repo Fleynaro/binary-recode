@@ -192,8 +192,6 @@ struct PcodeProviderStatistics final {
     std::uint64_t project_snapshot_hit_count{};
     /// Number of project instructions that were missing or had no p-code.
     std::uint64_t project_snapshot_miss_count{};
-    /// Number of requests rejected because candidate evidence did not include the address.
-    std::uint64_t candidate_evidence_rejected_count{};
     /// Number of fallback memory reads attempted for decoder input.
     std::uint64_t memory_read_count{};
     /// Number of fallback memory reads that failed.
@@ -209,22 +207,17 @@ struct PcodeProviderStatistics final {
 /// Adapts the core decoder contract to the native decompiler p-code provider.
 class ContractPcodeProvider final : public recode::decompiler::PcodeProvider {
 public:
-    /// Retains canonical decoder, memory, and optional exact candidate-body evidence for one native task.
+    /// Retains canonical providers and the address space used by one native task.
     /// @param decoder Canonical instruction decoder used for missing project instructions.
     /// @param memory Immutable bytes used by decoder fallbacks and native memory reads.
     /// @param query Project snapshot used to reuse already decoded instructions.
     /// @param address_space Code address space interpreted by this provider.
-    /// @param candidate_body_ranges Exact candidate intervals guarded against unrecorded instruction starts.
-    /// @param candidate_instruction_starts Starts whose immutable decode evidence belongs to the candidate.
     ContractPcodeProvider(std::shared_ptr<const core::contracts::IPCodeDecoder> decoder,
                           std::shared_ptr<const core::contracts::IMemoryProvider> memory,
                           std::shared_ptr<const core::contracts::IProjectQuery> query,
-                          core::AddressSpaceId address_space,
-                          std::vector<recode::decompiler::FunctionCodeRange> candidate_body_ranges = {},
-                          std::vector<std::uint64_t> candidate_instruction_starts = {})
+                          core::AddressSpaceId address_space)
         : decoder_(std::move(decoder)), memory_(std::move(memory)), query_(std::move(query)),
-          address_space_(std::move(address_space)), candidate_body_ranges_(std::move(candidate_body_ranges)),
-          candidate_instruction_starts_(std::move(candidate_instruction_starts)) {}
+          address_space_(std::move(address_space)) {}
 
     /// Reuses analyzed p-code and falls back to the shared Sleigh decoder for missing instructions.
     /// `address` is a code-space offset; a provider error is returned when memory access or decoding fails.
@@ -233,13 +226,6 @@ public:
     [[nodiscard]] std::expected<recode::decompiler::Instruction, recode::decompiler::ProviderError>
     decode(std::uint64_t address) const override {
         decode_request_count_.fetch_add(1U, std::memory_order_relaxed);
-        for (const auto& range : candidate_body_ranges_)
-            if (range.start <= address && address < range.end_exclusive &&
-                !std::ranges::binary_search(candidate_instruction_starts_, address)) {
-                candidate_evidence_rejected_count_.fetch_add(1U, std::memory_order_relaxed);
-                return std::unexpected(recode::decompiler::ProviderError{
-                    "Candidate decompilation requested an instruction without captured body evidence"});
-            }
         if (query_) {
             if (auto instruction = query_->instruction_at(core::Address{address_space_, address});
                 instruction && !instruction->pcode.operations.empty()) {
@@ -291,7 +277,6 @@ public:
             decode_request_count_.load(std::memory_order_relaxed),
             project_snapshot_hit_count_.load(std::memory_order_relaxed),
             project_snapshot_miss_count_.load(std::memory_order_relaxed),
-            candidate_evidence_rejected_count_.load(std::memory_order_relaxed),
             memory_read_count_.load(std::memory_order_relaxed),
             memory_read_failure_count_.load(std::memory_order_relaxed),
             decoder_fallback_count_.load(std::memory_order_relaxed),
@@ -316,18 +301,12 @@ private:
     std::shared_ptr<const core::contracts::IMemoryProvider> memory_;
     std::shared_ptr<const core::contracts::IProjectQuery> query_;
     core::AddressSpaceId address_space_;
-    /// Exact candidate intervals containing no unrecorded instruction addresses.
-    std::vector<recode::decompiler::FunctionCodeRange> candidate_body_ranges_;
-    /// Sorted instruction starts captured as immutable evidence for the candidate body.
-    std::vector<std::uint64_t> candidate_instruction_starts_;
     /// Number of p-code requests observed at this provider boundary.
     mutable std::atomic<std::uint64_t> decode_request_count_{};
     /// Number of project p-code snapshots reused without a decoder fallback.
     mutable std::atomic<std::uint64_t> project_snapshot_hit_count_{};
     /// Number of absent or p-code-empty project snapshots.
     mutable std::atomic<std::uint64_t> project_snapshot_miss_count_{};
-    /// Number of requests blocked by exact candidate instruction evidence.
-    mutable std::atomic<std::uint64_t> candidate_evidence_rejected_count_{};
     /// Number of memory reads used to seed shared-decoder fallbacks.
     mutable std::atomic<std::uint64_t> memory_read_count_{};
     /// Number of memory reads that could not provide decoder bytes.
@@ -1106,7 +1085,7 @@ public:
                 [](const core::Instruction&) -> const core::DecodedInstruction* { return nullptr; },
                 [&](core::Address target) {
                     if (auto identity = project_function_identity_symbol_description(
-                            query->legacy_function_at(target), target))
+                            query->function_at(target), target))
                         return identity;
                     return project_function_symbol_description(project_symbols, target);
                 });
@@ -1135,7 +1114,7 @@ public:
             [&](const core::Instruction& instruction) { return decoded_instruction_at(instruction); },
             [&](core::Address target) {
                 if (auto identity =
-                        project_function_identity_symbol_description(query->legacy_function_at(target), target))
+                        project_function_identity_symbol_description(query->function_at(target), target))
                     return identity;
                 return project_function_symbol_description(project_symbols, target);
             });
@@ -2477,13 +2456,11 @@ public:
 
     /// Queues one decompilation while capturing only immutable request values.
     [[nodiscard]] core::contracts::Task<core::Result<core::Decompilation>>
-    decompile(core::contracts::DecompileRequest request, core::contracts::OperationContext context,
-              core::contracts::DecompilationCompletionHandler completion_handler = {}) override {
-        return decompile(std::move(request), std::move(context), std::move(completion_handler),
-                         core::contracts::WorkPriority::interactive, false);
+    decompile(core::contracts::DecompileRequest request, core::contracts::OperationContext context) override {
+        return decompile(std::move(request), std::move(context), core::contracts::WorkPriority::interactive, false);
     }
 
-    /// Queues one decompilation with explicit scheduling and no caller-specific completion work.
+    /// Queues one decompilation with explicit scheduling and bounded-queue behavior.
     /// @param request Typed request containing the caller's inputs for this operation.
     /// @param context Operation context carrying cancellation and logical identity into this work.
     /// @param priority Scheduling priority assigned to the native pipeline.
@@ -2491,31 +2468,21 @@ public:
     [[nodiscard]] core::contracts::Task<core::Result<core::Decompilation>>
     decompile(core::contracts::DecompileRequest request, core::contracts::OperationContext context,
               core::contracts::WorkPriority priority, bool wait_for_capacity) {
-        return decompile(std::move(request), std::move(context), {}, priority, wait_for_capacity);
-    }
-
-    /// Queues one decompilation with explicit batch scheduling and bounded-queue behavior.
-    [[nodiscard]] core::contracts::Task<core::Result<core::Decompilation>>
-    decompile(core::contracts::DecompileRequest request, core::contracts::OperationContext context,
-              core::contracts::DecompilationCompletionHandler completion_handler,
-              core::contracts::WorkPriority priority, bool wait_for_capacity) {
         const auto function_id = request.function.key.entity.value();
         const auto function_address = static_cast<std::int64_t>(request.function.key.entry.offset);
         const std::string function_address_hex = hex_offset(request.function.key.entry.offset);
         telemetry::Span span{"decompiler.queue", context.operation_id, telemetry::SpanKind::internal, "decompiler"};
         span.attribute("recode.function.id", function_id);
         span.attribute("recode.function.address", function_address);
-        span.attribute("recode.decompiler.request_mode", request.body_hypothesis ? "candidate_body" : "ordinary");
         span.attribute("recode.decompiler.priority", static_cast<std::int64_t>(priority));
         span.attribute("recode.decompiler.wait_for_capacity", wait_for_capacity);
-        span.attribute("recode.decompiler.completion_handler_present", completion_handler != nullptr);
         const auto queued_at = std::chrono::steady_clock::now();
         const auto captured_context = telemetry::capture_context(context.operation_id);
         auto submitted = pool_->submit(
             context.project, priority,
             // Queued cancellations are useful lifecycle diagnostics; native hot paths stay aggregate-only.
-            [this, request = std::move(request), completion_handler = std::move(completion_handler), function_id,
-             function_address, function_address_hex, queued_at](core::contracts::CancellationToken token) mutable {
+            [this, request = std::move(request), function_id, function_address, function_address_hex,
+             queued_at](core::contracts::CancellationToken token) mutable {
                 telemetry::Span queue_wait_span{"decompiler.queue_wait", telemetry::current_operation_id(),
                                                 telemetry::SpanKind::internal, "decompiler"};
                 const double queue_wait_ms =
@@ -2539,7 +2506,7 @@ public:
                 queue_wait_span.result("ready");
                 auto result = decompile_now(request);
                 if (token.stop_requested() &&
-                    !(result && completion_handler && result->status == core::DecompilationStatus::complete)) {
+                    !(result && result->status == core::DecompilationStatus::complete)) {
                     telemetry::Span cancellation_span{"decompiler.cancellation", telemetry::current_operation_id(),
                                                       telemetry::SpanKind::internal, "decompiler"};
                     cancellation_span.attribute("recode.function.id", function_id);
@@ -2559,105 +2526,6 @@ public:
                                                                std::string{"after_native_execution"}},
                                               telemetry::Field{"recode.decompiler.result_preserved", true}});
                 }
-                if (!result || !completion_handler || result->status != core::DecompilationStatus::complete)
-                    return result;
-
-                // This callback runs on the existing bounded decompiler worker so durable publication is part of the
-                // same task and cannot race a detached continuation against project shutdown.
-                telemetry::Span completion_span{"decompiler.completion", telemetry::current_operation_id(),
-                                                telemetry::SpanKind::internal, "decompiler"};
-                completion_span.attribute("recode.hypothesis.candidate_decompile", request.body_hypothesis.has_value());
-                completion_span.attribute("recode.decompiler.result_status", "complete");
-                if (token.stop_requested()) {
-                    completion_span.event("decompiler.cancelled", std::array{
-                        telemetry::Field{"recode.decompiler.stage", std::string{"completion_publication"}},
-                        telemetry::Field{"recode.decompiler.cancellation_observed", true}});
-                    completion_span.result("cancelled");
-                    return core::Result<core::Decompilation>{std::unexpected(
-                        core::Error::make(core::DiagnosticCode::cancelled,
-                                          "Candidate decompilation was cancelled before graph publication"))};
-                }
-                const auto publication_started_at = std::chrono::steady_clock::now();
-                try {
-                    const auto published = completion_handler(*result);
-                    const double publication_duration_ms = std::chrono::duration<double, std::milli>(
-                                                              std::chrono::steady_clock::now() - publication_started_at)
-                                                              .count();
-                    completion_span.attribute("recode.decompiler.publication_duration_ms", publication_duration_ms);
-                    if (!published) {
-                        completion_span.attribute("recode.decompiler.publication_result", "rejected");
-                        completion_span.fail("Decompilation completion handler rejected the native result");
-                        const std::array fields{
-                            telemetry::Field{"recode.diagnostic.code", std::string{"completion_publication_failed"}},
-                            telemetry::Field{"recode.diagnostic.message",
-                                             std::string{"Decompilation completion handler rejected the native result"}},
-                            telemetry::Field{"recode.diagnostic.scope", std::string{"completion_publication"}},
-                            telemetry::Field{"recode.diagnostic.origin", std::string{"completion_handler"}},
-                            telemetry::Field{"recode.diagnostic.severity", std::string{"ERROR"}},
-                            telemetry::Field{"recode.error.code",
-                                             std::string{core::diagnostic_code_name(published.error().code)}},
-                            telemetry::Field{"recode.function.id", function_id},
-                            telemetry::Field{"recode.function.address", function_address},
-                            telemetry::Field{"recode.decompiler.publication_duration_ms", publication_duration_ms},
-                        };
-                        completion_span.event("decompiler.diagnostic", fields);
-                        telemetry::log_required(telemetry::Severity::error, "decompiler",
-                                                "Decompilation completion handler rejected the native result", fields);
-                        return core::Result<core::Decompilation>{std::unexpected(published.error())};
-                    }
-                } catch (const std::exception&) {
-                    const double publication_duration_ms = std::chrono::duration<double, std::milli>(
-                                                              std::chrono::steady_clock::now() - publication_started_at)
-                                                              .count();
-                    completion_span.attribute("recode.decompiler.publication_duration_ms", publication_duration_ms);
-                    completion_span.attribute("recode.decompiler.publication_result", "exception");
-                    const std::array fields{
-                        telemetry::Field{"recode.diagnostic.code", std::string{"completion_publication_exception"}},
-                        telemetry::Field{"recode.diagnostic.message",
-                                         std::string{"Decompilation completion handler raised an exception"}},
-                        telemetry::Field{"recode.diagnostic.scope", std::string{"completion_publication"}},
-                        telemetry::Field{"recode.diagnostic.origin", std::string{"completion_handler"}},
-                        telemetry::Field{"recode.diagnostic.severity", std::string{"ERROR"}},
-                        telemetry::Field{"recode.error.exception_class", std::string{"std::exception"}},
-                        telemetry::Field{"recode.function.id", function_id},
-                        telemetry::Field{"recode.function.address", function_address},
-                        telemetry::Field{"recode.decompiler.publication_duration_ms", publication_duration_ms},
-                    };
-                    completion_span.event("decompiler.diagnostic", fields);
-                    completion_span.fail("Decompilation completion handler raised an exception");
-                    telemetry::log_required(telemetry::Severity::error, "decompiler",
-                                            "Decompilation completion handler raised an exception", fields);
-                    return core::Result<core::Decompilation>{std::unexpected(core::Error::make(
-                        core::DiagnosticCode::resource_unavailable,
-                        "Decompilation completion handler raised an exception"))};
-                } catch (...) {
-                    const double publication_duration_ms = std::chrono::duration<double, std::milli>(
-                                                              std::chrono::steady_clock::now() - publication_started_at)
-                                                              .count();
-                    completion_span.attribute("recode.decompiler.publication_duration_ms", publication_duration_ms);
-                    completion_span.attribute("recode.decompiler.publication_result", "unknown_exception");
-                    const std::array fields{
-                        telemetry::Field{"recode.diagnostic.code", std::string{"completion_publication_exception"}},
-                        telemetry::Field{"recode.diagnostic.message",
-                                         std::string{"Decompilation completion handler raised an unknown exception"}},
-                        telemetry::Field{"recode.diagnostic.scope", std::string{"completion_publication"}},
-                        telemetry::Field{"recode.diagnostic.origin", std::string{"completion_handler"}},
-                        telemetry::Field{"recode.diagnostic.severity", std::string{"ERROR"}},
-                        telemetry::Field{"recode.error.exception_class", std::string{"unknown"}},
-                        telemetry::Field{"recode.function.id", function_id},
-                        telemetry::Field{"recode.function.address", function_address},
-                        telemetry::Field{"recode.decompiler.publication_duration_ms", publication_duration_ms},
-                    };
-                    completion_span.event("decompiler.diagnostic", fields);
-                    completion_span.fail("Decompilation completion handler raised an unknown exception");
-                    telemetry::log_required(telemetry::Severity::error, "decompiler",
-                                            "Decompilation completion handler raised an unknown exception", fields);
-                    return core::Result<core::Decompilation>{std::unexpected(core::Error::make(
-                        core::DiagnosticCode::resource_unavailable,
-                        "Decompilation completion handler raised an unknown exception"))};
-                }
-                completion_span.attribute("recode.decompiler.publication_result", "published");
-                completion_span.result("completed");
                 return result;
             },
             captured_context, wait_for_capacity);
@@ -2693,13 +2561,11 @@ public:
         span.attribute("recode.function.address_hex", hex_offset(request.function.key.entry.offset));
         span.attribute("recode.function.address_readable",
                        request.function.key.entry.space.name() + ":" + hex_offset(request.function.key.entry.offset));
-        span.attribute("recode.decompiler.request_mode", request.body_hypothesis ? "candidate_body" : "ordinary");
         span.attribute("recode.decompiler.requested_text", request.include_text);
         span.attribute("recode.decompiler.requested_control_flow", request.include_control_flow);
         span.attribute("recode.decompiler.requested_provenance", true);
         span.attribute("recode.decompiler.requested_markup", true);
         span.attribute("recode.decompiler.requested_signature", false);
-        span.attribute("recode.decompiler.requested_candidate_hypothesis", request.body_hypothesis.has_value());
         span.attribute("recode.decompiler.body_range_count",
                        static_cast<std::int64_t>(request.function.body.ranges().size()));
         span.attribute("recode.decompiler.instruction_start_count",
@@ -2725,7 +2591,6 @@ public:
         span.attribute("recode.decompiler.body_byte_count", static_cast<std::int64_t>(bounded_body_bytes));
         span.attribute("recode.decompiler.body_byte_count_saturated",
                        requested_body_bytes_overflow || bounded_body_bytes != requested_body_bytes);
-        span.attribute("recode.decompiler.exact_candidate_evidence", request.body_hypothesis.has_value());
         span.attribute("recode.decompiler.provider.memory_present",
                        request.providers.memory != nullptr || memory_ != nullptr);
         span.attribute("recode.decompiler.provider.pcode_present", request.providers.pcode != nullptr);
@@ -2898,28 +2763,8 @@ public:
                 return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                          "Decompiler requires an IPCodeDecoder contract"));
             }
-            std::vector<recode::decompiler::FunctionCodeRange> candidate_body_ranges;
-            std::vector<std::uint64_t> candidate_instruction_starts;
-            if (request.body_hypothesis) {
-                candidate_body_ranges.reserve(request.function.body.ranges().size());
-                for (const auto& range : request.function.body.ranges()) {
-                    if (range.end.offset == std::numeric_limits<std::uint64_t>::max()) {
-                        span.fail("Candidate body range exceeds the native exclusive address bound");
-                        log_failure("candidate_body_address_overflow");
-                        return std::unexpected(
-                            core::Error::make(core::DiagnosticCode::invalid_argument,
-                                              "Candidate body range is too close to the native address-space limit"));
-                    }
-                    candidate_body_ranges.push_back(
-                        recode::decompiler::FunctionCodeRange{range.start.offset, range.end.offset + 1U});
-                }
-                candidate_instruction_starts.reserve(request.function.instruction_starts.size());
-                for (const auto start : request.function.instruction_starts)
-                    candidate_instruction_starts.push_back(start);
-            }
             auto legacy_pcode = std::make_shared<ContractPcodeProvider>(
-                request.providers.pcode, provider_memory, provider_project, address_space, candidate_body_ranges,
-                candidate_instruction_starts);
+                request.providers.pcode, provider_memory, provider_project, address_space);
             const bool provider_architecture_selected =
                 request.providers.architecture && !request.providers.architecture->registers.empty();
             telemetry::Span architecture_prepare_span{"decompiler.architecture.prepare",
@@ -3048,12 +2893,6 @@ public:
             const auto native_end = body_end->end.offset + 1U;
             recode::decompiler::FunctionDescription native_function{
                 request.function.name, request.function.key.entry.offset, native_end, true};
-            if (request.body_hypothesis) {
-                // Candidate output must stay inside its exact typed intervals and decoder evidence; the outer end is
-                // retained only for the native symbol's upper bound.
-                native_function.body_ranges = candidate_body_ranges;
-                native_function.instruction_starts = candidate_instruction_starts;
-            }
             exception_stage = "native_function_decompilation";
             auto result = native.decompile(native_function);
             exception_stage = "post_decompilation_recovery";
@@ -3155,8 +2994,6 @@ public:
                            static_cast<std::int64_t>(pcode_statistics.project_snapshot_hit_count));
             span.attribute("recode.decompiler.provider.project_snapshot_miss_count",
                            static_cast<std::int64_t>(pcode_statistics.project_snapshot_miss_count));
-            span.attribute("recode.decompiler.provider.candidate_evidence_rejected_count",
-                           static_cast<std::int64_t>(pcode_statistics.candidate_evidence_rejected_count));
             span.attribute("recode.decompiler.provider.memory_read_count",
                            static_cast<std::int64_t>(pcode_statistics.memory_read_count));
             span.attribute("recode.decompiler.provider.memory_read_failure_count",
@@ -3289,7 +3126,6 @@ public:
             materialize_span.attribute("recode.decompiler.native_instruction_count",
                                        static_cast<std::int64_t>(result.raw_instructions.size()));
             decompilation.function = request.function.key;
-            decompilation.body_hypothesis = request.body_hypothesis;
             decompilation.prototype_assumptions = *prototype_assumptions;
             decompilation.read_revision = request.read_revision;
             decompilation.status = core::DecompilationStatus::complete;
@@ -3667,7 +3503,6 @@ private:
                                                              std::string diagnostic) const {
         core::Decompilation result;
         result.function = request.function.key;
-        result.body_hypothesis = request.body_hypothesis;
         result.read_revision = request.read_revision;
         result.status = core::DecompilationStatus::failed;
         result.c_source =

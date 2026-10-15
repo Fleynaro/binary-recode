@@ -219,7 +219,7 @@ The detailed rule set is large and architecture/options can modify which groups 
 
 ## 7. What a `HighVariable` is, and how symbols attach
 
-### 7.1 HighVariable is a source-variable hypothesis over SSA values
+### 7.1 HighVariable is a recovered source-variable view over SSA values
 
 Each SSA Varnode is a low-level value version, usually written at most once. A source-language variable can be written many times; `HighVariable` groups several Varnodes that are believed to be instances of one logical source variable. The class stores its member Varnodes, merge classes, inherited type/flags, cached name representative, union cover, symbol pointer/offset, and optional composite-piece linkage. `Funcdata::setHighLevel()` activates high-level state and assigns the initial HighVariable objects to Varnodes; the constructor initially inserts one member. See [`HighVariable`](src/interface_dataflow.cppm#L2645), [`HighVariable` constructor](src/interface_dataflow.cppm#L5879), and [`Funcdata::setHighLevel`](src/interface_runtime.cppm#L18661).
 

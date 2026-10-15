@@ -262,24 +262,6 @@ struct Function {
     std::string namespace_name;
 };
 
-/// Retains one discovered function interpretation before the legacy selected map trims overlapping body ranges.
-struct FunctionCandidateProposal final {
-    /// Candidate entry address used to group competing function-body interpretations.
-    Address entry{};
-    /// Name observed alongside this proposal; downstream identity treats it as separate evidence from the body.
-    std::string name;
-    /// Complete pre-carving body ranges proposed by the active analyzer.
-    std::vector<AddressRange> body_ranges;
-    /// Decoded instruction starts belonging to the proposed body before selected-map overlap normalization.
-    std::vector<Address> instruction_starts;
-    /// Analyzer or explicit adapter identity that supplied this candidate evidence.
-    std::string producer;
-    /// Stable compiled-SLA digest and PE-machine identity, recorded as derivation provenance rather than body meaning.
-    std::string decoder_identity;
-    /// Original decoded instruction bytes aligned with instruction_starts before legacy body carving.
-    std::vector<recode::core::FunctionInstructionEvidence> instruction_evidence;
-};
-
 /// Represents one explicitly defined data object in program memory.
 struct DataObject {
     Address address{};
@@ -761,8 +743,6 @@ struct AnalyzerProgressEntityDelta {
     std::int64_t strings{};
     /// Net number of function-start candidate records added or removed.
     std::int64_t function_start_candidates{};
-    /// Net number of function-candidate proposal records added or removed.
-    std::int64_t function_candidate_proposals{};
 };
 
 /// Records one registered analyzer's user-visible progress without claiming internal work percentages.

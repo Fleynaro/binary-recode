@@ -67,7 +67,6 @@ using recode::runtime::rpc::service::AnalysisRpcService;
 using recode::runtime::rpc::service::EventsRpcService;
 using recode::runtime::rpc::service::FunctionRpcContext;
 using recode::runtime::rpc::service::FunctionRpcService;
-using recode::runtime::rpc::service::HypothesisSnapshotLeaseRegistry;
 using recode::runtime::rpc::service::listing_row_address;
 using recode::runtime::rpc::service::ListingRow;
 using recode::runtime::rpc::service::ListingRpcContext;
@@ -676,8 +675,7 @@ public:
         source::FunctionGenerationConfiguration function_generation_configuration = {})
         : function_generation_configuration_(std::move(function_generation_configuration)),
           runtime_(std::make_shared<project::RuntimeCore>()), debug_sessions_(debugger_hosting),
-          trace_recording_(create_trace_recorder()),
-          hypothesis_snapshot_leases_(std::make_shared<HypothesisSnapshotLeaseRegistry>()) {}
+          trace_recording_(create_trace_recorder()) {}
 
     /// Starts the standard backend with an explicitly resolved function-generation policy.
     /// @param function_generation_configuration Validated startup threshold loaded from the backend environment.
@@ -811,10 +809,6 @@ public:
             return function_rpc_service().function_get(params);
         if (method == "function/reports/generate")
             return function_rpc_service().function_reports_generate(params);
-        if (method == "function/candidates")
-            return function_rpc_service().function_candidates(params);
-        if (method == "function/candidate/select")
-            return function_rpc_service().function_candidate_select(params);
         if (method == "function/prototype/search")
             return function_rpc_service().function_prototype_search(params);
         if (method == "function/prototype/set")
@@ -825,24 +819,10 @@ public:
             return function_rpc_service().cfg_get(params);
         if (method == "highPcode/get")
             return function_rpc_service().high_pcode_get(params);
-        if (method == "hypothesis/get")
-            return function_rpc_service().hypothesis_get(params);
-        if (method == "hypothesis/graph/neighborhood")
-            return function_rpc_service().hypothesis_graph_neighborhood(params);
-        if (method == "hypothesis/explain")
-            return function_rpc_service().hypothesis_explain(params);
-        if (method == "hypothesis/dependencies")
-            return function_rpc_service().hypothesis_dependencies(params);
-        if (method == "hypothesis/candidates")
-            return function_rpc_service().hypothesis_candidates(params);
-        if (method == "hypothesis/list")
-            return function_rpc_service().hypothesis_list(params);
         if (method == "instructions/get")
             return function_rpc_service().instructions_get(params);
         if (method == "decompiler/get")
             return function_rpc_service().decompiler_get(params);
-        if (method == "decompiler/candidateGet")
-            return function_rpc_service().candidate_decompiler_get(params);
         if (method == "instruction/delete")
             return function_rpc_service().instruction_delete(params);
         if (method == "listing/info")
@@ -3868,7 +3848,6 @@ private:
                                                          std::chrono::steady_clock::now() - drain_started)
                                                          .count()));
         }
-        hypothesis_snapshot_leases_->clear();
         clear_listing_breakpoints_from_debug_sessions();
         if (project_state_.facade)
             project_state_.facade->close();
@@ -4188,7 +4167,7 @@ private:
             if (wait_for_automatic_delta && failure.find("Another project analysis run is still active") !=
                                                 std::string::npos) {
                 if (!automatic_delta_wait_logged) {
-                    // Loading can enqueue a native hypothesis delta before the persisted ready-mode profile starts.
+                    // Loading can enqueue a native analysis delta before the persisted ready-mode profile starts.
                     telemetry::log(telemetry::Severity::debug, "analysis",
                                    "Waiting for load-triggered native analysis before the ready-mode profile",
                                    std::array{telemetry::Field{"recode.analysis.retry_reason",
@@ -4308,7 +4287,7 @@ private:
                 [this](std::string id, std::uint64_t revision, std::string affected_type_id) {
                     return type_mutation_result(std::move(id), revision, std::move(affected_type_id));
                 },
-            .hypothesis_snapshot_leases = hypothesis_snapshot_leases_}};
+        }};
     }
 
     /// Converts a native instruction to an instruction DTO with an owner.
@@ -6239,19 +6218,43 @@ private:
         auto name_end = open;
         while (name_end > 0U && std::isspace(static_cast<unsigned char>(source[name_end - 1U])))
             --name_end;
-        auto name_offset = name_end;
-        while (name_offset > 0U) {
-            const auto character = static_cast<unsigned char>(source[name_offset - 1U]);
-            if (!std::isalnum(character) && character != '_' && character != ':' && character != '~')
-                break;
-            --name_offset;
+        auto name_offset = std::string_view::npos;
+        if (!function.name.empty()) {
+            // Operator and template names contain punctuation that the plain-identifier fallback cannot recognize.
+            const auto project_name_offset = source.rfind(function.name, name_end);
+            if (project_name_offset != std::string_view::npos) {
+                const auto after_name = project_name_offset + function.name.size();
+                if (source.find_first_not_of(" \t\r\n", after_name) == open)
+                    name_offset = project_name_offset;
+            }
         }
-        if (name_offset == name_end)
-            return std::nullopt;
-        const auto line_start = source.rfind('\n', name_offset);
-        auto return_type =
-            std::string(source.substr(line_start == std::string_view::npos ? 0U : line_start + 1U,
-                                      name_offset - (line_start == std::string_view::npos ? 0U : line_start + 1U)));
+        if (name_offset == std::string_view::npos) {
+            name_offset = name_end;
+            while (name_offset > 0U) {
+                const auto character = static_cast<unsigned char>(source[name_offset - 1U]);
+                if (!std::isalnum(character) && character != '_' && character != ':' && character != '~')
+                    break;
+                --name_offset;
+            }
+            if (name_offset == name_end)
+                return std::nullopt;
+        }
+        const auto name_line_start = source.rfind('\n', name_offset);
+        auto declaration_start = name_line_start == std::string_view::npos ? 0U : name_line_start + 1U;
+        while (declaration_start != 0U) {
+            const auto previous_line_end = declaration_start - 1U;
+            if (previous_line_end == 0U)
+                break;
+            const auto previous_line_break = source.rfind('\n', previous_line_end - 1U);
+            const auto previous_line_start = previous_line_break == std::string_view::npos ? 0U : previous_line_break + 1U;
+            const auto previous_line = source.substr(previous_line_start, previous_line_end - previous_line_start);
+            const auto first = previous_line.find_first_not_of(" \t\r");
+            if (first == std::string_view::npos || previous_line.substr(first).starts_with("//") ||
+                previous_line.substr(first).starts_with("/*") || previous_line.substr(first).starts_with("*"))
+                break;
+            declaration_start = previous_line_start;
+        }
+        auto return_type = std::string(source.substr(declaration_start, name_offset - declaration_start));
         const auto trim = [](std::string& text) {
             const auto first = text.find_first_not_of(" \t\r\n");
             if (first == std::string::npos) {
@@ -6886,8 +6889,6 @@ private:
     DebugSessionRegistry debug_sessions_;
     /// Coordinator that owns the active or most recent trace-recording session.
     TraceRecordingCoordinator trace_recording_;
-    /// Process-local read-epoch leases shared across temporary per-request RPC service values.
-    std::shared_ptr<HypothesisSnapshotLeaseRegistry> hypothesis_snapshot_leases_;
     /// Transport callback for best-effort analysis lifecycle updates.
     std::function<void(JsonValue)> analysis_progress_publisher_;
     /// Current project lifecycle and facade state.

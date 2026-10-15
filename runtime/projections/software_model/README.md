@@ -17,9 +17,7 @@ keeping the event-backed rows and synchronization owned by the parent
   offsets, totals, row variant, exact page length, and cross-page identity order,
   then hashes every query-visible field. Duplicate/empty identities, more than
   4,096 rows, rows over 256 KiB, or collections over 16 MiB fail closed without
-  first copying an entire collection. Function-body overlays also have a
-  4,096-item registry-work ceiling; they scan bounded entries to calculate the
-  exact total and copy only the requested output page.
+  first copying an entire collection.
 - The same provider and fingerprint module support normalized inclusive
   instruction ranges and exact `references_from` source addresses. They use
   stable 64-row pages, cap each logical read at 4,096 rows and 16 MiB, validate
@@ -55,7 +53,7 @@ references to reducer-owned maps. The caller must keep the projection alive for
 the full query call. `SoftwareModelProjection` continues to own event ordering,
 batch rollback, replay, and every mutation; the query module only returns
 immutable copies. The parent projection's `pinned_snapshot()` copies all
-query-visible rows and an independent hypothesis-registry epoch under one
+query-visible rows and an independent analysis revision under one
 shared lock. The returned interface therefore stays at one revision across
 multiple reads even while the live projection accepts later commits. Both
 source modules use the project's `ReCode::Core` API and the C++ standard

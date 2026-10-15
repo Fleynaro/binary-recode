@@ -11,4 +11,3 @@ export import recode.core.events.function;
 export import recode.core.events.symbol;
 export import recode.core.events.type;
 export import recode.core.events.analysis;
-export import recode.core.events.hypothesis;

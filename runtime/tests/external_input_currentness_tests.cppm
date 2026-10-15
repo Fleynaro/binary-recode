@@ -118,7 +118,7 @@ private:
 };
 
 /// Builds a pinned snapshot with exact resource, architecture, memory, and decoder identities for currentness cases.
-/// @param query Project query supplying the matching revision and hypothesis view.
+/// @param query Project query supplying the matching revision and immutable model rows.
 /// @param decoder Mutable test decoder retained by the caller for stale-configuration mutations.
 /// @param memory Memory fixture retained by the caller for stale-artifact-view mutations.
 /// @return Revision-consistent snapshot representing one primary PE image and x86-64 decoder.

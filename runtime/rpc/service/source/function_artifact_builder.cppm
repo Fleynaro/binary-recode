@@ -421,22 +421,71 @@ public:
             const auto declaration = context.render_function_declaration(function, artifact.source, artifact.signature);
             const auto open_brace = artifact.source.find('{');
             if (!declaration.empty() && open_brace != std::string::npos) {
-                auto line_end = open_brace;
-                while (line_end != 0U) {
-                    const auto line_start = artifact.source.rfind('\n', line_end - 1U);
-                    const auto content_start = line_start == std::string::npos ? 0U : line_start + 1U;
-                    const auto line = std::string_view{artifact.source}.substr(content_start, line_end - content_start);
-                    const auto first = line.find_first_not_of(" \t\r");
-                    if (first != std::string_view::npos) {
-                        const auto last = line.find_last_not_of(" \t\r");
-                        // Keep the body from native decompilation while aligning its declaration with RPC metadata.
-                        artifact.source.replace(content_start + first, last - first + 1U, declaration);
+                auto declaration_end = open_brace;
+                while (declaration_end != 0U &&
+                       std::string_view{" \t\r\n"}.find(artifact.source[declaration_end - 1U]) !=
+                           std::string_view::npos)
+                    --declaration_end;
+                const auto last_line_break = artifact.source.rfind('\n', declaration_end - 1U);
+                auto declaration_start = last_line_break == std::string::npos ? 0U : last_line_break + 1U;
+                // A wrapped prototype spans several nonempty lines; stop at comments or blank lines so warning notes
+                // and future source annotations remain attached to the function rather than replaced as C syntax.
+                while (declaration_start != 0U) {
+                    const auto previous_line_end = declaration_start - 1U;
+                    if (previous_line_end == 0U)
                         break;
-                    }
-                    if (line_start == std::string::npos)
+                    const auto previous_line_break = artifact.source.rfind('\n', previous_line_end - 1U);
+                    const auto previous_line_start =
+                        previous_line_break == std::string::npos ? 0U : previous_line_break + 1U;
+                    const auto previous_line = std::string_view{artifact.source}.substr(
+                        previous_line_start, previous_line_end - previous_line_start);
+                    const auto first = previous_line.find_first_not_of(" \t\r");
+                    if (first == std::string_view::npos || previous_line.substr(first).starts_with("//") ||
+                        previous_line.substr(first).starts_with("/*") || previous_line.substr(first).starts_with("*"))
                         break;
-                    line_end = line_start;
+                    declaration_start = previous_line_start;
                 }
+                const auto declarations_match = [](std::string_view original, std::string_view rendered) {
+                    std::size_t original_offset{};
+                    std::size_t rendered_offset{};
+                    const auto identifier = [](char value) {
+                        const auto character = static_cast<unsigned char>(value);
+                        return std::isalnum(character) != 0 || value == '_';
+                    };
+                    while (true) {
+                        while (original_offset < original.size() &&
+                               std::isspace(static_cast<unsigned char>(original[original_offset])))
+                            ++original_offset;
+                        while (rendered_offset < rendered.size() &&
+                               std::isspace(static_cast<unsigned char>(rendered[rendered_offset])))
+                            ++rendered_offset;
+                        if (original_offset == original.size() || rendered_offset == rendered.size())
+                            return original_offset == original.size() && rendered_offset == rendered.size();
+                        const bool original_identifier = identifier(original[original_offset]);
+                        const bool rendered_identifier = identifier(rendered[rendered_offset]);
+                        if (original_identifier != rendered_identifier)
+                            return false;
+                        if (!original_identifier) {
+                            if (original[original_offset++] != rendered[rendered_offset++])
+                                return false;
+                            continue;
+                        }
+                        const auto original_start = original_offset;
+                        const auto rendered_start = rendered_offset;
+                        while (original_offset < original.size() && identifier(original[original_offset]))
+                            ++original_offset;
+                        while (rendered_offset < rendered.size() && identifier(rendered[rendered_offset]))
+                            ++rendered_offset;
+                        if (original.substr(original_start, original_offset - original_start) !=
+                            rendered.substr(rendered_start, rendered_offset - rendered_start))
+                            return false;
+                    }
+                };
+                const auto original_declaration = std::string_view{artifact.source}.substr(
+                    declaration_start, declaration_end - declaration_start);
+                // Avoid reflowing valid native prototypes when canonical rendering differs only in whitespace.
+                if (declaration_end > declaration_start && !declarations_match(original_declaration, declaration))
+                    artifact.source.replace(declaration_start, declaration_end - declaration_start, declaration);
             }
         }
 

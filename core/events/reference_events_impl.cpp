@@ -1,10 +1,10 @@
-﻿// Module purpose: This module defines a complete, replayable analyzer-reference output set. The event owns exact
+// Module purpose: This module defines a complete, replayable analyzer-reference output set. The event owns exact
 // producer scope and read provenance so a successful replacement can retire only that producer's prior rows.
 module recode.core.events.reference;
 
 import std;
 import recode.core.address;
-import recode.core.hypothesis;
+import recode.core.digest;
 import recode.core.reference;
 import recode.core.events.event;
 
@@ -214,7 +214,7 @@ namespace recode::core::events {
     analyzer_reference_event_detail::append_component(identity, scope);
     analyzer_reference_event_detail::append_component(identity, producer_id);
     analyzer_reference_event_detail::append_reference_identity(identity, reference);
-    return EntityId{"analyzer-reference.v1:" + core::hypothesis_digest_hex(identity)};
+    return EntityId{"analyzer-reference.v1:" + core::sha256_digest_hex(identity)};
 }
 
 /// Returns the stable projection provenance owned by one analyzer reference producer and resource.
@@ -326,13 +326,13 @@ namespace recode::core::events {
     append_component(aggregate_material, producer_id);
     return EventDraft{project,
                       "analyzer_reference_set",
-                      "analyzer-reference-set.v1:" + core::hypothesis_digest_hex(aggregate_material),
+                      "analyzer-reference-set.v1:" + core::sha256_digest_hex(aggregate_material),
                       std::string{analyzer_reference_set_state_changed_event_type},
                       1U,
                       correlation,
                       std::nullopt,
                       "legacy_analysis",
-                      "analyzer-reference-set-sha256-v1:" + core::hypothesis_digest_hex(payload),
+                      "analyzer-reference-set-sha256-v1:" + core::sha256_digest_hex(payload),
                       std::move(payload)};
 }
 

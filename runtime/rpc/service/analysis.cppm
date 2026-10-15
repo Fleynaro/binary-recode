@@ -278,7 +278,6 @@ private:
         add("externalEntries", delta.external_entries);
         add("strings", delta.strings);
         add("functionStartCandidates", delta.function_start_candidates);
-        add("functionCandidateProposals", delta.function_candidate_proposals);
         return JsonValue{std::move(entity_delta)};
     }
 

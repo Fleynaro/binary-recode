@@ -80,7 +80,7 @@ public:
         // PE facts and the long-lived memory provider open the path separately; bind them only when both parses saw
         // the same bytes, otherwise initial symbols and the later decoder image could describe different binaries.
         const auto& provider_bytes = (*image)->parsed_image().file_bytes();
-        const auto provider_digest = core::hypothesis_digest_hex(std::span<const std::uint8_t>{provider_bytes});
+        const auto provider_digest = core::sha256_digest_hex(std::span<const std::uint8_t>{provider_bytes});
         if (provider_digest != loaded->artifact.sha256 ||
             static_cast<std::uint64_t>(provider_bytes.size()) != loaded->artifact.byte_size) {
             state.status = ProjectStatus::failed;
@@ -328,56 +328,20 @@ public:
 
         if (!seeds.empty()) {
             std::vector<core::events::EventDraft> listing;
-            std::vector<legacy::FunctionCandidateProposal> body_proposals;
             std::set<core::Address> materialized_addresses;
             std::size_t decoded_instructions{};
-            const auto artifact_key = config.primary_artifact.sha256.empty()
-                                          ? config.id.value() + ":" + config.primary_artifact.id.value()
-                                          : config.primary_artifact.sha256;
-            const bool hypothesis_body_authority =
-                projection->semantic_authority(artifact_key, core::contracts::SemanticKind::function_body) ==
-                core::contracts::SemanticAuthority::hypothesis;
             for (auto& seed : seeds) {
                 decoded_instructions += seed.body.instructions.size();
-                std::vector<legacy::AddressRange> body_ranges;
-                body_ranges.reserve(seed.function.body.ranges().size());
-                for (const auto& range : seed.function.body.ranges())
-                    body_ranges.push_back(legacy::AddressRange{range.start.offset, range.end.offset});
-                std::vector<core::FunctionInstructionEvidence> instruction_evidence;
-                instruction_evidence.reserve(seed.function.instruction_starts.size());
                 for (const auto& decoded_instruction : seed.body.instructions) {
                     const auto instruction = core::materialize_decoded_instruction(
                         decoded_instruction, core::Address{seed.function.key.entry.space, decoded_instruction.address});
                     if (instruction.length == 0)
                         continue;
-                    if (hypothesis_body_authority && instruction.bytes.size() == instruction.length)
-                        instruction_evidence.push_back(core::FunctionInstructionEvidence{instruction.key.address.offset,
-                                                                                         instruction.bytes.values()});
                     if (!materialized_addresses.insert(instruction.key.address).second)
                         continue;
                     listing.push_back(core::events::listing_state_changed(config.id, instruction, correlation));
                 }
-                if (hypothesis_body_authority) {
-                    body_proposals.push_back(legacy::FunctionCandidateProposal{
-                        seed.function.key.entry.offset, seed.function.name, std::move(body_ranges),
-                        seed.function.instruction_starts, "sleigh-primary-loader.v1", "sleigh-decoded-listing.v1",
-                        std::move(instruction_evidence)});
-                    listing.push_back(
-                        core::events::function_metadata_changed(config.id, seed.function, correlation, "sleigh"));
-                } else {
-                    listing.push_back(
-                        core::events::function_state_changed(config.id, seed.function, correlation, "sleigh"));
-                }
-            }
-            if (hypothesis_body_authority) {
-                const auto candidate_events =
-                    analysis::LegacyAnalysisAdapter::candidate_events(config, body_proposals, correlation);
-                if (!candidate_events) {
-                    state.status = ProjectStatus::failed;
-                    span.fail("Post-cut primary-binary function bodies could not be encoded as candidates");
-                    return std::unexpected(candidate_events.error());
-                }
-                listing.insert(listing.end(), candidate_events->begin(), candidate_events->end());
+                listing.push_back(core::events::function_state_changed(config.id, seed.function, correlation, "sleigh"));
             }
             telemetry::Span listing_commit_span{"project.load.listing_commit", telemetry::current_operation_id(),
                                                  telemetry::SpanKind::internal, "project"};

@@ -1053,7 +1053,7 @@ template <typename Target>
     constexpr std::array known_components{
         std::string_view{"analysis"},   std::string_view{"analyzer"},    std::string_view{"bsim"},
         std::string_view{"debugger"},   std::string_view{"decompiler"},  std::string_view{"event_bus"},
-        std::string_view{"event_store"}, std::string_view{"function_id"}, std::string_view{"hypothesis"},
+        std::string_view{"event_store"}, std::string_view{"function_id"},
         std::string_view{"pe_loader"},  std::string_view{"project"},     std::string_view{"rpc"},
         std::string_view{"rpc.http"},   std::string_view{"sleigh"},     std::string_view{"storage"},
         std::string_view{"telemetry"},  std::string_view{"worker_pool"}};
@@ -1369,7 +1369,7 @@ struct ComponentLevelParseSummary final {
 [[nodiscard]] bool known_component(std::string_view component) noexcept {
     constexpr std::array<std::string_view, 17> components{
         "analysis", "analyzer", "bsim", "debugger", "decompiler", "event_bus", "event_store", "function_id",
-        "hypothesis", "pe_loader", "project", "rpc", "rpc.http", "sleigh", "storage", "telemetry",
+        "pe_loader", "project", "rpc", "rpc.http", "sleigh", "storage", "telemetry",
         "worker_pool"};
     return std::ranges::find(components, component) != components.end();
 }

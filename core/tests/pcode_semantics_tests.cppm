@@ -79,8 +79,7 @@ struct PcodeSemanticsReportRow final {
         report += "| `" + std::to_string(std::to_underlying(opcode)) + "` | `" +
                   std::string{pcode_opcode_name(opcode)} + "` |\n";
     report += "| `0` | `UNKNOWN` |\n| `outside declared range` | `VENDOR_FENCE` |\n";
-    report +=
-        "\nPure core vocabulary test; no binary, ABI model, prototype, or seeded semantic hypothesis is supplied.\n\n";
+    report += "\nPure core vocabulary test; no binary, ABI model, or prototype is supplied.\n\n";
     report += "## 3. Snapshot ledger\n\nNot applicable: classification is a pure deterministic mapping with no project "
               "history.\n\n";
     report += "## 4. Decoded CFG and matching High CFG\n\n"
@@ -104,17 +103,13 @@ struct PcodeSemanticsReportRow final {
     report += "## 7. Conditions and occurrences\n\n"
               "Signed, unsigned, floating-point, and bit-pattern comparisons stay distinguishable. No condition "
               "expression, guard precision, or route feasibility is inferred.\n\n";
-    report += "## 8. Hypotheses and support graph\n\n"
-              "Not applicable: this portable opcode table publishes no hypotheses or support recipes.\n\n";
-    report += "## 9. Type relationships\n\nNot applicable: opcode families provide no type relationship evidence.\n\n";
-    report += "## 10. Recovered fields, layouts, prototypes, and tags\n\n"
+    report += "## 8. Type relationships\n\nNot applicable: opcode families provide no type relationship evidence.\n\n";
+    report += "## 9. Recovered fields, layouts, prototypes, and tags\n\n"
               "Not applicable: normalized categories do not recover declarations or semantic tags.\n\n";
-    report += "## 11. Resolution and selected outputs\n\n"
-              "Not applicable: the test selects no hypothesis or compatibility projection.\n\n";
-    report += "## 12. Query transcript\n\nNot applicable: no runtime query API is invoked.\n\n";
-    report += "## 13. BEFORE / AFTER / DELTA\n\n"
+    report += "## 10. Query transcript\n\nNot applicable: no runtime query API is invoked.\n\n";
+    report += "## 11. BEFORE / AFTER / DELTA\n\n"
               "Not applicable: classification is read-only and has no publication lifecycle.\n\n";
-    report += "## 14. Invariant and oracle results\n\n";
+    report += "## 12. Invariant and oracle results\n\n";
     report += "- The original opcode spelling is retained in every report row.\n";
     report += "- Signed and unsigned integer ordering use distinct comparison domains.\n";
     report += "- Direct loads/stores are separated from unknown call and processor effects.\n";
@@ -127,7 +122,7 @@ struct PcodeSemanticsReportRow final {
 /// @return Pair of generated output and baseline text, or the first file-system diagnostic.
 [[nodiscard]] std::expected<std::pair<std::string, std::string>, std::string>
 write_and_read_pcode_semantics_report(std::string report) {
-    const auto generated_path = std::filesystem::path{RECODE_HYPOTHESIS_CORE_REPORT_DIR} / "pcode-semantics.md";
+    const auto generated_path = std::filesystem::path{RECODE_CORE_TEST_REPORT_DIR} / "pcode-semantics.md";
     std::error_code error;
     std::filesystem::create_directories(generated_path.parent_path(), error);
     if (error)

@@ -8,12 +8,12 @@ The event log externalizes a 4,096-byte binary-safe payload above the configured
 
 | Blob boundary | Visible revision after failure | Event-log growth before retry | Files after failure | Retry revision | Payload bytes | Reference-frame bytes | Files after retry |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| after_temp_created | 1 | 0 | 0 | 2 | 4096 | 350 | 1 |
-| after_temp_written | 1 | 0 | 0 | 2 | 4096 | 350 | 1 |
-| after_temp_flush | 1 | 0 | 0 | 2 | 4096 | 350 | 1 |
-| after_digest_verified | 1 | 0 | 0 | 2 | 4096 | 350 | 1 |
-| before_atomic_rename | 1 | 0 | 0 | 2 | 4096 | 350 | 1 |
-| after_atomic_rename | 1 | 0 | 1 | 2 | 4096 | 350 | 1 |
+| after_temp_created | 1 | 0 | 0 | 2 | 4096 | 352 | 1 |
+| after_temp_written | 1 | 0 | 0 | 2 | 4096 | 352 | 1 |
+| after_temp_flush | 1 | 0 | 0 | 2 | 4096 | 352 | 1 |
+| after_digest_verified | 1 | 0 | 0 | 2 | 4096 | 352 | 1 |
+| before_atomic_rename | 1 | 0 | 0 | 2 | 4096 | 352 | 1 |
+| after_atomic_rename | 1 | 0 | 1 | 2 | 4096 | 352 | 1 |
 
 ## Invariant and oracle results
 

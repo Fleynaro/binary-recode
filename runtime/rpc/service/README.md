@@ -11,8 +11,7 @@ request lock. Generated-source algorithms live in the `source/` child package.
 - [`events.cppm`](events.cppm) validates full-history search, exact event-kind/source/target/time and explicit
   operation filters, snapshot-bound keyset pages, complete-history facets, and selected-event inspector reads.
   Opaque IDs and canonical payload bytes stay in the selected detail response; list rows carry readable titles.
-  Known hypothesis records are decoded through their versioned schema, while unknown payload formats use an explicit
-  opaque/Base64 inspector representation instead of being mislabeled as text.
+  Unknown payload formats use an explicit opaque/Base64 inspector representation instead of being mislabeled as text.
 - [`analysis.cppm`](analysis.cppm) owns the built-in analyzer catalog, option
   validation, and analysis response mapping; it invokes project work through a
   narrow callback supplied by the backend composition root.
@@ -21,8 +20,7 @@ request lock. Generated-source algorithms live in the `source/` child package.
   instruction queries, decompiler and High P-Code responses. Project mutation,
   generated-artifact retrieval, and source refresh cross narrow callbacks; the
   project facade and source overlays remain owned by `BackendService`. Its
-  endpoint hypothesis reads also page exact field-access observations and
-  durable indexed-member candidates from one retained project snapshot.
+  function and CFG reads use one retained project snapshot.
 - [`search.cppm`](search.cppm) owns deterministic global search and paging, marker
   and live-watchpoint deletion, direct function dependencies, and generated-source
   symbol references. It borrows canonical query snapshots and uses narrow callbacks

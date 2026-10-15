@@ -34,7 +34,7 @@ public:
                     "Loaded Sleigh runtime did not expose its compiled specification identity"));
             const auto configuration_fingerprint =
                 "sleigh-decoder-config-sha256-v1-" +
-                core::hypothesis_digest_hex("sleigh-service-adapter.v1\n" + loaded_specification);
+                core::sha256_digest_hex("sleigh-service-adapter.v1\n" + loaded_specification);
             return std::shared_ptr<SleighService>(new SleighService(std::move(path), std::move(decoder),
                                                                     std::move(pool), configuration_fingerprint));
         } catch (const std::exception& error) {

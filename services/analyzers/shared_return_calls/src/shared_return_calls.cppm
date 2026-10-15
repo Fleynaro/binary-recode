@@ -484,7 +484,7 @@ void discover_contiguous_targets(AnalysisContext& context, FunctionBodyOwnerInde
         if (context.function_at(jump.target) == nullptr) {
             // Carry the candidate ordinal into any long nested flow walk so a live checkpoint identifies both the
             // address being expanded and its position in this very large contiguous-function pass.
-            static_cast<void>(context.create_function(jump.target, {}, {}, candidate_index, candidates.size()));
+            static_cast<void>(context.create_function(jump.target, {}, candidate_index, candidates.size()));
         } else {
             // Earlier candidates may already have claimed this destination; reusing it avoids rediscovering its full
             // flow body and still lets this source receive its own CALL_RETURN override.

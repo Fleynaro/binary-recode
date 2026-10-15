@@ -31,12 +31,6 @@ public:
         if (descriptor.stable_id.empty())
             return std::unexpected(
                 core::Error::make(core::DiagnosticCode::invalid_argument, "Analyzer stable ID must not be empty"));
-        // Producer identity is an indivisible versioned contract; accepting only one half would make later output
-        // replacement impossible to interpret safely.
-        if (descriptor.producer_namespace.empty() != descriptor.producer_version.empty())
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::invalid_argument,
-                "Analyzer producer namespace and semantic version must either both be set or both be empty"));
         if (descriptor.target_scope_key.size() > 4096U || descriptor.semantic_version.size() > 4096U)
             return std::unexpected(core::Error::make(
                 core::DiagnosticCode::invalid_argument,
@@ -56,9 +50,6 @@ public:
             const bool known_kind = [&] {
                 switch (partition.kind) {
                     case core::contracts::AnalyzerPartitionKind::project_model:
-                    case core::contracts::AnalyzerPartitionKind::hypothesis_subject:
-                    case core::contracts::AnalyzerPartitionKind::function_candidate_set:
-                    case core::contracts::AnalyzerPartitionKind::call_target_set:
                     case core::contracts::AnalyzerPartitionKind::artifact_content:
                     case core::contracts::AnalyzerPartitionKind::decoder_configuration:
                         return true;

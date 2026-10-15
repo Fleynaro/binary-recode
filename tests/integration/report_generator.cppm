@@ -21,7 +21,7 @@ namespace api = recode::runtime::api;
 namespace project = recode::runtime::project;
 namespace workers = recode::runtime::workers;
 
-/// Waits until loading-triggered hypothesis deltas have left the project and worker queues idle.
+/// Waits until loading-triggered analysis deltas have left the project and worker queues idle.
 /// @param facade Open project facade whose lifecycle must return to ready before explicit analysis begins.
 /// @param worker_pool Runtime worker pool used to observe queued and deferred automatic work.
 /// @param timeout Maximum duration to wait for a stable idle state.
@@ -676,7 +676,7 @@ run_full_pipeline_report(const std::filesystem::path& root, const std::filesyste
     if (!analyzed)
         return std::unexpected("ProjectFacade::analyze failed: " + analyzed.error().message);
     if (!wait_for_project_analysis_quiescence(**facade, runtime->workers()))
-        return std::unexpected("Analysis-triggered hypothesis deltas did not return to a stable idle state");
+        return std::unexpected("Analysis-triggered analysis deltas did not return to a stable idle state");
     const auto query = (*facade)->query();
     if (!query)
         return std::unexpected("ProjectFacade returned a null project query");

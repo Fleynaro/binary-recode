@@ -191,7 +191,7 @@ TEST(ArchitectureIntegrationTest, DecompilesKnownFixtureFunctionsToC) {
     const auto analyzed = facade->analyze();
     ASSERT_TRUE(analyzed) << (analyzed ? "" : analyzed.error().message);
     ASSERT_TRUE(report::wait_for_project_analysis_quiescence(*facade, runtime->workers()))
-        << "Analysis-triggered hypothesis deltas did not return to a stable idle state";
+        << "Analysis-triggered analysis deltas did not return to a stable idle state";
 
     const auto functions = facade->query()->functions();
     const auto symbols = facade->query()->symbols();

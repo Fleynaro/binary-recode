@@ -40,7 +40,7 @@ TEST(PeLoaderServiceIdentity, DerivesMissingSourceIdentityFromExactPeBytes) {
     ASSERT_TRUE(image) << (image ? "" : image.error().message);
     const auto& source_bytes = (*image)->parsed_image().file_bytes();
     const auto expected_sha256 =
-        recode::core::hypothesis_digest_hex(std::span<const std::uint8_t>{source_bytes});
+        recode::core::sha256_digest_hex(std::span<const std::uint8_t>{source_bytes});
 
     recode::core::BinaryArtifact artifact;
     artifact.id = recode::core::ArtifactId{"pe-loader-identity-fixture"};

@@ -59,16 +59,6 @@ struct CausationIdTag;
 struct AnalysisRunIdTag;
 /// Tags one user-visible logical operation independently of its distributed trace.
 struct OperationIdTag;
-/// Tags the identity of one immutable semantic hypothesis.
-struct HypothesisIdTag;
-/// Tags the identity of one sufficient derivation recipe for a hypothesis.
-struct DerivationIdTag;
-/// Tags one immutable activation assertion for a derivation recipe.
-struct SupportActivationIdTag;
-/// Tags a stable subject anchor that names the question answered by hypotheses.
-struct SubjectRefTag;
-/// Tags the analysis or history scope in which a hypothesis applies.
-struct ScopeRefTag;
 
 /// Stable project identifier.
 using ProjectId = StrongIdentifier<ProjectIdTag>;
@@ -88,84 +78,6 @@ using CausationId = StrongIdentifier<CausationIdTag>;
 using AnalysisRunId = StrongIdentifier<AnalysisRunIdTag>;
 /// Stable identifier for one logical user operation across frontend, backend, and queued work.
 using OperationId = StrongIdentifier<OperationIdTag>;
-/// Stable identity of one immutable semantic proposition.
-using HypothesisId = StrongIdentifier<HypothesisIdTag>;
-/// Stable identity of one immutable sufficient derivation recipe.
-using DerivationId = StrongIdentifier<DerivationIdTag>;
-/// Stable identity of one activation assertion for a derivation recipe.
-using SupportActivationId = StrongIdentifier<SupportActivationIdTag>;
-/// Stable identity of a durable subject anchor.
-using SubjectRef = StrongIdentifier<SubjectRefTag>;
-/// Stable identity of an applicability/history scope.
-using ScopeRef = StrongIdentifier<ScopeRefTag>;
-
-/// Distinguishes value, pointer, pointee, and qualified-storage type interpretations.
-enum class TypeInterpretationLevel : std::uint8_t {
-    /// Equality of the complete value-level type interpretation.
-    value,
-    /// Equality of the pointer representation itself.
-    pointer,
-    /// Equality of the type reached after one pointer dereference.
-    pointee,
-    /// Equality of a declared qualified or storage-specific interpretation.
-    qualified_storage
-};
-
-/// Names one stable subject at an explicit pointer/value interpretation level.
-struct TypeOccurrenceRef final {
-    /// Stable subject anchor for a value, parameter, or declared type interpretation.
-    SubjectRef subject;
-    /// Interpretation boundary that prevents accidental equality across dereference levels.
-    TypeInterpretationLevel level{TypeInterpretationLevel::value};
-
-    /// Compares the stable subject and interpretation level.
-    friend auto operator<=>(const TypeOccurrenceRef&, const TypeOccurrenceRef&) = default;
-};
-
-/// Validates a type interpretation level reconstructed from durable or caller-provided data.
-/// @param level Candidate value to check.
-/// @return True only for one of the four declared interpretation boundaries.
-[[nodiscard]] inline constexpr bool is_valid_type_interpretation_level(TypeInterpretationLevel level) noexcept {
-    switch (level) {
-        case TypeInterpretationLevel::value:
-        case TypeInterpretationLevel::pointer:
-        case TypeInterpretationLevel::pointee:
-        case TypeInterpretationLevel::qualified_storage:
-            return true;
-    }
-    return false;
-}
-
-/// Returns the portable schema spelling for one type interpretation level.
-/// @param level Interpretation boundary represented by the serialized value.
-/// @return Stable lower-case name, or an empty view for an invalid enum value.
-[[nodiscard]] inline constexpr std::string_view
-type_interpretation_level_name(TypeInterpretationLevel level) noexcept {
-    switch (level) {
-        case TypeInterpretationLevel::value:
-            return "value";
-        case TypeInterpretationLevel::pointer:
-            return "pointer";
-        case TypeInterpretationLevel::pointee:
-            return "pointee";
-        case TypeInterpretationLevel::qualified_storage:
-            return "qualified_storage";
-    }
-    return {};
-}
-
-/// Names one SSA value inside one exact immutable DFG hypothesis.
-/// A graph-local value number is never meaningful without its owning graph identity.
-struct NodeRef final {
-    /// Exact DFG hypothesis whose immutable payload defines the local node number.
-    HypothesisId data_flow_id;
-    /// Function-local SSA value identity; valid only within `data_flow_id`.
-    std::uint32_t value_id{};
-
-    /// Compares both graph ownership and local value identity.
-    friend auto operator<=>(const NodeRef&, const NodeRef&) = default;
-};
-
 /// Represents a monotonically increasing position in one project's event log.
 struct Revision {
     /// Monotonic project revision number represented by this value.

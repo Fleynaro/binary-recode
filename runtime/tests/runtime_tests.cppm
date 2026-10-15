@@ -1,7 +1,6 @@
-// Module purpose: This module verifies worker context and event replay contracts, including symbol classification and
-// import provenance; retained-payload closure; event-backed hypothesis support; exact
-// project-model read currentness; projection persistence; torn-tail recovery after injected write faults and abrupt
-// child-process termination; and trigger coalescing across runtime boundaries.
+// Module purpose: This module verifies worker context, event replay, exact project-model read currentness, projection
+// persistence, torn-tail recovery after injected write faults and abrupt child-process termination, and trigger
+// coalescing across runtime boundaries.
 module;
 
 #include <gtest/gtest.h>
@@ -22,8 +21,6 @@ import recode.runtime.analysis.coalescer;
 import recode.runtime.analysis.registry;
 import recode.runtime.analysis.scheduler;
 import recode.runtime.analysis.read_set_currentness;
-import recode.runtime.hypotheses.store;
-import recode.runtime.hypotheses.resolver;
 import recode.runtime.projections.coordinator;
 import recode.runtime.projections.software_model;
 import recode.runtime.projections.software_model.query;
@@ -40,20 +37,6 @@ namespace telemetry = recode::observability::telemetry;
 
 namespace recode::runtime::tests {
 namespace {
-
-/// Creates a canonical immutable proposition for registry tests without inventing process-local identity.
-/// @param kind Versioned semantic proposition kind used by the scenario.
-/// @param subject Stable question anchor shared by alternative candidates.
-/// @param payload_key Canonical meaning-bearing payload used for identity.
-/// @param scope Applicability scope for the proposition.
-/// @param required_references Exact mandatory owners/references that must remain eligible.
-[[nodiscard]] core::HypothesisRecord make_hypothesis(std::string kind, std::string subject, std::string payload_key,
-                                                     std::string scope = {},
-                                                     std::vector<core::HypothesisId> required_references = {}) {
-    return core::HypothesisRecord::create(
-        core::HypothesisIdentity{std::move(kind), core::SubjectRef{std::move(subject)}, std::move(payload_key),
-                                 core::ScopeRef{std::move(scope)}, std::move(required_references)});
-}
 
 /// Commits one test event to a projection with deterministic sequence, checksum, and caller-owned event identity.
 /// @param draft Valid state change created by the production event factory.
@@ -81,136 +64,14 @@ namespace {
     return event;
 }
 
-/// Adds and activates one empty-premise recipe so a test proposition has independent root evidence.
-/// @param store Registry that receives the proposition and its support.
-/// @param record Immutable proposition to register and root-support.
-/// @param recipe_key Stable test producer key for the root recipe.
-/// @param activation_id One-shot support activation used by later withdrawal steps.
-/// @param recipe_scope Applicability scope declared by the sufficient root recipe.
-[[nodiscard]] core::Result<core::DerivationId> add_root_support(hypotheses::HypothesisStore& store,
-                                                                core::HypothesisRecord record, std::string recipe_key,
-                                                                std::string activation_id,
-                                                                std::string recipe_scope = {}) {
-    auto registered = store.add_hypothesis(std::move(record));
-    if (!registered)
-        return std::unexpected(registered.error());
-    const auto stored = store.get(*registered);
-    if (!stored)
-        return std::unexpected(core::Error::make(core::DiagnosticCode::resource_mismatch,
-                                                 "The newly registered hypothesis could not be read back"));
-    auto derivation = store.add_derivation(
-        core::DerivationRecord::create(stored->id, std::move(recipe_key), {}, core::ScopeRef{std::move(recipe_scope)}));
-    if (!derivation)
-        return std::unexpected(derivation.error());
-    auto activated = store.activate(*derivation, core::SupportActivationId{std::move(activation_id)});
-    if (!activated)
-        return std::unexpected(activated.error());
-    return *derivation;
-}
 
-/// Appends one immutable proposition and an independently withdrawable sufficient-support recipe to an event batch.
-/// @param project Project aggregate that owns the immutable proposition and its support lifecycle.
-/// @param correlation Correlation identity shared by the three related event drafts.
-/// @param record Immutable proposition to add after typed payload validation.
-/// @param recipe_scope Context in which this recipe is sufficient; an empty value means project-wide support.
-/// @param activation Stable one-shot support tag used to withdraw this evidence in the scenario.
-/// @param drafts Ordered destination for proposition, recipe, and activation events.
-/// @param premises Exact AND-evidence IDs required by the support recipe; empty creates a root recipe.
-/// @return Success after all three event drafts are appended, or the first typed event-construction diagnostic.
-[[nodiscard]] core::Result<void> append_hypothesis_support_events(
-    const core::ProjectId& project, const core::CorrelationId& correlation, const core::HypothesisRecord& record,
-    core::ScopeRef recipe_scope, const core::SupportActivationId& activation,
-    std::vector<core::events::EventDraft>& drafts, std::vector<core::HypothesisId> premises = {}) {
-    const auto recipe = core::DerivationRecord::create(record.id, "hypothesis-test:" + activation.value(),
-                                                       std::move(premises), std::move(recipe_scope));
-    const auto proposition_event = core::events::hypothesis_recorded(project, record, correlation);
-    const auto recipe_event = core::events::derivation_recorded(project, recipe, correlation);
-    const auto activation_event = core::events::support_activated(project, recipe.id, activation, correlation);
-    if (!proposition_event)
-        return std::unexpected(proposition_event.error());
-    if (!recipe_event)
-        return std::unexpected(recipe_event.error());
-    if (!activation_event)
-        return std::unexpected(activation_event.error());
-    drafts.insert(drafts.end(), {*proposition_event, *recipe_event, *activation_event});
-    return {};
-}
-
-/// Renders the current eligible set as a deterministic semantic report for the golden contract.
-/// @param store Registry snapshot whose derived eligibility is being documented.
-/// @param labels Stable-ID-to-fixture-label mapping used to keep report content readable.
-/// @return Complete Markdown table without timestamps, allocator slots, or environment-specific paths.
-[[nodiscard]] std::string render_eligibility_report(const hypotheses::HypothesisStore& store,
-                                                    const std::map<core::HypothesisId, std::string>& labels,
-                                                    const std::map<core::DerivationId, std::string>& recipe_labels) {
-    auto eligible = store.eligible_hypotheses();
-    const std::set<core::HypothesisId> eligible_set{eligible.begin(), eligible.end()};
-    const auto eligible_recipes = store.eligible_derivations();
-    const std::set<core::DerivationId> eligible_recipe_set{eligible_recipes.begin(), eligible_recipes.end()};
-
-    std::string report =
-        "### Hypothesis candidates\n\n| Hypothesis | Kind | Subject | Required references | Eligible |\n";
-    report += "|---|---|---|---|---|\n";
-    std::vector<std::pair<std::string, core::HypothesisId>> ordered_labels;
-    ordered_labels.reserve(labels.size());
-    for (const auto& [id, name] : labels)
-        ordered_labels.emplace_back(name, id);
-    std::ranges::sort(ordered_labels);
-    for (const auto& [name, id] : ordered_labels) {
-        const auto record = store.get(id);
-        if (!record)
-            throw std::runtime_error("Report input hypothesis disappeared from the registry");
-        std::vector<std::string> owners;
-        for (const auto& owner : record->identity.required_references)
-            owners.push_back(labels.at(owner));
-        std::ranges::sort(owners);
-        std::string owner_text = "—";
-        for (const auto& owner : owners) {
-            if (owner_text == "—")
-                owner_text.clear();
-            else
-                owner_text += ", ";
-            owner_text += owner;
-        }
-        report += "| " + name + " | " + record->identity.kind + " | " + record->identity.subject.value() + " | " +
-                  owner_text + " | " + (eligible_set.contains(id) ? "yes" : "no") + " |\n";
-    }
-
-    std::vector<std::string> recipe_rows;
-    for (const auto& [id, name] : recipe_labels) {
-        const auto recipe = store.get_derivation(id);
-        if (!recipe)
-            throw std::runtime_error("Report input derivation disappeared from the registry");
-        std::vector<std::string> premises;
-        for (const auto& premise : recipe->premises)
-            premises.push_back(labels.at(premise));
-        std::ranges::sort(premises);
-        std::string premise_text = "∅";
-        for (const auto& premise : premises) {
-            if (premise_text == "∅")
-                premise_text.clear();
-            else
-                premise_text += " AND ";
-            premise_text += premise;
-        }
-        recipe_rows.push_back("| " + name + " | " + labels.at(recipe->conclusion) + " | " + premise_text + " | " +
-                              (eligible_recipe_set.contains(id) ? "yes" : "no") + " |\n");
-    }
-    std::ranges::sort(recipe_rows);
-    report += "\n### Sufficient derivation recipes\n\n| Recipe | Conclusion | AND-premises | Eligible |\n";
-    report += "|---|---|---|---|\n";
-    for (const auto& row : recipe_rows)
-        report += row;
-    return report;
-}
-
-/// Writes generated test output and applies the build-selected snapshot policy to its source baseline.
-/// @param report_name Safe fixture filename below the configured hypothesis report output directory.
-/// @param contents Canonical UTF-8 report bytes produced by the owning scenario.
-/// @return Error text if output persistence or snapshot verification/rewrite fails; otherwise no value.
-[[nodiscard]] std::optional<std::string> write_hypothesis_report(std::string_view report_name,
-                                                                 std::string_view contents) {
-    const auto generated_path = std::filesystem::path{RECODE_HYPOTHESIS_TEST_REPORT_DIR} / report_name;
+/// Writes deterministic runtime test output and verifies it against its owning source snapshot.
+/// @param report_name Safe fixture filename below the runtime test report directory.
+/// @param contents Canonical UTF-8 report text generated by the scenario.
+/// @return Snapshot verification error text, or no value when the report matches its baseline.
+[[nodiscard]] std::optional<std::string> write_runtime_test_report(std::string_view report_name,
+                                                                   std::string_view contents) {
+    const auto generated_path = std::filesystem::path{RECODE_RUNTIME_TEST_OUTPUT_DIR} / report_name;
     const auto snapshot_path = std::filesystem::path{RECODE_RUNTIME_TEST_SOURCE_DIR} / "reports" / report_name;
     const auto result = recode::tests::report_snapshots::verify_or_rewrite(generated_path, snapshot_path, contents);
     if (!result.success)
@@ -218,257 +79,6 @@ namespace {
     if (result.snapshot_written)
         std::cout << result.message << '\n';
     return std::nullopt;
-}
-
-/// Holds the independently declared semantic contract for one tiny resolver report fixture.
-struct ResolutionReportSpec {
-    /// Stable identifier shared with the hypothesis test plan.
-    std::string case_id;
-    /// Human-readable statement of the behavior under test.
-    std::string scenario;
-    /// Reason the scenario protects a resolver or lifecycle contract.
-    std::string rationale;
-    /// Expected semantic conclusion for the fixture.
-    std::string expected_conclusion;
-    /// Attractive but unsupported outcome that must remain forbidden.
-    std::string forbidden_conclusion;
-    /// Exact selected candidate expected per subject.
-    std::map<core::SubjectRef, core::HypothesisId> expected_selection;
-    /// Exact sufficient recipe expected per selected hypothesis.
-    std::map<core::HypothesisId, core::DerivationId> expected_recipes;
-    /// Subjects expected to remain unresolved.
-    std::vector<core::SubjectRef> expected_holes;
-    /// Optional identity from a second identical query, proving deterministic no-event resolution.
-    std::optional<core::HypothesisId> repeated_resolution_id;
-};
-
-/// Returns a readable stable identity followed by its full exact ID for report tables.
-/// @param id Stable immutable candidate identity being rendered.
-/// @param labels Fixture aliases used to make semantic rows easy to review.
-/// @return Alias and canonical ID, or the canonical ID alone when no alias is supplied.
-[[nodiscard]] std::string hypothesis_report_name(const core::HypothesisId& id,
-                                                 const std::map<core::HypothesisId, std::string>& labels) {
-    const auto found = labels.find(id);
-    return found == labels.end() ? id.value() : found->second + " (" + id.value() + ")";
-}
-
-/// Checks exact selected, proof, hole, and resolution-owner closure against the fixture's independent expectation.
-/// @param resolution Production resolver output being checked.
-/// @param spec Hand-authored finite expected result for this deterministic scenario.
-/// @return True only when each selected candidate, chosen recipe, hole, and required resolution reference matches.
-[[nodiscard]] bool resolution_matches_spec(const hypotheses::ResolutionResult& resolution,
-                                           const ResolutionReportSpec& spec) {
-    if (resolution.selected_by_subject != spec.expected_selection ||
-        resolution.chosen_derivations != spec.expected_recipes ||
-        resolution.holes.size() != spec.expected_holes.size() ||
-        (spec.repeated_resolution_id && resolution.resolution_hypothesis.id != *spec.repeated_resolution_id))
-        return false;
-    for (std::size_t index = 0; index < resolution.holes.size(); ++index)
-        if (resolution.holes[index].subject != spec.expected_holes[index])
-            return false;
-    std::vector<core::HypothesisId> expected_references;
-    expected_references.reserve(spec.expected_selection.size());
-    for (const auto& [_, id] : spec.expected_selection)
-        expected_references.push_back(id);
-    std::ranges::sort(expected_references);
-    expected_references.erase(std::unique(expected_references.begin(), expected_references.end()),
-                              expected_references.end());
-    return resolution.resolution_hypothesis.identity.required_references == expected_references;
-}
-
-/// Renders every required hypothesis-report section for a registry-only resolver scenario.
-/// @param store Immutable candidate/support state queried by the production resolver.
-/// @param request Exact local resolution request used by the fixture.
-/// @param resolution Selected candidates, proof recipes, unresolved holes, and input fingerprint.
-/// @param spec Independent expected outcome and scenario contract.
-/// @param hypothesis_labels Stable hypothesis IDs mapped to readable fixture names.
-/// @param recipe_labels Stable derivation IDs mapped to readable fixture names.
-/// @return Entire Markdown report with required sections, stable ordering, and no process-specific data.
-[[nodiscard]] std::string render_resolution_report(const hypotheses::HypothesisStore& store,
-                                                   const hypotheses::ResolutionRequest& request,
-                                                   const hypotheses::ResolutionResult& resolution,
-                                                   const ResolutionReportSpec& spec,
-                                                   const std::map<core::HypothesisId, std::string>& hypothesis_labels,
-                                                   const std::map<core::DerivationId, std::string>& recipe_labels) {
-    const auto recipe_name = [&](const core::DerivationId& id) {
-        const auto found = recipe_labels.find(id);
-        return found == recipe_labels.end() ? id.value() : found->second + " (" + id.value() + ")";
-    };
-    const auto join_hypotheses = [&](std::span<const core::HypothesisId> ids) {
-        std::string value;
-        for (const auto& id : ids) {
-            if (!value.empty())
-                value += ", ";
-            value += hypothesis_report_name(id, hypothesis_labels);
-        }
-        return value.empty() ? std::string{"None"} : value;
-    };
-    std::string report = "# " + spec.case_id + " - " + spec.scenario + "\n\n";
-    report += "## 1. Scenario and contract\n\n";
-    report += "- Rationale: " + spec.rationale + "\n";
-    report += "- Expected: " + spec.expected_conclusion + "\n";
-    report += "- Forbidden: " + spec.forbidden_conclusion + "\n";
-    report += "- Architecture clauses: hypothesis identity and support separation; scoped eligibility; coherent local "
-              "resolution.\n\n";
-
-    report += "## 2. Inputs\n\n";
-    report += "- Fixture: deterministic in-memory registry; no binary bytes or low p-code are supplied.\n";
-    report += "- Query scope: " + (request.scope.empty() ? std::string{"project-wide"} : request.scope.value()) + "\n";
-    report += "- Scoring policy: " + request.scoring_policy_version + "\n";
-    report += "- Proof-closure limit: " + std::to_string(request.maximum_selected_hypotheses) + "\n";
-    report += "- Recipe-attempt limit: " + std::to_string(request.maximum_recipe_attempts) + "\n";
-    report += "- Requested subjects:\n";
-    for (const auto& subject : request.subjects)
-        report += "  - " + subject.value() + "\n";
-    report += "- Seeded hard pins:\n";
-    for (const auto& [subject, id] : request.hard_pins)
-        report += "  - " + subject.value() + " -> " + hypothesis_report_name(id, hypothesis_labels) + "\n";
-    if (request.hard_pins.empty())
-        report += "  - None\n";
-    report += "- Ranking signals:\n";
-    for (const auto& [id, score] : request.ranking_scores)
-        report += "  - " + hypothesis_report_name(id, hypothesis_labels) + " -> " + std::to_string(score) + "\n";
-    if (request.ranking_scores.empty())
-        report += "  - None\n";
-    report += "- Seeded hypotheses:\n";
-    for (const auto& [id, label] : hypothesis_labels)
-        report += "  - " + label + " (" + id.value() + ")\n";
-    report += "\n";
-
-    report += "## 3. Snapshot ledger\n\n";
-    report += "| Step | Logical action | Registry state | Resolution identity |\n|---|---|---|---|\n";
-    report += "| BEFORE | Seed fixed candidates and supports | " + std::to_string(hypothesis_labels.size()) +
-              " named hypotheses; " + std::to_string(recipe_labels.size()) + " named recipes | None |\n";
-    report += "| AFTER | Run read-only resolver | Same registry rows and activation tags | " +
-              resolution.resolution_hypothesis.id.value() + " |\n";
-    report += "- Durable event history and project revisions: Not applicable; this resolver is still a process-local "
-              "shadow.\n\n";
-
-    report += "## 4. Decoded CFG and matching High CFG\n\nNot applicable: the fixture tests registry resolution "
-              "without binary or p-code inputs.\n\n";
-    report += "## 5. DFG\n\nNot applicable: no native decompiler graph is created in this resolver-only slice.\n\n";
-    report += "## 6. Memory observations\n\nNot applicable: the fixture contains no memory operations.\n\n";
-    report +=
-        "## 7. Conditions and occurrences\n\nNot applicable: the fixture has no path conditions or call contexts.\n\n";
-
-    const auto eligible = store.eligible_hypotheses();
-    const std::set<core::HypothesisId> eligible_set{eligible.begin(), eligible.end()};
-    const auto eligible_recipe_ids = store.eligible_derivations();
-    const std::set<core::DerivationId> eligible_recipe_set{eligible_recipe_ids.begin(), eligible_recipe_ids.end()};
-    report += "## 8. Hypotheses and support graph\n\n";
-    report += "Legend: required references are mandatory owners; each recipe is an AND-clause; recipes for one "
-              "conclusion are OR alternatives.\n\n";
-    report += "| Candidate | Kind | Subject | Scope | Required references | Grounded |\n|---|---|---|---|---|---|\n";
-    for (const auto& [id, label] : hypothesis_labels) {
-        const auto record = store.get(id);
-        if (!record) {
-            report += "| " + label + " (" + id.value() + ") | missing | unknown | unknown | unknown | no |\n";
-            continue;
-        }
-        report += "| " + label + " (" + id.value() + ") | " + record->identity.kind + " | " +
-                  record->identity.subject.value() + " | " +
-                  (record->identity.scope.empty() ? std::string{"project-wide"} : record->identity.scope.value()) +
-                  " | " + join_hypotheses(record->identity.required_references) + " | " +
-                  (eligible_set.contains(id) ? "yes" : "no") + " |\n";
-    }
-    report += "\n| Recipe | Conclusion | Scope | AND-premises | Active tags | Grounded |\n|---|---|---|---|---|---|\n";
-    for (const auto& [id, label] : recipe_labels) {
-        const auto recipe = store.get_derivation(id);
-        if (!recipe) {
-            report += "| " + label + " (" + id.value() + ") | missing | unknown | unknown | unknown | no |\n";
-            continue;
-        }
-        const auto active = store.active_activations_of(id);
-        std::vector<std::string> activation_names;
-        for (const auto& activation : active)
-            activation_names.push_back(activation.value());
-        std::ranges::sort(activation_names);
-        std::string active_text;
-        for (const auto& activation : activation_names) {
-            if (!active_text.empty())
-                active_text += ", ";
-            active_text += activation;
-        }
-        report +=
-            "| " + label + " (" + id.value() + ") | " + hypothesis_report_name(recipe->conclusion, hypothesis_labels) +
-            " | " + (recipe->scope.empty() ? std::string{"project-wide"} : recipe->scope.value()) + " | " +
-            join_hypotheses(recipe->premises) + " | " + (active_text.empty() ? std::string{"None"} : active_text) +
-            " | " + (eligible_recipe_set.contains(id) ? "yes" : "no") + " |\n";
-    }
-    report += "\n- Assessments and calibrated confidence: Not applicable; ranking scores are request inputs only.\n";
-    report += "- Withdrawals in this scenario: None; resolver is read-only.\n\n";
-
-    report += "## 9. Type relationships\n\nNot applicable: this fixture has no type relationship evidence.\n\n";
-    report += "## 10. Recovered fields, layouts, prototypes, and tags\n\nNot applicable: this resolver slice does not "
-              "infer declarations or semantic tags.\n\n";
-
-    report += "## 11. Resolution and selected outputs\n\n";
-    report += "- Resolution hypothesis: " + resolution.resolution_hypothesis.id.value() + "\n";
-    report += "- Input fingerprint: " + resolution.input_fingerprint + "\n";
-    if (spec.repeated_resolution_id)
-        report +=
-            "- Identical repeated query: " +
-            std::string{*spec.repeated_resolution_id == resolution.resolution_hypothesis.id ? "same identity"
-                                                                                            : "different identity"} +
-            "\n";
-    report += "- Selected candidates: " + std::to_string(resolution.selected_by_subject.size()) + "\n";
-    report += "- Unresolved subjects: " + std::to_string(resolution.holes.size()) + "\n\n";
-    report += "| Subject | Selected candidate | Chosen sufficient recipe |\n|---|---|---|\n";
-    for (const auto& [subject, id] : resolution.selected_by_subject) {
-        const auto recipe = resolution.chosen_derivations.find(id);
-        report += "| " + subject.value() + " | " + hypothesis_report_name(id, hypothesis_labels) + " | " +
-                  (recipe == resolution.chosen_derivations.end() ? "missing" : recipe_name(recipe->second)) + " |\n";
-    }
-    report += "\n| Hole subject | Reason | Candidates considered |\n|---|---|---|\n";
-    for (const auto& hole : resolution.holes)
-        report += "| " + hole.subject.value() + " | " + hole.reason + " | " + join_hypotheses(hole.candidates) + " |\n";
-
-    report += "\n## 12. Query transcript\n\nNot applicable: no public project or RPC query is wired to the shadow "
-              "resolver.\n\n";
-    report += "## 13. BEFORE / AFTER / DELTA\n\n";
-    report += "- BEFORE: the seeded hypotheses and activation tags are visible in the support table above.\n";
-    report += "- AFTER: the resolver returns one immutable result and does not mutate registry state.\n";
-    report += "- DELTA: no candidates, recipes, or activation tags were added or withdrawn; selection exists only in "
-              "the returned resolution value.\n\n";
-    report += "## 14. Invariant/oracle results\n\n";
-    report += "| Expected subject | Expected candidate |\n|---|---|\n";
-    for (const auto& [subject, id] : spec.expected_selection)
-        report += "| " + subject.value() + " | " + hypothesis_report_name(id, hypothesis_labels) + " |\n";
-    report += "\n| Expected selected candidate | Expected recipe |\n|---|---|\n";
-    for (const auto& [id, recipe] : spec.expected_recipes)
-        report += "| " + hypothesis_report_name(id, hypothesis_labels) + " | " + recipe_name(recipe) + " |\n";
-    report += "\n- Expected holes: ";
-    for (std::size_t index = 0; index < spec.expected_holes.size(); ++index) {
-        if (index != 0)
-            report += ", ";
-        report += spec.expected_holes[index].value();
-    }
-    if (spec.expected_holes.empty())
-        report += "None";
-    report += "\n- Tested subject count: " + std::to_string(request.subjects.size()) + ".\n";
-    report += "- Selected candidate count: " + std::to_string(resolution.selected_by_subject.size()) + ".\n";
-    report += "- Independent fixture expectation comparison: " +
-              std::string{resolution_matches_spec(resolution, spec) ? "match" : "mismatch"} + ".\n";
-    return report;
-}
-
-/// Checks semantic expectations and applies the shared snapshot policy to the complete generated report.
-/// @param report_name Fixture-specific baseline under the runtime hypothesis reports directory.
-/// @param store Registry whose read-only state and support tags are rendered.
-/// @param request Exact resolver request from the fixture.
-/// @param resolution Result being checked against the independently declared contract.
-/// @param spec Stable scenario and expected-result description.
-/// @param hypothesis_labels Stable hypothesis IDs mapped to readable fixture names.
-/// @param recipe_labels Stable derivation IDs mapped to readable fixture names.
-void expect_resolution_report(std::string_view report_name, const hypotheses::HypothesisStore& store,
-                              const hypotheses::ResolutionRequest& request,
-                              const hypotheses::ResolutionResult& resolution, const ResolutionReportSpec& spec,
-                              const std::map<core::HypothesisId, std::string>& hypothesis_labels,
-                              const std::map<core::DerivationId, std::string>& recipe_labels) {
-    const auto actual = render_resolution_report(store, request, resolution, spec, hypothesis_labels, recipe_labels);
-    EXPECT_TRUE(resolution_matches_spec(resolution, spec));
-    const auto write_error = write_hypothesis_report(report_name, actual);
-    ASSERT_FALSE(write_error.has_value()) << *write_error;
 }
 
 /// Creates a unique temporary project directory for one isolated persistence test.
@@ -585,7 +195,7 @@ struct ChildProcessOutcome final {
     payload[17U] = '\0';
     payload[2048U] = ';';
     return core::events::EventDraft{core::ProjectId{"event-log-process-crash-project"},
-                                    "hypothesis",
+                                    "runtime_test",
                                     "retained-payload",
                                     "RetainedPayloadCrashPublished",
                                     1,
@@ -598,953 +208,57 @@ struct ChildProcessOutcome final {
 #endif
 
 /// Verifies duplicate analyzer publications share one immutable proposition while retaining distinct recipes.
-TEST(HypothesisIdentity, DuplicateProposalsKeepIndependentDerivations) {
-    hypotheses::HypothesisStore store;
-    const auto proposition = make_hypothesis("StructFieldHypothesis", "type:Player/offset:0x20", "u32", "main");
-    auto first = store.add_hypothesis(proposition);
-    auto duplicate = store.add_hypothesis(proposition);
-    ASSERT_TRUE(first);
-    ASSERT_TRUE(duplicate);
-    EXPECT_EQ(*first, *duplicate);
-    EXPECT_EQ(store.for_subject(core::SubjectRef{"type:Player/offset:0x20"}),
-              (std::vector<core::HypothesisId>{proposition.id}));
-
-    auto first_recipe = store.add_derivation(core::DerivationRecord::create(proposition.id, "field-rule-A", {}));
-    auto second_recipe = store.add_derivation(core::DerivationRecord::create(proposition.id, "field-rule-B", {}));
-    ASSERT_TRUE(first_recipe);
-    ASSERT_TRUE(second_recipe);
-    EXPECT_NE(*first_recipe, *second_recipe);
-    auto expected_recipes = std::vector<core::DerivationId>{*first_recipe, *second_recipe};
-    std::ranges::sort(expected_recipes);
-    const auto supporting_page = store.supporting_derivations(proposition.id, 0U, 64U);
-    ASSERT_TRUE(supporting_page);
-    EXPECT_EQ(supporting_page->total_items, 2U);
-    EXPECT_EQ(supporting_page->derivation_ids, expected_recipes);
-    const auto first_recipe_page = store.supporting_derivations(proposition.id, 0U, 1U);
-    ASSERT_TRUE(first_recipe_page);
-    EXPECT_EQ(first_recipe_page->derivation_ids, (std::vector<core::DerivationId>{expected_recipes.front()}));
-    const auto second_recipe_page = store.supporting_derivations(proposition.id, 1U, 1U);
-    ASSERT_TRUE(second_recipe_page);
-    EXPECT_EQ(second_recipe_page->total_items, first_recipe_page->total_items);
-    EXPECT_EQ(second_recipe_page->derivation_ids, (std::vector<core::DerivationId>{expected_recipes.back()}));
-    EXPECT_FALSE(store.supporting_derivations(proposition.id, 0U, 0U));
-    EXPECT_FALSE(store.supporting_derivations(proposition.id, 0U, 65U));
-    EXPECT_FALSE(store.supporting_derivations(proposition.id, 3U, 1U));
-    EXPECT_EQ(store.of_kind("StructFieldHypothesis"), (std::vector<core::HypothesisId>{proposition.id}));
-}
 
 /// Verifies retired persisted rows remain replayable but are absent from generic reads and support closure.
-TEST(HypothesisStore, RetiredRowsReplayWithoutBecomingPublicOrEligible) {
-    hypotheses::HypothesisStore store;
-    const auto subject = core::SubjectRef{"legacy:shared-subject"};
-    const auto retired = make_hypothesis(std::string{core::retired_high_control_flow_graph_kind}, subject.value(),
-                                         "legacy-graph-bytes", "resource:legacy");
-
-    const auto rejected_new_registration = store.add_hypothesis(retired);
-    ASSERT_FALSE(rejected_new_registration);
-    EXPECT_EQ(rejected_new_registration.error().code, core::DiagnosticCode::unsupported);
-    const auto restored = store.replay_hypothesis(retired);
-    ASSERT_TRUE(restored);
-
-    const auto retired_recipe = store.add_derivation(
-        core::DerivationRecord::create(retired.id, "historical-root", {}, core::ScopeRef{"resource:legacy"}));
-    ASSERT_TRUE(retired_recipe);
-    ASSERT_TRUE(store.activate(*retired_recipe, core::SupportActivationId{"historical-root-activation"}));
-    const auto retained = make_hypothesis("ObservationHypothesis.v1", subject.value(), "still-retained",
-                                          "resource:legacy", {retired.id});
-    ASSERT_TRUE(store.add_hypothesis(retained));
-    const auto retained_recipe = store.add_derivation(
-        core::DerivationRecord::create(retained.id, "retained-root", {}, core::ScopeRef{"resource:legacy"}));
-    ASSERT_TRUE(retained_recipe);
-    ASSERT_TRUE(store.activate(*retained_recipe, core::SupportActivationId{"retained-root-activation"}));
-
-    EXPECT_FALSE(store.get(retired.id));
-    EXPECT_FALSE(store.get(*restored));
-    EXPECT_FALSE(store.payload_slice(retired.id, 0U, 8U));
-    EXPECT_TRUE(store.of_kind(core::retired_high_control_flow_graph_kind).empty());
-    EXPECT_EQ(store.for_subject(subject), (std::vector<core::HypothesisId>{retained.id}));
-    EXPECT_TRUE(store.get_derivation(*retired_recipe) == std::nullopt);
-    EXPECT_TRUE(store.get_derivation(*retained_recipe) == std::nullopt);
-    EXPECT_TRUE(store.active_activations_of(*retired_recipe).empty());
-    EXPECT_TRUE(store.active_activations_of(*retained_recipe).empty());
-    EXPECT_TRUE(store.required_users_of(retired.id).empty());
-    EXPECT_TRUE(store.eligible_hypotheses().empty());
-
-    const auto candidates = store.hypothesis_candidates(subject, std::nullopt, std::nullopt, 0U, 8U);
-    ASSERT_TRUE(candidates);
-    ASSERT_EQ(candidates->total_items, 1U);
-    ASSERT_EQ(candidates->candidates.size(), 1U);
-    EXPECT_EQ(candidates->candidates.front().id, retained.id);
-    EXPECT_FALSE(candidates->candidates.front().eligible);
-    const auto hidden_dependencies = store.hypothesis_dependencies(
-        retired.id, core::HypothesisDependencyMode::ownership, 0U, 8U);
-    ASSERT_TRUE(hidden_dependencies);
-    EXPECT_EQ(hidden_dependencies->total_items, 0U);
-}
 
 /// Verifies retained call-target rows keep canonical identity and owner checks after graph payload codecs are removed.
-TEST(HypothesisStore, CallTargetRecordsRequireCanonicalPayloadAndHistoricalOwners) {
-    hypotheses::HypothesisStore store;
-    const std::string resource{"call-target-validation"};
-    const core::ScopeRef scope{"resource:" + resource};
-    const core::Address caller_entry{core::AddressSpaceId{"ram"}, 0x1000U};
-    const core::Address target_entry{core::AddressSpaceId{"ram"}, 0x2000U};
-    const core::FunctionBodyHypothesisPayload caller_payload{
-        caller_entry, {{0x1000U, 0x1010U}}, {0x1000U}, {{0x1000U, {0x90U}}}};
-    const core::FunctionBodyHypothesisPayload target_payload{
-        target_entry, {{0x2000U, 0x2010U}}, {0x2000U}, {{0x2000U, {0xc3U}}}};
-    const auto encoded_caller = core::encode_function_body_hypothesis_payload(caller_payload);
-    const auto encoded_target = core::encode_function_body_hypothesis_payload(target_payload);
-    ASSERT_TRUE(encoded_caller);
-    ASSERT_TRUE(encoded_target);
-    const auto caller = core::HypothesisRecord::create(core::HypothesisIdentity{
-        "FunctionBodyHypothesis.v1", core::function_body_subject(resource, caller_entry), *encoded_caller, scope, {}});
-    const auto target = core::HypothesisRecord::create(core::HypothesisIdentity{
-        "FunctionBodyHypothesis.v1", core::function_body_subject(resource, target_entry), *encoded_target, scope, {}});
-    ASSERT_TRUE(store.add_hypothesis(caller));
-    ASSERT_TRUE(store.add_hypothesis(target));
-
-    const auto cfg = make_hypothesis(std::string{core::retired_high_control_flow_graph_kind},
-                                     caller.identity.subject.value(), "legacy-cfg", scope.value(), {caller.id});
-    ASSERT_TRUE(store.replay_hypothesis(cfg));
-    const auto caller_graph = make_hypothesis(std::string{core::retired_function_data_flow_graph_kind},
-                                              caller.identity.subject.value(), "legacy-dfg", scope.value(),
-                                              {caller.id, cfg.id});
-    ASSERT_TRUE(store.replay_hypothesis(caller_graph));
-
-    const core::CallTargetHypothesisPayload payload{
-        caller.id, caller_graph.id, core::Address{caller_entry.space, 0x1004U}, 0U, 17U, 3U,
-        core::CallTargetKind::direct, target_entry, target.id,
-        {core::StorageLocation{"const", target_entry.offset, 8U}},
-        std::string{core::direct_call_target_rule_version}};
-    const auto valid = core::create_call_target_hypothesis_record(payload, scope);
-    ASSERT_TRUE(valid);
-    const auto rejected_new_target = store.add_hypothesis(*valid);
-    ASSERT_FALSE(rejected_new_target);
-    EXPECT_EQ(rejected_new_target.error().code, core::DiagnosticCode::unsupported);
-    ASSERT_TRUE(store.replay_hypothesis(*valid));
-    EXPECT_TRUE(store.get(valid->id));
-
-    const auto malformed_payload = make_hypothesis(
-        std::string{core::call_target_hypothesis_kind}, valid->identity.subject.value(), "not-json", scope.value(),
-        valid->identity.required_references);
-    const auto rejected_payload = store.replay_hypothesis(malformed_payload);
-    ASSERT_FALSE(rejected_payload);
-    EXPECT_EQ(rejected_payload.error().code, core::DiagnosticCode::event_corrupt);
-
-    const auto malformed_subject = make_hypothesis(
-        std::string{core::call_target_hypothesis_kind}, "call-target:wrong-subject", valid->identity.payload_key,
-        scope.value(), valid->identity.required_references);
-    const auto rejected_subject = store.replay_hypothesis(malformed_subject);
-    ASSERT_FALSE(rejected_subject);
-    EXPECT_EQ(rejected_subject.error().code, core::DiagnosticCode::event_corrupt);
-
-    const auto missing_owner = make_hypothesis(
-        std::string{core::call_target_hypothesis_kind}, valid->identity.subject.value(), valid->identity.payload_key,
-        scope.value(), {caller.id, caller_graph.id});
-    const auto rejected_owner = store.replay_hypothesis(missing_owner);
-    ASSERT_FALSE(rejected_owner);
-    EXPECT_EQ(rejected_owner.error().code, core::DiagnosticCode::event_corrupt);
-}
 
 /// Verifies direct ownership, OR recipe alternatives, and reverse evidence dependencies use separate stable pages.
-TEST(HypothesisStore, DependencyPagesKeepOwnershipAndProofPremisesSeparate) {
-    hypotheses::HypothesisStore store;
-    const auto owner = make_hypothesis("FunctionHypothesis", "function:dependency-owner", "body");
-    const auto evidence_a = make_hypothesis("ObservationHypothesis", "observation:A", "read");
-    const auto evidence_b = make_hypothesis("ObservationHypothesis", "observation:B", "write");
-    const auto conclusion =
-        make_hypothesis("StructFieldHypothesis", "field:dependency-target", "u32", "main", {owner.id});
-    for (const auto& record : {owner, evidence_a, evidence_b, conclusion})
-        ASSERT_TRUE(store.add_hypothesis(record));
-    const auto first_recipe = store.add_derivation(
-        core::DerivationRecord::create(conclusion.id, "field-read-and-write", {evidence_a.id, evidence_b.id}));
-    const auto second_recipe =
-        store.add_derivation(core::DerivationRecord::create(conclusion.id, "field-independent-read", {evidence_a.id}));
-    ASSERT_TRUE(first_recipe);
-    ASSERT_TRUE(second_recipe);
-    std::vector<core::DerivationId> expected_recipes{*first_recipe, *second_recipe};
-    std::ranges::sort(expected_recipes);
-
-    // Ownership pages enumerate children that require an owner without treating those links as proof premises.
-    const auto ownership = store.hypothesis_dependencies(owner.id, core::HypothesisDependencyMode::ownership, 0U, 1U);
-    ASSERT_TRUE(ownership);
-    ASSERT_EQ(ownership->total_items, 1U);
-    ASSERT_EQ(ownership->items.size(), 1U);
-    const auto* owned_child = std::get_if<core::OwnedHypothesisDependency>(&ownership->items.front());
-    ASSERT_NE(owned_child, nullptr);
-    EXPECT_EQ(owned_child->child_id, conclusion.id);
-
-    // Conclusion pages return recipe IDs in stable order; each immutable recipe retains its own AND-premises.
-    const auto first_recipe_page =
-        store.hypothesis_dependencies(conclusion.id, core::HypothesisDependencyMode::premises, 0U, 1U);
-    ASSERT_TRUE(first_recipe_page);
-    ASSERT_EQ(first_recipe_page->mode, core::HypothesisDependencyMode::premises);
-    ASSERT_EQ(first_recipe_page->total_items, 2U);
-    ASSERT_EQ(first_recipe_page->items.size(), 1U);
-    const auto* first_premise_recipe = std::get_if<core::PremiseRecipeDependency>(&first_recipe_page->items.front());
-    ASSERT_NE(first_premise_recipe, nullptr);
-    EXPECT_EQ(first_premise_recipe->derivation_id, expected_recipes.front());
-    const auto second_recipe_page =
-        store.hypothesis_dependencies(conclusion.id, core::HypothesisDependencyMode::premises, 1U, 1U);
-    ASSERT_TRUE(second_recipe_page);
-    ASSERT_EQ(second_recipe_page->items.size(), 1U);
-    const auto* second_premise_recipe = std::get_if<core::PremiseRecipeDependency>(&second_recipe_page->items.front());
-    ASSERT_NE(second_premise_recipe, nullptr);
-    EXPECT_EQ(second_premise_recipe->derivation_id, expected_recipes.back());
-
-    // Reverse evidence pages preserve the dependent conclusion and recipe identity for each alternative route.
-    const auto first_dependent_page =
-        store.hypothesis_dependencies(evidence_a.id, core::HypothesisDependencyMode::dependents, 0U, 1U);
-    ASSERT_TRUE(first_dependent_page);
-    ASSERT_EQ(first_dependent_page->total_items, 2U);
-    ASSERT_EQ(first_dependent_page->items.size(), 1U);
-    const auto* first_dependent = std::get_if<core::PremiseDependentDependency>(&first_dependent_page->items.front());
-    ASSERT_NE(first_dependent, nullptr);
-    EXPECT_EQ(first_dependent->conclusion_id, conclusion.id);
-    EXPECT_EQ(first_dependent->derivation_id, expected_recipes.front());
-    EXPECT_FALSE(store.hypothesis_dependencies(evidence_a.id, core::HypothesisDependencyMode::dependents, 0U, 0U));
-    EXPECT_FALSE(store.hypothesis_dependencies(evidence_a.id, core::HypothesisDependencyMode::dependents, 3U, 1U));
-    EXPECT_FALSE(
-        store.hypothesis_dependencies(evidence_a.id, static_cast<core::HypothesisDependencyMode>(255U), 0U, 1U));
-}
 
 /// Verifies subject candidate pages are stable, filterable, payload-bounded, and report grounded support accurately.
-TEST(HypothesisStore, SubjectCandidatePagesAreStableFilteredAndReportSupport) {
-    hypotheses::HypothesisStore store;
-    const core::SubjectRef subject{"semantic:type:Record/field:20.with.periods"};
-    const auto owner = make_hypothesis("OwnerHypothesis.v1", "semantic:owner", "owner-fact");
-    const auto candidate_a = make_hypothesis("FieldTypeHypothesis.v1", subject.value(), "u32", "resource:A");
-    const auto candidate_b = make_hypothesis("FieldTypeHypothesis.v1", subject.value(), "u64", "resource:B");
-    const auto candidate_c =
-        make_hypothesis("OtherFieldHypothesis.v1", subject.value(), "array", "resource:A", {owner.id});
-    ASSERT_TRUE(store.add_hypothesis(owner));
-    for (const auto& record : {candidate_c, candidate_b, candidate_a})
-        ASSERT_TRUE(store.add_hypothesis(record));
-    const auto root_recipe = store.add_derivation(core::DerivationRecord::create(candidate_a.id, "direct-field", {}));
-    ASSERT_TRUE(root_recipe);
-    const auto activation = store.activate(*root_recipe, core::SupportActivationId{"subject-candidate-support"});
-    ASSERT_TRUE(activation);
-    EXPECT_TRUE(*activation);
-
-    std::vector<core::HypothesisId> expected_ids{candidate_a.id, candidate_b.id, candidate_c.id};
-    std::ranges::sort(expected_ids);
-    const auto first_page = store.hypothesis_candidates(subject, std::nullopt, std::nullopt, 0U, 2U);
-    ASSERT_TRUE(first_page);
-    EXPECT_EQ(first_page->subject, subject);
-    EXPECT_EQ(first_page->total_items, 3U);
-    ASSERT_EQ(first_page->candidates.size(), 2U);
-    EXPECT_EQ(first_page->candidates[0].id, expected_ids[0]);
-    EXPECT_EQ(first_page->candidates[1].id, expected_ids[1]);
-    EXPECT_EQ(first_page->candidates[0].payload_byte_count, candidate_a.identity.payload_key.size());
-    const auto second_page = store.hypothesis_candidates(subject, std::nullopt, std::nullopt, 2U, 2U);
-    ASSERT_TRUE(second_page);
-    ASSERT_EQ(second_page->candidates.size(), 1U);
-    EXPECT_EQ(second_page->total_items, first_page->total_items);
-    EXPECT_EQ(second_page->candidates.front().id, expected_ids[2]);
-
-    /// Checks every returned alternative against the one active root recipe and its grounded support closure.
-    /// @param candidate Bounded summary whose eligibility flag is under test.
-    const auto verify_support = [&](const core::HypothesisCandidateSummary& candidate) {
-        EXPECT_EQ(candidate.eligible, candidate.id == candidate_a.id);
-    };
-    for (const auto& candidate : first_page->candidates)
-        verify_support(candidate);
-    for (const auto& candidate : second_page->candidates)
-        verify_support(candidate);
-
-    const auto kind_page =
-        store.hypothesis_candidates(subject, std::string{"FieldTypeHypothesis.v1"}, std::nullopt, 0U, 64U);
-    ASSERT_TRUE(kind_page);
-    ASSERT_EQ(kind_page->total_items, 2U);
-    std::vector<core::HypothesisId> kind_candidate_ids;
-    for (const auto& candidate : kind_page->candidates)
-        kind_candidate_ids.push_back(candidate.id);
-    std::vector<core::HypothesisId> expected_kind_ids{candidate_a.id, candidate_b.id};
-    std::ranges::sort(expected_kind_ids);
-    EXPECT_EQ(kind_candidate_ids, expected_kind_ids);
-    const auto scope_page = store.hypothesis_candidates(subject, std::nullopt, core::ScopeRef{"resource:A"}, 0U, 64U);
-    ASSERT_TRUE(scope_page);
-    EXPECT_EQ(scope_page->total_items, 2U);
-    // Locate the owner-linked alternative to ensure mandatory references stay visible in the summary DTO.
-    const auto owned_candidate =
-        std::ranges::find_if(scope_page->candidates, [&](const auto& item) { return item.id == candidate_c.id; });
-    ASSERT_NE(owned_candidate, scope_page->candidates.end());
-    EXPECT_EQ(owned_candidate->required_references, (std::vector<core::HypothesisId>{owner.id}));
-    const auto exact_filter_page = store.hypothesis_candidates(subject, std::string{"FieldTypeHypothesis.v1"},
-                                                               core::ScopeRef{"resource:B"}, 0U, 64U);
-    ASSERT_TRUE(exact_filter_page);
-    ASSERT_EQ(exact_filter_page->total_items, 1U);
-    EXPECT_EQ(exact_filter_page->candidates.front().id, candidate_b.id);
-
-    EXPECT_FALSE(store.hypothesis_candidates(subject, std::nullopt, std::nullopt, 4U, 1U));
-    EXPECT_FALSE(store.hypothesis_candidates(subject, std::nullopt, std::nullopt, 0U, 0U));
-    EXPECT_FALSE(store.hypothesis_candidates(subject, std::nullopt, std::nullopt, 0U, 65U));
-}
 
 /// Verifies required ownership, AND-premises, OR-alternative recipes, and one-shot support withdrawal.
-TEST(HypothesisSupport, AlternativesSurviveUntilTheirLastSufficientRecipeIsWithdrawn) {
-    hypotheses::HypothesisStore store;
-    const auto owner = make_hypothesis("FunctionHypothesis", "function:X", "body-X");
-    const auto a = make_hypothesis("ObservationHypothesis", "node:A", "read");
-    const auto b = make_hypothesis("ObservationHypothesis", "node:B", "write");
-    const auto c = make_hypothesis("ObservationHypothesis", "node:C", "call");
-    for (const auto& record : {owner, a, b, c})
-        ASSERT_TRUE(store.add_hypothesis(record));
-    const auto owner_recipe = add_root_support(store, owner, "function-discovery", "activation-owner");
-    const auto support_a = add_root_support(store, a, "native-observation", "activation-a");
-    const auto support_b = add_root_support(store, b, "native-observation", "activation-b");
-    const auto support_c = add_root_support(store, c, "native-observation", "activation-c");
-    ASSERT_TRUE(support_a);
-    ASSERT_TRUE(support_b);
-    ASSERT_TRUE(support_c);
-    ASSERT_TRUE(owner_recipe);
-
-    const auto field = make_hypothesis("StructFieldHypothesis", "type:X/offset:0x20", "u32", "main", {owner.id});
-    ASSERT_TRUE(store.add_hypothesis(field));
-    const auto and_recipe =
-        store.add_derivation(core::DerivationRecord::create(field.id, "two-accesses", {a.id, b.id}));
-    const auto alternate_recipe =
-        store.add_derivation(core::DerivationRecord::create(field.id, "independent-call-site", {c.id}));
-    ASSERT_TRUE(and_recipe);
-    ASSERT_TRUE(alternate_recipe);
-    ASSERT_TRUE(store.activate(*and_recipe, core::SupportActivationId{"activation-field-ab"}));
-    ASSERT_TRUE(store.activate(*alternate_recipe, core::SupportActivationId{"activation-field-c"}));
-
-    const std::map<core::HypothesisId, std::string> labels{
-        {owner.id, "Owner"}, {a.id, "A"}, {b.id, "B"}, {c.id, "C"}, {field.id, "Field"}};
-    const std::map<core::DerivationId, std::string> recipe_labels{
-        {*owner_recipe, "owner-root"},      {*support_a, "observation-A-root"},  {*support_b, "observation-B-root"},
-        {*support_c, "observation-C-root"}, {*and_recipe, "field-from-A-AND-B"}, {*alternate_recipe, "field-from-C"}};
-    std::string report = "# Hypothesis support lifecycle\n\n";
-    report += "## Initial: both recipes are supported\n\n";
-    const auto initially_eligible = store.eligible_hypotheses();
-    EXPECT_NE(std::ranges::find(initially_eligible, field.id), initially_eligible.end());
-    report += render_eligibility_report(store, labels, recipe_labels);
-    ASSERT_TRUE(store.withdraw(core::SupportActivationId{"activation-a"}));
-    report += "\n## After withdrawing A: the C recipe keeps Field eligible\n\n";
-    const auto after_a_withdrawal = store.eligible_hypotheses();
-    EXPECT_NE(std::ranges::find(after_a_withdrawal, field.id), after_a_withdrawal.end());
-    report += render_eligibility_report(store, labels, recipe_labels);
-    ASSERT_TRUE(store.withdraw(core::SupportActivationId{"activation-c"}));
-    report += "\n## After withdrawing C: the A AND B recipe is incomplete\n\n";
-    const auto after_c_withdrawal = store.eligible_hypotheses();
-    EXPECT_EQ(std::ranges::find(after_c_withdrawal, field.id), after_c_withdrawal.end());
-    report += render_eligibility_report(store, labels, recipe_labels);
-    auto new_activation = store.activate(*support_a, core::SupportActivationId{"activation-a-reobserved"});
-    ASSERT_TRUE(new_activation);
-    EXPECT_TRUE(*new_activation);
-    report += "\n## After a fresh A assertion: A AND B supports Field again\n\n";
-    const auto after_fresh_a = store.eligible_hypotheses();
-    EXPECT_NE(std::ranges::find(after_fresh_a, field.id), after_fresh_a.end());
-    report += render_eligibility_report(store, labels, recipe_labels);
-
-    const auto report_write_error = write_hypothesis_report("hypothesis-support-lifecycle.md", report);
-    ASSERT_FALSE(report_write_error.has_value()) << *report_write_error;
-    const auto final_eligible_recipes = store.eligible_derivations();
-    EXPECT_NE(std::ranges::find(final_eligible_recipes, *and_recipe), final_eligible_recipes.end());
-}
 
 /// Verifies a support recipe cannot bypass an exact required owner by retaining independent evidence.
-TEST(HypothesisSupport, RequiredOwnerIsMandatoryAcrossAlternativeRecipes) {
-    hypotheses::HypothesisStore store;
-    const auto owner = make_hypothesis("FunctionHypothesis", "function:X", "body-X");
-    const auto evidence = make_hypothesis("ObservationHypothesis", "node:load", "access");
-    ASSERT_TRUE(add_root_support(store, owner, "function-discovery", "activation-owner"));
-    ASSERT_TRUE(add_root_support(store, evidence, "raw-access", "activation-evidence"));
-    const auto child =
-        make_hypothesis("CallTargetHypothesis", "function:X/call", "call-v1", "main", {owner.id});
-    ASSERT_TRUE(store.add_hypothesis(child));
-    auto recipe = store.add_derivation(core::DerivationRecord::create(child.id, "export-rule", {evidence.id}));
-    ASSERT_TRUE(recipe);
-    ASSERT_TRUE(store.activate(*recipe, core::SupportActivationId{"activation-call"}));
-    const auto eligible_before_owner_loss = store.eligible_hypotheses();
-    EXPECT_NE(std::ranges::find(eligible_before_owner_loss, child.id), eligible_before_owner_loss.end());
-    EXPECT_EQ(store.required_users_of(owner.id), (std::vector<core::HypothesisId>{child.id}));
-    EXPECT_EQ(store.recipe_dependents_of(evidence.id), (std::vector<core::DerivationId>{*recipe}));
-
-    ASSERT_TRUE(store.withdraw(core::SupportActivationId{"activation-owner"}));
-    const auto eligible_after_owner_loss = store.eligible_hypotheses();
-    EXPECT_EQ(std::ranges::find(eligible_after_owner_loss, child.id), eligible_after_owner_loss.end());
-}
 
 /// Verifies malformed persisted identities fail closed and a stable-ID collision never replaces stored content.
-TEST(HypothesisIdentity, RestoreRejectsCorruptIdsAndDetectedCollisions) {
-    hypotheses::HypothesisStore store;
-    const auto original = make_hypothesis("FunctionHypothesis", "entry:0x1000", "body-A");
-    ASSERT_TRUE(store.add_hypothesis(original));
-
-    const auto collision = core::HypothesisRecord::restore(
-        original.id, core::HypothesisIdentity{
-                         "FunctionHypothesis", core::SubjectRef{"entry:0x1000"}, "body-B", core::ScopeRef{""}, {}});
-    const auto rejected_collision = store.add_hypothesis(collision);
-    ASSERT_FALSE(rejected_collision);
-    EXPECT_EQ(rejected_collision.error().code, core::DiagnosticCode::conflict);
-    EXPECT_EQ(store.get(original.id)->identity.payload_key, "body-A");
-
-    const auto corrupt = core::HypothesisRecord::restore(core::HypothesisId{"hyp-v1-00000000000000000000000000000000"},
-                                                         original.identity);
-    const auto rejected_corrupt = store.add_hypothesis(corrupt);
-    ASSERT_FALSE(rejected_corrupt);
-    EXPECT_EQ(rejected_corrupt.error().code, core::DiagnosticCode::event_corrupt);
-}
 
 
 
 
 
 /// Verifies legacy field and aggregate events retain canonical identity for history while staying hidden and inactive.
-TEST(HypothesisStore, RetiredFieldAndAggregateRowsReplayAsOpaqueHistory) {
-    hypotheses::HypothesisStore store;
-    const core::SubjectRef root{"type:legacy-aggregate"};
-    const core::ScopeRef scope{"resource:legacy-aggregate"};
-    // This is the earlier eight-key field schema; replay must not invoke today's narrower field decoder.
-    const auto field = core::HypothesisRecord::create(core::HypothesisIdentity{
-        std::string{core::retired_struct_field_kind}, root,
-        R"({"byteOffset":"16","conditionContext":"","fieldType":null,"guardExpression":null,"guardPrecision":"exact","storageWidthBytes":8,"typeSubject":"type:legacy-aggregate","version":1})",
-        scope, {}});
-
-    const auto rejected_field_write = store.add_hypothesis(field);
-    ASSERT_FALSE(rejected_field_write);
-    EXPECT_EQ(rejected_field_write.error().code, core::DiagnosticCode::unsupported);
-    const auto restored_field = store.replay_hypothesis(field);
-    ASSERT_TRUE(restored_field);
-
-    core::TypeAggregateHypothesisPayload aggregate_payload;
-    aggregate_payload.field_hypothesis_ids = {field.id};
-    const auto encoded_aggregate = core::encode_type_aggregate_hypothesis_payload(aggregate_payload);
-    ASSERT_TRUE(encoded_aggregate);
-    const auto aggregate = core::HypothesisRecord::create(core::HypothesisIdentity{
-        std::string{core::retired_type_aggregate_kind}, root, *encoded_aggregate, scope, {field.id}});
-    const auto rejected_aggregate_write = store.add_hypothesis(aggregate);
-    ASSERT_FALSE(rejected_aggregate_write);
-    EXPECT_EQ(rejected_aggregate_write.error().code, core::DiagnosticCode::unsupported);
-    const auto restored_aggregate = store.replay_hypothesis(aggregate);
-    ASSERT_TRUE(restored_aggregate);
-
-    // Historical recipes still resolve retired IDs so subsequent event rows can replay without reviving the feature.
-    const auto recipe = store.add_derivation(
-        core::DerivationRecord::create(aggregate.id, "legacy-type-aggregate", {field.id}, scope));
-    ASSERT_TRUE(recipe);
-    ASSERT_TRUE(store.activate(*recipe, core::SupportActivationId{"legacy-type-aggregate-active"}));
-    EXPECT_FALSE(store.get(field.id));
-    EXPECT_FALSE(store.get(aggregate.id));
-    EXPECT_TRUE(store.of_kind(core::retired_struct_field_kind).empty());
-    EXPECT_TRUE(store.of_kind(core::retired_type_aggregate_kind).empty());
-    EXPECT_TRUE(store.eligible_hypotheses().empty());
-    EXPECT_FALSE(store.get_derivation(*recipe));
-}
 
 
 /// Verifies proof cycles are rejected and stale dense handles cannot resolve after an epoch change.
-TEST(HypothesisStore, RejectsCircularProofsAndExpiresOldHandles) {
-    hypotheses::HypothesisStore store;
-    const auto a = make_hypothesis("TestHypothesis", "subject:A", "A");
-    const auto b = make_hypothesis("TestHypothesis", "subject:B", "B");
-    auto handle_a = store.add_hypothesis(a);
-    ASSERT_TRUE(handle_a);
-    ASSERT_TRUE(store.add_hypothesis(b));
-
-    auto a_from_b = store.add_derivation(core::DerivationRecord::create(a.id, "rule-A-from-B", {b.id}));
-    ASSERT_TRUE(a_from_b);
-    const auto b_from_a = store.add_derivation(core::DerivationRecord::create(b.id, "rule-B-from-A", {a.id}));
-    ASSERT_FALSE(b_from_a);
-    EXPECT_EQ(b_from_a.error().code, core::DiagnosticCode::conflict);
-    EXPECT_TRUE(store.eligible_hypotheses().empty());
-
-    ASSERT_TRUE(store.advance_handle_epoch());
-    EXPECT_FALSE(store.get(*handle_a).has_value());
-    EXPECT_TRUE(store.get(a.id).has_value());
-}
 
 /// Verifies paged reads copy only the requested bounded range and preserve opaque NUL/non-UTF-8 payload bytes.
-TEST(HypothesisStore, PayloadSlicesPreserveOpaqueBytesAndBoundEachCopy) {
-    hypotheses::HypothesisStore store;
-    std::string payload{"head"};
-    payload.push_back('\0');
-    payload.push_back(static_cast<char>(0xff));
-    payload.append("tail");
-    const auto record = core::HypothesisRecord::create(core::HypothesisIdentity{
-        "OpaquePayload.v1", core::SubjectRef{"opaque-subject"}, payload, core::ScopeRef{"opaque-scope"}, {}});
-    ASSERT_TRUE(store.add_hypothesis(record));
-
-    const auto first = store.payload_slice(record.id, 0U, 4U);
-    ASSERT_TRUE(first);
-    EXPECT_EQ(first->kind, "OpaquePayload.v1");
-    EXPECT_EQ(first->subject, core::SubjectRef{"opaque-subject"});
-    EXPECT_EQ(first->payload_byte_count, payload.size());
-    EXPECT_EQ(first->byte_offset, 0U);
-    EXPECT_EQ(first->chunk_bytes, "head");
-    EXPECT_TRUE(first->has_more);
-
-    const auto middle = store.payload_slice(record.id, 4U, 2U);
-    ASSERT_TRUE(middle);
-    std::string expected_middle;
-    expected_middle.push_back('\0');
-    expected_middle.push_back(static_cast<char>(0xff));
-    EXPECT_EQ(middle->chunk_bytes, expected_middle);
-    EXPECT_EQ(middle->byte_offset, 4U);
-    EXPECT_TRUE(middle->has_more);
-
-    const auto final = store.payload_slice(record.id, 6U, 100U);
-    ASSERT_TRUE(final);
-    EXPECT_EQ(final->chunk_bytes, "tail");
-    EXPECT_FALSE(final->has_more);
-    EXPECT_FALSE(store.payload_slice(record.id, payload.size() + 1U, 1U));
-    EXPECT_FALSE(store.payload_slice(record.id, 0U, 0U));
-}
 
 /// Verifies half-open candidate intervals support point lookup even when a later insertion extends earlier prefix
 /// maxima, and that subject/payload entry disagreement is rejected before index publication.
-TEST(HypothesisStore, FunctionBodyIntervalIndexUsesExactAddressAndRejectsMismatchedSubjects) {
-    hypotheses::HypothesisStore store;
-    const std::string resource{"interval-artifact"};
-    const core::Address entry{core::AddressSpaceId{"ram"}, 0x1008U};
-    const core::FunctionBodyHypothesisPayload short_payload{
-        entry, {{0x1008U, 0x1010U}}, {0x1008U}, {{0x1008U, {0x90U}}}};
-    const auto encoded_short = core::encode_function_body_hypothesis_payload(short_payload);
-    ASSERT_TRUE(encoded_short) << (encoded_short ? "" : encoded_short.error().message);
-    const auto short_body =
-        core::HypothesisRecord::create(core::HypothesisIdentity{"FunctionBodyHypothesis.v1",
-                                                                core::function_body_subject(resource, entry),
-                                                                *encoded_short,
-                                                                core::ScopeRef{"resource:" + resource},
-                                                                {}});
-    const core::FunctionBodyHypothesisPayload long_payload{
-        entry, {{0x1000U, 0x1100U}}, {0x1008U}, {{0x1008U, {0xc3U}}}};
-    const auto encoded_long = core::encode_function_body_hypothesis_payload(long_payload);
-    ASSERT_TRUE(encoded_long) << (encoded_long ? "" : encoded_long.error().message);
-    const auto long_body =
-        core::HypothesisRecord::create(core::HypothesisIdentity{"FunctionBodyHypothesis.v1",
-                                                                core::function_body_subject(resource, entry),
-                                                                *encoded_long,
-                                                                core::ScopeRef{"resource:" + resource},
-                                                                {}});
-    ASSERT_TRUE(store.add_hypothesis(short_body));
-    // Inserting an earlier start changes the prefix maximum used to prune backward interval lookups.
-    ASSERT_TRUE(store.add_hypothesis(long_body));
-
-    EXPECT_EQ(store.function_body_candidates_containing(resource, core::Address{entry.space, 0x1004U}),
-              (std::vector<core::HypothesisId>{long_body.id}));
-    const auto overlapping_candidates =
-        store.function_body_candidates_containing(resource, core::Address{entry.space, 0x1009U});
-    EXPECT_EQ(std::set<core::HypothesisId>(overlapping_candidates.begin(), overlapping_candidates.end()),
-              (std::set<core::HypothesisId>{short_body.id, long_body.id}));
-    EXPECT_EQ(store.function_body_candidates_containing(resource, core::Address{entry.space, 0x1010U}),
-              (std::vector<core::HypothesisId>{long_body.id}));
-    EXPECT_TRUE(store.function_body_candidates_containing(resource, core::Address{entry.space, 0x1100U}).empty());
-    EXPECT_TRUE(store.function_body_candidates_containing("other-artifact", entry).empty());
-    EXPECT_TRUE(
-        store.function_body_candidates_containing(resource, core::Address{core::AddressSpaceId{"register"}, 0x1009U})
-            .empty());
-
-    const auto mismatched_subject = core::HypothesisRecord::create(
-        core::HypothesisIdentity{"FunctionBodyHypothesis.v1",
-                                 core::function_body_subject(resource, core::Address{entry.space, entry.offset + 1U}),
-                                 long_body.identity.payload_key,
-                                 core::ScopeRef{"resource:" + resource},
-                                 {}});
-    const auto rejected = store.add_hypothesis(mismatched_subject);
-    ASSERT_FALSE(rejected);
-    EXPECT_EQ(rejected.error().code, core::DiagnosticCode::event_corrupt);
-    EXPECT_EQ(store.function_body_candidates_containing(resource, core::Address{entry.space, 0x1004U}),
-              (std::vector<core::HypothesisId>{long_body.id}));
-}
 
 /// Verifies name and selection propositions cannot be attached to a different body entry or resource.
-TEST(HypothesisStore, FunctionNamesAndSelectionsRequireTheExactBodyOwner) {
-    hypotheses::HypothesisStore store;
-    const std::string resource{"owned-candidate-artifact"};
-    const core::Address entry{core::AddressSpaceId{"ram"}, 0x2300U};
-    const core::FunctionBodyHypothesisPayload payload{
-        entry, {{0x2300U, 0x2302U}}, {0x2300U}, {{0x2300U, {0x90U, 0xc3U}}}};
-    const auto encoded = core::encode_function_body_hypothesis_payload(payload);
-    ASSERT_TRUE(encoded) << (encoded ? "" : encoded.error().message);
-    const auto body =
-        core::HypothesisRecord::create(core::HypothesisIdentity{"FunctionBodyHypothesis.v1",
-                                                                core::function_body_subject(resource, entry),
-                                                                *encoded,
-                                                                core::ScopeRef{"resource:" + resource},
-                                                                {}});
-    ASSERT_TRUE(store.add_hypothesis(body));
-
-    const auto wrong_entry_name = core::HypothesisRecord::create(
-        core::HypothesisIdentity{"FunctionNameHypothesis.v1",
-                                 core::function_name_subject(resource, core::Address{entry.space, 0x2301U}),
-                                 "wrong-entry-name",
-                                 body.identity.scope,
-                                 {body.id}});
-    const auto rejected_name = store.add_hypothesis(wrong_entry_name);
-    ASSERT_FALSE(rejected_name);
-    EXPECT_EQ(rejected_name.error().code, core::DiagnosticCode::resource_mismatch);
-    EXPECT_FALSE(store.get(wrong_entry_name.id));
-
-    const auto wrong_resource_selection = core::HypothesisRecord::create(
-        core::HypothesisIdentity{"FunctionSelectionPreference.v1",
-                                 core::function_selection_subject("different-artifact", entry),
-                                 body.id.value(),
-                                 body.identity.scope,
-                                 {body.id}});
-    const auto rejected_selection = store.add_hypothesis(wrong_resource_selection);
-    ASSERT_FALSE(rejected_selection);
-    EXPECT_EQ(rejected_selection.error().code, core::DiagnosticCode::resource_mismatch);
-    EXPECT_FALSE(store.get(wrong_resource_selection.id));
-}
 
 
 /// Starts with an empty subject partition, then races one writer against a held read view.
 /// The view must keep returning the original empty state, while the writer publishes successfully once the view ends;
 /// these checks protect the resolver from combining candidates and support computed from different registry states.
-TEST(HypothesisReadView, HoldsConsistentStateAgainstWriter) {
-    hypotheses::HypothesisStore store;
-    const auto subject = core::SubjectRef{"function:lease-check"};
-    const auto candidate = make_hypothesis("FunctionHypothesis", subject.value(), "lease-candidate");
-    std::promise<void> writer_started;
-    std::promise<bool> writer_published;
-    auto writer_started_future = writer_started.get_future();
-    auto writer_published_future = writer_published.get_future();
-    std::jthread writer;
-
-    {
-        const auto view = store.read_view();
-        EXPECT_TRUE(view.for_subject(subject).empty());
-        // Signal immediately before the registry call so the test can verify that publication waits on the lease.
-        writer = std::jthread([&] {
-            writer_started.set_value();
-            writer_published.set_value(store.add_hypothesis(candidate).has_value());
-        });
-        ASSERT_EQ(writer_started_future.wait_for(std::chrono::seconds{2}), std::future_status::ready);
-        // The writer has reached the publication call, but the lease must keep every view query on the old epoch.
-        EXPECT_EQ(writer_published_future.wait_for(std::chrono::milliseconds{30}), std::future_status::timeout);
-        EXPECT_FALSE(view.get(candidate.id).has_value());
-        EXPECT_TRUE(view.for_subject(subject).empty());
-    }
-
-    writer.join();
-    ASSERT_EQ(writer_published_future.wait_for(std::chrono::seconds{2}), std::future_status::ready);
-    EXPECT_TRUE(writer_published_future.get());
-    const auto current_view = store.read_view();
-    EXPECT_EQ(current_view.for_subject(subject), (std::vector<core::HypothesisId>{candidate.id}));
-}
 
 /// Verifies repeated activation/withdrawal is idempotent and retired tags never become evidence again.
-TEST(HypothesisSupport, ActivationRetryIsIdempotentAndWithdrawalIsFinal) {
-    hypotheses::HypothesisStore store;
-    const auto fact = make_hypothesis("NameHypothesis", "function:X/name", "PlayerUpdate");
-    auto recipe = add_root_support(store, fact, "user-name-edit", "activation-user-edit");
-    ASSERT_TRUE(recipe);
-    const auto retry = store.activate(*recipe, core::SupportActivationId{"activation-user-edit"});
-    ASSERT_TRUE(retry);
-    EXPECT_FALSE(*retry);
-
-    const auto first_withdrawal = store.withdraw(core::SupportActivationId{"activation-user-edit"});
-    const auto second_withdrawal = store.withdraw(core::SupportActivationId{"activation-user-edit"});
-    ASSERT_TRUE(first_withdrawal);
-    ASSERT_TRUE(second_withdrawal);
-    EXPECT_TRUE(*first_withdrawal);
-    EXPECT_FALSE(*second_withdrawal);
-    const auto replay = store.activate(*recipe, core::SupportActivationId{"activation-user-edit"});
-    ASSERT_FALSE(replay);
-    EXPECT_EQ(replay.error().code, core::DiagnosticCode::conflict);
-    EXPECT_TRUE(store.eligible_hypotheses().empty());
-
-    const auto fresh = store.activate(*recipe, core::SupportActivationId{"activation-user-edit-v2"});
-    ASSERT_TRUE(fresh);
-    EXPECT_TRUE(*fresh);
-    EXPECT_EQ(store.eligible_hypotheses(), (std::vector<core::HypothesisId>{fact.id}));
-}
 
 /// Verifies a hard pin outranks a stronger heuristic score without removing the losing candidate or its support.
-TEST(HypothesisResolution, HardPinWinsWithoutWithdrawingTheAlternative) {
-    hypotheses::HypothesisStore store;
-    const auto subject = core::SubjectRef{"function:player-update"};
-    const auto pinned = make_hypothesis("FunctionHypothesis", subject.value(), "body-v1", "main");
-    const auto preferred_by_score = make_hypothesis("FunctionHypothesis", subject.value(), "body-v2", "main");
-    const auto pinned_support = add_root_support(store, pinned, "legacy-current", "pin-candidate-support");
-    const auto score_support = add_root_support(store, preferred_by_score, "new-discovery", "score-candidate-support");
-    ASSERT_TRUE(pinned_support);
-    ASSERT_TRUE(score_support);
-
-    hypotheses::ResolutionRequest request;
-    request.scope = core::ScopeRef{"main"};
-    request.subjects = {subject};
-    request.hard_pins.emplace(subject, pinned.id);
-    request.ranking_scores.emplace(preferred_by_score.id, 1000);
-    const hypotheses::HypothesisResolver resolver{store};
-    const auto resolution = resolver.resolve(request);
-    ASSERT_TRUE(resolution);
-    const auto repeated = resolver.resolve(request);
-    ASSERT_TRUE(repeated);
-    const ResolutionReportSpec spec{
-        "RES-06-mvp",
-        "Hard pin beats a higher score",
-        "Selection must honor explicit intent while retaining supported competing interpretations.",
-        "The pinned body is selected with its root support; the other body remains grounded.",
-        "A ranking score alone cannot override the pin or withdraw the other body.",
-        {{subject, pinned.id}},
-        {{pinned.id, *pinned_support}},
-        {},
-        repeated->resolution_hypothesis.id};
-    expect_resolution_report("resolution-hard-pin.md", store, request, *resolution, spec,
-                             {{pinned.id, "Pinned body"}, {preferred_by_score.id, "Higher score body"}},
-                             {{*pinned_support, "Pinned body support"}, {*score_support, "Higher-score body support"}});
-}
 
 /// Adds an unrelated supported partition and ranking hint after the first pass.
 /// The requested result and its read-set key must remain identical because neither input can affect its choices.
-TEST(HypothesisResolution, UnrelatedRankingSignalDoesNotChangeResolutionIdentity) {
-    hypotheses::HypothesisStore store;
-    const auto requested_subject = core::SubjectRef{"function:requested-ranking"};
-    const auto selected = make_hypothesis("FunctionHypothesis", requested_subject.value(), "requested-body");
-    const auto alternative = make_hypothesis("FunctionHypothesis", requested_subject.value(), "requested-alternative");
-    const auto selected_support = add_root_support(store, selected, "requested-primary", "requested-primary-support");
-    const auto alternative_support =
-        add_root_support(store, alternative, "requested-alternative", "requested-alternative-support");
-    ASSERT_TRUE(selected_support);
-    ASSERT_TRUE(alternative_support);
-
-    hypotheses::ResolutionRequest initial_request;
-    initial_request.subjects = {requested_subject};
-    initial_request.ranking_scores.emplace(selected.id, 4);
-    const hypotheses::HypothesisResolver resolver{store};
-    const auto initial = resolver.resolve(initial_request);
-    ASSERT_TRUE(initial);
-
-    const auto unrelated_subject = core::SubjectRef{"function:outside-ranking"};
-    const auto unrelated = make_hypothesis("FunctionHypothesis", unrelated_subject.value(), "outside-body");
-    const auto unrelated_support = add_root_support(store, unrelated, "outside-discovery", "outside-support");
-    ASSERT_TRUE(unrelated_support);
-    auto request_with_unrelated_score = initial_request;
-    request_with_unrelated_score.ranking_scores.emplace(unrelated.id, 1000000);
-    const auto current = resolver.resolve(request_with_unrelated_score);
-    ASSERT_TRUE(current);
-    EXPECT_EQ(current->input_fingerprint, initial->input_fingerprint);
-    EXPECT_EQ(current->resolution_hypothesis.id, initial->resolution_hypothesis.id);
-
-    const ResolutionReportSpec spec{
-        "RES-06-unrelated-score",
-        "Unrelated ranking does not change a requested resolution",
-        "Resolution identity should depend only on requested candidate partitions and proof routes.",
-        "The same requested candidate remains selected after another subject and its score are introduced.",
-        "An unrelated signal must not churn the read-set fingerprint or content-derived result identity.",
-        {{requested_subject, selected.id}},
-        {{selected.id, *selected_support}},
-        {},
-        current->resolution_hypothesis.id};
-    expect_resolution_report("resolution-unrelated-ranking.md", store, request_with_unrelated_score, *current, spec,
-                             {{selected.id, "Requested candidate"},
-                              {alternative.id, "Requested alternative"},
-                              {unrelated.id, "Outside candidate"}},
-                             {{*selected_support, "Requested support"},
-                              {*alternative_support, "Alternative support"},
-                              {*unrelated_support, "Outside support"}});
-}
 
 /// Gives a two-recipe dependency chain a budget of one and verifies the failed branch publishes no partial selection.
-TEST(HypothesisResolution, RecipeSearchBudgetReturnsAnExplicitHole) {
-    hypotheses::HypothesisStore store;
-    const auto target_subject = core::SubjectRef{"a:function:target"};
-    const auto dependency_subject = core::SubjectRef{"z:function:dependency"};
-    const auto dependency = make_hypothesis("FunctionHypothesis", dependency_subject.value(), "dependency-body");
-    const auto target = make_hypothesis("CallTargetHypothesis", target_subject.value(), "target-body");
-    const auto dependency_support = add_root_support(store, dependency, "dependency-root", "dependency-root-tag");
-    ASSERT_TRUE(dependency_support);
-    ASSERT_TRUE(store.add_hypothesis(target));
-    const auto target_support =
-        store.add_derivation(core::DerivationRecord::create(target.id, "target-from-dependency", {dependency.id}));
-    ASSERT_TRUE(target_support);
-    ASSERT_TRUE(store.activate(*target_support, core::SupportActivationId{"target-support-tag"}));
-
-    hypotheses::ResolutionRequest request;
-    request.subjects = {target_subject};
-    request.maximum_recipe_attempts = 1;
-    const hypotheses::HypothesisResolver resolver{store};
-    const auto resolution = resolver.resolve(request);
-    ASSERT_TRUE(resolution);
-    const ResolutionReportSpec spec{
-        "RES-09-bounded-search",
-        "Recipe search limit preserves an explicit unresolved result",
-        "Alternative proof search must have a request-wide bound independent of proof depth.",
-        "The target remains unselected and is reported as a hole when its dependency recipe exceeds the budget.",
-        "The resolver cannot publish the target with an incomplete proof closure.",
-        {},
-        {},
-        {target_subject}};
-    expect_resolution_report("resolution-search-budget.md", store, request, *resolution, spec,
-                             {{target.id, "Target candidate"}, {dependency.id, "Required dependency"}},
-                             {{*target_support, "Target recipe"}, {*dependency_support, "Dependency root"}});
-
-    request.maximum_recipe_attempts = 0;
-    const auto invalid_request = resolver.resolve(request);
-    ASSERT_FALSE(invalid_request);
-    EXPECT_EQ(invalid_request.error().code, core::DiagnosticCode::invalid_argument);
-}
 
 /// Verifies an exact candidate ID from another subject cannot satisfy or redirect a hard pin.
-TEST(HypothesisResolution, HardPinMustNameCandidateFromItsSubject) {
-    hypotheses::HypothesisStore store;
-    const auto requested_subject = core::SubjectRef{"function:requested"};
-    const auto unrelated_subject = core::SubjectRef{"function:unrelated"};
-    const auto unrelated_candidate =
-        make_hypothesis("FunctionHypothesis", unrelated_subject.value(), "unrelated-body", "main");
-    const auto unrelated_support =
-        add_root_support(store, unrelated_candidate, "unrelated-discovery", "unrelated-support");
-    ASSERT_TRUE(unrelated_support);
-
-    hypotheses::ResolutionRequest request;
-    request.scope = core::ScopeRef{"main"};
-    request.subjects = {requested_subject};
-    request.hard_pins.emplace(requested_subject, unrelated_candidate.id);
-    const hypotheses::HypothesisResolver resolver{store};
-    const auto resolution = resolver.resolve(request);
-    ASSERT_TRUE(resolution);
-
-    const ResolutionReportSpec spec{
-        "RES-04-invalid-pin-target",
-        "A hard pin must identify the pinned subject",
-        "Stable IDs are exact candidate identities and must never become address or subject fallbacks.",
-        "The unrelated candidate is not selected and the requested subject remains an explicit hole.",
-        "The resolver cannot reinterpret a wrong-subject ID as a selection for the requested subject.",
-        {},
-        {},
-        {requested_subject}};
-    expect_resolution_report("resolution-invalid-pin-target.md", store, request, *resolution, spec,
-                             {{unrelated_candidate.id, "Unrelated function"}},
-                             {{*unrelated_support, "Unrelated function root"}});
-}
 
 /// Verifies recipe search selects evidence compatible with a pinned dependency and records that exact proof route.
-TEST(HypothesisResolution, ChoosesARecipeCompatibleWithThePinnedDependency) {
-    hypotheses::HypothesisStore store;
-    const auto target_subject = core::SubjectRef{"call:caller/0x1000/target"};
-    const auto parameter_subject = core::SubjectRef{"function:callee/parameter:0"};
-    const auto parameter_a = make_hypothesis("ParameterHypothesis", parameter_subject.value(), "register:rcx", "main");
-    const auto parameter_b = make_hypothesis("ParameterHypothesis", parameter_subject.value(), "stack:0x28", "main");
-    const auto target = make_hypothesis("CallTargetHypothesis", target_subject.value(), "indirect-call", "main");
-    const auto parameter_a_support = add_root_support(store, parameter_a, "abi-candidate-A", "abi-support-A");
-    const auto parameter_b_support = add_root_support(store, parameter_b, "abi-candidate-B", "abi-support-B");
-    ASSERT_TRUE(parameter_a_support);
-    ASSERT_TRUE(parameter_b_support);
-    ASSERT_TRUE(store.add_hypothesis(target));
-    const auto target_from_a = store.add_derivation(
-        core::DerivationRecord::create(target.id, "call-resolution-A", {parameter_a.id}, core::ScopeRef{"main"}));
-    const auto target_from_b = store.add_derivation(
-        core::DerivationRecord::create(target.id, "call-resolution-B", {parameter_b.id}, core::ScopeRef{"main"}));
-    ASSERT_TRUE(target_from_a);
-    ASSERT_TRUE(target_from_b);
-    ASSERT_TRUE(store.activate(*target_from_a, core::SupportActivationId{"call-support-A"}));
-    ASSERT_TRUE(store.activate(*target_from_b, core::SupportActivationId{"call-support-B"}));
-
-    hypotheses::ResolutionRequest request;
-    request.scope = core::ScopeRef{"main"};
-    request.subjects = {target_subject, parameter_subject};
-    request.hard_pins.emplace(parameter_subject, parameter_b.id);
-    const hypotheses::HypothesisResolver resolver{store};
-    const auto resolution = resolver.resolve(request);
-    ASSERT_TRUE(resolution);
-    const ResolutionReportSpec spec{
-        "RES-02-mvp",
-        "Candidate remains supported through a compatible recipe",
-        "One conclusion can have several sufficient routes, but the selected route must satisfy exact dependency pins.",
-        "The call target is justified through parameter B and the selected closure includes that exact parameter.",
-        "The target cannot silently cite the route through incompatible parameter A.",
-        {{target_subject, target.id}, {parameter_subject, parameter_b.id}},
-        {{parameter_b.id, *parameter_b_support}, {target.id, *target_from_b}},
-        {}};
-    expect_resolution_report(
-        "resolution-recipe-closure.md", store, request, *resolution, spec,
-        {{parameter_a.id, "Parameter A"}, {parameter_b.id, "Pinned parameter B"}, {target.id, "Call target"}},
-        {{*parameter_a_support, "parameter A root"},
-         {*parameter_b_support, "parameter B root"},
-         {*target_from_a, "target from A"},
-         {*target_from_b, "target from B"}});
-}
 
 /// Verifies incompatible hard pins produce a local hole while independent subjects still resolve.
-TEST(HypothesisResolution, ConflictingPinsLeaveAnExplicitHoleAndKeepUnrelatedSelections) {
-    hypotheses::HypothesisStore store;
-    const auto primary_subject = core::SubjectRef{"function:primary"};
-    const auto body_subject = core::SubjectRef{"function:shared-tail"};
-    const auto independent_subject = core::SubjectRef{"function:independent"};
-    const auto shared_body = make_hypothesis("FunctionHypothesis", body_subject.value(), "body-tail-A", "main");
-    const auto pinned_other_body = make_hypothesis("FunctionHypothesis", body_subject.value(), "body-tail-B", "main");
-    const auto primary =
-        make_hypothesis("FunctionHypothesis", primary_subject.value(), "body-primary", "main", {shared_body.id});
-    const auto independent =
-        make_hypothesis("FunctionHypothesis", independent_subject.value(), "body-independent", "main");
-    ASSERT_TRUE(store.add_hypothesis(shared_body));
-    ASSERT_TRUE(store.add_hypothesis(pinned_other_body));
-    ASSERT_TRUE(store.add_hypothesis(primary));
-    ASSERT_TRUE(store.add_hypothesis(independent));
-    const auto shared_body_support = add_root_support(store, shared_body, "body-discovery-A", "shared-body-support");
-    const auto pinned_body_support =
-        add_root_support(store, pinned_other_body, "body-discovery-B", "pinned-body-support");
-    const auto primary_support = add_root_support(store, primary, "primary-discovery", "primary-support");
-    const auto independent_support =
-        add_root_support(store, independent, "independent-discovery", "independent-support");
-    ASSERT_TRUE(shared_body_support);
-    ASSERT_TRUE(pinned_body_support);
-    ASSERT_TRUE(primary_support);
-    ASSERT_TRUE(independent_support);
 
-    hypotheses::ResolutionRequest request;
-    request.scope = core::ScopeRef{"main"};
-    request.subjects = {primary_subject, body_subject, independent_subject};
-    request.hard_pins.emplace(primary_subject, primary.id);
-    request.hard_pins.emplace(body_subject, pinned_other_body.id);
-    const hypotheses::HypothesisResolver resolver{store};
-    const auto resolution = resolver.resolve(request);
-    ASSERT_TRUE(resolution);
-    const ResolutionReportSpec spec{
-        "RES-04-mvp",
-        "Conflicting pins leave a local hole",
-        "An infeasible pinned component must not make unrelated supported project subjects unavailable.",
-        "The primary function remains unresolved while the exact shared-tail pin and independent function are kept.",
-        "The resolver cannot violate either hard pin or select the candidate with an unsupported proof closure.",
-        {{body_subject, pinned_other_body.id}, {independent_subject, independent.id}},
-        {{pinned_other_body.id, *pinned_body_support}, {independent.id, *independent_support}},
-        {primary_subject}};
-    expect_resolution_report("resolution-conflicting-pins.md", store, request, *resolution, spec,
-                             {{shared_body.id, "Required body A"},
-                              {pinned_other_body.id, "Pinned body B"},
-                              {primary.id, "Primary function"},
-                              {independent.id, "Independent function"}},
-                             {{*shared_body_support, "body A root"},
-                              {*pinned_body_support, "body B root"},
-                              {*primary_support, "primary root"},
-                              {*independent_support, "independent root"}});
-}
-
-/// Verifies a supported hypothesis outside the requested scope is reported as unknown rather than selected.
-TEST(HypothesisResolution, ScopedEvidenceDoesNotEscapeItsDeclaredScope) {
-    hypotheses::HypothesisStore store;
-    const auto subject = core::SubjectRef{"function:conditional"};
-    const auto debug_candidate = make_hypothesis("FunctionHypothesis", subject.value(), "debug-body", "debug");
-    auto registered = store.add_hypothesis(debug_candidate);
-    ASSERT_TRUE(registered);
-    auto recipe = store.add_derivation(
-        core::DerivationRecord::create(debug_candidate.id, "debug-discovery", {}, core::ScopeRef{"debug"}));
-    ASSERT_TRUE(recipe);
-    ASSERT_TRUE(store.activate(*recipe, core::SupportActivationId{"debug-discovery-activation"}));
-
-    hypotheses::ResolutionRequest request;
-    request.scope = core::ScopeRef{"main"};
-    request.subjects = {subject};
-    const hypotheses::HypothesisResolver resolver{store};
-    const auto resolution = resolver.resolve(request);
-    ASSERT_TRUE(resolution);
-    const ResolutionReportSpec spec{
-        "RES-08-mvp",
-        "Out-of-scope support stays unknown",
-        "Scope is part of semantic applicability and cannot be erased by successful support in another context.",
-        "The main-scope query selects nothing and reports the debug-only candidate as a hole.",
-        "Debug evidence cannot be promoted into an unconditional or main-scope function interpretation.",
-        {},
-        {},
-        {subject}};
-    expect_resolution_report("resolution-scope-hole.md", store, request, *resolution, spec,
-                             {{debug_candidate.id, "Debug-only body"}}, {{*recipe, "Debug discovery"}});
-}
 
 /// Verifies priority ordering, shared result ownership, and cooperative cancellation.
 TEST(RuntimeInfrastructureTest, WorkerPoolHonorsPriorityAndCancellation) {
@@ -1958,7 +672,7 @@ TEST(RuntimeInfrastructureTest, SymbolEventsPreserveClassificationAcrossReplay) 
     EXPECT_EQ(restored_legacy_import->address->offset, imported.address->offset);
 }
 
-/// Verifies one captured project query keeps model rows and its hypothesis revision fixed across later commits.
+/// Verifies one captured project query keeps model rows and its revision fixed across later commits.
 TEST(RuntimeInfrastructureTest, ProjectQuerySnapshotPinsAllModelReadsToOneRevision) {
     const auto directory = temporary_project_path("project-query-snapshot");
     const core::ProjectId project{"project-query-snapshot-project"};
@@ -1983,7 +697,6 @@ TEST(RuntimeInfrastructureTest, ProjectQuerySnapshotPinsAllModelReadsToOneRevisi
 
     const auto pinned = projection->pinned_snapshot();
     ASSERT_EQ(pinned->current_revision(), first_commit->committed_revision);
-    EXPECT_EQ(pinned->hypothesis_query()->revision(), first_commit->committed_revision);
     ASSERT_EQ(pinned->instructions().size(), 1U);
 
     // The second commit changes the live projection while the captured query must retain its first row set.
@@ -1994,228 +707,17 @@ TEST(RuntimeInfrastructureTest, ProjectQuerySnapshotPinsAllModelReadsToOneRevisi
     later.assembly = "ret";
     later.provenance = "test";
     const auto later_draft = core::events::listing_state_changed(project, later, correlation);
-    const auto later_hypothesis = make_hypothesis("TestHypothesis:v1", "snapshot:later", "later");
-    const auto later_hypothesis_draft = core::events::hypothesis_recorded(project, later_hypothesis, correlation);
-    ASSERT_TRUE(later_hypothesis_draft);
-    const std::array later_drafts{later_draft, *later_hypothesis_draft};
-    const auto later_commit = coordinator.commit(project, later_drafts);
+    const auto later_commit = coordinator.commit(project, std::span{&later_draft, 1U});
     ASSERT_TRUE(later_commit);
 
     EXPECT_EQ(pinned->current_revision(), first_commit->committed_revision);
     EXPECT_EQ(pinned->instructions().size(), 1U);
     EXPECT_FALSE(pinned->instruction_at(later.key.address));
-    EXPECT_FALSE(pinned->hypothesis_query()->hypothesis(later_hypothesis.id));
     EXPECT_EQ(projection->current_revision(), later_commit->committed_revision);
     EXPECT_EQ(projection->instructions().size(), 2U);
-    EXPECT_TRUE(projection->hypothesis_query()->hypothesis(later_hypothesis.id));
     std::error_code error;
     std::filesystem::remove_all(directory, error);
 }
-
-/// Verifies durable hypothesis events publish complete registry batches, withdraw exact support, and replay
-/// identically.
-TEST(HypothesisEventProjection, CommitWithdrawalReplayAndAtomicFailure) {
-    const auto directory = temporary_project_path("hypothesis-event-replay");
-    const core::ProjectId project{"hypothesis-replay-project"};
-    const core::CorrelationId correlation{"hypothesis-replay-correlation"};
-    auto store = event_store::AppendOnlyLog::open(directory / "events.log");
-    ASSERT_TRUE(store);
-    auto projection = std::make_shared<projections::SoftwareModelProjection>(project);
-    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(directory / "projection.sqlite");
-    ASSERT_TRUE(projection_store->open(project));
-    auto bus = std::make_shared<event_bus::EventBus>();
-    auto coordinator = projections::ProjectionCoordinator{*store, projection, projection_store, bus};
-
-    const auto owner = make_hypothesis("FunctionHypothesis:v1", "function:entry:0x140001000", "body:0-0x40");
-    const auto child =
-        make_hypothesis("FunctionCfgHypothesis:v1", "cfg:function:entry:0x140001000", "cfg:v1", "main", {owner.id});
-    const auto owner_recipe = core::DerivationRecord::create(owner.id, "discovery:entry-point", {});
-    const auto child_recipe = core::DerivationRecord::create(child.id, "cfg-export:owner-build-v1", {owner.id});
-    const core::SupportActivationId owner_activation{"discovery-run-1"};
-    const core::SupportActivationId child_activation{"cfg-export-run-1"};
-    const std::map<core::HypothesisId, std::string> hypothesis_labels{{owner.id, "Function"},
-                                                                      {child.id, "Function CFG"}};
-    const std::map<core::DerivationId, std::string> recipe_labels{{owner_recipe.id, "Discovery"},
-                                                                  {child_recipe.id, "CFG export"}};
-    std::string report = "# Event-backed hypothesis replay\n\n";
-    const auto owner_event = core::events::hypothesis_recorded(project, owner, correlation);
-    const auto owner_recipe_event = core::events::derivation_recorded(project, owner_recipe, correlation);
-    const auto owner_activation_event =
-        core::events::support_activated(project, owner_recipe.id, owner_activation, correlation);
-    const auto child_event = core::events::hypothesis_recorded(project, child, correlation);
-    const auto child_recipe_event = core::events::derivation_recorded(project, child_recipe, correlation);
-    const auto child_activation_event =
-        core::events::support_activated(project, child_recipe.id, child_activation, correlation);
-    ASSERT_TRUE(owner_event);
-    ASSERT_TRUE(owner_recipe_event);
-    ASSERT_TRUE(owner_activation_event);
-    ASSERT_TRUE(child_event);
-    ASSERT_TRUE(child_recipe_event);
-    ASSERT_TRUE(child_activation_event);
-    const std::array<core::events::EventDraft, 6> drafts{*owner_event, *owner_recipe_event, *owner_activation_event,
-                                                         *child_event, *child_recipe_event, *child_activation_event};
-    const auto committed = coordinator.commit(project, drafts);
-    ASSERT_TRUE(committed);
-
-    const auto pinned_query = projection->hypothesis_query();
-    ASSERT_EQ(pinned_query->revision(), committed->committed_revision);
-    const auto committed_store = projection->hypothesis_store();
-    report += "## After initial event batch\n\n";
-    report += render_eligibility_report(*committed_store, hypothesis_labels, recipe_labels);
-    {
-        const auto committed_view = committed_store->read_view();
-        ASSERT_TRUE(committed_view.get(owner.id));
-        ASSERT_TRUE(committed_view.get(child.id));
-        const auto committed_eligible_values = committed_view.eligible_hypotheses();
-        const std::set<core::HypothesisId> committed_eligible{committed_eligible_values.begin(),
-                                                              committed_eligible_values.end()};
-        const std::set<core::HypothesisId> expected_eligible{owner.id, child.id};
-        EXPECT_EQ(committed_eligible, expected_eligible);
-        EXPECT_EQ(committed_view.active_activations_of(child_recipe.id),
-                  (std::vector<core::SupportActivationId>{child_activation}));
-    }
-
-    const auto withdrawal = core::events::support_withdrawn(project, child_activation, correlation);
-    ASSERT_TRUE(withdrawal);
-    const auto withdrawn_commit = coordinator.commit(project, std::span{&*withdrawal, 1});
-    ASSERT_TRUE(withdrawn_commit);
-    EXPECT_EQ(pinned_query->active_activations_of(child_recipe.id),
-              (std::vector<core::SupportActivationId>{child_activation}));
-    const auto current_query = projection->hypothesis_query();
-    EXPECT_TRUE(current_query->active_activations_of(child_recipe.id).empty());
-    EXPECT_EQ(current_query->revision(), withdrawn_commit->committed_revision);
-    const auto withdrawn_store = projection->hypothesis_store();
-    report += "\n## After withdrawing the CFG support tag\n\n";
-    report += render_eligibility_report(*withdrawn_store, hypothesis_labels, recipe_labels);
-    {
-        const auto withdrawn_view = withdrawn_store->read_view();
-        EXPECT_EQ(withdrawn_view.eligible_hypotheses(), (std::vector<core::HypothesisId>{owner.id}));
-        EXPECT_TRUE(withdrawn_view.active_activations_of(child_recipe.id).empty());
-    }
-
-    const auto revision_before_rejection = projection->checkpoint();
-    const auto not_published = make_hypothesis("FunctionHypothesis:v1", "function:uncommitted", "body:uncommitted");
-    const auto not_published_event = core::events::hypothesis_recorded(project, not_published, correlation);
-    const auto invalid_activation =
-        core::events::support_activated(project, core::DerivationId{"missing-derivation"},
-                                        core::SupportActivationId{"invalid-activation"}, correlation);
-    ASSERT_TRUE(not_published_event);
-    ASSERT_TRUE(invalid_activation);
-    // Build realistic committed envelopes to exercise projection rollback without corrupting the durable log.
-    const auto make_envelope = [&](const core::events::EventDraft& draft, std::uint64_t sequence,
-                                   std::string event_id) {
-        return core::events::EventEnvelope{core::EventId{std::move(event_id)},
-                                           sequence,
-                                           draft.project,
-                                           draft.aggregate_kind,
-                                           draft.aggregate_id,
-                                           draft.event_type,
-                                           draft.schema_version,
-                                           sequence,
-                                           draft.correlation,
-                                           draft.causation,
-                                           draft.source_service,
-                                           draft.idempotency_key,
-                                           draft.payload.size(),
-                                           core::events::checksum(draft.payload),
-                                           draft.payload};
-    };
-    const std::array malformed_batch{
-        make_envelope(*not_published_event, revision_before_rejection.value + 1U, "unpublished-hypothesis"),
-        make_envelope(*invalid_activation, revision_before_rejection.value + 2U, "invalid-support-activation")};
-    const auto rejected = projection->apply_batch(malformed_batch);
-    ASSERT_FALSE(rejected);
-    EXPECT_EQ(projection->checkpoint(), revision_before_rejection);
-    const auto after_rejection_store = projection->hypothesis_store();
-    report += "\n## After rejecting an invalid two-event batch\n\n";
-    report += render_eligibility_report(*after_rejection_store, hypothesis_labels, recipe_labels);
-    const auto after_rejection_view = after_rejection_store->read_view();
-    EXPECT_FALSE(after_rejection_view.get(not_published.id));
-    EXPECT_EQ(after_rejection_view.eligible_hypotheses(), (std::vector<core::HypothesisId>{owner.id}));
-
-    auto reopened = event_store::AppendOnlyLog::open(directory / "events.log");
-    ASSERT_TRUE(reopened);
-    const auto stream = (*reopened)->read(project, core::Revision{1});
-    ASSERT_TRUE(stream);
-    auto rebuilt = std::make_shared<projections::SoftwareModelProjection>(project);
-    ASSERT_TRUE(rebuilt->rebuild(stream->events));
-    const auto replayed_store = rebuilt->hypothesis_store();
-    report += "\n## After close and replay\n\n";
-    report += render_eligibility_report(*replayed_store, hypothesis_labels, recipe_labels);
-    const auto replayed_view = replayed_store->read_view();
-    EXPECT_EQ(replayed_view.eligible_hypotheses(), (std::vector<core::HypothesisId>{owner.id}));
-    EXPECT_TRUE(replayed_view.get(child.id));
-    EXPECT_EQ(replayed_view.active_activations_of(child_recipe.id), (std::vector<core::SupportActivationId>{}));
-    EXPECT_EQ(rebuilt->checkpoint(), withdrawn_commit->committed_revision);
-    const auto report_write_error = write_hypothesis_report("hypothesis-event-replay.md", report);
-    ASSERT_FALSE(report_write_error.has_value()) << *report_write_error;
-    std::error_code error;
-    std::filesystem::remove_all(directory, error);
-}
-
-/// Verifies a retried append batch replays an older idempotent proposition before newer dependent events.
-TEST(HypothesisEventProjection, AppliesMixedSequenceEventsInGlobalOrder) {
-    const core::ProjectId project{"hypothesis-mixed-sequence-project"};
-    const core::CorrelationId correlation{"hypothesis-mixed-sequence-correlation"};
-    auto projection = std::make_shared<projections::SoftwareModelProjection>(project);
-
-    /// Creates one committed envelope with a chosen sequence to model idempotent replay inside a later batch.
-    /// @param draft Valid event draft whose immutable payload should be retained.
-    /// @param sequence Durable global sequence previously assigned by the event store.
-    /// @param event_id Stable envelope identity that the projection tracks for duplicate delivery.
-    /// @return Envelope suitable for the projection replay API.
-    const auto make_envelope = [&](const core::events::EventDraft& draft, std::uint64_t sequence,
-                                   std::string event_id) {
-        return core::events::EventEnvelope{core::EventId{std::move(event_id)},
-                                           sequence,
-                                           draft.project,
-                                           draft.aggregate_kind,
-                                           draft.aggregate_id,
-                                           draft.event_type,
-                                           draft.schema_version,
-                                           sequence,
-                                           draft.correlation,
-                                           draft.causation,
-                                           draft.source_service,
-                                           draft.idempotency_key,
-                                           draft.payload.size(),
-                                           core::events::checksum(draft.payload),
-                                           draft.payload};
-    };
-
-    const auto project_event = core::events::project_created(project, correlation);
-    ASSERT_TRUE(projection->apply(make_envelope(project_event, 1U, "project-created")));
-
-    const auto proposition = core::HypothesisRecord::create(core::HypothesisIdentity{
-        "DurableFaultHypothesis.v1", core::SubjectRef{"durable:fault:subject"}, "candidate:body-A", {}, {}});
-    const auto interleaved =
-        core::HypothesisRecord::create(core::HypothesisIdentity{"ProjectionInterleavedHypothesis.v1",
-                                                                core::SubjectRef{"projection:sequence:interleaved"},
-                                                                "candidate:interleaved",
-                                                                {},
-                                                                {}});
-    const auto recipe = core::DerivationRecord::create(proposition.id, "test:body-discovery", {});
-    const auto proposition_event = core::events::hypothesis_recorded(project, proposition, correlation);
-    const auto interleaved_event = core::events::hypothesis_recorded(project, interleaved, correlation);
-    const auto recipe_event = core::events::derivation_recorded(project, recipe, correlation);
-    ASSERT_TRUE(proposition_event) << (proposition_event ? "" : proposition_event.error().message);
-    ASSERT_TRUE(interleaved_event) << (interleaved_event ? "" : interleaved_event.error().message);
-    ASSERT_TRUE(recipe_event) << (recipe_event ? "" : recipe_event.error().message);
-
-    // A retried append can return the sequence-2 proposition after a fresh sequence-3 event in draft order.
-    const std::array out_of_order_batch{make_envelope(*interleaved_event, 3U, "event-3"),
-                                        make_envelope(*proposition_event, 2U, "event-2"),
-                                        make_envelope(*recipe_event, 4U, "event-4")};
-    const auto applied = projection->apply_batch(out_of_order_batch);
-    ASSERT_TRUE(applied) << applied.error().message;
-    EXPECT_EQ(projection->checkpoint(), (core::Revision{4U}));
-
-    const auto query = projection->hypothesis_query();
-    EXPECT_TRUE(query->hypothesis(proposition.id));
-    EXPECT_TRUE(query->hypothesis(interleaved.id));
-    EXPECT_EQ(query->derivation(recipe.id), std::optional<core::DerivationRecord>{recipe});
-}
-
 
 /// Verifies prepared statements check parameter binding, report execution errors, and finalize on every path.
 TEST(RuntimeInfrastructureTest, SqliteStatementChecksBindingSteppingAndFinalization) {
@@ -2416,7 +918,7 @@ TEST(RuntimeInfrastructureTest, EventLogTreatsCommitBatchAsOneRecoveryFrame) {
     report += "- **PASS**: after recovery, reusing the baseline idempotency key with different content returns a "
               "conflict and leaves revision 1 unchanged.\n";
 
-    const auto report_write_error = write_hypothesis_report("event-log-prefix-matrix.md", report);
+    const auto report_write_error = write_runtime_test_report("event-log-prefix-matrix.md", report);
     ASSERT_FALSE(report_write_error) << report_write_error.value_or("");
     std::error_code cleanup_error;
     std::filesystem::remove_all(directory, cleanup_error);
@@ -2549,7 +1051,7 @@ TEST(RuntimeInfrastructureTest, EventLogWriteFaultsRollbackAndRetryTheSameBatch)
               "retry returns the same IDs without growing the log.\n";
     report += "- **PASS**: reopening each log yields the same three-event history as the successful retry outcome.\n";
 
-    const auto report_write_error = write_hypothesis_report("append-fault-retry-matrix.md", report);
+    const auto report_write_error = write_runtime_test_report("append-fault-retry-matrix.md", report);
     ASSERT_FALSE(report_write_error) << report_write_error.value_or("");
 }
 
@@ -2709,7 +1211,7 @@ TEST(RuntimeInfrastructureTest, EventLogProcessCrashRecoversTornBatchAndRetriesT
     report += "- **LIMIT**: process termination leaves the OS cache available; this is not a power-loss or physical "
               "storage durability guarantee.\n";
 
-    const auto report_write_error = write_hypothesis_report("event-log-process-crash.md", report);
+    const auto report_write_error = write_runtime_test_report("event-log-process-crash.md", report);
     ASSERT_FALSE(report_write_error) << report_write_error.value_or("");
 
     std::error_code cleanup_error;
@@ -2808,7 +1310,7 @@ TEST(RuntimeInfrastructureTest, EventLogPostFlushAcknowledgementLossPreservesThe
     report += "- **LIMIT**: stream flush and process reopen do not simulate device power loss or prove filesystem "
               "durability barriers.\n";
 
-    const auto report_write_error = write_hypothesis_report("append-postflush-ack-retry.md", report);
+    const auto report_write_error = write_runtime_test_report("append-postflush-ack-retry.md", report);
     ASSERT_FALSE(report_write_error) << report_write_error.value_or("");
 
     std::error_code cleanup_error;
@@ -2981,7 +1483,7 @@ TEST(RuntimeInfrastructureTest, EventLogRetainedBlobWriteFaultsLeaveNoCommittedR
         };
         auto store = event_store::AppendOnlyLog::open(log_path, std::move(options));
         ASSERT_TRUE(store);
-        const core::events::EventDraft large{project,     "hypothesis", "payload", "RetainedPayloadPublished", 1,
+        const core::events::EventDraft large{project,     "runtime_test", "payload", "RetainedPayloadPublished", 1,
                                              correlation, std::nullopt, "test",    "retained-payload-command", payload};
         auto conflicting_retry = baseline;
         conflicting_retry.payload = "changed content under the original idempotency key";
@@ -3020,7 +1522,7 @@ TEST(RuntimeInfrastructureTest, EventLogRetainedBlobWriteFaultsLeaveNoCommittedR
         ASSERT_TRUE(retry->batch.events.front().payload_reference);
         EXPECT_EQ(retry->batch.events.front().payload_length, payload.size());
         EXPECT_EQ(retry->batch.events.front().payload_reference->byte_length, payload.size());
-        EXPECT_EQ(retry->batch.events.front().payload_reference->sha256, core::hypothesis_digest_hex(payload));
+        EXPECT_EQ(retry->batch.events.front().payload_reference->sha256, core::sha256_digest_hex(payload));
         EXPECT_EQ(retry->batch.events.front().payload, payload);
         EXPECT_EQ(retry->committed_revision.value, 2U);
         EXPECT_EQ(retry->batch.events.front().event_id.value(), "event-2");
@@ -3084,7 +1586,7 @@ TEST(RuntimeInfrastructureTest, EventLogRetainedBlobWriteFaultsLeaveNoCommittedR
     report +=
         "- **LIMIT**: stream flush and atomic rename are process-crash boundaries; device power-loss durability is "
         "not proven by this test.\n";
-    const auto report_write_error = write_hypothesis_report("retained-blob-fault-matrix.md", report);
+    const auto report_write_error = write_runtime_test_report("retained-blob-fault-matrix.md", report);
     ASSERT_FALSE(report_write_error) << report_write_error.value_or("");
 }
 
@@ -3098,7 +1600,7 @@ TEST(RuntimeInfrastructureTest, EventLogCommittedRetainedPayloadRequiresIntegrit
         const auto log_path = directory / "events.log";
         const core::ProjectId project{"retained-blob-integrity-project"};
         const core::events::EventDraft large{project,
-                                             "hypothesis",
+                                             "runtime_test",
                                              "payload",
                                              "RetainedPayloadPublished",
                                              1,
@@ -3180,7 +1682,7 @@ TEST(RuntimeInfrastructureTest, EventLogCommittedRetainedPayloadRequiresIntegrit
     report += "- **PASS**: complete event frames remain byte-for-byte intact on both integrity failures.\n";
     report +=
         "- **LIMIT**: the diagnostic identifies the broken committed closure category, not a physical device fault.\n";
-    const auto report_write_error = write_hypothesis_report("retained-blob-integrity.md", report);
+    const auto report_write_error = write_runtime_test_report("retained-blob-integrity.md", report);
     ASSERT_FALSE(report_write_error) << report_write_error.value_or("");
 }
 
@@ -3332,7 +1834,7 @@ TEST(RuntimeInfrastructureTest, RetainedBlobProcessCrashPreservesEventHistoryAnd
               "4,096 payload bytes.\n";
     report += "- **LIMIT**: unreferenced temporary and digest files are not garbage-collected yet; stream flush and "
               "rename do not prove device power-loss durability.\n";
-    const auto report_write_error = write_hypothesis_report("retained-blob-process-crash.md", report);
+    const auto report_write_error = write_runtime_test_report("retained-blob-process-crash.md", report);
     ASSERT_FALSE(report_write_error) << report_write_error.value_or("");
 
     std::error_code cleanup_error;
@@ -3474,12 +1976,6 @@ public:
         return descriptor_;
     }
 
-    /// Replaces the live descriptor after registration to verify scheduling uses its captured declaration.
-    /// @param descriptor Mutated metadata that must not change the registered producer ownership contract.
-    void replace_descriptor_for_test(core::contracts::AnalyzerDescriptor descriptor) {
-        descriptor_ = std::move(descriptor);
-    }
-
     /// Returns the configured result through a ready shared task, optionally cancelling its parent first.
     /// @param snapshot Pinned project view supplied to the analyzer; its revision is already captured in the result.
     /// @param event_batch Trigger batch supplied by the scheduler; this fixture does not inspect its payloads.
@@ -3526,42 +2022,26 @@ private:
 /// @param stable_key Stable fixture partition identity used for deterministic fingerprinting.
 /// @return A single-partition read set with a repeatable content digest.
 [[nodiscard]] core::contracts::AnalyzerReadSet make_scheduler_test_read_set(std::string stable_key) {
-    const auto content_fingerprint = core::hypothesis_digest_hex("scheduler-test-partition.v1:" + stable_key);
+    const auto content_fingerprint = core::sha256_digest_hex("scheduler-test-partition.v1:" + stable_key);
     core::contracts::AnalyzerReadSet read_set;
     read_set.partitions.push_back(core::contracts::AnalyzerPartitionRead{
-        core::contracts::AnalyzerPartitionKind::hypothesis_subject, std::move(stable_key), content_fingerprint, true});
+        core::contracts::AnalyzerPartitionKind::project_model, std::move(stable_key), content_fingerprint, true});
     return read_set;
 }
 
-/// Binds one scheduler fixture result to its deterministic typed input partition.
-/// @param result Analyzer result whose read-set contract is being populated.
-/// @param stable_key Stable fixture partition identity used for deterministic fingerprinting.
-/// @return Canonical aggregate fingerprint, or the validation diagnostic for an invalid test partition.
-[[nodiscard]] core::Result<std::string> bind_scheduler_test_read_set(core::contracts::AnalyzerResult& result,
-                                                                     std::string stable_key) {
-    result.input_read_set = make_scheduler_test_read_set(std::move(stable_key));
-    return core::contracts::analyzer_read_set_fingerprint(result.input_read_set);
-}
-
-/// Runs one incomplete analyzer result and checks that its commands and completed-set proposal are discarded.
+/// Runs one incomplete analyzer result and checks that its ordinary commands are discarded.
 /// @param status Partial or budget-incomplete state to exercise at the scheduler boundary.
 /// @param suffix Unique stable suffix used to identify this independent test execution.
 void expect_incomplete_analyzer_output_discarded(core::contracts::AnalyzerCompletionStatus status, std::string suffix) {
     const core::Revision revision{7U};
     const auto stable_id = "test.scheduler.incomplete." + suffix;
     core::contracts::AnalyzerResult analyzer_result{revision};
-    const auto read_set_fingerprint = bind_scheduler_test_read_set(analyzer_result, "incomplete:" + suffix);
-    ASSERT_TRUE(read_set_fingerprint);
     analyzer_result.completion_status = status;
     analyzer_result.commands.push_back(
         core::contracts::MutationCommand{"test.changed", "test.aggregate", suffix, "test.scheduler", "{}"});
-    analyzer_result.hypothesis_events.emplace_back(core::events::HypothesisProducerPublicationSet{
-        stable_id, "rule.v1", core::ScopeRef{"resource:scheduler-test"}, *read_set_fingerprint, {}});
     core::contracts::AnalyzerDescriptor descriptor;
     descriptor.stable_id = stable_id;
     descriptor.scope = core::contracts::AnalysisScope::project;
-    descriptor.producer_namespace = stable_id;
-    descriptor.producer_version = "rule.v1";
     auto registry = std::make_shared<analysis::AnalyzerRegistry>();
     ASSERT_TRUE(registry->register_analyzer(
         std::make_shared<FixedResultAnalyzer>(std::move(descriptor), std::move(analyzer_result))));
@@ -3578,14 +2058,13 @@ void expect_incomplete_analyzer_output_discarded(core::contracts::AnalyzerComple
     ASSERT_TRUE(report) << (report ? "" : report.error().message);
     ASSERT_EQ(report->executed_analyzers.size(), 1U);
     EXPECT_TRUE(report->commands.empty());
-    EXPECT_TRUE(report->hypothesis_events.empty());
     ASSERT_EQ(report->diagnostics.size(), 1U);
     EXPECT_EQ(report->diagnostics.front().code, core::DiagnosticCode::resource_unavailable);
     workers->shutdown();
 }
 
-/// Verifies partial and budget-incomplete runs cannot replace a producer's last completed output.
-TEST(RuntimeInfrastructureTest, AnalysisSchedulerDiscardsIncompleteProducerOutputs) {
+/// Verifies partial and budget-incomplete runs cannot publish incomplete analyzer results.
+TEST(RuntimeInfrastructureTest, AnalysisSchedulerDiscardsIncompleteResults) {
     expect_incomplete_analyzer_output_discarded(core::contracts::AnalyzerCompletionStatus::partial, "partial");
     expect_incomplete_analyzer_output_discarded(core::contracts::AnalyzerCompletionStatus::budget_incomplete, "budget");
 }
@@ -3604,127 +2083,16 @@ TEST(RuntimeInfrastructureTest, AnalyzerReadSetFingerprintIsCanonicalAndComplete
     ASSERT_TRUE(reversed_fingerprint);
     EXPECT_EQ(*forward_fingerprint, *reversed_fingerprint);
 
-    reversed.partitions.front().content_fingerprint = core::hypothesis_digest_hex("changed-partition-content");
+    reversed.partitions.front().content_fingerprint = core::sha256_digest_hex("changed-partition-content");
     const auto changed_fingerprint = core::contracts::analyzer_read_set_fingerprint(reversed);
     ASSERT_TRUE(changed_fingerprint);
     EXPECT_NE(*changed_fingerprint, *forward_fingerprint);
-
-    core::contracts::AnalyzerReadSet exact_hypothesis_reads;
-    exact_hypothesis_reads.hypotheses = {core::HypothesisId{"hypothesis:second"},
-                                         core::HypothesisId{"hypothesis:first"}};
-    const auto exact_reads_fingerprint = core::contracts::analyzer_read_set_fingerprint(exact_hypothesis_reads);
-    ASSERT_TRUE(exact_reads_fingerprint);
-    std::ranges::reverse(exact_hypothesis_reads.hypotheses);
-    const auto reordered_exact_reads_fingerprint =
-        core::contracts::analyzer_read_set_fingerprint(exact_hypothesis_reads);
-    ASSERT_TRUE(reordered_exact_reads_fingerprint);
-    EXPECT_EQ(*exact_reads_fingerprint, *reordered_exact_reads_fingerprint);
-    exact_hypothesis_reads.hypotheses.push_back(exact_hypothesis_reads.hypotheses.front());
-    EXPECT_FALSE(core::contracts::analyzer_read_set_fingerprint(exact_hypothesis_reads));
 
     forward.partitions.push_back(first.partitions.front());
     EXPECT_FALSE(core::contracts::analyzer_read_set_fingerprint(forward));
     forward.partitions.pop_back();
     forward.partitions.front().complete = false;
     EXPECT_FALSE(core::contracts::analyzer_read_set_fingerprint(forward));
-}
-
-/// Verifies subject partitions become stale when a proposition is added or its grounded support changes.
-TEST(RuntimeInfrastructureTest, AnalyzerSubjectPartitionCurrentnessTracksMembershipAndEligibility) {
-    auto projection = std::make_shared<projections::SoftwareModelProjection>(core::ProjectId{"read-set-currentness"});
-    const core::SubjectRef subject{"read-set:subject"};
-    core::contracts::AnalyzerPartitionRead partition{core::contracts::AnalyzerPartitionKind::hypothesis_subject,
-                                                     subject.value(), "placeholder", true};
-    const auto empty_query = projection->hypothesis_query();
-    const auto empty_token = analysis::current_analyzer_partition_fingerprint(partition, *empty_query);
-    ASSERT_TRUE(empty_token) << (empty_token ? "" : empty_token.error().message);
-    partition.content_fingerprint = *empty_token;
-    core::contracts::AnalyzerReadSet read_set;
-    read_set.partitions.push_back(partition);
-    EXPECT_TRUE(analysis::validate_analyzer_read_set_currentness(read_set, *empty_query));
-
-    const auto first = make_hypothesis("ReadSetCandidate.v1", subject.value(), "candidate:first");
-    const auto first_only_events = std::array{core::events::HypothesisEvent{first}};
-    const auto first_only_query = projection->preview_hypothesis_events(first_only_events);
-    ASSERT_TRUE(first_only_query) << (first_only_query ? "" : first_only_query.error().message);
-    EXPECT_FALSE(analysis::validate_analyzer_read_set_currentness(read_set, **first_only_query));
-
-    const auto with_first_token = analysis::current_analyzer_partition_fingerprint(partition, **first_only_query);
-    ASSERT_TRUE(with_first_token) << (with_first_token ? "" : with_first_token.error().message);
-    read_set.partitions.front().content_fingerprint = *with_first_token;
-    read_set.hypotheses = {first.id};
-    EXPECT_TRUE(analysis::validate_analyzer_read_set_currentness(read_set, **first_only_query));
-
-    // Exact identities are stricter than a subject scan: a removed direct read must stale the whole result.
-    read_set.hypotheses = {core::HypothesisId{"hypothesis:missing"}};
-    const auto stale_exact_identity = analysis::validate_analyzer_read_set_currentness(read_set, **first_only_query);
-    ASSERT_FALSE(stale_exact_identity);
-    EXPECT_EQ(stale_exact_identity.error().code, core::DiagnosticCode::conflict);
-    read_set.hypotheses = {first.id};
-
-    const auto second = make_hypothesis("ReadSetCandidate.v1", subject.value(), "candidate:second");
-    const auto two_candidate_events =
-        std::array{core::events::HypothesisEvent{first}, core::events::HypothesisEvent{second}};
-    const auto two_candidate_query = projection->preview_hypothesis_events(two_candidate_events);
-    ASSERT_TRUE(two_candidate_query) << (two_candidate_query ? "" : two_candidate_query.error().message);
-    const auto stale_membership = analysis::validate_analyzer_read_set_currentness(read_set, **two_candidate_query);
-    ASSERT_FALSE(stale_membership);
-    EXPECT_EQ(stale_membership.error().code, core::DiagnosticCode::conflict);
-
-    const auto recipe = core::DerivationRecord::create(first.id, "read-set:test-root", {});
-    const auto supported_events =
-        std::array{core::events::HypothesisEvent{first}, core::events::HypothesisEvent{recipe},
-                   core::events::HypothesisEvent{core::events::HypothesisSupportActivation{
-                       recipe.id, core::SupportActivationId{"read-set:test-support"}}}};
-    const auto supported_query = projection->preview_hypothesis_events(supported_events);
-    ASSERT_TRUE(supported_query) << (supported_query ? "" : supported_query.error().message);
-    const auto stale_eligibility = analysis::validate_analyzer_read_set_currentness(read_set, **supported_query);
-    ASSERT_FALSE(stale_eligibility);
-    EXPECT_EQ(stale_eligibility.error().code, core::DiagnosticCode::conflict);
-}
-
-/// Verifies a function-candidate partition changes when another body interpretation appears at the same entry.
-TEST(RuntimeInfrastructureTest, FunctionCandidatePartitionCurrentnessTracksCandidateMembership) {
-    auto projection = std::make_shared<projections::SoftwareModelProjection>(core::ProjectId{"body-read-currentness"});
-    const core::Address entry{core::AddressSpaceId{"ram"}, 0x4400U};
-    const auto subject = core::function_body_subject("body-read-currentness", entry);
-    const core::ScopeRef scope{"resource:body-read-currentness"};
-    // Builds one valid body interpretation so the test varies only candidate-set membership.
-    const auto make_body_record = [&](std::uint64_t end_exclusive,
-                                      std::vector<std::uint8_t> bytes) -> core::Result<core::HypothesisRecord> {
-        const core::FunctionBodyHypothesisPayload payload{
-            entry, {{entry.offset, end_exclusive}}, {entry.offset}, {{entry.offset, std::move(bytes)}}};
-        const auto encoded = core::encode_function_body_hypothesis_payload(payload);
-        if (!encoded)
-            return core::Result<core::HypothesisRecord>{std::unexpected(encoded.error())};
-        return core::HypothesisRecord::create(
-            core::HypothesisIdentity{"FunctionBodyHypothesis.v1", subject, *encoded, scope, {}});
-    };
-    const auto first = make_body_record(entry.offset + 1U, {0x90U});
-    ASSERT_TRUE(first) << (first ? "" : first.error().message);
-    const auto first_events = std::array{core::events::HypothesisEvent{*first}};
-    const auto first_query = projection->preview_hypothesis_events(first_events);
-    ASSERT_TRUE(first_query) << (first_query ? "" : first_query.error().message);
-
-    core::contracts::AnalyzerPartitionRead partition{core::contracts::AnalyzerPartitionKind::function_candidate_set,
-                                                     subject.value(), "placeholder", true};
-    const auto first_token = analysis::current_analyzer_partition_fingerprint(partition, **first_query);
-    ASSERT_TRUE(first_token) << (first_token ? "" : first_token.error().message);
-    partition.content_fingerprint = *first_token;
-    core::contracts::AnalyzerReadSet read_set;
-    read_set.partitions.push_back(partition);
-    EXPECT_TRUE(analysis::validate_analyzer_read_set_currentness(read_set, **first_query));
-
-    const auto second = make_body_record(entry.offset + 2U, {0x90U, 0xc3U});
-    ASSERT_TRUE(second) << (second ? "" : second.error().message);
-    const auto two_body_events =
-        std::array{core::events::HypothesisEvent{*first}, core::events::HypothesisEvent{*second}};
-    const auto two_body_query = projection->preview_hypothesis_events(two_body_events);
-    ASSERT_TRUE(two_body_query) << (two_body_query ? "" : two_body_query.error().message);
-
-    const auto stale = analysis::validate_analyzer_read_set_currentness(read_set, **two_body_query);
-    ASSERT_FALSE(stale);
-    EXPECT_EQ(stale.error().code, core::DiagnosticCode::conflict);
 }
 
 /// Verifies exact function rows detect absence and content changes without staling after unrelated model commits.
@@ -3779,10 +2147,8 @@ TEST(RuntimeInfrastructureTest, ProjectModelFunctionPartitionTracksExactRowAndIg
     EXPECT_TRUE(analysis::validate_analyzer_read_set_currentness(read_set, *unrelated_view));
     // Pinned snapshots retain the original absence even after the live projection gains the row.
     EXPECT_TRUE(analysis::validate_analyzer_read_set_currentness(
-        core::contracts::AnalyzerReadSet{
-            {},
-            {core::contracts::AnalyzerPartitionRead{core::contracts::AnalyzerPartitionKind::project_model,
-                                                    *encoded_scope, *absent_token, true}}},
+        core::contracts::AnalyzerReadSet{{core::contracts::AnalyzerPartitionRead{
+            core::contracts::AnalyzerPartitionKind::project_model, *encoded_scope, *absent_token, true}}},
         *empty_view));
 
     function.name = "FUN_5100_renamed";
@@ -3925,7 +2291,7 @@ TEST(RuntimeInfrastructureTest, ProjectModelInstructionRangeTracksMembershipCont
     const auto empty_view = projection->pinned_snapshot();
     const auto absent_token = analysis::current_analyzer_partition_fingerprint(partition, *empty_view);
     ASSERT_TRUE(absent_token) << (absent_token ? "" : absent_token.error().message);
-    core::contracts::AnalyzerReadSet read_set{{}, {partition}};
+    core::contracts::AnalyzerReadSet read_set{{partition}};
     read_set.partitions.front().content_fingerprint = *absent_token;
     EXPECT_TRUE(analysis::validate_analyzer_read_set_currentness(read_set, *empty_view));
 
@@ -3956,7 +2322,7 @@ TEST(RuntimeInfrastructureTest, ProjectModelInstructionRangeTracksMembershipCont
         "range-unrelated-instruction")));
     EXPECT_TRUE(analysis::validate_analyzer_read_set_currentness(read_set, *projection->pinned_snapshot()));
     const core::contracts::AnalyzerReadSet empty_range_read{
-        {}, {{empty_partition.kind, *empty_scope_key, *empty_scope_token, true}}};
+        {{empty_partition.kind, *empty_scope_key, *empty_scope_token, true}}};
     EXPECT_TRUE(analysis::validate_analyzer_read_set_currentness(empty_range_read, *projection->pinned_snapshot()));
 
     core::Instruction target = unrelated;
@@ -3986,7 +2352,7 @@ TEST(RuntimeInfrastructureTest, ProjectModelInstructionRangeTracksMembershipCont
         analysis::validate_analyzer_read_set_currentness(read_set, *projection->pinned_snapshot());
     ASSERT_FALSE(stale_content);
     EXPECT_EQ(stale_content.error().code, core::DiagnosticCode::conflict);
-    const core::contracts::AnalyzerReadSet original_read{{}, {{partition.kind, *encoded_scope, *absent_token, true}}};
+    const core::contracts::AnalyzerReadSet original_read{{{partition.kind, *encoded_scope, *absent_token, true}}};
     EXPECT_TRUE(analysis::validate_analyzer_read_set_currentness(original_read, *empty_view));
 }
 
@@ -4098,7 +2464,7 @@ TEST(RuntimeInfrastructureTest, ProjectModelReferencesFromCurrentnessIsAddressSc
     const auto initial_view = projection->pinned_snapshot();
     const auto empty_token = analysis::current_analyzer_partition_fingerprint(partition, *initial_view);
     ASSERT_TRUE(empty_token) << (empty_token ? "" : empty_token.error().message);
-    const core::contracts::AnalyzerReadSet read_set{{}, {{partition.kind, partition.stable_key, *empty_token, true}}};
+    const core::contracts::AnalyzerReadSet read_set{{{partition.kind, partition.stable_key, *empty_token, true}}};
     EXPECT_TRUE(analysis::validate_analyzer_read_set_currentness(read_set, *initial_view));
     const auto empty_page = initial_view->project_model_partition_page(scope, 0U, 64U);
     ASSERT_TRUE(empty_page) << (empty_page ? "" : empty_page.error().message);
@@ -4304,7 +2670,7 @@ TEST(RuntimeInfrastructureTest, ProjectModelEnumerationTracksMembershipAndScoped
     // This helper validates a single collection so one stale family cannot hide another family's result.
     const auto is_current = [&](core::contracts::ProjectModelEnumerationKind kind,
                                 const core::contracts::IProjectQuery& query) {
-        core::contracts::AnalyzerReadSet read_set{{}, {reads.at(kind)}};
+        core::contracts::AnalyzerReadSet read_set{{reads.at(kind)}};
         return analysis::validate_analyzer_read_set_currentness(read_set, query).has_value();
     };
     core::FunctionSnapshot function;
@@ -4486,30 +2852,11 @@ TEST(RuntimeInfrastructureTest, ProjectModelEnumerationRejectsOverBudgetCollecti
 
 
 /// Verifies a call-target candidate set is identified by both the shared callsite subject and one exact scope.
-TEST(RuntimeInfrastructureTest, CallTargetPartitionKeysRoundTripExactSubjectAndScope) {
-    const core::contracts::CallTargetQueryPartition partition{
-        core::SubjectRef{"call-target.v1:subject:with:separators"}, core::ScopeRef{"resource:module:caller"}};
-    const auto encoded = core::contracts::encode_call_target_query_partition_key(partition);
-    ASSERT_TRUE(encoded) << (encoded ? "" : encoded.error().message);
-    const auto decoded = core::contracts::decode_call_target_query_partition_key(*encoded);
-    ASSERT_TRUE(decoded) << (decoded ? "" : decoded.error().message);
-    EXPECT_EQ(decoded->subject, partition.subject);
-    EXPECT_EQ(decoded->scope, partition.scope);
-
-    const auto other_scope = core::contracts::encode_call_target_query_partition_key(
-        core::contracts::CallTargetQueryPartition{partition.subject, core::ScopeRef{"resource:another-module"}});
-    ASSERT_TRUE(other_scope) << (other_scope ? "" : other_scope.error().message);
-    EXPECT_NE(*other_scope, *encoded);
-    EXPECT_FALSE(core::contracts::encode_call_target_query_partition_key(
-        core::contracts::CallTargetQueryPartition{partition.subject, {}}));
-    EXPECT_FALSE(core::contracts::decode_call_target_query_partition_key(*encoded + "trailing"));
-    EXPECT_FALSE(core::contracts::decode_call_target_query_partition_key("call-target-query-partition.v1"));
-}
 
 /// Verifies unsupported provider-backed partitions fail closed instead of being assumed current.
 TEST(RuntimeInfrastructureTest, AnalyzerReadSetCurrentnessRejectsUnsupportedPartitionFamily) {
     auto projection = std::make_shared<projections::SoftwareModelProjection>(core::ProjectId{"read-set-unsupported"});
-    const auto query = projection->hypothesis_query();
+    const auto query = projection->pinned_snapshot();
     core::contracts::AnalyzerReadSet read_set;
     read_set.partitions.push_back(core::contracts::AnalyzerPartitionRead{
         core::contracts::AnalyzerPartitionKind::artifact_content, "resource:binary", "opaque-token", true});
@@ -4543,214 +2890,7 @@ TEST(RuntimeInfrastructureTest, AnalysisSchedulerRejectsOutputWithoutTypedReadSe
     const auto report = scheduler.run(snapshot, core::events::EventBatch{}, std::move(context));
     ASSERT_FALSE(report);
     EXPECT_EQ(report.error().code, core::DiagnosticCode::invalid_argument);
-    EXPECT_EQ(report.error().message, "Analyzer output must declare at least one exact input or partition read");
-    workers->shutdown();
-}
-
-/// Verifies typed producer-set proposals pass through the scheduler report unchanged for the pinned revision.
-TEST(RuntimeInfrastructureTest, AnalysisSchedulerCarriesTypedHypothesisPublication) {
-    const core::Revision revision{7U};
-    core::contracts::AnalyzerResult analyzer_result{revision};
-    const auto read_set_fingerprint = bind_scheduler_test_read_set(analyzer_result, "publication:one");
-    ASSERT_TRUE(read_set_fingerprint);
-    analyzer_result.hypothesis_events.emplace_back(core::events::HypothesisProducerPublicationSet{
-        "test.scheduler.producer", "rule.v1", core::ScopeRef{"resource:scheduler-test"}, *read_set_fingerprint, {}});
-    core::contracts::AnalyzerDescriptor descriptor;
-    descriptor.stable_id = "test.scheduler.publication";
-    descriptor.scope = core::contracts::AnalysisScope::project;
-    descriptor.producer_namespace = "test.scheduler.producer";
-    descriptor.producer_version = "rule.v1";
-    auto analyzer = std::make_shared<FixedResultAnalyzer>(std::move(descriptor), std::move(analyzer_result));
-    auto registry = std::make_shared<analysis::AnalyzerRegistry>();
-    ASSERT_TRUE(registry->register_analyzer(analyzer));
-    auto workers = std::make_shared<workers::WorkerPool>(workers::WorkerPoolConfig{1U, 1U});
-    analysis::AnalysisScheduler scheduler{registry, workers};
-    core::contracts::AnalysisSnapshot snapshot;
-    snapshot.project = core::ProjectId{"scheduler-publication-project"};
-    snapshot.revision = revision;
-    auto operation = std::make_shared<core::contracts::OperationControl>();
-    core::contracts::OperationContext context{snapshot.project, revision, operation->cancellation(), operation,
-                                              core::OperationId{"scheduler-publication-operation"}};
-
-    const auto report = scheduler.run(snapshot, core::events::EventBatch{}, std::move(context));
-    ASSERT_TRUE(report) << (report ? "" : report.error().message);
-    ASSERT_EQ(report->hypothesis_events.size(), 1U);
-    ASSERT_EQ(report->output_read_sets.size(), 1U);
-    EXPECT_EQ(report->output_read_sets.front().analyzer_id, "test.scheduler.publication");
-    ASSERT_EQ(report->output_read_sets.front().read_set.partitions.size(), 1U);
-    EXPECT_EQ(report->output_read_sets.front().read_set.partitions.front().stable_key, "publication:one");
-    const auto* publication =
-        std::get_if<core::events::HypothesisProducerPublicationSet>(&report->hypothesis_events.front());
-    ASSERT_NE(publication, nullptr);
-    EXPECT_EQ(publication->producer_id, "test.scheduler.producer");
-    EXPECT_EQ(publication->read_set_fingerprint, *read_set_fingerprint);
-    workers->shutdown();
-}
-
-/// Verifies a post-registration descriptor mutation cannot redirect a completed set to another producer namespace.
-TEST(RuntimeInfrastructureTest, AnalysisSchedulerUsesRegisteredProducerDescriptorSnapshot) {
-    const core::Revision revision{7U};
-    core::contracts::AnalyzerResult analyzer_result{revision};
-    const auto read_set_fingerprint = bind_scheduler_test_read_set(analyzer_result, "captured:one");
-    ASSERT_TRUE(read_set_fingerprint);
-    analyzer_result.hypothesis_events.emplace_back(core::events::HypothesisProducerPublicationSet{
-        "test.scheduler.captured", "rule.v1", core::ScopeRef{"resource:scheduler-test"}, *read_set_fingerprint, {}});
-    core::contracts::AnalyzerDescriptor registered_descriptor;
-    registered_descriptor.stable_id = "test.scheduler.captured";
-    registered_descriptor.scope = core::contracts::AnalysisScope::project;
-    registered_descriptor.producer_namespace = "test.scheduler.captured";
-    registered_descriptor.producer_version = "rule.v1";
-    auto analyzer = std::make_shared<FixedResultAnalyzer>(std::move(registered_descriptor), std::move(analyzer_result));
-    auto registry = std::make_shared<analysis::AnalyzerRegistry>();
-    ASSERT_TRUE(registry->register_analyzer(analyzer));
-    core::contracts::AnalyzerDescriptor mutated_descriptor;
-    mutated_descriptor.stable_id = "test.scheduler.captured";
-    mutated_descriptor.scope = core::contracts::AnalysisScope::project;
-    mutated_descriptor.producer_namespace = "test.scheduler.stolen";
-    mutated_descriptor.producer_version = "rule.v2";
-    analyzer->replace_descriptor_for_test(std::move(mutated_descriptor));
-    auto workers = std::make_shared<workers::WorkerPool>(workers::WorkerPoolConfig{1U, 1U});
-    analysis::AnalysisScheduler scheduler{registry, workers};
-    core::contracts::AnalysisSnapshot snapshot;
-    snapshot.project = core::ProjectId{"scheduler-captured-producer-project"};
-    snapshot.revision = revision;
-    auto operation = std::make_shared<core::contracts::OperationControl>();
-    core::contracts::OperationContext context{snapshot.project, revision, operation->cancellation(), operation,
-                                              core::OperationId{"scheduler-captured-producer-operation"}};
-
-    const auto report = scheduler.run(snapshot, core::events::EventBatch{}, std::move(context));
-    ASSERT_TRUE(report) << (report ? "" : report.error().message);
-    ASSERT_EQ(report->hypothesis_events.size(), 1U);
-    workers->shutdown();
-}
-
-/// Verifies a producer set cannot replace another analyzer namespace's output through the scheduler.
-TEST(RuntimeInfrastructureTest, AnalysisSchedulerRejectsForeignProducerPublication) {
-    const core::Revision revision{7U};
-    core::contracts::AnalyzerResult analyzer_result{revision};
-    const auto read_set_fingerprint = bind_scheduler_test_read_set(analyzer_result, "foreign:one");
-    ASSERT_TRUE(read_set_fingerprint);
-    analyzer_result.hypothesis_events.emplace_back(core::events::HypothesisProducerPublicationSet{
-        "test.scheduler.foreign", "rule.v1", core::ScopeRef{"resource:scheduler-test"}, *read_set_fingerprint, {}});
-    core::contracts::AnalyzerDescriptor descriptor;
-    descriptor.stable_id = "test.scheduler.owner";
-    descriptor.scope = core::contracts::AnalysisScope::project;
-    descriptor.producer_namespace = "test.scheduler.owner";
-    descriptor.producer_version = "rule.v1";
-    auto registry = std::make_shared<analysis::AnalyzerRegistry>();
-    ASSERT_TRUE(registry->register_analyzer(
-        std::make_shared<FixedResultAnalyzer>(std::move(descriptor), std::move(analyzer_result))));
-    auto workers = std::make_shared<workers::WorkerPool>(workers::WorkerPoolConfig{1U, 1U});
-    analysis::AnalysisScheduler scheduler{registry, workers};
-    core::contracts::AnalysisSnapshot snapshot;
-    snapshot.project = core::ProjectId{"scheduler-foreign-producer-project"};
-    snapshot.revision = revision;
-    auto operation = std::make_shared<core::contracts::OperationControl>();
-    core::contracts::OperationContext context{snapshot.project, revision, operation->cancellation(), operation,
-                                              core::OperationId{"scheduler-foreign-producer-operation"}};
-
-    const auto report = scheduler.run(snapshot, core::events::EventBatch{}, std::move(context));
-    ASSERT_FALSE(report);
-    EXPECT_EQ(report.error().code, core::DiagnosticCode::invalid_argument);
-    EXPECT_EQ(report.error().message, "Analyzer completed producer set does not match its declared producer identity");
-    workers->shutdown();
-}
-
-/// Verifies a producer cannot change its semantic rule version inside a completed publication set.
-TEST(RuntimeInfrastructureTest, AnalysisSchedulerRejectsProducerVersionMismatch) {
-    const core::Revision revision{7U};
-    core::contracts::AnalyzerResult analyzer_result{revision};
-    const auto read_set_fingerprint = bind_scheduler_test_read_set(analyzer_result, "version:one");
-    ASSERT_TRUE(read_set_fingerprint);
-    analyzer_result.hypothesis_events.emplace_back(core::events::HypothesisProducerPublicationSet{
-        "test.scheduler.version", "rule.v2", core::ScopeRef{"resource:scheduler-test"}, *read_set_fingerprint, {}});
-    core::contracts::AnalyzerDescriptor descriptor;
-    descriptor.stable_id = "test.scheduler.version";
-    descriptor.scope = core::contracts::AnalysisScope::project;
-    descriptor.producer_namespace = "test.scheduler.version";
-    descriptor.producer_version = "rule.v1";
-    auto registry = std::make_shared<analysis::AnalyzerRegistry>();
-    ASSERT_TRUE(registry->register_analyzer(
-        std::make_shared<FixedResultAnalyzer>(std::move(descriptor), std::move(analyzer_result))));
-    auto workers = std::make_shared<workers::WorkerPool>(workers::WorkerPoolConfig{1U, 1U});
-    analysis::AnalysisScheduler scheduler{registry, workers};
-    core::contracts::AnalysisSnapshot snapshot;
-    snapshot.project = core::ProjectId{"scheduler-version-mismatch-project"};
-    snapshot.revision = revision;
-    auto operation = std::make_shared<core::contracts::OperationControl>();
-    core::contracts::OperationContext context{snapshot.project, revision, operation->cancellation(), operation,
-                                              core::OperationId{"scheduler-version-mismatch-operation"}};
-
-    const auto report = scheduler.run(snapshot, core::events::EventBatch{}, std::move(context));
-    ASSERT_FALSE(report);
-    EXPECT_EQ(report.error().code, core::DiagnosticCode::invalid_argument);
-    EXPECT_EQ(report.error().message, "Analyzer completed producer set does not match its declared producer identity");
-    workers->shutdown();
-}
-
-/// Verifies a completed set records the same input token that accompanies its result.
-TEST(RuntimeInfrastructureTest, AnalysisSchedulerRejectsUnboundProducerReadSet) {
-    const core::Revision revision{7U};
-    core::contracts::AnalyzerResult analyzer_result{revision};
-    const auto read_set_fingerprint = bind_scheduler_test_read_set(analyzer_result, "read-set:actual");
-    ASSERT_TRUE(read_set_fingerprint);
-    analyzer_result.hypothesis_events.emplace_back(core::events::HypothesisProducerPublicationSet{
-        "test.scheduler.read-set", "rule.v1", core::ScopeRef{"resource:scheduler-test"}, "readset:forged", {}});
-    core::contracts::AnalyzerDescriptor descriptor;
-    descriptor.stable_id = "test.scheduler.read-set";
-    descriptor.scope = core::contracts::AnalysisScope::project;
-    descriptor.producer_namespace = "test.scheduler.read-set";
-    descriptor.producer_version = "rule.v1";
-    auto registry = std::make_shared<analysis::AnalyzerRegistry>();
-    ASSERT_TRUE(registry->register_analyzer(
-        std::make_shared<FixedResultAnalyzer>(std::move(descriptor), std::move(analyzer_result))));
-    auto workers = std::make_shared<workers::WorkerPool>(workers::WorkerPoolConfig{1U, 1U});
-    analysis::AnalysisScheduler scheduler{registry, workers};
-    core::contracts::AnalysisSnapshot snapshot;
-    snapshot.project = core::ProjectId{"scheduler-unbound-read-set-project"};
-    snapshot.revision = revision;
-    auto operation = std::make_shared<core::contracts::OperationControl>();
-    core::contracts::OperationContext context{snapshot.project, revision, operation->cancellation(), operation,
-                                              core::OperationId{"scheduler-unbound-read-set-operation"}};
-
-    const auto report = scheduler.run(snapshot, core::events::EventBatch{}, std::move(context));
-    ASSERT_FALSE(report);
-    EXPECT_EQ(report.error().code, core::DiagnosticCode::conflict);
-    EXPECT_EQ(report.error().message,
-              "Analyzer completed producer set does not match the canonical typed input read set");
-    workers->shutdown();
-}
-
-/// Verifies exact hypothesis IDs alone cannot authorize a completed collection whose omissions must be detected.
-TEST(RuntimeInfrastructureTest, AnalysisSchedulerRequiresPartitionForCompletedProducerSet) {
-    const core::Revision revision{7U};
-    core::contracts::AnalyzerResult analyzer_result{revision};
-    analyzer_result.input_read_set.hypotheses = {core::HypothesisId{"hypothesis:observed"}};
-    const auto read_set_fingerprint = core::contracts::analyzer_read_set_fingerprint(analyzer_result.input_read_set);
-    ASSERT_TRUE(read_set_fingerprint);
-    analyzer_result.hypothesis_events.emplace_back(core::events::HypothesisProducerPublicationSet{
-        "test.scheduler.collection", "rule.v1", core::ScopeRef{"resource:scheduler-test"}, *read_set_fingerprint, {}});
-    core::contracts::AnalyzerDescriptor descriptor;
-    descriptor.stable_id = "test.scheduler.collection";
-    descriptor.scope = core::contracts::AnalysisScope::project;
-    descriptor.producer_namespace = "test.scheduler.collection";
-    descriptor.producer_version = "rule.v1";
-    auto registry = std::make_shared<analysis::AnalyzerRegistry>();
-    ASSERT_TRUE(registry->register_analyzer(
-        std::make_shared<FixedResultAnalyzer>(std::move(descriptor), std::move(analyzer_result))));
-    auto workers = std::make_shared<workers::WorkerPool>(workers::WorkerPoolConfig{1U, 1U});
-    analysis::AnalysisScheduler scheduler{registry, workers};
-    core::contracts::AnalysisSnapshot snapshot;
-    snapshot.project = core::ProjectId{"scheduler-collection-partition-project"};
-    snapshot.revision = revision;
-    auto operation = std::make_shared<core::contracts::OperationControl>();
-    core::contracts::OperationContext context{snapshot.project, revision, operation->cancellation(), operation,
-                                              core::OperationId{"scheduler-collection-partition-operation"}};
-
-    const auto report = scheduler.run(snapshot, core::events::EventBatch{}, std::move(context));
-    ASSERT_FALSE(report);
-    EXPECT_EQ(report.error().code, core::DiagnosticCode::invalid_argument);
-    EXPECT_EQ(report.error().message, "Completed producer output must declare at least one typed partition read");
+    EXPECT_EQ(report.error().message, "Analyzer output must declare at least one input partition");
     workers->shutdown();
 }
 
@@ -4783,15 +2923,12 @@ TEST(RuntimeInfrastructureTest, AnalysisSchedulerRejectsStaleAnalyzerRevision) {
 TEST(RuntimeInfrastructureTest, AnalysisSchedulerDiscardsOutputWhenCancelled) {
     const core::Revision revision{7U};
     core::contracts::AnalyzerResult analyzer_result{revision};
-    const auto read_set_fingerprint = bind_scheduler_test_read_set(analyzer_result, "cancelled:one");
-    ASSERT_TRUE(read_set_fingerprint);
-    analyzer_result.hypothesis_events.emplace_back(core::events::HypothesisProducerPublicationSet{
-        "test.scheduler.cancelled", "rule.v1", core::ScopeRef{"resource:scheduler-test"}, *read_set_fingerprint, {}});
+    analyzer_result.input_read_set = make_scheduler_test_read_set("cancelled:one");
+    analyzer_result.commands.push_back(
+        core::contracts::MutationCommand{"test.changed", "test.aggregate", "cancelled", "test.scheduler", "{}"});
     core::contracts::AnalyzerDescriptor descriptor;
     descriptor.stable_id = "test.scheduler.cancel";
     descriptor.scope = core::contracts::AnalysisScope::project;
-    descriptor.producer_namespace = "test.scheduler.cancelled";
-    descriptor.producer_version = "rule.v1";
     auto registry = std::make_shared<analysis::AnalyzerRegistry>();
     ASSERT_TRUE(registry->register_analyzer(
         std::make_shared<FixedResultAnalyzer>(std::move(descriptor), std::move(analyzer_result), true)));
@@ -4887,20 +3024,17 @@ TEST(RuntimeInfrastructureTest, AnalysisSchedulerContainsAnalyzerException) {
     workers->shutdown();
 }
 
-/// Verifies a later analyzer failure prevents earlier typed proposals from becoming a successful batch.
-TEST(RuntimeInfrastructureTest, AnalysisSchedulerFailureDiscardsEarlierPublicationResults) {
+/// Verifies a later analyzer failure prevents earlier ordinary commands from escaping as a successful report.
+TEST(RuntimeInfrastructureTest, AnalysisSchedulerFailureDiscardsEarlierResults) {
     const core::Revision revision{7U};
     core::contracts::AnalyzerResult first_result{revision};
-    const auto read_set_fingerprint = bind_scheduler_test_read_set(first_result, "first:publication");
-    ASSERT_TRUE(read_set_fingerprint);
-    first_result.hypothesis_events.emplace_back(core::events::HypothesisProducerPublicationSet{
-        "test.scheduler.first", "rule.v1", core::ScopeRef{"resource:scheduler-test"}, *read_set_fingerprint, {}});
+    first_result.input_read_set = make_scheduler_test_read_set("first:publication");
+    first_result.commands.push_back(
+        core::contracts::MutationCommand{"test.changed", "test.aggregate", "first", "test.scheduler", "{}"});
     core::contracts::AnalyzerDescriptor first_descriptor;
     first_descriptor.stable_id = "test.scheduler.first";
     first_descriptor.priority = 0;
     first_descriptor.scope = core::contracts::AnalysisScope::project;
-    first_descriptor.producer_namespace = "test.scheduler.first";
-    first_descriptor.producer_version = "rule.v1";
     core::contracts::AnalyzerDescriptor failing_descriptor;
     failing_descriptor.stable_id = "test.scheduler.failure";
     failing_descriptor.priority = 1;
@@ -4926,27 +3060,26 @@ TEST(RuntimeInfrastructureTest, AnalysisSchedulerFailureDiscardsEarlierPublicati
     workers->shutdown();
 }
 
-/// Verifies incomplete producer metadata and null registrations fail while an empty dependency graph remains valid.
+/// Verifies null, missing-ID, and duplicate registrations fail while a valid graph remains ordered.
 TEST(RuntimeInfrastructureTest, AnalyzerRegistryValidatesGraph) {
     auto registry = std::make_shared<analysis::AnalyzerRegistry>();
     EXPECT_FALSE(registry->register_analyzer(nullptr));
-    core::contracts::AnalyzerDescriptor incomplete_producer;
-    incomplete_producer.stable_id = "test.registry.incomplete-producer";
-    incomplete_producer.producer_namespace = "test.registry.producer";
+    core::contracts::AnalyzerDescriptor missing_stable_id;
     const auto incomplete = registry->register_analyzer(std::make_shared<FixedResultAnalyzer>(
-        std::move(incomplete_producer), core::contracts::AnalyzerResult{core::Revision{1U}}));
+        std::move(missing_stable_id), core::contracts::AnalyzerResult{core::Revision{1U}}));
     ASSERT_FALSE(incomplete);
     EXPECT_EQ(incomplete.error().code, core::DiagnosticCode::invalid_argument);
-    core::contracts::AnalyzerDescriptor version_without_namespace;
-    version_without_namespace.stable_id = "test.registry.version-without-producer";
-    version_without_namespace.producer_version = "rule.v1";
-    const auto missing_namespace = registry->register_analyzer(std::make_shared<FixedResultAnalyzer>(
-        std::move(version_without_namespace), core::contracts::AnalyzerResult{core::Revision{1U}}));
-    ASSERT_FALSE(missing_namespace);
-    EXPECT_EQ(missing_namespace.error().code, core::DiagnosticCode::invalid_argument);
+    core::contracts::AnalyzerDescriptor duplicate_id;
+    duplicate_id.stable_id = "test.registry.duplicate";
+    ASSERT_TRUE(registry->register_analyzer(std::make_shared<FixedResultAnalyzer>(
+        duplicate_id, core::contracts::AnalyzerResult{core::Revision{1U}})));
+    const auto duplicate = registry->register_analyzer(std::make_shared<FixedResultAnalyzer>(
+        std::move(duplicate_id), core::contracts::AnalyzerResult{core::Revision{1U}}));
+    ASSERT_FALSE(duplicate);
+    EXPECT_EQ(duplicate.error().code, core::DiagnosticCode::conflict);
     const auto ordered = registry->ordered();
     ASSERT_TRUE(ordered);
-    EXPECT_TRUE(ordered->empty());
+    ASSERT_EQ(ordered->size(), 1U);
 }
 
 /// Verifies trigger coalescing keeps one ordered envelope for duplicate notifications.

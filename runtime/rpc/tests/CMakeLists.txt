@@ -22,9 +22,7 @@ target_compile_features(recode_runtime_rpc_tests PRIVATE cxx_std_23)
 target_compile_definitions(recode_runtime_rpc_tests PRIVATE
     RECODE_RUNTIME_RPC_FIXTURE_PATH="${CMAKE_CURRENT_BINARY_DIR}/fixtures/test_analyzers_integration_core.exe"
     RECODE_RUNTIME_RPC_SNAPSHOT_FIXTURE_PATH="${CMAKE_CURRENT_BINARY_DIR}/fixtures/test_analyzers_integration.exe"
-    RECODE_RUNTIME_RPC_HYPOTHESIS_FIXTURE_PATH="${CMAKE_BINARY_DIR}/test-fixtures/hypothesis_f10_fixture.exe"
     RECODE_RUNTIME_RPC_TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
-    RECODE_RUNTIME_RPC_TEST_OUTPUT_DIR="${CMAKE_BINARY_DIR}/test-reports/hypothesis/rpc"
     RECODE_RUNTIME_RPC_SNAPSHOT_TEST_OUTPUT_DIR="${CMAKE_BINARY_DIR}/test-reports/snapshots/rpc"
     RECODE_RUNTIME_RPC_BACKEND_PATH="$<TARGET_FILE:recode-backend>"
     RECODE_RUNTIME_RPC_CXX_COMPILER="${CMAKE_CXX_COMPILER}"
@@ -38,7 +36,6 @@ set_property(TARGET recode_runtime_rpc_tests APPEND PROPERTY LINK_DEPENDS
     "${CMAKE_SOURCE_DIR}/services/analyzers/tests/data/test_analyzers_integration_core.pdb"
 )
 add_dependencies(recode_runtime_rpc_tests recode-backend)
-add_dependencies(recode_runtime_rpc_tests recode_hypothesis_f10_fixture)
 add_dependencies(recode_runtime_rpc_tests recode-debugger-worker)
 add_custom_command(TARGET recode_runtime_rpc_tests POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different

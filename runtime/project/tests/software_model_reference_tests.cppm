@@ -184,7 +184,7 @@ TEST(SoftwareModelFunctionProjection, PreservesDiscontiguousFunctionBodiesAcross
     recode::runtime::projections::SoftwareModelProjection projection{project};
     ASSERT_TRUE(projection.apply(history.front()));
     const core::contracts::IProjectQuery& query = projection;
-    const auto identity = query.legacy_function_at(entry);
+    const auto identity = query.function_at(entry);
     ASSERT_TRUE(identity.has_value());
     EXPECT_EQ(identity->key.entry, entry);
     EXPECT_EQ(identity->name, "qsort");

@@ -209,7 +209,7 @@ struct HighPcodeCacheJsonPayload final {
                                       {"wcharSize", description.wchar_size},
                                       {"spaces", std::move(spaces)},
                                       {"registers", std::move(registers)}};
-    return recode::core::hypothesis_digest_hex(architecture.dump());
+    return recode::core::sha256_digest_hex(architecture.dump());
 }
 
 /// Encodes one native Address as its architecture-owned space name and full-precision offset.
@@ -1451,7 +1451,7 @@ static void restore_portable_high_pcode_graph(
             throw std::invalid_argument("High-Pcode cache JSON portableGraph field must be an object");
         payload.portable_graph_digest = root.at("portableGraphDigest").get<std::string>();
         if (payload.portable_graph_digest.size() != 64U ||
-            recode::core::hypothesis_digest_hex(payload.portable_graph.dump()) != payload.portable_graph_digest) {
+            recode::core::sha256_digest_hex(payload.portable_graph.dump()) != payload.portable_graph_digest) {
             throw std::invalid_argument("High-Pcode cache JSON portable graph digest does not match its contents");
         }
         payload.root_prototype = parse_provider_prototype(root.at("rootPrototype"));
@@ -6803,7 +6803,7 @@ std::string Decompiler::serialize_high_pcode_cache(const HighPcodeCache& cache) 
             instruction_starts.push_back(std::to_string(address));
 
         nlohmann::json portable_graph = detail::encode_portable_high_pcode_graph(*cached_graph.function_data);
-        const std::string portable_graph_digest = recode::core::hypothesis_digest_hex(portable_graph.dump());
+        const std::string portable_graph_digest = recode::core::sha256_digest_hex(portable_graph.dump());
 
         const nlohmann::json envelope{
             {"schema", detail::high_pcode_cache_json_schema},

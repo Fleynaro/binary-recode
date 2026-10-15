@@ -819,7 +819,7 @@ std::string specification_content_fingerprint(const std::filesystem::path& path)
     if (input.bad() || bytes.size() != size)
         throw std::runtime_error("SLA file changed while its content identity was being computed");
     try {
-        return "sleigh-spec-sha256-v1-" + recode::core::hypothesis_digest_hex(bytes);
+        return "sleigh-spec-sha256-v1-" + recode::core::sha256_digest_hex(bytes);
     } catch (const std::exception& exception) {
         throw std::runtime_error(std::string{"Unable to calculate SLA content identity: "} + exception.what());
     }

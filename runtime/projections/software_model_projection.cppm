@@ -1,7 +1,6 @@
-// Module purpose: This module materializes queryable memory, instruction, function, symbol, reference, and data-type
-// state from committed events, and publishes a selected body compatibility view after a resource's authority cut.
-// It also merges metadata-only legacy events without overwriting candidate-owned bodies and resolves unique candidate
-// bodies even when no legacy function row exists for the entry.
+// Module purpose: This module projects committed project events into queryable memory, instruction, function, symbol,
+// reference, and data-type state. It provides immutable query snapshots and deterministic bounded pages over the direct
+// entities represented by the project event history.
 export module recode.runtime.projections.software_model;
 
 import std;
@@ -13,7 +12,6 @@ import recode.core.events.event;
 import recode.core.events.symbol;
 import recode.runtime.projections.software_model.query;
 import recode.runtime.projections.software_model.model_fingerprint;
-import recode.runtime.hypotheses.store;
 import recode.observability.telemetry;
 /// Binds the former runtime telemetry shorthand directly to the shared observability facade.
 namespace telemetry = recode::observability::telemetry;
@@ -46,22 +44,6 @@ export namespace recode::runtime::projections {
 namespace core = recode::core;
 namespace model_query = recode::runtime::projections::software_model::query;
 namespace model_fingerprint = recode::runtime::projections::software_model;
-
-/// Stores the small replay checkpoint needed to validate and avoid duplicate shadow-import retries.
-struct LegacyFunctionMigrationCheckpoint final {
-    /// Sequence of the latest manifest event for this resource.
-    std::uint64_t event_sequence{};
-    /// Manifest schema version carried by the event envelope.
-    std::uint32_t schema_version{};
-    /// Manifest payload version retained for compatibility checks by ProjectSession.
-    std::string manifest_version;
-    /// Import reducer version used to build this checkpoint, allowing compatible upgrades to resume.
-    std::string reducer_version;
-    /// Last import outcome, currently `complete` or `partial`.
-    std::string import_status;
-    /// Type IDs mapped by the manifest so a later reducer can retire no-longer-reachable imports.
-    std::vector<std::string> data_type_ids;
-};
 
 /// Decodes the hexadecimal byte representation persisted by ListingStateChanged.
 /// @param encoded Encoded event record to validate or append.
@@ -177,10 +159,6 @@ public:
         const auto types = types_;
         const auto type_files = type_files_;
         const auto last_modified_at = last_modified_at_;
-        const auto latest_legacy_function_state_sequence = latest_legacy_function_state_sequence_;
-        const auto latest_legacy_type_state_sequence = latest_legacy_type_state_sequence_;
-        const auto legacy_function_migration_manifests = legacy_function_migration_manifests_;
-        const auto semantic_authorities = semantic_authorities_;
         const auto applied = applied_events_;
         const auto revision = revision_;
         // Idempotent appends can splice older event identities into a new draft batch. Applying in caller order
@@ -190,30 +168,6 @@ public:
         for (const auto& event : events)
             ordered_events.push_back(&event);
         std::ranges::stable_sort(ordered_events, {}, [](const auto* event) { return event->global_sequence; });
-        // Stage hypothesis mutations in a cloned registry so a later malformed event cannot expose a partial batch.
-        auto staged_hypotheses = hypotheses_->clone();
-        auto staged_revision = revision_.value;
-        auto staged_event_ids = applied_events_;
-        std::array<std::size_t, 5> hypothesis_event_counts{};
-        std::size_t trace_event_samples{};
-        std::size_t suppressed_trace_events{};
-        for (std::size_t event_index = 0; event_index < ordered_events.size(); ++event_index) {
-            const auto* event = ordered_events[event_index];
-            if (event->project == project_ && !staged_event_ids.contains(event->event_id) &&
-                event->global_sequence > staged_revision) {
-                count_hypothesis_event(*event, hypothesis_event_counts);
-                if (const auto applied_hypothesis = apply_hypothesis_event(
-                        *staged_hypotheses, *event, span, event_index, trace_event_samples, suppressed_trace_events);
-                    !applied_hypothesis) {
-                    set_hypothesis_event_summary(span, hypothesis_event_counts, trace_event_samples,
-                                                 suppressed_trace_events);
-                    span.fail(applied_hypothesis.error(), "hypothesis_event_apply");
-                    return std::unexpected(applied_hypothesis.error());
-                }
-                staged_event_ids.insert(event->event_id);
-                staged_revision = event->global_sequence;
-            }
-        }
         for (std::size_t event_index = 0; event_index < ordered_events.size(); ++event_index) {
             const auto* event = ordered_events[event_index];
             if (const auto result = apply_locked(*event); !result) {
@@ -225,14 +179,8 @@ public:
                 types_ = types;
                 type_files_ = type_files;
                 last_modified_at_ = last_modified_at;
-                latest_legacy_function_state_sequence_ = latest_legacy_function_state_sequence;
-                latest_legacy_type_state_sequence_ = latest_legacy_type_state_sequence;
-                legacy_function_migration_manifests_ = legacy_function_migration_manifests;
-                semantic_authorities_ = semantic_authorities;
                 applied_events_ = applied;
                 revision_ = revision;
-                set_hypothesis_event_summary(span, hypothesis_event_counts, trace_event_samples,
-                                             suppressed_trace_events);
                 span.attribute("recode.projection.failure_event_index", static_cast<std::int64_t>(event_index));
                 span.attribute("recode.event.id", event->event_id.value());
                 span.attribute("recode.event.type", event->event_type);
@@ -240,8 +188,6 @@ public:
                 return std::unexpected(result.error());
             }
         }
-        hypotheses_ = std::move(staged_hypotheses);
-        set_hypothesis_event_summary(span, hypothesis_event_counts, trace_event_samples, suppressed_trace_events);
         span.attribute("recode.projection.final_revision", static_cast<std::int64_t>(revision_.value));
         span.result("applied");
         return {};
@@ -268,31 +214,11 @@ public:
         types_.clear();
         type_files_.clear();
         last_modified_at_.clear();
-        latest_legacy_function_state_sequence_ = 0;
-        latest_legacy_type_state_sequence_ = 0;
-        legacy_function_migration_manifests_.clear();
-        semantic_authorities_.clear();
         applied_events_.clear();
         revision_ = core::Revision{0};
-        hypotheses_ = std::make_shared<hypotheses::HypothesisStore>();
-        auto staged_hypotheses = hypotheses_->clone();
-        std::array<std::size_t, 5> hypothesis_event_counts{};
-        std::size_t trace_event_samples{};
-        std::size_t suppressed_trace_events{};
         for (std::size_t event_index = 0; event_index < events.size(); ++event_index) {
             const auto& event = events[event_index];
-            count_hypothesis_event(event, hypothesis_event_counts);
-            if (const auto applied_hypothesis = apply_hypothesis_event(
-                    *staged_hypotheses, event, span, event_index, trace_event_samples, suppressed_trace_events);
-                !applied_hypothesis) {
-                set_hypothesis_event_summary(span, hypothesis_event_counts, trace_event_samples,
-                                             suppressed_trace_events);
-                span.fail(applied_hypothesis.error(), "hypothesis_event_rebuild");
-                return std::unexpected(applied_hypothesis.error());
-            }
             if (const auto result = apply_locked(event); !result) {
-                set_hypothesis_event_summary(span, hypothesis_event_counts, trace_event_samples,
-                                             suppressed_trace_events);
                 span.attribute("recode.projection.failure_event_index", static_cast<std::int64_t>(event_index));
                 span.attribute("recode.event.id", event.event_id.value());
                 span.attribute("recode.event.type", event.event_type);
@@ -300,8 +226,6 @@ public:
                 return std::unexpected(result.error());
             }
         }
-        hypotheses_ = std::move(staged_hypotheses);
-        set_hypothesis_event_summary(span, hypothesis_event_counts, trace_event_samples, suppressed_trace_events);
         span.attribute("recode.projection.final_revision", static_cast<std::int64_t>(revision_.value));
         span.result("rebuilt");
         return {};
@@ -313,7 +237,7 @@ public:
     }
 
     /// Copies every query-visible partition under one lock so later commits cannot mix revisions for a reader.
-    /// @return Shared immutable project-query snapshot containing the same revision as its hypothesis query.
+    /// @return Immutable project-query snapshot containing the captured revision.
     [[nodiscard]] std::shared_ptr<const core::contracts::IProjectQuery> pinned_snapshot() const override {
         telemetry::Span span{"projection.query_snapshot", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "analysis"};
@@ -328,22 +252,10 @@ public:
         snapshot->references_ = references_;
         snapshot->types_ = types_;
         snapshot->type_files_ = type_files_;
-        snapshot->hypotheses_ = hypotheses_->clone();
-        snapshot->semantic_authorities_ = semantic_authorities_;
         snapshot->last_modified_at_ = last_modified_at_;
-        snapshot->latest_legacy_function_state_sequence_ = latest_legacy_function_state_sequence_;
-        snapshot->latest_legacy_type_state_sequence_ = latest_legacy_type_state_sequence_;
-        snapshot->legacy_function_migration_manifests_ = legacy_function_migration_manifests_;
         span.attribute("recode.projection.snapshot_status", "captured");
         span.result("captured");
         return std::shared_ptr<const core::contracts::IProjectQuery>{std::move(snapshot)};
-    }
-
-    /// Captures one immutable hypothesis view without holding the software-model projection lock afterward.
-    /// @return Shared query snapshot whose registry remains fixed across later committed batches.
-    [[nodiscard]] std::shared_ptr<const core::contracts::IHypothesisQuery> hypothesis_query() const override {
-        std::shared_lock lock(mutex_);
-        return std::make_shared<HypothesisQuerySnapshot>(hypotheses_, revision_);
     }
 
     /// Recomputes an exact row token from this projection view for analyzer publication currentness.
@@ -407,7 +319,7 @@ public:
     /// @param enumeration Collection family being read by the analyzer.
     /// @param offset Zero-based position in the stable collection order.
     /// @param limit Maximum row copies requested by the caller; the core contract caps this at 64.
-    /// @return Exact page and stable total, or a resource error if function-overlay resolution exceeds its work bound.
+    /// @return Exact page and stable total, or a validation diagnostic for an invalid range.
     [[nodiscard]] core::Result<core::contracts::ProjectModelEnumerationPage>
     project_model_enumeration_page(const core::contracts::ProjectModelEnumeration& enumeration, std::size_t offset,
                                    std::size_t limit) const override {
@@ -415,257 +327,51 @@ public:
         using Page = core::contracts::ProjectModelEnumerationPage;
         using core::contracts::maximum_project_model_enumeration_page_size;
         if (limit == 0U || limit > maximum_project_model_enumeration_page_size)
-            return std::unexpected(
-                core::Error::make(core::DiagnosticCode::invalid_argument,
-                                  "A project-model enumeration page limit must be from 1 through 64"));
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "A project-model enumeration page limit must be from 1 through 64"));
         if (offset > static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max()))
-            return std::unexpected(
-                core::Error::make(core::DiagnosticCode::invalid_argument,
-                                  "Project-model enumeration page offset exceeds its supported iterator range"));
-
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Project-model enumeration page offset exceeds its supported iterator range"));
         std::shared_lock lock(mutex_);
         switch (enumeration.kind) {
             case Kind::functions: {
                 Page page{Kind::functions, offset, functions_.size(), std::vector<core::FunctionSnapshot>{}};
-                auto& rows = std::get<std::vector<core::FunctionSnapshot>>(page.rows);
-                const auto resource = single_function_body_authority_resource_locked();
-                if (!resource) {
-                    if (hypothesis_function_body_authority_count_locked() > 1U) {
-                        page.total_count = 0U;
-                        if (offset != 0U)
-                            return std::unexpected(core::Error::make(
-                                core::DiagnosticCode::invalid_argument,
-                                "Project-model enumeration page offset is outside the empty function collection"));
-                        return page;
-                    }
-                    page.total_count = functions_.size();
-                    if (offset > page.total_count)
-                        return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                                 "Project-model function page offset is out of range"));
-                    rows = copy_stable_map_page(functions_, offset, limit);
-                    return page;
-                }
-
-                constexpr auto maximum_function_overlay_work_items =
-                    core::contracts::maximum_project_model_enumeration_rows;
-                const auto registry_work =
-                    hypotheses_->bounded_query_work_item_count(maximum_function_overlay_work_items);
-                if (functions_.size() > maximum_function_overlay_work_items ||
-                    registry_work > maximum_function_overlay_work_items - functions_.size())
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::resource_unavailable,
-                        "Function enumeration overlay exceeds its bounded candidate-work budget",
-                        "Narrow the analyzer read to exact function entries or reduce the function-body hypothesis "
-                        "history before requesting a whole-project enumeration."));
-
-                const HypothesisQuerySnapshot query{hypotheses_, revision_};
-                const auto eligible_values = query.eligible_hypotheses();
-                if (eligible_values.size() > maximum_function_overlay_work_items)
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::resource_unavailable,
-                        "Function enumeration overlay exceeds its bounded eligible-candidate budget"));
-                const std::set<core::HypothesisId> eligible{eligible_values.begin(), eligible_values.end()};
-                const auto candidates = candidate_function_entries_locked(*resource, query, eligible);
-                std::set<core::Address> entries;
-                for (const auto& [entry, unused] : functions_) {
-                    static_cast<void>(unused);
-                    entries.insert(entry);
-                }
-                entries.insert(candidates.begin(), candidates.end());
-
-                std::size_t resolved_count{};
-                for (const auto& entry : entries) {
-                    const auto stored = functions_.find(entry);
-                    std::optional<core::FunctionSnapshot> resolved;
-                    if (stored == functions_.end()) {
-                        const auto base = candidate_function_shell(entry);
-                        resolved = resolve_function_body_locked(base, *resource, query, eligible);
-                    } else {
-                        resolved = resolve_function_body_locked(stored->second, *resource, query, eligible);
-                    }
-                    if (!resolved)
-                        continue;
-                    if (resolved_count >= offset && rows.size() < limit)
-                        rows.push_back(std::move(*resolved));
-                    ++resolved_count;
-                }
-                if (offset > resolved_count)
-                    return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                             "Project-model function page offset is out of range"));
-                page.total_count = resolved_count;
-                return page;
+                if (offset > page.total_count) return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument, "Project-model function page offset is out of range"));
+                std::get<std::vector<core::FunctionSnapshot>>(page.rows) = copy_stable_map_page(functions_, offset, limit); return page;
             }
             case Kind::instructions: {
                 Page page{Kind::instructions, offset, instructions_.size(), std::vector<core::Instruction>{}};
-                auto& rows = std::get<std::vector<core::Instruction>>(page.rows);
-                if (offset > page.total_count)
-                    return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                             "Project-model instruction page offset is out of range"));
-                rows = copy_stable_map_page(instructions_, offset, limit);
-                return page;
+                if (offset > page.total_count) return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument, "Project-model instruction page offset is out of range"));
+                std::get<std::vector<core::Instruction>>(page.rows) = copy_stable_map_page(instructions_, offset, limit); return page;
             }
             case Kind::data_objects: {
                 Page page{Kind::data_objects, offset, 0U, std::vector<core::DataObject>{}};
-                if (offset != 0U)
-                    return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                             "Project-model data-object page offset is out of range"));
+                if (offset != 0U) return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument, "Project-model data-object page offset is out of range"));
                 return page;
             }
             case Kind::symbols: {
                 Page page{Kind::symbols, offset, symbols_.size(), std::vector<core::Symbol>{}};
-                auto& rows = std::get<std::vector<core::Symbol>>(page.rows);
-                if (offset > page.total_count)
-                    return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                             "Project-model symbol page offset is out of range"));
-                rows = copy_stable_map_page(symbols_, offset, limit);
-                return page;
+                if (offset > page.total_count) return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument, "Project-model symbol page offset is out of range"));
+                std::get<std::vector<core::Symbol>>(page.rows) = copy_stable_map_page(symbols_, offset, limit); return page;
             }
             case Kind::memory_regions: {
                 Page page{Kind::memory_regions, offset, regions_.size(), std::vector<core::MemoryRegion>{}};
-                auto& rows = std::get<std::vector<core::MemoryRegion>>(page.rows);
-                if (offset > page.total_count)
-                    return std::unexpected(
-                        core::Error::make(core::DiagnosticCode::invalid_argument,
-                                          "Project-model memory-region page offset is out of range"));
-                rows = copy_stable_map_page(regions_, offset, limit);
-                return page;
+                if (offset > page.total_count) return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument, "Project-model memory-region page offset is out of range"));
+                std::get<std::vector<core::MemoryRegion>>(page.rows) = copy_stable_map_page(regions_, offset, limit); return page;
             }
             case Kind::data_types: {
                 Page page{Kind::data_types, offset, types_.size(), std::vector<core::DataTypeDescriptor>{}};
-                auto& rows = std::get<std::vector<core::DataTypeDescriptor>>(page.rows);
-                if (offset > page.total_count)
-                    return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                             "Project-model data-type page offset is out of range"));
-                rows = copy_stable_map_page(types_, offset, limit);
-                return page;
+                if (offset > page.total_count) return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument, "Project-model data-type page offset is out of range"));
+                std::get<std::vector<core::DataTypeDescriptor>>(page.rows) = copy_stable_map_page(types_, offset, limit); return page;
             }
             case Kind::data_type_files: {
                 Page page{Kind::data_type_files, offset, type_files_.size(), std::vector<core::DataTypeFileBinding>{}};
-                auto& rows = std::get<std::vector<core::DataTypeFileBinding>>(page.rows);
-                if (offset > page.total_count)
-                    return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                             "Project-model type-file page offset is out of range"));
-                rows = copy_stable_map_page(type_files_, offset, limit);
-                return page;
+                if (offset > page.total_count) return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument, "Project-model type-file page offset is out of range"));
+                std::get<std::vector<core::DataTypeFileBinding>>(page.rows) = copy_stable_map_page(type_files_, offset, limit); return page;
             }
             default:
-                return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
-                                                         "Project-model enumeration page family is not supported"));
+                return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported, "Project-model enumeration page family is not supported"));
         }
-    }
-
-    /// Builds an isolated query epoch after typed hypothesis events without publishing them to project history.
-    /// @param events Ordered immutable records, recipes, support operations, and completed producer sets to apply.
-    /// @return A query snapshot of the staged support closure, or the first registry validation error.
-    /// @sideeffects Clones registry state and emits bounded preview telemetry; project state and event history are
-    /// unchanged.
-    [[nodiscard]] core::Result<std::shared_ptr<const core::contracts::IHypothesisQuery>>
-    preview_hypothesis_events(std::span<const core::events::HypothesisEvent> events) const {
-        telemetry::Span span{"projection.hypothesis_preview", telemetry::current_operation_id(),
-                             telemetry::SpanKind::internal, "hypothesis"};
-        span.attribute("recode.event.preview_count", static_cast<std::int64_t>(events.size()));
-        std::shared_lock lock(mutex_);
-        auto staged_hypotheses = hypotheses_->clone();
-        std::array<std::size_t, 5U> event_counts{};
-        constexpr std::size_t maximum_preview_event_trace_count = 128U;
-        span.attribute("recode.event.preview_trace_limit",
-                       static_cast<std::int64_t>(maximum_preview_event_trace_count));
-        // Keep the same dependency order as durable publication so premise records exist before their recipes and tags.
-        for (std::size_t index = 0U; index < events.size(); ++index) {
-            const auto& event = events[index];
-            std::string_view family{"unknown"};
-            const auto applied = std::visit(
-                [&](const auto& value) -> core::Result<void> {
-                    using Value = std::decay_t<decltype(value)>;
-                    if constexpr (std::is_same_v<Value, core::HypothesisRecord>) {
-                        family = "hypothesis_record";
-                        ++event_counts[0U];
-                        const auto result = staged_hypotheses->add_hypothesis(value);
-                        if (!result)
-                            return std::unexpected(result.error());
-                    } else if constexpr (std::is_same_v<Value, core::DerivationRecord>) {
-                        family = "derivation_record";
-                        ++event_counts[1U];
-                        const auto result = staged_hypotheses->add_derivation(value);
-                        if (!result)
-                            return std::unexpected(result.error());
-                    } else if constexpr (std::is_same_v<Value, core::events::HypothesisSupportActivation>) {
-                        family = "support_activation";
-                        ++event_counts[2U];
-                        const auto result = staged_hypotheses->activate(value.derivation_id, value.activation_id);
-                        if (!result)
-                            return std::unexpected(result.error());
-                    } else if constexpr (std::is_same_v<Value, core::events::HypothesisSupportWithdrawal>) {
-                        family = "support_withdrawal";
-                        ++event_counts[3U];
-                        const auto result = staged_hypotheses->withdraw(value.activation_id);
-                        if (!result)
-                            return std::unexpected(result.error());
-                    } else if constexpr (std::is_same_v<Value, core::events::HypothesisProducerPublicationSet>) {
-                        family = "producer_publication_set";
-                        ++event_counts[4U];
-                        const auto result = staged_hypotheses->replace_producer_publication_set(value);
-                        if (!result)
-                            return std::unexpected(result.error());
-                    }
-                    return {};
-                },
-                event);
-            if (!applied) {
-                span.fail("Hypothesis preview rejected an invalid staged event");
-                telemetry::log(
-                    telemetry::Severity::error, "hypothesis", "Hypothesis preview rejected a staged event",
-                    std::array{
-                        telemetry::Field{"recode.event.preview_index", static_cast<std::int64_t>(index)},
-                        telemetry::Field{"recode.event.family", std::string{family}},
-                        telemetry::Field{"recode.event.preview_count", static_cast<std::int64_t>(events.size())},
-                        telemetry::Field{"recode.error.code", static_cast<std::int64_t>(applied.error().code)},
-                        telemetry::Field{"recode.error.message", applied.error().message.substr(0U, 512U)},
-                        telemetry::Field{"recode.error.remediation", applied.error().remediation.substr(0U, 512U)}});
-                return std::unexpected(applied.error());
-            }
-            // Large preview batches must not turn one diagnostic request into an unbounded per-event log stream.
-            if (index < maximum_preview_event_trace_count &&
-                telemetry::enabled(telemetry::Severity::trace, "hypothesis"))
-                telemetry::log(
-                    telemetry::Severity::trace, "hypothesis", "Hypothesis preview staged one event",
-                    std::array{telemetry::Field{"recode.event.preview_index", static_cast<std::int64_t>(index)},
-                               telemetry::Field{"recode.event.family", std::string{family}}});
-        }
-        if (events.size() > maximum_preview_event_trace_count &&
-            telemetry::enabled(telemetry::Severity::trace, "hypothesis"))
-            telemetry::log(telemetry::Severity::trace, "hypothesis",
-                           "Hypothesis preview event trace reached its bounded item limit",
-                           std::array{telemetry::Field{"recode.event.preview_trace_limit",
-                                                       static_cast<std::int64_t>(maximum_preview_event_trace_count)},
-                                      telemetry::Field{"recode.event.unlogged_preview_count",
-                                                       static_cast<std::int64_t>(events.size() -
-                                                                                 maximum_preview_event_trace_count)}});
-        auto preview = std::make_shared<HypothesisQuerySnapshot>(std::move(staged_hypotheses), revision_);
-        span.result("staged");
-        telemetry::log(
-            telemetry::Severity::debug, "hypothesis", "Hypothesis preview snapshot was created",
-            std::array{
-                telemetry::Field{"recode.event.preview_count", static_cast<std::int64_t>(events.size())},
-                telemetry::Field{"recode.event.hypothesis_record_count", static_cast<std::int64_t>(event_counts[0U])},
-                telemetry::Field{"recode.event.derivation_record_count", static_cast<std::int64_t>(event_counts[1U])},
-                telemetry::Field{"recode.event.support_activation_count", static_cast<std::int64_t>(event_counts[2U])},
-                telemetry::Field{"recode.event.support_withdrawal_count", static_cast<std::int64_t>(event_counts[3U])},
-                telemetry::Field{"recode.event.producer_publication_count",
-                                 static_cast<std::int64_t>(event_counts[4U])},
-                telemetry::Field{"recode.project.revision", static_cast<std::int64_t>(revision_.value)}});
-        return std::shared_ptr<const core::contracts::IHypothesisQuery>{std::move(preview)};
-    }
-
-    /// Returns the durable authority mode for one semantic kind in a resource partition.
-    /// @param resource_identity Stable artifact identity used by the relevant hypothesis subjects.
-    /// @param kind Semantic category whose current migration authority is requested.
-    /// @return Hypothesis authority after its recorded cut, otherwise the legacy default.
-    [[nodiscard]] core::contracts::SemanticAuthority
-    semantic_authority(std::string_view resource_identity, core::contracts::SemanticKind kind) const override {
-        std::shared_lock lock(mutex_);
-        const auto found = semantic_authorities_.find({std::string{resource_identity}, kind});
-        return found == semantic_authorities_.end() ? core::contracts::SemanticAuthority::legacy : found->second;
     }
 
     /// Returns the most recent durable event timestamp for one aggregate identity.
@@ -683,86 +389,18 @@ public:
     /// Returns a copy of one function at its entry.
     /// @param address Entry address of the function to retrieve.
     [[nodiscard]] std::optional<core::FunctionSnapshot> function_at(core::Address address) const override {
-        std::shared_lock lock(mutex_);
-        const auto found = functions_.find(address);
-        const auto resource = single_function_body_authority_resource_locked();
-        if (!resource) {
-            if (hypothesis_function_body_authority_count_locked() > 1U)
-                return std::nullopt;
-            return found == functions_.end() ? std::nullopt : std::optional{found->second};
-        }
-        const HypothesisQuerySnapshot query{hypotheses_, revision_};
-        const auto eligible_values = query.eligible_hypotheses();
-        const std::set<core::HypothesisId> eligible{eligible_values.begin(), eligible_values.end()};
-        // A body cut makes candidates sufficient for a read even when no legacy row ever anchored the entry.
-        const auto base = found == functions_.end() ? candidate_function_shell(address) : found->second;
-        return resolve_function_body_locked(base, *resource, query, eligible);
-    }
-
-    /// Returns durable function identity metadata independently from overlays that may make its body ambiguous.
-    /// Callers can use its exact name for symbol recovery but must resolve the current snapshot before using its ABI.
-    /// @param address Entry address of the legacy function row to retrieve.
-    /// @return The stored legacy snapshot, or no value when that source row is absent.
-    [[nodiscard]] std::optional<core::FunctionSnapshot> legacy_function_at(core::Address address) const override {
-        std::shared_lock lock(mutex_);
-        const auto found = functions_.find(address);
-        return found == functions_.end() ? std::nullopt : std::optional{found->second};
-    }
-
-    /// Returns raw legacy function rows in entry order for shadow import and refresh.
-    /// @return Copies of the stored legacy rows without hypothesis-backed body materialization.
-    [[nodiscard]] std::vector<core::FunctionSnapshot> legacy_functions() const {
-        return model_query::SoftwareModelQuery::functions(query_context());
+        return model_query::SoftwareModelQuery::function_at(query_context(), address);
     }
 
     /// Returns a copy of the function whose body contains an address.
     /// @param address Address to locate inside a function body.
     [[nodiscard]] std::optional<core::FunctionSnapshot> function_containing(core::Address address) const override {
-        std::shared_lock lock(mutex_);
-        const auto resource = single_function_body_authority_resource_locked();
-        if (!resource && hypothesis_function_body_authority_count_locked() > 1U)
-            return std::nullopt;
-        const HypothesisQuerySnapshot query{hypotheses_, revision_};
-        const auto eligible_values = query.eligible_hypotheses();
-        const std::set<core::HypothesisId> eligible{eligible_values.begin(), eligible_values.end()};
-        std::map<core::Address, core::FunctionSnapshot> bases = functions_;
-        if (resource)
-            for (const auto& entry : candidate_function_entries_locked(*resource, query, eligible))
-                bases.try_emplace(entry, candidate_function_shell(entry));
-        for (const auto& [unused, base] : bases) {
-            static_cast<void>(unused);
-            const auto function =
-                resource ? resolve_function_body_locked(base, *resource, query, eligible) : std::optional{base};
-            if (function && function->body.contains(address))
-                return function;
-        }
-        return std::nullopt;
+        return model_query::SoftwareModelQuery::function_containing(query_context(), address);
     }
 
     /// Returns all function snapshots in entry order.
     [[nodiscard]] std::vector<core::FunctionSnapshot> functions() const override {
-        std::shared_lock lock(mutex_);
-        std::vector<core::FunctionSnapshot> result;
-        result.reserve(functions_.size());
-        const auto resource = single_function_body_authority_resource_locked();
-        if (!resource && hypothesis_function_body_authority_count_locked() > 1U)
-            return result;
-        const HypothesisQuerySnapshot query{hypotheses_, revision_};
-        const auto eligible_values = query.eligible_hypotheses();
-        const std::set<core::HypothesisId> eligible{eligible_values.begin(), eligible_values.end()};
-        std::map<core::Address, core::FunctionSnapshot> bases = functions_;
-        if (resource)
-            for (const auto& entry : candidate_function_entries_locked(*resource, query, eligible))
-                bases.try_emplace(entry, candidate_function_shell(entry));
-        result.reserve(bases.size());
-        for (const auto& [unused, base] : bases) {
-            static_cast<void>(unused);
-            auto function =
-                resource ? resolve_function_body_locked(base, *resource, query, eligible) : std::optional{base};
-            if (function)
-                result.push_back(std::move(*function));
-        }
-        return result;
+        return model_query::SoftwareModelQuery::functions(query_context());
     }
 
     /// Returns all instruction snapshots in address order.
@@ -811,39 +449,6 @@ public:
     /// Returns all generated type-file bindings in deterministic path order.
     [[nodiscard]] std::vector<core::DataTypeFileBinding> data_type_files() const override {
         return model_query::SoftwareModelQuery::data_type_files(query_context());
-    }
-
-    /// Returns a stable read source for the hypothesis registry represented at the current project revision.
-    /// @return Shared immutable registry snapshot; its own read views keep each multi-query operation coherent.
-    [[nodiscard]] std::shared_ptr<const hypotheses::HypothesisStore> hypothesis_store() const {
-        std::shared_lock lock(mutex_);
-        return hypotheses_;
-    }
-
-    /// Returns the latest legacy function/listing event sequence seen during projection replay.
-    /// @return Event sequence used to decide whether a shadow migration checkpoint is stale.
-    [[nodiscard]] std::uint64_t latest_legacy_function_state_sequence() const {
-        std::shared_lock lock(mutex_);
-        return latest_legacy_function_state_sequence_;
-    }
-
-    /// Returns the latest legacy data-type event sequence seen during projection replay.
-    /// @return Event sequence used to decide whether prototype type-link migration is stale.
-    [[nodiscard]] std::uint64_t latest_legacy_type_state_sequence() const {
-        std::shared_lock lock(mutex_);
-        return latest_legacy_type_state_sequence_;
-    }
-
-    /// Returns the latest replayed shadow-import manifest for one resource aggregate.
-    /// @param aggregate_id Stable migration aggregate key scoped to the resource identity.
-    /// @return The latest manifest event, or no value before a migration has been checkpointed.
-    [[nodiscard]] std::optional<LegacyFunctionMigrationCheckpoint>
-    legacy_function_migration_manifest(std::string_view aggregate_id) const {
-        std::shared_lock lock(mutex_);
-        const auto found = legacy_function_migration_manifests_.find(std::string{aggregate_id});
-        return found == legacy_function_migration_manifests_.end()
-                   ? std::nullopt
-                   : std::optional<LegacyFunctionMigrationCheckpoint>{found->second};
     }
 
 private:
@@ -965,516 +570,6 @@ private:
         for (std::size_t index = 0U; index < count; ++index, ++current)
             result.push_back(current->second);
         return result;
-    }
-
-    /// Adapts a copy-on-write registry epoch to the portable core query contract.
-    class HypothesisQuerySnapshot final : public core::contracts::IHypothesisQuery {
-    public:
-        /// Retains one immutable registry epoch and its event-log revision for all later reads.
-        /// @param store Registry state published at the captured revision.
-        /// @param revision Project event revision represented by the registry.
-        HypothesisQuerySnapshot(std::shared_ptr<const hypotheses::HypothesisStore> store, core::Revision revision)
-            : store_(std::move(store)), revision_(revision) {}
-
-        /// Returns the event revision represented by this registry epoch.
-        [[nodiscard]] core::Revision revision() const override {
-            return revision_;
-        }
-
-        /// Copies one immutable proposition from the captured registry epoch.
-        /// @param id Stable proposition identity to look up.
-        [[nodiscard]] std::optional<core::HypothesisRecord> hypothesis(const core::HypothesisId& id) const override {
-            const auto view = store_->read_view();
-            return view.get(id);
-        }
-
-        /// Copies one page directly from the captured registry epoch so large payloads are not recopied per page.
-        /// @param id Stable proposition identity whose payload is requested.
-        /// @param byte_offset First payload byte to copy.
-        /// @param max_bytes Maximum payload bytes copied into the result.
-        /// @return Small identity metadata and the exact page from this pinned revision, when available.
-        [[nodiscard]] std::optional<core::HypothesisPayloadSlice>
-        hypothesis_payload_slice(const core::HypothesisId& id, std::size_t byte_offset,
-                                 std::size_t max_bytes) const override {
-            return store_->payload_slice(id, byte_offset, max_bytes);
-        }
-
-
-        /// Copies one sufficient recipe from the captured registry epoch.
-        /// @param id Stable recipe identity to look up.
-        [[nodiscard]] std::optional<core::DerivationRecord> derivation(const core::DerivationId& id) const override {
-            const auto view = store_->read_view();
-            return view.get_derivation(id);
-        }
-
-        /// Uses the conclusion index to return one bounded alternative-proof page without scanning unrelated recipes.
-        /// @param conclusion Immutable proposition whose direct support explanations are requested.
-        /// @param offset Zero-based position in the stable conclusion index.
-        /// @param limit Maximum recipe IDs copied; the store accepts values from 1 through 64.
-        /// @return A bounded page of stable derivation IDs from the captured registry revision.
-        [[nodiscard]] core::Result<core::SupportingDerivationPage>
-        supporting_derivations(const core::HypothesisId& conclusion, std::size_t offset,
-                               std::size_t limit) const override {
-            const auto view = store_->read_view();
-            return view.supporting_derivations(conclusion, offset, limit);
-        }
-
-        /// Uses direct ownership and premise indexes without crossing into later registry epochs.
-        /// @param id Owner, conclusion, or evidence premise whose direct relation is requested.
-        /// @param mode Selects owned children, supporting recipes, or recipes that consume this premise.
-        /// @param offset Zero-based position in the relation-specific stable index.
-        /// @param limit Maximum references copied; the registry accepts values from 1 through 64.
-        /// @return Typed direct dependency references from this captured revision.
-        [[nodiscard]] core::Result<core::HypothesisDependencyPage>
-        hypothesis_dependencies(const core::HypothesisId& id, core::HypothesisDependencyMode mode, std::size_t offset,
-                                std::size_t limit) const override {
-            const auto view = store_->read_view();
-            return view.hypothesis_dependencies(id, mode, offset, limit);
-        }
-
-        /// Uses the subject posting list to return a bounded, filtered proposition summary page.
-        /// @param subject Stable question anchor whose alternatives are requested.
-        /// @param kind Optional exact versioned-kind filter.
-        /// @param scope Optional exact applicability-scope filter.
-        /// @param offset Zero-based position in the stable filtered identity order.
-        /// @param limit Maximum summaries copied; the registry accepts values from 1 through 64.
-        /// @return Bounded identity/support summaries from the captured registry revision.
-        [[nodiscard]] core::Result<core::HypothesisCandidatePage>
-        hypothesis_candidates(const core::SubjectRef& subject, const std::optional<std::string>& kind,
-                              const std::optional<core::ScopeRef>& scope, std::size_t offset,
-                              std::size_t limit) const override {
-            const auto view = store_->read_view();
-            return view.hypothesis_candidates(subject, kind, scope, offset, limit);
-        }
-
-        /// Returns all candidate IDs for one subject without exposing mutable registry storage.
-        /// @param subject Stable question anchor whose candidate propositions are requested.
-        [[nodiscard]] std::vector<core::HypothesisId> for_subject(const core::SubjectRef& subject) const override {
-            const auto view = store_->read_view();
-            return view.for_subject(subject);
-        }
-
-        /// Uses the registry's subject index to return every exact-entry body alternative.
-        /// @param resource_identity Stable artifact/resource key used when the subjects were created.
-        /// @param entry Space-aware entry shared by the body candidates.
-        /// @return All matching hypothesis IDs in stable order, regardless of current eligibility.
-        [[nodiscard]] std::vector<core::HypothesisId>
-        function_body_candidates_at(std::string_view resource_identity, const core::Address& entry) const override {
-            return for_subject(core::function_body_subject(resource_identity, entry));
-        }
-
-        /// Builds one candidate catalogue under a single registry read lease.
-        /// @param resource_identity Stable artifact/resource key used when candidate subjects were created.
-        /// @param entry Space-aware entry whose complete candidate alternatives are requested.
-        /// @return Body payloads, body-owned names, eligibility, and selection state from this immutable epoch.
-        [[nodiscard]] core::contracts::FunctionBodyCandidateListing
-        function_body_candidate_listing(std::string_view resource_identity, const core::Address& entry) const override {
-            core::contracts::FunctionBodyCandidateListing result;
-            result.revision = revision_;
-            result.selection = function_body_selection_at(resource_identity, entry);
-            auto view = store_->read_view();
-            const auto eligible_values = view.eligible_hypotheses();
-            const std::set<core::HypothesisId> eligible{eligible_values.begin(), eligible_values.end()};
-            const auto body_subject = core::function_body_subject(resource_identity, entry);
-            const auto name_subject = core::function_name_subject(resource_identity, entry);
-            const auto body_ids = view.for_subject(body_subject);
-            const auto name_ids = view.for_subject(name_subject);
-            result.candidates.reserve(body_ids.size());
-            for (const auto& body_id : body_ids) {
-                const auto body_record = view.get(body_id);
-                if (!body_record || body_record->identity.kind != "FunctionBodyHypothesis.v1")
-                    continue;
-                const auto body = core::decode_function_body_hypothesis_payload(body_record->identity.payload_key);
-                if (!body || body->entry != entry)
-                    continue;
-                core::contracts::FunctionBodyCandidate candidate{body_id, *body, eligible.contains(body_id), {}};
-                for (const auto& name_id : name_ids) {
-                    const auto name = view.get(name_id);
-                    if (!name || name->identity.kind != "FunctionNameHypothesis.v1" ||
-                        name->identity.required_references != std::vector<core::HypothesisId>{body_id})
-                        continue;
-                    candidate.names.push_back(core::contracts::FunctionNameCandidate{
-                        name_id, name->identity.payload_key, eligible.contains(name_id)});
-                }
-                std::ranges::sort(candidate.names, {}, &core::contracts::FunctionNameCandidate::id);
-                result.candidates.push_back(std::move(candidate));
-            }
-            std::ranges::sort(result.candidates, {}, &core::contracts::FunctionBodyCandidate::id);
-            return result;
-        }
-
-        /// Queries the immutable resource/space interval index captured by this snapshot.
-        /// @param resource_identity Stable artifact/resource key used when body subjects were created.
-        /// @param address Space-aware program address tested against candidate body claims.
-        /// @return Every matching candidate identity, regardless of current eligibility.
-        [[nodiscard]] std::vector<core::HypothesisId>
-        function_body_candidates_containing(std::string_view resource_identity,
-                                            const core::Address& address) const override {
-            const auto view = store_->read_view();
-            return view.function_body_candidates_containing(resource_identity, address);
-        }
-
-        /// Uses the registry's subject index to return every exact-entry name alternative.
-        /// @param resource_identity Stable artifact/resource key used when the subjects were created.
-        /// @param entry Space-aware entry whose names are queried independently from body candidates.
-        /// @return All matching name-hypothesis IDs in stable order.
-        [[nodiscard]] std::vector<core::HypothesisId>
-        function_name_candidates_at(std::string_view resource_identity, const core::Address& entry) const override {
-            return for_subject(core::function_name_subject(resource_identity, entry));
-        }
-
-        /// Resolves active preference propositions without ranking or mutating the captured candidate partition.
-        /// @param resource_identity Stable resource key used by the body's canonical subject.
-        /// @param entry Space-aware function entry whose durable selection is requested.
-        /// @return One selected candidate, no preference, or an explicit conflicting candidate set.
-        [[nodiscard]] core::contracts::FunctionBodySelection
-        function_body_selection_at(std::string_view resource_identity, const core::Address& entry) const override {
-            auto view = store_->read_view();
-            const auto eligible_values = view.eligible_hypotheses();
-            const std::set<core::HypothesisId> eligible{eligible_values.begin(), eligible_values.end()};
-            const auto selection_subject = core::function_selection_subject(resource_identity, entry);
-            const auto body_subject = core::function_body_subject(resource_identity, entry);
-            core::contracts::FunctionBodySelection result;
-            for (const auto& preference_id : view.for_subject(selection_subject)) {
-                const auto preference = view.get(preference_id);
-                if (!preference || preference->identity.kind != "FunctionSelectionPreference.v1" ||
-                    preference->identity.required_references.size() != 1U || !eligible.contains(preference_id))
-                    continue;
-                const core::HypothesisId candidate_id{preference->identity.payload_key};
-                if (preference->identity.required_references.front() != candidate_id)
-                    continue;
-                const auto candidate = view.get(candidate_id);
-                if (!candidate || candidate->identity.kind != "FunctionBodyHypothesis.v1" ||
-                    candidate->identity.subject != body_subject || !eligible.contains(candidate_id))
-                    continue;
-                result.preference_hypotheses.push_back(preference_id);
-                result.conflicting_candidates.push_back(candidate_id);
-            }
-            std::ranges::sort(result.preference_hypotheses);
-            std::ranges::sort(result.conflicting_candidates);
-            result.conflicting_candidates.erase(
-                std::unique(result.conflicting_candidates.begin(), result.conflicting_candidates.end()),
-                result.conflicting_candidates.end());
-            if (result.conflicting_candidates.size() == 1U) {
-                result.selected_candidate = result.conflicting_candidates.front();
-                result.conflicting_candidates.clear();
-            }
-            return result;
-        }
-
-        /// Computes the grounded eligible set within the captured registry epoch.
-        [[nodiscard]] std::vector<core::HypothesisId> eligible_hypotheses() const override {
-            const auto view = store_->read_view();
-            return view.eligible_hypotheses();
-        }
-
-        /// Computes supported recipes whose premises and exact owners are grounded at this revision.
-        [[nodiscard]] std::vector<core::DerivationId> eligible_derivations() const override {
-            const auto view = store_->read_view();
-            return view.eligible_derivations();
-        }
-
-        /// Returns active assertion tags without consulting a later registry publication.
-        /// @param id Stable recipe identity whose active support tags are requested.
-        [[nodiscard]] std::vector<core::SupportActivationId>
-        active_activations_of(const core::DerivationId& id) const override {
-            const auto view = store_->read_view();
-            return view.active_activations_of(id);
-        }
-
-        /// Returns the active output tags owned by a producer's prior completed run in this snapshot.
-        /// @param producer_id Stable producer namespace used when the prior run was recorded.
-        /// @param scope Exact resource partition used by that run.
-        /// @return Live derivation/tag pairs in stable order, or an empty list before the first completed run.
-        [[nodiscard]] std::vector<std::pair<core::DerivationId, core::SupportActivationId>>
-        producer_publication_activations(std::string_view producer_id, const core::ScopeRef& scope) const override {
-            const auto view = store_->read_view();
-            return view.producer_publication_activations(producer_id, scope);
-        }
-
-        /// Resolves one durable assertion tag inside the registry epoch captured by this query.
-        /// @param id Support tag whose activated recipe is being inspected.
-        /// @return The immutable recipe owner, or no value when the tag is unknown in this snapshot.
-        [[nodiscard]] std::optional<core::DerivationRecord>
-        derivation_for_activation(const core::SupportActivationId& id) const override {
-            const auto view = store_->read_view();
-            return view.derivation_for_activation(id);
-        }
-
-    private:
-        /// Shared ownership keeps the exact immutable registry epoch alive for callers of this query object.
-        std::shared_ptr<const hypotheses::HypothesisStore> store_;
-        /// Project event revision paired with the immutable registry value.
-        core::Revision revision_;
-    };
-
-    /// Counts switched body resources so an address-only legacy query never guesses between artifacts.
-    /// @return Number of resource partitions that have cut function-body authority to hypotheses.
-    [[nodiscard]] std::size_t hypothesis_function_body_authority_count_locked() const {
-        std::set<std::string> resources;
-        for (const auto& [partition, authority] : semantic_authorities_)
-            if (partition.second == core::contracts::SemanticKind::function_body &&
-                authority == core::contracts::SemanticAuthority::hypothesis)
-                resources.insert(partition.first);
-        return resources.size();
-    }
-
-    /// Returns the unique switched resource used by this address-only project query contract.
-    /// @return The sole hypothesis-backed body resource, or no value when none or multiple resources are switched.
-    [[nodiscard]] std::optional<std::string> single_function_body_authority_resource_locked() const {
-        std::optional<std::string> resource;
-        for (const auto& [partition, authority] : semantic_authorities_)
-            if (partition.second == core::contracts::SemanticKind::function_body &&
-                authority == core::contracts::SemanticAuthority::hypothesis) {
-                if (resource)
-                    return std::nullopt;
-                resource = partition.first;
-            }
-        return resource;
-    }
-
-    /// Builds a body-only compatibility anchor when an eligible candidate has no legacy function row.
-    /// @param entry Space-aware function entry that identifies the candidate-only snapshot.
-    /// @return Stable synthetic identity with no name, prototype, or body data from a legacy source.
-    [[nodiscard]] static core::FunctionSnapshot candidate_function_shell(const core::Address& entry) {
-        const auto space = entry.space.name();
-        core::FunctionSnapshot function;
-        function.key = core::FunctionKey{core::EntityId{"hypothesis-function.v1:" + std::to_string(space.size()) + ":" +
-                                                        space + ":" + std::to_string(entry.offset)},
-                                         entry};
-        function.analysis_status = "hypothesis-body";
-        return function;
-    }
-
-    /// Finds every grounded body entry in the selected resource, including entries never seen by a legacy writer.
-    /// @param resource_identity Exact artifact identity selected by the authority-cut event.
-    /// @param query Immutable hypothesis view captured with the projection lock.
-    /// @param eligible Candidate IDs with grounded support in the captured registry epoch.
-    /// @return Ordered unique entries whose eligible body records use canonical matching subjects and payloads.
-    [[nodiscard]] static std::set<core::Address>
-    candidate_function_entries_locked(std::string_view resource_identity, const HypothesisQuerySnapshot& query,
-                                      const std::set<core::HypothesisId>& eligible) {
-        std::set<core::Address> entries;
-        for (const auto& id : eligible) {
-            const auto record = query.hypothesis(id);
-            if (!record || record->identity.kind != "FunctionBodyHypothesis.v1")
-                continue;
-            const auto subject = core::decode_function_body_subject(record->identity.subject);
-            const auto body = core::decode_function_body_hypothesis_payload(record->identity.payload_key);
-            if (!subject || !body || subject->resource_identity != resource_identity || subject->entry != body->entry ||
-                record->identity.subject != core::function_body_subject(resource_identity, body->entry))
-                continue;
-            entries.insert(body->entry);
-        }
-        return entries;
-    }
-
-    /// Replaces only body-owned fields after the resolver finds one eligible body candidate.
-    /// @param legacy_function Compatibility snapshot that still owns name and prototype while those kinds are legacy.
-    /// @param resource_identity Resource key used to index the selected body's subject.
-    /// @param query Immutable hypothesis view captured with the projection lock.
-    /// @param eligible Candidate IDs with grounded support in the captured registry epoch.
-    /// @return A body-resolved compatibility snapshot, or no value for an ambiguity, conflict, or stale candidate.
-    [[nodiscard]] std::optional<core::FunctionSnapshot>
-    resolve_function_body_locked(const core::FunctionSnapshot& legacy_function, std::string_view resource_identity,
-                                 const HypothesisQuerySnapshot& query,
-                                 const std::set<core::HypothesisId>& eligible) const {
-        const auto selection = query.function_body_selection_at(resource_identity, legacy_function.key.entry);
-        if (!selection.conflicting_candidates.empty())
-            return std::nullopt;
-
-        auto selected = selection.selected_candidate;
-        if (!selected) {
-            std::vector<core::HypothesisId> supported_candidates;
-            for (const auto& id : query.function_body_candidates_at(resource_identity, legacy_function.key.entry))
-                if (eligible.contains(id))
-                    if (const auto record = query.hypothesis(id);
-                        record && record->identity.kind == "FunctionBodyHypothesis.v1")
-                        supported_candidates.push_back(id);
-            // A unique supported interpretation needs no artificial preference; alternatives remain an explicit hole.
-            if (supported_candidates.size() != 1U)
-                return std::nullopt;
-            selected = supported_candidates.front();
-        }
-        if (!eligible.contains(*selected))
-            return std::nullopt;
-        const auto record = query.hypothesis(*selected);
-        if (!record || record->identity.kind != "FunctionBodyHypothesis.v1" ||
-            record->identity.subject != core::function_body_subject(resource_identity, legacy_function.key.entry))
-            return std::nullopt;
-        const auto body = core::decode_function_body_hypothesis_payload(record->identity.payload_key);
-        if (!body || body->entry != legacy_function.key.entry || body->body_ranges.empty())
-            return std::nullopt;
-
-        auto resolved = legacy_function;
-        resolved.body = core::AddressRangeSet{};
-        for (const auto& range : body->body_ranges) {
-            if (range.end_exclusive <= range.start)
-                return std::nullopt;
-            resolved.body.add(core::AddressRange{core::Address{body->entry.space, range.start},
-                                                 core::Address{body->entry.space, range.end_exclusive - 1U}});
-        }
-        resolved.instruction_starts = body->instruction_starts;
-        std::vector<core::Instruction> instructions;
-        if (!body->instruction_starts.empty()) {
-            instructions.reserve(body->instruction_starts.size());
-            for (const auto start : body->instruction_starts)
-                if (const auto instruction = instructions_.find(core::Address{body->entry.space, start});
-                    instruction != instructions_.end())
-                    instructions.push_back(instruction->second);
-        } else {
-            // Older or partial candidates may lack an exact start list; range-bounded recovery avoids copying the
-            // entire project listing while still letting the basic-block builder report available decode evidence.
-            for (const auto& range : body->body_ranges) {
-                auto instruction = instructions_.lower_bound(core::Address{body->entry.space, range.start});
-                const auto last = core::Address{body->entry.space, range.end_exclusive - 1U};
-                for (; instruction != instructions_.end() && instruction->first <= last; ++instruction)
-                    if (instruction->first.space == body->entry.space)
-                        instructions.push_back(instruction->second);
-            }
-        }
-        resolved.blocks = core::build_basic_blocks(resolved, instructions);
-        return resolved;
-    }
-
-    /// Counts the five supported hypothesis event families without retaining event-level identifiers.
-    /// @param event Committed envelope whose family is added to the bounded aggregate.
-    /// @param counts Fixed-order counters for hypothesis, derivation, activation, withdrawal, and publication-set events.
-    static void count_hypothesis_event(const core::events::EventEnvelope& event, std::array<std::size_t, 5>& counts) {
-        using namespace core::events;
-        if (event.event_type == hypothesis_recorded_event_type)
-            ++counts[0];
-        else if (event.event_type == derivation_recorded_event_type)
-            ++counts[1];
-        else if (event.event_type == support_activated_event_type)
-            ++counts[2];
-        else if (event.event_type == support_withdrawn_event_type)
-            ++counts[3];
-        else if (event.event_type == producer_publication_set_recorded_event_type)
-            ++counts[4];
-    }
-
-    /// Attaches bounded family totals and TRACE suppression counts to the owning projection operation.
-    /// @param span Aggregate apply or rebuild span that owns the hypothesis replay.
-    /// @param counts Fixed-order event-family counts collected during the operation.
-    /// @param sampled Number of successful event details recorded at TRACE.
-    /// @param suppressed Number of successful event details skipped after the sample cap.
-    static void set_hypothesis_event_summary(telemetry::Span& span, const std::array<std::size_t, 5>& counts,
-                                             std::size_t sampled, std::size_t suppressed) {
-        span.attribute("recode.hypothesis.event.hypothesis_recorded_count", static_cast<std::int64_t>(counts[0]));
-        span.attribute("recode.hypothesis.event.derivation_recorded_count", static_cast<std::int64_t>(counts[1]));
-        span.attribute("recode.hypothesis.event.support_activated_count", static_cast<std::int64_t>(counts[2]));
-        span.attribute("recode.hypothesis.event.support_withdrawn_count", static_cast<std::int64_t>(counts[3]));
-        span.attribute("recode.hypothesis.event.publication_set_count", static_cast<std::int64_t>(counts[4]));
-        span.attribute("recode.hypothesis.event.trace_sample_count", static_cast<std::int64_t>(sampled));
-        span.attribute("recode.hypothesis.event.trace_suppressed_count", static_cast<std::int64_t>(suppressed));
-    }
-
-    /// Applies one typed hypothesis event to a privately staged registry before its project revision is published.
-    /// @param store Candidate registry that becomes visible only after the enclosing event batch succeeds.
-    /// @param event Committed envelope whose body belongs to the hypothesis event schema.
-    /// @param batch_span Parent span retaining operation-level summary and decisive failure identity.
-    /// @param event_index Zero-based position in the ordered apply or rebuild input.
-    /// @param trace_samples Number of successful event details already emitted by this operation.
-    /// @param trace_suppressed Number of successful event details suppressed after the operation-level cap.
-    /// @return Success for non-hypothesis events or a verified registry mutation; otherwise a replay diagnostic.
-    [[nodiscard]] static core::Result<void> apply_hypothesis_event(hypotheses::HypothesisStore& store,
-                                                                   const core::events::EventEnvelope& event,
-                                                                   telemetry::Span& batch_span, std::size_t event_index,
-                                                                   std::size_t& trace_samples,
-                                                                   std::size_t& trace_suppressed) {
-        using namespace core::events;
-        if (event.event_type != hypothesis_recorded_event_type && event.event_type != derivation_recorded_event_type &&
-            event.event_type != support_activated_event_type && event.event_type != support_withdrawn_event_type &&
-            event.event_type != producer_publication_set_recorded_event_type)
-            return {};
-
-        auto decoded = decode_hypothesis_event_payload(event.event_type, event.schema_version, event.payload);
-        if (!decoded) {
-            batch_span.attribute("recode.projection.failure_event_index", static_cast<std::int64_t>(event_index));
-            batch_span.attribute("recode.project.id", event.project.value());
-            batch_span.attribute("recode.project.revision", static_cast<std::int64_t>(event.global_sequence));
-            batch_span.attribute("recode.event.id", event.event_id.value());
-            batch_span.attribute("recode.event.type", event.event_type);
-            batch_span.attribute("recode.event.schema_version", static_cast<std::int64_t>(event.schema_version));
-            batch_span.attribute("recode.event.payload_bytes", static_cast<std::int64_t>(event.payload.size()));
-            telemetry::log(
-                telemetry::Severity::error, "hypothesis", "Durable hypothesis event payload failed schema decoding",
-                std::array{
-                    telemetry::Field{"recode.project.id", event.project.value()},
-                    telemetry::Field{"recode.project.revision", static_cast<std::int64_t>(event.global_sequence)},
-                    telemetry::Field{"recode.event.id", event.event_id.value()},
-                    telemetry::Field{"recode.event.type", event.event_type},
-                    telemetry::Field{"recode.event.schema_version", static_cast<std::int64_t>(event.schema_version)},
-                    telemetry::Field{"recode.event.payload_bytes", static_cast<std::int64_t>(event.payload.size())},
-                    telemetry::Field{"recode.error.code", static_cast<std::int64_t>(decoded.error().code)},
-                    telemetry::Field{"recode.error.message", decoded.error().message.substr(0U, 512U)},
-                    telemetry::Field{"recode.error.remediation", decoded.error().remediation.substr(0U, 512U)}});
-            return std::unexpected(decoded.error());
-        }
-        auto applied = std::visit(
-            [&](const auto& value) -> core::Result<void> {
-                using Value = std::decay_t<decltype(value)>;
-                if constexpr (std::is_same_v<Value, core::HypothesisRecord>) {
-                    // Durable replay must retain old immutable rows so later history events can resolve their IDs;
-                    // the read contract hides retired kinds and current event preflight rejects new writes.
-                    const auto registered = store.replay_hypothesis(value);
-                    if (!registered)
-                        return std::unexpected(registered.error());
-                } else if constexpr (std::is_same_v<Value, core::DerivationRecord>) {
-                    const auto registered = store.add_derivation(value);
-                    if (!registered)
-                        return std::unexpected(registered.error());
-                } else if constexpr (std::is_same_v<Value, HypothesisSupportActivation>) {
-                    const auto activated = store.activate(value.derivation_id, value.activation_id);
-                    if (!activated)
-                        return std::unexpected(activated.error());
-                } else if constexpr (std::is_same_v<Value, HypothesisSupportWithdrawal>) {
-                    const auto withdrawn = store.withdraw(value.activation_id);
-                    if (!withdrawn)
-                        return std::unexpected(withdrawn.error());
-                } else if constexpr (std::is_same_v<Value, HypothesisProducerPublicationSet>) {
-                    const auto replaced = store.replace_producer_publication_set(value);
-                    if (!replaced)
-                        return std::unexpected(replaced.error());
-                }
-                return {};
-            },
-            *decoded);
-        if (!applied) {
-            batch_span.attribute("recode.projection.failure_event_index", static_cast<std::int64_t>(event_index));
-            batch_span.attribute("recode.project.id", event.project.value());
-            batch_span.attribute("recode.project.revision", static_cast<std::int64_t>(event.global_sequence));
-            batch_span.attribute("recode.event.id", event.event_id.value());
-            batch_span.attribute("recode.event.type", event.event_type);
-            batch_span.attribute("recode.event.schema_version", static_cast<std::int64_t>(event.schema_version));
-            telemetry::log(
-                telemetry::Severity::error, "hypothesis", "Durable hypothesis event failed registry validation",
-                std::array{
-                    telemetry::Field{"recode.project.id", event.project.value()},
-                    telemetry::Field{"recode.project.revision", static_cast<std::int64_t>(event.global_sequence)},
-                    telemetry::Field{"recode.event.id", event.event_id.value()},
-                    telemetry::Field{"recode.event.type", event.event_type},
-                    telemetry::Field{"recode.error.code", static_cast<std::int64_t>(applied.error().code)},
-                    telemetry::Field{"recode.error.message", applied.error().message.substr(0U, 512U)},
-                    telemetry::Field{"recode.error.remediation", applied.error().remediation.substr(0U, 512U)}});
-            return std::unexpected(applied.error());
-        }
-        constexpr std::size_t maximum_success_samples = 64U;
-        if (telemetry::enabled(telemetry::Severity::trace, "hypothesis") && trace_samples < maximum_success_samples) {
-            ++trace_samples;
-            telemetry::log(telemetry::Severity::trace, "hypothesis", "Durable hypothesis event was applied",
-                           std::array{telemetry::Field{"recode.project.id", event.project.value()},
-                                      telemetry::Field{"recode.project.revision",
-                                                       static_cast<std::int64_t>(event.global_sequence)},
-                                      telemetry::Field{"recode.event.id", event.event_id.value()},
-                                      telemetry::Field{"recode.event.type", event.event_type},
-                                      telemetry::Field{"recode.projection.event_index",
-                                                       static_cast<std::int64_t>(event_index)}});
-        } else if (telemetry::enabled(telemetry::Severity::trace, "hypothesis")) {
-            ++trace_suppressed;
-        }
-        return {};
     }
 
     /// Creates a borrowed read view whose references remain protected by the projection lock during each query.
@@ -1804,15 +899,14 @@ private:
             instruction.provenance = event.source_service;
             replace_listing_flow_references(references_, instruction);
             instructions_[instruction.key.address] = std::move(instruction);
-        } else if (event.event_type == "FunctionStateChanged" || event.event_type == "FunctionMetadataStateChanged") {
-            const bool metadata_only = event.event_type == "FunctionMetadataStateChanged";
+        } else if (event.event_type == "FunctionStateChanged") {
             auto id = require("id");
             auto space = require("space");
             auto entry = number("entry");
             auto end = number("end");
             auto name = require("name");
             if (!id || !space || !entry || !end || !name ||
-                (!metadata_only && !fields.contains("body_range_count") && *entry > *end))
+                (!fields.contains("body_range_count") && *entry > *end))
                 return std::unexpected(
                     core::Error::make(core::DiagnosticCode::event_corrupt, "Invalid function state event"));
             core::FunctionSnapshot function;
@@ -1835,7 +929,7 @@ private:
                                           "Function state event contains an invalid collection count"));
                 return *value;
             };
-            if (!metadata_only) {
+            {
                 if (fields.contains("body_range_count")) {
                     auto count = bounded_count("body_range_count");
                     if (!count)
@@ -2010,37 +1104,7 @@ private:
                 }
                 function.signature = std::move(signature);
             }
-            if (metadata_only)
-                if (const auto previous = functions_.find(function.key.entry); previous != functions_.end()) {
-                    // Metadata changes replace the legacy name/prototype partition while preserving pre-cut body bytes.
-                    function.body = previous->second.body;
-                    function.instruction_starts = previous->second.instruction_starts;
-                    function.blocks = previous->second.blocks;
-                }
             functions_[function.key.entry] = std::move(function);
-        } else if (event.event_type == core::events::semantic_authority_changed_event_type) {
-            if (event.schema_version != core::events::hypothesis_event_schema_version)
-                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                         "Semantic authority event schema is unsupported"));
-            auto resource = require("resource");
-            auto kind = require("kind");
-            auto authority = require("authority");
-            if (!resource || resource->empty() || !kind || !authority)
-                return std::unexpected(
-                    core::Error::make(core::DiagnosticCode::event_corrupt, "Semantic authority event is incomplete"));
-            std::optional<core::contracts::SemanticKind> parsed_kind;
-            for (const auto candidate :
-                 {core::contracts::SemanticKind::function_body, core::contracts::SemanticKind::function_name,
-                  core::contracts::SemanticKind::function_prototype, core::contracts::SemanticKind::data_type})
-                if (core::contracts::semantic_kind_key(candidate) == *kind) {
-                    parsed_kind = candidate;
-                    break;
-                }
-            // Authority is monotonic in this first migration slice; rollback must use a preserving reader adapter.
-            if (!parsed_kind || *authority != "hypothesis")
-                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                         "Semantic authority event requests an unsupported cut"));
-            semantic_authorities_[{*resource, *parsed_kind}] = core::contracts::SemanticAuthority::hypothesis;
         } else if (event.event_type == "SymbolStateChanged") {
             if (event.schema_version != 1U && event.schema_version != 2U && event.schema_version != core::events::symbol_event_schema_version)
                 return std::unexpected(
@@ -2114,30 +1178,6 @@ private:
             }
             symbols_[symbol.id] = std::move(symbol);
         }
-        // Migration freshness is derived from replayed source rows, not wall-clock time or unrelated project events.
-        if (event.event_type == "ListingStateChanged" || event.event_type == "FunctionStateChanged" ||
-            event.event_type == "FunctionMetadataStateChanged")
-            latest_legacy_function_state_sequence_ = event.global_sequence;
-        else if (event.event_type == "TypeStateChanged" || event.event_type == "TypeRemoved")
-            latest_legacy_type_state_sequence_ = event.global_sequence;
-        else if (event.event_type == "LegacyFunctionStateMigrationManifestRecorded") {
-            LegacyFunctionMigrationCheckpoint checkpoint{
-                event.global_sequence,
-                event.schema_version,
-                fields.contains("manifest_version") ? fields.at("manifest_version") : std::string{},
-                fields.contains("reducer") ? fields.at("reducer") : std::string{},
-                fields.contains("import_status") ? fields.at("import_status") : std::string{},
-                {}};
-            // The prior type map bounds cleanup to migrations this reducer previously owned.
-            for (const auto& [field, value] : fields)
-                if (field.starts_with("data_type_mapping.") && field.ends_with(".type_id") && !value.empty())
-                    checkpoint.data_type_ids.push_back(value);
-            std::ranges::sort(checkpoint.data_type_ids);
-            checkpoint.data_type_ids.erase(
-                std::unique(checkpoint.data_type_ids.begin(), checkpoint.data_type_ids.end()),
-                checkpoint.data_type_ids.end());
-            legacy_function_migration_manifests_[event.aggregate_id] = std::move(checkpoint);
-        }
         last_modified_at_[event.aggregate_id] = event.created_at;
         applied_events_.insert(event.event_id);
         revision_ = core::Revision{event.global_sequence};
@@ -2166,19 +1206,8 @@ private:
     std::map<std::string, core::DataTypeDescriptor> types_;
     /// Generated data-type file bindings indexed by file identity.
     std::map<std::string, core::DataTypeFileBinding> type_files_;
-    /// Event-backed semantic registry published atomically with the corresponding projection batch.
-    std::shared_ptr<hypotheses::HypothesisStore> hypotheses_{std::make_shared<hypotheses::HypothesisStore>()};
-    /// Durable per-resource, per-kind authority cuts; missing entries remain under the legacy event adapter.
-    std::map<std::pair<std::string, core::contracts::SemanticKind>, core::contracts::SemanticAuthority>
-        semantic_authorities_;
     /// Revision at which each data type was last modified.
     std::map<std::string, std::uint64_t> last_modified_at_;
-    /// Last source event that can change the current legacy function/listing snapshot used by shadow import.
-    std::uint64_t latest_legacy_function_state_sequence_{};
-    /// Last source event that can change a type directly referenced by a current legacy function signature.
-    std::uint64_t latest_legacy_type_state_sequence_{};
-    /// Latest replayed migration manifests keyed by their stable resource aggregate.
-    std::map<std::string, LegacyFunctionMigrationCheckpoint> legacy_function_migration_manifests_;
 };
 
 } // namespace recode::runtime::projections

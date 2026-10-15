@@ -84,43 +84,6 @@ public:
         return session_->query();
     }
 
-    /// Returns body alternatives and their durable selection without exposing the artifact-scoped subject key.
-    /// @param entry Space-aware function entry whose candidate bodies are requested.
-    /// @return Complete candidate listing pinned to one project revision.
-    [[nodiscard]] core::contracts::FunctionBodyCandidateListing
-    function_body_candidates_at(const core::Address& entry) const {
-        return session_->function_body_candidates_at(entry);
-    }
-
-    /// Publishes one ordered hypothesis batch through the durable project commit lane.
-    /// @param events Typed hypothesis records, recipes, activations, and withdrawals in dependency order.
-    /// @param expected Expected current project revision for optimistic concurrency.
-    /// @return Revision committed for the complete batch, or an error without publishing a prefix.
-    [[nodiscard]] core::Result<core::Revision>
-    publish_hypothesis_events(std::span<const core::events::HypothesisEvent> events,
-                              std::optional<core::Revision> expected = std::nullopt) {
-        return session_->publish_hypothesis_events(events, expected);
-    }
-
-    /// Publishes compatibility facts and typed hypothesis output in one prevalidated analysis commit.
-    /// @param ordinary_drafts Ordinary analysis events that must commit with the typed producer result.
-    /// @param events Typed records, derivations, assertions, withdrawals, and completed producer sets.
-    /// @param expected Expected revision used to validate the completed output against its pinned read view.
-    /// @param correlation Operation identity shared by ordinary and typed event envelopes.
-    /// @return Revision committed for the whole analysis result, or an error without appending any prefix.
-    [[nodiscard]] core::Result<core::Revision>
-    publish_analysis_batch(std::span<const core::events::EventDraft> ordinary_drafts,
-                           std::span<const core::events::HypothesisEvent> events,
-                           std::optional<core::Revision> expected, const core::CorrelationId& correlation) {
-        return session_->publish_analysis_batch(ordinary_drafts, events, expected, correlation);
-    }
-
-
-
-
-
-
-
     /// Decodes one bounded instruction through the project-scoped Sleigh service.
     /// @param request Typed request containing the caller's inputs for this operation.
     [[nodiscard]] core::Result<core::DecodedInstruction>
@@ -195,14 +158,6 @@ public:
               std::optional<core::FunctionSignature> signature_override = std::nullopt) {
         return session_->decompile(std::move(function), priority, wait_for_capacity,
                                    std::move(local_variable_overrides), std::move(signature_override));
-    }
-
-    /// Queues decompilation of one supported body hypothesis and keeps its stable ID on the result.
-    /// @param candidate_id Durable identity of the body interpretation to decompile.
-    /// @return Task tagged with the requested candidate, or an error if it is stale, unsupported, or foreign.
-    [[nodiscard]] core::contracts::Task<core::Result<core::Decompilation>>
-    decompile_candidate(core::HypothesisId candidate_id) {
-        return session_->decompile_candidate(std::move(candidate_id));
     }
 
     /// Decompiles functions in bounded waves and consumes each result span before releasing its storage.

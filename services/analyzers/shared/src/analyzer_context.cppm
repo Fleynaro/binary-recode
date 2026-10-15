@@ -1,5 +1,5 @@
-// Module purpose: This module owns PE/Sleigh analysis state and legacy selected-map behavior, while retaining bounded
-// discovery proposals when callers need replayable evidence before duplicate rejection and overlap carving.
+// Module purpose: This module owns PE memory, Sleigh decoding, and mutable analysis artifacts. It preserves the
+// established one-function-per-entry model while maintaining exact instruction and body indexes for analyzer callers.
 export module analyzer_context;
 
 import analyzer_types;
@@ -92,31 +92,6 @@ private:
     /// Bounds retained page-local overlap evidence for the duration of one analysis context.
     static constexpr std::size_t maximum_function_body_page_overlap_cache_entries = 32768U;
 
-    /// Compact identity used only when a transient caller counts proposals without retaining their body evidence.
-    struct CandidateProposalFingerprint final {
-        /// Exact entry address remains part of proposal identity.
-        Address entry{};
-        /// First independent rolling digest over proposal metadata and stable instruction identities.
-        std::uint64_t first{};
-        /// Second independent rolling digest reduces collisions in benchmark-only de-duplication.
-        std::uint64_t second{};
-
-        /// Compares compact proposal identities without retaining any range or instruction payload.
-        [[nodiscard]] bool operator==(const CandidateProposalFingerprint&) const noexcept = default;
-    };
-
-    /// Hashes a compact proposal fingerprint for membership in the transient accounting set.
-    struct CandidateProposalFingerprintHash final {
-        /// Produces a well-mixed bucket value from both proposal digests and the exact entry.
-        /// @param fingerprint Compact identity created while validating one complete proposal.
-        /// @return Hash-table bucket value; equality still compares all fingerprint fields.
-        [[nodiscard]] std::size_t operator()(const CandidateProposalFingerprint& fingerprint) const noexcept {
-            const std::uint64_t mixed = fingerprint.entry ^ std::rotl(fingerprint.first, 19) ^
-                                        std::rotl(fingerprint.second, 43);
-            return static_cast<std::size_t>(mixed ^ (mixed >> 32U));
-        }
-    };
-
     /// Commits exactly one bounded result category when a canonical mutation method exits.
     class MutationScope final {
     public:
@@ -183,25 +158,6 @@ private:
 
     /// Aggregate counts are differenced by the manager around each analyzer invocation.
     std::map<std::string, MutationCounts, std::less<>> mutation_counts_;
-
-    /// Builds path-independent provenance from the exact compiled decoder selected by the loaded runtime.
-    /// @param decoder Already initialized decoder whose immutable compiled-byte identity produced instructions.
-    /// @param machine PE machine value that selects the processor-context mode for this analysis.
-    /// @return Stable schema-qualified digest that changes when the decoder bytes or machine mode changes.
-    /// @throws std::runtime_error when the decoder did not expose its loaded compiled-byte identity.
-    [[nodiscard]] static std::string decoder_identity_for(const sleigh_runtime::Decoder& decoder,
-                                                         pe::Machine machine) {
-        constexpr std::string_view specification_prefix{"sleigh-spec-sha256-v1-"};
-        const auto loaded_specification = decoder.specification_fingerprint();
-        if (!loaded_specification.starts_with(specification_prefix) ||
-            loaded_specification.size() != specification_prefix.size() + 64U)
-            throw std::runtime_error("Loaded Sleigh runtime has no valid compiled-byte identity");
-
-        // Candidate provenance follows the immutable translator selected at construction, even if the file path is
-        // replaced after loading; rereading the path here could misidentify the decoder that produced the evidence.
-        return "sleigh-sla-sha256-v1:" + loaded_specification.substr(specification_prefix.size()) +
-               ":pe-machine:" + std::to_string(static_cast<std::uint16_t>(machine));
-    }
 
     /// Combines access evidence when independent decoders identify the same memory relation.
     /// @param left Access classification already stored on the relation.
@@ -1805,8 +1761,6 @@ private:
 
     pe::LoadedPeImage image_;
     mutable sleigh_runtime::Decoder decoder_;
-    /// Machine-independent SLA filename retained as a bounded decode-assumption identity for candidate recipes.
-    std::string decoder_identity_;
     sleigh_runtime::ProcessorContext processor_context_;
     AnalysisOptions options_;
     /// Whether later function commits also allocate a tree node for every byte in their normalized body ranges.
@@ -1878,17 +1832,6 @@ private:
     std::set<Address> external_entries_;
     std::map<Address, std::size_t> potential_function_starts_;
     std::map<Address, FunctionStartProperties> potential_function_properties_;
-    /// Candidate proposals retained before the legacy function map rejects duplicates or carves overlaps.
-    std::vector<FunctionCandidateProposal> function_candidate_proposals_;
-    /// Stores stable append-only proposal positions grouped by entry for exact, bounded duplicate checks.
-    std::unordered_map<Address, std::vector<std::size_t>> function_candidate_proposal_indices_by_entry_;
-    /// Whether complete replay evidence is retained; short-lived benchmark contexts can keep only a compact digest.
-    bool retain_function_candidate_proposals_{true};
-    /// Number of distinct complete proposals, including proposals whose payload a transient caller discards.
-    std::size_t function_candidate_proposal_count_{};
-    /// Compact duplicate identities used only when proposal payloads are intentionally not retained.
-    std::unordered_set<CandidateProposalFingerprint, CandidateProposalFingerprintHash>
-        transient_candidate_proposal_fingerprints_;
     /// Analyzer currently mutating this context; used only to attribute candidate discovery evidence.
     std::string active_analyzer_name_;
     std::vector<AnalysisEvent> pending_events_;
@@ -1913,8 +1856,7 @@ public:
     /// @param image Validated executable contents and PE metadata owned for the analysis lifetime.
     /// @param sla_path Compiled decoder specification path; its content digest and PE machine form proposal provenance.
     AnalysisContext(pe::LoadedPeImage image, std::filesystem::path sla_path)
-        : image_(std::move(image)), decoder_(sla_path),
-          decoder_identity_(decoder_identity_for(decoder_, image_.coff_header().machine)), processor_context_({}) {
+        : image_(std::move(image)), decoder_(std::move(sla_path)), processor_context_({}) {
         // Ghidra's x86 language defaults are part of the processor context, not
         // instruction bytes. Keeping them here is required for correct relative
         // CALL/JMP targets and prevents state leakage between decoded instructions.
@@ -2090,14 +2032,6 @@ public:
     /// because it verifies ranges in real time and discards the context after writing aggregate summaries.
     void set_materialize_function_body_bytes(bool materialize) noexcept {
         materialize_function_body_bytes_ = materialize;
-    }
-
-    /// Selects whether complete candidate bodies are retained for a later persistence adapter.
-    /// @param retain True for replayable proposal payloads; false to keep only compact identities and counts.
-    /// @remarks Configure before analyzer execution. The benchmark CLI disables retention because it verifies each
-    /// selected body live and intentionally discards all full results when the pass ends.
-    void set_retain_function_candidate_proposals(bool retain) noexcept {
-        retain_function_candidate_proposals_ = retain;
     }
 
     /// Decodes one instruction through the owned Sleigh provider without allocating a temporary byte vector.
@@ -2359,16 +2293,14 @@ public:
         return true;
     }
 
-    /// Creates a legacy selected function while retaining its complete proposal before duplicate or overlap loss.
-    /// @param entry Entry address being claimed by this function interpretation.
-    /// @param name Name observed by the producer; downstream identity treats it as separate from body identity.
-    /// @param producer Optional explicit discovery producer; empty uses the active analyzer or direct-call label.
+    /// Creates one function through the established flow, overlap, and thunk rules.
+    /// @param entry Entry address being claimed by this function.
+    /// @param name Optional display name; an empty value uses the canonical address-derived name.
     /// @param work_item_index Optional one-based outer candidate position propagated into long body checkpoints.
     /// @param work_item_total Optional outer candidate count propagated into long body checkpoints.
-    /// @return True when the legacy selected map accepts a new function; duplicate proposals are retained but return
-    /// false.
-    [[nodiscard]] bool create_function(Address entry, std::string name = {}, std::string producer = {},
-                                       std::size_t work_item_index = 0U, std::size_t work_item_total = 0U) {
+    /// @return True when a new function is committed; an existing entry or rejected body returns false.
+    [[nodiscard]] bool create_function(Address entry, std::string name = {}, std::size_t work_item_index = 0U,
+                                       std::size_t work_item_total = 0U) {
         MutationScope mutation{*this, "function"};
         const auto candidate_started = std::chrono::steady_clock::now();
         // Ghidra retries thunk/function creation around overlapping-function
@@ -2383,7 +2315,10 @@ public:
         // every return path without taking ownership of the AnalysisContext itself.
         const std::unique_ptr<void, decltype(cleanup_function)> cleanup(this, cleanup_function);
 
-        const bool entry_already_selected = functions_.contains(entry);
+        if (functions_.contains(entry)) {
+            mutation.finish("duplicate_noop");
+            return false;
+        }
         // CreateFunctionCmd refuses an entry in the middle of an existing
         // instruction; accepting it would create an invalid offcut function body.
         if (is_instruction_offcut(*this, entry)) {
@@ -2419,7 +2354,7 @@ public:
                 return false;
             }
             if (!functions_.contains(*thunk_target) &&
-                !create_function(*thunk_target, {}, {}, work_item_index, work_item_total)) {
+                !create_function(*thunk_target, {}, work_item_index, work_item_total)) {
                 return false;
             }
         }
@@ -2455,40 +2390,13 @@ public:
                 .functions_examined = functions_.size(),
             });
         };
-        std::vector<Address> proposed_starts;
-        proposed_starts.reserve(discovered.size());
-        std::vector<FunctionBodyInstructionIterator> proposed_instructions;
-        proposed_instructions.reserve(discovered.size());
+        std::vector<FunctionBodyInstructionIterator> discovered_instructions;
+        discovered_instructions.reserve(discovered.size());
         std::vector<AddressRange> new_body_ranges;
         new_body_ranges.reserve(discovered.size() / 4U);
-        const auto proposal_producer =
-            producer.empty() ? (active_analyzer_name_.empty() ? "direct-create-function" : active_analyzer_name_)
-                             : std::move(producer);
-        const auto proposal_name = name.empty() ? address_name(entry) : name;
-        const bool count_only_proposals = !retain_function_candidate_proposals_;
-        CandidateProposalFingerprint proposal_fingerprint{
-            entry, 14695981039346656037ULL, 0x9e3779b97f4a7c15ULL};
-        const auto mix_fingerprint_value = [&proposal_fingerprint](std::uint64_t value) {
-            proposal_fingerprint.first = (proposal_fingerprint.first ^ value) * 1099511628211ULL;
-            proposal_fingerprint.second =
-                std::rotl(proposal_fingerprint.second ^ (value + 0x517cc1b727220a95ULL), 23) * 0x94d049bb133111ebULL;
-        };
-        const auto mix_fingerprint_text = [&mix_fingerprint_value](std::string_view text) {
-            mix_fingerprint_value(text.size());
-            for (const unsigned char character : text) {
-                mix_fingerprint_value(character);
-            }
-        };
+        const auto function_name = name.empty() ? address_name(entry) : std::move(name);
         const auto normalization_started = std::chrono::steady_clock::now();
-        bool complete_instruction_evidence = true;
-        if (count_only_proposals) {
-            // Count-only mode hashes evidence identity during the same map lookup used to validate each start. The
-            // context never changes decoded bytes, so a start uniquely identifies the bytes compared by production.
-            mix_fingerprint_text(proposal_name);
-            mix_fingerprint_text(proposal_producer);
-            mix_fingerprint_text(decoder_identity_);
-        }
-        // The traversal already owns stable decoded nodes; reuse them instead of hashing or tree-looking up each start.
+        // The traversal already owns stable decoded nodes; reuse them while building exact body ranges.
         for (const FunctionBodyInstructionIterator instruction : discovered) {
             const Address start = instruction->first;
             const auto& decoded = instruction->second.instruction;
@@ -2496,11 +2404,9 @@ public:
             if (!body_end) {
                 continue;
             }
-            proposed_starts.push_back(start);
-            proposed_instructions.push_back(instruction);
+            discovered_instructions.push_back(instruction);
 
-            // The starts are already ascending from follow_function_body; coalesce their byte ranges here instead of
-            // searching the instruction map a second time in build_body_ranges for every candidate instruction.
+            // Starts are ordered by the traversal, so adjacent instruction bytes can be coalesced in one pass.
             const auto adjacent = new_body_ranges.empty() ? std::optional<Address>{}
                                                           : checked_add(new_body_ranges.back().end, 1U);
             if (!new_body_ranges.empty() && adjacent && start <= *adjacent) {
@@ -2508,78 +2414,12 @@ public:
             } else {
                 new_body_ranges.push_back(AddressRange{start, *body_end});
             }
-
-            if (count_only_proposals) {
-                mix_fingerprint_value(start);
-                mix_fingerprint_value(decoded.length);
-                if (decoded.bytes.size() != decoded.length) {
-                    complete_instruction_evidence = false;
-                }
-            }
         }
-        report_candidate_stage("body normalization and fingerprint", normalization_started,
-                               std::format("{} starts, {} ranges", proposed_starts.size(), new_body_ranges.size()));
+        report_candidate_stage("body normalization", normalization_started,
+                               std::format("{} starts, {} ranges", discovered_instructions.size(),
+                                           new_body_ranges.size()));
         if (new_body_ranges.empty() || !body_ranges_contain_address(new_body_ranges, entry)) {
             mutation.finish("rejected");
-            return false;
-        }
-        if (count_only_proposals) {
-            mix_fingerprint_value(new_body_ranges.size());
-            for (const auto& range : new_body_ranges) {
-                mix_fingerprint_value(range.start);
-                mix_fingerprint_value(range.end);
-            }
-        }
-        // Preserve the uncarved discovery claim first; selected-map overlap reconciliation below is intentionally
-        // lossy and cannot be used as a source for candidate-aware migration.
-        const auto& proposal_ranges = new_body_ranges;
-        const std::vector<Address>& proposal_instruction_starts = proposed_starts;
-        const auto proposal_started = std::chrono::steady_clock::now();
-        if (retain_function_candidate_proposals_) {
-            std::vector<recode::core::FunctionInstructionEvidence> proposal_instruction_evidence;
-            proposal_instruction_evidence.reserve(proposal_instruction_starts.size());
-            for (const FunctionBodyInstructionIterator instruction : proposed_instructions) {
-                const auto& decoded = instruction->second.instruction;
-                if (decoded.length == 0U || decoded.bytes.size() != decoded.length) {
-                    complete_instruction_evidence = false;
-                    break;
-                }
-                proposal_instruction_evidence.push_back(
-                    recode::core::FunctionInstructionEvidence{instruction->first, decoded.bytes});
-            }
-            const auto same_entry_proposals = function_candidate_proposal_indices_by_entry_.find(entry);
-            const bool duplicate_proposal =
-                same_entry_proposals != function_candidate_proposal_indices_by_entry_.end() &&
-                std::ranges::any_of(same_entry_proposals->second, [&](std::size_t proposal_index) {
-                    const auto& proposal = function_candidate_proposals_[proposal_index];
-                    return proposal.name == proposal_name && proposal.body_ranges == proposal_ranges &&
-                           proposal.instruction_starts == proposal_instruction_starts &&
-                           proposal.producer == proposal_producer && proposal.decoder_identity == decoder_identity_ &&
-                           proposal.instruction_evidence == proposal_instruction_evidence;
-                });
-            if (complete_instruction_evidence && !duplicate_proposal) {
-                // Exact replay evidence remains the production default for the legacy persistence adapter.
-                const std::size_t proposal_index = function_candidate_proposals_.size();
-                function_candidate_proposals_.push_back(FunctionCandidateProposal{
-                    entry, proposal_name, proposal_ranges, proposal_instruction_starts, proposal_producer,
-                    decoder_identity_, std::move(proposal_instruction_evidence)});
-                function_candidate_proposal_indices_by_entry_[entry].push_back(proposal_index);
-                ++function_candidate_proposal_count_;
-                record_mutation("function_candidate_proposal", "applied");
-            }
-        } else {
-            if (complete_instruction_evidence &&
-                transient_candidate_proposal_fingerprints_.insert(proposal_fingerprint).second) {
-                ++function_candidate_proposal_count_;
-                record_mutation("function_candidate_proposal", "applied");
-            }
-        }
-        report_candidate_stage("proposal evidence bookkeeping", proposal_started,
-                               std::format("{} total proposals", function_candidate_proposal_count_));
-        // The second proposal at an occupied entry remains evidence, but changing the legacy selected row here would
-        // violate existing clients' one-function-per-entry contract.
-        if (entry_already_selected) {
-            mutation.finish("duplicate_noop");
             return false;
         }
 
@@ -2842,7 +2682,7 @@ public:
         const auto commit_started = std::chrono::steady_clock::now();
         std::set<Address> new_starts;
         std::size_t retained_range_index{};
-        for (const FunctionBodyInstructionIterator instruction : proposed_instructions) {
+        for (const FunctionBodyInstructionIterator instruction : discovered_instructions) {
             const Address start = instruction->first;
             const auto end = instruction_end(start, instruction->second.instruction.length);
             if (!end) {
@@ -2879,7 +2719,7 @@ public:
             }
         }
 
-        Function function{entry, proposal_name, {}, {}, {}, false, false};
+        Function function{entry, function_name, {}, {}, {}, false, false};
         assign_body_from_starts(*this, function, std::move(new_starts));
         if (thunk_target && *thunk_target != entry && !thunk_target_is_import) {
             function.thunk = true;
@@ -3934,25 +3774,6 @@ public:
     /// Returns functions in deterministic entry-address order.
     [[nodiscard]] const std::map<Address, Function>& functions() const noexcept {
         return functions_;
-    }
-
-    /// Returns retained function proposals before legacy selected-map normalization.
-    /// @return Stable insertion-order proposals with independent producer attribution, or an empty vector when a
-    /// transient caller selected count-only proposal tracking.
-    [[nodiscard]] const std::vector<FunctionCandidateProposal>& function_candidate_proposals() const noexcept {
-        return function_candidate_proposals_;
-    }
-
-    /// Returns the number of distinct complete function proposals observed by this context.
-    /// @return Exact duplicate-aware count; count-only callers de-duplicate using compact 128-bit proposal fingerprints.
-    [[nodiscard]] std::size_t function_candidate_proposal_count() const noexcept {
-        return function_candidate_proposal_count_;
-    }
-
-    /// Returns the SLA filename used to produce decoder evidence without retaining its machine-local parent path.
-    /// @return Stable filename identity associated with decoded instruction bytes in this context.
-    [[nodiscard]] const std::string& decoder_identity() const noexcept {
-        return decoder_identity_;
     }
 
     /// Returns the versioned compiled-SLA identity of the translator that produced this context's instructions.

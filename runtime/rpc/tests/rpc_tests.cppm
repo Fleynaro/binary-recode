@@ -212,30 +212,30 @@ private:
     std::filesystem::path directory_;
 };
 
-/// Owns an isolated event-backed project so RPC serialization tests can publish durable hypotheses directly.
-class ScopedHypothesisRpcProject final {
+/// Owns an isolated event-backed project for RPC integration checks that require a real project facade.
+class ScopedRpcProject final {
 public:
     /// Opens an empty project in a unique temporary directory for one service-boundary test.
     /// @throws std::runtime_error when the event-backed project cannot be opened.
-    ScopedHypothesisRpcProject()
+    ScopedRpcProject()
         : directory_(std::filesystem::temp_directory_path() /
-                     ("recode-rpc-hypothesis-bytes-" +
+                     ("recode-rpc-project-" +
                       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))),
           runtime_(std::make_shared<runtime_project::RuntimeCore>()) {
         runtime_project::ProjectConfig config;
-        config.id = core::ProjectId{"rpc-hypothesis-bytes-" +
+        config.id = core::ProjectId{"rpc-project-" +
                                     std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())};
         config.directory = directory_;
         auto opened = runtime_api::ProjectFacade::open(runtime_, std::move(config));
         if (!opened) {
             runtime_->shutdown();
-            throw std::runtime_error("Could not open hypothesis RPC test project: " + opened.error().message);
+            throw std::runtime_error("Could not open RPC test project: " + opened.error().message);
         }
         facade_ = std::move(*opened);
     }
 
     /// Closes the project and removes its temporary durable event history without throwing during test cleanup.
-    ~ScopedHypothesisRpcProject() {
+    ~ScopedRpcProject() {
         if (facade_)
             static_cast<void>(facade_->close());
         if (runtime_)
@@ -256,7 +256,7 @@ private:
     std::filesystem::path directory_;
     /// Runtime owner whose event, worker, and session services outlive the project facade.
     std::shared_ptr<runtime_project::RuntimeCore> runtime_;
-    /// Facade through which the test seeds durable hypothesis records and obtains query views.
+    /// Facade used by the integration check to read the opened project.
     std::shared_ptr<runtime_api::ProjectFacade> facade_;
 };
 
@@ -391,7 +391,7 @@ TEST(RuntimeRpcGeneratedFunctionArtifact, PreservesCanonicalCallOperatorName) {
 
 /// Verifies an inter-function tail branch is reported as a callee while a branch inside the current body is not.
 TEST(RuntimeRpcFunctionReport, ReportsCrossFunctionTailBranchesAsCallees) {
-    ScopedHypothesisRpcProject project;
+    ScopedRpcProject project;
     ASSERT_TRUE(project.facade());
 
     const core::AddressSpaceId ram{"ram"};
@@ -548,14 +548,10 @@ TEST(RuntimeRpcProtocol, MethodMetadataIsUniqueAndCoversDirectDispatcher) {
         std::string_view{"cfg/get"},
         std::string_view{"debug/attach"},
         std::string_view{"debug/launch"},
-        std::string_view{"decompiler/candidateGet"},
         std::string_view{"decompiler/get"},
         std::string_view{"events/facets"},
         std::string_view{"events/get"},
         std::string_view{"events/list"},
-        std::string_view{"function/candidate/select"},
-        std::string_view{"function/candidates"},
-        std::string_view{"hypothesis/list"},
         std::string_view{"function/dependencies"},
         std::string_view{"function/get"},
         std::string_view{"function/prototype/search"},
@@ -563,7 +559,6 @@ TEST(RuntimeRpcProtocol, MethodMetadataIsUniqueAndCoversDirectDispatcher) {
         std::string_view{"function/reports/generate"},
         std::string_view{"function/resolveAddress"},
         std::string_view{"highPcode/get"},
-        std::string_view{"hypothesis/graph/neighborhood"},
         std::string_view{"instruction/delete"},
         std::string_view{"instructions/get"},
         std::string_view{"listing/bookmark/create"},
@@ -1402,7 +1397,6 @@ TEST(RuntimeRpcServer, ClassifiesAllWriteMethods) {
         std::string_view{"project/close"},
         std::string_view{"analysis/start"},
         std::string_view{"instruction/delete"},
-        std::string_view{"function/candidate/select"},
         std::string_view{"listing/bookmark/create"},
         std::string_view{"listing/bookmark/update"},
         std::string_view{"listing/bookmark/delete"},
@@ -1433,11 +1427,6 @@ TEST(RuntimeRpcServer, ClassifiesAllWriteMethods) {
     EXPECT_FALSE(Server::is_write_method("project/status"));
     EXPECT_FALSE(Server::is_write_method("listing/bookmarks"));
     EXPECT_FALSE(Server::is_write_method("search/global"));
-    EXPECT_FALSE(Server::is_write_method("function/candidates"));
-    EXPECT_FALSE(Server::is_write_method("hypothesis/list"));
-    EXPECT_FALSE(Server::is_write_method("hypothesis/graph/neighborhood"));
-    EXPECT_FALSE(Server::is_write_method("decompiler/candidateGet"));
-    EXPECT_FALSE(Server::is_write_method("hypothesis/graph/neighborhood"));
 }
 
 /// Verifies every generated-source mutation has the detailed invalidation event in addition to write completion.
@@ -1450,7 +1439,6 @@ TEST(RuntimeRpcServer, ClassifiesAllSourceChangeMethods) {
         std::string_view{"source/setBitFieldSize"},
         std::string_view{"source/setComment"},
         std::string_view{"source/refreshEntity"},
-        std::string_view{"function/candidate/select"},
         std::string_view{"type/create"},
         std::string_view{"type/update"},
         std::string_view{"type/delete"},
@@ -1463,7 +1451,6 @@ TEST(RuntimeRpcServer, ClassifiesAllSourceChangeMethods) {
         EXPECT_TRUE(Server::is_write_method(method)) << method;
     }
     EXPECT_FALSE(Server::is_source_change_method("listing/bookmark/create"));
-    EXPECT_FALSE(Server::is_source_change_method("hypothesis/list"));
     EXPECT_FALSE(Server::is_source_change_method("project/close"));
     EXPECT_FALSE(Server::is_source_change_method("runtimePatch/editFunction"));
     EXPECT_FALSE(Server::is_source_change_method("runtimePatch/createTests"));

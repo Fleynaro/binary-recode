@@ -1245,7 +1245,7 @@ The current analyzer-side FID cache uses path, size, and modification time. The 
 
 ### 12.1 Separation
 
-The current hypothesis is correct:
+The current architectural division remains correct:
 
 - analyzer **implementation** belongs in `services/analyzers`;
 - analyzer **registration, dependency validation, trigger coalescing, execution, progress, retries, and lifecycle** belong in `runtime/analysis`.
@@ -2025,30 +2025,6 @@ Cancellation is cooperative:
 
 This deliberately corrects the current behavior where cancellation clears `AnalysisContext::pending_events_` while earlier direct mutations remain. In the final architecture, committed mutations always have their event history; only uncommitted proposals are discarded.
 
-## 20. Future Knowledge/Facts/Hypotheses Layer
-
-The initial projection is conventional and must remain the default. The architecture leaves room for a future knowledge projection as another event subscriber:
-
-```mermaid
-flowchart TB
-    E[Event store]
-    N[Normal software-model projection]
-    K[Knowledge projection]
-    F[Facts]
-    EV[Evidence]
-    H[Hypotheses]
-    PR[Provenance]
-
-    E --> N
-    E --> K
-    K --> F
-    K --> EV
-    K --> H
-    K --> PR
-```
-
-The event payload should preserve source service, confidence/score, revision, and evidence references so that a future fact/hypothesis projection can construct provenance. The normal projection should not require RDF libraries, triples, or hypothesis resolution. A `ConstantFact`, `FunctionIdMatch`, or `SwitchFact` can initially be an ordinary typed row and later be projected into a knowledge graph without changing the source event.
-
 ## Architectural Decisions
 
 ### 21.1 `core` versus `runtime`
@@ -2236,7 +2212,7 @@ These questions do not invalidate the architecture, but must be resolved during 
 1. Initial scope is one primary `.exe` per `Project`, although the artifact model can later support auxiliary files/libraries.
 2. C++23 modules, MSVC, CMake, Ninja, vcpkg, GoogleTest, and the repository's build wrappers remain the supported toolchain.
 3. The original Ghidra Java and native C++ sources remain available in this repository as port references and are not runtime dependencies of the final C++ system.
-4. The first conventional projection is sufficient for current users; RDF/fact/hypothesis storage is a future projection, not a prerequisite.
+4. The first conventional projection is sufficient for current users; secondary graph storage is a future projection, not a prerequisite.
 5. A project is an in-process object; no network service boundary is required.
 6. The event log is authoritative for project history, but input artifact bytes remain an external/managed resource and are not necessarily copied into the log.
 7. Service results are immutable snapshots/proposals. A service may maintain private caches but cannot mutate another service's state or projection.

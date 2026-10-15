@@ -21,7 +21,7 @@ region for every non-empty range while preserving original first-match behavior 
 - Named exports are classified as functions when their target is executable, or when they are forwarders; targets in non-executable sections become data symbols so search and project consumers can preserve exported globals.
 - Canonical x86 Sleigh language IDs are selected from the COFF machine enum, while `PeLoadResult.details.machine` remains a human-readable display label; this keeps downstream decoders and ABI profile selection independent of presentation wording.
 - `PeLoadResult` now retains canonical imported/exported [`Symbol`](../../core/domain/symbol.cppm) values and [`Relocation`](../../core/domain/relocation.cppm) values in addition to parser-specific detail strings.
-- `PeLoadResult.artifact` carries the exact SHA-256 and byte size of the parsed source. Caller-supplied values are checked against those bytes; omitted values are filled so project analysis can scope durable hypotheses to the actual binary.
+- `PeLoadResult.artifact` carries the exact SHA-256 and byte size of the parsed source. Caller-supplied values are checked against those bytes; omitted values are filled so project analysis can scope persisted results to the actual binary.
 - Project ingestion compares the fact parse with the separately retained memory-image parse before committing either view, rejecting a file replacement between the two opens.
 - The service does not create functions, mutate symbols, write SQLite, or write `events.log`; project ingestion emits events through the runtime coordinator.
 - Runtime telemetry records bounded parse/load/open-image spans with image, region, import, export, and relocation counts; binary paths and bytes are not emitted as attributes.

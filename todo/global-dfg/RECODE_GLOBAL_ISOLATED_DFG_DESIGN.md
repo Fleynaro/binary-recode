@@ -37,7 +37,7 @@ The global system must support:
 - Do not reconstruct formal parameter lists before data-flow analysis.
 - Do not merge `Funcdata` objects into one native SSA graph.
 - Do not materialize all possible stack offsets or all possible heaps as per-byte SSA variables.
-- Do not assume a field guarded by `type == 1` proves C++ inheritance; generate evidence/hypotheses, not premature declarations.
+- Do not assume a field guarded by `type == 1` proves C++ inheritance; generate evidence/interpretations, not premature declarations.
 - Do not promise exact alias resolution, complete indirect-call target recovery, or decidable path feasibility.
 
 ---
@@ -375,7 +375,7 @@ Analysis sketch (per location/bit-range):
 
 This separates `ReadBeforeWrite` from merely seeing a register on both sides of some operation.
 
-**Parameter recovery is a later hypothesis:** even definite local machine reads may be prologue spills, register-save conventions, canaries, frame manipulation, or exceptional/unwind machinery; only the machine-level read fact is canonical.
+**Parameter recovery is a later interpretation:** even definite local machine reads may be prologue spills, register-save conventions, canaries, frame manipulation, or exceptional/unwind machinery; only the machine-level read fact is canonical.
 
 ---
 
@@ -985,13 +985,13 @@ X is reached with object tag ∈ {1, 2}
 X reads offset +0x20 in both observed contexts
 ```
 
-**What this does NOT prove:** that X's argument has an actual C++ base type named `Entity`, or that no other kinds call X. The justified hypothesis is that `+0x20` is **shared or compatible across the two observed object variants**; candidate shared header/common role/common base should be ranked with confidence and corroborated by other evidence.
+**What this does NOT prove:** that X's argument has an actual C++ base type named `Entity`, or that no other kinds call X. The justified interpretation is that `+0x20` is **shared or compatible across the two observed object variants**; candidate shared header/common role/common base should be ranked with confidence and corroborated by other evidence.
 
 If X also internally tests the discriminator and accesses different offsets in each branch, combine the caller context and X's local guard to associate each field with its **feasible** variant.
 
 ### 10.3 Object binding is mandatory
 
-The caller guard must refer to the **same logical object** as the callee's field access before combining them into a discriminator hypothesis.
+The caller guard must refer to the **same logical object** as the callee's field access before combining them into a discriminator interpretation.
 
 Check relationships such as:
 
@@ -1057,7 +1057,7 @@ Where calls are recursively nested, use call/return context-sensitive summaries 
 
 ### 10.7 Efficient reverse contextual queries
 
-The important API for hypothesis generation is:
+The important API for interpretation generation is:
 
 ```cpp
 std::vector<ContextualAccess> findContextsOfAccess(
@@ -1081,9 +1081,9 @@ Cache results by `(access, boundary-context signature, target revision, guard/al
 
 ---
 
-## 11. Field-access detection and discriminator hypothesis generation
+## 11. Field-access detection and discriminator interpretation generation
 
-Create a dedicated analytical consumer on top of the global virtual DFG; keep the **hypothesis layer** separate from canonical machine facts.
+Create a dedicated analytical consumer on top of the global virtual DFG; keep the **interpretation layer** separate from canonical machine facts.
 
 ### 11.1 Find object field accesses without types
 
@@ -1145,7 +1145,7 @@ TagCandidate(+0x04, width=4):
     unresolved access groups
 ```
 
-Take care: a flag/mode discriminator, vtable comparison, tagged pointer, length check, error-code guard or bounds check can look similar. Rank and test **why** a discriminator hypothesis is warranted.
+Take care: a flag/mode discriminator, vtable comparison, tagged pointer, length check, error-code guard or bounds check can look similar. Rank and test **why** a discriminator interpretation is warranted.
 
 ### 11.3 Evidence model
 
@@ -1181,7 +1181,7 @@ Then estimate:
 - **Variant-specific field candidates:** only observed under one or subset of tag values, with sufficiently broad evidence; absence of an access in another branch does not prove impossibility.
 - **Overlaid/union fields:** same offset with incompatible guarded interpretations, bit widths or access patterns.
 - **Nested variants:** discriminator inside a subobject, or a second tag combined with a parent tag.
-- **Hierarchy hypotheses:** common structural prefix and behavior across tag variants; possibly composition, tagged unions, inheritance or merely common handling.
+- **Hierarchy interpretations:** common structural prefix and behavior across tag variants; possibly composition, tagged unions, inheritance or merely common handling.
 
 Keep explicit **observed** versus **proven exhaustive** distinctions.
 
@@ -1208,13 +1208,13 @@ Evidence: separate Y→X and Z→X context paths and pointer bindings
 Residual unknown call contexts: yes/no/unknown
 ```
 
-Never automatically assign the callee a single type `Entity` as a canonical fact. A ranking/scoring/hypothesis engine can propose that interpretation using multiple independent structural and behavioral signals.
+Never automatically assign the callee a single type `Entity` as a canonical fact. A ranking/scoring/interpretation engine can propose that interpretation using multiple independent structural and behavioral signals.
 
-### 11.6 Interaction with semantic tags and ReCode hypothesis engine
+### 11.6 Interaction with semantic tags and ReCode interpretation engine
 
 A semantic tag like `ammo` attached to a field/value should flow through **justified data dependencies**, optionally through reversible/value-preserving transformations. `MayDepend`, `MustDepend`, address dependence, control dependence and purely possible alias edges should remain distinct to prevent arbitrary semantic contamination.
 
-A `DiscriminatorHypothesis` can refer to canonical `MemoryAccessId`/`PredicateId` and related `GuardedFieldEvidence` records. Adjusting a hypothesis or assigning a C++ class name must **not mutate machine-grounded SSA nodes or local CFG**; it updates hypothesis projections and downstream C++ decompilation/presentation only.
+A `DiscriminatorInterpretation` can refer to canonical `MemoryAccessId`/`PredicateId` and related `GuardedFieldEvidence` records. Adjusting a interpretation or assigning a C++ class name must **not mutate machine-grounded SSA nodes or local CFG**; it updates interpretation projections and downstream C++ decompilation/presentation only.
 
 ---
 
@@ -1421,7 +1421,7 @@ findFieldAccesses(baseFamily, offset=0x30, includesContexts=true)
 resolveCallInput(callId, RDX)
 
 // After indirect target is resolved, what field evidence was added?
-diffHypothesisEvidence(summaryVersionOld, summaryVersionNew)
+diffInterpretationEvidence(summaryVersionOld, summaryVersionNew)
 ```
 
 ### 13.5 Storage and project consistency
@@ -1435,7 +1435,7 @@ ReCode currently separates `core` values/contracts/events, `services` analysis, 
 
 **Suggested location:** `services/interprocedural_dataflow/`, with subpackages `builder/`, `graph/`, `resolver/`, `calls/`, `memory/`, `guards/`, `summaries/`, `traversal/`, `recovery/`, `tests/`. Exact naming should follow the actual repository module conventions.
 
-Raw machine facts/immutable binary inputs and authoritative discovered call-target mutations follow the project's existing event/projection model. **Derived graphs, caches, fixed-point summaries, context reports and visualizations are rebuildable analysis artifacts**, not necessarily an event for every temporary SSA node. Maintain provenance and version/invalidations, and only persist durable facts/hypotheses when that matches existing project rules.
+Raw machine facts/immutable binary inputs and authoritative discovered call-target mutations follow the project's existing event/projection model. **Derived graphs, caches, fixed-point summaries, context reports and visualizations are rebuildable analysis artifacts**, not necessarily an event for every temporary SSA node. Maintain provenance and version/invalidations, and only persist durable facts/interpretations when that matches existing project rules.
 
 ---
 
@@ -1448,12 +1448,12 @@ Raw machine facts/immutable binary inputs and authoritative discovered call-targ
 | Add/resolve indirect callee target | **No** | Refresh target relation and affected summaries | Reevaluate affected contextual queries |
 | Remove/disprove candidate target | **No** | Refresh target set, join/residual completeness | Reevaluate affected contexts |
 | Discover caller of a known function | **No** | Add inverse-index link; invalidate affected contextual summaries | New contextual evidence |
-| Change known prototype/C++ type | **No** | None, unless an analysis provides independently justified machine facts | Update presentation/hypotheses only |
+| Change known prototype/C++ type | **No** | None, unless an analysis provides independently justified machine facts | Update presentation/interpretations only |
 | Change compiler ABI assumption | Usually no local machine ops; **may** change boundary policy/effect envelope and dependent artifacts | Recompute affected resolvers and summaries | Reevaluate contexts |
 | New alias/points-to evidence | **No** if memory overlay designed correctly | Update alias-dependent resolvers/summaries | Refresh object/discriminator evidence |
 | New recovered CFG successor or function boundary | **Yes**, new local graph version | Invalidate links and summaries that reference old version | Recompute affected guards |
 | Machine bytes/Sleigh spec/processor context change | **Yes** | Dependent invalidation | Recompute local and contextual evidence |
-| New tag/class/discriminator hypothesis | **No** | No machine-state effect | Update hypothesis layer; optional prioritized re-analysis |
+| New tag/class/discriminator interpretation | **No** | No machine-state effect | Update interpretation layer; optional prioritized re-analysis |
 
 ### 14.2 Immutable revisions and snapshots
 
@@ -1466,7 +1466,7 @@ call-target relation revision
 ABI/machine-effect policy revision
 alias-memory model revision
 summary revision
-hypothesis revision (if requested)
+interpretation revision (if requested)
 ```
 
 Do not let half of a global traversal use old targets and the other half use new targets without explicitly declaring mixed revision behavior. Snapshot/RCU-style readers or immutable revisioned views are appropriate; writers can publish changes atomically after validating dependency revisions.
@@ -1534,9 +1534,9 @@ A changed link should induce **invalidation proportional to the affected depende
 
 - Per-call-site guard translation, object binding, memory-stability checks.
 - Field access normalization, discriminator candidate indexing, contextual evidence aggregation.
-- Evidence-to-hypothesis interfaces with separate confidence/provenance.
+- Evidence-to-interpretation interfaces with separate confidence/provenance.
 
-**Gate:** the X/Y/Z example yields both tag values `{1,2}` as distinct contexts and a tentative shared-field hypothesis; it does **not** assert proven `Entity` C++ inheritance.
+**Gate:** the X/Y/Z example yields both tag values `{1,2}` as distinct contexts and a tentative shared-field interpretation; it does **not** assert proven `Entity` C++ inheritance.
 
 **Phase 6 — scale, reliability, and production integration**
 
@@ -1613,7 +1613,7 @@ Use **isolated, hand-authored Low P-code fixtures** with controlled CFGs and pre
 | `GuardModifiedInsideCallee` | X writes `type` before field access | Does not assume call-entry type value persists as current memory. |
 | `ContextSpecificXFields` | X branches internally on type, Y/Z constrain type differently | Compatible contexts filter internal alternatives without graph cloning. |
 | `NestedTagHierarchy` | Two-level type/flags discriminator | Distinct nested guard predicates and field sets. |
-| `CommonFieldNotInheritanceProof` | X accesses common offset under two tags | Emits shared-layout hypothesis, **not** a proven class hierarchy. |
+| `CommonFieldNotInheritanceProof` | X accesses common offset under two tags | Emits shared-layout interpretation, **not** a proven class hierarchy. |
 | `CallContextCycles` | Recursive X/Y graph | Bounded, memoized context processing with completeness marker. |
 
 ### 16.5 Incremental, persistence and scalability
@@ -1639,7 +1639,7 @@ Each generated Markdown test report should include:
 4. Selected `resolveValueAt`/memory query traces (including implicit entries).
 5. Local vs effective `MayRead/MustRead/Unknown`, with termination policy.
 6. Local and contextual guards with object bindings, alias certainty and provenance.
-7. Expected and actual discriminator/field evidence, including alternative hypotheses.
+7. Expected and actual discriminator/field evidence, including alternative interpretations.
 8. Completeness/budget diagnostics, cache invalidations, and measured query costs where relevant.
 9. A diff against the previous golden report when explicitly updating snapshots.
 
@@ -1684,12 +1684,12 @@ Real compiled regression fixtures should exercise MSVC optimization levels, intr
 - [ ] Query budgets explicitly signal incomplete results.
 - [ ] Cache invalidation is versioned and reverse-dependency-aware.
 
-**Hypothesis quality**
+**Interpretation quality**
 
 - [ ] Shared guarded field access generates evidence for possible shared layout, not proof of inheritance.
 - [ ] `MayDepend`, direct value dependence, control dependence and may-alias are distinguished.
 - [ ] Multiple object layouts with coincident numeric offsets are not merged without object-binding evidence.
-- [ ] Every recovered tag/field/class hypothesis links to stable instruction, SSA, guard, context and call-chain provenance.
+- [ ] Every recovered tag/field/class interpretation links to stable instruction, SSA, guard, context and call-chain provenance.
 
 ---
 
@@ -1704,7 +1704,7 @@ Real compiled regression fixtures should exercise MSVC optimization levels, intr
 7. **Contextual guards require object binding and memory-stability reasoning.** A tag checked on a different or mutated object must not become a class discriminator fact.
 8. **Candidate CALLIND targets never imply completeness by default.** Keep residual unknown effects until exhaustiveness is demonstrated.
 9. **May/unknown/negative certainty must be explicit.** Never mistake “not materialized in SSA” for “proven unused.”
-10. **Evidence first, type hypothesis later.** Recovered `Entity`, `Vehicle`, `Ped`, `PhysicsObject` and class hierarchy labels are interpretations, not inputs to the canonical IR.
+10. **Evidence first, type interpretation later.** Recovered `Entity`, `Vehicle`, `Ped`, `PhysicsObject` and class hierarchy labels are interpretations, not inputs to the canonical IR.
 
 The most important deliverable is the following behavior:
 

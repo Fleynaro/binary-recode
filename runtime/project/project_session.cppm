@@ -1,6 +1,6 @@
 // Module purpose: This module owns one project's event history, commit lane, projections, lock, and analysis lifecycle
-// so mutations remain serialized. It also routes user body writes through candidate hypotheses after the per-resource
-// function-body authority cut and schedules bounded native analysis waves from newly committed trigger events.
+// so mutations remain serialized. It commits direct project entities and schedules bounded native analysis waves from
+// newly committed trigger events.
 export module recode.runtime.project.session;
 
 import std;
@@ -39,11 +39,6 @@ namespace decompiler_service = recode::services::decompiler;
 namespace project_loading = recode::runtime::project::loading;
 namespace project_analysis = recode::runtime::project::analysis;
 
-/// Stable event name for an atomic manifest that records which current legacy function rows were shadow-imported.
-inline constexpr std::string_view legacy_function_migration_manifest_event_type{
-    "LegacyFunctionStateMigrationManifestRecorded"};
-/// Names the current migration reducer so opens can safely upgrade older shadow manifests without duplicate imports.
-inline constexpr std::string_view legacy_function_import_reducer{"legacy-current-function-import.v4"};
 /// Bounds committed trigger envelopes retained while automatic native analysis is waiting or running.
 inline constexpr std::size_t maximum_automatic_analysis_pending_events{4096U};
 /// Bounds retained payload bytes so a burst of large analysis events cannot exhaust session memory.
@@ -139,13 +134,6 @@ public:
             if (const auto committed = session->commit(std::span{&created, 1}, std::nullopt); !committed)
                 return fail_open("create_initial_project_event", committed.error());
         }
-        telemetry::Span migration_span{"project.open.legacy_import", telemetry::current_operation_id(),
-                                       telemetry::SpanKind::internal, "project"};
-        if (const auto migrated = session->import_current_legacy_function_state(); !migrated) {
-            migration_span.fail(migrated.error().message);
-            return fail_open("legacy_import", migrated.error());
-        }
-        migration_span.result("complete");
         if (const auto subscribed = session->subscribe_to_automatic_analysis(); !subscribed)
             return fail_open("analysis_trigger_subscription", subscribed.error());
         open_span.attribute("recode.project.open.created", created);
@@ -243,42 +231,6 @@ public:
         return projection_;
     }
 
-    /// Returns a candidate catalogue using this session's stable primary-artifact identity.
-    /// @param entry Space-aware function entry whose body alternatives are requested.
-    /// @return Candidate bodies, body-owned names, selection state, and the captured event revision.
-    [[nodiscard]] core::contracts::FunctionBodyCandidateListing
-    function_body_candidates_at(const core::Address& entry) const {
-        const auto artifact_key = config_.primary_artifact.sha256.empty()
-                                      ? config_.id.value() + ":" + config_.primary_artifact.id.value()
-                                      : config_.primary_artifact.sha256;
-        return projection_->hypothesis_query()->function_body_candidate_listing(artifact_key, entry);
-    }
-
-    /// Commits immutable hypothesis operations through the project event lane, including complete producer-set replace.
-    /// @param input_events Typed records, recipes, activations, withdrawals, and completed producer sets in dependency
-    /// order.
-    /// @param expected Expected current project revision for optimistic concurrency; producer replacements require it.
-    /// @return Revision committed for the complete batch, or an error without publishing a prefix.
-    [[nodiscard]] core::Result<core::Revision>
-    publish_hypothesis_events(std::span<const core::events::HypothesisEvent> input_events,
-                              std::optional<core::Revision> expected = std::nullopt) {
-        return publish_analysis_batch({}, input_events, expected);
-    }
-
-    /// Commits ordinary analysis facts and typed hypothesis publications through one validated event batch.
-    /// @param ordinary_drafts Compatibility or native event drafts that belong to the same completed analysis result.
-    /// @param input_events Typed hypothesis records, recipes, assertions, withdrawals, and completed producer sets.
-    /// @param expected Expected project revision for optimistic concurrency and producer read validation.
-    /// @return Revision committed for the whole result, or an error before any event in the batch is appended.
-    [[nodiscard]] core::Result<core::Revision>
-    publish_analysis_batch(std::span<const core::events::EventDraft> ordinary_drafts,
-                           std::span<const core::events::HypothesisEvent> input_events,
-                           std::optional<core::Revision> expected,
-                           std::optional<core::CorrelationId> correlation = std::nullopt) {
-        std::scoped_lock lock(mutex_);
-        return publish_analysis_batch_locked(ordinary_drafts, input_events, expected, correlation);
-    }
-
 private:
     /// Replaces snapshot variables whose storage start is superseded by a source-selected local type.
     /// @param function Immutable function snapshot copied for one decompilation request.
@@ -300,232 +252,10 @@ private:
         }
     }
 
-    /// Wraps every typed/combined publication so callers receive one structured commit outcome in addition to the
-    /// inner span's detailed validation events, including publication paths initiated outside analysis runs.
-    /// @param ordinary_drafts Compatibility or native event drafts in this atomic publication.
-    /// @param input_events Typed hypothesis records, recipes, activations, withdrawals, and producer replacements.
-    /// @param expected Optional project revision that the publication must still match.
-    /// @param correlation Optional operation identity shared by the event envelopes.
-    /// @return New project revision or the exact preflight/append/projection diagnostic.
-    /// @pre The caller owns mutex_ so state and durable publication remain serialized.
-    [[nodiscard]] core::Result<core::Revision>
-    publish_analysis_batch_locked(std::span<const core::events::EventDraft> ordinary_drafts,
-                                  std::span<const core::events::HypothesisEvent> input_events,
-                                  std::optional<core::Revision> expected,
-                                  std::optional<core::CorrelationId> correlation) {
-        telemetry::Span span{"project.hypothesis.publication", telemetry::current_operation_id(),
-                             telemetry::SpanKind::internal, "hypothesis"};
-        const auto read_revision = state_.revision;
-        span.attribute("recode.program.id", config_.id.value());
-        span.attribute("recode.project.read_revision", static_cast<std::int64_t>(read_revision.value));
-        span.attribute("recode.event.ordinary_input_count", static_cast<std::int64_t>(ordinary_drafts.size()));
-        span.attribute("recode.event.hypothesis_input_count", static_cast<std::int64_t>(input_events.size()));
-        if (expected)
-            span.attribute("recode.project.expected_revision", static_cast<std::int64_t>(expected->value));
-        if (correlation)
-            span.attribute("recode.correlation.id", correlation->value());
-        telemetry::log(
-            telemetry::Severity::debug, "hypothesis", "Hypothesis publication preflight started",
-            std::array{
-                telemetry::Field{"recode.program.id", config_.id.value()},
-                telemetry::Field{"recode.project.read_revision", static_cast<std::int64_t>(read_revision.value)},
-                telemetry::Field{"recode.project.expected_revision",
-                                 static_cast<std::int64_t>(expected ? expected->value : 0U)},
-                telemetry::Field{"recode.project.expected_revision_present", expected.has_value()},
-                telemetry::Field{"recode.event.ordinary_input_count",
-                                 static_cast<std::int64_t>(ordinary_drafts.size())},
-                telemetry::Field{"recode.event.hypothesis_input_count", static_cast<std::int64_t>(input_events.size())},
-                telemetry::Field{"recode.correlation.id", correlation ? correlation->value() : std::string{}}});
-        auto result = publish_analysis_batch_locked_impl(ordinary_drafts, input_events, expected, correlation);
-        if (!result) {
-            const auto& error = result.error();
-            const bool recoverable = error.code == core::DiagnosticCode::invalid_argument ||
-                                     error.code == core::DiagnosticCode::resource_mismatch ||
-                                     error.code == core::DiagnosticCode::conflict ||
-                                     error.code == core::DiagnosticCode::project_closed;
-            span.fail("Hypothesis publication did not commit");
-            span.attribute("recode.error.code", static_cast<std::int64_t>(error.code));
-            telemetry::log(
-                recoverable ? telemetry::Severity::warning : telemetry::Severity::error, "hypothesis",
-                "Hypothesis publication failed before a revision was returned",
-                std::array{
-                    telemetry::Field{"recode.program.id", config_.id.value()},
-                    telemetry::Field{"recode.project.revision", static_cast<std::int64_t>(state_.revision.value)},
-                    telemetry::Field{"recode.project.read_revision", static_cast<std::int64_t>(read_revision.value)},
-                    telemetry::Field{"recode.project.expected_revision",
-                                     static_cast<std::int64_t>(expected ? expected->value : 0U)},
-                    telemetry::Field{"recode.project.expected_revision_present", expected.has_value()},
-                    telemetry::Field{"recode.event.ordinary_input_count",
-                                     static_cast<std::int64_t>(ordinary_drafts.size())},
-                    telemetry::Field{"recode.event.hypothesis_input_count",
-                                     static_cast<std::int64_t>(input_events.size())},
-                    telemetry::Field{"recode.correlation.id", correlation ? correlation->value() : std::string{}},
-                    telemetry::Field{"recode.error.code", static_cast<std::int64_t>(error.code)},
-                    telemetry::Field{"recode.error.message", error.message.substr(0U, 512U)},
-                    telemetry::Field{"recode.error.remediation", error.remediation.substr(0U, 512U)}});
-            return std::unexpected(error);
-        }
-        span.attribute("recode.project.committed_revision", static_cast<std::int64_t>(result->value));
-        span.result("committed");
-        telemetry::log(
-            telemetry::Severity::info, "hypothesis", "Hypothesis publication committed atomically",
-            std::array{
-                telemetry::Field{"recode.program.id", config_.id.value()},
-                telemetry::Field{"recode.project.read_revision", static_cast<std::int64_t>(read_revision.value)},
-                telemetry::Field{"recode.project.expected_revision",
-                                 static_cast<std::int64_t>(expected ? expected->value : 0U)},
-                telemetry::Field{"recode.project.expected_revision_present", expected.has_value()},
-                telemetry::Field{"recode.project.committed_revision", static_cast<std::int64_t>(result->value)},
-                telemetry::Field{"recode.event.ordinary_input_count",
-                                 static_cast<std::int64_t>(ordinary_drafts.size())},
-                telemetry::Field{"recode.event.hypothesis_input_count", static_cast<std::int64_t>(input_events.size())},
-                telemetry::Field{"recode.correlation.id", correlation ? correlation->value() : std::string{}}});
-        return *result;
-    }
-
-    /// Validates and commits one mixed analysis result while the owning session mutation lock is already held.
-    /// @param ordinary_drafts Compatibility or native event drafts that belong to the same completed analysis result.
-    /// @param input_events Typed hypothesis records, recipes, assertions, withdrawals, and completed producer sets.
-    /// @param expected Expected project revision for optimistic concurrency and producer read validation.
-    /// @param correlation Optional operation identity shared by ordinary and typed event envelopes; absent means a
-    /// fresh local publication identity is allocated.
-    /// @return Revision committed for the whole result, or an error before any event in the batch is appended.
-    /// @pre The caller owns mutex_; this avoids recursively locking when AnalysisCoordinator already owns the lane.
-    [[nodiscard]] core::Result<core::Revision>
-    publish_analysis_batch_locked_impl(std::span<const core::events::EventDraft> ordinary_drafts,
-                                       std::span<const core::events::HypothesisEvent> input_events,
-                                       std::optional<core::Revision> expected,
-                                       std::optional<core::CorrelationId> correlation) {
-        telemetry::Span span{"project.analysis_result_publish", telemetry::current_operation_id(),
-                             telemetry::SpanKind::internal, "project"};
-        span.attribute("recode.event.ordinary_input_count", static_cast<std::int64_t>(ordinary_drafts.size()));
-        span.attribute("recode.event.hypothesis_input_count", static_cast<std::int64_t>(input_events.size()));
-        if (state_.status == ProjectStatus::closed || state_.status == ProjectStatus::closing) {
-            span.fail("Project is closed");
-            return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed,
-                                                     "Project is closed or closing"));
-        }
-        if (ordinary_drafts.empty() && input_events.empty()) {
-            span.result("rejected");
-            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                     "An analysis publication batch cannot be empty"));
-        }
-
-        const auto event_correlation =
-            correlation ? *correlation : core::CorrelationId{core::make_identifier("hypothesis", next_operation_++)};
-        const auto existing_hypothesis_view = projection_->hypothesis_query();
-        std::vector<core::events::HypothesisEvent> events(input_events.begin(), input_events.end());
-        std::set<std::pair<std::string, std::string>> producer_scopes;
-        bool contains_producer_publication{};
-        for (const auto& event : events) {
-            const auto* publication = std::get_if<core::events::HypothesisProducerPublicationSet>(&event);
-            if (publication == nullptr)
-                continue;
-            contains_producer_publication = true;
-            const auto key = std::pair{publication->producer_id, publication->scope.value()};
-            if (publication->producer_id.empty() || publication->producer_version.empty() ||
-                publication->scope.value().empty() || publication->read_set_fingerprint.empty() ||
-                !producer_scopes.insert(key).second) {
-                span.fail("Producer publication batch has an incomplete or duplicate scope identity");
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::invalid_argument,
-                    "A batch may contain one complete producer publication per non-empty producer/scope key"));
-            }
-        }
-        if (contains_producer_publication && (!expected || *expected != existing_hypothesis_view->revision())) {
-            span.fail("Producer publication was not pinned to the read revision");
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::resource_mismatch,
-                "A completed producer replacement must pin its commit to the revision used for publication",
-                "Rerun or revalidate the producer against the latest hypothesis snapshot, then pass that revision."));
-        }
-
-        // A completed producer replaces its whole scoped output set; mirror omitted outputs as withdrawals before
-        // previewing the exact transition so old support remains active if the replacement is rejected.
-        if (contains_producer_publication) {
-            std::vector<core::events::HypothesisEvent> lifecycle_events;
-            lifecycle_events.reserve(events.size());
-            for (const auto& event : events) {
-                const auto* publication = std::get_if<core::events::HypothesisProducerPublicationSet>(&event);
-                if (publication == nullptr) {
-                    lifecycle_events.push_back(event);
-                    continue;
-                }
-                std::set<std::pair<core::DerivationId, core::SupportActivationId>> retained_outputs;
-                for (const auto& activation : publication->activations)
-                    retained_outputs.emplace(activation.derivation_id, activation.activation_id);
-                const auto previous_outputs = existing_hypothesis_view->producer_publication_activations(
-                    publication->producer_id, publication->scope);
-                lifecycle_events.push_back(event);
-                for (const auto& [derivation_id, activation_id] : previous_outputs)
-                    if (!retained_outputs.contains({derivation_id, activation_id}))
-                        lifecycle_events.emplace_back(core::events::HypothesisSupportWithdrawal{activation_id});
-            }
-            events = std::move(lifecycle_events);
-        }
-
-        // The projection's copy-on-write reducer validates payloads, ownership, derivations, and support transitions
-        // on a private state. This keeps malformed typed events out of the append-only history.
-        const auto preview = projection_->preview_hypothesis_events(events);
-        if (!preview) {
-            span.fail("Hypothesis publication failed staged registry validation");
-            return std::unexpected(preview.error());
-        }
-
-        std::vector<core::events::EventDraft> drafts;
-        drafts.reserve(ordinary_drafts.size() + events.size());
-        drafts.insert(drafts.end(), ordinary_drafts.begin(), ordinary_drafts.end());
-        for (const auto& event : events) {
-            auto draft = std::visit(
-                [&](const auto& value) -> core::Result<core::events::EventDraft> {
-                    using EventType = std::remove_cvref_t<decltype(value)>;
-                    if constexpr (std::is_same_v<EventType, core::HypothesisRecord>)
-                        return core::events::hypothesis_recorded(config_.id, value, event_correlation);
-                    else if constexpr (std::is_same_v<EventType, core::DerivationRecord>)
-                        return core::events::derivation_recorded(config_.id, value, event_correlation);
-                    else if constexpr (std::is_same_v<EventType, core::events::HypothesisSupportActivation>)
-                        return core::events::support_activated(config_.id, value.derivation_id, value.activation_id,
-                                                               event_correlation);
-                    else if constexpr (std::is_same_v<EventType, core::events::HypothesisProducerPublicationSet>)
-                        return core::events::producer_publication_set_recorded(config_.id, value, event_correlation,
-                                                                               value.producer_id);
-                    else
-                        return core::events::support_withdrawn(config_.id, value.activation_id, event_correlation);
-                },
-                event);
-            if (!draft) {
-                span.fail("Hypothesis event validation failed");
-                return std::unexpected(draft.error());
-            }
-            drafts.push_back(std::move(*draft));
-        }
-
-        auto committed = commit(drafts, expected);
-        if (!committed) {
-            span.fail("Hypothesis event batch commit failed");
-            return std::unexpected(committed.error());
-        }
-        span.attribute("recode.event.committed_hypothesis_count", static_cast<std::int64_t>(events.size()));
-        span.result("ok");
-        return committed->committed_revision;
-    }
-
 public:
-
-
-
-
-
-
-
-private:
-
-public:
-    /// Persists a complete candidate decompilation's High CFG and DFG as exact-owner hypotheses.
-    /// @param candidate_id Supported function-body candidate that owns the graph-local node IDs.
-    /// @param decompilation Completed native result carrying that exact candidate identity.
-    /// @param expected Expected project revision for the atomic graph/support publication.
-    /// @return Graph IDs, extracted condition IDs, their shared export fingerprint, and committed revision.
+    /// Decodes one instruction using the project-scoped decoder.
+    /// @param request Address and bytes supplied to the project decoder.
+    /// @return Decoded instruction or a diagnostic when the decoder is unavailable or rejects the input.
     [[nodiscard]] core::Result<core::DecodedInstruction>
     decode_instruction(const core::contracts::DecodeRequest& request) const {
         std::scoped_lock lock(mutex_);
@@ -735,13 +465,6 @@ public:
                 lock.lock();
             return commit(drafts, expected);
         };
-        // Analysis results use the typed hypothesis preflight but append alongside compatibility facts only once.
-        const auto publish_callback = [this](std::span<const core::events::EventDraft> drafts,
-                                             std::span<const core::events::HypothesisEvent> events,
-                                             std::optional<core::Revision> expected,
-                                             const core::CorrelationId& correlation) {
-            return publish_analysis_batch_locked(drafts, events, expected, correlation);
-        };
         const auto unlock_commit_lane = [&lock] {
             if (lock.owns_lock())
                 lock.unlock();
@@ -759,7 +482,7 @@ public:
             result = project_analysis::AnalysisCoordinator::run(
                 config_, state_, next_operation_, *log_, scheduler_, architecture_, projection_, image_, decoder_,
                 std::move(selected_options), operation_id, span, unlock_commit_lane, relock_commit_lane,
-                commit_callback, publish_callback, std::move(trigger_batch), include_legacy_profile, 0U, operation,
+                commit_callback, std::move(trigger_batch), include_legacy_profile, 0U, operation,
                 std::move(progress_handler));
         } catch (const std::exception& error) {
             if (!lock.owns_lock())
@@ -844,49 +567,8 @@ public:
             span.fail(error, "prepare_snapshot");
             return submit_error<core::Result<core::Decompilation>>(error);
         }
-        // The root snapshot is the native prototype input, including on exact-body candidate routes below.
         if (signature_override)
             current->signature = std::move(signature_override);
-
-        const auto hypothesis_view = projection_->hypothesis_query();
-        const auto artifact_identity = config_.primary_artifact.sha256.empty()
-                                           ? config_.id.value() + ":" + config_.primary_artifact.id.value()
-                                           : config_.primary_artifact.sha256;
-        const auto candidates = hypothesis_view->function_body_candidate_listing(artifact_identity, function.entry);
-        std::vector<core::HypothesisId> exact_candidate_ids;
-        for (const auto& candidate : candidates.candidates) {
-            if (!candidate.eligible || candidate.body.entry != current->key.entry ||
-                candidate.body.entry.space != current->key.entry.space ||
-                candidate.body.body_ranges.size() != current->body.ranges().size())
-                continue;
-            const bool ranges_match = std::ranges::equal(
-                candidate.body.body_ranges, current->body.ranges(), [](const auto& claim, const auto& projected) {
-                    return projected.end.offset != std::numeric_limits<std::uint64_t>::max() &&
-                           projected.start.space == projected.end.space && claim.start == projected.start.offset &&
-                           claim.end_exclusive == projected.end.offset + 1U;
-                });
-            if (!ranges_match)
-                continue;
-            exact_candidate_ids.push_back(candidate.id);
-        }
-        std::optional<core::HypothesisId> exact_candidate;
-        if (exact_candidate_ids.size() == 1U)
-            exact_candidate = exact_candidate_ids.front();
-        else if (candidates.selection.selected_candidate &&
-                 std::ranges::contains(exact_candidate_ids, *candidates.selection.selected_candidate))
-            exact_candidate = candidates.selection.selected_candidate;
-        if (exact_candidate) {
-            // Route the compatibility request through the candidate completion hook so native graph hypotheses are
-            // committed from this one expensive decompilation result, never by scheduling a second decompiler pass.
-            span.attribute("recode.hypothesis.candidate_decompile", true);
-            span.attribute("recode.hypothesis.graph_publication", "same_decompilation_completion");
-            span.attribute("recode.decompile.route", "exact_body_candidate");
-            span.attribute("recode.hypothesis.candidate_id", exact_candidate->value());
-            span.result("delegated_candidate");
-            return decompile_candidate(*exact_candidate, priority, wait_for_capacity, *current,
-                                       std::move(local_variable_overrides));
-        }
-
         core::contracts::DecompileRequest request;
         request.function = *current;
         apply_local_variable_overrides(request.function, std::move(local_variable_overrides));
@@ -898,7 +580,7 @@ public:
         span.attribute("recode.program.id", config_.id.value());
         span.attribute("recode.function.id", current->key.entity.value());
         span.attribute("recode.function.address", core::format_address(current->key.entry));
-        span.attribute("recode.decompile.route", "compatibility_snapshot");
+        span.attribute("recode.decompile.route", "direct_function_snapshot");
         try {
             auto task = decompiler_->decompile(std::move(request),
                                                core::contracts::OperationContext{config_.id, projection_->checkpoint(),
@@ -915,130 +597,6 @@ public:
             span.exception("unknown", "Decompilation submission threw a non-standard exception");
             throw;
         }
-    }
-
-    /// Queues one supported body hypothesis without replacing the compatibility function projection.
-    /// @param candidate_id Durable identity of an eligible FunctionBodyHypothesis.v1 record.
-    /// @param priority Scheduling priority assigned to the candidate-specific work.
-    /// @param wait_for_capacity Whether submission waits for queue capacity before returning.
-    /// @param compatibility_function Optional current function metadata whose body exactly matches this selected
-    /// candidate; it is preserved only for compatibility decompilation, while direct candidate requests stay isolated.
-    /// @param local_variable_overrides Function-scoped local type selections applied to this candidate request.
-    /// @return A task tagged with the exact body hypothesis, or a failed task when ownership/evidence is stale.
-    [[nodiscard]] core::contracts::Task<core::Result<core::Decompilation>>
-    decompile_candidate(core::HypothesisId candidate_id,
-                        core::contracts::WorkPriority priority = core::contracts::WorkPriority::interactive,
-                        bool wait_for_capacity = false,
-                        std::optional<core::FunctionSnapshot> compatibility_function = std::nullopt,
-                        std::vector<core::VariableDescription> local_variable_overrides = {}) {
-        const auto current_operation_id = telemetry::current_operation_id();
-        const auto operation_id = current_operation_id.empty() ? telemetry::make_operation_id() : current_operation_id;
-        telemetry::Span span{"project.decompile.candidate.prepare", operation_id, telemetry::SpanKind::internal,
-                             "project"};
-        const auto hypothesis_view = projection_->hypothesis_query();
-        const auto eligible_values = hypothesis_view->eligible_hypotheses();
-        const std::set<core::HypothesisId> eligible{eligible_values.begin(), eligible_values.end()};
-        const auto candidate = hypothesis_view->hypothesis(candidate_id);
-        if (!candidate || candidate->identity.kind != "FunctionBodyHypothesis.v1" || !eligible.contains(candidate_id)) {
-            span.fail("Candidate body is missing or unsupported");
-            return submit_error<core::Result<core::Decompilation>>(core::Error::make(
-                core::DiagnosticCode::conflict, "The requested function-body candidate is not currently supported",
-                "Refresh function candidates and select a supported body before decompiling it."));
-        }
-
-        const auto subject = core::decode_function_body_subject(candidate->identity.subject);
-        const auto body = core::decode_function_body_hypothesis_payload(candidate->identity.payload_key);
-        const auto artifact_key = config_.primary_artifact.sha256.empty()
-                                      ? config_.id.value() + ":" + config_.primary_artifact.id.value()
-                                      : config_.primary_artifact.sha256;
-        if (!subject || !body || subject->resource_identity != artifact_key || subject->entry != body->entry ||
-            candidate->identity.subject != core::function_body_subject(artifact_key, body->entry)) {
-            span.fail("Candidate body subject or payload does not belong to the open primary artifact");
-            return submit_error<core::Result<core::Decompilation>>(core::Error::make(
-                core::DiagnosticCode::conflict,
-                "The requested body candidate does not match the open artifact and its canonical entry",
-                "Refresh analysis for the active artifact and retry with one of its candidate IDs."));
-        }
-        auto function = projection_->function_at(body->entry);
-        if (!function || !decompiler_) {
-            span.fail("No current function/decompiler is available for the candidate entry");
-            return submit_error<core::Result<core::Decompilation>>(core::Error::make(
-                core::DiagnosticCode::resource_unavailable, "No decoded function/decompiler is available",
-                "Load and analyze the primary binary before requesting candidate decompilation."));
-        }
-
-        function->body = {};
-        for (const auto& range : body->body_ranges)
-            function->body.add(core::AddressRange{core::Address{body->entry.space, range.start},
-                                                  core::Address{body->entry.space, range.end_exclusive - 1U}});
-        function->instruction_starts = body->instruction_starts;
-        function->blocks.clear();
-        function->signature.reset();
-        function->variables.clear();
-        function->stack_frame.reset();
-        function->no_return = false;
-        function->thunk_target.reset();
-        function->external = false;
-        function->source = "hypothesis:" + candidate_id.value();
-
-        if (compatibility_function && compatibility_function->key == function->key) {
-            // A matching body candidate supplies immutable code evidence, but the compatibility caller still owns
-            // the current user prototype and variable names needed for typed native rendering.
-            function->name = compatibility_function->name;
-            function->signature = compatibility_function->signature;
-            function->variables = compatibility_function->variables;
-            function->stack_frame = compatibility_function->stack_frame;
-            function->no_return = compatibility_function->no_return;
-            function->thunk_target = compatibility_function->thunk_target;
-            function->external = compatibility_function->external;
-        }
-
-        // Reusing a current decode is safe only when its exact bytes agree with the immutable candidate evidence.
-        for (const auto& evidence : body->instruction_evidence)
-            if (const auto decoded = projection_->instruction_at(core::Address{body->entry.space, evidence.start});
-                decoded && decoded->bytes.values() != evidence.bytes) {
-                span.fail("Candidate instruction bytes differ from the currently loaded artifact");
-                return submit_error<core::Result<core::Decompilation>>(core::Error::make(
-                    core::DiagnosticCode::conflict,
-                    "The candidate's decoder evidence no longer matches the loaded instruction bytes",
-                    "Reload the matching artifact and refresh candidate analysis before decompiling."));
-            }
-
-        std::set<std::string> supported_names;
-        for (const auto& name_id : hypothesis_view->function_name_candidates_at(artifact_key, body->entry))
-            if (eligible.contains(name_id))
-                if (const auto name = hypothesis_view->hypothesis(name_id);
-                    name && name->identity.kind == "FunctionNameHypothesis.v1" &&
-                    name->identity.required_references == std::vector<core::HypothesisId>{candidate_id} &&
-                    !name->identity.payload_key.empty())
-                    supported_names.insert(name->identity.payload_key);
-        if (supported_names.size() == 1U)
-            function->name = *supported_names.begin();
-        else
-            // A shared legacy name may belong to another body; use a stable generated spelling until one name is
-            // supported uniquely by this exact candidate.
-            function->name = "FUN_" + std::format("{:X}", body->entry.offset);
-        const auto candidate_instructions = projection_->instructions_in(function->body);
-        function->blocks = core::build_basic_blocks(*function, candidate_instructions);
-        apply_local_variable_overrides(*function, std::move(local_variable_overrides));
-
-        core::contracts::DecompileRequest request;
-        request.function = std::move(*function);
-        request.body_hypothesis = candidate_id;
-        request.read_revision = hypothesis_view->revision();
-        request.providers =
-            core::contracts::ProviderContext{std::static_pointer_cast<const core::contracts::IPCodeDecoder>(decoder_),
-                                             image_, projection_, architecture_};
-        auto operation = std::make_shared<core::contracts::OperationControl>();
-        span.attribute("recode.program.id", config_.id.value());
-        span.attribute("recode.function.address", static_cast<std::int64_t>(body->entry.offset));
-        span.attribute("recode.hypothesis.candidate_decompile", true);
-        span.result("queued");
-        return decompiler_->decompile(std::move(request),
-                                      core::contracts::OperationContext{config_.id, hypothesis_view->revision(),
-                                                                        operation->cancellation(), operation,
-                                                                        operation_id},
-                                      priority, wait_for_capacity);
     }
 
     /// Decompiles function keys in bounded worker-pool waves and preserves their input order.
@@ -1605,181 +1163,6 @@ private:
             schedule_pending_automatic_analysis();
     }
 
-    /// Shadow-imports the latest replayed legacy function rows once, preserving deterministic IDs and exact mappings.
-    /// @return Success when no current legacy rows need import or an atomic candidate/manifest batch commits.
-    [[nodiscard]] core::Result<void> import_current_legacy_function_state() {
-        telemetry::Span span{"project.migration.legacy_function_state", telemetry::current_operation_id(),
-                             telemetry::SpanKind::internal, "project"};
-        const auto functions = projection_->legacy_functions();
-        if (functions.empty()) {
-            span.result("no_legacy_functions");
-            return {};
-        }
-        const auto artifact_key = config_.primary_artifact.sha256.empty()
-                                      ? config_.id.value() + ":" + config_.primary_artifact.id.value()
-                                      : config_.primary_artifact.sha256;
-        const auto migration_aggregate = "function-state:" + artifact_key;
-        const auto prior_manifest = projection_->legacy_function_migration_manifest(migration_aggregate);
-        if (prior_manifest) {
-            if (prior_manifest->schema_version != 1U || prior_manifest->manifest_version != "1") {
-                span.fail("Legacy migration manifest is malformed or uses an unsupported version");
-                return std::unexpected(
-                    core::Error::make(core::DiagnosticCode::event_corrupt,
-                                      "The current-function migration manifest is malformed or unsupported",
-                                      "Restore a compatible project backup or open the project with a reader that "
-                                      "supports this schema."));
-            }
-            if (prior_manifest->reducer_version != "legacy-current-function-import.v1" &&
-                prior_manifest->reducer_version != "legacy-current-function-import.v2" &&
-                prior_manifest->reducer_version != "legacy-current-function-import.v3" &&
-                prior_manifest->reducer_version != legacy_function_import_reducer) {
-                span.fail("Legacy migration manifest was produced by an unsupported reducer");
-                return std::unexpected(
-                    core::Error::make(core::DiagnosticCode::event_corrupt,
-                                      "The current-function migration manifest names an unsupported reducer",
-                                      "Open the project with a reader that supports its recorded migration reducer."));
-            }
-            if (prior_manifest->import_status != "complete" && prior_manifest->import_status != "partial") {
-                span.fail("Legacy migration manifest has an unknown import status");
-                return std::unexpected(
-                    core::Error::make(core::DiagnosticCode::event_corrupt,
-                                      "The current-function migration manifest has an unknown status"));
-            }
-            // Replay records the latest source and manifest sequence, avoiding a second full-history scan on open.
-            const auto latest_source_sequence = std::max(projection_->latest_legacy_function_state_sequence(),
-                                                         projection_->latest_legacy_type_state_sequence());
-            if (prior_manifest->reducer_version == legacy_function_import_reducer &&
-                latest_source_sequence <= prior_manifest->event_sequence) {
-                span.result(prior_manifest->import_status == "complete" ? "already_imported" : "partial_unchanged");
-                return {};
-            }
-        }
-
-        const auto source_revision = projection_->checkpoint();
-        const auto correlation = core::CorrelationId{
-            "legacy-function-import:" +
-            core::hypothesis_digest_hex(artifact_key + ":" + std::to_string(source_revision.value))};
-        const auto current_hypotheses = projection_->hypothesis_query();
-        const std::span<const std::string> previously_imported_type_ids =
-            prior_manifest ? std::span<const std::string>{prior_manifest->data_type_ids}
-                           : std::span<const std::string>{};
-        const auto imported = project_analysis::LegacyAnalysisAdapter::import_current_function_state(
-            config_, functions, projection_->instructions(), projection_->data_types(), *current_hypotheses,
-            previously_imported_type_ids, correlation);
-        if (!imported) {
-            span.fail("Current legacy functions could not be encoded as shadow candidates");
-            return std::unexpected(imported.error());
-        }
-
-        std::map<std::string, std::string> manifest_fields{
-            {"manifest_version", "1"},
-            {"reducer", std::string{legacy_function_import_reducer}},
-            {"artifact_key", artifact_key},
-            {"source_revision", std::to_string(source_revision.value)},
-            {"authority.function_body",
-             projection_->semantic_authority(artifact_key, core::contracts::SemanticKind::function_body) ==
-                     core::contracts::SemanticAuthority::hypothesis
-                 ? "hypothesis"
-                 : "shadow"},
-            {"authority.function_name",
-             projection_->semantic_authority(artifact_key, core::contracts::SemanticKind::function_name) ==
-                     core::contracts::SemanticAuthority::hypothesis
-                 ? "hypothesis"
-                 : "shadow"},
-            {"authority.function_prototype",
-             projection_->semantic_authority(artifact_key, core::contracts::SemanticKind::function_prototype) ==
-                     core::contracts::SemanticAuthority::hypothesis
-                 ? "hypothesis"
-                 : "shadow"},
-            {"authority.data_type",
-             projection_->semantic_authority(artifact_key, core::contracts::SemanticKind::data_type) ==
-                     core::contracts::SemanticAuthority::hypothesis
-                 ? "hypothesis"
-                 : "shadow"},
-            {"import_status",
-             imported->skipped.empty() && imported->unresolved_type_reference_count == 0U ? "complete" : "partial"},
-            {"mapping_count", std::to_string(imported->mappings.size())},
-            {"data_type_mapping_count", std::to_string(imported->data_type_mappings.size())},
-            {"unresolved_type_reference_count", std::to_string(imported->unresolved_type_reference_count)},
-            {"withdrawn_support_count", std::to_string(imported->withdrawn_support_count)},
-            {"skipped_count", std::to_string(imported->skipped.size())}};
-        for (std::size_t index = 0; index < imported->mappings.size(); ++index) {
-            const auto prefix = "mapping." + std::to_string(index) + ".";
-            const auto& mapping = imported->mappings[index];
-            manifest_fields.emplace(prefix + "legacy_entity", mapping.legacy_entity.value());
-            manifest_fields.emplace(prefix + "entry_space", mapping.entry.space.name());
-            manifest_fields.emplace(prefix + "entry_offset", std::to_string(mapping.entry.offset));
-            manifest_fields.emplace(prefix + "body_hypothesis", mapping.body_candidate.value());
-            manifest_fields.emplace(prefix + "name_hypothesis",
-                                    mapping.name_candidate ? mapping.name_candidate->value() : "");
-            manifest_fields.emplace(prefix + "prototype_hypothesis",
-                                    mapping.prototype_candidate ? mapping.prototype_candidate->value() : "");
-        }
-        for (std::size_t index = 0; index < imported->skipped.size(); ++index) {
-            const auto prefix = "skipped." + std::to_string(index) + ".";
-            manifest_fields.emplace(prefix + "legacy_entity", imported->skipped[index].legacy_entity.value());
-            manifest_fields.emplace(prefix + "reason", imported->skipped[index].reason);
-        }
-        for (std::size_t index = 0; index < imported->data_type_mappings.size(); ++index) {
-            const auto prefix = "data_type_mapping." + std::to_string(index) + ".";
-            const auto& mapping = imported->data_type_mappings[index];
-            manifest_fields.emplace(prefix + "type_id", mapping.type_id);
-            manifest_fields.emplace(prefix + "hypothesis", mapping.candidate.value());
-        }
-        for (std::size_t index = 0; index < imported->unresolved_type_ids.size(); ++index)
-            manifest_fields.emplace("unresolved_type." + std::to_string(index) + ".type_id",
-                                    imported->unresolved_type_ids[index]);
-
-        auto drafts = std::move(imported->candidate_events);
-        const auto manifest_payload = core::events::encode_fields(manifest_fields);
-        const auto manifest_digest = core::hypothesis_digest_hex(manifest_payload);
-        drafts.push_back(core::events::EventDraft{config_.id, "project-migration", "function-state:" + artifact_key,
-                                                  std::string{legacy_function_migration_manifest_event_type}, 1,
-                                                  correlation, std::nullopt, "legacy-migration",
-                                                  "legacy-function-import.v2:" + manifest_digest, manifest_payload});
-        span.attribute("recode.migration.source_revision", static_cast<std::int64_t>(source_revision.value));
-        span.attribute("recode.migration.imported_function_count",
-                       static_cast<std::int64_t>(imported->mappings.size()));
-        const auto imported_prototype_count = static_cast<std::size_t>(std::ranges::count_if(
-            imported->mappings, [](const auto& mapping) { return mapping.prototype_candidate.has_value(); }));
-        span.attribute("recode.migration.imported_prototype_count",
-                       static_cast<std::int64_t>(imported_prototype_count));
-        span.attribute("recode.migration.imported_data_type_count",
-                       static_cast<std::int64_t>(imported->data_type_mappings.size()));
-        span.attribute("recode.migration.unresolved_type_reference_count",
-                       static_cast<std::int64_t>(imported->unresolved_type_reference_count));
-        span.attribute("recode.migration.withdrawn_support_count",
-                       static_cast<std::int64_t>(imported->withdrawn_support_count));
-        span.attribute("recode.migration.skipped_function_count", static_cast<std::int64_t>(imported->skipped.size()));
-        const auto committed = commit(drafts, source_revision);
-        if (!committed) {
-            span.fail("Legacy function shadow-import commit failed");
-            return std::unexpected(committed.error());
-        }
-        telemetry::log(
-            telemetry::Severity::info, "project",
-            "Imported the current legacy function and referenced type snapshots into shadow hypotheses",
-            std::array{telemetry::Field{"recode.migration.import_status",
-                                        imported->skipped.empty() && imported->unresolved_type_reference_count == 0U
-                                            ? std::string{"complete"}
-                                            : std::string{"partial"}},
-                       telemetry::Field{"recode.migration.imported_function_count",
-                                        static_cast<std::int64_t>(imported->mappings.size())},
-                       telemetry::Field{"recode.migration.imported_prototype_count",
-                                        static_cast<std::int64_t>(imported_prototype_count)},
-                       telemetry::Field{"recode.migration.imported_data_type_count",
-                                        static_cast<std::int64_t>(imported->data_type_mappings.size())},
-                       telemetry::Field{"recode.migration.unresolved_type_reference_count",
-                                        static_cast<std::int64_t>(imported->unresolved_type_reference_count)},
-                       telemetry::Field{"recode.migration.withdrawn_support_count",
-                                        static_cast<std::int64_t>(imported->withdrawn_support_count)},
-                       telemetry::Field{"recode.migration.skipped_function_count",
-                                        static_cast<std::int64_t>(imported->skipped.size())}});
-        span.result(imported->skipped.empty() && imported->unresolved_type_reference_count == 0U ? "complete"
-                                                                                                 : "partial");
-        return {};
-    }
-
     /// Appends drafts and applies them through the coordinator while updating lifecycle revision.
     /// @param drafts Event drafts to append and apply in one commit.
     /// @param expected Expected current project revision for optimistic concurrency.
@@ -2031,302 +1414,25 @@ private:
                                                 {}};
     }
 
-    /// Persists a user-selected body candidate and atomically cuts body reads to hypotheses for its resource.
-    /// Names, prototypes, and types remain under their legacy authority until their own cuts are implemented.
-    /// @param command Exact candidate ID and function entry selected by the user.
-    /// @param request Typed request carrying the expected revision and durable command identity.
-    [[nodiscard]] core::Result<core::contracts::CommandResponse>
-    handle_command(const core::contracts::SelectFunctionCandidate& command,
-                   const core::contracts::CommandRequest& request) {
-        telemetry::Span span{"project.hypothesis.function_selection", telemetry::current_operation_id(),
-                             telemetry::SpanKind::internal, "project"};
-        const auto artifact_key = config_.primary_artifact.sha256.empty()
-                                      ? config_.id.value() + ":" + config_.primary_artifact.id.value()
-                                      : config_.primary_artifact.sha256;
-        const auto query = projection_->hypothesis_query();
-        if (request.expected_revision && *request.expected_revision != query->revision()) {
-            span.fail("Function selection request used a stale project revision");
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::conflict,
-                "The project changed before the function candidate selection could be applied",
-                "Refresh the project snapshot and retry the selection against its current revision."));
-        }
-        const auto body_subject = core::function_body_subject(artifact_key, command.function.entry);
-        const auto candidates = query->function_body_candidates_at(artifact_key, command.function.entry);
-        const auto eligible_values = query->eligible_hypotheses();
-        const std::set<core::HypothesisId> eligible{eligible_values.begin(), eligible_values.end()};
-        const auto candidate = query->hypothesis(command.candidate);
-        if (command.candidate.empty() || !candidate || candidate->identity.kind != "FunctionBodyHypothesis.v1" ||
-            candidate->identity.subject != body_subject || !eligible.contains(command.candidate) ||
-            std::ranges::find(candidates, command.candidate) == candidates.end()) {
-            span.fail("Selected function-body candidate is unavailable");
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::invalid_argument,
-                "The requested function-body candidate is missing, unsupported, or belongs to another entry",
-                "Refresh the candidate list and select a currently supported candidate for this exact resource "
-                "entry."));
-        }
-        const auto selected_before = query->function_body_selection_at(artifact_key, command.function.entry);
-        const auto body_authority =
-            projection_->semantic_authority(artifact_key, core::contracts::SemanticKind::function_body);
-        if (selected_before.selected_candidate == command.candidate &&
-            body_authority == core::contracts::SemanticAuthority::hypothesis) {
-            span.result("unchanged");
-            return core::contracts::CommandResponse{request.id,
-                                                    core::contracts::CommandStatus::completed,
-                                                    core::contracts::CommandResult{command.candidate.value()},
-                                                    {},
-                                                    query->revision(),
-                                                    {}};
-        }
-
-        const core::ScopeRef scope{"resource:" + artifact_key};
-        const auto preference_subject = core::function_selection_subject(artifact_key, command.function.entry);
-        const auto preference =
-            core::HypothesisRecord::create(core::HypothesisIdentity{"FunctionSelectionPreference.v1",
-                                                                    preference_subject,
-                                                                    command.candidate.value(),
-                                                                    scope,
-                                                                    {command.candidate}});
-        const auto recipe = core::DerivationRecord::create(
-            preference.id, "user-function-selection.v1:" + request.id.value(), {}, scope);
-        std::vector<core::events::EventDraft> drafts;
-        const auto eligible_derivations = query->eligible_derivations();
-        for (const auto& old_preference : selected_before.preference_hypotheses)
-            for (const auto& derivation_id : eligible_derivations) {
-                const auto derivation = query->derivation(derivation_id);
-                if (!derivation || derivation->conclusion != old_preference)
-                    continue;
-                for (const auto& activation_id : query->active_activations_of(derivation_id)) {
-                    auto withdrawn = core::events::support_withdrawn(config_.id, activation_id, request.correlation,
-                                                                     "user-selection");
-                    if (!withdrawn) {
-                        span.fail("Prior function selection could not be encoded for withdrawal");
-                        return std::unexpected(withdrawn.error());
-                    }
-                    drafts.push_back(std::move(*withdrawn));
-                }
-            }
-
-        // Historical preference records remain inspectable; only their active assertions are withdrawn.
-        if (!query->hypothesis(preference.id)) {
-            auto record_event =
-                core::events::hypothesis_recorded(config_.id, preference, request.correlation, "user-selection");
-            if (!record_event) {
-                span.fail("Function selection preference failed validation");
-                return std::unexpected(record_event.error());
-            }
-            drafts.push_back(std::move(*record_event));
-        }
-        if (!query->derivation(recipe.id)) {
-            auto recipe_event =
-                core::events::derivation_recorded(config_.id, recipe, request.correlation, "user-selection");
-            if (!recipe_event) {
-                span.fail("Function selection recipe failed validation");
-                return std::unexpected(recipe_event.error());
-            }
-            drafts.push_back(std::move(*recipe_event));
-        }
-        const core::SupportActivationId activation_id{"user-function-selection:v1:" + request.id.value()};
-        auto activation_event = core::events::support_activated(config_.id, recipe.id, activation_id,
-                                                                request.correlation, "user-selection");
-        if (!activation_event) {
-            span.fail("Function selection activation failed validation");
-            return std::unexpected(activation_event.error());
-        }
-        drafts.push_back(std::move(*activation_event));
-
-        auto current = projection_->legacy_function_at(command.function.entry);
-        if (!current) {
-            // Candidate-only projects still need a compatibility anchor so the new body-authority read path can
-            // resolve the selected entry after this atomic preference/cut commit.
-            current.emplace();
-            current->key = command.function;
-            current->analysis_status = "candidate-selected";
-        }
-        {
-            std::vector<std::string> candidate_names;
-            for (const auto& name_id : query->function_name_candidates_at(artifact_key, command.function.entry))
-                if (eligible.contains(name_id))
-                    if (const auto name = query->hypothesis(name_id);
-                        name && name->identity.kind == "FunctionNameHypothesis.v1" &&
-                        name->identity.required_references == std::vector<core::HypothesisId>{candidate->id})
-                        candidate_names.push_back(name->identity.payload_key);
-            if (std::ranges::find(candidate_names, current->name) == candidate_names.end())
-                // A name supported by another body cannot leak across selection; multiple owned names stay unresolved.
-                current->name = candidate_names.size() == 1U ? candidate_names.front() : std::string{};
-            const auto function_event = core::events::function_metadata_changed(
-                config_.id, *current, request.correlation, "hypothesis-selection", request.id.value());
-            drafts.push_back(function_event);
-        }
-
-        if (body_authority == core::contracts::SemanticAuthority::legacy) {
-            auto authority_event = core::events::semantic_authority_changed(
-                config_.id, artifact_key, core::contracts::SemanticKind::function_body, request.correlation,
-                "user-selection", "function-body-authority:v1:" + request.id.value());
-            if (!authority_event) {
-                span.fail("Function-body authority cut failed validation");
-                return std::unexpected(authority_event.error());
-            }
-            drafts.push_back(std::move(*authority_event));
-        }
-
-        const auto committed = commit(drafts, request.expected_revision);
-        if (!committed) {
-            span.fail("Function candidate selection commit failed");
-            return std::unexpected(committed.error());
-        }
-        span.attribute("recode.hypothesis.selection_conflict_count",
-                       static_cast<std::int64_t>(selected_before.conflicting_candidates.size()));
-        span.attribute("recode.migration.function_body_authority_cut",
-                       body_authority == core::contracts::SemanticAuthority::legacy);
-        span.result("selected");
-        return core::contracts::CommandResponse{request.id,
-                                                core::contracts::CommandStatus::completed,
-                                                core::contracts::CommandResult{command.candidate.value()},
-                                                {},
-                                                committed->committed_revision,
-                                                {}};
-    }
-
-    /// Persists a function rename in compatibility state and, when identifiable, as a body-owned name hypothesis.
-    /// @param command Typed command variant handled by this overload.
-    /// @param request Typed request containing the caller's inputs for this operation.
+    /// Persists a user rename in the direct function snapshot event stream.
+    /// @param command Typed rename request containing the function entry and replacement name.
+    /// @param request Typed command metadata containing correlation, idempotency, and revision expectations.
+    /// @return Completed command response or the commit diagnostic.
     [[nodiscard]] core::Result<core::contracts::CommandResponse>
     handle_command(const core::contracts::RenameFunction& command, const core::contracts::CommandRequest& request) {
-        telemetry::Span span{"project.hypothesis.function_rename", telemetry::current_operation_id(),
-                             telemetry::SpanKind::internal, "project"};
         auto current = projection_->function_at(command.function.entry);
-        if (!current) {
-            span.fail("Function rename target was not found");
-            return std::unexpected(
-                core::Error::make(core::DiagnosticCode::invalid_argument, "Cannot rename an unknown function"));
-        }
-        if (command.name.empty()) {
-            span.fail("Function rename used an empty name");
+        if (!current)
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                     "A function name cannot be empty",
-                                                     "Provide a non-empty name and retry the rename."));
-        }
-
-        std::vector<core::events::EventDraft> drafts;
-        const auto artifact_key = config_.primary_artifact.sha256.empty()
-                                      ? config_.id.value() + ":" + config_.primary_artifact.id.value()
-                                      : config_.primary_artifact.sha256;
-        const auto query = projection_->hypothesis_query();
-        const auto eligible_values = query->eligible_hypotheses();
-        const std::set<core::HypothesisId> eligible{eligible_values.begin(), eligible_values.end()};
-        std::vector<core::FunctionBodyAddressRange> current_ranges;
-        bool representable_ranges = true;
-        for (const auto& range : current->body.ranges()) {
-            if (range.start.space != current->key.entry.space || range.end.space != current->key.entry.space ||
-                range.end.offset == std::numeric_limits<std::uint64_t>::max()) {
-                representable_ranges = false;
-                break;
-            }
-            current_ranges.push_back(core::FunctionBodyAddressRange{range.start.offset, range.end.offset + 1U});
-        }
-
-        std::vector<core::HypothesisRecord> body_candidates;
-        if (representable_ranges && !current_ranges.empty())
-            for (const auto& candidate_id : query->function_body_candidates_at(artifact_key, current->key.entry))
-                if (eligible.contains(candidate_id))
-                    if (const auto candidate = query->hypothesis(candidate_id);
-                        candidate && candidate->identity.kind == "FunctionBodyHypothesis.v1") {
-                        const auto payload =
-                            core::decode_function_body_hypothesis_payload(candidate->identity.payload_key);
-                        if (payload && payload->entry == current->key.entry && payload->body_ranges == current_ranges)
-                            body_candidates.push_back(*candidate);
-                    }
-
-        std::optional<core::HypothesisRecord> selected_body;
-        if (!body_candidates.empty()) {
-            std::set<core::HypothesisId> current_name_owners;
-            // A legacy name candidate can disambiguate equal body ranges that came from different decoder evidence.
-            for (const auto& name_id : query->function_name_candidates_at(artifact_key, current->key.entry))
-                if (const auto name = query->hypothesis(name_id);
-                    name && name->identity.kind == "FunctionNameHypothesis.v1" &&
-                    name->identity.payload_key == current->name && name->identity.required_references.size() == 1U &&
-                    eligible.contains(name_id))
-                    current_name_owners.insert(name->identity.required_references.front());
-
-            std::vector<core::HypothesisRecord> name_matched_candidates;
-            for (const auto& candidate : body_candidates)
-                if (current_name_owners.contains(candidate.id))
-                    name_matched_candidates.push_back(candidate);
-            if (name_matched_candidates.size() == 1U)
-                selected_body = name_matched_candidates.front();
-            else if (body_candidates.size() == 1U)
-                selected_body = body_candidates.front();
-            else {
-                span.fail("Rename target maps to multiple supported function bodies");
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::conflict,
-                    "The legacy function view does not identify one exact body candidate for this rename",
-                    "Select the intended function-body candidate before assigning its name."));
-            }
-        }
-
-        // Projects without a promoted candidate model keep the established durable function-event behavior.
-        if (selected_body) {
-            const auto name = core::HypothesisRecord::create(
-                core::HypothesisIdentity{"FunctionNameHypothesis.v1",
-                                         core::function_name_subject(artifact_key, current->key.entry),
-                                         command.name,
-                                         selected_body->identity.scope,
-                                         {selected_body->id}});
-            if (!query->hypothesis(name.id)) {
-                auto name_event =
-                    core::events::hypothesis_recorded(config_.id, name, request.correlation, command.source);
-                if (!name_event) {
-                    span.fail("Function name hypothesis failed validation");
-                    return std::unexpected(name_event.error());
-                }
-                drafts.push_back(std::move(*name_event));
-            }
-            const auto recipe = core::DerivationRecord::create(name.id, "user-function-rename.v1:" + request.id.value(),
-                                                               {}, selected_body->identity.scope);
-            if (!query->derivation(recipe.id)) {
-                auto recipe_event =
-                    core::events::derivation_recorded(config_.id, recipe, request.correlation, command.source);
-                if (!recipe_event) {
-                    span.fail("Function name support recipe failed validation");
-                    return std::unexpected(recipe_event.error());
-                }
-                drafts.push_back(std::move(*recipe_event));
-            }
-            const core::SupportActivationId activation_id{"user-function-rename:v1:" + request.id.value()};
-            auto activation_event = core::events::support_activated(config_.id, recipe.id, activation_id,
-                                                                    request.correlation, command.source);
-            if (!activation_event) {
-                span.fail("Function name support activation failed validation");
-                return std::unexpected(activation_event.error());
-            }
-            drafts.push_back(std::move(*activation_event));
-        }
-
+                                                     "Cannot rename an unknown function"));
         current->name = command.name;
-        const auto body_authority =
-            projection_->semantic_authority(artifact_key, core::contracts::SemanticKind::function_body);
-        const auto draft = body_authority == core::contracts::SemanticAuthority::hypothesis
-                               ? core::events::function_metadata_changed(config_.id, *current, request.correlation,
-                                                                         command.source, request.id.value())
-                               : core::events::function_state_changed(config_.id, *current, request.correlation,
-                                                                      command.source, request.id.value());
-        drafts.push_back(draft);
-        const auto committed = commit(drafts, request.expected_revision);
-        if (!committed) {
-            span.fail("Function rename commit failed");
+        const auto draft = core::events::function_state_changed(config_.id, *current, request.correlation,
+                                                                 command.source, request.id.value());
+        const auto committed = commit(std::span{&draft, 1U}, request.expected_revision);
+        if (!committed)
             return std::unexpected(committed.error());
-        }
-        span.attribute("recode.hypothesis.function_name_candidate_published", selected_body.has_value());
-        span.result("renamed");
-        return core::contracts::CommandResponse{request.id,
-                                                core::contracts::CommandStatus::completed,
-                                                core::contracts::CommandResult{*current},
-                                                {},
-                                                committed->committed_revision,
-                                                {}};
+        return core::contracts::CommandResponse{request.id, core::contracts::CommandStatus::completed,
+                                                core::contracts::CommandResult{*current}, {},
+                                                committed->committed_revision, {}};
     }
 
     /// Persists a user-assigned function signature so subsequent decompilations receive the updated prototype.
@@ -2341,16 +1447,8 @@ private:
                 core::Error::make(core::DiagnosticCode::invalid_argument, "Cannot update an unknown function"));
         current->signature = command.signature;
         current->no_return = command.signature.no_return;
-        const auto artifact_key = config_.primary_artifact.sha256.empty()
-                                      ? config_.id.value() + ":" + config_.primary_artifact.id.value()
-                                      : config_.primary_artifact.sha256;
-        const auto body_authority =
-            projection_->semantic_authority(artifact_key, core::contracts::SemanticKind::function_body);
-        const auto draft = body_authority == core::contracts::SemanticAuthority::hypothesis
-                               ? core::events::function_metadata_changed(config_.id, *current, request.correlation,
-                                                                         "user", request.id.value())
-                               : core::events::function_state_changed(config_.id, *current, request.correlation, "user",
-                                                                      request.id.value());
+        const auto draft = core::events::function_state_changed(config_.id, *current, request.correlation, "user",
+                                                                request.id.value());
         const auto committed = commit(std::span{&draft, 1}, request.expected_revision);
         if (!committed)
             return std::unexpected(committed.error());
@@ -2362,140 +1460,20 @@ private:
                                                 {}};
     }
 
-    /// Builds a hypothesis-ready proposal from a user function snapshot and exact retained decode bytes.
-    /// @param function Function interpretation supplied to the user command.
-    /// @param producer Stable command provenance attached to independent candidate support.
-    /// @return Canonical pre-carving body proposal or a diagnostic when byte-level evidence is missing or conflicting.
-    [[nodiscard]] core::Result<legacy::FunctionCandidateProposal>
-    make_function_candidate_proposal(const core::FunctionSnapshot& function, std::string producer) const {
-        if (function.body.empty() || function.instruction_starts.empty())
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::invalid_argument,
-                "A post-cut function body needs at least one body range and decoded instruction start",
-                "Decode the intended function entry and include its exact instruction starts before creating it."));
-
-        std::vector<legacy::AddressRange> ranges;
-        ranges.reserve(function.body.ranges().size());
-        for (const auto& range : function.body.ranges()) {
-            if (range.start.space != function.key.entry.space || range.end.space != function.key.entry.space ||
-                range.start.offset > range.end.offset || range.end.offset == std::numeric_limits<std::uint64_t>::max())
-                return std::unexpected(
-                    core::Error::make(core::DiagnosticCode::invalid_argument,
-                                      "A post-cut function body contains an unrepresentable address range",
-                                      "Keep every range in the function entry space and below the address-space end."));
-            ranges.push_back(legacy::AddressRange{range.start.offset, range.end.offset});
-        }
-
-        auto starts = function.instruction_starts;
-        std::ranges::sort(starts);
-        starts.erase(std::unique(starts.begin(), starts.end()), starts.end());
-        std::set<std::uint64_t> requested_starts{starts.begin(), starts.end()};
-        std::map<std::uint64_t, std::vector<std::uint8_t>> evidence_by_start;
-        const auto add_evidence = [&](std::uint64_t start,
-                                      const std::vector<std::uint8_t>& bytes) -> core::Result<void> {
-            if (!requested_starts.contains(start) || bytes.empty())
-                return {};
-            const auto [found, inserted] = evidence_by_start.try_emplace(start, bytes);
-            if (!inserted && found->second != bytes)
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::conflict,
-                    "Available decoders disagree on exact bytes for a post-cut function instruction",
-                    "Refresh the listing or select a body candidate whose instruction-byte evidence is consistent."));
-            return {};
-        };
-
-        // Prefer committed listing rows, then reuse exact bytes already retained by supported body candidates.
-        for (const auto& instruction : projection_->instructions())
-            if (instruction.key.address.space == function.key.entry.space &&
-                requested_starts.contains(instruction.key.address.offset) && instruction.length > 0U &&
-                instruction.bytes.size() == instruction.length)
-                if (const auto added = add_evidence(instruction.key.address.offset, instruction.bytes.values()); !added)
-                    return std::unexpected(added.error());
-
-        const auto artifact_key = config_.primary_artifact.sha256.empty()
-                                      ? config_.id.value() + ":" + config_.primary_artifact.id.value()
-                                      : config_.primary_artifact.sha256;
-        const auto query = projection_->hypothesis_query();
-        const auto eligible_values = query->eligible_hypotheses();
-        const std::set<core::HypothesisId> eligible{eligible_values.begin(), eligible_values.end()};
-        for (const auto& id : query->function_body_candidates_at(artifact_key, function.key.entry))
-            if (eligible.contains(id))
-                if (const auto record = query->hypothesis(id);
-                    record && record->identity.kind == "FunctionBodyHypothesis.v1") {
-                    const auto body = core::decode_function_body_hypothesis_payload(record->identity.payload_key);
-                    if (!body || body->entry != function.key.entry)
-                        continue;
-                    for (const auto& evidence : body->instruction_evidence)
-                        if (const auto added = add_evidence(evidence.start, evidence.bytes); !added)
-                            return std::unexpected(added.error());
-                }
-
-        std::vector<core::FunctionInstructionEvidence> evidence;
-        evidence.reserve(starts.size());
-        for (const auto start : starts) {
-            const auto bytes = evidence_by_start.find(start);
-            if (bytes == evidence_by_start.end())
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::invalid_argument,
-                    "A post-cut function body is missing exact decoded bytes for an instruction start",
-                    "Refresh the decoded listing or reuse a supported candidate that retains bytes for every start."));
-            evidence.push_back(core::FunctionInstructionEvidence{start, bytes->second});
-        }
-        return legacy::FunctionCandidateProposal{
-            function.key.entry.offset, function.name,       std::move(ranges),
-            std::move(starts),         std::move(producer), "projected-listing-or-retained-candidate-bytes.v1",
-            std::move(evidence)};
-    }
-
-    /// Routes a user-created body to hypotheses after its resource body-authority cut.
-    /// @param command Typed command variant handled by this overload.
-    /// @param request Typed request containing the caller's inputs for this operation.
+    /// Persists a newly created function as a direct complete snapshot event.
+    /// @param command Typed request containing the complete function snapshot to add.
+    /// @param request Typed command metadata containing correlation, idempotency, and revision expectations.
+    /// @return Completed command response or the commit diagnostic.
     [[nodiscard]] core::Result<core::contracts::CommandResponse>
     handle_command(const core::contracts::CreateFunction& command, const core::contracts::CommandRequest& request) {
-        telemetry::Span span{"project.hypothesis.function_create", telemetry::current_operation_id(),
-                             telemetry::SpanKind::internal, "project"};
-        const auto artifact_key = config_.primary_artifact.sha256.empty()
-                                      ? config_.id.value() + ":" + config_.primary_artifact.id.value()
-                                      : config_.primary_artifact.sha256;
-        const auto body_authority =
-            projection_->semantic_authority(artifact_key, core::contracts::SemanticKind::function_body);
-        span.attribute("recode.semantic.function_body_authority",
-                       body_authority == core::contracts::SemanticAuthority::hypothesis ? "hypothesis" : "legacy");
-        std::vector<core::events::EventDraft> drafts;
-        if (body_authority == core::contracts::SemanticAuthority::legacy) {
-            drafts.push_back(core::events::function_state_changed(config_.id, command.function, request.correlation,
-                                                                  "user", request.id.value()));
-        } else {
-            auto proposal =
-                make_function_candidate_proposal(command.function, "user-create-function:" + request.id.value());
-            if (!proposal) {
-                span.fail("Post-cut function body did not carry complete candidate evidence");
-                return std::unexpected(proposal.error());
-            }
-            const auto candidate_drafts = analysis::LegacyAnalysisAdapter::candidate_events(
-                config_, std::span{&*proposal, 1U}, request.correlation);
-            if (!candidate_drafts) {
-                span.fail("Post-cut function candidate could not be encoded");
-                return std::unexpected(candidate_drafts.error());
-            }
-            drafts.push_back(core::events::function_metadata_changed(config_.id, command.function, request.correlation,
-                                                                     "user", request.id.value()));
-            drafts.insert(drafts.end(), candidate_drafts->begin(), candidate_drafts->end());
-            span.attribute("recode.hypothesis.function_candidate_event_count",
-                           static_cast<std::int64_t>(candidate_drafts->size()));
-        }
-        const auto committed = commit(drafts, request.expected_revision);
-        if (!committed) {
-            span.fail("Function creation commit failed");
+        const auto draft = core::events::function_state_changed(config_.id, command.function, request.correlation,
+                                                                 "user", request.id.value());
+        const auto committed = commit(std::span{&draft, 1U}, request.expected_revision);
+        if (!committed)
             return std::unexpected(committed.error());
-        }
-        span.result(body_authority == core::contracts::SemanticAuthority::hypothesis ? "candidate_added" : "created");
-        return core::contracts::CommandResponse{request.id,
-                                                core::contracts::CommandStatus::completed,
-                                                core::contracts::CommandResult{command.function},
-                                                {},
-                                                committed->committed_revision,
-                                                {}};
+        return core::contracts::CommandResponse{request.id, core::contracts::CommandStatus::completed,
+                                                core::contracts::CommandResult{command.function}, {},
+                                                committed->committed_revision, {}};
     }
 
     /// Runs a selected decompilation synchronously when explicitly requested as an inline command.

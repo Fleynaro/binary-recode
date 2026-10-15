@@ -649,7 +649,7 @@ collection_fingerprint(std::string_view collection, contracts::ProjectModelEnume
         if (const auto processed = process_page(*page); !processed)
             return std::unexpected(processed.error());
     }
-    return "project-model-enumeration-sha256-v1-" + core::hypothesis_digest_hex(canonical);
+    return "project-model-enumeration-sha256-v1-" + core::sha256_digest_hex(canonical);
 }
 
 /// Fingerprints an exact instruction range or reference source through bounded provider pages.
@@ -736,7 +736,7 @@ collection_fingerprint(std::string_view collection, contracts::ProjectModelEnume
         if (const auto processed = process_page(*page); !processed)
             return std::unexpected(processed.error());
     }
-    return "project-model-scoped-sha256-v1-" + core::hypothesis_digest_hex(canonical);
+    return "project-model-scoped-sha256-v1-" + core::sha256_digest_hex(canonical);
 }
 
 } // namespace
@@ -794,7 +794,7 @@ project_model_partition_fingerprint(const contracts::ProjectModelPartition& part
     }
     if (!serialized)
         return std::unexpected(row_too_large_error());
-    return "project-model-row-sha256-v1-" + core::hypothesis_digest_hex(canonical);
+    return "project-model-row-sha256-v1-" + core::sha256_digest_hex(canonical);
 }
 
 /// Recomputes a bounded content token for every row in one project-model collection.

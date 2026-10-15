@@ -4,7 +4,7 @@ export module recode.core.events.code;
 
 import std;
 import recode.core.events.event;
-import recode.core.hypothesis;
+import recode.core.digest;
 import recode.core.identifiers;
 import recode.core.instruction;
 import recode.core.operand;
@@ -82,7 +82,7 @@ export namespace recode::core::events {
     // content so identical retries deduplicate while a later state update replaces the earlier projection value.
     const auto snapshot_identity = encode_fields({{"source_service", source_service}, {"payload", payload}});
     const auto idempotency_key = "instruction-" + instruction.key.entity.value() + "-snapshot-sha256-v1-" +
-                                 hypothesis_digest_hex(snapshot_identity);
+                                 sha256_digest_hex(snapshot_identity);
     return EventDraft{
         project,
         "instruction",

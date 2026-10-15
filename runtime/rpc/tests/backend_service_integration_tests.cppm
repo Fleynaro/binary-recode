@@ -4,7 +4,6 @@
 module;
 
 #include <gtest/gtest.h>
-#include <openssl/evp.h>
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -40,88 +39,6 @@ namespace debugger_model = recode::core::debugger;
            "services/debugger/win_ttd/tests/data/debugger_debuggee.run";
 }
 
-/// Decodes one Base64 page using OpenSSL so the integration assertion checks the RPC encoder independently.
-/// @param encoded Standard padded Base64 payload returned by `hypothesis/get`.
-/// @return Exact opaque source bytes after removing only the encoder's required padding.
-[[nodiscard]] std::string decode_base64_page(std::string_view encoded) {
-    if (encoded.empty())
-        return {};
-    if (encoded.size() % 4U != 0U)
-        throw std::runtime_error("Hypothesis payload page is not padded Base64");
-    std::string decoded((encoded.size() / 4U) * 3U, '\0');
-    const auto decoded_size =
-        EVP_DecodeBlock(reinterpret_cast<unsigned char*>(decoded.data()),
-                        reinterpret_cast<const unsigned char*>(encoded.data()), static_cast<int>(encoded.size()));
-    if (decoded_size < 0)
-        throw std::runtime_error("Hypothesis payload page contains invalid Base64");
-    auto exact_size = static_cast<std::size_t>(decoded_size);
-    if (encoded.ends_with("=="))
-        exact_size -= 2U;
-    else if (encoded.ends_with('='))
-        --exact_size;
-    decoded.resize(exact_size);
-    return decoded;
-}
-
-/// Decodes one hexadecimal field used by the RPC's opaque hypothesis cursor envelope.
-/// @param encoded Even-length hexadecimal bytes copied from a returned cursor.
-/// @return The exact decoded bytes; malformed test input throws before a cursor is rewritten.
-[[nodiscard]] std::string decode_cursor_hex(std::string_view encoded) {
-    if (encoded.size() % 2U != 0U)
-        throw std::runtime_error("Hypothesis cursor envelope contains an odd-length hexadecimal field");
-    // Validate each character independently so a typo in the test envelope cannot turn into a false cursor case.
-    const auto nibble = [](char value) -> unsigned char {
-        if (value >= '0' && value <= '9')
-            return static_cast<unsigned char>(value - '0');
-        if (value >= 'a' && value <= 'f')
-            return static_cast<unsigned char>(value - 'a' + 10);
-        if (value >= 'A' && value <= 'F')
-            return static_cast<unsigned char>(value - 'A' + 10);
-        throw std::runtime_error("Hypothesis cursor envelope contains a non-hexadecimal field");
-    };
-    std::string decoded;
-    decoded.reserve(encoded.size() / 2U);
-    for (std::size_t offset = 0U; offset < encoded.size(); offset += 2U)
-        decoded.push_back(static_cast<char>((nibble(encoded[offset]) << 4U) | nibble(encoded[offset + 1U])));
-    return decoded;
-}
-
-/// Hex-frames one cursor field so a test can modify the inner cursor without changing its lease token.
-/// @param value Arbitrary snapshot ID or endpoint cursor bytes.
-/// @return Lowercase hexadecimal text accepted by the production cursor-envelope parser.
-[[nodiscard]] std::string encode_cursor_hex(std::string_view value) {
-    constexpr std::string_view digits{"0123456789abcdef"};
-    std::string encoded;
-    encoded.reserve(value.size() * 2U);
-    for (const unsigned char byte : value) {
-        encoded.push_back(digits[byte >> 4U]);
-        encoded.push_back(digits[byte & 0x0fU]);
-    }
-    return encoded;
-}
-
-/// Reads the lease and versioned cursor bodies from a returned hypothesis continuation.
-/// @param encoded Complete `hys1` cursor emitted by a paginated read endpoint.
-/// @return Snapshot lease ID and endpoint-specific inner cursor in that order.
-[[nodiscard]] std::pair<std::string, std::string> decode_hypothesis_cursor(std::string_view encoded) {
-    constexpr std::string_view prefix{"hys1."};
-    if (!encoded.starts_with(prefix))
-        throw std::runtime_error("Hypothesis continuation does not contain a snapshot envelope");
-    const auto separator = encoded.find('.', prefix.size());
-    if (separator == std::string_view::npos || separator + 1U == encoded.size())
-        throw std::runtime_error("Hypothesis continuation envelope is incomplete");
-    return {decode_cursor_hex(encoded.substr(prefix.size(), separator - prefix.size())),
-            decode_cursor_hex(encoded.substr(separator + 1U))};
-}
-
-/// Rebuilds a versioned envelope after a test intentionally alters its endpoint-specific cursor body.
-/// @param snapshot_id Existing lease token that must remain bound to this test continuation.
-/// @param inner_cursor Modified endpoint-specific cursor body.
-/// @return Well-framed opaque cursor with the original lease and altered body.
-[[nodiscard]] std::string encode_hypothesis_cursor(std::string_view snapshot_id, std::string_view inner_cursor) {
-    return "hys1." + encode_cursor_hex(snapshot_id) + "." + encode_cursor_hex(inner_cursor);
-}
-
 /// Builds a JSON array containing owned strings for RPC request parameters.
 /// @param values Ordered values supplied to the encoder or query.
 [[nodiscard]] JsonValue::Array strings(std::initializer_list<std::string_view> values) {
@@ -149,20 +66,6 @@ void expect_rpc_error(Callback&& callback, std::int64_t code, std::string_view m
     } catch (...) {
         ADD_FAILURE() << "Expected RpcError " << code << ", received an unknown exception";
     }
-}
-
-/// Writes one generated semantic scenario and applies the shared snapshot policy to its reviewed RPC report.
-/// @param report_name Stable report filename stem without a directory or extension.
-/// @param report Complete deterministic English Markdown generated from the production endpoint result.
-void expect_hypothesis_rpc_report(std::string_view report_name, const std::string& report) {
-    const auto filename = std::string{report_name} + ".md";
-    const auto generated_path = std::filesystem::path{RECODE_RUNTIME_RPC_TEST_OUTPUT_DIR} / filename;
-    const auto golden_path =
-        std::filesystem::path{RECODE_RUNTIME_RPC_TEST_SOURCE_DIR} / "reports" / filename;
-    const auto comparison = recode::tests::report_snapshots::verify_or_rewrite(generated_path, golden_path, report);
-    EXPECT_TRUE(comparison.success) << comparison.message;
-    if (comparison.snapshot_written)
-        std::cout << comparison.message << '\n';
 }
 
 /// Returns the first generated type summary with the requested stable ID.
@@ -500,7 +403,7 @@ public:
         std::error_code error;
         std::filesystem::create_directories(path_, error);
         if (error)
-            throw std::runtime_error("Unable to create RPC hypothesis project directory: " + error.message());
+            throw std::runtime_error("Unable to create RPC integration project directory: " + error.message());
     }
 
     /// Makes retained files writable and removes the temporary project after its service has been destroyed.
@@ -882,8 +785,8 @@ protected:
             try {
                 return backend.handle("analysis/start", params);
             } catch (const std::exception& error) {
-                // Project load and hypothesis publication can enqueue a native-only delta; the RPC contract asks
-                // callers to wait, so retry only this transient lifecycle conflict and preserve all other failures.
+                // Project loading can enqueue a native-only delta; callers wait for that transient lifecycle conflict,
+                // so retry only it while preserving all other failures.
                 if (std::string_view{error.what()}.find("Another project analysis run is still active") ==
                     std::string_view::npos)
                     throw;
@@ -2164,8 +2067,13 @@ TEST_F(BackendServiceIntegrationTest, FunctionReportGenerationPreservesImportedT
     ASSERT_NE(multiline_c_source_end, std::string::npos) << multiline_named_markdown;
     const auto multiline_named_c_source = std::string_view{multiline_named_markdown}.substr(
         multiline_c_source_start, multiline_c_source_end - multiline_c_source_start);
-    EXPECT_NE(multiline_named_c_source.find("snapshot_eight_argument_caller("), std::string_view::npos)
-        << multiline_named_markdown;
+    constexpr std::string_view multiline_function_name{"snapshot_eight_argument_caller"};
+    const auto multiline_function_name_offset = multiline_named_c_source.find(multiline_function_name);
+    ASSERT_NE(multiline_function_name_offset, std::string_view::npos) << multiline_named_markdown;
+    const auto parameter_list_offset = multiline_named_c_source.find_first_not_of(
+        " \t\r\n", multiline_function_name_offset + multiline_function_name.size());
+    ASSERT_NE(parameter_list_offset, std::string_view::npos) << multiline_named_markdown;
+    EXPECT_EQ(multiline_named_c_source[parameter_list_offset], '(') << multiline_named_markdown;
     EXPECT_EQ(multiline_named_c_source.find("FUN_140001BF0("), std::string_view::npos) << multiline_named_markdown;
 
     // This larger function ends in an imported tail branch, but its own zero-parameter ABI is not TerminateProcess's
@@ -2422,33 +2330,7 @@ TEST_F(BackendServiceIntegrationTest, FunctionAndDecompilerQueriesExposeNativeFa
     EXPECT_FALSE(decompiler.at("source").string().empty());
     EXPECT_EQ(decompiler.at("language").string(), "c");
 
-    // Candidate RPCs preserve an immutable body identity through decompilation and optimistic selection.
-    const auto candidates = service().handle("function/candidates", object({{"functionId", function_id}}));
-    EXPECT_EQ(candidates.at("functionId").string(), function_id);
-    EXPECT_EQ(candidates.at("entry").string(), function.at("entry").string());
-    ASSERT_FALSE(candidates.at("candidates").array().empty());
-    // Select the existing compatibility extent so the RPC write verifies routing without changing fixture analysis.
-    const auto function_end = std::stoull(function.at("end").string(), nullptr, 0);
-    const auto candidate = std::ranges::find_if(candidates.at("candidates").array(), [&](const auto& item) {
-        const auto& ranges = item.at("bodyRanges").array();
-        return item.at("eligible").boolean() && ranges.size() == 1U &&
-               ranges.front().at("start").string() == function.at("entry").string() &&
-               std::stoull(ranges.front().at("endExclusive").string(), nullptr, 0) == function_end + 1U;
-    });
-    ASSERT_NE(candidate, candidates.at("candidates").array().end())
-        << "the compatibility extent must remain represented by an eligible body hypothesis";
-    const auto candidate_id = candidate->at("candidateId").string();
-    EXPECT_FALSE(candidate->at("bodyRanges").array().empty());
-    EXPECT_FALSE(candidate->at("instructionStarts").array().empty());
-    const auto candidate_decompiler =
-        service().handle("decompiler/candidateGet", object({{"candidateId", candidate_id}}));
-    EXPECT_EQ(candidate_decompiler.at("candidateId").string(), candidate_id);
-    EXPECT_EQ(candidate_decompiler.at("functionId").string(), function_id);
-    EXPECT_EQ(candidate_decompiler.at("entry").string(), function.at("entry").string());
-    EXPECT_EQ(candidate_decompiler.at("language").string(), "c");
-    EXPECT_EQ(candidate_decompiler.at("status").string(), "complete");
-    EXPECT_FALSE(candidate_decompiler.at("source").string().empty());
-    EXPECT_FALSE(candidate_decompiler.at("highPcode").string().empty());
+
 }
 
 /// Verifies runtime RPC preserves the unknown eight-byte first argument even though its recovered prototype has no

@@ -86,7 +86,7 @@ Normalization schema: `pcode-semantics.v1`.
 | `0` | `UNKNOWN` |
 | `outside declared range` | `VENDOR_FENCE` |
 
-Pure core vocabulary test; no binary, ABI model, prototype, or seeded semantic hypothesis is supplied.
+Pure core vocabulary test; no binary, ABI model, or prototype is supplied.
 
 ## 3. Snapshot ledger
 
@@ -186,31 +186,23 @@ The family never replaces the exact opcode or implies equal operand widths, type
 
 Signed, unsigned, floating-point, and bit-pattern comparisons stay distinguishable. No condition expression, guard precision, or route feasibility is inferred.
 
-## 8. Hypotheses and support graph
-
-Not applicable: this portable opcode table publishes no hypotheses or support recipes.
-
-## 9. Type relationships
+## 8. Type relationships
 
 Not applicable: opcode families provide no type relationship evidence.
 
-## 10. Recovered fields, layouts, prototypes, and tags
+## 9. Recovered fields, layouts, prototypes, and tags
 
 Not applicable: normalized categories do not recover declarations or semantic tags.
 
-## 11. Resolution and selected outputs
-
-Not applicable: the test selects no hypothesis or compatibility projection.
-
-## 12. Query transcript
+## 10. Query transcript
 
 Not applicable: no runtime query API is invoked.
 
-## 13. BEFORE / AFTER / DELTA
+## 11. BEFORE / AFTER / DELTA
 
 Not applicable: classification is read-only and has no publication lifecycle.
 
-## 14. Invariant and oracle results
+## 12. Invariant and oracle results
 
 - The original opcode spelling is retained in every report row.
 - Signed and unsigned integer ordering use distinct comparison domains.

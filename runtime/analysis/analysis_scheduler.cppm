@@ -22,7 +22,7 @@ namespace workers = recode::runtime::workers;
 struct AnalyzerReadSetDeclaration {
     /// Stable scheduler identity of the analyzer that observed this dependency set.
     std::string analyzer_id;
-    /// Exact hypothesis identities and partition tokens read while computing that analyzer's output.
+    /// Exact project-model partition tokens read while computing that analyzer's output.
     core::contracts::AnalyzerReadSet read_set;
 };
 
@@ -38,8 +38,6 @@ struct SchedulerReport {
     std::vector<core::Diagnostic> diagnostics;
     /// Project entities changed by the proposed mutations.
     std::vector<core::EntityId> affected_entities;
-    /// Typed hypothesis proposals collected only when every triggered analyzer succeeds at the pinned revision.
-    std::vector<core::events::HypothesisEvent> hypothesis_events;
     /// Read sets for analyzers that proposed output and therefore require pre-publication currentness validation.
     std::vector<AnalyzerReadSetDeclaration> output_read_sets;
     /// Number of analyzers whose exact completed read-only work was reused from the bounded in-memory cache.
@@ -72,7 +70,7 @@ public:
         if (!ordered) {
             span.fail("Analyzer dependency order could not be resolved");
             telemetry::log(
-                telemetry::Severity::error, "analysis", "Hypothesis analysis could not order analyzers",
+                telemetry::Severity::error, "analysis", "Analysis could not order analyzers",
                 std::array{telemetry::Field{"recode.program.id", snapshot.project.value()},
                            telemetry::Field{"recode.analysis.read_revision",
                                             static_cast<std::int64_t>(snapshot.revision.value)},
@@ -89,11 +87,9 @@ public:
         };
         for (const auto& registration : *ordered) {
             append_identity(registration.descriptor.stable_id);
-            append_identity(registration.descriptor.producer_namespace);
-            append_identity(registration.descriptor.producer_version);
         }
         span.attribute("recode.analysis.analyzer_set_version_digest",
-                       "native-analyzer-set-sha256-v1:" + core::hypothesis_digest_hex(analyzer_set_material));
+                       "native-analyzer-set-sha256-v1:" + core::sha256_digest_hex(analyzer_set_material));
         telemetry::log(
             telemetry::Severity::info, "analysis", "Dependency-aware analysis started",
             std::array{
@@ -134,8 +130,8 @@ public:
             const auto& descriptor = registration.descriptor;
             if (!triggered(descriptor, events)) {
                 ++skipped_analyzer_count;
-                if (telemetry::enabled(telemetry::Severity::trace, "hypothesis"))
-                    telemetry::log(telemetry::Severity::trace, "hypothesis", "Analyzer skipped by event triggers",
+                if (telemetry::enabled(telemetry::Severity::trace, "analysis"))
+                    telemetry::log(telemetry::Severity::trace, "analysis", "Analyzer skipped by event triggers",
                                    std::array{telemetry::Field{"recode.analysis.analyzer_id", descriptor.stable_id},
                                               telemetry::Field{"recode.analysis.read_revision",
                                                                static_cast<std::int64_t>(snapshot.revision.value)},
@@ -158,7 +154,7 @@ public:
                 analyzer_span.fail("Analyzer input partitions could not be materialized");
                 span.fail("A triggered analyzer has an invalid or unavailable declared input partition");
                 telemetry::log(
-                    telemetry::Severity::error, "hypothesis", "Analyzer input materialization failed",
+                    telemetry::Severity::error, "analysis", "Analyzer input materialization failed",
                     std::array{telemetry::Field{"recode.program.id", snapshot.project.value()},
                                telemetry::Field{"recode.analysis.analyzer_id", descriptor.stable_id},
                                telemetry::Field{"recode.analysis.failure_stage", std::string{"input_materialization"}},
@@ -226,7 +222,7 @@ public:
             if (work_cache_hit)
                 ++reused_work_count;
             telemetry::log(
-                telemetry::Severity::debug, "hypothesis",
+                telemetry::Severity::debug, "analysis",
                 work_cache_hit ? "Completed read-only analyzer work was reused"
                                : work_coalesced ? "Identical in-flight read-only analyzer work was coalesced"
                                                 : "Triggered analyzer execution started",
@@ -238,8 +234,7 @@ public:
                                             static_cast<std::int64_t>(events.events.size())},
                            telemetry::Field{"recode.analysis.work_cache_hit", work_cache_hit},
                            telemetry::Field{"recode.analysis.work_coalesced", work_coalesced},
-                           telemetry::Field{"recode.analysis.producer_namespace", descriptor.producer_namespace},
-                           telemetry::Field{"recode.analysis.producer_version", descriptor.producer_version}});
+                           telemetry::Field{"recode.analysis.work_key_present", !input->work_key.empty()}});
             core::contracts::Task<core::Result<core::contracts::AnalyzerResult>> task;
             if (work_cache_hit || work_coalesced) {
                 task = ready_task(core::contracts::AnalyzerResult{snapshot.revision}, context.operation);
@@ -251,8 +246,8 @@ public:
                     analyzer_span.fail("Analyzer threw before returning its task");
                     span.fail("Scheduled analyzer threw before returning its task");
                     telemetry::log(
-                        telemetry::Severity::error, "hypothesis",
-                        "Analyzer threw while creating its hypothesis result task",
+                        telemetry::Severity::error, "analysis",
+                        "Analyzer threw while creating its result task",
                         std::array{telemetry::Field{"recode.program.id", snapshot.project.value()},
                                    telemetry::Field{"recode.analysis.analyzer_id", descriptor.stable_id},
                                    telemetry::Field{"recode.analysis.failure_stage", std::string{"task_creation"}},
@@ -265,7 +260,7 @@ public:
                     analyzer_span.fail("Analyzer threw a non-standard exception before returning its task");
                     span.fail("Scheduled analyzer threw before returning its task");
                     telemetry::log(
-                        telemetry::Severity::error, "hypothesis",
+                        telemetry::Severity::error, "analysis",
                         "Analyzer threw a non-standard exception while creating its result task",
                         std::array{telemetry::Field{"recode.program.id", snapshot.project.value()},
                                    telemetry::Field{"recode.analysis.analyzer_id", descriptor.stable_id},
@@ -281,7 +276,7 @@ public:
                 analyzer_span.fail("Analyzer returned an invalid task");
                 span.fail("Scheduled analyzer returned an invalid task");
                 telemetry::log(
-                    telemetry::Severity::error, "hypothesis", "Analyzer returned an invalid result task",
+                    telemetry::Severity::error, "analysis", "Analyzer returned an invalid result task",
                     std::array{telemetry::Field{"recode.program.id", snapshot.project.value()},
                                telemetry::Field{"recode.analysis.analyzer_id", descriptor.stable_id},
                                telemetry::Field{"recode.analysis.failure_stage", std::string{"task_validation"}}});
@@ -294,8 +289,8 @@ public:
                 } catch (const std::exception& error) {
                     // The worker owns exception details; the project-facing diagnostic remains bounded and stable.
                     telemetry::log(
-                        telemetry::Severity::error, "hypothesis",
-                        "Analyzer task raised an exception while producing hypotheses",
+                        telemetry::Severity::error, "analysis",
+                        "Analyzer task raised an exception while producing a result",
                         std::array{
                             telemetry::Field{"recode.program.id", snapshot.project.value()},
                             telemetry::Field{"recode.analysis.analyzer_id", descriptor.stable_id},
@@ -324,7 +319,7 @@ public:
                 analyzer_span.fail("Analyzer returned an error");
                 span.fail("Scheduled analyzer returned an error");
                 telemetry::log(
-                    telemetry::Severity::error, "hypothesis", "Analyzer failed to produce hypotheses",
+                    telemetry::Severity::error, "analysis", "Analyzer failed to produce a result",
                     std::array{
                         telemetry::Field{"recode.program.id", snapshot.project.value()},
                         telemetry::Field{"recode.analysis.analyzer_id", descriptor.stable_id},
@@ -340,7 +335,7 @@ public:
                 analyzer_span.fail("Analyzer result did not preserve its declared input partitions");
                 span.fail("Scheduled analyzer output failed its declared-input binding");
                 telemetry::log(
-                    telemetry::Severity::error, "hypothesis", "Analyzer result conflicts with its declared input",
+                    telemetry::Severity::error, "analysis", "Analyzer result conflicts with its declared input",
                     std::array{telemetry::Field{"recode.program.id", snapshot.project.value()},
                                telemetry::Field{"recode.analysis.analyzer_id", descriptor.stable_id},
                                telemetry::Field{"recode.error.code", static_cast<std::int64_t>(bound.error().code)},
@@ -352,8 +347,8 @@ public:
             if (result->read_revision != snapshot.revision) {
                 analyzer_span.fail("Analyzer returned proposals for a different input revision");
                 span.fail("Scheduled analyzer result did not match its pinned input revision");
-                telemetry::log(telemetry::Severity::error, "hypothesis",
-                               "Analyzer result revision did not match its pinned hypothesis inputs",
+                telemetry::log(telemetry::Severity::error, "analysis",
+                               "Analyzer result revision did not match its pinned inputs",
                                std::array{telemetry::Field{"recode.program.id", snapshot.project.value()},
                                           telemetry::Field{"recode.analysis.analyzer_id", descriptor.stable_id},
                                           telemetry::Field{"recode.analysis.expected_revision",
@@ -385,30 +380,27 @@ public:
                     core::DiagnosticCode::resource_unavailable,
                     "Analyzer output was discarded because the declared scope was not completely analyzed",
                     {},
-                    "Retry with a sufficient analysis budget; incomplete runs cannot replace completed producer "
-                    "outputs."});
+                    "Retry with a sufficient analysis budget; incomplete runs cannot replace prior outputs."});
                 analyzer_span.result(completion);
                 telemetry::log(
-                    telemetry::Severity::warning, "hypothesis",
+                    telemetry::Severity::warning, "analysis",
                     "Incomplete analyzer output was discarded; prior producer output remains authoritative",
                     std::array{telemetry::Field{"recode.program.id", snapshot.project.value()},
                                telemetry::Field{"recode.analysis.analyzer_id", descriptor.stable_id},
                                telemetry::Field{"recode.analysis.completion_status", std::string{completion}},
                                telemetry::Field{"recode.analysis.command_count",
                                                 static_cast<std::int64_t>(result->commands.size())},
-                               telemetry::Field{"recode.analysis.hypothesis_event_count",
-                                                static_cast<std::int64_t>(result->hypothesis_events.size())},
                                telemetry::Field{"recode.analysis.diagnostic_count",
                                                 static_cast<std::int64_t>(result->diagnostics.size())}});
                 continue;
             }
-            if (const auto valid = validate_read_set_and_publication_sets(descriptor, *result); !valid) {
+            if (const auto valid = validate_read_set(*result); !valid) {
                 analyzer_span.attribute("recode.analysis.input_validation", "rejected");
-                analyzer_span.fail("Analyzer read set or publication metadata failed validation");
-                span.fail("Scheduled analyzer input or publication metadata failed validation");
+                analyzer_span.fail("Analyzer read set failed validation");
+                span.fail("Scheduled analyzer input failed validation");
                 telemetry::log(
-                    telemetry::Severity::error, "hypothesis",
-                    "Analyzer publication metadata failed its read-set contract",
+                    telemetry::Severity::error, "analysis",
+                    "Analyzer result failed its read-set contract",
                     std::array{
                         telemetry::Field{"recode.program.id", snapshot.project.value()},
                         telemetry::Field{"recode.analysis.analyzer_id", descriptor.stable_id},
@@ -426,37 +418,28 @@ public:
                                     static_cast<std::int64_t>(result->commands.size()));
             analyzer_span.attribute("recode.analysis.diagnostic_count",
                                     static_cast<std::int64_t>(result->diagnostics.size()));
-            analyzer_span.attribute("recode.analysis.hypothesis_event_count",
-                                    static_cast<std::int64_t>(result->hypothesis_events.size()));
             analyzer_span.attribute("recode.analysis.read_item_count",
-                                    static_cast<std::int64_t>(result->input_read_set.partitions.size() +
-                                                              result->input_read_set.hypotheses.size()));
+                                    static_cast<std::int64_t>(result->input_read_set.partitions.size()));
             analyzer_span.result("ok");
             ++complete_analyzer_count;
             telemetry::log(
-                telemetry::Severity::debug, "hypothesis", "Analyzer produced a complete result",
+                telemetry::Severity::debug, "analysis", "Analyzer produced a complete result",
                 std::array{telemetry::Field{"recode.program.id", snapshot.project.value()},
                            telemetry::Field{"recode.analysis.analyzer_id", descriptor.stable_id},
                            telemetry::Field{"recode.analysis.command_count",
                                             static_cast<std::int64_t>(result->commands.size())},
                            telemetry::Field{"recode.analysis.affected_entity_count",
                                             static_cast<std::int64_t>(result->affected_entities.size())},
-                           telemetry::Field{"recode.analysis.hypothesis_event_count",
-                                            static_cast<std::int64_t>(result->hypothesis_events.size())},
                            telemetry::Field{"recode.analysis.diagnostic_count",
                                             static_cast<std::int64_t>(result->diagnostics.size())},
                            telemetry::Field{"recode.analysis.read_partition_count",
-                                            static_cast<std::int64_t>(result->input_read_set.partitions.size())},
-                           telemetry::Field{"recode.analysis.read_hypothesis_count",
-                                            static_cast<std::int64_t>(result->input_read_set.hypotheses.size())}});
+                                            static_cast<std::int64_t>(result->input_read_set.partitions.size())}});
             report.executed_analyzers.push_back(descriptor.stable_id);
             report.commands.insert(report.commands.end(), result->commands.begin(), result->commands.end());
             report.diagnostics.insert(report.diagnostics.end(), result->diagnostics.begin(), result->diagnostics.end());
             report.affected_entities.insert(report.affected_entities.end(), result->affected_entities.begin(),
                                             result->affected_entities.end());
-            report.hypothesis_events.insert(report.hypothesis_events.end(), result->hypothesis_events.begin(),
-                                            result->hypothesis_events.end());
-            if (!result->commands.empty() || !result->affected_entities.empty() || !result->hypothesis_events.empty())
+            if (!result->commands.empty() || !result->affected_entities.empty())
                 report.output_read_sets.push_back(
                     AnalyzerReadSetDeclaration{descriptor.stable_id, result->input_read_set});
         }
@@ -477,8 +460,6 @@ public:
         span.attribute("recode.analysis.quality", has_incomplete_output ? "incomplete_output_discarded" : "complete");
         span.attribute("recode.analysis.command_count", static_cast<std::int64_t>(report.commands.size()));
         span.attribute("recode.analysis.diagnostic_count", static_cast<std::int64_t>(report.diagnostics.size()));
-        span.attribute("recode.analysis.hypothesis_event_count",
-                       static_cast<std::int64_t>(report.hypothesis_events.size()));
         span.result("ok");
         telemetry::log(
             telemetry::Severity::info, "analysis", "Dependency-aware analysis completed",
@@ -506,8 +487,6 @@ public:
                 telemetry::Field{"recode.analysis.quality",
                                  std::string{has_incomplete_output ? "incomplete_output_discarded" : "complete"}},
                 telemetry::Field{"recode.analysis.command_count", static_cast<std::int64_t>(report.commands.size())},
-                telemetry::Field{"recode.analysis.hypothesis_event_count",
-                                 static_cast<std::int64_t>(report.hypothesis_events.size())},
                 telemetry::Field{"recode.analysis.diagnostic_count",
                                  static_cast<std::int64_t>(report.diagnostics.size())}});
         report.reused_work_count = reused_work_count;
@@ -691,8 +670,7 @@ private:
                                                            const core::contracts::AnalyzerResult& result) {
         if (!descriptor.reusable_read_only || input.work_key.empty() ||
             result.completion_status != core::contracts::AnalyzerCompletionStatus::complete ||
-            !result.commands.empty() || !result.affected_entities.empty() || !result.hypothesis_events.empty() ||
-            !result.diagnostics.empty() || !result.input_read_set.hypotheses.empty() ||
+            !result.commands.empty() || !result.affected_entities.empty() || !result.diagnostics.empty() ||
             result.input_read_set.partitions.size() != input.partitions.size())
             return false;
         return std::ranges::all_of(input.partitions, [&](const auto& expected) {
@@ -798,8 +776,7 @@ private:
         }
 
         if (!input.partitions.empty()) {
-            if (descriptor.stable_id.size() > 4096U || descriptor.producer_namespace.size() > 4096U ||
-                descriptor.producer_version.size() > 4096U || descriptor.semantic_version.size() > 4096U ||
+            if (descriptor.stable_id.size() > 4096U || descriptor.semantic_version.size() > 4096U ||
                 descriptor.target_scope_key.size() > 4096U)
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::invalid_argument,
@@ -819,14 +796,12 @@ private:
                                : descriptor.scope == core::contracts::AnalysisScope::range ? "range"
                                                                                            : "project";
             append(descriptor.stable_id);
-            append(descriptor.producer_namespace);
-            append(descriptor.producer_version);
             append(descriptor.semantic_version);
             append(scope);
             append(descriptor.target_scope_key);
             append(snapshot.project.value());
             append(*fingerprint);
-            input.work_key = "analyzer-work-key-sha256-v2-" + core::hypothesis_digest_hex(key_material);
+            input.work_key = "analyzer-work-key-sha256-v2-" + core::sha256_digest_hex(key_material);
         }
         return input;
     }
@@ -839,7 +814,6 @@ private:
                                                                 core::contracts::AnalyzerResult& result) {
         if (input.partitions.empty())
             return {};
-        const auto original_fingerprint = core::contracts::analyzer_read_set_fingerprint(result.input_read_set);
         for (const auto& declared : input.partitions) {
             const auto existing = std::ranges::find_if(result.input_read_set.partitions, [&](const auto& read) {
                 return read.kind == declared.read.kind && read.stable_key == declared.read.stable_key;
@@ -855,63 +829,20 @@ private:
         const auto merged_fingerprint = core::contracts::analyzer_read_set_fingerprint(result.input_read_set);
         if (!merged_fingerprint)
             return std::unexpected(merged_fingerprint.error());
-        if (original_fingerprint && *original_fingerprint != *merged_fingerprint) {
-            for (auto& event : result.hypothesis_events) {
-                auto* publication = std::get_if<core::events::HypothesisProducerPublicationSet>(&event);
-                if (publication && publication->read_set_fingerprint == *original_fingerprint)
-                    publication->read_set_fingerprint = *merged_fingerprint;
-            }
-        }
         return {};
     }
 
-    /// Verifies output proposals have a complete typed read set and completed sets match the registered producer.
-    /// @param descriptor Immutable producer identity/version declared at analyzer registration.
-    /// @param result Successful analyzer result containing output proposals and typed input partitions.
-    /// @return Success when output and read-set metadata are consistent, or a diagnostic before collection.
+    /// Verifies a successful analyzer result has a valid typed read set before currentness checks.
+    /// @param descriptor Registered analyzer metadata used to identify diagnostic ownership.
+    /// @param result Successful analyzer result containing any output proposals and input partitions.
+    /// @return Success when the canonical read set can be fingerprinted, or the validation diagnostic.
     [[nodiscard]] static core::Result<void>
-    validate_read_set_and_publication_sets(const core::contracts::AnalyzerDescriptor& descriptor,
-                                           const core::contracts::AnalyzerResult& result) {
-        const bool has_completed_set = std::ranges::any_of(result.hypothesis_events, [](const auto& event) {
-            return std::holds_alternative<core::events::HypothesisProducerPublicationSet>(event);
-        });
-        const bool has_output =
-            !result.commands.empty() || !result.affected_entities.empty() || !result.hypothesis_events.empty();
-        if (!has_output && result.input_read_set.partitions.empty() && result.input_read_set.hypotheses.empty())
+    validate_read_set(const core::contracts::AnalyzerResult& result) {
+        if (result.commands.empty() && result.affected_entities.empty() && result.input_read_set.partitions.empty())
             return {};
-        // A completed collection depends on observed records and the complete partition that proved which records
-        // were present; exact identities alone cannot detect an omitted or newly added output.
-        if (has_completed_set && result.input_read_set.partitions.empty())
-            return std::unexpected(
-                core::Error::make(core::DiagnosticCode::invalid_argument,
-                                  "Completed producer output must declare at least one typed partition read"));
-        const auto read_set_fingerprint = core::contracts::analyzer_read_set_fingerprint(result.input_read_set);
-        if (!read_set_fingerprint)
-            return std::unexpected(read_set_fingerprint.error());
-        if (!has_output)
-            return {};
-        for (const auto& event : result.hypothesis_events) {
-            const auto* publication = std::get_if<core::events::HypothesisProducerPublicationSet>(&event);
-            if (!publication)
-                continue;
-            if (descriptor.producer_namespace.empty() || descriptor.producer_version.empty())
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::invalid_argument,
-                    "Analyzer emitted a completed producer set without declaring producer metadata",
-                    "Declare a stable producer namespace and semantic version in the analyzer descriptor."));
-            if (publication->producer_id != descriptor.producer_namespace ||
-                publication->producer_version != descriptor.producer_version)
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::invalid_argument,
-                    "Analyzer completed producer set does not match its declared producer identity",
-                    "Emit output only for the producer namespace and semantic version declared by this analyzer."));
-            if (publication->read_set_fingerprint != *read_set_fingerprint)
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::conflict,
-                    "Analyzer completed producer set does not match the canonical typed input read set",
-                    "Build the publication fingerprint from the same complete typed partitions returned in the "
-                    "analyzer result."));
-        }
+        const auto fingerprint = core::contracts::analyzer_read_set_fingerprint(result.input_read_set);
+        if (!fingerprint)
+            return std::unexpected(fingerprint.error());
         return {};
     }
 
