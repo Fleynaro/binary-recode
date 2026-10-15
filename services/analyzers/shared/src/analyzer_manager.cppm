@@ -58,6 +58,22 @@ private:
         return "unknown";
     }
 
+    /// Records a scheduler event cap without narrowing an unbounded sentinel into a negative telemetry value.
+    /// @param span Analysis span that owns the event-budget attribute.
+    /// @param key Stable attribute name used for the configured event budget.
+    /// @param maximum_events Configured cap; the largest size_t value means no policy cap.
+    static void record_event_budget(telemetry::Span& span, std::string_view key, std::size_t maximum_events) {
+        if (maximum_events == std::numeric_limits<std::size_t>::max()) {
+            // Preserve the product default as an explicit, readable state instead of serializing SIZE_MAX as -1.
+            span.attribute(key, "unbounded");
+        } else if (maximum_events > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max())) {
+            // Keep deliberately large caller-supplied limits accurate when OpenTelemetry's integer type is signed.
+            span.attribute(key, std::to_string(maximum_events));
+        } else {
+            span.attribute(key, static_cast<std::int64_t>(maximum_events));
+        }
+    }
+
     /// Resolves each legacy analyzer name to the option that gates its implementation.
     /// @param options Effective configuration snapshot used for this analysis run.
     /// @param analyzer_name Stable descriptor name supplied by the analyzer registry.
@@ -397,7 +413,7 @@ public:
                                 static_cast<std::int64_t>(registry_.analyzers().size()));
         analysis_span.attribute("recode.analysis.analyzer_set_identity", analyzer_set_identity(registry_.analyzers()));
         analysis_span.attribute("recode.analysis.seed_address_count", static_cast<std::int64_t>(seeds.size()));
-        analysis_span.attribute("recode.analysis.maximum_events", static_cast<std::int64_t>(context_.options().maximum_events));
+        record_event_budget(analysis_span, "recode.analysis.maximum_events", context_.options().maximum_events);
         struct PendingTask {
             std::size_t index{};
             std::int32_t priority{};
@@ -762,7 +778,7 @@ public:
             const auto& options = context_.options();
             analyzer_span.attribute("recode.analysis.config.maximum_disassembly_instructions",
                                     static_cast<std::int64_t>(options.maximum_disassembly_instructions));
-            analyzer_span.attribute("recode.analysis.config.maximum_events", static_cast<std::int64_t>(options.maximum_events));
+            record_event_budget(analyzer_span, "recode.analysis.config.maximum_events", options.maximum_events);
             analyzer_span.attribute("recode.analysis.config.non_return_threshold",
                                     static_cast<std::int64_t>(options.non_return_threshold));
             analyzer_span.attribute("recode.analysis.config.function_id_minimum_instructions",

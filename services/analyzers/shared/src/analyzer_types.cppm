@@ -510,7 +510,9 @@ struct AnalysisOptions {
     bool create_stack_parameters{};
     std::uint32_t non_return_threshold{3};
     std::size_t maximum_disassembly_instructions{100000};
-    std::size_t maximum_events{1000000};
+    /// Maximum scheduler events per run. SIZE_MAX disables the policy cap; smaller explicit values bound diagnostic
+    /// and test runs.
+    std::size_t maximum_events{std::numeric_limits<std::size_t>::max()};
     std::filesystem::path pattern_root;
     /// Optional Ghidra no-return name file; an empty path uses repository defaults.
     std::filesystem::path no_return_names_file;

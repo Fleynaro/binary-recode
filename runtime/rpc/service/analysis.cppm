@@ -529,6 +529,7 @@ private:
     }
 
     /// Validates the request and maps selected analyzer settings to native options.
+    /// The normal backend path keeps the legacy scheduler event budget at its unbounded default for large images.
     /// @param params JSON-RPC parameter object supplied by the caller.
     [[nodiscard]] static legacy::AnalysisOptions selected_analysis_options(const JsonValue& params) {
         const auto* ids = params.find("analyzerIds");
@@ -570,7 +571,6 @@ private:
         options.windows_resource_reference = false;
         options.x86_constant_reference = false;
         options.maximum_disassembly_instructions = 200000U;
-        options.maximum_events = 300000U;
 
         const auto catalog = analysis_catalog().array();
         std::set<std::string> selected_ids;

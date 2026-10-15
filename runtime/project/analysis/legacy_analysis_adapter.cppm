@@ -2637,6 +2637,7 @@ private:
     }
 
     /// Enables the established analyzer profile while leaving optional PDB discovery to the caller.
+    /// The event budget remains unbounded by default so binaries are not rejected solely for producing many events.
     /// @param context Legacy analysis providers and state captured for this analyzer run.
     static void configure_complete_legacy_profile(legacy::AnalysisContext& context) {
         auto& options = context.options();
@@ -2682,7 +2683,6 @@ private:
         options.ascii_end_alignment = 4U;
         options.filler_minimum_length = 1U;
         options.maximum_disassembly_instructions = 200000U;
-        options.maximum_events = 300000U;
     }
 };
 
