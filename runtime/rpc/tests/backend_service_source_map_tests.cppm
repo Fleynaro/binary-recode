@@ -1,0 +1,491 @@
+// Module purpose: Covers generated-source maps, breakpoint mapping, and marker/settings round trips.
+// Each case exercises the real BackendService dispatcher with the shared fixture and checked-in test inputs.
+module;
+
+#include <gtest/gtest.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+export module recode.runtime.rpc.backend_service.source_map_integration_tests;
+
+import recode.runtime.rpc.backend_service.integration_tests;
+import recode.runtime.rpc.backend_service;
+import recode.runtime.rpc.debugger_sessions;
+import recode.runtime.rpc.json;
+import recode.runtime.rpc.server;
+import recode.runtime.rpc.transport;
+import recode.runtime.rpc.high_pcode_simplifier;
+import recode.runtime.rpc.service.runtime_patch;
+import recode.runtime.rpc.service.source.function_artifact_builder;
+import recode.runtime.rpc.tests.pdb_symbol_resolver;
+import recode.core;
+import recode.core.debugger;
+import recode.core.pcode_opcode;
+import recode.patch;
+import recode.patch.snapshot_test_runtime;
+import recode.test_report_snapshots;
+import std;
+
+namespace recode::runtime::rpc::tests {
+namespace {
+/// Verifies bookmark and breakpoint identity, updates, removal, validation, and listing settings round trips.
+TEST_F(BackendServiceIntegrationTest, MarkersAndSettingsRoundTripThroughRpc) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto image = image_id();
+    const auto entry = first_instruction_entry();
+    const auto entry_id = entry.at("id").string();
+    const auto address = entry.at("address").string();
+    EXPECT_TRUE(service().handle("listing/bookmarks", object({})).array().empty());
+    const auto bookmark = service().handle(
+        "listing/bookmark/create",
+        object({{"entryId", entry_id}, {"address", address}, {"color", "blue"}, {"comment", "Initial"}}));
+    ASSERT_FALSE(bookmark.at("id").string().empty());
+    EXPECT_EQ(service().handle("listing/bookmarks", object({})).array().size(), 1U);
+    const auto updated =
+        service().handle("listing/bookmark/update",
+                         object({{"bookmarkId", bookmark.at("id")}, {"color", "purple"}, {"comment", "Updated"}}));
+    EXPECT_EQ(updated.at("comment").string(), "Updated");
+    EXPECT_EQ(service()
+                  .handle("listing/bookmark/delete", object({{"bookmarkId", bookmark.at("id")}}))
+                  .at("bookmarkId")
+                  .string(),
+              bookmark.at("id").string());
+    expect_rpc_error(
+        [&] {
+            return service().handle(
+                "listing/bookmark/create",
+                object({{"entryId", entry_id}, {"address", address}, {"color", "orange"}, {"comment", "bad"}}));
+        },
+        -32602, "Invalid bookmark color");
+    expect_rpc_error([&] { return service().handle("listing/bookmark/delete", object({{"bookmarkId", "missing"}})); },
+                     -32602, "Unknown bookmark");
+
+    EXPECT_TRUE(service().handle("listing/breakpoints", object({})).array().empty());
+    const auto breakpoint = service().handle("listing/breakpoint/set", object({{"entryId", entry_id},
+                                                                               {"address", address},
+                                                                               {"enabled", true},
+                                                                               {"name", "Global counter update"},
+                                                                               {"oneShot", true}}));
+    ASSERT_FALSE(breakpoint.at("id").string().empty());
+    EXPECT_EQ(breakpoint.at("name").string(), "Global counter update");
+    EXPECT_TRUE(breakpoint.at("oneShot").boolean());
+    EXPECT_EQ(service().handle("listing/breakpoints", object({})).array().size(), 1U);
+    const auto breakpoint_search = service().handle(
+        "search/global", object({{"query", "Global counter"}, {"filter", "breakpoints"}, {"requestId", "marker"}}));
+    ASSERT_EQ(breakpoint_search.at("results").array().size(), 1U);
+    EXPECT_EQ(breakpoint_search.at("results").array().front().at("name").string(), "Global counter update");
+    EXPECT_GT(breakpoint_search.at("results").array().front().at("lastModified").integer(), 0);
+    EXPECT_EQ(service()
+                  .handle("search/delete", object({{"id", breakpoint.at("id")}, {"kind", "breakpoints"}}))
+                  .at("deletedId")
+                  .string(),
+              breakpoint.at("id").string());
+    const auto changed_breakpoint = service().handle(
+        "listing/breakpoint/set", object({{"entryId", entry_id}, {"address", address}, {"enabled", false}}));
+    EXPECT_TRUE(changed_breakpoint.is_null());
+    EXPECT_TRUE(service().handle("listing/breakpoints", object({})).array().empty());
+    expect_rpc_error(
+        [&] {
+            return service().handle("listing/breakpoint/set", object({{"entryId", entry_id}, {"address", address}}));
+        },
+        -32602, "enabled must be boolean");
+
+    const auto defaults = service().handle("listing/settings/get", object({}));
+    EXPECT_FALSE(defaults.at("showPCode").boolean());
+    auto custom = defaults;
+    custom.object()["showPCode"] = false;
+    custom.object()["maxPCodeLines"] = std::int64_t{5000};
+    custom.object()["columnWidths"].object()["address"] = std::int64_t{1};
+    custom.object()["columnWidths"].object()["bytes"] = std::int64_t{999};
+    custom.object()["columnWidths"].object()["code"] = std::int64_t{1};
+    const auto effective = service().handle("listing/settings/set", custom);
+    EXPECT_EQ(effective.at("maxPCodeLines").integer(), 1000);
+    EXPECT_EQ(effective.at("columnWidths").at("address").integer(), 80);
+    EXPECT_EQ(effective.at("columnWidths").at("bytes").integer(), 240);
+    EXPECT_EQ(effective.at("columnWidths").at("code").integer(), 64);
+    EXPECT_FALSE(service().handle("listing/settings/get", object({})).at("showPCode").boolean());
+    expect_rpc_error([&] { return service().handle("listing/settings/set", object({{"showPCode", false}})); }, -32602,
+                     "must be boolean");
+    expect_rpc_error([&] { return service().handle("listing/settings/set", JsonValue{nullptr}); }, -32602,
+                     "must be an object");
+    expect_rpc_error([&] { return service().handle("source/tree", object({{"generateAll", "true"}})); }, -32602,
+                     "generateAll must be a boolean");
+}
+
+/// Verifies source-tree returns promptly, concurrent RPCs remain available, function files materialize in the
+/// background, manifests avoid repeat decompilation, and generated source maps/cursor resolution remain correct.
+TEST_F(BackendServiceIntegrationTest, GeneratedSourceMapsResolveFunctionsAndTypes) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto start = std::chrono::steady_clock::now();
+    const auto initial_tree = service().handle("source/tree", object({{"backgroundGeneration", true}}));
+    const auto initial_response_time = std::chrono::steady_clock::now() - start;
+    EXPECT_LT(initial_response_time, std::chrono::seconds{2})
+        << "Project-open source metadata must not wait for the native decompiler batch";
+    ASSERT_TRUE(initial_tree.at("generationPending").boolean());
+    EXPECT_EQ(initial_tree.at("generation").at("state").string(), "running");
+    EXPECT_GT(std::ranges::count_if(initial_tree.at("files").array(),
+                                    [](const auto& file) {
+                                        return (file.at("kind").string() == "function-source" ||
+                                                file.at("kind").string() == "function-header") &&
+                                               !file.at("materialized").boolean();
+                                    }),
+              0U);
+    const auto initial_status = service().handle("source/tree/status", object({}));
+    EXPECT_EQ(initial_status.at("state").string(), "running");
+    const auto generated_functions_root = std::filesystem::path(initial_tree.at("rootPath").string()) / "functions";
+    ASSERT_TRUE(std::filesystem::is_directory(generated_functions_root))
+        << "source/tree must create recode/functions before background decompilation starts";
+
+    // A user opening one listing function must receive its two files without waiting for the project-wide source pass.
+    const auto pending_function_source = std::ranges::find_if(initial_tree.at("files").array(), [](const auto& file) {
+        return file.at("kind").string() == "function-source";
+    });
+    ASSERT_NE(pending_function_source, initial_tree.at("files").array().end());
+    const auto selected_function_id = pending_function_source->at("entityId").string();
+    const auto selected_function_source_path = pending_function_source->at("absolutePath").string();
+    const auto selected_function_refresh_started = std::chrono::steady_clock::now();
+    const auto selected_function_refresh =
+        service().handle("source/refreshEntity", object({{"entityId", selected_function_id}}));
+    EXPECT_LT(std::chrono::steady_clock::now() - selected_function_refresh_started, std::chrono::seconds{10})
+        << "One selected function must not wait for every generated source artifact";
+    EXPECT_EQ(selected_function_refresh.at("entityId").string(), selected_function_id);
+    EXPECT_EQ(selected_function_refresh.at("changedFiles").array().size(), 2U);
+    EXPECT_TRUE(std::filesystem::is_regular_file(selected_function_source_path));
+    const auto selected_function_map =
+        service().handle("source/map", object({{"documentPath", selected_function_source_path}}));
+    EXPECT_FALSE(selected_function_map.at("instructionMappings").array().empty());
+
+    const auto concurrent_request_started = std::chrono::steady_clock::now();
+    EXPECT_NO_THROW(static_cast<void>(service().handle("workspace/load", object({}))));
+    EXPECT_LT(std::chrono::steady_clock::now() - concurrent_request_started, std::chrono::seconds{2})
+        << "A concurrent workspace request must not wait for background native decompilation";
+
+    auto status = initial_status;
+    const auto generation_deadline = std::chrono::steady_clock::now() + std::chrono::minutes{8};
+    while (status.at("state").string() == "running" && std::chrono::steady_clock::now() < generation_deadline) {
+        std::this_thread::sleep_for(std::chrono::seconds{1});
+        status = service().handle("source/tree/status", object({}));
+    }
+    ASSERT_EQ(status.at("state").string(), "complete") << status.stringify();
+    EXPECT_TRUE(status.at("errors").array().empty()) << status.stringify();
+
+    const auto reused_tree_started = std::chrono::steady_clock::now();
+    const auto tree = service().handle(
+        "source/tree", object({{"backgroundGeneration", true}, {"generateAll", true}}));
+    EXPECT_LT(std::chrono::steady_clock::now() - reused_tree_started, std::chrono::seconds{2})
+        << "A matching generated-source manifest must avoid repeating native decompilation";
+    EXPECT_FALSE(tree.at("generationPending").boolean());
+    const auto& files = tree.at("files").array();
+    const auto generated_sources =
+        std::ranges::count_if(files, [](const auto& file) { return file.at("kind").string() == "function-source"; });
+    const auto generated_headers =
+        std::ranges::count_if(files, [](const auto& file) { return file.at("kind").string() == "function-header"; });
+    EXPECT_GT(generated_sources, 0);
+    EXPECT_EQ(generated_sources, generated_headers);
+    for (const auto& file : files)
+        if (file.at("kind").string() == "function-source" || file.at("kind").string() == "function-header") {
+            EXPECT_TRUE(file.at("materialized").boolean());
+            EXPECT_TRUE(std::filesystem::is_regular_file(file.at("absolutePath").string()))
+                << file.at("absolutePath").string();
+        }
+    const auto type_file = std::ranges::find_if(files, [](const auto& file) {
+        return file.at("kind").string() == "type-header" && !file.at("typeIds").array().empty();
+    });
+    ASSERT_NE(type_file, files.end());
+    const auto type_map = service().handle("source/map", object({{"documentPath", type_file->at("absolutePath")}}));
+    EXPECT_FALSE(type_map.at("entries").array().empty());
+    bool resolved_type_symbol = false;
+    for (const auto& entry : type_map.at("entries").array()) {
+        const auto& range = entry.at("range");
+        const auto symbol =
+            service().handle("source/resolveSymbol", object({{"documentPath", type_file->at("absolutePath")},
+                                                             {"line", range.at("startLine")},
+                                                             {"character", range.at("startCharacter")}}));
+        if (!symbol.is_null()) {
+            resolved_type_symbol = true;
+            EXPECT_FALSE(symbol.at("entityId").string().empty());
+            break;
+        }
+    }
+    EXPECT_TRUE(resolved_type_symbol);
+
+    const auto function_id = function_id_for_export("update_entity_pointer");
+    const auto function_file = std::ranges::find_if(files, [&](const auto& file) {
+        return file.at("kind").string() == "function-source" && file.at("entityId").string() == function_id;
+    });
+    ASSERT_NE(function_file, files.end());
+    const auto function_map =
+        service().handle("source/map", object({{"documentPath", function_file->at("absolutePath")}}));
+    EXPECT_FALSE(function_map.at("instructionMappings").array().empty());
+    EXPECT_FALSE(function_map.at("entries").array().empty());
+    ASSERT_NE(function_map.find("instructionCoverageMappings"), nullptr);
+    ASSERT_TRUE(function_map.at("instructionCoverageMappings").is_array());
+    if (!function_map.at("instructionCoverageMappings").array().empty()) {
+        const auto& coverage_mapping = function_map.at("instructionCoverageMappings").array().front();
+        const auto resolved_coverage =
+            service().handle("source/resolveAddress", object({{"address", coverage_mapping.at("address")}}));
+        ASSERT_FALSE(resolved_coverage.is_null());
+        EXPECT_EQ(resolved_coverage.at("documentPath").string(), function_file->at("absolutePath").string());
+        EXPECT_EQ(resolved_coverage.at("line").integer(), coverage_mapping.at("range").at("startLine").integer());
+    }
+    const auto workspace = service().handle("workspace/load", object({}));
+    EXPECT_FALSE(workspace.at("image").at("preferredImageBase").string().empty());
+    const auto& first_instruction_mapping = function_map.at("instructionMappings").array().front();
+    ASSERT_FALSE(first_instruction_mapping.at("addresses").array().empty());
+    const auto resolved_instruction = service().handle(
+        "source/resolveAddress", object({{"address", first_instruction_mapping.at("addresses").array().front()}}));
+    ASSERT_FALSE(resolved_instruction.is_null());
+    EXPECT_EQ(resolved_instruction.at("documentPath").string(), function_file->at("absolutePath").string());
+    EXPECT_EQ(resolved_instruction.at("line").integer(),
+              first_instruction_mapping.at("range").at("startLine").integer());
+    EXPECT_EQ(resolved_instruction.at("range").stringify(), first_instruction_mapping.at("range").stringify());
+    const auto& function_entry = function_map.at("entries").array().front();
+    const auto resolved_function = service().handle(
+        "source/resolveSymbol", object({{"documentPath", function_file->at("absolutePath")},
+                                        {"line", function_entry.at("range").at("startLine")},
+                                        {"character", function_entry.at("range").at("startCharacter")}}));
+    ASSERT_FALSE(resolved_function.is_null());
+    EXPECT_EQ(resolved_function.at("entityType").string(), "function");
+    EXPECT_EQ(resolved_function.at("editTarget").string(), "prototype");
+
+    const auto function_header = std::ranges::find_if(files, [&](const auto& file) {
+        return file.at("kind").string() == "function-header" && file.at("entityId").string() == function_id;
+    });
+    ASSERT_NE(function_header, files.end());
+    for (const auto* document : {&*function_file, &*function_header}) {
+        const auto source_map =
+            service().handle("source/map", object({{"documentPath", document->at("absolutePath")}}));
+        const auto parameter = std::ranges::find_if(source_map.at("entries").array(), [](const auto& entry) {
+            return entry.at("entityType").string() == "parameter";
+        });
+        ASSERT_NE(parameter, source_map.at("entries").array().end()) << document->at("relativePath").string();
+        const auto parameter_name = service().handle(
+            "source/resolveSymbol", object({{"documentPath", document->at("absolutePath")},
+                                            {"line", parameter->at("range").at("startLine")},
+                                            {"character", parameter->at("range").at("startCharacter")}}));
+        ASSERT_FALSE(parameter_name.is_null()) << document->at("relativePath").string();
+        EXPECT_EQ(parameter_name.at("entityType").string(), "parameter");
+
+        const auto parameter_type = std::ranges::find_if(source_map.at("entries").array(), [&](const auto& entry) {
+            return entry.at("entityType").string() == "type" && entry.find("fieldId") != nullptr &&
+                   entry.at("ownerTypeId").string() == function_id;
+        });
+        ASSERT_NE(parameter_type, source_map.at("entries").array().end()) << document->at("relativePath").string();
+        const auto resolved_parameter_type = service().handle(
+            "source/resolveSymbol", object({{"documentPath", document->at("absolutePath")},
+                                            {"line", parameter_type->at("range").at("startLine")},
+                                            {"character", parameter_type->at("range").at("startCharacter")}}));
+        ASSERT_FALSE(resolved_parameter_type.is_null()) << document->at("relativePath").string();
+        EXPECT_EQ(resolved_parameter_type.at("entityType").string(), "type");
+        EXPECT_EQ(resolved_parameter_type.at("editTarget").string(), "type");
+
+        const auto return_type = std::ranges::find_if(source_map.at("entries").array(), [&](const auto& entry) {
+            return entry.at("entityType").string() == "type" && entry.find("fieldId") == nullptr &&
+                   entry.at("ownerTypeId").string() == function_id;
+        });
+        ASSERT_NE(return_type, source_map.at("entries").array().end()) << document->at("relativePath").string();
+        const auto resolved_return_type = service().handle(
+            "source/resolveSymbol", object({{"documentPath", document->at("absolutePath")},
+                                            {"line", return_type->at("range").at("startLine")},
+                                            {"character", return_type->at("range").at("startCharacter")}}));
+        ASSERT_FALSE(resolved_return_type.is_null()) << document->at("relativePath").string();
+        EXPECT_EQ(resolved_return_type.at("entityType").string(), "type");
+        EXPECT_EQ(resolved_return_type.at("editTarget").string(), "type");
+    }
+    expect_rpc_error(
+        [&] {
+            return service().handle(
+                "source/resolveSymbol",
+                object({{"documentPath", "missing.cpp"}, {"line", std::int64_t{0}}, {"character", std::int64_t{0}}}));
+        },
+        -32602, "Unknown source document");
+    expect_rpc_error(
+        [&] {
+            return service().handle("source/resolveSymbol", object({{"documentPath", function_file->at("absolutePath")},
+                                                                    {"line", std::int64_t{-1}},
+                                                                    {"character", std::int64_t{0}}}));
+        },
+        -32602, "non-negative");
+}
+
+/// Verifies exact operation markup keeps CMP on the condition and CMOVNZ on sparse_mode's assignment statement.
+TEST_F(BackendServiceIntegrationTest, SparseModeInstructionMappingsUseExactOperationStatementOwners) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto function_id = function_id_at_entry("0x140001260");
+    const auto source_tree = wait_for_generated_source_tree();
+    const auto source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
+        return candidate.at("kind").string() == "function-source" && candidate.at("entityId").string() == function_id;
+    });
+    ASSERT_NE(source_file, source_tree.at("files").array().end());
+    // The default tree request is synchronous, so source-map assertions require the selected function's published file.
+    ASSERT_TRUE(source_file->at("materialized").boolean()) << source_tree.at("generation").stringify();
+
+    const auto source_path = source_file->at("absolutePath").string();
+    std::ifstream generated_file(source_path, std::ios::binary);
+    ASSERT_TRUE(generated_file) << "Unable to read generated sparse_mode source " << source_path;
+    const std::string source((std::istreambuf_iterator<char>(generated_file)), std::istreambuf_iterator<char>());
+    const auto source_map = service().handle(
+        "source/map", object({{"documentPath", source_path}, {"includeHighPcodeSourceNodes", true}}));
+    const auto& mappings = source_map.at("instructionMappings").array();
+    const auto high_pcode = service().handle("highPcode/get", object({{"functionId", function_id}}));
+
+    /// Finds one zero-based source line so assertions remain stable if generated declarations above the function move.
+    /// @param marker Unique source fragment whose owning line is expected.
+    /// @return Zero-based line containing the marker, or nullopt when the fixture source changed unexpectedly.
+    const auto line_containing = [&source](std::string_view marker) -> std::optional<std::int64_t> {
+        const auto offset = source.find(marker);
+        if (offset == std::string::npos)
+            return std::nullopt;
+        return static_cast<std::int64_t>(std::ranges::count(std::string_view{source}.substr(0U, offset), '\n'));
+    };
+    /// Finds the semantic mapping that contains one exact preferred-image instruction address.
+    /// @param address Canonical address spelling returned by source/map for the analyzer fixture.
+    /// @return The first source mapping containing that instruction address.
+    const auto mapping_for_address = [&mappings](std::string_view address) {
+        return std::ranges::find_if(mappings, [&](const auto& mapping) {
+            return std::ranges::any_of(mapping.at("addresses").array(), [&](const auto& candidate) {
+                return candidate.string() == address;
+            });
+        });
+    };
+    /// Counts instruction-map entries that claim one address so a duplicated source owner cannot pass by order.
+    /// @param address Canonical address spelling returned by source/map for the analyzer fixture.
+    /// @return Number of instruction mappings that include the selected address.
+    const auto mapping_count_for_address = [&mappings](std::string_view address) {
+        return std::ranges::count_if(mappings, [&](const auto& mapping) {
+            return std::ranges::any_of(mapping.at("addresses").array(), [&](const auto& candidate) {
+                return candidate.string() == address;
+            });
+        });
+    };
+
+    const auto condition_line = line_containing("if (param_1 != 1000)");
+    const auto assignment_line = line_containing("xVar1 = 0;");
+    ASSERT_TRUE(condition_line.has_value()) << source;
+    ASSERT_TRUE(assignment_line.has_value()) << source;
+    const auto comparison_mapping = mapping_for_address("0x140001271");
+    const auto conditional_move_mapping = mapping_for_address("0x140001277");
+    ASSERT_NE(comparison_mapping, mappings.end()) << "CMP has no semantic source mapping";
+    ASSERT_NE(conditional_move_mapping, mappings.end()) << "CMOVNZ has no semantic source mapping";
+
+    EXPECT_EQ(comparison_mapping->at("range").at("startLine").integer(), *condition_line)
+        << comparison_mapping->stringify();
+    EXPECT_EQ(conditional_move_mapping->at("range").at("startLine").integer(), *assignment_line)
+        << conditional_move_mapping->stringify() << "\nSource:\n" << source << "\nHigh P-code:\n"
+        << high_pcode.at("operations").stringify() << "\nMarkup nodes:\n"
+        << source_map.at("highPcodeSourceNodes").stringify();
+    EXPECT_EQ(mapping_count_for_address("0x140001277"), 1);
+
+    const auto resolved_comparison =
+        service().handle("source/resolveAddress", object({{"address", "0x140001271"}}));
+    const auto resolved_conditional_move =
+        service().handle("source/resolveAddress", object({{"address", "0x140001277"}}));
+    ASSERT_FALSE(resolved_comparison.is_null());
+    ASSERT_FALSE(resolved_conditional_move.is_null());
+    EXPECT_EQ(resolved_comparison.at("line").integer(), *condition_line);
+    EXPECT_EQ(resolved_conditional_move.at("line").integer(), *assignment_line);
+
+    // The equal-operation tie-break must still keep the first expression occurrence used by the preceding LEA case.
+    const auto add_function_id = function_id_at_entry("0x140001070");
+    const auto add_source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
+        return candidate.at("kind").string() == "function-source" && candidate.at("entityId").string() == add_function_id;
+    });
+    ASSERT_NE(add_source_file, source_tree.at("files").array().end());
+    const auto add_source_path = add_source_file->at("absolutePath").string();
+    std::ifstream add_generated_file(add_source_path, std::ios::binary);
+    ASSERT_TRUE(add_generated_file) << "Unable to read generated add source " << add_source_path;
+    const std::string add_source((std::istreambuf_iterator<char>(add_generated_file)),
+                                 std::istreambuf_iterator<char>());
+    const auto add_assignment = add_source.find("engine_state = param_2 + param_3;");
+    const auto add_return = add_source.find("return param_2 + param_3;");
+    ASSERT_NE(add_assignment, std::string::npos) << add_source;
+    ASSERT_NE(add_return, std::string::npos) << add_source;
+    const auto add_assignment_line = static_cast<std::int64_t>(
+        std::ranges::count(std::string_view{add_source}.substr(0U, add_assignment), '\n'));
+    const auto add_return_line =
+        static_cast<std::int64_t>(std::ranges::count(std::string_view{add_source}.substr(0U, add_return), '\n'));
+    const auto add_source_map = service().handle("source/map", object({{"documentPath", add_source_path}}));
+    const auto& add_mappings = add_source_map.at("instructionMappings").array();
+    const auto lea_mapping = std::ranges::find_if(add_mappings, [](const auto& mapping) {
+        return std::ranges::any_of(mapping.at("addresses").array(), [](const auto& address) {
+            return address.string() == "0x140001070";
+        });
+    });
+    ASSERT_NE(lea_mapping, add_mappings.end()) << "LEA has no source mapping";
+    EXPECT_EQ(lea_mapping->at("range").at("startLine").integer(), add_assignment_line);
+    EXPECT_NE(lea_mapping->at("range").at("startLine").integer(), add_return_line);
+}
+
+/// Verifies condition and body instructions keep distinct source owners in the expanded analyzer fixture.
+TEST_F(BackendServiceIntegrationTest, SourceBreakpointMappingSeparatesConditionAndBodyCommands) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    // Main's report oracle confirms 0x140002292 is inside qsort, not a separate function entry in this fixture.
+    const auto function_id = function_id_at_entry("0x140002200");
+    ASSERT_FALSE(function_id.empty()) << "The breakpoint regression function is missing from the expanded fixture";
+    // Project-open source generation is intentionally asynchronous, so materialize only qsort before testing its map.
+    const auto refreshed_source = service().handle("source/refreshEntity", object({{"entityId", function_id}}));
+    ASSERT_EQ(refreshed_source.at("entityId").string(), function_id);
+    EXPECT_EQ(refreshed_source.at("changedFiles").array().size(), 2U);
+    const auto source_tree = service().handle("source/tree", object({}));
+    const auto source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
+        return candidate.at("kind").string() == "function-source" && candidate.at("entityId").string() == function_id;
+    });
+    ASSERT_NE(source_file, source_tree.at("files").array().end());
+    // The targeted refresh must leave the selected source visible in the returned tree inventory.
+    ASSERT_TRUE(source_file->at("materialized").boolean()) << source_tree.at("generation").stringify();
+
+    const auto source_path = source_file->at("absolutePath").string();
+    std::ifstream generated_file(source_path, std::ios::binary);
+    ASSERT_TRUE(generated_file) << "Unable to read generated breakpoint regression source " << source_path;
+    const std::string source((std::istreambuf_iterator<char>(generated_file)), std::istreambuf_iterator<char>());
+    const auto source_map = service().handle("source/map", object({{"documentPath", source_path}}));
+    const auto& mappings = source_map.at("instructionMappings").array();
+
+    /// Converts a generated-source byte offset into its zero-based line number for stable text-based assertions.
+    /// @param offset Byte offset within the generated UTF-8 source.
+    /// @return The zero-based source line containing the offset.
+    const auto line_at = [&source](std::size_t offset) {
+        return static_cast<std::int64_t>(std::ranges::count(std::string_view{source}.substr(0U, offset), '\n'));
+    };
+    /// Checks whether one source-map record assigns an exact machine address to a source line.
+    /// @param address Preferred-image instruction address emitted by the fixture.
+    /// @param line Expected zero-based source line from the generated C++ text.
+    /// @return True when any semantic instruction mapping contains both the address and source line.
+    const auto has_mapping = [&mappings](std::string_view address, std::int64_t line) {
+        return std::ranges::any_of(mappings, [&](const auto& mapping) {
+            return mapping.at("range").at("startLine").integer() == line &&
+                   std::ranges::any_of(mapping.at("addresses").array(), [&](const auto& candidate) {
+                       return candidate.string() == address;
+                   });
+        });
+    };
+
+    // The merged qsort source has a similar predicate in each arm; the address sequence under test belongs to the else arm.
+    constexpr std::string_view condition_marker = "if (param_1 < pxVar6)";
+    constexpr std::string_view body_marker = "auStack_438[iStack_448] = (uint8)param_1;";
+    const auto body_offset = source.find(body_marker);
+    ASSERT_NE(body_offset, std::string::npos) << source;
+    // The decompiler can repeat an identical condition elsewhere; bind this test to the nearest one before its body.
+    const auto condition_offset = source.rfind(condition_marker, body_offset);
+    ASSERT_NE(condition_offset, std::string::npos) << source;
+    const auto condition_line = line_at(condition_offset);
+    const auto body_line = line_at(body_offset);
+    ASSERT_NE(condition_line, body_line) << source;
+
+    EXPECT_TRUE(has_mapping("0x140002502", condition_line)) << source_map.stringify();
+    EXPECT_FALSE(has_mapping("0x140002502", body_line)) << source_map.stringify();
+    EXPECT_TRUE(has_mapping("0x140002505", condition_line)) << source_map.stringify();
+    EXPECT_TRUE(has_mapping("0x140002507", body_line)) << source_map.stringify();
+    EXPECT_FALSE(has_mapping("0x140002507", condition_line)) << source_map.stringify();
+
+    const auto resolved_compare = service().handle("source/resolveAddress", object({{"address", "0x140002502"}}));
+    const auto resolved_body_command =
+        service().handle("source/resolveAddress", object({{"address", "0x140002507"}}));
+    ASSERT_FALSE(resolved_compare.is_null());
+    ASSERT_FALSE(resolved_body_command.is_null());
+    EXPECT_EQ(resolved_compare.at("line").integer(), condition_line);
+    EXPECT_EQ(resolved_body_command.at("line").integer(), body_line);
+}
+} // namespace
+} // namespace recode::runtime::rpc::tests

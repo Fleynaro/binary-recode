@@ -8,7 +8,39 @@ endif()
 target_sources(recode_runtime_rpc_tests PRIVATE
     FILE_SET cxx_modules TYPE CXX_MODULES
     BASE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}"
-    FILES rpc_tests.cppm backend_service_integration_tests.cppm backend_service_snapshot_tests.cppm pdb_symbol_resolver.cppm debugger_pcode_tests.cppm project_endpoint_tests.cppm trace_recording_tests.cppm json_tests.cppm
+    FILES
+        rpc_tests.cppm
+        backend_service_integration_tests.cppm
+        integration_test_helpers.cppm
+        integration_debug_session_cleanup.cppm
+        integration_runtime_patch_handle.cppm
+        integration_runtime_patch_process.cppm
+        integration_runtime_patch_directory.cppm
+        integration_project_directory.cppm
+        integration_listing_breakpoint_cleanup.cppm
+        integration_attach_target.cppm
+        integration_http_rpc_client.cppm
+        backend_service_project_tests.cppm
+        backend_service_analysis_tests.cppm
+        backend_service_report_tests.cppm
+        backend_service_query_tests.cppm
+        backend_service_source_map_tests.cppm
+        backend_service_source_mutation_tests.cppm
+        backend_service_type_model_tests.cppm
+        backend_service_type_file_tests.cppm
+        backend_service_source_artifact_tests.cppm
+        backend_service_type_edit_tests.cppm
+        backend_service_search_tests.cppm
+        backend_service_transport_tests.cppm
+        backend_service_runtime_patch_tests.cppm
+        backend_service_debugger_tests.cppm
+        backend_service_trace_tests.cppm
+        backend_service_snapshot_tests.cppm
+        pdb_symbol_resolver.cppm
+        debugger_pcode_tests.cppm
+        project_endpoint_tests.cppm
+        trace_recording_tests.cppm
+        json_tests.cppm
 )
 target_link_libraries(recode_runtime_rpc_tests PRIVATE
     ReCode::RuntimeRpc

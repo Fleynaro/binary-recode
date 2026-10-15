@@ -1,0 +1,409 @@
+// Module purpose: Covers generated headers, runtime-patch artifacts, type dependencies, and primitive aliases.
+// Each case exercises the real BackendService dispatcher with the shared fixture and checked-in test inputs.
+module;
+
+#include <gtest/gtest.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+export module recode.runtime.rpc.backend_service.source_artifact_integration_tests;
+
+import recode.runtime.rpc.backend_service.integration_tests;
+import recode.runtime.rpc.backend_service;
+import recode.runtime.rpc.debugger_sessions;
+import recode.runtime.rpc.json;
+import recode.runtime.rpc.server;
+import recode.runtime.rpc.transport;
+import recode.runtime.rpc.high_pcode_simplifier;
+import recode.runtime.rpc.service.runtime_patch;
+import recode.runtime.rpc.service.source.function_artifact_builder;
+import recode.runtime.rpc.tests.pdb_symbol_resolver;
+import recode.core;
+import recode.core.debugger;
+import recode.core.pcode_opcode;
+import recode.patch;
+import recode.patch.snapshot_test_runtime;
+import recode.test_report_snapshots;
+import std;
+
+namespace recode::runtime::rpc::tests {
+namespace {
+/// Verifies real caller/callee artifacts keep root-relative includes and emit a compilable unknown-convention header.
+TEST_F(BackendServiceIntegrationTest, GeneratedCallerAndCalleeHeadersOmitUnknownCallingConvention) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto caller_entry = fixture_function_entry("mutual_beta");
+    const auto callee_entry = fixture_function_entry("mutual_alpha");
+    const auto snapshot = service().handle("workspace/load", object({}));
+    const auto function = std::ranges::find_if(snapshot.at("functions").array(), [&](const auto& candidate) {
+        return candidate.at("entry").string() == caller_entry;
+    });
+    ASSERT_NE(function, snapshot.at("functions").array().end()) << "PDB-named caller is not projected";
+    const auto source_tree = wait_for_generated_source_tree();
+    const auto source_file = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
+        return candidate.at("kind").string() == "function-source" &&
+               candidate.at("entityId").string() == function->at("id").string();
+    });
+    ASSERT_NE(source_file, source_tree.at("files").array().end()) << "generated caller source is missing";
+    std::ifstream file(source_file->at("absolutePath").string(), std::ios::binary);
+    ASSERT_TRUE(file) << "Unable to read generated caller source";
+    const std::string source((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    const auto caller_header = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
+        return candidate.at("kind").string() == "function-header" &&
+               candidate.at("entityId").string() == function->at("id").string();
+    });
+    ASSERT_NE(caller_header, source_tree.at("files").array().end()) << "generated caller header is missing";
+    EXPECT_NE(source.find(std::format("#include \"{}\"", caller_header->at("relativePath").string())),
+              std::string::npos)
+        << source;
+    EXPECT_EQ(source.find("../"), std::string::npos) << source;
+
+    const auto callee = std::ranges::find_if(snapshot.at("functions").array(), [&](const auto& candidate) {
+        return candidate.at("entry").string() == callee_entry;
+    });
+    ASSERT_NE(callee, snapshot.at("functions").array().end()) << "PDB-named callee is not projected";
+    const auto callee_header = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
+        return candidate.at("kind").string() == "function-header" &&
+               candidate.at("entityId").string() == callee->at("id").string();
+    });
+    ASSERT_NE(callee_header, source_tree.at("files").array().end()) << "generated callee header is missing";
+    EXPECT_NE(source.find(std::format("#include \"{}\"", callee_header->at("relativePath").string())),
+              std::string::npos)
+        << source;
+    std::ifstream header_file(callee_header->at("absolutePath").string(), std::ios::binary);
+    ASSERT_TRUE(header_file) << "Unable to read generated callee header";
+    const std::string header((std::istreambuf_iterator<char>(header_file)), std::istreambuf_iterator<char>());
+    EXPECT_NE(header.find(callee->at("name").string() + "("), std::string::npos) << header;
+    EXPECT_EQ(header.find(" default "), std::string::npos) << header;
+}
+
+/// Verifies Edit Function and Create Tests are backend-owned, use this checkout's SDK, and preserve callback/global
+/// behavior.
+TEST_F(BackendServiceIntegrationTest, RuntimePatchArtifactRpcCreatesCallbackSourceAndSnapshotAdapter) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto function_id = function_id_for_pdb_name("update_entity");
+    const auto function = service().handle("function/get", object({{"functionId", function_id}}));
+    const auto function_name = function.at("name").string();
+    const auto function_test_directory = test_directory_for_function(function_id);
+    const auto function_directory = function_test_directory.parent_path().parent_path();
+    const auto build_directory = function_directory / "build";
+
+    const auto selection = service().handle("runtimePatch/editFunction", object({{"functionId", function_id}}));
+    const auto selection_status = selection.at("status").string();
+    ASSERT_TRUE(selection_status == "implementation-required" || selection_status == "existing")
+        << selection.stringify();
+    EXPECT_FALSE(selection.at("createdSource").boolean());
+
+    const auto edit = service().handle("runtimePatch/editFunction",
+                                       object({{"functionId", function_id}, {"implementation", "replacement"}}));
+    const auto edit_status = edit.at("status").string();
+    ASSERT_TRUE(edit_status == "created" || edit_status == "existing") << edit.stringify();
+    EXPECT_EQ(edit.at("createdSource").boolean(), edit_status == "created");
+    const auto editable_path = std::filesystem::path{edit.at("sourcePath").string()};
+    EXPECT_EQ(editable_path, build_directory / (function_name + ".cpp"));
+    std::ifstream editable_file{editable_path, std::ios::binary};
+    ASSERT_TRUE(editable_file) << editable_path.string();
+    const std::string editable_source{std::istreambuf_iterator<char>{editable_file}, std::istreambuf_iterator<char>{}};
+    EXPECT_NE(editable_source.find("(**(code **)*param_1)();"), std::string::npos) << editable_source;
+    EXPECT_NE(editable_source.find("pcVar2 = (char *)(**(code **)(*param_1 + 8))(param_1);"), std::string::npos)
+        << editable_source;
+    EXPECT_EQ(editable_source.find("invoke_indirect_call"), std::string::npos) << editable_source;
+    EXPECT_EQ(editable_source.find("recode_snapshot_call_args"), std::string::npos) << editable_source;
+    // The fixture's PE export supplies a semantic name, so the transformed global write must keep that name instead
+    // of falling back to an address label or a synthetic data-reference expression.
+    EXPECT_NE(editable_source.find("engine_state = engine_state ^ (int4)*pcVar2;"), std::string::npos)
+        << editable_source;
+    EXPECT_EQ(editable_source.find("DAT_"), std::string::npos) << editable_source;
+
+    const auto user_marker = std::string{"// preserved user edit"};
+    {
+        std::ofstream user_edit{editable_path, std::ios::binary | std::ios::app};
+        ASSERT_TRUE(user_edit);
+        user_edit << "\n" << user_marker << "\n";
+    }
+    const auto reused = service().handle("runtimePatch/editFunction",
+                                         object({{"functionId", function_id}, {"implementation", "hook-only"}}));
+    EXPECT_EQ(reused.at("status").string(), "existing") << reused.stringify();
+    EXPECT_FALSE(reused.at("createdSource").boolean());
+    {
+        std::ifstream preserved_file{editable_path, std::ios::binary};
+        ASSERT_TRUE(preserved_file);
+        const std::string preserved{std::istreambuf_iterator<char>{preserved_file}, std::istreambuf_iterator<char>{}};
+        EXPECT_NE(preserved.find(user_marker), std::string::npos);
+    }
+
+    const auto tests = service().handle("runtimePatch/createTests", object({{"functionId", function_id}}));
+    ASSERT_TRUE(tests.at("adapterPath").is_string()) << tests.stringify();
+    EXPECT_FALSE(tests.at("createdSource").boolean());
+    EXPECT_TRUE(tests.at("createdAdapter").boolean() ||
+                std::filesystem::is_regular_file(tests.at("adapterPath").string()))
+        << tests.stringify();
+    const auto adapter_path = std::filesystem::path{tests.at("adapterPath").string()};
+    EXPECT_EQ(adapter_path, build_directory / "tests" / (function_name + "_snapshot_tests.cppm"));
+    EXPECT_TRUE(std::filesystem::is_directory(build_directory / "tests" / "snapshots"));
+    std::ifstream adapter_file{adapter_path, std::ios::binary};
+    ASSERT_TRUE(adapter_file) << adapter_path.string();
+    const std::string adapter{std::istreambuf_iterator<char>{adapter_file}, std::istreambuf_iterator<char>{}};
+    EXPECT_NE(adapter.find("import recode.patch.snapshot_test_runtime;"), std::string::npos);
+    EXPECT_NE(adapter.find("run_all_snapshots<&" + function_name + ">"), std::string::npos);
+
+    // Rebuilding generated siblings must leave nested developer-owned sources and test adapters intact.
+    static_cast<void>(service().handle("source/tree", object({})));
+    EXPECT_TRUE(std::filesystem::is_regular_file(editable_path))
+        << "Publishing generated siblings must preserve the editable function implementation.";
+    EXPECT_TRUE(std::filesystem::is_regular_file(adapter_path))
+        << "Publishing generated siblings must preserve the snapshot test adapter.";
+
+    const auto expected_sdk = std::filesystem::path{RECODE_RUNTIME_RPC_SOURCE_ROOT} / "sdk" / "patch" / "VERSION";
+    const auto copied_sdk = project_root_ / "recode" / "sdk" / "patch" / "VERSION";
+    std::ifstream expected_version_file{expected_sdk, std::ios::binary};
+    std::ifstream copied_version_file{copied_sdk, std::ios::binary};
+    ASSERT_TRUE(expected_version_file) << expected_sdk.string();
+    ASSERT_TRUE(copied_version_file) << copied_sdk.string();
+    const std::string expected_version{std::istreambuf_iterator<char>{expected_version_file},
+                                       std::istreambuf_iterator<char>{}};
+    const std::string copied_version{std::istreambuf_iterator<char>{copied_version_file},
+                                     std::istreambuf_iterator<char>{}};
+    EXPECT_EQ(copied_version, expected_version);
+}
+
+/// Verifies the artifact service leaves a stable stage label when a missing SDK source stops first-use generation.
+TEST_F(BackendServiceIntegrationTest, RuntimePatchArtifactFailureReportsSdkValidationStage) {
+    const auto isolated_project = project_root_ / "runtime-patch-stage-diagnostic";
+    std::error_code filesystem_error;
+    std::filesystem::create_directories(isolated_project, filesystem_error);
+    ASSERT_FALSE(filesystem_error) << filesystem_error.message();
+
+    const RuntimePatchFunctionSource function{
+        .function_name = "stage_diagnostic_target",
+        .function_stem = "FUN_FFEE0100",
+        .canonical_header_relative_path = "functions/FUN_FFEE0100/FUN_FFEE0100.h",
+        .canonical_source = "void stage_diagnostic_target() {}\n",
+        .entry_address = 0x140001000ULL,
+        .preferred_image_base = 0x140000000ULL,
+        .module_name = "test.exe",
+        .relative_entry = "4096",
+        .prototype_fingerprint = "fnv1a64:stage-test",
+        .return_type = "void",
+    };
+    std::string_view failure_stage{"not_started"};
+    const auto missing_sdk = isolated_project / "sdk-source-does-not-exist";
+
+    try {
+        static_cast<void>(RuntimePatchArtifactService::edit_function(
+            function, isolated_project, missing_sdk, RuntimePatchImplementation::replacement, &failure_stage));
+        FAIL() << "Expected runtime-patch creation to reject a missing SDK source root";
+    } catch (const RpcError& error) {
+        EXPECT_EQ(error.code(), -32001);
+        EXPECT_NE(std::string_view{error.what()}.find("Patch SDK"), std::string_view::npos) << error.what();
+    }
+
+    EXPECT_EQ(failure_stage, "validate_sdk_source");
+}
+
+/// Verifies Windows drive-letter casing does not make an in-project editable-source path appear to escape its root.
+TEST_F(BackendServiceIntegrationTest, RuntimePatchArtifactAcceptsWindowsDriveLetterCaseDifference) {
+#ifdef _WIN32
+    auto project_root_text = project_root_.string();
+    ASSERT_GT(project_root_text.size(), 2U);
+    ASSERT_EQ(project_root_text[1], ':');
+    // Force the alternate drive spelling so this case remains meaningful whichever form the fixture starts with.
+    const auto drive_letter = project_root_text[0];
+    project_root_text[0] = drive_letter >= 'a' && drive_letter <= 'z' ? static_cast<char>(drive_letter - ('a' - 'A'))
+                                                                      : static_cast<char>(drive_letter + ('a' - 'A'));
+    const auto case_variant_root = std::filesystem::path{project_root_text} / "runtime-patch-drive-case";
+    const auto recode_root = case_variant_root / "recode";
+    std::error_code filesystem_error;
+    std::filesystem::create_directories(recode_root, filesystem_error);
+    ASSERT_FALSE(filesystem_error) << filesystem_error.message();
+
+    const RuntimePatchFunctionSource function{
+        .function_name = "drive_case_target",
+        .function_stem = "FUN_FFEE0101",
+        .canonical_header_relative_path = "functions/FUN_FFEE0101/FUN_FFEE0101.h",
+        .entry_address = 0x140001001ULL,
+        .preferred_image_base = 0x140000000ULL,
+        .module_name = "test.exe",
+        .relative_entry = "4097",
+        .prototype_fingerprint = "fnv1a64:drive-case-test",
+        .return_type = "void",
+    };
+    std::string_view stage{"not_started"};
+
+    const auto result =
+        RuntimePatchArtifactService::edit_function(function, case_variant_root, {}, std::nullopt, &stage);
+
+    EXPECT_EQ(result.at("status").string(), "implementation-required");
+    EXPECT_EQ(stage, "complete");
+#else
+    GTEST_SKIP() << "Drive-letter path comparison is Windows-specific.";
+#endif
+}
+
+/// Verifies generated type and function headers share the recode-root include namespace.
+TEST_F(BackendServiceIntegrationTest, GeneratedTypeDependenciesUseRootRelativePaths) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto snapshot = service().handle("workspace/load", object({}));
+    const auto function_id = function_id_for_export("update_entity_pointer");
+    const auto function = std::ranges::find_if(snapshot.at("functions").array(), [&](const auto& candidate) {
+        return candidate.at("id").string() == function_id;
+    });
+    ASSERT_NE(function, snapshot.at("functions").array().end()) << "entity pointer function is not projected";
+
+    const auto structure = object({
+        {"id", "type.rpc.rooted"},
+        {"name", "RootedType"},
+        {"kind", "struct"},
+        {"size", std::int64_t{4}},
+        {"alignment", std::int64_t{4}},
+        {"fileId", "type-file.rpc.rooted"},
+        {"fields", JsonValue{JsonValue::Array{object({{"id", "field.rpc.rooted.value"},
+                                                      {"name", "value"},
+                                                      {"typeId", "type.uint32"},
+                                                      {"offset", std::int64_t{0}},
+                                                      {"length", std::int64_t{4}},
+                                                      {"ordinal", std::int64_t{0}}})}}},
+    });
+    static_cast<void>(
+        service().handle("type/create", object({{"type", structure}, {"relativePath", "types/rpc-rooted.h"}})));
+    static_cast<void>(
+        service().handle("source/setSymbolType", object({{"symbolId", function->at("id").string() + ".parameter.0"},
+                                                         {"targetKind", "parameter"},
+                                                         {"ownerTypeId", function->at("id").string()},
+                                                         {"newTypeId", "type.rpc.rooted"}})));
+
+    const auto source_tree = wait_for_generated_source_tree();
+    const auto type_file = std::ranges::find_if(source_tree.at("files").array(), [](const auto& candidate) {
+        return candidate.at("relativePath").string() == "types/rpc-rooted.h";
+    });
+    const auto function_header = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
+        return candidate.at("kind").string() == "function-header" &&
+               candidate.at("entityId").string() == function->at("id").string();
+    });
+    ASSERT_NE(type_file, source_tree.at("files").array().end()) << "generated custom type header is missing";
+    ASSERT_NE(function_header, source_tree.at("files").array().end()) << "generated function header is missing";
+
+    std::ifstream type_input(type_file->at("absolutePath").string(), std::ios::binary);
+    ASSERT_TRUE(type_input) << "Unable to read generated custom type header";
+    const std::string type_source((std::istreambuf_iterator<char>(type_input)), std::istreambuf_iterator<char>());
+    EXPECT_NE(type_source.find("#include \"types/primitives.h\""), std::string::npos) << type_source;
+
+    std::ifstream function_input(function_header->at("absolutePath").string(), std::ios::binary);
+    ASSERT_TRUE(function_input) << "Unable to read generated function header";
+    const std::string function_source((std::istreambuf_iterator<char>(function_input)),
+                                      std::istreambuf_iterator<char>());
+    EXPECT_NE(function_source.find("#include \"types/rpc-rooted.h\""), std::string::npos) << function_source;
+    EXPECT_EQ(function_source.find("../"), std::string::npos) << function_source;
+}
+
+/// Verifies generated headers map parameter names for rename and type-change actions as well as importing primitive
+/// aliases.
+TEST_F(BackendServiceIntegrationTest, GeneratedFunctionHeadersImportUsedPrimitiveAliases) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto snapshot = service().handle("workspace/load", object({}));
+    const auto function_id = function_id_for_export("update_entity_pointer");
+    const auto function = std::ranges::find_if(snapshot.at("functions").array(), [&](const auto& candidate) {
+        return candidate.at("id").string() == function_id;
+    });
+    ASSERT_NE(function, snapshot.at("functions").array().end()) << "entity pointer function is not projected";
+    static_cast<void>(service().handle("source/setSymbolType", object({{"symbolId", function_id + ".parameter.0"},
+                                                                       {"targetKind", "parameter"},
+                                                                       {"ownerTypeId", function_id},
+                                                                       {"newTypeId", "type.int4"}})));
+
+    const auto source_tree = wait_for_generated_source_tree();
+    const auto function_header = std::ranges::find_if(source_tree.at("files").array(), [&](const auto& candidate) {
+        return candidate.at("kind").string() == "function-header" && candidate.at("entityId").string() == function_id;
+    });
+    ASSERT_NE(function_header, source_tree.at("files").array().end()) << "generated function header is missing";
+    const auto primitive_header = std::ranges::find_if(source_tree.at("files").array(), [](const auto& candidate) {
+        return candidate.at("relativePath").string() == "types/primitives.h";
+    });
+    ASSERT_NE(primitive_header, source_tree.at("files").array().end()) << "generated primitives header is missing";
+
+    std::ifstream file(function_header->at("absolutePath").string(), std::ios::binary);
+    ASSERT_TRUE(file) << "Unable to read generated function header";
+    std::string header((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    file.close();
+    EXPECT_NE(header.find("#include \"types/primitives.h\""), std::string::npos) << header;
+    EXPECT_NE(header.find("int4 param_1"), std::string::npos) << header;
+
+    const auto parameter_name = header.find("param_1");
+    ASSERT_NE(parameter_name, std::string::npos) << header;
+    const auto parameter_line = static_cast<std::int64_t>(
+        std::count(header.begin(), header.begin() + static_cast<std::ptrdiff_t>(parameter_name), '\n'));
+    const auto line_start = header.rfind('\n', parameter_name);
+    const auto parameter_character =
+        static_cast<std::int64_t>(parameter_name - (line_start == std::string::npos ? 0U : line_start + 1U));
+    auto parameter_symbol =
+        service().handle("source/resolveSymbol", object({{"documentPath", function_header->at("absolutePath")},
+                                                         {"line", parameter_line},
+                                                         {"character", parameter_character}}));
+    ASSERT_FALSE(parameter_symbol.is_null()) << "Header parameter name did not resolve";
+    EXPECT_EQ(parameter_symbol.at("entityType").string(), "parameter");
+    EXPECT_EQ(parameter_symbol.at("entityId").string(), function_id + ".parameter.0");
+    EXPECT_EQ(parameter_symbol.at("name").string(), "param_1");
+
+    const auto renamed = service().handle(
+        "source/renameSymbol", object({{"symbolId", parameter_symbol.at("entityId")}, {"newName", "decodedValue"}}));
+    EXPECT_EQ(renamed.at("entityId").string(), function_id + ".parameter.0");
+
+    std::ifstream renamed_file(function_header->at("absolutePath").string(), std::ios::binary);
+    ASSERT_TRUE(renamed_file) << "Unable to read regenerated function header";
+    std::string renamed_header((std::istreambuf_iterator<char>(renamed_file)), std::istreambuf_iterator<char>());
+    renamed_file.close();
+    EXPECT_NE(renamed_header.find("int4 decodedValue"), std::string::npos) << renamed_header;
+
+    const auto renamed_name = renamed_header.find("decodedValue");
+    ASSERT_NE(renamed_name, std::string::npos) << renamed_header;
+    const auto renamed_line = static_cast<std::int64_t>(
+        std::count(renamed_header.begin(), renamed_header.begin() + static_cast<std::ptrdiff_t>(renamed_name), '\n'));
+    const auto renamed_line_start = renamed_header.rfind('\n', renamed_name);
+    const auto renamed_character = static_cast<std::int64_t>(
+        renamed_name - (renamed_line_start == std::string::npos ? 0U : renamed_line_start + 1U));
+    parameter_symbol =
+        service().handle("source/resolveSymbol", object({{"documentPath", function_header->at("absolutePath")},
+                                                         {"line", renamed_line},
+                                                         {"character", renamed_character}}));
+    ASSERT_FALSE(parameter_symbol.is_null()) << "Renamed header parameter name did not resolve";
+    EXPECT_EQ(parameter_symbol.at("entityId").string(), function_id + ".parameter.0");
+    EXPECT_EQ(parameter_symbol.at("name").string(), "decodedValue");
+
+    const auto retyped = service().handle("source/setSymbolType", object({{"symbolId", parameter_symbol.at("entityId")},
+                                                                          {"targetKind", "parameter"},
+                                                                          {"ownerTypeId", function_id},
+                                                                          {"newTypeId", "type.int8"}}));
+    EXPECT_EQ(retyped.at("entityId").string(), function_id + ".parameter.0");
+
+    std::ifstream retyped_file(function_header->at("absolutePath").string(), std::ios::binary);
+    ASSERT_TRUE(retyped_file) << "Unable to read regenerated function header after type change";
+    const std::string retyped_header((std::istreambuf_iterator<char>(retyped_file)), std::istreambuf_iterator<char>());
+    retyped_file.close();
+    EXPECT_NE(retyped_header.find("int8 decodedValue"), std::string::npos) << retyped_header;
+
+    // The RPC suite shares one project across scenarios, so restore its original parameter name and type.
+    static_cast<void>(service().handle("source/setSymbolType", object({{"symbolId", function_id + ".parameter.0"},
+                                                                       {"targetKind", "parameter"},
+                                                                       {"ownerTypeId", function_id},
+                                                                       {"newTypeId", "type.int4"}})));
+    static_cast<void>(service().handle("source/renameSymbol",
+                                       object({{"symbolId", function_id + ".parameter.0"}, {"newName", "param_1"}})));
+}
+
+/// Verifies the generated primitive header declares the variadic function type used by preserved indirect calls.
+TEST_F(BackendServiceIntegrationTest, GeneratedPrimitiveHeaderDefinesDecompilerCodeFunctionType) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto source_tree = service().handle("source/tree", object({}));
+    const auto primitive_header = std::ranges::find_if(source_tree.at("files").array(), [](const auto& candidate) {
+        return candidate.at("relativePath").string() == "types/primitives.h";
+    });
+    ASSERT_NE(primitive_header, source_tree.at("files").array().end()) << "Generated primitive header is missing";
+
+    std::ifstream file{primitive_header->at("absolutePath").string(), std::ios::binary};
+    ASSERT_TRUE(file) << "Unable to read generated primitive header";
+    const std::string source{std::istreambuf_iterator<char>{file}, std::istreambuf_iterator<char>{}};
+    EXPECT_NE(source.find("using code = uint8(...);"), std::string::npos) << source;
+    EXPECT_NE(source.find("using uint8 = std::uint64_t;"), std::string::npos) << source;
+}
+} // namespace
+} // namespace recode::runtime::rpc::tests

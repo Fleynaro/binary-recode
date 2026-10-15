@@ -21,4 +21,4 @@ The stdio transport carries JSON-RPC requests and outbound progress/write notifi
 
 ## Build and tests
 
-Use `build.bat rpc --test` for focused RPC compilation and tests. The complete backend suite is available through `build.bat all --test`. RPC tests and fixtures are documented in [`tests/README.md`](tests/README.md).
+Use `build.bat rpc --test` for focused RPC compilation and tests. The complete backend suite is available through `build.bat all --test`. The shared integration fixture lives in [`tests/backend_service_integration_tests.cppm`](tests/backend_service_integration_tests.cppm), while project, analysis, source, type, transport, runtime-patch, debugger, and trace cases live in focused `tests/backend_service_*_tests.cppm` modules. Test collaborators, fixture dependencies, and build details are documented in [`tests/README.md`](tests/README.md).
