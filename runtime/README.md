@@ -11,4 +11,5 @@ Runtime owns lifecycle and infrastructure while core owns values, contracts, and
 
 Backend-wide providers, spans, context snapshots, structured logs, and metrics are owned by [`../observability/cpp/`](../observability/cpp/README.md), shared with services, RPC, and debugger components. Runtime integration coverage is registered in [`tests/CMakeLists.txt`](tests/CMakeLists.txt).
 
+Runtime integration test ownership and focused build instructions are documented in [`tests/README.md`](tests/README.md).
 Runtime Markdown snapshot tests share the policy documented in [`../tests/README.md`](../tests/README.md); generated copies remain under the build tree.

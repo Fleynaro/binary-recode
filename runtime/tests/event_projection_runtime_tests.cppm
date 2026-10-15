@@ -1,0 +1,280 @@
+// Module purpose: Verifies committed event replay, listing and symbol projection identity, and stable project-query snapshots.
+module;
+
+#include <gtest/gtest.h>
+
+export module recode.runtime.tests.event_projection;
+
+import recode.runtime.tests;
+import recode.core;
+import recode.runtime.event_bus;
+import recode.runtime.event_store.log;
+import recode.runtime.event_store.codec;
+import recode.runtime.analysis.coalescer;
+import recode.runtime.analysis.registry;
+import recode.runtime.analysis.scheduler;
+import recode.runtime.analysis.read_set_currentness;
+import recode.runtime.projections.coordinator;
+import recode.runtime.projections.software_model;
+import recode.runtime.projections.software_model.query;
+import recode.runtime.storage.sqlite_connection;
+import recode.runtime.storage.projection;
+import recode.runtime.storage.retained_blob_store;
+import recode.observability.telemetry;
+import recode.runtime.workers.pool;
+import recode.test_report_snapshots;
+import std;
+namespace recode::runtime::tests {
+namespace {
+
+/// Verifies later instruction snapshots replace one listing row while exact retries remain idempotent through replay.
+TEST(RuntimeInfrastructureTest, EventCommitAndReplayReconstructCurrentModel) {
+    const auto directory = temporary_project_path("replay");
+    const core::ProjectId project{"replay-project"};
+    const core::CorrelationId correlation{"correlation-1"};
+    auto store = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(store);
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project);
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(directory / "projection.sqlite");
+    ASSERT_TRUE(projection_store->open(project));
+    auto bus = std::make_shared<event_bus::EventBus>();
+    auto coordinator = projections::ProjectionCoordinator{*store, projection, projection_store, bus};
+
+    core::Instruction instruction;
+    instruction.key = core::InstructionKey{core::EntityId{"instruction-1"}, {core::AddressSpaceId{"ram"}, 0x140001000}};
+    instruction.length = 1;
+    instruction.mnemonic = "ret";
+    instruction.assembly = "ret";
+    instruction.provenance = "sleigh";
+    const auto draft = core::events::listing_state_changed(project, instruction, correlation);
+    const auto committed = coordinator.commit(project, std::span{&draft, 1});
+    ASSERT_TRUE(committed);
+    ASSERT_EQ(projection->instructions().size(), 1U);
+
+    // Re-analysis can change decoded facts and provenance for the same entity, so both updates need distinct keys.
+    auto updated_instruction = instruction;
+    updated_instruction.mnemonic = "mov";
+    updated_instruction.assembly = "mov rax, rbx";
+    const auto updated_draft = core::events::listing_state_changed(project, updated_instruction, correlation);
+    EXPECT_NE(draft.idempotency_key, updated_draft.idempotency_key);
+    const auto updated_commit = coordinator.commit(project, std::span{&updated_draft, 1});
+    ASSERT_TRUE(updated_commit);
+    EXPECT_EQ(projection->instructions().front().mnemonic, "mov");
+
+    updated_instruction.provenance = "legacy-analyzer";
+    const core::CorrelationId analysis_correlation{"correlation-2"};
+    const auto redecoded_draft = core::events::listing_state_changed(project, updated_instruction, analysis_correlation);
+    EXPECT_NE(updated_draft.idempotency_key, redecoded_draft.idempotency_key);
+    const auto redecoded_commit = coordinator.commit(project, std::span{&redecoded_draft, 1});
+    ASSERT_TRUE(redecoded_commit);
+    const auto duplicate_retry = coordinator.commit(project, std::span{&redecoded_draft, 1});
+    ASSERT_TRUE(duplicate_retry);
+    EXPECT_EQ(duplicate_retry->committed_revision, redecoded_commit->committed_revision);
+    EXPECT_EQ(projection->instructions().front().provenance, "legacy-analyzer");
+
+    auto reopened = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(reopened);
+    auto rebuilt = std::make_shared<projections::SoftwareModelProjection>(project);
+    // Read from the first event sequence so replay includes each snapshot version in history.
+    const auto stream = (*reopened)->read(project, core::Revision{1});
+    ASSERT_TRUE(stream);
+    ASSERT_EQ(stream->events.size(), 3U);
+    ASSERT_TRUE(rebuilt->rebuild(stream->events));
+    ASSERT_EQ(rebuilt->instructions().size(), 1U);
+    EXPECT_EQ(rebuilt->instructions().front().mnemonic, "mov");
+    EXPECT_EQ(rebuilt->instructions().front().provenance, "legacy-analyzer");
+    EXPECT_EQ(rebuilt->checkpoint(), projection->checkpoint());
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+}
+
+/// Confirms exact instruction snapshots retry idempotently while changed decode facts can update the same entity.
+TEST(RuntimeInfrastructureTest, ListingStateChangesAllowDistinctSnapshotsForSameInstructionEntity) {
+    const auto directory = temporary_project_path("listing-snapshots");
+    const core::ProjectId project{"listing-snapshot-project"};
+    core::Instruction instruction;
+    instruction.key =
+        core::InstructionKey{core::EntityId{"instruction-140001000"}, {core::AddressSpaceId{"ram"}, 0x140001000U}};
+    instruction.length = 1U;
+    instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0x90U}};
+    instruction.mnemonic = "nop";
+    instruction.assembly = "nop";
+    instruction.provenance = "legacy-analyzer";
+
+    const auto first = core::events::listing_state_changed(project, instruction, core::CorrelationId{"listing-run-one"});
+    const auto identical_retry =
+        core::events::listing_state_changed(project, instruction, core::CorrelationId{"listing-run-retry"});
+    EXPECT_EQ(first.idempotency_key, identical_retry.idempotency_key);
+
+    auto store = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(store);
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project);
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(directory / "projection.sqlite");
+    ASSERT_TRUE(projection_store->open(project));
+    auto bus = std::make_shared<event_bus::EventBus>();
+    auto coordinator = projections::ProjectionCoordinator{*store, projection, projection_store, bus};
+    ASSERT_TRUE(coordinator.commit(project, std::span{&first, 1U}));
+
+    instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0xccU}};
+    instruction.mnemonic = "int3";
+    instruction.assembly = "int3";
+    const auto changed = core::events::listing_state_changed(project, instruction, core::CorrelationId{"listing-run-two"});
+    EXPECT_NE(first.idempotency_key, changed.idempotency_key);
+    ASSERT_TRUE(coordinator.commit(project, std::span{&changed, 1U}));
+
+    const auto current_instruction = projection->instruction_at(instruction.key.address);
+    ASSERT_TRUE(current_instruction);
+    EXPECT_EQ(current_instruction->mnemonic, "int3");
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+}
+
+/// Verifies symbol classification and provenance survive event replay, including import rows from the legacy schema.
+TEST(RuntimeInfrastructureTest, SymbolEventsPreserveClassificationAcrossReplay) {
+    const core::ProjectId project_id{"symbol-event-replay"};
+    core::Symbol imported;
+    imported.id = core::EntityId{"import-17"};
+    imported.address = core::Address{core::AddressSpaceId{"ram"}, 0x14000C0D8U};
+    imported.external_identity = "KERNEL32.dll!FlsGetValue";
+    imported.name = "FlsGetValue";
+    imported.namespace_name = "KERNEL32.dll";
+    imported.kind = core::SymbolKind::external;
+    imported.primary = true;
+    imported.source = core::SymbolSource::import;
+    imported.source_priority = 4;
+    imported.supersedes_symbol_id = core::EntityId{"import-previous"};
+
+    const auto draft = core::events::symbol_state_changed(
+        project_id, imported, core::CorrelationId{"symbol-event-replay-correlation"});
+    EXPECT_EQ(draft.schema_version, core::events::symbol_event_schema_version);
+    const auto event = make_projection_test_envelope(draft, 1U, "symbol-import-v2");
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project_id);
+    ASSERT_TRUE(projection->apply(event));
+    core::Symbol typed_global;
+    typed_global.id = core::EntityId{"pdb-global-array"};
+    typed_global.address = core::Address{core::AddressSpaceId{"ram"}, 0x14001A000U};
+    typed_global.name = "function_pointers";
+    typed_global.kind = core::SymbolKind::data;
+    typed_global.primary = true;
+    typed_global.source = core::SymbolSource::pdb;
+    typed_global.source_priority = 3;
+    typed_global.data_type = core::DataTypeId{"type.pdb.node.5910"};
+    const auto typed_global_draft = core::events::symbol_state_changed(
+        project_id, typed_global, core::CorrelationId{"symbol-event-replay-correlation"});
+    const auto typed_global_event = make_projection_test_envelope(typed_global_draft, 2U, "symbol-pdb-array-v3");
+    ASSERT_TRUE(projection->apply(typed_global_event));
+    const auto projected_symbols = projection->symbols();
+    const auto projected = std::ranges::find_if(projected_symbols, [](const core::Symbol& symbol) {
+        return symbol.id == core::EntityId{"import-17"};
+    });
+    ASSERT_NE(projected, projected_symbols.end());
+    EXPECT_EQ(projected->address, imported.address);
+    EXPECT_EQ(projected->external_identity, imported.external_identity);
+    EXPECT_EQ(projected->name, imported.name);
+    EXPECT_EQ(projected->namespace_name, imported.namespace_name);
+    EXPECT_EQ(projected->kind, imported.kind);
+    EXPECT_EQ(projected->primary, imported.primary);
+    EXPECT_EQ(projected->source, imported.source);
+    EXPECT_EQ(projected->source_priority, imported.source_priority);
+    EXPECT_EQ(projected->supersedes_symbol_id, imported.supersedes_symbol_id);
+    const auto projected_global = std::ranges::find_if(projected_symbols, [](const core::Symbol& symbol) {
+        return symbol.id == core::EntityId{"pdb-global-array"};
+    });
+    ASSERT_NE(projected_global, projected_symbols.end());
+    EXPECT_EQ(projected_global->data_type, typed_global.data_type);
+
+    // Rebuilding from the durable envelope is the path used after project reopen, so it must keep the same contract.
+    auto replayed = std::make_shared<projections::SoftwareModelProjection>(project_id);
+    const std::array replay_events{event, typed_global_event};
+    ASSERT_TRUE(replayed->rebuild(replay_events));
+    const auto replayed_symbols = replayed->symbols();
+    const auto replayed_import = std::ranges::find_if(replayed_symbols, [](const core::Symbol& symbol) {
+        return symbol.id == core::EntityId{"import-17"};
+    });
+    ASSERT_NE(replayed_import, replayed_symbols.end());
+    EXPECT_EQ(replayed_import->kind, imported.kind);
+    EXPECT_EQ(replayed_import->source, imported.source);
+    EXPECT_EQ(replayed_import->address, imported.address);
+    EXPECT_EQ(replayed_import->external_identity, imported.external_identity);
+    EXPECT_EQ(replayed_import->supersedes_symbol_id, imported.supersedes_symbol_id);
+    const auto replayed_global = std::ranges::find_if(replayed_symbols, [](const core::Symbol& symbol) {
+        return symbol.id == core::EntityId{"pdb-global-array"};
+    });
+    ASSERT_NE(replayed_global, replayed_symbols.end());
+    EXPECT_EQ(replayed_global->data_type, typed_global.data_type);
+
+    // Existing project logs use v1 payloads without classification; the stable PE import ID recovers its known role.
+    core::events::EventDraft legacy_draft = draft;
+    legacy_draft.aggregate_id = "import-legacy";
+    legacy_draft.idempotency_key = "symbol-import-v1";
+    legacy_draft.schema_version = 1U;
+    legacy_draft.payload = core::events::encode_fields({{"id", "import-legacy"},
+                                                        {"address", std::to_string(imported.address->offset)},
+                                                        {"name", imported.name},
+                                                        {"namespace", imported.namespace_name},
+                                                        {"priority", std::to_string(imported.source_priority)}});
+    const auto legacy_event = make_projection_test_envelope(std::move(legacy_draft), 1U, "symbol-import-v1");
+    auto legacy_projection = std::make_shared<projections::SoftwareModelProjection>(project_id);
+    ASSERT_TRUE(legacy_projection->apply(legacy_event));
+    const auto legacy_symbols = legacy_projection->symbols();
+    const auto restored_legacy_import = std::ranges::find_if(legacy_symbols, [](const core::Symbol& symbol) {
+        return symbol.id == core::EntityId{"import-legacy"};
+    });
+    ASSERT_NE(restored_legacy_import, legacy_symbols.end());
+    EXPECT_EQ(restored_legacy_import->kind, core::SymbolKind::external);
+    EXPECT_EQ(restored_legacy_import->source, core::SymbolSource::import);
+    EXPECT_TRUE(restored_legacy_import->primary);
+    ASSERT_TRUE(restored_legacy_import->address);
+    EXPECT_EQ(restored_legacy_import->address->space, core::AddressSpaceId{"ram"});
+    EXPECT_EQ(restored_legacy_import->address->offset, imported.address->offset);
+}
+
+/// Verifies one captured project query keeps model rows and its revision fixed across later commits.
+TEST(RuntimeInfrastructureTest, ProjectQuerySnapshotPinsAllModelReadsToOneRevision) {
+    const auto directory = temporary_project_path("project-query-snapshot");
+    const core::ProjectId project{"project-query-snapshot-project"};
+    const core::CorrelationId correlation{"project-query-snapshot-correlation"};
+    auto store = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(store);
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project);
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(directory / "projection.sqlite");
+    ASSERT_TRUE(projection_store->open(project));
+    auto bus = std::make_shared<event_bus::EventBus>();
+    auto coordinator = projections::ProjectionCoordinator{*store, projection, projection_store, bus};
+
+    core::Instruction first;
+    first.key = core::InstructionKey{core::EntityId{"snapshot-instruction-1"}, {core::AddressSpaceId{"ram"}, 0x1000}};
+    first.length = 1;
+    first.mnemonic = "nop";
+    first.assembly = "nop";
+    first.provenance = "test";
+    const auto first_draft = core::events::listing_state_changed(project, first, correlation);
+    const auto first_commit = coordinator.commit(project, std::span{&first_draft, 1});
+    ASSERT_TRUE(first_commit);
+
+    const auto pinned = projection->pinned_snapshot();
+    ASSERT_EQ(pinned->current_revision(), first_commit->committed_revision);
+    ASSERT_EQ(pinned->instructions().size(), 1U);
+
+    // The second commit changes the live projection while the captured query must retain its first row set.
+    core::Instruction later;
+    later.key = core::InstructionKey{core::EntityId{"snapshot-instruction-2"}, {core::AddressSpaceId{"ram"}, 0x1001}};
+    later.length = 1;
+    later.mnemonic = "ret";
+    later.assembly = "ret";
+    later.provenance = "test";
+    const auto later_draft = core::events::listing_state_changed(project, later, correlation);
+    const auto later_commit = coordinator.commit(project, std::span{&later_draft, 1U});
+    ASSERT_TRUE(later_commit);
+
+    EXPECT_EQ(pinned->current_revision(), first_commit->committed_revision);
+    EXPECT_EQ(pinned->instructions().size(), 1U);
+    EXPECT_FALSE(pinned->instruction_at(later.key.address));
+    EXPECT_EQ(projection->current_revision(), later_commit->committed_revision);
+    EXPECT_EQ(projection->instructions().size(), 2U);
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+}
+
+} // namespace
+} // namespace recode::runtime::tests

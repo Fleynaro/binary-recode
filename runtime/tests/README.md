@@ -1,10 +1,36 @@
 # Runtime Tests
 
-[`CMakeLists.txt`](CMakeLists.txt) registers the runtime GoogleTest executable. The complete backend build and test workflow is available through the root [`../../build.bat`](../../build.bat) wrapper with `all --test`.
+This directory owns focused GoogleTest coverage for runtime worker, event, persistence, project-model, and analysis-scheduler contracts. The scenario modules split the former large `runtime_tests.cppm` while keeping the same `recode_runtime_tests` executable and CTest registration.
 
-- [`runtime_tests.cppm`](runtime_tests.cppm) covers worker trace-context restoration, event replay, project-model currentness, persistence recovery, and trigger coalescing.
+## Test modules
+
+- [`worker_pool_runtime_tests.cppm`](worker_pool_runtime_tests.cppm) covers priority and cancellation, queue capacity, deferred submissions, shutdown draining, and restoration of telemetry context.
+- [`event_projection_runtime_tests.cppm`](event_projection_runtime_tests.cppm) covers event commit and replay, listing and symbol identity, and revision-pinned project queries.
+- [`event_store_runtime_tests.cppm`](event_store_runtime_tests.cppm) covers SQLite statement behavior, event-log framing and recovery, retry semantics, and legacy frames.
+- [`retained_blob_runtime_tests.cppm`](retained_blob_runtime_tests.cppm) covers retained-payload integrity, publication faults, and process-crash recovery.
+- [`project_model_runtime_tests.cppm`](project_model_runtime_tests.cppm) covers partition fingerprints, scoped reads, bounded enumeration, stable paging, and unsupported partition handling.
+- [`analysis_scheduler_runtime_tests.cppm`](analysis_scheduler_runtime_tests.cppm) covers analyzer read-set fingerprints, scheduler result publication and failure handling, registry validation, and trigger coalescing.
+- [`runtime_tests.cppm`](runtime_tests.cppm) is the small exported support module for deterministic event envelopes, Markdown report writing, and temporary project paths shared by the scenario modules.
+- [`fixed_result_analyzer.cppm`](fixed_result_analyzer.cppm) provides the deterministic analyzer test double used by scheduler scenarios.
+- [`persistence_child_process.cppm`](persistence_child_process.cppm) owns the Win32 child-process harness and crash-boundary inputs shared by event-log and retained-blob tests.
 - [`analysis_input_tests.cppm`](analysis_input_tests.cppm) covers bounded analyzer inputs, deterministic work keys, safe result reuse, concurrent coalescing, failure, and cancellation.
-- [`external_input_currentness_tests.cppm`](external_input_currentness_tests.cppm) verifies artifact digest and decoder identity checks.
+- [`external_input_currentness_tests.cppm`](external_input_currentness_tests.cppm) verifies artifact digest and decoder-identity checks.
 - [`event_history_description_tests.cppm`](event_history_description_tests.cppm) verifies bounded event-history summaries and payload handling.
 
-Standalone telemetry identity, W3C extraction, and span-scope contracts are owned by [`../../observability/cpp/tests`](../../observability/cpp/tests/README.md). Fixed reports used by current tests are listed in [`reports/README.md`](reports/README.md).
+## Build and dependencies
+
+[`CMakeLists.txt`](CMakeLists.txt) registers all module interfaces in the `recode_runtime_tests` executable. The target depends on the runtime, observability, test-report snapshot, and GoogleTest targets; runtime implementation dependencies are declared by [`../CMakeLists.txt`](../CMakeLists.txt). Build configuration is inherited from the repository root [`../../CMakeLists.txt`](../../CMakeLists.txt) and the [`../../build.bat`](../../build.bat) wrapper.
+
+From the repository root, compile and run this focused suite with:
+
+```powershell
+.\build.bat runtime --test
+```
+
+## Navigation
+
+- Parent module: [`../README.md`](../README.md).
+- Related runtime components: [`../event_bus`](../event_bus/README.md), [`../event_store`](../event_store/README.md), [`../projections`](../projections/README.md), [`../storage`](../storage/README.md), and [`../workers`](../workers/README.md).
+- Snapshot policy: [`../../tests/README.md`](../../tests/README.md).
+- Reviewed Markdown baselines: [`reports/README.md`](reports/README.md).
+- Historical test reviews: [`review/`](review/).
