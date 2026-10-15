@@ -34,7 +34,20 @@ Each module below imports the shared fixture and retains the original GoogleTest
 
 ## Other RPC test modules
 
-- [`rpc_tests.cppm`](rpc_tests.cppm) checks method metadata, JSON encoding, request dispatch, event/history paging, and generated function artifacts.
+### RPC unit-test scenarios
+
+- [`source_generation_policy_tests.cppm`](source_generation_policy_tests.cppm) checks automatic generation limits, dotenv precedence, environment overrides, and invalid settings.
+- [`generated_function_artifact_tests.cppm`](generated_function_artifact_tests.cppm) checks canonical declaration rendering, source mappings, native-name fallback, and function-report relationships.
+- [`http_protocol_tests.cppm`](http_protocol_tests.cppm) checks HTTP framing headers, bearer-token comparison, method metadata, and common parameter validation.
+- [`type_rendering_tests.cppm`](type_rendering_tests.cppm) checks recursive, namespaced, aggregate, and nested type rendering.
+- [`runtime_patch_artifact_tests.cppm`](runtime_patch_artifact_tests.cppm) checks namespaced type preservation and generated call rewriting in runtime-patch sources.
+- [`generated_source_repository_tests.cppm`](generated_source_repository_tests.cppm) checks source-mutation fields, artifact caching, stable paths, stale-file reconciliation, and filesystem diagnostics.
+- [`debugger_json_tests.cppm`](debugger_json_tests.cppm) checks portable debugger DTOs and JSON Unicode, duplicate keys, numeric boundaries, and mutable aliases.
+- [`transport_server_tests.cppm`](transport_server_tests.cppm) checks framed transport, request dispatch, write classifications, and correlated telemetry metadata.
+- [`function_listing_tests.cppm`](function_listing_tests.cppm) checks listing presentation and High P-Code CFG/phi identity through RPC projection.
+- [`rpc_tests.cppm`](rpc_tests.cppm) is the shared test-only import boundary for production RPC interfaces used by those scenario modules.
+- [`scoped_rpc_project.cppm`](scoped_rpc_project.cppm) and [`runtime_patch_test_directory.cppm`](runtime_patch_test_directory.cppm) provide isolated project and runtime-patch directory lifecycles.
+
 - [`backend_service_snapshot_tests.cppm`](backend_service_snapshot_tests.cppm) verifies fixture-backed snapshot and report behavior through the shared integration fixture.
 - [`project_endpoint_tests.cppm`](project_endpoint_tests.cppm) checks project status mapping and lifecycle callback validation without PE loading.
 - [`trace_recording_tests.cppm`](trace_recording_tests.cppm) checks recorder startup, stop, cancellation, timeout, and shutdown with a controlled asynchronous provider.

@@ -1,0 +1,217 @@
+// Module purpose: Covers source-mutation serialization, generated artifact caching, stable paths, reconciliation, and filesystem errors.
+// It keeps repository lifecycle and filesystem failure cases separate from generated declaration rendering.
+module;
+
+#include <gtest/gtest.h>
+
+export module recode.runtime.rpc.tests.generated_source_repository;
+
+import recode.runtime.rpc.tests;
+import std;
+
+namespace recode::runtime::rpc::tests {
+namespace protocol = recode::runtime::rpc::protocol;
+namespace core = recode::core;
+namespace source = recode::runtime::rpc::service::source;
+namespace debugger_dto = recode::runtime::rpc::debugger::dto;
+namespace debugger_model = recode::core::debugger;
+namespace http = recode::runtime::rpc::http;
+namespace rpc_service = recode::runtime::rpc::service;
+
+namespace {
+
+/// Verifies source change values preserve path order, wire field names, and an optional canonical revision.
+TEST(RuntimeRpcArtifactChangeSet, SerializesExistingSourceMutationFields) {
+    source::ArtifactChangeSet changes;
+    changes.changed_files = {"types/example.h", "functions/FUN_1000/FUN_1000.cpp"};
+    changes.removed_files = {"functions/FUN_2000/FUN_2000.cpp"};
+    changes.invalidated_files = {"types/example.h"};
+    changes.source_version = 42;
+    changes.revision = 41;
+
+    EXPECT_EQ(changes.to_json().stringify(),
+              "{\"changedFiles\":[\"types/example.h\",\"functions/FUN_1000/FUN_1000.cpp\"],"
+              "\"invalidatedFiles\":[\"types/example.h\"],\"removedFiles\":[\"functions/FUN_2000/FUN_2000.cpp\"],"
+              "\"revision\":41,\"sourceVersion\":42}");
+}
+
+/// Verifies repository cache hits reuse immutable artifacts and function invalidation preserves neighboring IDs.
+TEST(RuntimeRpcGeneratedSourceRepository, CachesArtifactsAndInvalidatesOneFunction) {
+    source::GeneratedSourceRepository repository;
+    int factory_calls = 0;
+    const auto& first = repository.get_or_create_artifact("FUN_1000:7", [&] {
+        ++factory_calls;
+        source::GeneratedFunctionArtifact artifact;
+        artifact.source = "int first();";
+        return artifact;
+    });
+    const auto& cached = repository.get_or_create_artifact("FUN_1000:7", [&] {
+        ++factory_calls;
+        return source::GeneratedFunctionArtifact{};
+    });
+    static_cast<void>(repository.get_or_create_artifact("FUN_10000:7", [&] {
+        ++factory_calls;
+        return source::GeneratedFunctionArtifact{};
+    }));
+
+    EXPECT_EQ(factory_calls, 2);
+    EXPECT_EQ(&first, &cached);
+    EXPECT_EQ(first.source, "int first();");
+
+    repository.invalidate_function("FUN_1000");
+
+    EXPECT_FALSE(repository.contains_artifact("FUN_1000:7"));
+    EXPECT_TRUE(repository.contains_artifact("FUN_10000:7"));
+}
+
+/// Verifies generated paths depend on the entry address and accept normalized frontend document paths.
+TEST(RuntimeRpcGeneratedSourceRepository, KeepsFunctionPathsStableAcrossDisplayNameChanges) {
+    core::FunctionSnapshot function;
+    function.key.entry = core::Address{core::AddressSpaceId{"ram"}, 0xABCDU};
+    function.name = "renamed_display_name";
+
+    EXPECT_EQ(source::GeneratedSourceRepository::function_source_name(function), "FUN_ABCD");
+    EXPECT_EQ(source::GeneratedSourceRepository::function_source_relative_path(function, ".cpp").generic_string(),
+              "functions/FUN_ABCD/FUN_ABCD.cpp");
+    EXPECT_TRUE(source::GeneratedSourceRepository::is_function_document_path(
+        "C:\\project\\recode\\functions\\FUN_ABCD\\FUN_ABCD.cpp", function, ".cpp"));
+    EXPECT_FALSE(source::GeneratedSourceRepository::is_function_document_path("functions/FUN_ABCD/FUN_ABCD.h", function,
+                                                                              ".cpp"));
+
+    const auto project_root = std::filesystem::temp_directory_path() / "recode-source-path-check";
+    const auto global_header =
+        project_root / "recode" / source::GeneratedSourceRepository::global_header_relative_path();
+    EXPECT_EQ(source::GeneratedSourceRepository::global_header_relative_path().generic_string(), "globals/default.h");
+    EXPECT_TRUE(
+        source::GeneratedSourceRepository::is_global_header_path("globals/default.h", project_root.generic_string()));
+    EXPECT_TRUE(source::GeneratedSourceRepository::is_global_header_path(global_header.generic_string(),
+                                                                         project_root.generic_string()));
+    auto windows_global_header = global_header.generic_string();
+    std::ranges::replace(windows_global_header, '/', '\\');
+    EXPECT_TRUE(
+        source::GeneratedSourceRepository::is_global_header_path(windows_global_header, project_root.generic_string()));
+}
+
+/// Verifies source-tree reconciliation removes stale generated files and preserves active paths.
+TEST(RuntimeRpcGeneratedSourceRepository, RemovesOnlyStaleFilesAndKeepsActivePaths) {
+    const auto root =
+        std::filesystem::temp_directory_path() /
+        ("recode-source-reconcile-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto generated_root = root / "recode";
+    const auto stale_path = generated_root / "functions" / "FUN_STALE" / "FUN_STALE.cpp";
+    const auto active_path = generated_root / "functions" / "FUN_ACTIVE" / "FUN_ACTIVE.cpp";
+    const auto editable_path = generated_root / "functions" / "FUN_ACTIVE" / "build" / "FUN_ACTIVE.cpp";
+    std::error_code error;
+    source::GeneratedSourceRepository::write_generated(stale_path, "int stale();\n", error);
+    ASSERT_FALSE(error) << error.message();
+    source::GeneratedSourceRepository::write_generated(active_path, "int active();\n", error);
+    ASSERT_FALSE(error) << error.message();
+    std::filesystem::create_directories(editable_path.parent_path(), error);
+    ASSERT_FALSE(error) << error.message();
+    {
+        std::ofstream editable(editable_path, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(editable);
+        editable << "int user_edited_function() { return 7; }\n";
+    }
+
+    constexpr std::array<std::string_view, 1> extensions{".cpp"};
+    constexpr std::array<std::string_view, 1> excluded_directories{"build"};
+    const std::set<std::string> active_paths{"functions/FUN_ACTIVE/FUN_ACTIVE.cpp"};
+    const auto removed = source::GeneratedSourceRepository::remove_stale_files(
+        generated_root, generated_root / "functions", extensions, active_paths, true, excluded_directories);
+
+    EXPECT_EQ(removed, (std::vector<std::string>{"functions/FUN_STALE/FUN_STALE.cpp"}));
+    EXPECT_FALSE(std::filesystem::exists(stale_path));
+    EXPECT_TRUE(std::filesystem::exists(active_path));
+    EXPECT_TRUE(std::filesystem::exists(editable_path))
+        << "Source-tree reconciliation must preserve user-owned editable build output.";
+    const auto cleanup_error = source::GeneratedSourceRepository::remove_generated_root(root.string());
+    EXPECT_FALSE(cleanup_error.has_value()) << cleanup_error.value_or("");
+    std::filesystem::remove_all(root, error);
+    EXPECT_FALSE(error) << error.message();
+}
+
+/// Verifies published contents and permissions, plus write, directory, and publication failure diagnostics.
+TEST(RuntimeRpcGeneratedSourceRepository, PublishesFilesAndReportsFilesystemFailures) {
+    const auto root =
+        std::filesystem::temp_directory_path() /
+        ("recode-generated-source-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::error_code error;
+    std::filesystem::create_directories(root, error);
+    ASSERT_FALSE(error);
+
+    const auto path = root / "recode" / "functions" / "sample.cpp";
+    source::GeneratedSourceRepository::write_generated(path, "int sample() { return 7; }\n", error);
+    ASSERT_FALSE(error);
+    std::ifstream input(path, std::ios::binary);
+    ASSERT_TRUE(input);
+    const std::string contents{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+    input.close();
+    EXPECT_EQ(contents, "int sample() { return 7; }\n");
+    EXPECT_EQ(std::filesystem::status(path, error).permissions() & std::filesystem::perms::owner_write,
+              std::filesystem::perms::none);
+    ASSERT_FALSE(error);
+
+    source::GeneratedSourceRepository::make_generated_writable(path, error);
+    ASSERT_FALSE(error);
+    EXPECT_EQ(std::filesystem::status(path, error).permissions() & std::filesystem::perms::owner_write,
+              std::filesystem::perms::owner_write);
+    ASSERT_FALSE(error);
+    source::GeneratedSourceRepository::make_generated_readonly(path, error);
+    ASSERT_FALSE(error);
+
+    const auto write_failure_target = root / "write-failure.cpp";
+    std::filesystem::create_directory(write_failure_target.string() + ".tmp", error);
+    ASSERT_FALSE(error);
+    try {
+        source::GeneratedSourceRepository::write_generated(write_failure_target, "source", error);
+        FAIL() << "an existing temporary directory must prevent opening the generated file stream";
+    } catch (const RpcError& exception) {
+        EXPECT_EQ(exception.code(), -32001);
+        EXPECT_NE(std::string_view{exception.what()}.find("Unable to write generated source:"), std::string_view::npos);
+    }
+
+    const auto blocker = root / "file-blocker";
+    {
+        std::ofstream output(blocker, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(output);
+        output << "not a directory";
+    }
+    try {
+        source::GeneratedSourceRepository::write_generated(blocker / "child.cpp", "", error);
+        FAIL() << "a regular-file parent must prevent generated-source directory creation";
+    } catch (const RpcError& exception) {
+        EXPECT_EQ(exception.code(), -32001);
+        EXPECT_NE(std::string_view{exception.what()}.find("Unable to create generated source directory:"),
+                  std::string_view::npos);
+    }
+    EXPECT_FALSE(std::filesystem::exists(blocker / "child.cpp"));
+
+    const auto publish_failure_target = root / "publish-failure.cpp";
+    const auto retained_file = publish_failure_target / "existing.txt";
+    std::filesystem::create_directories(publish_failure_target, error);
+    ASSERT_FALSE(error);
+    {
+        std::ofstream output(retained_file, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(output);
+        output << "retain existing content";
+    }
+    try {
+        source::GeneratedSourceRepository::write_generated(publish_failure_target, "replacement", error);
+        FAIL() << "a nonempty destination directory must prevent publishing over it";
+    } catch (const RpcError& exception) {
+        EXPECT_EQ(exception.code(), -32001);
+        EXPECT_NE(std::string_view{exception.what()}.find("Unable to publish generated source:"),
+                  std::string_view::npos);
+    }
+    EXPECT_TRUE(std::filesystem::exists(retained_file));
+    EXPECT_FALSE(std::filesystem::exists(publish_failure_target.string() + ".tmp"));
+
+    const auto cleanup_error = source::GeneratedSourceRepository::remove_generated_root(root.string());
+    ASSERT_FALSE(cleanup_error.has_value()) << cleanup_error.value_or("");
+    EXPECT_FALSE(std::filesystem::exists(root / "recode"));
+    std::filesystem::remove_all(root, error);
+    EXPECT_FALSE(error) << error.message();
+}
+} // namespace
+} // namespace recode::runtime::rpc::tests

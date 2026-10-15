@@ -9,7 +9,18 @@ target_sources(recode_runtime_rpc_tests PRIVATE
     FILE_SET cxx_modules TYPE CXX_MODULES
     BASE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}"
     FILES
+        debugger_json_tests.cppm
+        function_listing_tests.cppm
+        generated_function_artifact_tests.cppm
+        generated_source_repository_tests.cppm
+        http_protocol_tests.cppm
         rpc_tests.cppm
+        runtime_patch_artifact_tests.cppm
+        runtime_patch_test_directory.cppm
+        scoped_rpc_project.cppm
+        source_generation_policy_tests.cppm
+        transport_server_tests.cppm
+        type_rendering_tests.cppm
         backend_service_integration_tests.cppm
         integration_test_helpers.cppm
         integration_debug_session_cleanup.cppm
