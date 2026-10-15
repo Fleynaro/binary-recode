@@ -143,7 +143,7 @@ void compare_snapshot_artifacts(const std::filesystem::path& snapshot_path, std:
     ASSERT_EQ(schema.at("format").string(), "recode.snapshot_recording_schema") << schema_text;
 
     const auto generated_root = std::filesystem::path{RECODE_RUNTIME_RPC_SNAPSHOT_TEST_OUTPUT_DIR};
-    const auto golden_root = std::filesystem::path{RECODE_RUNTIME_RPC_TEST_SOURCE_DIR} / "snapshots";
+    const auto golden_root = std::filesystem::path{RECODE_RUNTIME_RPC_SNAPSHOT_GOLDEN_DIR};
     const auto snapshot_comparison = recode::tests::report_snapshots::verify_or_rewrite(
         generated_root / (std::string{golden_name} + ".json"),
         golden_root / (std::string{golden_name} + ".json"), snapshot_text);

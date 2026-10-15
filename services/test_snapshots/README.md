@@ -21,8 +21,9 @@ does not replace or specialize the recorder core's provider boundary.
   varnodes used for optimized globals, derives bounded target and known-callee ENTER/LEAVE schemas, and delegates the
   prepared request to the provider-independent recorder.
 - [schemas/README.md](schemas/README.md) describes the capture, prepared recording, and recorded-record JSON Schemas.
-- [tests/README.md](tests/README.md) documents the fixture executable, fake provider, full-text goldens, and focused
-  test command.
+- [tests/README.md](tests/README.md) maps unit and RPC integration coverage; [tests/unit/README.md](tests/unit/README.md)
+  documents the fake provider, fixture executable, full-text goldens, and focused unit target, while
+  [tests/integration/README.md](tests/integration/README.md) documents the real-backend RPC snapshot scenario.
 - [../../core/contracts/test_snapshot_recorder.cppm](../../core/contracts/test_snapshot_recorder.cppm) defines the
   public recorder contract; [../../core/domain/test_snapshot_schema.cppm](../../core/domain/test_snapshot_schema.cppm)
   and [../../core/domain/schema_function_snapshot.cppm](../../core/domain/schema_function_snapshot.cppm) define

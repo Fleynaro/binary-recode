@@ -32,7 +32,9 @@ Each scenario module imports the shared fixture and keeps its GoogleTest cases g
 - [`backend_service_runtime_patch_tests.cppm`](backend_service_runtime_patch_tests.cppm) covers process launch, runtime-patch loading, analyzer hooks, and attach injection.
 - [`backend_service_debugger_tests.cppm`](backend_service_debugger_tests.cppm) covers concurrent debugger launch/attach, breakpoints, and line stepping.
 - [`backend_service_trace_tests.cppm`](backend_service_trace_tests.cppm) covers recorded-trace replay inspection, continuation, and caller-boundary stepping.
-- [`backend_service_snapshot_tests.cppm`](backend_service_snapshot_tests.cppm) covers fixture-backed snapshot capture and complete report/schema output.
+- [`backend_service_snapshot_tests.cppm`](../../../../services/test_snapshots/tests/integration/backend_service_snapshot_tests.cppm)
+  covers fixture-backed snapshot capture and complete snapshot/schema output. Its source and goldens are owned by the
+  test snapshot service; the parent RPC CMake target compiles it with these shared integration modules.
 
 ## Build configuration and fixtures
 

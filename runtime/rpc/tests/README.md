@@ -7,7 +7,8 @@ This package owns the native JSON-RPC unit and integration test executable. Its 
 - [`unit/`](unit/README.md) contains isolated RPC contracts and the unit-test import/support modules.
 - [`integration/`](integration/README.md) contains the shared real-backend fixture, endpoint scenarios, and their test-only support modules.
 - [`fixtures/`](fixtures/README.md) contains the native executables and patch DLL modules consumed by integration scenarios.
-- [`snapshots/`](snapshots/) stores checked-in JSON and schema goldens consumed by snapshot integration coverage.
+- [`services/test_snapshots/tests/integration/snapshots/`](../../../services/test_snapshots/tests/integration/snapshots/)
+  stores the RPC snapshot test's checked-in JSON and schema goldens beside their owning scenario.
 - [`reports/`](reports/) stores reviewed Markdown report output used by the snapshot tests.
 - [`review/`](review/) stores dated historical reviews; these reports describe the test layout at the time of review.
 - Parent RPC package: [`../README.md`](../README.md).
@@ -17,7 +18,9 @@ This package owns the native JSON-RPC unit and integration test executable. Its 
 
 `CMakeLists.txt` registers all modules from the three source groups in the single `recode_runtime_rpc_tests` executable. It links `ReCode::RuntimeRpc`, `ReCode::PatchTestRuntime`, `ReCode::TestReportSnapshots`, `analyzer_pdb_universal`, `analyzer_demangler_microsoft`, and GoogleTest. The executable also depends on the backend and debugger worker. On Windows, CMake builds the patch DLLs and debuggee programs and stages the analyzer PE/PDB, debugger trace, and debugger executable into the build tree.
 
-`RECODE_RUNTIME_RPC_TEST_SOURCE_DIR` intentionally points to this directory rather than to an individual source group, so snapshot inputs continue to resolve beneath [`snapshots/`](snapshots/). Generated Markdown snapshots are written to the configured build-tree report directory.
+`RECODE_RUNTIME_RPC_SNAPSHOT_GOLDEN_DIR` points to the integration snapshot goldens owned by
+[`services/test_snapshots/tests/integration/`](../../../services/test_snapshots/tests/integration/). Generated
+Markdown report snapshots remain in the configured build-tree report directory.
 
 The RPC integration fixture uses checked-in PE/PDB data from [`../../../services/analyzers/tests/data/`](../../../services/analyzers/tests/data), a debugger trace from [`../../../services/debugger/win_ttd/tests/data/`](../../../services/debugger/win_ttd/tests/data), and a debugger executable from [`../../../services/debugger/win_dbg_eng/tests/data/`](../../../services/debugger/win_dbg_eng/tests/data). The fixture and setup collaborators are described in [`integration/README.md`](integration/README.md).
 

@@ -7,7 +7,9 @@ if(MSVC)
 endif()
 target_sources(recode_runtime_rpc_tests PRIVATE
     FILE_SET cxx_modules TYPE CXX_MODULES
-    BASE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}"
+    BASE_DIRS
+        "${CMAKE_CURRENT_SOURCE_DIR}"
+        "${CMAKE_SOURCE_DIR}/services/test_snapshots/tests/integration"
     FILES
         # Isolated protocol, rendering, policy and adapter contracts with shared unit-test imports.
         unit/debugger_json_tests.cppm
@@ -35,7 +37,6 @@ target_sources(recode_runtime_rpc_tests PRIVATE
         integration/backend_service_report_tests.cppm
         integration/backend_service_runtime_patch_tests.cppm
         integration/backend_service_search_tests.cppm
-        integration/backend_service_snapshot_tests.cppm
         integration/backend_service_source_artifact_tests.cppm
         integration/backend_service_source_map_tests.cppm
         integration/backend_service_source_mutation_tests.cppm
@@ -54,6 +55,8 @@ target_sources(recode_runtime_rpc_tests PRIVATE
         integration/integration_runtime_patch_process.cppm
         integration/integration_test_helpers.cppm
         integration/pdb_symbol_resolver.cppm
+        # This service-owned scenario stays in the RPC executable because it drives the real backend and TTD RPC.
+        "${CMAKE_SOURCE_DIR}/services/test_snapshots/tests/integration/backend_service_snapshot_tests.cppm"
 )
 target_link_libraries(recode_runtime_rpc_tests PRIVATE
     ReCode::RuntimeRpc
@@ -67,7 +70,7 @@ target_compile_features(recode_runtime_rpc_tests PRIVATE cxx_std_23)
 target_compile_definitions(recode_runtime_rpc_tests PRIVATE
     RECODE_RUNTIME_RPC_FIXTURE_PATH="${CMAKE_CURRENT_BINARY_DIR}/fixtures/test_analyzers_integration_core.exe"
     RECODE_RUNTIME_RPC_SNAPSHOT_FIXTURE_PATH="${CMAKE_CURRENT_BINARY_DIR}/fixtures/test_analyzers_integration.exe"
-    RECODE_RUNTIME_RPC_TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+    RECODE_RUNTIME_RPC_SNAPSHOT_GOLDEN_DIR="${CMAKE_SOURCE_DIR}/services/test_snapshots/tests/integration/snapshots"
     RECODE_RUNTIME_RPC_SNAPSHOT_TEST_OUTPUT_DIR="${CMAKE_BINARY_DIR}/test-reports/snapshots/rpc"
     RECODE_RUNTIME_RPC_BACKEND_PATH="$<TARGET_FILE:recode-backend>"
     RECODE_RUNTIME_RPC_CXX_COMPILER="${CMAKE_CXX_COMPILER}"
