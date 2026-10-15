@@ -65,6 +65,18 @@ struct GlobalDfgTraversalReportObservation final {
     recode::core::contracts::GlobalDfgSliceResult forward;
 };
 
+/// Couples one selected value-bit range to both operation-transparent traversal directions.
+struct GlobalDfgValueFlowReportObservation final {
+    /// Human-readable scenario and selected value range shown above the paired diagrams.
+    std::string label;
+    /// Function-owned value and bit intervals selected for both queries.
+    recode::core::contracts::GlobalDfgValueFlowOrigin origin;
+    /// Origins reached by following value dependencies backward through transformations.
+    recode::core::contracts::GlobalDfgValueFlowResult backward;
+    /// Consumers reached by following value dependencies forward through transformations.
+    recode::core::contracts::GlobalDfgValueFlowResult forward;
+};
+
 /// Escapes Markdown table syntax while keeping each row on one physical line.
 /// @param value Arbitrary fixture text to place in a Markdown table cell.
 /// @return Escaped one-line cell text.
@@ -84,8 +96,9 @@ struct GlobalDfgTraversalReportObservation final {
 
 /// Escapes labels and line breaks for Mermaid flowchart text.
 /// @param value Readable graph label that may contain punctuation from Low P-code.
-/// @return Mermaid-safe label with explicit HTML line breaks and encoded shape delimiters.
-[[nodiscard]] std::string mermaid_label(std::string_view value) {
+/// @param escape_square_brackets True for unquoted link labels, where brackets can be consumed as Mermaid syntax.
+/// @return Mermaid-safe label with explicit HTML line breaks and encoded flowchart delimiters.
+[[nodiscard]] std::string mermaid_label(std::string_view value, bool escape_square_brackets = false) {
     std::string result;
     result.reserve(value.size());
     for (const char character : value) {
@@ -99,6 +112,12 @@ struct GlobalDfgTraversalReportObservation final {
             result += "&gt;";
         else if (character == '|')
             result += "&#124;";
+        // Square brackets are safe in quoted node labels but ambiguous inside unquoted edge labels.
+        // Escape them only for links so bit intervals remain visible as [begin,end) after Mermaid rendering.
+        else if (character == '[' && escape_square_brackets)
+            result += "&#91;";
+        else if (character == ']' && escape_square_brackets)
+            result += "&#93;";
         // The flowchart lexer tokenizes parentheses as node-shape delimiters even inside an unquoted edge label.
         // Numeric entities preserve the visible guard syntax while ensuring those characters reach the renderer as text.
         else if (character == '(')
@@ -115,7 +134,8 @@ struct GlobalDfgTraversalReportObservation final {
 
 /// Finds malformed or parser-ambiguous flowchart edge-label lines in generated Mermaid fences.
 /// @param report Complete Markdown report whose Mermaid diagrams must keep link-label delimiters parseable.
-/// @return One-based source line number for the first edge label with a missing delimiter or raw parenthesis; otherwise no value.
+/// @return One-based source line number for the first edge label with a missing delimiter or raw shape delimiter;
+///         otherwise no value.
 [[nodiscard]] std::optional<std::size_t> first_unsafe_mermaid_link_label_line(std::string_view report) {
     bool inside_mermaid = false;
     std::size_t line_number = 0U;
@@ -144,8 +164,8 @@ struct GlobalDfgTraversalReportObservation final {
                 if (label_end == std::string_view::npos)
                     return line_number;
                 const auto label = line.substr(label_start, label_end - label_start);
-                // Raw parentheses are shape tokens in Mermaid link labels rather than literal display characters.
-                if (label.find_first_of("()") != std::string_view::npos)
+                // Raw parentheses and brackets overlap Mermaid's shape grammar instead of remaining display text.
+                if (label.find_first_of("()[]") != std::string_view::npos)
                     return line_number;
             }
         }
@@ -697,7 +717,10 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
     const auto& register_names = record.register_names;
     output << "## Function " << function.name << "\n\n";
     output << "Entry: " << address_text(function.key.entry) << "; local graph revision: " << graph.graph_version
-           << "; incomplete CFG: " << (graph.cfg_incomplete ? "yes" : "no") << ".\n\n";
+           << "; incomplete CFG: " << (graph.cfg_incomplete ? "yes" : "no");
+    if (record.input.memory_big_endian)
+        output << "; data byte order: " << (*record.input.memory_big_endian ? "big endian" : "little endian");
+    output << ".\n\n";
     output << "### C source sketch (fixture explanation)\n\n";
     output << "This commented C sketch explains the fixture's intended behavior; the graph is built only from the "
               "Low P-code shown below.\n\n";
@@ -1222,7 +1245,7 @@ void write_traversal_diagram(std::ostringstream& output, std::string_view headin
         const auto mermaid_edge = edge.certainty == recode::core::contracts::GlobalDfgProofState::must
                                       ? " -->|"
                                       : " -.->|";
-        output << traversal_node_id(source, functions) << mermaid_edge << mermaid_label(label) << "| "
+        output << traversal_node_id(source, functions) << mermaid_edge << mermaid_label(label, true) << "| "
                << traversal_node_id(destination, functions) << "\n";
     }
     const auto origin_id = traversal_node_id(
@@ -1235,6 +1258,239 @@ void write_traversal_diagram(std::ostringstream& output, std::string_view headin
         const auto note_id = origin_id + (forward ? "_FORWARD_NOTE" : "_BACKWARD_NOTE");
         output << note_id << "{{\"Unresolved remainder: " << mermaid_label(result.incomplete_reason)
                << "\"}}\n" << origin_id << " -.->|incomplete frontier| " << note_id << "\n";
+    }
+    output << std::string(3, static_cast<char>(96)) << "\n\n";
+}
+
+/// Names value-flow transformations without confusing influence with copied content.
+/// @param semantics Typed relation retained by the service.
+/// @return Concise semantic label safe for a rendered route.
+[[nodiscard]] std::string_view value_flow_semantics_text(
+    recode::core::contracts::GlobalDfgValueFlowSemantics semantics) {
+    using recode::core::contracts::GlobalDfgValueFlowSemantics;
+    switch (semantics) {
+    case GlobalDfgValueFlowSemantics::exact_identity:
+        return "exact identity";
+    case GlobalDfgValueFlowSemantics::extraction_or_composition:
+        return "extract/compose";
+    case GlobalDfgValueFlowSemantics::inversion:
+        return "bit inversion";
+    case GlobalDfgValueFlowSemantics::sign_replication:
+        return "sign-bit replication";
+    case GlobalDfgValueFlowSemantics::constant_fill:
+        return "constant fill";
+    case GlobalDfgValueFlowSemantics::computed_dependency:
+        return "computed dependency (bits are not equal)";
+    case GlobalDfgValueFlowSemantics::unresolved_dependency:
+        return "unresolved dependency";
+    }
+    return "unknown dependency";
+}
+
+/// Formats an ordered set of least-significant-bit intervals for edge and node labels.
+/// @param ranges Bit ranges returned by the value-flow query.
+/// @return Stable half-open interval text such as `[32,64)` or `none`.
+[[nodiscard]] std::string value_flow_ranges_text(
+    std::span<const recode::core::contracts::GlobalDfgBitRange> ranges) {
+    if (ranges.empty())
+        return "none";
+    std::string text;
+    for (const auto& range : ranges) {
+        if (!text.empty())
+            text += ", ";
+        text += "[" + std::to_string(range.begin_bit) + "," + std::to_string(range.end_bit) + ")";
+    }
+    return text;
+}
+
+/// Names a value-flow role so clients can distinguish payload from addressing and selection dependencies.
+/// @param role Typed role attached to a service transition.
+/// @return Stable English label used in the Mermaid edge legend.
+[[nodiscard]] std::string_view value_flow_role_text(
+    recode::core::contracts::GlobalDfgValueFlowRole role) {
+    using recode::core::contracts::GlobalDfgValueFlowRole;
+    switch (role) {
+    case GlobalDfgValueFlowRole::payload:
+        return "payload";
+    case GlobalDfgValueFlowRole::address:
+        return "address";
+    case GlobalDfgValueFlowRole::selector:
+        return "selector";
+    case GlobalDfgValueFlowRole::control:
+        return "control";
+    case GlobalDfgValueFlowRole::unknown:
+        return "unknown";
+    }
+    return "unknown";
+}
+
+/// Renders operation-hidden value-flow transitions with explicit endpoint bit ranges and transform witnesses.
+/// @param output Destination report stream.
+/// @param heading Direction name and result returned by the service.
+/// @param result Range transitions reached by one service query.
+/// @param origin Selected value and bit intervals used for highlighting.
+/// @param functions Graph snapshots used to name local values and operations.
+/// @param flow_index Stable diagram prefix within the report.
+/// @param forward True when arrows follow source-to-consumer order; false when they follow dependencies upstream.
+/// @return No value; writes a graph-only Mermaid diagram and a bounded completeness summary.
+void write_value_flow_diagram(std::ostringstream& output, std::string_view heading,
+                              const recode::core::contracts::GlobalDfgValueFlowResult& result,
+                              const recode::core::contracts::GlobalDfgValueFlowOrigin& origin,
+                              std::span<const GlobalDfgReportFunction> functions,
+                              std::size_t flow_index, bool forward) {
+    using recode::core::contracts::GlobalDfgNodeRef;
+    output << "#### " << heading << "\n\n";
+    output << "Completeness: **" << (result.incomplete ? "partial" : "complete") << "**; reason: `"
+           << markdown_cell(result.incomplete_reason.empty() ? "none" : result.incomplete_reason)
+           << "`; visited states: **" << result.visited_states << "**; transitions: **"
+           << result.transitions.size()
+           << "**. Arrows follow the requested traversal direction. Edge labels keep canonical source-to-destination "
+              "bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are "
+              "computed, conservative, may, or unresolved relations.\n\n";
+    output << std::string(3, static_cast<char>(96)) << "mermaid\ngraph LR\n";
+    std::map<std::string, std::pair<std::string, std::string>> nodes;
+    struct RenderedEdge final {
+        std::string source;
+        std::string destination;
+        std::string label;
+        bool exact{};
+    };
+    std::vector<RenderedEdge> edges;
+    const GlobalDfgNodeRef origin_reference{origin.function, origin.graph_version.value_or(0U), origin.value, false};
+    std::vector<std::string> origin_ids;
+    bool origin_endpoint_seen = false;
+    /// Registers a graph value plus its selected range as one visual endpoint.
+    /// @param reference Persistent node whose storage/value label is rendered.
+    /// @param ranges Bit selection associated with this endpoint.
+    /// @return Stable Mermaid ID for the reference/range pair.
+    const auto node_id = [&](const GlobalDfgNodeRef& reference,
+                             std::span<const recode::core::contracts::GlobalDfgBitRange> ranges) {
+        const auto key = traversal_node_id(reference, functions) + "/" + value_flow_ranges_text(ranges);
+        const bool same_origin_value = reference.function == origin_reference.function &&
+                                       reference.graph_version == origin_reference.graph_version &&
+                                       reference.id == origin_reference.id && !reference.is_operation;
+        // A transfer may split one wide query origin into several smaller intervals; highlight those intervals
+        // separately so the diagram has connected range-specific starts instead of one disconnected whole-value node.
+        const bool selected_origin_bits = same_origin_value && !ranges.empty() &&
+                                          std::ranges::all_of(ranges, [&](const auto& range) {
+                                              return std::ranges::any_of(origin.ranges, [&](const auto& selected) {
+                                                  return selected.begin_bit <= range.begin_bit &&
+                                                         range.end_bit <= selected.end_bit;
+                                              });
+                                          });
+        std::string id;
+        if (const auto found = nodes.find(key); found != nodes.end()) {
+            id = found->second.first;
+        } else {
+            id = "VF" + std::to_string(flow_index) + "_N" + std::to_string(nodes.size());
+            auto label = traversal_node_label(reference, functions) + "\nselected bits " +
+                         value_flow_ranges_text(ranges);
+            if (selected_origin_bits)
+                label += ranges.size() == origin.ranges.size() &&
+                                 std::ranges::equal(ranges, origin.ranges)
+                             ? "\n[TRAVERSAL ORIGIN]"
+                             : "\n[TRAVERSAL ORIGIN RANGE]";
+            nodes.emplace(key, std::pair{id, std::move(label)});
+        }
+        if (selected_origin_bits) {
+            origin_endpoint_seen = true;
+            if (std::ranges::find(origin_ids, id) == origin_ids.end())
+                origin_ids.push_back(id);
+        }
+        return id;
+    };
+    std::vector<std::string> frontier_ids;
+    for (std::size_t edge_index = 0; edge_index < result.transitions.size(); ++edge_index) {
+        const auto& transition = result.transitions[edge_index];
+        const auto destination_ranges = std::span{transition.destination_ranges};
+        const auto destination_id = node_id(transition.destination, destination_ranges);
+        std::string source_id;
+        if (transition.source) {
+            source_id = node_id(*transition.source, std::span{transition.source_ranges});
+        } else {
+            source_id = "VF" + std::to_string(flow_index) + "_FRONTIER" + std::to_string(edge_index);
+            const auto frontier_label = transition.semantics ==
+                                                recode::core::contracts::GlobalDfgValueFlowSemantics::constant_fill
+                                            ? "Literal/architectural constant source"
+                                            : "External or unresolved source frontier";
+            nodes.emplace("frontier/" + source_id, std::pair{source_id, frontier_label});
+            frontier_ids.push_back(source_id);
+        }
+        std::string label{value_flow_semantics_text(transition.semantics)};
+        label += " / source bits " + value_flow_ranges_text(transition.source_ranges);
+        label += " to destination bits " + value_flow_ranges_text(transition.destination_ranges);
+        if (transition.operation != recode::core::PcodeOpcode::unknown)
+            label += " / " + std::string{recode::core::pcode_opcode_name(transition.operation)};
+        label += " / role " + std::string{value_flow_role_text(transition.role)};
+        if (transition.constant_bit_value)
+            label += std::string{" / fill value "} + (*transition.constant_bit_value ? "1" : "0");
+        if (!transition.detail.empty())
+            label += " / " + transition.detail;
+        if (transition.precision == recode::core::contracts::GlobalDfgValueFlowPrecision::unresolved)
+            label += " / mapping unresolved";
+        else if (transition.precision == recode::core::contracts::GlobalDfgValueFlowPrecision::conservative_support)
+            label += " / conservative support";
+        if (transition.certainty != recode::core::contracts::GlobalDfgProofState::must)
+            label += " / " + std::string{traversal_certainty_text(transition.certainty)};
+        if (!transition.guard.empty() && transition.guard != "true")
+            label += " / guard " + normalize_storage_tokens(transition.guard);
+        if (!transition.call_chain.empty()) {
+            label += " / calls ";
+            for (std::size_t index = 0U; index < transition.call_chain.size(); ++index) {
+                if (index != 0U)
+                    label += " -> ";
+                label += transition.call_chain[index];
+            }
+        }
+        if (!transition.witnesses.empty()) {
+            label += " / witnessed by ";
+            for (std::size_t witness_index = 0U; witness_index < transition.witnesses.size(); ++witness_index) {
+                if (witness_index != 0U)
+                    label += ", ";
+                const auto& witness = transition.witnesses[witness_index];
+                const auto witness_owner = std::ranges::find_if(functions, [&](const auto& function) {
+                    return function.graph && function.graph->function == witness.function &&
+                           function.graph->graph_version == witness.graph_version;
+                });
+                label += witness_owner == functions.end()
+                             ? witness.function.entity.value() + "/" +
+                                   (witness.is_operation ? "O" : "V") + std::to_string(witness.id)
+                             : (witness.is_operation
+                                    ? traversal_node_label(witness, functions)
+                                    : witness_owner->input.function.name + "/V" + std::to_string(witness.id));
+            }
+        }
+        edges.push_back(RenderedEdge{forward ? source_id : destination_id,
+                                     forward ? destination_id : source_id,
+                                     std::move(label),
+                                     transition.precision ==
+                                             recode::core::contracts::GlobalDfgValueFlowPrecision::exact_mapping &&
+                                         transition.certainty == recode::core::contracts::GlobalDfgProofState::must});
+    }
+    // Keep a visible input/output boundary even when no returned edge touches the selected value.
+    if (!origin_endpoint_seen)
+        static_cast<void>(node_id(origin_reference, std::span{origin.ranges}));
+    for (const auto& [key, item] : nodes) {
+        static_cast<void>(key);
+        output << item.first << "([\"" << mermaid_label(item.second) << "\"])\n";
+    }
+    for (const auto& edge : edges)
+        output << edge.source << (edge.exact ? " -->|" : " -.->|") << mermaid_label(edge.label, true) << "| "
+               << edge.destination << "\n";
+    for (const auto& origin_id : origin_ids)
+        output << "class " << origin_id << " valueFlowOrigin;\n";
+    output << "classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;\n"
+              "classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;\n";
+    for (const auto& frontier_id : frontier_ids)
+        output << "class " << frontier_id << " flowFrontier;\n";
+    if (result.incomplete && frontier_ids.empty()) {
+        const auto unresolved_id = "VF" + std::to_string(flow_index) + "_UNRESOLVED";
+        output << unresolved_id << "{{\"Unresolved query remainder: "
+               << mermaid_label(result.incomplete_reason.empty() ? "unspecified frontier" : result.incomplete_reason)
+               << "\"}}\n";
+        for (const auto& origin_id : origin_ids)
+            output << origin_id << " -.->|query-level incomplete frontier| " << unresolved_id << "\n";
+        output << "class " << unresolved_id << " flowFrontier;\n";
     }
     output << std::string(3, static_cast<char>(96)) << "\n\n";
 }
@@ -1306,7 +1562,7 @@ void write_call_graph(const recode::core::contracts::IGlobalDataFlowService& ser
                     }
                     rendered_entries.push_back(target.entry);
                     output << "CALL_F" << caller_index << " -->|"
-                           << mermaid_label(edge_label + " / listed candidate") << "| " << destination << "\n";
+                           << mermaid_label(edge_label + " / listed candidate", true) << "| " << destination << "\n";
                 }
                 for (std::size_t entry_index = 0; entry_index < targets.entries.size(); ++entry_index) {
                     const auto& entry = targets.entries[entry_index];
@@ -1317,14 +1573,14 @@ void write_call_graph(const recode::core::contracts::IGlobalDataFlowService& ser
                     const auto label = "Candidate entry not installed\n" + address_text(entry);
                     output << destination << "[\"" << mermaid_label(label) << "\"]\n";
                     output << "CALL_F" << caller_index << " -->|"
-                           << mermaid_label(edge_label + " / listed address") << "| " << destination << "\n";
+                           << mermaid_label(edge_label + " / listed address", true) << "| " << destination << "\n";
                 }
                 if (targets.residual_unknown) {
                     const auto unknown = "CALL_UNKNOWN_F" + std::to_string(caller_index) + "_C" +
                                          std::to_string(call_index);
                     output << unknown << "{{\"Residual target/effect unknown\"}}\n";
                     output << "CALL_F" << caller_index << " -.->|"
-                           << mermaid_label(edge_label + " / residual unknown") << "| " << unknown << "\n";
+                           << mermaid_label(edge_label + " / residual unknown", true) << "| " << unknown << "\n";
                 }
                 continue;
             }
@@ -1372,7 +1628,7 @@ void write_call_graph(const recode::core::contracts::IGlobalDataFlowService& ser
                 edge_label += call.kind == GlobalDfgCallKind::indirect ? " / indirect" : " / unresolved";
             }
             output << "CALL_F" << caller_index << (target_is_proven ? " -->|" : " -.->|")
-                   << mermaid_label(edge_label) << "| " << target_id << "\n";
+                   << mermaid_label(edge_label, true) << "| " << target_id << "\n";
         }
     }
     output << "classDef reportFunction fill:#e8f3ff,stroke:#247ba0,stroke-width:2px,color:#17212b;\n";
@@ -1439,6 +1695,7 @@ void write_call_graph(const recode::core::contracts::IGlobalDataFlowService& ser
 /// @param context_observations Typed context-query envelopes rendered as rows with revisions and completeness.
 /// @param call_input_observations Typed caller-state resolutions for explicitly demanded callee-entry locations.
 /// @param traversal_observations Both bounded slice results for every selected value origin.
+/// @param value_flow_observations Optional transparent bit-range routes, kept last in each report.
 /// @return Complete Markdown text with raw input, tables, and visual graph diagrams.
 [[nodiscard]] std::string generate_report(
     const recode::core::contracts::IGlobalDataFlowService& service, std::string_view test_name,
@@ -1446,7 +1703,8 @@ void write_call_graph(const recode::core::contracts::IGlobalDataFlowService& ser
     std::span<const GlobalDfgReportFunction> functions, std::span<const std::string> observations,
     std::span<const GlobalDfgContextReportObservation> context_observations,
     std::span<const GlobalDfgCallInputReportObservation> call_input_observations,
-    std::span<const GlobalDfgTraversalReportObservation> traversal_observations) {
+    std::span<const GlobalDfgTraversalReportObservation> traversal_observations,
+    std::span<const GlobalDfgValueFlowReportObservation> value_flow_observations) {
     using recode::core::contracts::GlobalDfgRegisterWriteMode;
     std::ostringstream output;
     output << "# Global DFG Integration Report: " << test_name << "\n\n" << description << "\n\n";
@@ -1656,8 +1914,32 @@ void write_call_graph(const recode::core::contracts::IGlobalDataFlowService& ser
     }
     if (traversal_observations.empty())
         output << "No eligible data value was available for traversal.\n\n";
+    if (!value_flow_observations.empty()) {
+        output << "### Transparent bit-range value flow\n\n";
+        output << "The service keeps every P-code operation in the canonical graph, then returns these compact routes "
+                  "with operation witnesses, guards, and dependency roles. Bit ranges are half-open and numbered from "
+                  "bit zero at the least significant end, so `[3,10)` selects bits 3 through 9. Edge labels keep "
+                  "canonical source-to-destination ranges even when backward arrows run toward the source. Constant "
+                  "fill edges state whether the selected destination bits are zero or one. When an operation splits "
+                  "the selected interval, each connected origin subrange is highlighted separately. `computed dependency` "
+                  "means the bits can influence a result; it never means that the source and destination bits are "
+                  "equal.\n\n";
+        for (std::size_t index = 0; index < value_flow_observations.size(); ++index) {
+            const auto& flow = value_flow_observations[index];
+            output << "#### Value-flow selection " << index + 1U << ": " << markdown_cell(flow.label) << "\n\n";
+            write_value_flow_diagram(output, "Backward value-flow traversal", flow.backward, flow.origin,
+                                     functions, index, false);
+            write_value_flow_diagram(output, "Forward value-flow traversal", flow.forward, flow.origin,
+                                     functions, index, true);
+        }
+    }
     return output.str();
 }
+
+/// Selects a stable report subdirectory from an integration-case identity.
+/// @param test_name Existing deterministic report stem.
+/// @return Stable semantic category shared by ordinary and class-recovery report writers.
+export [[nodiscard]] std::string_view report_category_for_name(std::string_view test_name) noexcept;
 
 /// Generates, saves, and complete-text-compares a multi-function Global DFG report.
 /// @param service Installed project-local service used to execute both bounded traversal directions.
@@ -1670,6 +1952,7 @@ void write_call_graph(const recode::core::contracts::IGlobalDataFlowService& ser
 /// @param call_input_observations Typed caller-state resolutions rendered as storage-to-source rows.
 /// @param traversal_origins Optional data values selected by the owning fixture; automatic selection is used when empty.
 /// @param trim_terminal_blank_line True to remove one extra terminal Markdown blank line for a new standalone golden.
+/// @param value_flow_origins Explicit value/range selections rendered as operation-transparent route diagrams.
 /// @return No value; GoogleTest records write, read, or full-text comparison failures.
 export void verify_function_report(const recode::core::contracts::IGlobalDataFlowService& service,
                                    std::string test_name, std::string description,
@@ -1678,7 +1961,8 @@ export void verify_function_report(const recode::core::contracts::IGlobalDataFlo
                                    std::vector<GlobalDfgContextReportObservation> context_observations = {},
                                    std::vector<GlobalDfgCallInputReportObservation> call_input_observations = {},
                                    std::vector<recode::core::contracts::GlobalDfgSliceOrigin> traversal_origins = {},
-                                   bool trim_terminal_blank_line = false) {
+                                   bool trim_terminal_blank_line = false,
+                                   std::vector<recode::core::contracts::GlobalDfgValueFlowOrigin> value_flow_origins = {}) {
     ASSERT_FALSE(test_name.empty());
     ASSERT_FALSE(functions.empty());
     ASSERT_TRUE(std::ranges::all_of(functions, [](const auto& function) {
@@ -1749,14 +2033,85 @@ export void verify_function_report(const recode::core::contracts::IGlobalDataFlo
         }
         traversal_observations.push_back(std::move(observation));
     }
+    std::vector<GlobalDfgValueFlowReportObservation> value_flow_observations;
+    value_flow_observations.reserve(value_flow_origins.size());
+    for (auto origin : value_flow_origins) {
+        const auto owner = std::ranges::find_if(functions, [&](const auto& candidate) {
+            return candidate.graph && candidate.graph->function == origin.function &&
+                   (!origin.graph_version || candidate.graph->graph_version == *origin.graph_version);
+        });
+        ASSERT_NE(owner, functions.end()) << "A value-flow origin must refer to a graph rendered in this report.";
+        const auto value = std::ranges::find(owner->graph->values, origin.value,
+                                             &recode::core::contracts::GlobalDfgValue::id);
+        ASSERT_NE(value, owner->graph->values.end());
+        ASSERT_TRUE(value->storage) << "Range-aware report origins require a fixed-width value.";
+        origin.graph_version = owner->graph->graph_version;
+        const auto origin_width_bits = static_cast<std::uint64_t>(value->storage->size) * 8U;
+        ASSERT_LE(origin_width_bits, std::numeric_limits<std::uint32_t>::max())
+            << "A report origin must fit the public 32-bit half-open range coordinates.";
+        if (origin.ranges.empty())
+            origin.ranges.push_back({0U, static_cast<std::uint32_t>(origin_width_bits)});
+        std::ranges::sort(origin.ranges, [](const auto& left, const auto& right) {
+            return left.begin_bit < right.begin_bit ||
+                   (left.begin_bit == right.begin_bit && left.end_bit < right.end_bit);
+        });
+        std::vector<recode::core::contracts::GlobalDfgBitRange> normalized_origin_ranges;
+        for (const auto& range : origin.ranges) {
+            ASSERT_TRUE(range.begin_bit < range.end_bit && range.end_bit <= origin_width_bits)
+                << "Report-selected bit ranges must be nonempty and stay inside the origin value width.";
+            if (!normalized_origin_ranges.empty() && range.begin_bit <= normalized_origin_ranges.back().end_bit)
+                normalized_origin_ranges.back().end_bit = std::max(normalized_origin_ranges.back().end_bit,
+                                                                   range.end_bit);
+            else
+                normalized_origin_ranges.push_back(range);
+        }
+        origin.ranges = std::move(normalized_origin_ranges);
+        GlobalDfgValueFlowReportObservation observation;
+        observation.origin = origin;
+        observation.label = owner->input.function.name + " / V" + std::to_string(value->id) + " / " +
+                            storage_text(*value->storage, owner->register_names) + " / selected bits " +
+                            value_flow_ranges_text(origin.ranges);
+        observation.backward = service.backward_value_flow(origin);
+        observation.forward = service.forward_value_flow(origin);
+        // The range contract is reviewed at its semantic boundary so computed support cannot be mistaken for copying.
+        const auto verify_result = [&](const auto& result) {
+            const auto origin_ref = recode::core::contracts::GlobalDfgNodeRef{
+                owner->graph->function, owner->graph->graph_version, value->id, false};
+            EXPECT_TRUE(std::ranges::find(result.nodes, origin_ref) != result.nodes.end())
+                << "A range traversal must retain its selected value origin.";
+            for (const auto& transition : result.transitions) {
+                if (transition.semantics ==
+                        recode::core::contracts::GlobalDfgValueFlowSemantics::computed_dependency)
+                    EXPECT_NE(transition.precision,
+                              recode::core::contracts::GlobalDfgValueFlowPrecision::exact_mapping)
+                        << "Computed arithmetic must never be represented as an exact bit copy.";
+                const auto bit_count = [](const auto& ranges) {
+                    std::uint64_t total = 0U;
+                    for (const auto& range : ranges)
+                        total += range.end_bit - range.begin_bit;
+                    return total;
+                };
+                if (transition.precision == recode::core::contracts::GlobalDfgValueFlowPrecision::exact_mapping &&
+                    !transition.source_ranges.empty() &&
+                    transition.semantics !=
+                        recode::core::contracts::GlobalDfgValueFlowSemantics::sign_replication)
+                    EXPECT_EQ(bit_count(transition.source_ranges), bit_count(transition.destination_ranges))
+                        << "An exact range map must preserve the number of represented bits.";
+            }
+        };
+        verify_result(observation.backward);
+        verify_result(observation.forward);
+        value_flow_observations.push_back(std::move(observation));
+    }
     auto generated = generate_report(service, test_name, description, functions, observations,
-                                     context_observations, call_input_observations, traversal_observations);
+                                     context_observations, call_input_observations, traversal_observations,
+                                     value_flow_observations);
     if (trim_terminal_blank_line && generated.ends_with("\n\n"))
         generated.pop_back();
-    // Mermaid flowchart lexing treats raw parentheses in link labels as shape tokens, so guard text must stay entity-escaped.
+    // Shape delimiters inside link labels must remain entity-escaped so the Mermaid lexer cannot consume range or guard text.
     const auto unsafe_link_label_line = first_unsafe_mermaid_link_label_line(generated);
     EXPECT_FALSE(unsafe_link_label_line)
-        << "A Mermaid edge label has a missing closing delimiter or raw shape parenthesis on generated report line "
+        << "A Mermaid edge label has a missing closing delimiter or raw shape token on generated report line "
         << (unsafe_link_label_line ? std::to_string(*unsafe_link_label_line) : "none");
     // Read tables are a public test artifact: protect their explanations and the link from provenance back to a
     // concrete Low P-code operand so a report cannot regress to opaque storage IDs without failing its owner test.
@@ -1839,6 +2194,26 @@ export void verify_function_report(const recode::core::contracts::IGlobalDataFlo
         << "The traversal diagrams must follow every function's local report sections.";
     EXPECT_EQ(generated.substr(traversal_begin).find("|---"), std::string::npos)
         << "The traversal section must stay graph-only and must not add a node table.";
+    bool has_computed_value_flow = false;
+    for (const auto& flow : value_flow_observations) {
+        EXPECT_NE(generated.find("Transparent bit-range value flow"), std::string::npos);
+        EXPECT_NE(generated.find("source bits"), std::string::npos);
+        EXPECT_NE(generated.find("destination bits"), std::string::npos);
+        has_computed_value_flow = has_computed_value_flow ||
+            std::ranges::any_of(flow.backward.transitions, [](const auto& transition) {
+                return transition.semantics ==
+                       recode::core::contracts::GlobalDfgValueFlowSemantics::computed_dependency;
+            }) ||
+            std::ranges::any_of(flow.forward.transitions, [](const auto& transition) {
+                return transition.semantics ==
+                       recode::core::contracts::GlobalDfgValueFlowSemantics::computed_dependency;
+            });
+        EXPECT_FALSE(flow.backward.transitions.empty() && flow.forward.transitions.empty())
+            << "At least one direction must expose semantic transitions or a partial frontier.";
+    }
+    if (has_computed_value_flow)
+        EXPECT_NE(generated.find("computed dependency"), std::string::npos)
+            << "Computed routes must be visibly distinguished from exact bit copies.";
     if (!call_input_observations.empty()) {
         EXPECT_NE(generated.find("Interprocedural call input resolution"), std::string::npos);
         EXPECT_NE(generated.find("Callee LOAD"), std::string::npos);
@@ -1917,12 +2292,53 @@ export void verify_function_report(const recode::core::contracts::IGlobalDataFlo
     }
     ASSERT_NE(generated.find("-->|writes "), std::string::npos)
         << "At least one operation result must expose its destination on a DFG edge.";
-    const auto generated_path = std::filesystem::path{RECODE_GLOBAL_DFG_REPORT_PATH} / (test_name + ".md");
-    const auto golden_path = std::filesystem::path{RECODE_GLOBAL_DFG_GOLDEN_REPORT_PATH} / (test_name + ".md");
+    const auto category = std::filesystem::path{report_category_for_name(test_name)};
+    const auto report_name = test_name + ".md";
+    const auto generated_path = std::filesystem::path{RECODE_GLOBAL_DFG_REPORT_PATH} / category / report_name;
+    const auto golden_path = std::filesystem::path{RECODE_GLOBAL_DFG_GOLDEN_REPORT_PATH} / category / report_name;
     // CMake chooses VERIFY or REWRITE centrally so individual tests cannot silently update a baseline.
     static_cast<void>(update_golden);
     const auto comparison = recode::tests::report_snapshots::verify_or_rewrite(generated_path, golden_path, generated);
     EXPECT_TRUE(comparison.success) << comparison.message;
+}
+
+} // namespace recode::services::global_dfg::report
+
+export namespace recode::services::global_dfg::report {
+
+/// Selects a stable report subdirectory from an integration-case identity.
+/// @param test_name Existing deterministic report stem.
+/// @return Category used for both generated copies and checked-in Markdown baselines.
+[[nodiscard]] std::string_view report_category_for_name(std::string_view test_name) noexcept {
+    const auto contains = [test_name](std::string_view fragment) {
+        return test_name.find(fragment) != std::string_view::npos;
+    };
+    if (contains("performance"))
+        return "performance";
+    if (contains("ClassRecovery") || contains("Discriminator") || contains("GuardedVehicle") ||
+        contains("NestedTagContexts") || contains("CommonAllocatorDoesNotEstablishNestedTypeIdentity") ||
+        contains("OverwrittenSelfLinkKeepsDistinctObjectProvenance"))
+        return "class_recovery";
+    if (contains("CallReturn") || contains("AcrossCall"))
+        return "interprocedural";
+    if (contains("Xmm") || contains("SIMD") || contains("Simd"))
+        return "simd";
+    if (contains("Bitwise") || contains("Packed") || contains("BitField") || contains("Bitfield") ||
+        contains("Subpiece") ||
+        contains("BitRange"))
+        return "bitfields";
+    if (contains("Fastcall") || contains("PartialAl") || contains("PartialEax") ||
+        contains("ConditionalRaxWrite") || contains("FifthStackPointer") ||
+        contains("ReusedFifthArgument"))
+        return "abi";
+    if (contains("Pointer") || contains("OutParameter") || contains("Memory") ||
+        contains("UnreachableCalleeExits") || contains("LoopCarriedCallee"))
+        return "memory";
+    if (contains("Transit") || contains("Return") || contains("Sequential") || contains("Recursion") ||
+        contains("Callsite") || contains("CallSite") || contains("IndirectCall") || contains("TailAdjustor") ||
+        contains("ContextSearch") || contains("OneCallsite"))
+        return "interprocedural";
+    return "control_flow";
 }
 
 } // namespace recode::services::global_dfg::report

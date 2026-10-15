@@ -103,6 +103,9 @@ struct GlobalDfgFunctionInput final {
     std::optional<GlobalDfgMachineEffectProfile> effect_profile;
     /// Optional resolved ABI argument/return map; when absent, the service-level default may be applied.
     std::optional<recode::core::AbiCallingConventionProfile> calling_convention_profile;
+    /// Data byte order required to project address-ordered memory fragments onto scalar value-bit ranges.
+    /// Unknown is the safe default because Low P-code alone does not identify the target language's data layout.
+    std::optional<bool> memory_big_endian;
 };
 
 /// Configures optional service-wide defaults while allowing an individual function input to override them.
@@ -381,6 +384,8 @@ struct GlobalDfgMemoryComponent final {
     std::uint32_t source_byte_offset{};
     /// Number of consecutive bytes supplied by this source value.
     std::uint32_t size_bytes{};
+    /// Exact STORE operation that established this fragment when the resolver retained it.
+    std::optional<GlobalDfgNodeRef> source_store;
 
     /// Compares one component by its source and both byte intervals.
     /// @param left First source value and byte mapping.
@@ -469,6 +474,8 @@ struct GlobalDfgLocalGraph final {
     std::optional<GlobalDfgMachineEffectProfile> effect_profile;
     /// Effective resolved ABI argument/return map for this function revision, if configured.
     std::optional<recode::core::AbiCallingConventionProfile> calling_convention_profile;
+    /// Data byte order captured from the provider; absent layout keeps partial byte-to-bit projections unresolved.
+    std::optional<bool> memory_big_endian;
     /// Local path condition for each operation, kept separate from caller contexts.
     std::unordered_map<GlobalDfgId, GlobalDfgGuardResult> operation_guards;
     /// Stable operation-to-block index.
@@ -644,6 +651,136 @@ struct GlobalDfgSliceResult final {
     /// Number of normalized traversal states examined.
     std::size_t visited_states{};
     /// Coherent target-link snapshot used by every cross-function edge in the slice.
+    std::uint64_t target_snapshot_version{};
+};
+
+/// Selects a half-open range of bits in one fixed-width Low P-code value, numbered from its least significant bit.
+struct GlobalDfgBitRange final {
+    /// Inclusive index of the first selected bit, where bit zero is the value's least significant bit.
+    std::uint32_t begin_bit{};
+    /// Exclusive index immediately after the last selected bit.
+    std::uint32_t end_bit{};
+
+    /// Compares normalized bit intervals by both endpoints.
+    /// @param left First half-open interval.
+    /// @param right Second half-open interval.
+    /// @return True only when both intervals select the same bits.
+    friend bool operator==(const GlobalDfgBitRange&, const GlobalDfgBitRange&) = default;
+};
+
+/// Describes how selected source bits contribute to selected destination bits.
+enum class GlobalDfgValueFlowSemantics : std::uint8_t {
+    /// Source and destination bits are identical under the recorded range map.
+    exact_identity,
+    /// Source bits are selected or repositioned without changing their contents.
+    extraction_or_composition,
+    /// Source bits are inverted before reaching the destination.
+    inversion,
+    /// A source sign bit is replicated into one or more destination positions.
+    sign_replication,
+    /// The destination range is supplied by known literal bits or an architectural fill.
+    constant_fill,
+    /// Source bits can affect the result, but the output bits are computed rather than copied.
+    computed_dependency,
+    /// Available facts do not define a sound source-to-destination mapping.
+    unresolved_dependency,
+};
+
+/// Distinguishes exact bit equality from conservative influence and unsupported range models.
+enum class GlobalDfgValueFlowPrecision : std::uint8_t {
+    /// The source and destination intervals are proven to contain equal bits.
+    exact_mapping,
+    /// The intervals soundly bound influence, but do not claim bit equality.
+    conservative_support,
+    /// Layout, alias, opcode, or value facts are insufficient to map the ranges soundly.
+    unresolved,
+};
+
+/// Classifies why a value-flow transition exists so payload movement stays distinct from addressing and selection.
+enum class GlobalDfgValueFlowRole : std::uint8_t {
+    /// Bits are used as data payload or contribute to a computed data result.
+    payload,
+    /// Bits determine a memory or pointer address, not the addressed contents.
+    address,
+    /// Bits choose a shift amount, lane, or other data-selection parameter.
+    selector,
+    /// Bits control whether a CFG route executes.
+    control,
+    /// The modeled operation does not expose a narrower semantic role.
+    unknown,
+};
+
+/// Selects a graph value and an optional set of its bit ranges as a value-flow query origin.
+struct GlobalDfgValueFlowOrigin final {
+    /// Function whose immutable graph owns the starting value.
+    FunctionKey function;
+    /// Persistent local SSA value identity, not a fabricated bit or operation node.
+    GlobalDfgId value{};
+    /// Optional graph revision captured with value; stale explicit references are rejected.
+    std::optional<std::uint64_t> graph_version;
+    /// Selected value-bit ranges; empty selects the complete storage width of the value.
+    std::vector<GlobalDfgBitRange> ranges;
+};
+
+/// Exposes one semantic data transition while retaining the original operation and interprocedural evidence.
+struct GlobalDfgValueFlowTransition final {
+    /// Source SSA value, absent only for an explicit literal or external-memory frontier.
+    std::optional<GlobalDfgNodeRef> source;
+    /// Destination SSA value or terminal memory operation receiving the selected bits or influence.
+    GlobalDfgNodeRef destination;
+    /// Source value ranges in least-significant-bit coordinates; empty for literal/external sources.
+    std::vector<GlobalDfgBitRange> source_ranges;
+    /// Destination value ranges in least-significant-bit coordinates.
+    std::vector<GlobalDfgBitRange> destination_ranges;
+    /// Data transformation represented by the edge, independent of whether the mapping is exact.
+    GlobalDfgValueFlowSemantics semantics{GlobalDfgValueFlowSemantics::unresolved_dependency};
+    /// Precision of the range relationship, kept separate from path certainty.
+    GlobalDfgValueFlowPrecision precision{GlobalDfgValueFlowPrecision::unresolved};
+    /// Repeated value for a constant-fill transition; absent for all other relations.
+    std::optional<bool> constant_bit_value;
+    /// Whether the relation carries payload, address, selector, control, or unknown influence.
+    GlobalDfgValueFlowRole role{GlobalDfgValueFlowRole::unknown};
+    /// Original Low P-code opcode responsible for the transformation, when a local operation exists.
+    PcodeOpcode operation{PcodeOpcode::unknown};
+    /// Input ordinal whose selected bits produced this transition, when applicable.
+    std::optional<std::uint32_t> input_ordinal;
+    /// Guard under which this route is possible.
+    std::string guard{"true"};
+    /// Confidence that the represented route exists under its guard.
+    GlobalDfgProofState certainty{GlobalDfgProofState::unknown};
+    /// Static call-site route retained when the transition crosses function boundaries.
+    std::vector<GlobalDfgCallSiteId> call_chain;
+    /// Canonical Low P-code and effect nodes explaining any hidden intermediate steps.
+    std::vector<GlobalDfgNodeRef> witnesses;
+    /// Stable explanatory label for non-identity transformations or explicit frontiers.
+    std::string detail;
+};
+
+/// Bounds a transparent range-aware traversal and selects optional non-payload dependencies.
+struct GlobalDfgValueFlowPolicy final {
+    /// Shared state, call-depth, alias, and graph-revision limits used by the underlying global slice.
+    GlobalDfgQueryPolicy query;
+    /// Include address-value transitions in addition to payload flow when true.
+    bool include_address_dependencies{};
+    /// Include variable shift/lane selectors in addition to payload flow when true.
+    bool include_selector_dependencies{};
+    /// Include branch predicates in addition to payload flow when true.
+    bool include_control_dependencies{};
+};
+
+/// Returns semantic range transitions reached by one bounded forward or backward value-flow query.
+struct GlobalDfgValueFlowResult final {
+    /// Canonical data nodes reached; intermediate operation nodes are retained only in transition witnesses.
+    std::vector<GlobalDfgNodeRef> nodes;
+    /// Semantic transitions connecting the selected source and destination bit ranges.
+    std::vector<GlobalDfgValueFlowTransition> transitions;
+    /// True when a cycle, state/call budget, alias, memory frontier, or unsupported model limits exploration.
+    bool incomplete{};
+    /// Stable reason describing the first incomplete frontier, empty for a complete traversal.
+    std::string incomplete_reason;
+    /// Number of distinct node/range/guard/call-context states examined.
+    std::size_t visited_states{};
+    /// Coherent target-link snapshot used by all cross-function transitions.
     std::uint64_t target_snapshot_version{};
 };
 
@@ -1025,6 +1162,22 @@ public:
     /// @return Matched-context graph nodes and an explicit truncation marker if limited.
     [[nodiscard]] virtual GlobalDfgSliceResult forward_slice(
         GlobalDfgSliceOrigin origin, GlobalDfgQueryPolicy policy = {}) const = 0;
+
+    /// Traverses semantic value flow toward the origins of one selected value range.
+    /// @param origin Function-owned data value and optional least-significant-bit ranges to explain.
+    /// @param policy State/call limits and optional address, selector, or control dependencies to retain.
+    /// @return Operation-hidden transitions with range mappings, transformation semantics, guards, and witnesses.
+    /// @errors Invalid, stale, or missing origins are reported as an incomplete result with a stable reason.
+    [[nodiscard]] virtual GlobalDfgValueFlowResult backward_value_flow(
+        GlobalDfgValueFlowOrigin origin, GlobalDfgValueFlowPolicy policy = {}) const = 0;
+
+    /// Traverses semantic value flow toward consumers of one selected value range.
+    /// @param origin Function-owned data value and optional least-significant-bit ranges to follow.
+    /// @param policy State/call limits and optional address, selector, or control dependencies to retain.
+    /// @return Operation-hidden transitions with range mappings, transformation semantics, guards, and witnesses.
+    /// @errors Invalid, stale, or missing origins are reported as an incomplete result with a stable reason.
+    [[nodiscard]] virtual GlobalDfgValueFlowResult forward_value_flow(
+        GlobalDfgValueFlowOrigin origin, GlobalDfgValueFlowPolicy policy = {}) const = 0;
 
     /// Finds indexed caller contexts for one memory access without changing its local guard.
     /// @param function Function containing the queried access.

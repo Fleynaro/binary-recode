@@ -7,9 +7,13 @@ fragments, contextual tag filtering, persistence, scale, telemetry, and report o
 - [BOUNDARY_INTEGRATION_TEST_PLAN.md](BOUNDARY_INTEGRATION_TEST_PLAN.md) proposes ten additional realistic boundary
   scenarios, with priorities, distinct coverage gaps, semantic/traversal assertions, and report requirements.
   It distinguishes confirmed test coverage from source-level risk hypotheses and documented precision limits.
-- [SIMD and packed-bit flow plan](../review/2026-10-15_19-40-57_simd-bit-range-flow-plan.md) proposes sparse bit-range
-  transfer semantics and 16 integration scenarios for wide structure copies, narrow reads, packed fields,
-  arithmetic/writeback, and interprocedural traversal. It is a design proposal, not implemented coverage.
+- [SIMD and packed-bit flow plan](../review/2026-10-15_19-40-57_simd-bit-range-flow-plan.md) records the design
+  basis for sparse range transfers and the broader acceptance matrix. The current first implementation slice covers
+  little- and big-endian wide STORE/narrow LOAD projections, an unknown-byte-order barrier, a second XMM lane,
+  unaligned 3-bit/7-bit fields, masks, shifts, addition, SUBPIECE, PIECE, zero extension, and graph-only range
+  traversal, plus a range-preserving argument/return path through one direct call. The remaining proposed
+  multi-call/path-correlation, decoder-shaped contained-unique, overlapping-memory, and recursive-range cases are
+  still follow-up coverage rather than proven support.
 - [CMakeLists.txt](CMakeLists.txt) creates global_dfg_tests, links the service and GoogleTest, and supplies generated
   and checked-in report roots.
 - [global_dfg_tests.cppm](global_dfg_tests.cppm) covers the portable core contract and service/query behaviors.
@@ -55,6 +59,17 @@ fragments, contextual tag filtering, persistence, scale, telemetry, and report o
   cycle and returned value in both directions with explicit bounded frontiers; the fastcall
   case includes both callee entry binding and returned call-effect flow; the diamond and
   loop cases assert that every selected PHI input reaches the backward graph.
+- [global_dfg_bit_range_integration_tests.cppm](global_dfg_bit_range_integration_tests.cppm) is a separate integration
+  module for operation-transparent range traversal. Its SIMD fixtures cover explicit little- and big-endian mapping
+  from a 16-byte XMM STORE to a four-byte lane at offset `+4`, and verify that absent byte-order metadata leaves the
+  partial projection unresolved. The packed-field fixture builds a three-bit field beside an unaligned seven-bit
+  field, extracts and increments the latter, masks it to width, and writes it back; it checks zero-fill semantics,
+  mask pruning, exact shift ranges, computed ADD support, and backward/forward routes. Separate operation fixtures
+  validate SUBPIECE extraction, PIECE composition, INT_ZEXT high-bit zero fill, XOR mask inversion, and exact P-code
+  INT_NEGATE bit inversion. The
+  interprocedural case follows a seven-bit argument through a mask and shift, crosses the RAX return effect, and
+  reaches the caller observation while preserving the external input frontier. All scenarios emit categorized,
+  graph-only range-flow reports and include focused OTel span-attribute assertions.
   The five `GlobalDfgBoundaryIntegration` cases also generate checked-in reports for guarded alternatives at one
   callsite, explicit versus unspecified EAX/RAX effects, pointer-dereference budget exhaustion, fifth stack-pointer
   transit across A/B/C, and a known access retained beside an unresolved indirect target. Each report includes the
@@ -68,7 +83,7 @@ fragments, contextual tag filtering, persistence, scale, telemetry, and report o
   Each fixture asserts resolver behavior and emits CFG/DFG and two-way traversal diagrams.
 - [global_dfg_test_support.cppm](global_dfg_test_support.cppm) centralizes the deterministic complete Microsoft x64
   ABI profile and its exact report aliases so profile-driven fixtures use one shared register map.
-- [class_recovery_integration_tests.cppm](class_recovery_integration_tests.cppm) builds one large, independent Low P-code fixture for the class-recovery analyzer. Its source-model oracle covers two tagged hierarchies, two untagged structures, a shared nested pointee layout, caller-provided discriminator guards, a fifth stack pointer argument, parameter and return relays, bounded implicit recursion, and indexed field access. It verifies recovered offsets, widths, variant ownership, nested pointer relationships, array stride, traversal provenance, completion status, and analyzer telemetry. The test generates and compares both [InterproceduralClassRecoveryGlobalDfg.md](reports/InterproceduralClassRecoveryGlobalDfg.md), rendered by `verify_function_report`, and [InterproceduralClassRecovery.md](reports/InterproceduralClassRecovery.md), which compares every required source-model field against analyzer evidence.
+- [class_recovery_integration_tests.cppm](class_recovery_integration_tests.cppm) builds one large, independent Low P-code fixture for the class-recovery analyzer. Its source-model oracle covers two tagged hierarchies, two untagged structures, a shared nested pointee layout, caller-provided discriminator guards, a fifth stack pointer argument, parameter and return relays, bounded implicit recursion, and indexed field access. It verifies recovered offsets, widths, variant ownership, nested pointer relationships, array stride, traversal provenance, completion status, and analyzer telemetry. The test generates and compares both [InterproceduralClassRecoveryGlobalDfg.md](reports/class_recovery/InterproceduralClassRecoveryGlobalDfg.md), rendered by `verify_function_report`, and [InterproceduralClassRecovery.md](reports/class_recovery/InterproceduralClassRecovery.md), which compares every required source-model field against analyzer evidence.
 - [class_recovery_boundary_integration_tests.cppm](class_recovery_boundary_integration_tests.cppm) adds two analyzer
   boundaries: a self-link overwritten before dereference, and incompatible nested layouts reached through one opaque
   allocator target. Each case checks recovered field paths or widths against an independent source oracle and emits
@@ -89,7 +104,10 @@ fragments, contextual tag filtering, persistence, scale, telemetry, and report o
   residual unknown edge. Local DFG diagrams collapse ordinary operation-output
   storage vertices into direct, destination-labeled edges while retaining explicit PHI and register-composition
   vertices.
-- [reports/](reports/) stores deterministic Markdown goldens; generated copies are written below the build directory.
+- [reports/](reports/) stores deterministic Markdown goldens grouped into `abi/`, `bitfields/`, `class_recovery/`,
+  `control_flow/`, `interprocedural/`, `memory/`, `performance/`, and `simd/`; generated copies use the same category
+  under `build/test-reports/global_dfg/`. Report filenames remain stable, while category selection is centralized in
+  `report_category_for_name` in the generator module.
 - [../../../tests/report_snapshots.cppm](../../../tests/report_snapshots.cppm) supplies the shared VERIFY/REWRITE policy
   used by both ordinary DFG and class-recovery reports. The owning test target links `ReCode::TestReportSnapshots`.
 - Parent build and module registration are in [../CMakeLists.txt](../CMakeLists.txt). Tests use the existing

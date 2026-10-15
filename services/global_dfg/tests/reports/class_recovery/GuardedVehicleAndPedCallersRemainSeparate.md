@@ -557,8 +557,8 @@ graph LR
 F0_V7(("entity_inspect / V7 local entry<br/>entity<br/>[TRAVERSAL ORIGIN]"))
 F2_V4(["handle_ped / V4 local entry<br/>entity"])
 F1_V4(["handle_vehicle / V4 local entry<br/>entity"])
-F0_V7 -.->|call input / may / &#40;&#40;true &amp;&amp; value:v2[u_13018:4] == 0x2:4&#41; &amp;&amp; value:v2[u_13018:4] == 0x2:4&#41;| F2_V4
-F0_V7 -.->|call input / may / &#40;&#40;true &amp;&amp; value:v2[u_12018:4] == 0x1:4&#41; &amp;&amp; value:v2[u_12018:4] == 0x1:4&#41;| F1_V4
+F0_V7 -.->|call input / may / &#40;&#40;true &amp;&amp; value:v2&#91;u_13018:4&#93; == 0x2:4&#41; &amp;&amp; value:v2&#91;u_13018:4&#93; == 0x2:4&#41;| F2_V4
+F0_V7 -.->|call input / may / &#40;&#40;true &amp;&amp; value:v2&#91;u_12018:4&#93; == 0x1:4&#41; &amp;&amp; value:v2&#91;u_12018:4&#93; == 0x1:4&#41;| F1_V4
 class F0_V7 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 F0_V7_BACKWARD_NOTE{{"Unresolved remainder: no_caller_for_implicit_entry"}}

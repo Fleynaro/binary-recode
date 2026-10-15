@@ -1243,10 +1243,10 @@ struct ClassRecoveryPathObservation final {
 /// @param update_golden Legacy per-test switch retained for call-site compatibility; CMake snapshot mode is authoritative.
 /// @return No value; GoogleTest records filesystem or complete-text comparison failures.
 void verify_class_recovery_report(std::string_view name, std::string_view contents, bool update_golden = false) {
-    const auto generated_path = std::filesystem::path{RECODE_GLOBAL_DFG_REPORT_PATH} /
-                                (std::string{name} + ".md");
-    const auto golden_path = std::filesystem::path{RECODE_GLOBAL_DFG_GOLDEN_REPORT_PATH} /
-                             (std::string{name} + ".md");
+    const auto category = std::filesystem::path{report::report_category_for_name(name)};
+    const auto report_name = std::string{name} + ".md";
+    const auto generated_path = std::filesystem::path{RECODE_GLOBAL_DFG_REPORT_PATH} / category / report_name;
+    const auto golden_path = std::filesystem::path{RECODE_GLOBAL_DFG_GOLDEN_REPORT_PATH} / category / report_name;
     // CMake chooses VERIFY or REWRITE centrally so individual tests cannot silently update a baseline.
     static_cast<void>(update_golden);
     const auto comparison = recode::tests::report_snapshots::verify_or_rewrite(generated_path, golden_path, contents);

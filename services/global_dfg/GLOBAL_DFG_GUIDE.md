@@ -195,7 +195,7 @@ coherent list, whether it came from an explicit overlay, whether an unknown rema
 cannot rule out another target or an unknown effect. A residual target preserves an explicit Unknown alternative in
 queries. The address-based integration fixture verifies two candidate functions and their distinct effects in
 [`IndirectCallAddressTargetsTwoFunctionsAndTraversesBoth`](tests/global_dfg_integration_tests.cppm#L3555) and its
-[generated report](tests/reports/IndirectCallAddressTargetsTwoFunctionsAndTraversesBoth.md).
+[generated report](tests/reports/interprocedural/IndirectCallAddressTargetsTwoFunctionsAndTraversesBoth.md).
 
 A terminal indirect branch with no recovered local successors can be classified as a tail transfer, because it
 does not create a normal return continuation. A branch with explicit local jump-table successors remains local CFG
@@ -257,7 +257,7 @@ flowchart LR
 No explicit `COPY RCX, RCX` is required in B to make this transit visible. That entry can remain virtual in B's local
 graph; the call operation is used as the concrete relay in a slice. The three-function register case documents this
 in [`TransitRegisterAcrossThreeFunctions`](tests/global_dfg_integration_tests.cppm#L441) and
-[its report](tests/reports/TransitRegisterAcrossThreeFunctions.md).
+[its report](tests/reports/interprocedural/TransitRegisterAcrossThreeFunctions.md).
 
 If the target set is exhaustive, every candidate graph is installed with an ABI profile, and every profile excludes
 the requested register as an argument, the resolver does **not** bind an unrelated caller value as a formal
@@ -273,7 +273,7 @@ call-output query on A's call to B can resolve the child result through B's exit
 fictional local `COPY RAX, RAX` in B. A traversal can show C's definition, B's call instruction as a concrete relay,
 and A's demanded call-effect/consumer. This is covered by
 [`TransitiveRaxReturnAcrossThreeFunctions`](tests/global_dfg_integration_tests.cppm#L602) and
-[its report](tests/reports/TransitiveRaxReturnAcrossThreeFunctions.md).
+[its report](tests/reports/interprocedural/TransitiveRaxReturnAcrossThreeFunctions.md).
 
 For a volatile location that the ABI does not use for return, the service will not label an arbitrary callee write as
 a returned value when that convention profile is available. A callee-preserved location instead resolves to the
@@ -664,13 +664,13 @@ The tests are executable examples of service use and report their graph/traversa
 
 | Scenario | What it demonstrates | Source and report |
 |---|---|---|
-| Three-function parameter transit | Register input crosses A → B → C without an explicit self-copy in B; slices run in both directions. | [`test`](tests/global_dfg_integration_tests.cppm#L441), [`report`](tests/reports/TransitRegisterAcrossThreeFunctions.md) |
-| Three-function return transit | C defines RAX, B forwards it with only CALL/RETURN, A consumes it; the CALL in B is the visible relay. | [`test`](tests/global_dfg_integration_tests.cppm#L602), [`report`](tests/reports/TransitiveRaxReturnAcrossThreeFunctions.md) |
-| Indirect call fan-out | One CALLIND has externally supplied candidates; both candidate functions get guarded argument/return relations. | [`test`](tests/global_dfg_integration_tests.cppm#L3555), [`report`](tests/reports/IndirectCallAddressTargetsTwoFunctionsAndTraversesBoth.md) |
-| Microsoft x64 arguments | Positional GP/scalar-XMM arguments, fifth/sixth stack arguments, floating second argument, profile exclusions, and XMM0 return. | [`test`](tests/global_dfg_integration_tests.cppm#L1699), [`report`](tests/reports/MicrosoftX64FastcallSixArgumentsWithFloatSecondArgument.md) |
-| XMM lane and 16-byte memory round trip | Load a 16-byte vector, update one four-byte lane, compose remaining bytes, store to another range, and traverse both directions. | [`test`](tests/global_dfg_integration_tests.cppm#L2765), [`report`](tests/reports/XmmSecondFloatLaneMemoryRoundTrip.md) |
-| Structure return through caller stack buffer | Hidden result pointer, callee field stores, returned address in RAX, and caller reads of materialized stack object. | [`test`](tests/global_dfg_boundary_integration_tests.cppm#L539), [`report`](tests/reports/FastcallReturnsPedIntoCallerStackBuffer.md) |
-| Recursive parameter and return | A → B → C → A with a parameter, a return value, a zero-counter base case, and explicit bounded traversal frontiers. | [`test`](tests/global_dfg_integration_tests.cppm#L1338), [`report`](tests/reports/ImplicitRecursionAcrossThreeFunctionsWithParameterAndReturn.md) |
+| Three-function parameter transit | Register input crosses A → B → C without an explicit self-copy in B; slices run in both directions. | [`test`](tests/global_dfg_integration_tests.cppm#L441), [`report`](tests/reports/interprocedural/TransitRegisterAcrossThreeFunctions.md) |
+| Three-function return transit | C defines RAX, B forwards it with only CALL/RETURN, A consumes it; the CALL in B is the visible relay. | [`test`](tests/global_dfg_integration_tests.cppm#L602), [`report`](tests/reports/interprocedural/TransitiveRaxReturnAcrossThreeFunctions.md) |
+| Indirect call fan-out | One CALLIND has externally supplied candidates; both candidate functions get guarded argument/return relations. | [`test`](tests/global_dfg_integration_tests.cppm#L3555), [`report`](tests/reports/interprocedural/IndirectCallAddressTargetsTwoFunctionsAndTraversesBoth.md) |
+| Microsoft x64 arguments | Positional GP/scalar-XMM arguments, fifth/sixth stack arguments, floating second argument, profile exclusions, and XMM0 return. | [`test`](tests/global_dfg_integration_tests.cppm#L1699), [`report`](tests/reports/abi/MicrosoftX64FastcallSixArgumentsWithFloatSecondArgument.md) |
+| XMM lane and 16-byte memory round trip | Load a 16-byte vector, update one four-byte lane, compose remaining bytes, store to another range, and traverse both directions. | [`test`](tests/global_dfg_integration_tests.cppm#L2765), [`report`](tests/reports/simd/XmmSecondFloatLaneMemoryRoundTrip.md) |
+| Structure return through caller stack buffer | Hidden result pointer, callee field stores, returned address in RAX, and caller reads of materialized stack object. | [`test`](tests/global_dfg_boundary_integration_tests.cppm#L539), [`report`](tests/reports/abi/FastcallReturnsPedIntoCallerStackBuffer.md) |
+| Recursive parameter and return | A → B → C → A with a parameter, a return value, a zero-counter base case, and explicit bounded traversal frontiers. | [`test`](tests/global_dfg_integration_tests.cppm#L1338), [`report`](tests/reports/interprocedural/ImplicitRecursionAcrossThreeFunctionsWithParameterAndReturn.md) |
 
 The report generator is [global_dfg_report_generator.cppm](tests/global_dfg_report_generator.cppm). Each ordinary
 integration report contains the per-function Low P-code and DFG/CFG views, a call graph, resolver evidence, and

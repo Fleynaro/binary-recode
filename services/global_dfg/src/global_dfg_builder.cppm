@@ -114,6 +114,7 @@ public:
         graph_.graph_version = input.body_revision;
         graph_.effect_profile = input.effect_profile;
         graph_.calling_convention_profile = input.calling_convention_profile;
+        graph_.memory_big_endian = input.memory_big_endian;
         graph_.cfg_incomplete = !input.cfg_successors_complete;
     }
 

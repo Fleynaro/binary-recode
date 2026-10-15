@@ -377,6 +377,7 @@ using Json = nlohmann::json;
                 {"cfgSuccessorsComplete", input.cfg_successors_complete},
                 {"effectProfile", encode_effect_profile(input.effect_profile)},
                 {"callingConventionProfile", encode_calling_convention_profile(input.calling_convention_profile)},
+                {"memoryBigEndian", input.memory_big_endian ? Json(*input.memory_big_endian) : Json{}},
                 {"explicitSuccessors", std::move(successors)},
                 {"instructions", std::move(instructions)}};
 }
@@ -393,6 +394,11 @@ using Json = nlohmann::json;
     input.effect_profile = decode_effect_profile(value.at("effectProfile"));
     if (value.contains("callingConventionProfile"))
         input.calling_convention_profile = decode_calling_convention_profile(value.at("callingConventionProfile"));
+    if (value.contains("memoryBigEndian") && !value.at("memoryBigEndian").is_null()) {
+        if (!value.at("memoryBigEndian").is_boolean())
+            throw std::invalid_argument("function memory byte order is invalid");
+        input.memory_big_endian = value.at("memoryBigEndian").get<bool>();
+    }
     for (const auto& successor_value : value.at("explicitSuccessors")) {
         const auto predicate = successor_value.at("predicate").get<std::uint8_t>();
         if (predicate > static_cast<std::uint8_t>(recode::core::contracts::GlobalDfgEdgePredicate::unknown))

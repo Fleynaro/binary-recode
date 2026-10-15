@@ -4542,7 +4542,8 @@ TEST(GlobalDfgScale, MillionNodeIndexedQueries) {
             << "The million-node fixture exceeded its one-gibibyte incremental private-memory budget";
 
     // Keep noisy timing data in the build tree so repeated runs never rewrite semantic Markdown goldens.
-    const std::filesystem::path report_directory{RECODE_GLOBAL_DFG_REPORT_PATH};
+    const std::filesystem::path report_directory =
+        std::filesystem::path{RECODE_GLOBAL_DFG_REPORT_PATH} / "performance";
     std::filesystem::create_directories(report_directory);
     const auto report_path = report_directory / "MillionNodeIndexedQueries.performance.md";
     std::ofstream report{report_path, std::ios::binary | std::ios::trunc};

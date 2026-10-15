@@ -93,7 +93,7 @@ flowchart LR
     E -->|"tag value 2"| P
 ```
 
-In the checked-in report, the base carries the fields at `0x0`, `0x8`, and `0x10`; variant `1` carries the eight-byte field at `0x20`; variant `2` carries the four-byte field at `0x24`. The fixture's source names are compared afterward by the oracle table; they are not inputs to the analysis. See [the field layouts and oracle comparison](tests/reports/InterproceduralClassRecovery.md#recovered-field-layouts) and the fixture assertions in [`class_recovery_integration_tests.cppm`](tests/class_recovery_integration_tests.cppm#L1460).
+In the checked-in report, the base carries the fields at `0x0`, `0x8`, and `0x10`; variant `1` carries the eight-byte field at `0x20`; variant `2` carries the four-byte field at `0x24`. The fixture's source names are compared afterward by the oracle table; they are not inputs to the analysis. See [the field layouts and oracle comparison](tests/reports/class_recovery/InterproceduralClassRecovery.md#recovered-field-layouts) and the fixture assertions in [`class_recovery_integration_tests.cppm`](tests/class_recovery_integration_tests.cppm#L1460).
 
 ## Field aggregation
 
@@ -119,7 +119,7 @@ flowchart LR
     X -->|"observed ranges 0x20 and 0x24"| F["generic nested fields"]
 ```
 
-Self pointers receive a separate identity check. If a full pointer-width field store resolves exactly to the candidate root, it can link to the untagged base or to the one tag variant established for that store. Aggregation may rebase reads through a proven self pointer to the current object, but only when the later access has matching variant evidence and there was no conflicting non-self pointer store to that field. The raw evidence rows keep the originally observed pointer path for audit. This prevents an earlier self-link from incorrectly claiming a later overwritten pointer. The boundary fixture [`OverwrittenSelfLinkKeepsDistinctObjectProvenance`](tests/class_recovery_boundary_integration_tests.cppm#L230) verifies that the dereference after overwrite remains a distinct nested object path. The common-allocator boundary verifies that different nested widths stay in separate layouts ([test](tests/class_recovery_boundary_integration_tests.cppm#L454), [report](tests/reports/CommonAllocatorDoesNotEstablishNestedTypeIdentityClassRecovery.md)).
+Self pointers receive a separate identity check. If a full pointer-width field store resolves exactly to the candidate root, it can link to the untagged base or to the one tag variant established for that store. Aggregation may rebase reads through a proven self pointer to the current object, but only when the later access has matching variant evidence and there was no conflicting non-self pointer store to that field. The raw evidence rows keep the originally observed pointer path for audit. This prevents an earlier self-link from incorrectly claiming a later overwritten pointer. The boundary fixture [`OverwrittenSelfLinkKeepsDistinctObjectProvenance`](tests/class_recovery_boundary_integration_tests.cppm#L230) verifies that the dereference after overwrite remains a distinct nested object path. The common-allocator boundary verifies that different nested widths stay in separate layouts ([test](tests/class_recovery_boundary_integration_tests.cppm#L454), [report](tests/reports/class_recovery/CommonAllocatorDoesNotEstablishNestedTypeIdentityClassRecovery.md)).
 
 ## Concrete fixture walkthrough
 
@@ -134,7 +134,7 @@ The large integration fixture builds only portable Low P-code inputs and Global 
 7. The fifth Microsoft x64 argument demonstrates that a pointer may arrive in the callee's incoming stack slot and still be used as a candidate root after the caller's STORE and callee's LOAD are resolved.
 8. Parameter relays, return relays, and a bounded recursive call cycle appear in the companion DFG/traversal report. Those query checks validate Global DFG behavior; class recovery itself scans supplied local graph accesses and uses targeted discriminator and constructor-identity queries rather than performing a general whole-program value traversal for every field.
 
-The class test compares every required source-model range and checks that there are no extra recovered ranges. It writes two distinct views: the ordinary CFG/DFG report through `verify_function_report`, and the class-specific layouts/evidence report through `render_class_recovery_report` ([generation and assertions](tests/class_recovery_integration_tests.cppm#L958), [fixture and report verification](tests/class_recovery_integration_tests.cppm#L2326)). The checked-in [class recovery report](tests/reports/InterproceduralClassRecovery.md) includes the oracle, recovered relationship diagram, layouts, raw accesses, array equations, interprocedural contexts, stack argument binding, traversal paths, and match results. The ordinary graph report is [`InterproceduralClassRecoveryGlobalDfg.md`](tests/reports/InterproceduralClassRecoveryGlobalDfg.md).
+The class test compares every required source-model range and checks that there are no extra recovered ranges. It writes two distinct views: the ordinary CFG/DFG report through `verify_function_report`, and the class-specific layouts/evidence report through `render_class_recovery_report` ([generation and assertions](tests/class_recovery_integration_tests.cppm#L958), [fixture and report verification](tests/class_recovery_integration_tests.cppm#L2326)). The checked-in [class recovery report](tests/reports/class_recovery/InterproceduralClassRecovery.md) includes the oracle, recovered relationship diagram, layouts, raw accesses, array equations, interprocedural contexts, stack argument binding, traversal paths, and match results. The ordinary graph report is [`InterproceduralClassRecoveryGlobalDfg.md`](tests/reports/class_recovery/InterproceduralClassRecoveryGlobalDfg.md).
 
 ## Incompleteness, limits, and observability
 
@@ -157,8 +157,8 @@ The implementation creates `global_dfg.class_recovery.run`, per-candidate, per-f
 
 Use the reports together:
 
-- [`InterproceduralClassRecoveryGlobalDfg.md`](tests/reports/InterproceduralClassRecoveryGlobalDfg.md) shows local graph construction, CFG/DFG and call relationships, selected query traces, and traversal graphs.
-- [`InterproceduralClassRecovery.md`](tests/reports/InterproceduralClassRecovery.md) focuses on generic recovered layouts, machine evidence, discriminator contexts, nested pointer links, and comparison with the independent source-model oracle.
+- [`InterproceduralClassRecoveryGlobalDfg.md`](tests/reports/class_recovery/InterproceduralClassRecoveryGlobalDfg.md) shows local graph construction, CFG/DFG and call relationships, selected query traces, and traversal graphs.
+- [`InterproceduralClassRecovery.md`](tests/reports/class_recovery/InterproceduralClassRecovery.md) focuses on generic recovered layouts, machine evidence, discriminator contexts, nested pointer links, and comparison with the independent source-model oracle.
 - The two class-recovery boundary reports show cases where an intuitive link would be unsound: an overwritten self pointer and one allocator target feeding incompatible nested layouts.
 
 The class-specific report is therefore the best place to inspect *which* byte ranges recovery found and *why* they were grouped. The Global DFG report is the best place to inspect the local and interprocedural graph facts behind those observations.
@@ -172,4 +172,4 @@ The class-specific report is therefore the best place to inspect *which* byte ra
 - [Large class-recovery integration fixture and report renderer](tests/class_recovery_integration_tests.cppm)
 - [Self-pointer overwrite and opaque-allocator boundary tests](tests/class_recovery_boundary_integration_tests.cppm)
 - [Class-recovery design and test overview](tests/README.md)
-- [Current checked-in class-recovery report](tests/reports/InterproceduralClassRecovery.md)
+- [Current checked-in class-recovery report](tests/reports/class_recovery/InterproceduralClassRecovery.md)

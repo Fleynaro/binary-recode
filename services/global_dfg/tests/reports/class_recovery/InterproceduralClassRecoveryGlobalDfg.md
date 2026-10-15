@@ -4687,8 +4687,8 @@ F5_V8 -->|value / def-use / must| F5_O11
 F5_V9 -->|value / def-use / must| F5_O12
 F23_O1 -.->|call input / may| F24_O1
 F5_V29 -.->|call input / may| F23_O1
-F5_V29 -.->|call input / may / &#40;&#40;true &amp;&amp; value:v2[u_12108:4] == 0x2:4&#41; &amp;&amp; value:v2[u_12108:4] == 0x2:4&#41;| F18_V4
-F5_V29 -.->|call input / may / &#40;&#40;true &amp;&amp; value:v2[u_11108:4] == 0x1:4&#41; &amp;&amp; value:v2[u_11108:4] == 0x1:4&#41;| F17_V4
+F5_V29 -.->|call input / may / &#40;&#40;true &amp;&amp; value:v2&#91;u_12108:4&#93; == 0x2:4&#41; &amp;&amp; value:v2&#91;u_12108:4&#93; == 0x2:4&#41;| F18_V4
+F5_V29 -.->|call input / may / &#40;&#40;true &amp;&amp; value:v2&#91;u_11108:4&#93; == 0x1:4&#41; &amp;&amp; value:v2&#91;u_11108:4&#93; == 0x1:4&#41;| F17_V4
 class F5_V9 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 F5_V9_BACKWARD_NOTE{{"Unresolved remainder: no_caller_for_implicit_entry"}}
@@ -4959,18 +4959,18 @@ F13_O1["recursive_A / O1 INT_ADD<br/>ram:0x50000<br/>writes u_50100:8<br/>inputs
 F13_O2["recursive_A / O2 LOAD<br/>ram:0x50001<br/>writes u_50108:4<br/>inputs 0x1:8, u_50100:8"]
 F14_O1["recursive_B / O1 CALL<br/>ram:0x50100<br/>inputs 0x50200:8"]
 F15_O1["recursive_C / O1 CALL<br/>ram:0x50200<br/>inputs 0x50000:8"]
-F13_V8 -.->|call input / may / &#40;&#40;true &amp;&amp; value:v4[u_50010:4] != 0x0:4&#41; &amp;&amp; value:v4[u_50010:4] != 0x0:4&#41;| F16_O1
+F13_V8 -.->|call input / may / &#40;&#40;true &amp;&amp; value:v4&#91;u_50010:4&#93; != 0x0:4&#41; &amp;&amp; value:v4&#91;u_50010:4&#93; != 0x0:4&#41;| F16_O1
 F13_V8 -.->|call input / may| F16_O1
 F13_O2 -->|address / must| F13_V2
 F13_O1 -->|value / def-use / must| F13_V8
-F14_O1 -.->|call input / may / &#40;&#40;true &amp;&amp; value:v4[u_50010:4] != 0x0:4&#41; &amp;&amp; value:v4[u_50010:4] != 0x0:4&#41;| F13_V8
+F14_O1 -.->|call input / may / &#40;&#40;true &amp;&amp; value:v4&#91;u_50010:4&#93; != 0x0:4&#41; &amp;&amp; value:v4&#91;u_50010:4&#93; != 0x0:4&#41;| F13_V8
 F13_O1 -->|value / def-use / must| F13_V9
 F13_O2 -->|value / def-use / must| F13_V10
 F13_V2 -->|value / def-use / must| F13_O1
 F13_V3 -->|value / def-use / must| F13_O2
-F15_O1 -.->|call input / may / &#40;&#40;true &amp;&amp; value:v4[u_50010:4] != 0x0:4&#41; &amp;&amp; value:v4[u_50010:4] != 0x0:4&#41;| F14_O1
+F15_O1 -.->|call input / may / &#40;&#40;true &amp;&amp; value:v4&#91;u_50010:4&#93; != 0x0:4&#41; &amp;&amp; value:v4&#91;u_50010:4&#93; != 0x0:4&#41;| F14_O1
 F15_O1 -.->|call input / may| F14_O1
-F13_V8 -.->|call input / may / &#40;&#40;true &amp;&amp; value:v4[u_50010:4] != 0x0:4&#41; &amp;&amp; value:v4[u_50010:4] != 0x0:4&#41;| F15_O1
+F13_V8 -.->|call input / may / &#40;&#40;true &amp;&amp; value:v4&#91;u_50010:4&#93; != 0x0:4&#41; &amp;&amp; value:v4&#91;u_50010:4&#93; != 0x0:4&#41;| F15_O1
 F13_V8 -.->|call input / may| F15_O1
 class F13_V3 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;

@@ -795,8 +795,8 @@ graph LR
 F0_V15(("nested_entity_access / V15 local entry<br/>entity<br/>[TRAVERSAL ORIGIN]"))
 F2_V7(["nested_ped_handler / V7 local entry<br/>entity"])
 F1_V7(["nested_vehicle_handler / V7 local entry<br/>entity"])
-F0_V15 -.->|call input / may / &#40;&#40;&#40;&#40;true &amp;&amp; value:v2[u_17018:4] == 0x2:4&#41; &amp;&amp; value:v5[u_17028:4] == 0x4:4&#41; &amp;&amp; value:v5[u_17028:4] == 0x4:4&#41; &amp;&amp; value:v2[u_17018:4] == 0x2:4&#41;| F2_V7
-F0_V15 -.->|call input / may / &#40;&#40;&#40;&#40;true &amp;&amp; value:v2[u_16018:4] == 0x1:4&#41; &amp;&amp; value:v5[u_16028:4] == 0x3:4&#41; &amp;&amp; value:v5[u_16028:4] == 0x3:4&#41; &amp;&amp; value:v2[u_16018:4] == 0x1:4&#41;| F1_V7
+F0_V15 -.->|call input / may / &#40;&#40;&#40;&#40;true &amp;&amp; value:v2&#91;u_17018:4&#93; == 0x2:4&#41; &amp;&amp; value:v5&#91;u_17028:4&#93; == 0x4:4&#41; &amp;&amp; value:v5&#91;u_17028:4&#93; == 0x4:4&#41; &amp;&amp; value:v2&#91;u_17018:4&#93; == 0x2:4&#41;| F2_V7
+F0_V15 -.->|call input / may / &#40;&#40;&#40;&#40;true &amp;&amp; value:v2&#91;u_16018:4&#93; == 0x1:4&#41; &amp;&amp; value:v5&#91;u_16028:4&#93; == 0x3:4&#41; &amp;&amp; value:v5&#91;u_16028:4&#93; == 0x3:4&#41; &amp;&amp; value:v2&#91;u_16018:4&#93; == 0x1:4&#41;| F1_V7
 class F0_V15 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 F0_V15_BACKWARD_NOTE{{"Unresolved remainder: no_caller_for_implicit_entry"}}

@@ -9,6 +9,7 @@ target_sources(global_dfg_tests
             global_dfg_report_generator.cppm
             global_dfg_tests.cppm
             global_dfg_integration_tests.cppm
+            global_dfg_bit_range_integration_tests.cppm
             global_dfg_boundary_integration_tests.cppm
             class_recovery_integration_tests.cppm
             class_recovery_boundary_integration_tests.cppm

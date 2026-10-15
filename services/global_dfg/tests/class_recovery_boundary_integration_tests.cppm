@@ -203,10 +203,10 @@ void verify_recovery_boundary_report(std::string_view name, std::string_view sou
         output << "Empty[\"no recovered layout\"]\n";
     output << "```\n";
     const auto report_text = output.str();
-    const auto generated_path = std::filesystem::path{RECODE_GLOBAL_DFG_REPORT_PATH} /
-                                (std::string{name} + ".md");
-    const auto snapshot_path = std::filesystem::path{RECODE_GLOBAL_DFG_GOLDEN_REPORT_PATH} /
-                               (std::string{name} + ".md");
+    const auto category = std::filesystem::path{report::report_category_for_name(name)};
+    const auto report_name = std::string{name} + ".md";
+    const auto generated_path = std::filesystem::path{RECODE_GLOBAL_DFG_REPORT_PATH} / category / report_name;
+    const auto snapshot_path = std::filesystem::path{RECODE_GLOBAL_DFG_GOLDEN_REPORT_PATH} / category / report_name;
     const auto snapshot = recode::tests::report_snapshots::verify_or_rewrite(generated_path, snapshot_path, report_text);
     EXPECT_TRUE(snapshot.success) << snapshot.message;
 }

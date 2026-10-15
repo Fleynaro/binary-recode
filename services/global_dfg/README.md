@@ -16,6 +16,8 @@ source.
 - [CMakeLists.txt](CMakeLists.txt) builds ReCode::GlobalDfg from the C++ module interface files.
 - [src/global_dfg_snapshot_codec.cppm](src/global_dfg_snapshot_codec.cppm) implements the versioned, deterministic
   portable JSON snapshot format used to rebuild graphs without persisting derived node IDs or native pointers.
+- [tests/reports/](tests/reports/) stores reviewed Markdown snapshots in semantic subdirectories such as `simd/`,
+  `bitfields/`, `abi/`, `memory/`, `interprocedural/`, `class_recovery/`, and `control_flow/`.
 - [build.bat](build.bat) selects the root focused global_dfg build mode.
 - [../../core/contracts/global_dfg.cppm](../../core/contracts/global_dfg.cppm) defines portable input, graph,
   resolver, context, evidence, and service-interface values.
@@ -53,6 +55,17 @@ Functions with no profile keep the previous broad boundary behavior. Profiles ar
 revisions and in portable snapshots so resolution and reload do not depend on later process configuration changes.
 Build spans record the effective profile identity, while call-boundary spans and structured debug records identify
 when an input or result was excluded by its convention.
+
+`backward_value_flow` and `forward_value_flow` add an explicit bit-range view over the canonical operation/value graph.
+The queries automatically cross modeled COPY/CAST, SUBPIECE, PIECE, integer extensions, masks, shifts, PHIs, register
+compositions, arithmetic, resolved memory fragments, and matched call argument/return boundaries. Original P-code
+stays in the graph and each compact route retains operation and memory witnesses, source/destination bit intervals,
+guards, call-site paths, and precision. Exact identity and extraction/composition relations mean bit equality;
+`computed_dependency` means influence only and is never rendered as a copy. Equal-width resolver-proven call effects
+preserve selected bits; unsupported opcode behavior, missing byte order, unequal-width call effects, or an unresolved
+memory boundary is returned as explicit unresolved flow and marks the result incomplete. Function inputs may carry
+`memory_big_endian` so an address-ordered fragment can be projected onto scalar bit coordinates; absence stays
+conservative. Query spans record range counts, transitions by precision, and frontier reasons.
 
 Forward and backward slices retain storage, accumulated guards, and matched call frames in their visited-state keys.
 Their result includes typed dependency edges for SSA def-use, PHI inputs, memory contents, call-argument bindings, and
@@ -106,8 +119,9 @@ Machine-dependent timings, state counts, and memory measurements stay in the bui
 
 `save_portable_snapshot` and `load_portable_snapshot` serialize the canonical function inputs and call-target overlays
 as schema-versioned JSON. Loading validates and rebuilds into temporary state, then atomically replaces service
-indexes; malformed input leaves the published service state intact. The codec is a standalone persistence boundary,
-not runtime storage integration.
+indexes; malformed input leaves the published service state intact. The codec preserves optional data byte order so
+the same byte-fragment projection is obtained after reload. The codec is a standalone persistence boundary, not
+runtime storage integration.
 
 ## Current precision limits
 
@@ -121,7 +135,9 @@ This service implements the scoped acceptance gates below; broader binary-liftin
   arithmetic, path-dependent SP values, stack realignment, or dynamic-SP expressions.
 - Memory queries do not implement general points-to/alias analysis, symbolic range disambiguation, or arbitrary
   interprocedural MemorySSA. Exact pointer chasing follows a bounded, acyclic subset of constant `COPY`/integer
-  arithmetic; overlapping byte fragments do not reconstruct an endian-sensitive scalar value.
+  arithmetic. Partial byte-fragment-to-scalar mapping requires an explicit data byte order; unknown order produces a
+  dotted unresolved route. Dynamic selector mappings remain conservative, and unequal-width call-effect ranges
+  without a reviewed ABI bit map remain unresolved rather than exact.
 - Effective input-use and register-preservation summaries have finite worklists and revision-keyed caches. A shared
   SCC domain for value-specific register outputs and MemorySSA is still absent, so recursive value/effect queries
   return explicit Unknown at their depth/cycle boundary. Backward and forward slices pair call frames, but this is not
@@ -142,8 +158,9 @@ service task.
 
 Build and run the focused suite from the repository root with: build.bat global_dfg --test.
 
-The CMake test target is global_dfg_tests; checked-in complete Markdown reports live under tests/reports/. The report
-test helper writes generated copies into the build tree and compares their complete text with the repository baselines.
+The CMake test target is global_dfg_tests; checked-in complete Markdown reports live under semantic subdirectories of
+tests/reports/. The report test helper writes generated copies into matching categorized paths in the build tree and
+compares their complete text with the repository baselines.
 The [class recovery integration](tests/class_recovery_integration_tests.cppm) validates two discriminator
 hierarchies, shared nested-pointer structure, untagged layouts, an indexed array, a Win64 fifth stack pointer,
 transitive parameters and returns, and bounded implicit recursion.

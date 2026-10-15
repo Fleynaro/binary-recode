@@ -13,7 +13,12 @@ The source modules implement a Low P-code-only function graph builder and a read
   for incomplete targets or exhausted budgets. Register-preservation summaries use a descending worklist over the
   reachable call graph, with bounded cache entries keyed by transitive graph and target revisions; recursive cycles
   converge unless a member writes the queried storage. Value-specific output and MemorySSA still use bounded
-  recursive queries. Global slices preserve storage/call/guard context and return typed dependency edges. Nested
+  recursive queries. Global slices preserve storage/call/guard context and return typed dependency edges. Its
+  `backward_value_flow` and `forward_value_flow` queries additionally propagate selected bit intervals through
+  reviewed P-code transfer rules, range-projected memory components, and resolver-proven call argument/return links.
+  They keep arithmetic influence separate from bit equality, preserve P-code/memory/call witnesses, and use the
+  explicit function-input data byte order for partial memory-fragment projections; absent layout facts remain
+  unresolved. Unequal-width call effects stay unresolved without an explicit ABI bit-range rule. Nested
   context queries carry object bindings and supported tag predicates across caller edges without cloning local
   graphs.
 - [class_recovery.cppm](class_recovery.cppm) consumes graph and discriminator queries to recover generic object and
@@ -21,8 +26,8 @@ The source modules implement a Low P-code-only function graph builder and a read
   exact array strides, groups tag-specific ranges into variants, shares nested targets only when pointer paths and
   structural byte ranges agree across candidate families, and emits partial reasons, spans, and structured logs.
 - [global_dfg_snapshot_codec.cppm](global_dfg_snapshot_codec.cppm) owns schema-versioned JSON encoding and decoding
-  for portable source snapshots and call-target overlays; it deliberately serializes canonical Low P-code inputs and
-  rebuilds derived graph IDs on load.
+  for portable source snapshots and call-target overlays; it deliberately serializes canonical Low P-code inputs,
+  optional data byte order, and call targets, then rebuilds derived graph IDs on load.
 - The graph service contract is [../../../core/contracts/global_dfg.cppm](../../../core/contracts/global_dfg.cppm); the
   recovery request/result contract is
   [../../../core/contracts/global_dfg_class_recovery.cppm](../../../core/contracts/global_dfg_class_recovery.cppm).

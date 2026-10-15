@@ -68,6 +68,52 @@ void annotate_query_identity(telemetry::Span& span, const FunctionKey& function)
         span.attribute("recode.global_dfg.operation_id", operation_id.value());
 }
 
+/// Records bounded range-query totals on the public value-flow span.
+/// @param span Active service boundary whose result must be correlated with its trace.
+/// @param result Completed range traversal, including any explicit frontier.
+/// @return No value; records aggregate counts rather than hot-loop events.
+void annotate_value_flow_result(telemetry::Span& span, const GlobalDfgValueFlowResult& result) {
+    std::size_t exact_count{};
+    std::size_t computed_count{};
+    std::size_t unresolved_count{};
+    for (const auto& transition : result.transitions) {
+        exact_count += transition.precision == GlobalDfgValueFlowPrecision::exact_mapping ? 1U : 0U;
+        computed_count += transition.semantics == GlobalDfgValueFlowSemantics::computed_dependency ? 1U : 0U;
+        unresolved_count += transition.precision == GlobalDfgValueFlowPrecision::unresolved ? 1U : 0U;
+    }
+    span.attribute("recode.global_dfg.value_flow.node_count", static_cast<std::int64_t>(result.nodes.size()));
+    span.attribute("recode.global_dfg.value_flow.transition_count",
+                   static_cast<std::int64_t>(result.transitions.size()));
+    span.attribute("recode.global_dfg.value_flow.exact_transition_count",
+                   static_cast<std::int64_t>(exact_count));
+    span.attribute("recode.global_dfg.value_flow.computed_transition_count",
+                   static_cast<std::int64_t>(computed_count));
+    span.attribute("recode.global_dfg.value_flow.unresolved_transition_count",
+                   static_cast<std::int64_t>(unresolved_count));
+    span.attribute("recode.global_dfg.value_flow.visited_states",
+                   static_cast<std::int64_t>(result.visited_states));
+    span.attribute("recode.global_dfg.target_snapshot_version",
+                   static_cast<std::int64_t>(result.target_snapshot_version));
+    span.attribute("recode.global_dfg.incomplete_reason", result.incomplete_reason);
+    span.attribute("recode.global_dfg.incomplete", result.incomplete);
+    span.result(result.incomplete ? "partial" : "ok");
+}
+
+/// Emits one aggregate warning when value-flow must stop at an unsupported or bounded frontier.
+/// @param direction Stable traversal direction used for the bounded log category.
+/// @param result Partial result whose stable reason and cost explain why traversal stopped.
+/// @return No value; records no Low P-code contents or unbounded witness payload.
+void log_value_flow_frontier(std::string_view direction, const GlobalDfgValueFlowResult& result) {
+    telemetry::log(telemetry::Severity::warning, "global_dfg", "Value-flow traversal stopped at a modeled frontier",
+                   std::array{telemetry::Field{"recode.global_dfg.value_flow.direction", std::string{direction}},
+                              telemetry::Field{"recode.global_dfg.value_flow.incomplete_reason",
+                                               result.incomplete_reason},
+                              telemetry::Field{"recode.global_dfg.value_flow.visited_states",
+                                               static_cast<std::int64_t>(result.visited_states)},
+                              telemetry::Field{"recode.global_dfg.value_flow.transition_count",
+                                               static_cast<std::int64_t>(result.transitions.size())}});
+}
+
 /// Produces one exact storage key without merging adjacent or overlapping bit ranges.
 /// @param storage Storage slice selected by a value or memory-state query.
 /// @return Canonical local key used by effect and candidate indexes.
@@ -1571,6 +1617,46 @@ public:
         return result;
     }
 
+    /// Traverses source ranges backward through local P-code semantics and matched interprocedural slice edges.
+    /// @param origin Function-owned SSA value and selected value-bit ranges.
+    /// @param policy State limits and optional address, selector, or control dependencies.
+    /// @return Data-only transitions with operation witnesses and explicit mapping precision.
+    /// @errors Missing, stale, or out-of-width values return an incomplete result with a stable reason.
+    [[nodiscard]] GlobalDfgValueFlowResult backward_value_flow(
+        GlobalDfgValueFlowOrigin origin, GlobalDfgValueFlowPolicy policy = {}) const override {
+        telemetry::Span span{"global_dfg.query.backward_value_flow", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "global_dfg"};
+        annotate_query_identity(span, origin.function);
+        span.attribute("recode.global_dfg.value_flow.range_count",
+                       static_cast<std::int64_t>(origin.ranges.size()));
+        std::shared_lock lock{mutex_};
+        auto result = value_flow_locked(std::move(origin), policy, false);
+        annotate_value_flow_result(span, result);
+        if (result.incomplete)
+            log_value_flow_frontier("backward", result);
+        return result;
+    }
+
+    /// Traverses selected source ranges forward through local P-code semantics and matched interprocedural edges.
+    /// @param origin Function-owned SSA value and selected value-bit ranges.
+    /// @param policy State limits and optional address, selector, or control dependencies.
+    /// @return Data-only transitions with operation witnesses and explicit mapping precision.
+    /// @errors Missing, stale, or out-of-width values return an incomplete result with a stable reason.
+    [[nodiscard]] GlobalDfgValueFlowResult forward_value_flow(
+        GlobalDfgValueFlowOrigin origin, GlobalDfgValueFlowPolicy policy = {}) const override {
+        telemetry::Span span{"global_dfg.query.forward_value_flow", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "global_dfg"};
+        annotate_query_identity(span, origin.function);
+        span.attribute("recode.global_dfg.value_flow.range_count",
+                       static_cast<std::int64_t>(origin.ranges.size()));
+        std::shared_lock lock{mutex_};
+        auto result = value_flow_locked(std::move(origin), policy, true);
+        annotate_value_flow_result(span, result);
+        if (result.incomplete)
+            log_value_flow_frontier("forward", result);
+        return result;
+    }
+
     /// Finds reverse-indexed caller contexts while retaining the callee's local guard.
     /// @param function Function containing the queried access.
     /// @param memory_access Stable local memory access identity.
@@ -2250,6 +2336,15 @@ public:
     }
 
 private:
+    /// Resolves one bit-range query using canonical operations, existing slice context, and bounded value states.
+    /// @param origin Persistent value and optional least-significant-bit selection.
+    /// @param policy Shared query limits and non-payload dependency switches.
+    /// @param forward Selects consumers when true and origins when false.
+    /// @return Semantic transitions with range mappings, guards, and canonical operation witnesses.
+    [[nodiscard]] GlobalDfgValueFlowResult value_flow_locked(GlobalDfgValueFlowOrigin origin,
+                                                             const GlobalDfgValueFlowPolicy& policy,
+                                                             bool forward) const;
+
     /// Replaces one target overlay and refreshes only the reverse edges owned by that transfer.
     /// @param call_site Stable boundary identity that owns the new target set.
     /// @param candidates Function identities supplied by an in-process caller.
@@ -3107,6 +3202,8 @@ private:
             GlobalDfgId value{};
             /// Byte displacement within the STORE address interval.
             std::uint32_t source_offset{};
+            /// Store operation preserving write-site provenance for later value-flow reports.
+            GlobalDfgId store_operation{};
         };
         const auto query_end = query_start + location.storage.size;
         std::vector<std::optional<ByteSource>> byte_sources(location.storage.size);
@@ -3190,7 +3287,7 @@ private:
                 if (byte_sources[destination_offset])
                     continue;
                 byte_sources[destination_offset] = ByteSource{
-                    source->id, static_cast<std::uint32_t>(byte - write_start)};
+                    source->id, static_cast<std::uint32_t>(byte - write_start), operation.id};
             }
         }
         const bool complete_coverage = fully_covered();
@@ -3221,19 +3318,35 @@ private:
             }
             const auto source_value = byte_sources[start_offset]->value;
             const auto source_offset = byte_sources[start_offset]->source_offset;
+            const auto store_operation = byte_sources[start_offset]->store_operation;
             std::size_t end_offset = start_offset + 1U;
             while (end_offset < byte_sources.size() && byte_sources[end_offset] &&
                    byte_sources[end_offset]->value == source_value &&
-                   byte_sources[end_offset]->source_offset == source_offset + end_offset - start_offset)
+                   byte_sources[end_offset]->source_offset == source_offset + end_offset - start_offset &&
+                   byte_sources[end_offset]->store_operation == store_operation)
                 ++end_offset;
             composed.memory_components.push_back(GlobalDfgMemoryComponent{
                 GlobalDfgNodeRef{graph.function, graph.graph_version, source_value, false},
                 static_cast<std::uint32_t>(start_offset), source_offset,
-                static_cast<std::uint32_t>(end_offset - start_offset)});
+                static_cast<std::uint32_t>(end_offset - start_offset),
+                GlobalDfgNodeRef{graph.function, graph.graph_version, store_operation, true}});
             start_offset = end_offset;
         }
-        if (complete_coverage && composed.memory_components.size() < 2U)
-            return probe;
+        if (complete_coverage && composed.memory_components.size() == 1U) {
+            const auto& only = composed.memory_components.front();
+            const auto source_graph = functions_.find(function_key(only.source_value.function));
+            std::uint32_t source_size = 0U;
+            if (source_graph != functions_.end() &&
+                source_graph->second->graph_version == only.source_value.graph_version) {
+                const auto source_value = find_value(*source_graph->second, only.source_value.id);
+                if (source_value != source_graph->second->values.end() && source_value->storage)
+                    source_size = source_value->storage->size;
+            }
+            // Preserve the legacy whole-value fast path; a single proper subrange still needs its byte projection.
+            if (only.destination_byte_offset == 0U && only.source_byte_offset == 0U &&
+                only.size_bytes == location.storage.size && only.size_bytes == source_size)
+                return probe;
+        }
         GlobalDfgResolutionResult result;
         result.visited_states = probe.visited_states;
         GlobalDfgResolutionAlternative alternative;
@@ -3242,6 +3355,8 @@ private:
         alternative.certainty = GlobalDfgProofState::must;
         for (const auto& component : alternative.value.memory_components) {
             alternative.provenance.push_back(component.source_value);
+            if (component.source_store)
+                alternative.provenance.push_back(*component.source_store);
             const auto source = find_value(graph, component.source_value.id);
             if (source != graph.values.end() && source->defining_operation)
                 alternative.provenance.push_back(
@@ -4718,7 +4833,8 @@ private:
                         for (std::uint32_t offset = 0U; offset < component.size_bytes; ++offset) {
                             const auto destination = component.destination_byte_offset + offset;
                             bytes[destination] = GlobalDfgMemoryComponent{
-                                component.source_value, destination, component.source_byte_offset + offset, 1U};
+                                component.source_value, destination, component.source_byte_offset + offset, 1U,
+                                component.source_store};
                         }
                     }
                 } else if (caller_alternative.value.value_id && caller_alternative.value.function &&
@@ -4730,7 +4846,8 @@ private:
                                          *caller_alternative.value.value_id, false},
                         0U, 0U, width};
                     for (std::uint32_t offset = 0U; offset < width; ++offset)
-                        bytes[offset] = GlobalDfgMemoryComponent{caller_source.source_value, offset, offset, 1U};
+                        bytes[offset] = GlobalDfgMemoryComponent{caller_source.source_value, offset, offset, 1U,
+                                                                caller_source.source_store};
                 } else {
                     return std::nullopt;
                 }
@@ -4743,7 +4860,8 @@ private:
                     for (std::uint32_t offset = 0U; offset < component.size_bytes; ++offset) {
                         const auto destination = component.destination_byte_offset + offset;
                         bytes[destination] = GlobalDfgMemoryComponent{
-                            component.source_value, destination, component.source_byte_offset + offset, 1U};
+                            component.source_value, destination, component.source_byte_offset + offset, 1U,
+                            component.source_store};
                     }
                 }
                 if (!std::ranges::all_of(bytes, [](const auto& byte) { return byte.has_value(); }))
@@ -4772,12 +4890,14 @@ private:
                 for (std::uint32_t start = 0U; start < width;) {
                     const auto source = bytes[start]->source_value;
                     const auto source_offset = bytes[start]->source_byte_offset;
+                    const auto source_store = bytes[start]->source_store;
                     std::uint32_t end = start + 1U;
                     while (end < width && bytes[end]->source_value == source &&
-                           bytes[end]->source_byte_offset == source_offset + end - start)
+                           bytes[end]->source_byte_offset == source_offset + end - start &&
+                           bytes[end]->source_store == source_store)
                         ++end;
                     composed.value.memory_components.push_back(
-                        GlobalDfgMemoryComponent{source, start, source_offset, end - start});
+                        GlobalDfgMemoryComponent{source, start, source_offset, end - start, source_store});
                     start = end;
                 }
                 return composed;
@@ -7276,6 +7396,1679 @@ private:
     /// Monotonic coherent target snapshot revision used in query cache keys and result contracts.
     std::uint64_t target_snapshot_version_{};
 };
+
+} // namespace recode::services::global_dfg::detail
+
+namespace recode::services::global_dfg::detail {
+
+/// Computes transparent value-flow paths while preserving the original graph as the sole operation inventory.
+/// @param origin Persistent SSA value and optional selected bit intervals.
+/// @param policy Shared budgets and switches for address, selector, and control dependencies.
+/// @param forward True to follow consumers; false to follow value origins.
+/// @return Range-labelled transitions, bounded traversal states, and any inherited slice frontier.
+GlobalDfgValueFlowResult GlobalDataFlowService::value_flow_locked(GlobalDfgValueFlowOrigin origin,
+                                                                  const GlobalDfgValueFlowPolicy& policy,
+                                                                  bool forward) const {
+    struct Mapping final {
+        /// Source interval in the canonical input-to-output direction; empty for a generated constant.
+        GlobalDfgBitRange source;
+        /// Destination interval in the canonical input-to-output direction.
+        GlobalDfgBitRange destination;
+        /// Semantic transform applied to these intervals.
+        GlobalDfgValueFlowSemantics semantics{GlobalDfgValueFlowSemantics::unresolved_dependency};
+        /// Soundness of the interval relation, independent from path certainty.
+        GlobalDfgValueFlowPrecision precision{GlobalDfgValueFlowPrecision::unresolved};
+        /// Human-readable explanation retained for report edges.
+        std::string detail;
+        /// Constant bit repeated throughout destination when semantics is constant_fill.
+        std::optional<bool> constant_bit_value;
+    };
+    struct KnownBits final {
+        std::uint32_t width{};
+        std::uint64_t zero{};
+        std::uint64_t one{};
+    };
+    struct State final {
+        GlobalDfgNodeRef value;
+        std::vector<GlobalDfgBitRange> ranges;
+        std::string guard{"true"};
+        GlobalDfgProofState certainty{GlobalDfgProofState::must};
+        std::vector<GlobalDfgCallSiteId> call_chain;
+    };
+
+    GlobalDfgValueFlowResult result;
+    result.target_snapshot_version = target_snapshot_version_;
+    const auto root = functions_.find(function_key(origin.function));
+    if (root == functions_.end()) {
+        result.incomplete = true;
+        result.incomplete_reason = "missing_function_graph";
+        return result;
+    }
+    if ((origin.graph_version && *origin.graph_version != root->second->graph_version) ||
+        (policy.query.expected_graph_version && *policy.query.expected_graph_version != root->second->graph_version)) {
+        result.incomplete = true;
+        result.incomplete_reason = "stale_graph_reference";
+        return result;
+    }
+    if (policy.query.expected_target_snapshot_version &&
+        *policy.query.expected_target_snapshot_version != result.target_snapshot_version) {
+        result.incomplete = true;
+        result.incomplete_reason = "stale_target_snapshot";
+        return result;
+    }
+    const auto root_value = find_value(*root->second, origin.value);
+    if (root_value == root->second->values.end()) {
+        result.incomplete = true;
+        result.incomplete_reason = "missing_value";
+        return result;
+    }
+    const auto checked_width = [](const std::optional<StorageLocation>& storage) -> std::optional<std::uint32_t> {
+        if (!storage || storage->size == 0U ||
+            static_cast<std::uint64_t>(storage->size) * 8U > std::numeric_limits<std::uint32_t>::max())
+            return std::nullopt;
+        return static_cast<std::uint32_t>(storage->size * 8U);
+    };
+    const auto root_width = checked_width(root_value->storage);
+    if (!root_width) {
+        result.incomplete = true;
+        result.incomplete_reason = "value_has_no_supported_bit_width";
+        return result;
+    }
+    if (origin.ranges.empty())
+        origin.ranges.push_back(GlobalDfgBitRange{0U, *root_width});
+    std::ranges::sort(origin.ranges, [](const auto& left, const auto& right) {
+        return left.begin_bit < right.begin_bit ||
+               (left.begin_bit == right.begin_bit && left.end_bit < right.end_bit);
+    });
+    std::vector<GlobalDfgBitRange> initial_ranges;
+    for (const auto& range : origin.ranges) {
+        if (range.begin_bit >= range.end_bit || range.end_bit > *root_width) {
+            result.incomplete = true;
+            result.incomplete_reason = "invalid_bit_range";
+            return result;
+        }
+        if (!initial_ranges.empty() && range.begin_bit <= initial_ranges.back().end_bit)
+            initial_ranges.back().end_bit = std::max(initial_ranges.back().end_bit, range.end_bit);
+        else
+            initial_ranges.push_back(range);
+    }
+
+    // The existing dependency slice supplies matched call frames, CFG guards, and conservative boundary reasons.
+    const auto raw_slice = slice_locked(
+        GlobalDfgSliceOrigin{origin.function, origin.value, false, root->second->graph_version}, policy.query, forward);
+    // Slice completeness is coarser than the selected bit ranges. Defer a callerless-entry warning until the
+    // range-aware worklist actually reaches that input; masked-out parameters must not make an unrelated route partial.
+    result.incomplete = raw_slice.incomplete && raw_slice.incomplete_reason != "no_caller_for_implicit_entry";
+    if (result.incomplete)
+        result.incomplete_reason = raw_slice.incomplete_reason;
+    result.target_snapshot_version = raw_slice.target_snapshot_version;
+
+    /// Evaluates constant/known bits only through transformations whose bit behavior is locally explicit.
+    /// @param graph Immutable owner of the recursively inspected SSA values and operations.
+    /// @param value_id Value whose known-zero/known-one facts are requested.
+    /// @param active Recursion guard for malformed cycles and loop-carried PHIs.
+    /// @return Exact known masks for values at most 64 bits wide; unsupported portions stay unknown.
+    std::function<KnownBits(const GlobalDfgLocalGraph&, GlobalDfgId, std::set<GlobalDfgId>&)> known_bits;
+    std::map<std::string, KnownBits> known_bits_cache;
+    known_bits = [&](const GlobalDfgLocalGraph& graph, GlobalDfgId value_id,
+                     std::set<GlobalDfgId>& active) -> KnownBits {
+        const auto cache_key = function_key(graph.function) + "/" + std::to_string(graph.graph_version) + "/" +
+                               std::to_string(value_id);
+        if (const auto cached = known_bits_cache.find(cache_key); cached != known_bits_cache.end())
+            return cached->second;
+        const auto value = find_value(graph, value_id);
+        const auto width = value == graph.values.end() ? std::nullopt : checked_width(value->storage);
+        if (!width || *width > 64U) {
+            known_bits_cache.emplace(cache_key, KnownBits{});
+            return {};
+        }
+        if (!active.insert(value_id).second)
+            return {};
+        const auto mask = *width == 64U ? std::numeric_limits<std::uint64_t>::max()
+                                        : ((std::uint64_t{1U} << *width) - 1U);
+        KnownBits facts{*width, 0U, 0U};
+        if (value->kind == GlobalDfgValueKind::constant && value->constant_value) {
+            facts.one = *value->constant_value & mask;
+            facts.zero = (~*value->constant_value) & mask;
+        } else if (value->kind == GlobalDfgValueKind::operation_output && value->defining_operation) {
+            const auto operation = find_operation(graph, *value->defining_operation);
+            if (operation != graph.operations.end() && !operation->inputs.empty()) {
+                const auto input_facts = [&](std::size_t ordinal) {
+                    return ordinal < operation->inputs.size()
+                               ? known_bits(graph, operation->inputs[ordinal], active)
+                               : KnownBits{};
+                };
+                if (operation->low_pcode.opcode == PcodeOpcode::copy ||
+                    operation->low_pcode.opcode == PcodeOpcode::cast) {
+                    facts = input_facts(0U);
+                    facts.width = *width;
+                    facts.zero &= mask;
+                    facts.one &= mask;
+                } else if (operation->low_pcode.opcode == PcodeOpcode::int_negate) {
+                    // INT_NEGATE is bitwise NOT in P-code; carrying exact facts here lets later masks prune bits
+                    // without confusing it with arithmetic INT_2COMP.
+                    const auto input = input_facts(0U);
+                    facts.zero = input.one & mask;
+                    facts.one = input.zero & mask;
+                } else if (operation->low_pcode.opcode == PcodeOpcode::int_zext &&
+                           !operation->low_pcode.inputs.empty()) {
+                    const auto input = input_facts(0U);
+                    const auto input_width = checked_width(
+                        std::optional<StorageLocation>{operation->low_pcode.inputs.front()});
+                    if (input_width) {
+                        const auto input_mask = *input_width >= 64U
+                                                    ? std::numeric_limits<std::uint64_t>::max()
+                                                    : ((std::uint64_t{1U} << *input_width) - 1U);
+                        facts.zero = (input.zero | (mask & ~input_mask)) & mask;
+                    }
+                    facts.one = input.one & mask;
+                } else if (operation->low_pcode.opcode == PcodeOpcode::int_and ||
+                           operation->low_pcode.opcode == PcodeOpcode::int_or ||
+                           operation->low_pcode.opcode == PcodeOpcode::int_xor) {
+                    const auto left = input_facts(0U);
+                    const auto right = input_facts(1U);
+                    if (left.width == *width && right.width == *width) {
+                        if (operation->low_pcode.opcode == PcodeOpcode::int_and) {
+                            facts.zero = (left.zero | right.zero) & mask;
+                            facts.one = left.one & right.one;
+                        } else if (operation->low_pcode.opcode == PcodeOpcode::int_or) {
+                            facts.zero = left.zero & right.zero;
+                            facts.one = (left.one | right.one) & mask;
+                        } else {
+                            facts.zero = ((left.zero & right.zero) | (left.one & right.one)) & mask;
+                            facts.one = ((left.one & right.zero) | (left.zero & right.one)) & mask;
+                        }
+                    }
+                } else if ((operation->low_pcode.opcode == PcodeOpcode::int_left ||
+                            operation->low_pcode.opcode == PcodeOpcode::int_right) &&
+                           operation->inputs.size() >= 2U) {
+                    const auto input = input_facts(0U);
+                    const auto shift_value = find_value(graph, operation->inputs[1]);
+                    if (shift_value != graph.values.end() && shift_value->constant_value && input.width != 0U) {
+                        const auto amount = *shift_value->constant_value;
+                        if (amount >= input.width) {
+                            facts.zero = mask;
+                        } else {
+                            const auto shift = static_cast<unsigned>(amount);
+                            if (operation->low_pcode.opcode == PcodeOpcode::int_left) {
+                                const auto low_fill = shift == 0U ? 0U : ((std::uint64_t{1U} << shift) - 1U);
+                                facts.zero = ((input.zero << shift) | low_fill) & mask;
+                                facts.one = (input.one << shift) & mask;
+                            } else {
+                                const auto top_fill = shift == 0U
+                                                          ? 0U
+                                                          : (mask & ~((std::uint64_t{1U} << (*width - shift)) - 1U));
+                                facts.zero = (input.zero >> shift) | top_fill;
+                                facts.one = input.one >> shift;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        active.erase(value_id);
+        known_bits_cache.emplace(cache_key, facts);
+        return facts;
+    };
+
+    /// Returns whether one selected interval contains an individual bit coordinate.
+    /// @param ranges Normalized intervals for a value.
+    /// @param bit Candidate bit index.
+    /// @return True when the bit is selected.
+    const auto selected_bit = [](const std::vector<GlobalDfgBitRange>& ranges, std::uint32_t bit) {
+        return std::ranges::any_of(ranges, [bit](const auto& range) {
+            return range.begin_bit <= bit && bit < range.end_bit;
+        });
+    };
+    /// Clips one exact linear mapping to selected source bits or selected destination bits.
+    /// @param selected Current ranges interpreted according to is_forward.
+    /// @param source_start First bit in the full source mapping.
+    /// @param destination_start First bit in the full destination mapping.
+    /// @param length Mapping width before clipping.
+    /// @param semantics Content transform carried by the mapping.
+    /// @param detail Human-readable explanation of the operation semantics.
+    /// @param is_forward True maps selected input bits to outputs; false maps output bits back to inputs.
+    /// @return Clipped intervals in source-to-destination orientation.
+    const auto linear_mappings = [](const std::vector<GlobalDfgBitRange>& selected,
+                                    std::uint32_t source_start, std::uint32_t destination_start,
+                                    std::uint32_t length, GlobalDfgValueFlowSemantics semantics,
+                                    std::string detail, bool is_forward) {
+        std::vector<Mapping> output;
+        const auto selected_start = is_forward ? source_start : destination_start;
+        const auto mapped_end = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+            static_cast<std::uint64_t>(selected_start) + length,
+            std::numeric_limits<std::uint32_t>::max()));
+        for (const auto& range : selected) {
+            const auto begin = std::max(range.begin_bit, selected_start);
+            const auto end = std::min(range.end_bit, mapped_end);
+            if (begin >= end)
+                continue;
+            const auto delta = begin - selected_start;
+            const auto target_start = (is_forward ? destination_start : source_start) + delta;
+            const GlobalDfgBitRange target{target_start, target_start + (end - begin)};
+            const bool exact = semantics == GlobalDfgValueFlowSemantics::exact_identity ||
+                               semantics == GlobalDfgValueFlowSemantics::extraction_or_composition ||
+                               semantics == GlobalDfgValueFlowSemantics::inversion;
+            output.push_back(Mapping{is_forward ? GlobalDfgBitRange{begin, end} : target,
+                                     is_forward ? target : GlobalDfgBitRange{begin, end}, semantics,
+                                     exact ? GlobalDfgValueFlowPrecision::exact_mapping
+                                           : GlobalDfgValueFlowPrecision::conservative_support,
+                                     detail});
+        }
+        return output;
+    };
+    /// Assigns non-payload P-code operands their explicit query role.
+    /// @param opcode Operation owning the operand.
+    /// @param ordinal Zero-based Low P-code input position.
+    /// @return Address, selector, control, or ordinary payload role for this operand.
+    const auto operation_role = [](PcodeOpcode opcode, std::size_t ordinal) {
+        if ((opcode == PcodeOpcode::load || opcode == PcodeOpcode::store) && ordinal == 1U)
+            return GlobalDfgValueFlowRole::address;
+        if (opcode == PcodeOpcode::cbranch || opcode == PcodeOpcode::branch_ind)
+            return GlobalDfgValueFlowRole::control;
+        if ((opcode == PcodeOpcode::int_left || opcode == PcodeOpcode::int_right ||
+             opcode == PcodeOpcode::int_sright || opcode == PcodeOpcode::subpiece) && ordinal == 1U)
+            return GlobalDfgValueFlowRole::selector;
+        return GlobalDfgValueFlowRole::payload;
+    };
+
+    /// Maps one operation operand to or from its result using conservative, opcode-specific range rules.
+    /// @param graph Immutable owner of operation operands and constants.
+    /// @param operation Low P-code operation whose transfer is being followed.
+    /// @param ordinal Operand position whose influence is queried.
+    /// @param selected Input ranges in forward mode or result ranges in backward mode.
+    /// @param is_forward Select image versus preimage of the same semantic rule.
+    /// @return Zero or more clipped semantic mappings; unsupported operations are explicitly unresolved.
+    const auto map_operation = [&](const GlobalDfgLocalGraph& graph, const GlobalDfgOperation& operation,
+                                   std::size_t ordinal, const std::vector<GlobalDfgBitRange>& selected,
+                                   bool is_forward) {
+        std::vector<Mapping> mappings;
+        if (ordinal >= operation.inputs.size() || ordinal >= operation.low_pcode.inputs.size())
+            return mappings;
+        const auto output_width = checked_width(operation.low_pcode.output);
+        const auto input_width = checked_width(std::optional<StorageLocation>{operation.low_pcode.inputs[ordinal]});
+        if (!output_width || !input_width)
+            return mappings;
+        const auto opcode = operation.low_pcode.opcode;
+        const auto role = operation_role(opcode, ordinal);
+        if ((role == GlobalDfgValueFlowRole::address && !policy.include_address_dependencies) ||
+            (role == GlobalDfgValueFlowRole::selector && !policy.include_selector_dependencies) ||
+            (role == GlobalDfgValueFlowRole::control && !policy.include_control_dependencies))
+            return mappings;
+
+        if (opcode == PcodeOpcode::copy || opcode == PcodeOpcode::cast) {
+            return linear_mappings(selected, 0U, 0U, std::min(*input_width, *output_width),
+                                   opcode == PcodeOpcode::copy ? GlobalDfgValueFlowSemantics::exact_identity
+                                                              : GlobalDfgValueFlowSemantics::extraction_or_composition,
+                                   std::string{recode::core::pcode_opcode_name(opcode)}, is_forward);
+        }
+        if (opcode == PcodeOpcode::subpiece && ordinal == 0U && operation.low_pcode.inputs.size() > 1U &&
+            operation.low_pcode.inputs[1].space.name() == "const") {
+            const auto offset = operation.low_pcode.inputs[1].offset;
+            if (offset <= std::numeric_limits<std::uint32_t>::max() / 8U) {
+                const auto start = static_cast<std::uint32_t>(offset * 8U);
+                if (start < *input_width)
+                    return linear_mappings(selected, start, 0U,
+                                           std::min(*output_width, *input_width - start),
+                                           GlobalDfgValueFlowSemantics::extraction_or_composition,
+                                           "SUBPIECE selects byte offset 0x" + std::format("{:x}", offset),
+                                           is_forward);
+            }
+            return mappings;
+        }
+        if (opcode == PcodeOpcode::subpiece && ordinal == 1U) {
+            for (const auto& range : selected)
+                mappings.push_back(Mapping{is_forward ? GlobalDfgBitRange{range.begin_bit,
+                                                                          std::min(range.end_bit, *input_width)}
+                                                       : GlobalDfgBitRange{0U, *input_width},
+                                           is_forward ? GlobalDfgBitRange{0U, *output_width} : range,
+                                           GlobalDfgValueFlowSemantics::computed_dependency,
+                                           GlobalDfgValueFlowPrecision::conservative_support,
+                                           "SUBPIECE byte selector chooses the extracted source range"});
+            return mappings;
+        }
+        if (opcode == PcodeOpcode::piece && operation.low_pcode.inputs.size() > 1U) {
+            const auto low_width = static_cast<std::uint32_t>(operation.low_pcode.inputs[1].size * 8U);
+            if (ordinal == 1U)
+                return linear_mappings(selected, 0U, 0U, std::min(*input_width, low_width),
+                                       GlobalDfgValueFlowSemantics::extraction_or_composition,
+                                       "PIECE places the low operand", is_forward);
+            if (ordinal == 0U)
+                return linear_mappings(selected, 0U, low_width,
+                                       std::min(*input_width, *output_width - std::min(*output_width, low_width)),
+                                       GlobalDfgValueFlowSemantics::extraction_or_composition,
+                                       "PIECE places the high operand", is_forward);
+            return mappings;
+        }
+        if ((opcode == PcodeOpcode::int_zext || opcode == PcodeOpcode::int_sext) && ordinal == 0U) {
+            mappings = linear_mappings(selected, 0U, 0U, std::min(*input_width, *output_width),
+                                       GlobalDfgValueFlowSemantics::exact_identity,
+                                       std::string{recode::core::pcode_opcode_name(opcode)} + " preserves low bits",
+                                       is_forward);
+            if (*output_width <= *input_width)
+                return mappings;
+            if (opcode == PcodeOpcode::int_zext) {
+                if (!is_forward) {
+                    for (const auto& range : selected) {
+                        const auto begin = std::max(range.begin_bit, *input_width);
+                        if (begin < range.end_bit)
+                            mappings.push_back(Mapping{{0U, 0U}, {begin, range.end_bit},
+                                                       GlobalDfgValueFlowSemantics::constant_fill,
+                                                       GlobalDfgValueFlowPrecision::exact_mapping,
+                                                       "INT_ZEXT fills selected high bits with zero", false});
+                    }
+                }
+            } else if (is_forward) {
+                if (selected_bit(selected, *input_width - 1U))
+                    mappings.push_back(Mapping{{*input_width - 1U, *input_width},
+                                               {*input_width, *output_width},
+                                               GlobalDfgValueFlowSemantics::sign_replication,
+                                               GlobalDfgValueFlowPrecision::conservative_support,
+                                               "INT_SEXT replicates the source sign bit"});
+            } else {
+                for (const auto& range : selected) {
+                    const auto begin = std::max(range.begin_bit, *input_width);
+                    if (begin < range.end_bit)
+                        mappings.push_back(Mapping{{*input_width - 1U, *input_width}, {begin, range.end_bit},
+                                                   GlobalDfgValueFlowSemantics::sign_replication,
+                                                   GlobalDfgValueFlowPrecision::conservative_support,
+                                                   "INT_SEXT high bits depend on the source sign bit"});
+                }
+            }
+            return mappings;
+        }
+        if (opcode == PcodeOpcode::int_and || opcode == PcodeOpcode::int_or || opcode == PcodeOpcode::int_xor) {
+            if (*input_width > 4096U || *output_width > 4096U || operation.inputs.size() < 2U)
+                return mappings;
+            if (!is_forward && ordinal == 0U && operation.output) {
+                // Backward queries need an explicit source-free edge for output bits proven constant by the bitwise
+                // operation. Emitting it once per operation keeps masks visible without making a masked-out data
+                // operand appear to contribute those bits.
+                std::set<GlobalDfgId> output_active;
+                const auto output_facts = known_bits(graph, *operation.output, output_active);
+                const auto output_fact_width = std::min(output_facts.width, 64U);
+                std::optional<Mapping> constant_run;
+                const auto flush_constant_run = [&]() {
+                    if (constant_run) {
+                        mappings.push_back(std::move(*constant_run));
+                        constant_run.reset();
+                    }
+                };
+                for (std::uint32_t bit = 0U; bit < output_fact_width; ++bit) {
+                    if (!selected_bit(selected, bit)) {
+                        flush_constant_run();
+                        continue;
+                    }
+                    const auto bit_mask = std::uint64_t{1U} << bit;
+                    const bool known_zero = (output_facts.zero & bit_mask) != 0U;
+                    const bool known_one = (output_facts.one & bit_mask) != 0U;
+                    if (!known_zero && !known_one) {
+                        flush_constant_run();
+                        continue;
+                    }
+                    const bool fill_value = known_one;
+                    if (constant_run && constant_run->constant_bit_value == fill_value &&
+                        constant_run->destination.end_bit == bit) {
+                        ++constant_run->destination.end_bit;
+                    } else {
+                        flush_constant_run();
+                        constant_run = Mapping{{0U, 0U}, {bit, bit + 1U},
+                                               GlobalDfgValueFlowSemantics::constant_fill,
+                                               GlobalDfgValueFlowPrecision::exact_mapping,
+                                               std::string{recode::core::pcode_opcode_name(opcode)} +
+                                                   (fill_value ? " produces a known one bit"
+                                                               : " produces a known zero bit"),
+                                               fill_value};
+                    }
+                }
+                flush_constant_run();
+            }
+            const auto other_ordinal = ordinal == 0U ? 1U : 0U;
+            std::set<GlobalDfgId> active;
+            const auto other = known_bits(graph, operation.inputs[other_ordinal], active);
+            std::set<GlobalDfgId> current_active;
+            const auto current_facts = known_bits(graph, operation.inputs[ordinal], current_active);
+            const auto width = std::min(*input_width, *output_width);
+            std::optional<Mapping> run;
+            for (std::uint32_t bit = 0U; bit < width; ++bit) {
+                if (!selected_bit(selected, bit)) {
+                    if (run) {
+                        mappings.push_back(std::move(*run));
+                        run.reset();
+                    }
+                    continue;
+                }
+                // Known-bit facts cover only the low 64 bits; wide lanes stay conservative without undefined shifts.
+                const auto bit_mask = bit < 64U ? (std::uint64_t{1U} << bit) : 0U;
+                const bool current_known = bit_mask != 0U &&
+                                           ((current_facts.zero | current_facts.one) & bit_mask) != 0U;
+                if (current_known) {
+                    if (run) {
+                        mappings.push_back(std::move(*run));
+                        run.reset();
+                    }
+                    continue;
+                }
+                const bool other_zero = (other.zero & bit_mask) != 0U;
+                const bool other_one = (other.one & bit_mask) != 0U;
+                bool no_dependency{};
+                auto semantics = GlobalDfgValueFlowSemantics::computed_dependency;
+                auto precision = GlobalDfgValueFlowPrecision::conservative_support;
+                if (opcode == PcodeOpcode::int_and) {
+                    no_dependency = other_zero;
+                    if (other_one) {
+                        semantics = GlobalDfgValueFlowSemantics::exact_identity;
+                        precision = GlobalDfgValueFlowPrecision::exact_mapping;
+                    }
+                } else if (opcode == PcodeOpcode::int_or) {
+                    no_dependency = other_one;
+                    if (other_zero) {
+                        semantics = GlobalDfgValueFlowSemantics::exact_identity;
+                        precision = GlobalDfgValueFlowPrecision::exact_mapping;
+                    }
+                } else if (other_zero || other_one) {
+                    semantics = other_one ? GlobalDfgValueFlowSemantics::inversion
+                                          : GlobalDfgValueFlowSemantics::exact_identity;
+                    precision = GlobalDfgValueFlowPrecision::exact_mapping;
+                }
+                if (no_dependency) {
+                    if (run) {
+                        mappings.push_back(std::move(*run));
+                        run.reset();
+                    }
+                    continue;
+                }
+                if (run && run->semantics == semantics && run->precision == precision &&
+                    run->source.end_bit == bit && run->destination.end_bit == bit) {
+                    ++run->source.end_bit;
+                    ++run->destination.end_bit;
+                } else {
+                    if (run)
+                        mappings.push_back(std::move(*run));
+                    run = Mapping{{bit, bit + 1U}, {bit, bit + 1U}, semantics, precision,
+                                  std::string{recode::core::pcode_opcode_name(opcode)} +
+                                      (semantics == GlobalDfgValueFlowSemantics::computed_dependency
+                                           ? " same-bit computed support"
+                                           : " constant-bit mapping")};
+                }
+            }
+            if (run)
+                mappings.push_back(std::move(*run));
+            return mappings;
+        }
+        if (opcode == PcodeOpcode::int_left || opcode == PcodeOpcode::int_right ||
+            opcode == PcodeOpcode::int_sright) {
+            if (ordinal == 1U) {
+                if (policy.include_selector_dependencies && !selected.empty()) {
+                    for (const auto& range : selected) {
+                        const auto source = is_forward ? range : GlobalDfgBitRange{0U, *input_width};
+                        const auto destination = is_forward ? GlobalDfgBitRange{0U, *output_width} : range;
+                        mappings.push_back(Mapping{source, destination,
+                                                   GlobalDfgValueFlowSemantics::computed_dependency,
+                                                   GlobalDfgValueFlowPrecision::conservative_support,
+                                                   "shift count selects the output bit positions"});
+                    }
+                }
+                return mappings;
+            }
+            const auto shift_value = operation.inputs.size() > 1U
+                                         ? find_value(graph, operation.inputs[1]) : graph.values.end();
+            if (shift_value == graph.values.end() || !shift_value->constant_value) {
+                for (const auto& range : selected)
+                    mappings.push_back(Mapping{is_forward ? range : GlobalDfgBitRange{0U, *input_width},
+                                               is_forward ? GlobalDfgBitRange{0U, *output_width} : range,
+                                               GlobalDfgValueFlowSemantics::computed_dependency,
+                                               GlobalDfgValueFlowPrecision::conservative_support,
+                                               "dynamic shift conservatively selects value-bit positions"});
+                return mappings;
+            }
+            const auto amount = *shift_value->constant_value;
+            if (opcode == PcodeOpcode::int_left) {
+                const auto shift = static_cast<std::uint32_t>(std::min<std::uint64_t>(amount, *output_width));
+                if (is_forward) {
+                    const auto source_limit = shift < *output_width ? *output_width - shift : 0U;
+                    mappings = linear_mappings(selected, 0U, shift, std::min(*input_width, source_limit),
+                                               GlobalDfgValueFlowSemantics::extraction_or_composition,
+                                               "INT_LEFT moves bits toward more significant positions", true);
+                    return mappings;
+                }
+                std::vector<GlobalDfgBitRange> translated;
+                for (const auto& range : selected) {
+                    if (range.end_bit > shift)
+                        translated.push_back(GlobalDfgBitRange{range.begin_bit > shift ? range.begin_bit - shift : 0U,
+                                                               range.end_bit - shift});
+                    const auto fill_end = std::min(range.end_bit, shift);
+                    if (range.begin_bit < fill_end)
+                        mappings.push_back(Mapping{{0U, 0U}, {range.begin_bit, fill_end},
+                                                   GlobalDfgValueFlowSemantics::constant_fill,
+                                                   GlobalDfgValueFlowPrecision::exact_mapping,
+                                                   "INT_LEFT fills vacated low bits with zero", false});
+                }
+                auto inputs = linear_mappings(translated, 0U, shift,
+                                              shift < *output_width ? std::min(*input_width, *output_width - shift) : 0U,
+                                              GlobalDfgValueFlowSemantics::extraction_or_composition, "INT_LEFT preimage",
+                                              true);
+                mappings.insert(mappings.end(), std::make_move_iterator(inputs.begin()),
+                                std::make_move_iterator(inputs.end()));
+                return mappings;
+            }
+            const auto shift = static_cast<std::uint32_t>(std::min<std::uint64_t>(amount, *input_width));
+            const auto data_width = amount < *input_width
+                                        ? std::min(*output_width, *input_width - shift) : 0U;
+            if (data_width != 0U)
+                mappings = linear_mappings(selected, shift, 0U, data_width,
+                                           GlobalDfgValueFlowSemantics::extraction_or_composition,
+                                           opcode == PcodeOpcode::int_sright
+                                               ? "INT_SRIGHT shifts data bits toward less significant positions"
+                                               : "INT_RIGHT selects the source bit positions",
+                                           is_forward);
+            if (opcode == PcodeOpcode::int_right) {
+                if (!is_forward) {
+                    for (const auto& range : selected) {
+                        const auto begin = std::max(range.begin_bit, data_width);
+                        const auto end = std::min(range.end_bit, *output_width);
+                        if (begin < end)
+                            mappings.push_back(Mapping{{0U, 0U}, {begin, end},
+                                                       GlobalDfgValueFlowSemantics::constant_fill,
+                                                       GlobalDfgValueFlowPrecision::exact_mapping,
+                                                       "INT_RIGHT fills vacated high bits with zero", false});
+                    }
+                }
+            } else {
+                const auto replicated_begin = std::min(data_width, *output_width);
+                if (is_forward) {
+                    if (selected_bit(selected, *input_width - 1U) && replicated_begin < *output_width)
+                        mappings.push_back(Mapping{{*input_width - 1U, *input_width},
+                                                   {replicated_begin, *output_width},
+                                                   GlobalDfgValueFlowSemantics::sign_replication,
+                                                   GlobalDfgValueFlowPrecision::conservative_support,
+                                                   "INT_SRIGHT replicates the source sign bit into vacated high bits"});
+                } else {
+                    for (const auto& range : selected) {
+                        const auto begin = std::max(range.begin_bit, replicated_begin);
+                        const auto end = std::min(range.end_bit, *output_width);
+                        if (begin < end)
+                            mappings.push_back(Mapping{{*input_width - 1U, *input_width}, {begin, end},
+                                                       GlobalDfgValueFlowSemantics::sign_replication,
+                                                       GlobalDfgValueFlowPrecision::conservative_support,
+                                                       "INT_SRIGHT high bits depend on the source sign bit"});
+                    }
+                }
+            }
+            return mappings;
+        }
+        if (opcode == PcodeOpcode::int_negate && ordinal == 0U) {
+            if (*input_width == *output_width)
+                return linear_mappings(selected, 0U, 0U, *input_width,
+                                       GlobalDfgValueFlowSemantics::inversion,
+                                       "INT_NEGATE inverts each selected bit", is_forward);
+            for (const auto& range : selected)
+                mappings.push_back(Mapping{is_forward ? range : GlobalDfgBitRange{0U, *input_width},
+                                           is_forward ? GlobalDfgBitRange{0U, *output_width} : range,
+                                           GlobalDfgValueFlowSemantics::unresolved_dependency,
+                                           GlobalDfgValueFlowPrecision::unresolved,
+                                           "INT_NEGATE requires equal input and output widths for exact inversion"});
+            return mappings;
+        }
+        if (opcode == PcodeOpcode::int_add || opcode == PcodeOpcode::int_sub ||
+            opcode == PcodeOpcode::int_two_comp) {
+            for (const auto& range : selected) {
+                if (is_forward) {
+                    const auto begin = std::min(range.begin_bit, *output_width);
+                    if (begin < *output_width)
+                        mappings.push_back(Mapping{range, {begin, *output_width},
+                                                   GlobalDfgValueFlowSemantics::computed_dependency,
+                                                   GlobalDfgValueFlowPrecision::conservative_support,
+                                                   std::string{recode::core::pcode_opcode_name(opcode)} +
+                                                       " carry/borrow support; destination bits are computed"});
+                } else if (range.end_bit != 0U) {
+                    mappings.push_back(Mapping{{0U, std::min(range.end_bit, *input_width)}, range,
+                                               GlobalDfgValueFlowSemantics::computed_dependency,
+                                               GlobalDfgValueFlowPrecision::conservative_support,
+                                               std::string{recode::core::pcode_opcode_name(opcode)} +
+                                                   " output may depend on all lower input bits"});
+                }
+            }
+            return mappings;
+        }
+        if (opcode == PcodeOpcode::float_add || opcode == PcodeOpcode::float_sub ||
+            opcode == PcodeOpcode::float_mult || opcode == PcodeOpcode::float_div ||
+            opcode == PcodeOpcode::int_mult || opcode == PcodeOpcode::int_div ||
+            opcode == PcodeOpcode::int_sdiv || opcode == PcodeOpcode::insert) {
+            for (const auto& range : selected)
+                mappings.push_back(Mapping{is_forward ? range : GlobalDfgBitRange{0U, *input_width},
+                                           is_forward ? GlobalDfgBitRange{0U, *output_width} : range,
+                                           GlobalDfgValueFlowSemantics::computed_dependency,
+                                           GlobalDfgValueFlowPrecision::conservative_support,
+                                           std::string{recode::core::pcode_opcode_name(opcode)} +
+                                               " computes result bits from the selected input"});
+            return mappings;
+        }
+        for (const auto& range : selected)
+            mappings.push_back(Mapping{is_forward ? range : GlobalDfgBitRange{0U, *input_width},
+                                       is_forward ? GlobalDfgBitRange{0U, *output_width} : range,
+                                       GlobalDfgValueFlowSemantics::unresolved_dependency,
+                                       GlobalDfgValueFlowPrecision::unresolved,
+                                       std::string{"No reviewed bit-transfer model for "} +
+                                           std::string{recode::core::pcode_opcode_name(opcode)}});
+        return mappings;
+    };
+
+    /// Combines bounded local and outer guards without turning an unknown route into a true predicate.
+    /// @param outer Guard accumulated before this transition.
+    /// @param inner Guard introduced by an operation or CFG/call edge.
+    /// @return Exact conjunction when bounded, or a stable unknown marker after widening.
+    const auto join_guard = [](std::string_view outer, std::string_view inner) {
+        if (inner.empty() || inner == "true" || outer == inner)
+            return std::string{outer};
+        if (outer == "true")
+            return std::string{inner};
+        if (outer.starts_with("unknown") || inner.starts_with("unknown"))
+            return std::string{"unknown(value_flow_guard)"};
+        auto joined = "(" + std::string{outer} + " && " + std::string{inner} + ")";
+        return joined.size() <= 512U ? joined : std::string{"unknown(value_flow_guard_budget)"};
+    };
+
+    /// Adds one operation-hidden edge and queues its next selected data range.
+    /// @param source Source value or no value for an explicit constant/memory frontier.
+    /// @param destination Destination SSA value or sink operation.
+    /// @param mapping Clipped bit mapping emitted by the semantic transfer rule.
+    /// @param operation Canonical P-code operation retained as a witness, when present.
+    /// @param ordinal Operation input ordinal responsible for this dependency.
+    /// @param guard Predicate for this exact path.
+    /// @param certainty Confidence in the path relation, distinct from bit-map precision.
+    /// @param call_chain Matched call-site route for global edges.
+    /// @param pending Shared worklist receiving data-valued destinations.
+    /// @param additional_witnesses Other canonical nodes that establish a composed relation.
+    /// @return No value; records one semantic transition and its continuation state.
+    const auto add_transition = [&](std::optional<GlobalDfgNodeRef> source, GlobalDfgNodeRef destination,
+                                   Mapping mapping, std::optional<GlobalDfgNodeRef> operation,
+                                   std::optional<std::uint32_t> ordinal, GlobalDfgValueFlowRole role,
+                                   std::string guard, GlobalDfgProofState certainty,
+                                   std::vector<GlobalDfgCallSiteId> call_chain, std::vector<State>& pending,
+                                   std::vector<GlobalDfgNodeRef> additional_witnesses = {}) {
+        GlobalDfgValueFlowTransition transition;
+        transition.source = source;
+        transition.destination = destination;
+        if (source && mapping.source.begin_bit < mapping.source.end_bit)
+            transition.source_ranges.push_back(mapping.source);
+        if (mapping.destination.begin_bit < mapping.destination.end_bit)
+            transition.destination_ranges.push_back(mapping.destination);
+        transition.semantics = mapping.semantics;
+        transition.precision = mapping.precision;
+        transition.constant_bit_value = mapping.constant_bit_value;
+        transition.role = role;
+        transition.input_ordinal = ordinal;
+        transition.guard = std::move(guard);
+        transition.certainty = certainty;
+        transition.call_chain = std::move(call_chain);
+        transition.detail = std::move(mapping.detail);
+        if (operation) {
+            transition.witnesses.push_back(*operation);
+            const auto owner = functions_.find(function_key(operation->function));
+            if (owner != functions_.end()) {
+                const auto found = find_operation(*owner->second, operation->id);
+                if (found != owner->second->operations.end())
+                    transition.operation = found->low_pcode.opcode;
+            }
+        }
+        for (const auto& witness : additional_witnesses)
+            if (std::ranges::find(transition.witnesses, witness) == transition.witnesses.end())
+                transition.witnesses.push_back(witness);
+        const auto same_transition = [&](const auto& existing) {
+            return existing.source == transition.source && existing.destination == transition.destination &&
+                   existing.source_ranges == transition.source_ranges &&
+                   existing.destination_ranges == transition.destination_ranges &&
+                   existing.semantics == transition.semantics && existing.precision == transition.precision &&
+                   existing.constant_bit_value == transition.constant_bit_value &&
+                   existing.role == transition.role && existing.operation == transition.operation &&
+                   existing.input_ordinal == transition.input_ordinal && existing.guard == transition.guard &&
+                   existing.call_chain == transition.call_chain && existing.witnesses == transition.witnesses &&
+                   existing.detail == transition.detail;
+        };
+        const auto duplicate = std::ranges::any_of(result.transitions, same_transition);
+        const auto next = forward ? std::optional<GlobalDfgNodeRef>{destination} : source;
+        const auto next_ranges = forward ? std::vector<GlobalDfgBitRange>{mapping.destination}
+                                         : std::vector<GlobalDfgBitRange>{mapping.source};
+        if (next && !next->is_operation && next_ranges.front().begin_bit < next_ranges.front().end_bit)
+            pending.push_back(State{*next, next_ranges, transition.guard, certainty, transition.call_chain});
+        if (!duplicate)
+            result.transitions.push_back(std::move(transition));
+        if (!destination.is_operation)
+            result.nodes.push_back(destination);
+        if (source && !source->is_operation)
+            result.nodes.push_back(*source);
+    };
+
+    struct MemoryLoadFlow final {
+        GlobalDfgNodeRef operation;
+        GlobalDfgNodeRef output;
+        GlobalDfgResolutionResult resolution;
+        std::vector<GlobalDfgSliceEdge> routes;
+        bool resolved{};
+    };
+    /// Creates one stable key for a graph-qualified canonical node reference.
+    /// @param reference Local operation or value whose owner revision must remain part of its identity.
+    /// @return Deterministic key used only to deduplicate candidate memory-load queries.
+    const auto node_key = [](const GlobalDfgNodeRef& reference) {
+        return function_key(reference.function) + "/" + std::to_string(reference.graph_version) + "/" +
+               (reference.is_operation ? "op/" : "value/") + std::to_string(reference.id);
+    };
+    std::map<std::string, MemoryLoadFlow> memory_load_flows;
+    for (const auto& edge : raw_slice.edges) {
+        if (edge.kind != GlobalDfgEdgeKind::memory_content || !edge.dependent.is_operation)
+            continue;
+        const auto owner = functions_.find(function_key(edge.dependent.function));
+        if (owner == functions_.end() || owner->second->graph_version != edge.dependent.graph_version)
+            continue;
+        const auto operation = find_operation(*owner->second, edge.dependent.id);
+        if (operation == owner->second->operations.end() || operation->low_pcode.opcode != PcodeOpcode::load ||
+            !operation->output || !operation->memory_access || operation->low_pcode.inputs.size() < 2U)
+            continue;
+        const auto key = node_key(edge.dependent);
+        auto [flow, inserted] = memory_load_flows.try_emplace(key);
+        if (!inserted) {
+            flow->second.routes.push_back(edge);
+            continue;
+        }
+        flow->second.operation = edge.dependent;
+        flow->second.output = GlobalDfgNodeRef{owner->second->function, owner->second->graph_version,
+                                               *operation->output, false};
+        flow->second.routes.push_back(edge);
+        const auto access = find_memory_access(*owner->second, *operation->memory_access);
+        if (access == owner->second->memory_accesses.end() || access->size_bytes == 0U)
+            continue;
+
+        // The resolver owns alias, write-kill, and incoming-memory semantics; value flow only projects its fragments.
+        auto address = operation->low_pcode.inputs[1];
+        address.size = access->size_bytes;
+        GlobalDfgLocation location{address, true, access->memory_space};
+        if (access->normalized_base && access->normalized_offset) {
+            const auto& base = *access->normalized_base;
+            const auto displacement = *access->normalized_offset;
+            std::optional<std::uint64_t> absolute_address;
+            if (base.space.name() == "const") {
+                if (displacement >= 0) {
+                    const auto delta = static_cast<std::uint64_t>(displacement);
+                    if (base.offset <= std::numeric_limits<std::uint64_t>::max() - delta)
+                        absolute_address = base.offset + delta;
+                } else {
+                    const auto magnitude = static_cast<std::uint64_t>(-(displacement + 1)) + 1U;
+                    if (base.offset >= magnitude)
+                        absolute_address = base.offset - magnitude;
+                }
+            }
+            if (absolute_address) {
+                location.storage = StorageLocation{"const", *absolute_address, access->size_bytes};
+            } else {
+                location.storage = StorageLocation{"const", 0U, access->size_bytes};
+                location.memory_base = base;
+                location.memory_offset = displacement;
+            }
+        }
+        std::set<std::string> active_calls;
+        auto resolution = resolve_local_locked(
+            *owner->second, GlobalDfgProgramPoint{operation->id, GlobalDfgPointPosition::before,
+                                                  owner->second->graph_version},
+            location, policy.query, active_calls, 0U);
+        if (resolution) {
+            flow->second.resolution = std::move(*resolution);
+            flow->second.resolved = true;
+        } else {
+            result.incomplete = true;
+            if (result.incomplete_reason.empty())
+                result.incomplete_reason = "memory_route_resolution_failed";
+        }
+    }
+
+    const GlobalDfgNodeRef root_ref{root->second->function, root->second->graph_version, origin.value, false};
+    std::vector<State> pending{State{root_ref, std::move(initial_ranges)}};
+    std::set<std::string> visited;
+    /// Creates deterministic worklist identity without merging distinct ranges, guards, or call routes.
+    /// @param state State whose contextual identity is serialized.
+    /// @return Stable key for visited-state suppression.
+    const auto state_key = [](const State& state) {
+        std::string key = function_key(state.value.function) + "/" + std::to_string(state.value.graph_version) +
+                          "/" + std::to_string(state.value.id) + "/" + state.guard + "/";
+        for (const auto& range : state.ranges)
+            key += std::to_string(range.begin_bit) + "-" + std::to_string(range.end_bit) + ",";
+        for (const auto& site : state.call_chain)
+            key += "/" + std::to_string(site.size()) + ":" + site;
+        return key;
+    };
+
+    while (!pending.empty()) {
+        if (result.visited_states >= policy.query.maximum_visited_states) {
+            result.incomplete = true;
+            if (result.incomplete_reason.empty())
+                result.incomplete_reason = "value_flow_state_budget";
+            break;
+        }
+        auto current = std::move(pending.back());
+        pending.pop_back();
+        if (!visited.insert(state_key(current)).second)
+            continue;
+        ++result.visited_states;
+        const auto owner = functions_.find(function_key(current.value.function));
+        if (owner == functions_.end() || owner->second->graph_version != current.value.graph_version) {
+            result.incomplete = true;
+            if (result.incomplete_reason.empty())
+                result.incomplete_reason = "stale_cross_function_graph";
+            continue;
+        }
+        const auto& graph = *owner->second;
+        const auto value = find_value(graph, current.value.id);
+        if (value == graph.values.end()) {
+            result.incomplete = true;
+            if (result.incomplete_reason.empty())
+                result.incomplete_reason = "missing_cross_function_value";
+            continue;
+        }
+        const auto current_width = checked_width(value->storage);
+        if (!current_width) {
+            result.incomplete = true;
+            if (result.incomplete_reason.empty())
+                result.incomplete_reason = "value_has_no_supported_bit_width";
+            continue;
+        }
+        result.nodes.push_back(current.value);
+
+        if (!forward && value->kind == GlobalDfgValueKind::local_entry) {
+            const bool has_matched_caller = std::ranges::any_of(raw_slice.edges, [&](const auto& edge) {
+                return edge.kind == GlobalDfgEdgeKind::call_argument_binding && edge.dependent == current.value;
+            });
+            if (!has_matched_caller) {
+                // A standalone function input is a real traversal endpoint, but its unavailable caller is an
+                // explicit frontier rather than a fabricated source node or an empty report diagram.
+                Mapping external_input{{0U, 0U}, current.ranges.front(),
+                                       GlobalDfgValueFlowSemantics::unresolved_dependency,
+                                       GlobalDfgValueFlowPrecision::unresolved,
+                                       "Function-entry value has no matched caller binding in the installed graph set"};
+                add_transition({}, current.value, std::move(external_input), {}, {},
+                               GlobalDfgValueFlowRole::payload, current.guard, GlobalDfgProofState::unknown,
+                               current.call_chain, pending);
+                result.incomplete = true;
+                if (result.incomplete_reason.empty())
+                    result.incomplete_reason = "no_caller_for_implicit_entry";
+            }
+        }
+
+        /// Traverses one Low P-code input to output mapping and retains the operation as provenance.
+        /// @param source Value at the current operation input.
+        /// @param destination Value defined by the operation.
+        /// @param operation Original operation connecting the endpoints.
+        /// @param ordinal Selected input port.
+        /// @param selected Bit ranges at the direction's starting endpoint.
+        /// @param is_forward True when the selected value is the source endpoint.
+        /// @param pending Shared state queue.
+        /// @return No value; maps all soundly modeled ranges into the result graph.
+        const auto cross_operation = [&](const GlobalDfgNodeRef& source, const GlobalDfgNodeRef& destination,
+                                         const GlobalDfgOperation& operation, std::size_t ordinal,
+                                         const std::vector<GlobalDfgBitRange>& selected, bool is_forward,
+                                         std::vector<State>& pending_states) {
+            const auto mappings = map_operation(graph, operation, ordinal, selected, is_forward);
+            auto guard = current.guard;
+            auto certainty = current.certainty;
+            if (const auto found = graph.operation_guards.find(operation.id); found != graph.operation_guards.end()) {
+                guard = join_guard(guard, found->second.expression);
+                if (!found->second.complete)
+                    certainty = GlobalDfgProofState::unknown;
+            }
+            const auto operation_ref = GlobalDfgNodeRef{graph.function, graph.graph_version, operation.id, true};
+            for (const auto& mapping : mappings) {
+                if (mapping.precision == GlobalDfgValueFlowPrecision::unresolved) {
+                    result.incomplete = true;
+                    if (result.incomplete_reason.empty())
+                        result.incomplete_reason = "unsupported_value_transfer";
+                }
+                const auto flow_source = mapping.semantics == GlobalDfgValueFlowSemantics::constant_fill
+                                             ? std::optional<GlobalDfgNodeRef>{}
+                                             : std::optional<GlobalDfgNodeRef>{source};
+                add_transition(flow_source, destination, mapping, operation_ref,
+                               static_cast<std::uint32_t>(ordinal),
+                               operation_role(operation.low_pcode.opcode, ordinal),
+                               guard, certainty, current.call_chain, pending_states);
+            }
+        };
+
+        if (forward) {
+            for (const auto& use : value->uses) {
+                if (use.consumer_is_value) {
+                    const auto consumer = find_value(graph, use.consumer);
+                    if (consumer == graph.values.end() || use.input_ordinal >= consumer->inputs.size())
+                        continue;
+                    if (consumer->kind == GlobalDfgValueKind::phi) {
+                        if (use.input_ordinal >= consumer->phi_incoming_edges.size())
+                            continue;
+                        const auto edge = std::ranges::find(graph.cfg_edges,
+                                                            consumer->phi_incoming_edges[use.input_ordinal],
+                                                            &GlobalDfgCfgEdge::id);
+                        if (edge == graph.cfg_edges.end()) {
+                            result.incomplete = true;
+                            if (result.incomplete_reason.empty())
+                                result.incomplete_reason = "missing_phi_edge";
+                            continue;
+                        }
+                        auto guard = join_guard(current.guard, edge->guard_expression);
+                        if (edge->is_back_edge || edge->predicate == GlobalDfgEdgePredicate::unknown) {
+                            guard = "unknown(phi_edge_guard)";
+                            result.incomplete = true;
+                        }
+                        const GlobalDfgNodeRef destination{graph.function, graph.graph_version, consumer->id, false};
+                        const auto width = checked_width(consumer->storage);
+                        if (!width)
+                            continue;
+                        for (const auto& range : current.ranges) {
+                            const auto end = std::min(range.end_bit, *width);
+                            const auto begin = std::min(range.begin_bit, end);
+                            if (begin < end)
+                                add_transition(current.value, destination,
+                                               Mapping{{begin, end}, {begin, end},
+                                                       GlobalDfgValueFlowSemantics::exact_identity,
+                                                       GlobalDfgValueFlowPrecision::exact_mapping,
+                                                       "MULTIEQUAL selects this value on its incoming CFG edge"},
+                                               {}, static_cast<std::uint32_t>(use.input_ordinal),
+                                               GlobalDfgValueFlowRole::payload, guard,
+                                               edge->predicate == GlobalDfgEdgePredicate::unconditional
+                                                   ? GlobalDfgProofState::must : GlobalDfgProofState::may,
+                                               current.call_chain, pending);
+                        }
+                    } else if (consumer->kind == GlobalDfgValueKind::register_composition &&
+                               consumer->register_composition && consumer->storage) {
+                        const auto full = *consumer->storage;
+                        const auto write = *consumer->register_composition;
+                        if (write.written_storage.space != full.space || write.written_storage.offset < full.offset)
+                            continue;
+                        const auto relative = write.written_storage.offset - full.offset;
+                        if (relative > std::numeric_limits<std::uint32_t>::max() / 8U ||
+                            write.written_storage.size > std::numeric_limits<std::uint32_t>::max() / 8U)
+                            continue;
+                        const auto changed_begin = static_cast<std::uint32_t>(relative * 8U);
+                        const auto changed_end = changed_begin + write.written_storage.size * 8U;
+                        const GlobalDfgNodeRef destination{graph.function, graph.graph_version, consumer->id, false};
+                        const bool is_written_input = use.input_ordinal + 1U == consumer->inputs.size();
+                        for (const auto& range : current.ranges) {
+                            if (is_written_input) {
+                                const auto begin = std::max(range.begin_bit, changed_begin);
+                                const auto end = std::min(range.end_bit, changed_end);
+                                if (begin < end)
+                                    add_transition(current.value, destination,
+                                                   Mapping{{begin - changed_begin, end - changed_begin}, {begin, end},
+                                                           GlobalDfgValueFlowSemantics::extraction_or_composition,
+                                                           GlobalDfgValueFlowPrecision::exact_mapping,
+                                                           "Register write replaces only the declared storage range"},
+                                                   {}, static_cast<std::uint32_t>(use.input_ordinal),
+                                                   GlobalDfgValueFlowRole::payload, current.guard, current.certainty,
+                                                   current.call_chain, pending);
+                            } else if (write.mode == GlobalDfgRegisterWriteMode::preserve_unwritten_bits) {
+                                const std::array<GlobalDfgBitRange, 2> preserved{
+                                    GlobalDfgBitRange{range.begin_bit, std::min(range.end_bit, changed_begin)},
+                                    GlobalDfgBitRange{std::max(range.begin_bit, changed_end), range.end_bit}};
+                                for (const auto& part : preserved)
+                                    if (part.begin_bit < part.end_bit)
+                                        add_transition(current.value, destination,
+                                                       Mapping{part, part, GlobalDfgValueFlowSemantics::exact_identity,
+                                                               GlobalDfgValueFlowPrecision::exact_mapping,
+                                                               "Register composition preserves bits outside its write"},
+                                                       {}, static_cast<std::uint32_t>(use.input_ordinal),
+                                                       GlobalDfgValueFlowRole::payload, current.guard,
+                                                       current.certainty, current.call_chain, pending);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                const auto operation = find_operation(graph, use.consumer);
+                if (operation == graph.operations.end())
+                    continue;
+                if (operation->low_pcode.opcode == PcodeOpcode::store && use.input_ordinal == 2U) {
+                    const auto width = checked_width(std::optional<StorageLocation>{operation->low_pcode.inputs[2]});
+                    if (!width)
+                        continue;
+                    const GlobalDfgNodeRef operation_ref{graph.function, graph.graph_version, operation->id, true};
+                    for (const auto& range : current.ranges)
+                        if (range.end_bit <= *width)
+                            add_transition(current.value, operation_ref,
+                                           Mapping{range, range, GlobalDfgValueFlowSemantics::exact_identity,
+                                                   GlobalDfgValueFlowPrecision::exact_mapping,
+                                                   "STORE consumes these payload bits; the address is a separate role"},
+                                           operation_ref, static_cast<std::uint32_t>(use.input_ordinal),
+                                           GlobalDfgValueFlowRole::payload, current.guard, current.certainty,
+                                           current.call_chain, pending);
+                    continue;
+                }
+                if (!operation->output)
+                    continue;
+                const auto output = find_value(graph, *operation->output);
+                if (output == graph.values.end())
+                    continue;
+                cross_operation(current.value, GlobalDfgNodeRef{graph.function, graph.graph_version, output->id, false},
+                                *operation, use.input_ordinal, current.ranges, true, pending);
+            }
+        } else {
+            if (value->kind == GlobalDfgValueKind::operation_output && value->defining_operation) {
+                const auto operation = find_operation(graph, *value->defining_operation);
+                if (operation != graph.operations.end()) {
+                    if (operation->low_pcode.opcode == PcodeOpcode::load) {
+                        const GlobalDfgNodeRef load_ref{graph.function, graph.graph_version, operation->id, true};
+                        const bool has_memory_predecessor = std::ranges::any_of(raw_slice.edges, [&](const auto& edge) {
+                            return edge.kind == GlobalDfgEdgeKind::memory_content && edge.dependent == load_ref;
+                        });
+                        if (!has_memory_predecessor) {
+                            GlobalDfgValueFlowTransition frontier;
+                            frontier.destination = current.value;
+                            frontier.destination_ranges = current.ranges;
+                            frontier.semantics = GlobalDfgValueFlowSemantics::unresolved_dependency;
+                            frontier.precision = GlobalDfgValueFlowPrecision::unresolved;
+                            frontier.role = GlobalDfgValueFlowRole::payload;
+                            frontier.operation = PcodeOpcode::load;
+                            frontier.guard = current.guard;
+                            frontier.certainty = GlobalDfgProofState::unknown;
+                            frontier.call_chain = current.call_chain;
+                            frontier.witnesses.push_back(load_ref);
+                            frontier.detail = "LOAD is a memory-content frontier until a range-aware predecessor is proven";
+                            if (std::ranges::none_of(result.transitions, [&](const auto& existing) {
+                                    return !existing.source && existing.destination == frontier.destination &&
+                                           existing.destination_ranges == frontier.destination_ranges &&
+                                           existing.operation == frontier.operation;
+                                }))
+                                result.transitions.push_back(std::move(frontier));
+                            result.incomplete = true;
+                            if (result.incomplete_reason.empty())
+                                result.incomplete_reason = "unresolved_memory_content_range";
+                        }
+                    } else {
+                        for (std::size_t ordinal = 0; ordinal < operation->inputs.size(); ++ordinal) {
+                            const auto input = find_value(graph, operation->inputs[ordinal]);
+                            if (input == graph.values.end())
+                                continue;
+                            const bool selector_input =
+                                ((operation->low_pcode.opcode == PcodeOpcode::int_left ||
+                                  operation->low_pcode.opcode == PcodeOpcode::int_right ||
+                                  operation->low_pcode.opcode == PcodeOpcode::int_sright ||
+                                  operation->low_pcode.opcode == PcodeOpcode::subpiece) && ordinal == 1U);
+                            if (selector_input && !policy.include_selector_dependencies)
+                                continue;
+                            cross_operation(GlobalDfgNodeRef{graph.function, graph.graph_version, input->id, false},
+                                            current.value, *operation, ordinal, current.ranges, false, pending);
+                        }
+                    }
+                }
+            } else if (value->kind == GlobalDfgValueKind::phi) {
+                for (std::size_t ordinal = 0; ordinal < value->inputs.size(); ++ordinal) {
+                    const auto input = find_value(graph, value->inputs[ordinal]);
+                    if (input == graph.values.end())
+                        continue;
+                    auto guard = current.guard;
+                    auto certainty = GlobalDfgProofState::may;
+                    if (ordinal < value->phi_incoming_edges.size()) {
+                        const auto edge = std::ranges::find(graph.cfg_edges, value->phi_incoming_edges[ordinal],
+                                                            &GlobalDfgCfgEdge::id);
+                        if (edge == graph.cfg_edges.end()) {
+                            result.incomplete = true;
+                            if (result.incomplete_reason.empty())
+                                result.incomplete_reason = "missing_phi_edge";
+                            continue;
+                        }
+                        guard = join_guard(guard, edge->guard_expression);
+                        certainty = edge->predicate == GlobalDfgEdgePredicate::unconditional
+                                        ? GlobalDfgProofState::must : GlobalDfgProofState::may;
+                        if (edge->is_back_edge || edge->predicate == GlobalDfgEdgePredicate::unknown) {
+                            guard = "unknown(phi_edge_guard)";
+                            result.incomplete = true;
+                        }
+                    }
+                    const auto width = checked_width(input->storage);
+                    if (!width)
+                        continue;
+                    for (const auto& range : current.ranges) {
+                        const auto end = std::min(range.end_bit, *width);
+                        const auto begin = std::min(range.begin_bit, end);
+                        if (begin < end)
+                            add_transition(GlobalDfgNodeRef{graph.function, graph.graph_version, input->id, false},
+                                           current.value,
+                                           Mapping{{begin, end}, {begin, end},
+                                                   GlobalDfgValueFlowSemantics::exact_identity,
+                                                   GlobalDfgValueFlowPrecision::exact_mapping,
+                                                   "MULTIEQUAL input is selected on this exact CFG edge"},
+                                           {}, static_cast<std::uint32_t>(ordinal),
+                                           GlobalDfgValueFlowRole::payload, guard, certainty,
+                                           current.call_chain, pending);
+                    }
+                }
+            } else if (value->kind == GlobalDfgValueKind::register_composition &&
+                       value->register_composition && value->storage) {
+                const auto full = *value->storage;
+                const auto write = *value->register_composition;
+                if (write.written_storage.space == full.space && write.written_storage.offset >= full.offset) {
+                    const auto relative = write.written_storage.offset - full.offset;
+                    if (relative <= std::numeric_limits<std::uint32_t>::max() / 8U &&
+                        write.written_storage.size <= std::numeric_limits<std::uint32_t>::max() / 8U) {
+                        const auto changed_begin = static_cast<std::uint32_t>(relative * 8U);
+                        const auto changed_end = changed_begin + write.written_storage.size * 8U;
+                        for (std::size_t ordinal = 0; ordinal < value->inputs.size(); ++ordinal) {
+                            const auto input = find_value(graph, value->inputs[ordinal]);
+                            if (input == graph.values.end())
+                                continue;
+                            if (ordinal + 1U == value->inputs.size()) {
+                                for (const auto& range : current.ranges) {
+                                    const auto begin = std::max(range.begin_bit, changed_begin);
+                                    const auto end = std::min(range.end_bit, changed_end);
+                                    if (begin < end)
+                                        add_transition(GlobalDfgNodeRef{graph.function, graph.graph_version,
+                                                                       input->id, false},
+                                                       current.value,
+                                                       Mapping{{begin - changed_begin, end - changed_begin}, {begin, end},
+                                                               GlobalDfgValueFlowSemantics::extraction_or_composition,
+                                                               GlobalDfgValueFlowPrecision::exact_mapping,
+                                                               "Narrow write supplies only its declared destination slice"},
+                                                       {}, static_cast<std::uint32_t>(ordinal),
+                                                       GlobalDfgValueFlowRole::payload, current.guard,
+                                                       current.certainty, current.call_chain, pending);
+                                }
+                            } else if (write.mode == GlobalDfgRegisterWriteMode::preserve_unwritten_bits) {
+                                for (const auto& range : current.ranges) {
+                                    const std::array<GlobalDfgBitRange, 2> preserved{
+                                        GlobalDfgBitRange{range.begin_bit, std::min(range.end_bit, changed_begin)},
+                                        GlobalDfgBitRange{std::max(range.begin_bit, changed_end), range.end_bit}};
+                                    for (const auto& part : preserved)
+                                        if (part.begin_bit < part.end_bit)
+                                            add_transition(GlobalDfgNodeRef{graph.function, graph.graph_version,
+                                                                           input->id, false},
+                                                           current.value,
+                                                           Mapping{part, part,
+                                                                   GlobalDfgValueFlowSemantics::exact_identity,
+                                                                   GlobalDfgValueFlowPrecision::exact_mapping,
+                                                                   "Unwritten register bits remain from the previous value"},
+                                                           {}, static_cast<std::uint32_t>(ordinal),
+                                                           GlobalDfgValueFlowRole::payload, current.guard,
+                                                           current.certainty, current.call_chain, pending);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for (const auto& [key, load_flow] : memory_load_flows) {
+            static_cast<void>(key);
+            const bool is_selected_load_output = !forward && load_flow.output == current.value;
+            if (!is_selected_load_output && !forward)
+                continue;
+            if (!load_flow.resolved) {
+                if (is_selected_load_output) {
+                    for (const auto& range : current.ranges) {
+                        Mapping unresolved{{0U, 0U}, range,
+                                           GlobalDfgValueFlowSemantics::unresolved_dependency,
+                                           GlobalDfgValueFlowPrecision::unresolved,
+                                           "LOAD memory fragments could not be resolved to a scalar bit layout"};
+                        add_transition({}, current.value, std::move(unresolved), load_flow.operation, {},
+                                       GlobalDfgValueFlowRole::payload, current.guard,
+                                       GlobalDfgProofState::unknown, current.call_chain, pending);
+                    }
+                    result.incomplete = true;
+                    if (result.incomplete_reason.empty())
+                        result.incomplete_reason = "unresolved_memory_content_range";
+                }
+                continue;
+            }
+            const auto load_owner = functions_.find(function_key(load_flow.output.function));
+            if (load_owner == functions_.end() ||
+                load_owner->second->graph_version != load_flow.output.graph_version)
+                continue;
+            const auto load_value = find_value(*load_owner->second, load_flow.output.id);
+            const auto load_operation = find_operation(*load_owner->second, load_flow.operation.id);
+            if (load_value == load_owner->second->values.end() || load_operation == load_owner->second->operations.end() ||
+                !load_value->storage || !load_operation->memory_access)
+                continue;
+            const auto load_access = find_memory_access(*load_owner->second, *load_operation->memory_access);
+            const auto load_width = checked_width(load_value->storage);
+            if (load_access == load_owner->second->memory_accesses.end() || !load_width)
+                continue;
+
+            for (const auto& alternative : load_flow.resolution.alternatives) {
+                if (alternative.value.memory_components.empty() && alternative.value.value_id &&
+                    alternative.value.function && alternative.value.graph_version) {
+                    const GlobalDfgNodeRef source_ref{*alternative.value.function,
+                                                      *alternative.value.graph_version,
+                                                      *alternative.value.value_id, false};
+                    const auto source_graph = functions_.find(function_key(source_ref.function));
+                    if (source_graph != functions_.end() &&
+                        source_graph->second->graph_version == source_ref.graph_version) {
+                        const auto source_value = find_value(*source_graph->second, source_ref.id);
+                        const auto source_width = source_value == source_graph->second->values.end()
+                                                      ? std::nullopt : checked_width(source_value->storage);
+                        if (source_width && *source_width == *load_width &&
+                            (is_selected_load_output || source_ref == current.value)) {
+                            auto identities = linear_mappings(
+                                current.ranges, 0U, 0U, *load_width,
+                                GlobalDfgValueFlowSemantics::exact_identity,
+                                "Equal-width whole memory transfer preserves scalar value bits", forward);
+                            for (auto& identity : identities) {
+                                const auto route_iterator = std::ranges::find_if(
+                                    load_flow.routes, [&](const auto& candidate) {
+                                        return std::ranges::find(alternative.provenance, candidate.dependency) !=
+                                               alternative.provenance.end();
+                                    });
+                                const auto route = route_iterator == load_flow.routes.end()
+                                                       ? std::optional<GlobalDfgSliceEdge>{}
+                                                       : std::optional<GlobalDfgSliceEdge>{*route_iterator};
+                                const auto certainty = route && route->certainty == GlobalDfgProofState::must &&
+                                                               alternative.certainty == GlobalDfgProofState::must
+                                                           ? current.certainty
+                                                           : GlobalDfgProofState::may;
+                                auto guard = join_guard(current.guard, alternative.guard);
+                                if (route)
+                                    guard = join_guard(guard, route->guard);
+                                add_transition(source_ref, load_flow.output, std::move(identity),
+                                               load_flow.operation, {}, GlobalDfgValueFlowRole::payload,
+                                               std::move(guard), certainty,
+                                               route ? route->call_chain : current.call_chain, pending,
+                                               route ? std::vector<GlobalDfgNodeRef>{route->dependency}
+                                                     : std::vector<GlobalDfgNodeRef>{});
+                            }
+                        }
+                    }
+                }
+                for (const auto& component : alternative.value.memory_components) {
+                    const auto source_graph = functions_.find(function_key(component.source_value.function));
+                    if (source_graph == functions_.end() ||
+                        source_graph->second->graph_version != component.source_value.graph_version)
+                        continue;
+                    const auto source_value = find_value(*source_graph->second, component.source_value.id);
+                    const auto source_width = source_value == source_graph->second->values.end()
+                                                  ? std::nullopt : checked_width(source_value->storage);
+                    if (!source_width)
+                        continue;
+                    if (component.source_byte_offset > source_value->storage->size ||
+                        component.destination_byte_offset > load_access->size_bytes ||
+                        component.size_bytes > source_value->storage->size - component.source_byte_offset ||
+                        component.size_bytes > load_access->size_bytes - component.destination_byte_offset ||
+                        component.size_bytes == 0U)
+                        continue;
+
+                    std::vector<GlobalDfgNodeRef> store_witnesses;
+                    std::optional<GlobalDfgSliceEdge> selected_route;
+                    if (component.source_store)
+                        store_witnesses.push_back(*component.source_store);
+                    for (const auto& route : load_flow.routes) {
+                        if (!route.dependency.is_operation)
+                            continue;
+                        if (component.source_store && route.dependency != *component.source_store)
+                            continue;
+                        const auto store_graph = functions_.find(function_key(route.dependency.function));
+                        if (store_graph == functions_.end() ||
+                            store_graph->second->graph_version != route.dependency.graph_version)
+                            continue;
+                        const auto store_operation = find_operation(*store_graph->second, route.dependency.id);
+                        if (store_operation == store_graph->second->operations.end() ||
+                            store_operation->low_pcode.opcode != PcodeOpcode::store ||
+                            store_operation->inputs.size() < 3U ||
+                            store_operation->inputs[2] != component.source_value.id ||
+                            route.dependency.function != component.source_value.function ||
+                            route.dependency.graph_version != component.source_value.graph_version)
+                            continue;
+                        if (std::ranges::find(store_witnesses, route.dependency) == store_witnesses.end())
+                            store_witnesses.push_back(route.dependency);
+                        if (std::ranges::find(alternative.provenance, route.dependency) !=
+                            alternative.provenance.end()) {
+                            selected_route = route;
+                            break;
+                        }
+                    }
+                    if (!selected_route && !load_flow.routes.empty())
+                        continue;
+                    if (forward && component.source_value != current.value)
+                        continue;
+                    if (!forward && !is_selected_load_output)
+                        continue;
+
+                    const auto source_bytes = source_value->storage->size;
+                    const auto destination_bytes = load_access->size_bytes;
+                    const bool whole_transfer = component.source_byte_offset == 0U &&
+                                                component.destination_byte_offset == 0U &&
+                                                component.size_bytes == source_bytes &&
+                                                component.size_bytes == destination_bytes &&
+                                                *source_width == *load_width;
+                    const bool byte_order_known = source_graph->second->memory_big_endian &&
+                                                  load_owner->second->memory_big_endian &&
+                                                  source_graph->second->memory_big_endian ==
+                                                      load_owner->second->memory_big_endian;
+                    std::vector<Mapping> mappings;
+                    if (whole_transfer || byte_order_known) {
+                        const bool big_endian = whole_transfer
+                                                    ? false
+                                                    : *load_owner->second->memory_big_endian;
+                        const auto source_byte_offset = big_endian
+                                                            ? source_bytes - component.source_byte_offset -
+                                                                  component.size_bytes
+                                                            : component.source_byte_offset;
+                        const auto destination_byte_offset = big_endian
+                                                                 ? destination_bytes -
+                                                                       component.destination_byte_offset -
+                                                                       component.size_bytes
+                                                                 : component.destination_byte_offset;
+                        mappings = linear_mappings(current.ranges, source_byte_offset * 8U,
+                                                   destination_byte_offset * 8U, component.size_bytes * 8U,
+                                                   whole_transfer
+                                                       ? GlobalDfgValueFlowSemantics::exact_identity
+                                                       : GlobalDfgValueFlowSemantics::extraction_or_composition,
+                                                   whole_transfer
+                                                       ? "Equal-width whole memory transfer preserves scalar bit identity"
+                                                       : "Memory fragment projected through explicit byte order",
+                                                   forward);
+                    } else {
+                        for (const auto& range : current.ranges) {
+                            if (forward) {
+                                const auto begin = std::min(range.begin_bit, *source_width);
+                                const auto end = std::min(range.end_bit, *source_width);
+                                if (begin < end)
+                                    mappings.push_back(Mapping{{begin, end}, {0U, *load_width},
+                                                               GlobalDfgValueFlowSemantics::unresolved_dependency,
+                                                               GlobalDfgValueFlowPrecision::unresolved,
+                                                               "Partial memory projection needs explicit target byte order"});
+                            } else {
+                                const auto begin = std::min(range.begin_bit, *load_width);
+                                const auto end = std::min(range.end_bit, *load_width);
+                                if (begin < end)
+                                    mappings.push_back(Mapping{{0U, *source_width}, {begin, end},
+                                                               GlobalDfgValueFlowSemantics::unresolved_dependency,
+                                                               GlobalDfgValueFlowPrecision::unresolved,
+                                                               "Partial memory projection needs explicit target byte order"});
+                            }
+                        }
+                    }
+                    if (mappings.empty())
+                        continue;
+                    auto witnesses = store_witnesses;
+                    if (alternative.value.memory_components.size() > 1U && !selected_route)
+                        witnesses.clear();
+                    auto guard = join_guard(current.guard, alternative.guard);
+                    if (selected_route)
+                        guard = join_guard(guard, selected_route->guard);
+                    // Memory resolution has exact reaching-store provenance; the coarser dependency slice may mark
+                    // that same known-address edge as May, so retain the resolver's Must fact only when it names it.
+                    const bool exact_store_is_in_resolver_provenance =
+                        component.source_store && alternative.certainty == GlobalDfgProofState::must &&
+                        std::ranges::find(alternative.provenance, *component.source_store) !=
+                            alternative.provenance.end();
+                    const bool route_is_proven = !selected_route ||
+                                                 selected_route->certainty == GlobalDfgProofState::must ||
+                                                 exact_store_is_in_resolver_provenance;
+                    const auto certainty = alternative.certainty == GlobalDfgProofState::must && route_is_proven
+                                               ? current.certainty
+                                               : GlobalDfgProofState::may;
+                    for (auto& mapping : mappings) {
+                        if (mapping.precision == GlobalDfgValueFlowPrecision::unresolved) {
+                            result.incomplete = true;
+                            if (result.incomplete_reason.empty())
+                                result.incomplete_reason = "memory_byte_order_unavailable";
+                        }
+                        add_transition(component.source_value, load_flow.output, std::move(mapping),
+                                      load_flow.operation, {}, GlobalDfgValueFlowRole::payload, guard, certainty,
+                                      selected_route ? selected_route->call_chain : current.call_chain, pending,
+                                      witnesses);
+                    }
+                }
+                if (is_selected_load_output && alternative.value.memory_reaches_entry) {
+                    for (const auto& range : current.ranges) {
+                        Mapping unknown{{0U, 0U}, range,
+                                        GlobalDfgValueFlowSemantics::unresolved_dependency,
+                                        GlobalDfgValueFlowPrecision::unresolved,
+                                        "Uncovered memory bytes retain the incoming function memory state"};
+                        add_transition({}, load_flow.output, std::move(unknown), load_flow.operation, {},
+                                       GlobalDfgValueFlowRole::payload,
+                                       join_guard(current.guard, alternative.guard), GlobalDfgProofState::unknown,
+                                       current.call_chain, pending);
+                    }
+                    result.incomplete = true;
+                    if (result.incomplete_reason.empty())
+                        result.incomplete_reason = load_flow.resolution.incomplete_reason.empty()
+                                                       ? "unresolved_memory_content_range"
+                                                       : load_flow.resolution.incomplete_reason;
+                }
+            }
+            if (is_selected_load_output && load_flow.resolution.has_unresolved_remainder) {
+                result.incomplete = true;
+                if (result.incomplete_reason.empty())
+                    result.incomplete_reason = load_flow.resolution.incomplete_reason.empty()
+                                                   ? "unresolved_memory_content_range"
+                                                   : load_flow.resolution.incomplete_reason;
+                for (const auto& range : current.ranges) {
+                    Mapping unresolved{{0U, 0U}, range,
+                                       GlobalDfgValueFlowSemantics::unresolved_dependency,
+                                       GlobalDfgValueFlowPrecision::unresolved,
+                                       "The load has an unresolved memory alternative"};
+                    add_transition({}, load_flow.output, std::move(unresolved), load_flow.operation, {},
+                                   GlobalDfgValueFlowRole::payload, current.guard,
+                                   GlobalDfgProofState::unknown, current.call_chain, pending);
+                }
+            }
+        }
+
+        /// Represents one still-hidden operation point while composing a CALL/RETURN relation path.
+        /// @param endpoint Next canonical operation or value reached along one resolver-produced path.
+        /// @param guard Conjunction of the guards seen along the path so far.
+        /// @param certainty Least proof state among the path's call-boundary edges.
+        /// @param call_chain Ordered, deduplicated invocation identities carried by those edges.
+        /// @param witnesses Canonical operation nodes retained as evidence for the collapsed relation.
+        struct CallBoundaryTrace final {
+            /// Current path endpoint; operation endpoints are traversal-only and never become synthetic values.
+            GlobalDfgNodeRef endpoint;
+            /// Path predicate accumulated without discarding unknown guard information.
+            std::string guard;
+            /// Path confidence accumulated independently from range-map precision.
+            GlobalDfgProofState certainty{GlobalDfgProofState::must};
+            /// Call-site route identifying which invocation chain established the relation.
+            std::vector<GlobalDfgCallSiteId> call_chain;
+            /// CALL, CALLIND, or tail-call operations explaining this transparent boundary transition.
+            std::vector<GlobalDfgNodeRef> witnesses;
+        };
+        /// Accepts only graph edges whose contracts represent an interprocedural machine-state relation.
+        /// @param kind Canonical dependency edge category being considered for a hidden call relay.
+        /// @return True for argument, call-effect, or return-continuation edges only.
+        const auto is_call_relation = [](GlobalDfgEdgeKind kind) {
+            return kind == GlobalDfgEdgeKind::call_argument_binding || kind == GlobalDfgEdgeKind::call_effect ||
+                   kind == GlobalDfgEdgeKind::return_continuation;
+        };
+        /// Combines certainty while preserving the distinction between a possible path and unknown proof.
+        /// @param left Certainty accumulated before the edge.
+        /// @param right Certainty attached to the new edge.
+        /// @return Must only when both pieces are Must; otherwise May or Unknown as appropriate.
+        const auto join_certainty = [](GlobalDfgProofState left, GlobalDfgProofState right) {
+            using recode::core::contracts::GlobalDfgProofState;
+            if (left == GlobalDfgProofState::unknown || right == GlobalDfgProofState::unknown)
+                return GlobalDfgProofState::unknown;
+            if (left == GlobalDfgProofState::may || right == GlobalDfgProofState::may)
+                return GlobalDfgProofState::may;
+            if (left == GlobalDfgProofState::proven_no || right == GlobalDfgProofState::proven_no)
+                return GlobalDfgProofState::proven_no;
+            return GlobalDfgProofState::must;
+        };
+        /// Adds one edge's guard, call-site path, confidence, and operation evidence to a bounded trace.
+        /// @param trace Current partial interprocedural relation path.
+        /// @param edge Canonical slice edge being appended.
+        /// @return Updated path state with all non-value evidence retained.
+        const auto append_call_evidence = [&](CallBoundaryTrace trace, const GlobalDfgSliceEdge& edge) {
+            trace.guard = join_guard(trace.guard, edge.guard);
+            trace.certainty = join_certainty(trace.certainty, edge.certainty);
+            for (const auto& site : edge.call_chain)
+                if (std::ranges::find(trace.call_chain, site) == trace.call_chain.end())
+                    trace.call_chain.push_back(site);
+            for (const auto* endpoint : {&edge.dependency, &edge.dependent})
+                if (endpoint->is_operation &&
+                    std::ranges::find(trace.witnesses, *endpoint) == trace.witnesses.end())
+                    trace.witnesses.push_back(*endpoint);
+            return trace;
+        };
+
+        // The slice may route a return through one or more CALL operation nodes, especially through transit-only
+        // functions. Collapse only those resolver-labeled edges into one value-to-value transition; retain every
+        // original CALL operation as a witness and never invent an operation-output SSA value for the relay.
+        std::vector<CallBoundaryTrace> boundary_pending;
+        for (const auto& edge : raw_slice.edges) {
+            if (!is_call_relation(edge.kind))
+                continue;
+            const auto& from = forward ? edge.dependency : edge.dependent;
+            const auto& to = forward ? edge.dependent : edge.dependency;
+            if (from == current.value && to != current.value)
+                boundary_pending.push_back(append_call_evidence(
+                    CallBoundaryTrace{to, current.guard, current.certainty, current.call_chain, {}}, edge));
+        }
+        std::set<std::string> boundary_visited;
+        while (!boundary_pending.empty()) {
+            auto trace = std::move(boundary_pending.back());
+            boundary_pending.pop_back();
+            std::string trace_key = function_key(trace.endpoint.function) + "/" +
+                                    std::to_string(trace.endpoint.graph_version) + "/" +
+                                    std::to_string(trace.endpoint.id) + "/" +
+                                    (trace.endpoint.is_operation ? "op/" : "value/") + trace.guard + "/" +
+                                    std::to_string(static_cast<unsigned>(trace.certainty));
+            for (const auto& site : trace.call_chain)
+                trace_key += "/c" + std::to_string(site.size()) + ":" + site;
+            for (const auto& witness : trace.witnesses)
+                trace_key += "/w" + function_key(witness.function) + ":" + std::to_string(witness.id);
+            if (!boundary_visited.insert(std::move(trace_key)).second)
+                continue;
+            if (boundary_visited.size() > policy.query.maximum_visited_states) {
+                result.incomplete = true;
+                if (result.incomplete_reason.empty())
+                    result.incomplete_reason = "value_flow_call_boundary_budget";
+                break;
+            }
+            if (trace.endpoint.is_operation) {
+                for (const auto& edge : raw_slice.edges) {
+                    if (!is_call_relation(edge.kind))
+                        continue;
+                    const auto& from = forward ? edge.dependency : edge.dependent;
+                    const auto& to = forward ? edge.dependent : edge.dependency;
+                    if (from == trace.endpoint && to != trace.endpoint)
+                        boundary_pending.push_back(append_call_evidence(
+                            CallBoundaryTrace{to, trace.guard, trace.certainty, trace.call_chain,
+                                              trace.witnesses}, edge));
+                }
+                continue;
+            }
+
+            const auto& source = forward ? current.value : trace.endpoint;
+            const auto& destination = forward ? trace.endpoint : current.value;
+            if (source == destination)
+                continue;
+            const auto source_graph = functions_.find(function_key(source.function));
+            const auto destination_graph = functions_.find(function_key(destination.function));
+            if (source_graph == functions_.end() || destination_graph == functions_.end())
+                continue;
+            const auto source_value = find_value(*source_graph->second, source.id);
+            const auto destination_value = find_value(*destination_graph->second, destination.id);
+            const auto source_width = source_value == source_graph->second->values.end()
+                                          ? std::nullopt : checked_width(source_value->storage);
+            const auto destination_width = destination_value == destination_graph->second->values.end()
+                                               ? std::nullopt : checked_width(destination_value->storage);
+            if (!source_width || !destination_width)
+                continue;
+            // Direct call-effect edges can already connect a callee value to its caller result without carrying an
+            // explicit slice frame. Recover the owning CALL from the persistent call-effect value so the compact
+            // transition still has an auditable call-site route and canonical P-code witness.
+            const auto remember_call_site = [&](const std::optional<GlobalDfgCallSiteId>& site) {
+                if (!site)
+                    return;
+                if (std::ranges::find(trace.call_chain, *site) == trace.call_chain.end())
+                    trace.call_chain.push_back(*site);
+                const auto located = locate_call_locked(*site);
+                if (located.boundary && located.graph) {
+                    const GlobalDfgNodeRef call_witness{located.graph->function, located.graph->graph_version,
+                                                        located.boundary->operation, true};
+                    if (std::ranges::find(trace.witnesses, call_witness) == trace.witnesses.end())
+                        trace.witnesses.push_back(call_witness);
+                }
+            };
+            const auto call_site_candidates = trace.call_chain;
+            for (const auto& site : call_site_candidates)
+                remember_call_site(std::optional<GlobalDfgCallSiteId>{site});
+            remember_call_site(destination_value->call_site);
+            remember_call_site(source_value->call_site);
+            const auto boundary_candidates = trace.witnesses;
+            for (const auto& witness : boundary_candidates) {
+                if (!witness.is_operation)
+                    continue;
+                const auto call_owner = functions_.find(function_key(witness.function));
+                if (call_owner == functions_.end() || call_owner->second->graph_version != witness.graph_version)
+                    continue;
+                const auto boundary = std::ranges::find(call_owner->second->call_boundaries, witness.id,
+                                                        &GlobalDfgCallBoundary::operation);
+                if (boundary != call_owner->second->call_boundaries.end())
+                    remember_call_site(std::optional<GlobalDfgCallSiteId>{boundary->id});
+            }
+            if (*source_width == *destination_width) {
+                auto mappings = linear_mappings(current.ranges, 0U, 0U, *source_width,
+                                                GlobalDfgValueFlowSemantics::exact_identity,
+                                                "Resolved interprocedural path carries selected value bits unchanged",
+                                                forward);
+                for (auto& mapping : mappings)
+                    add_transition(source, destination, std::move(mapping), {}, {},
+                                   GlobalDfgValueFlowRole::payload, trace.guard, trace.certainty,
+                                   trace.call_chain, pending, trace.witnesses);
+            } else {
+                for (const auto& range : current.ranges) {
+                    Mapping mapping{forward ? GlobalDfgBitRange{std::min(range.begin_bit, *source_width),
+                                                                std::min(range.end_bit, *source_width)}
+                                            : GlobalDfgBitRange{0U, *source_width},
+                                    forward ? GlobalDfgBitRange{0U, *destination_width}
+                                            : GlobalDfgBitRange{std::min(range.begin_bit, *destination_width),
+                                                                std::min(range.end_bit, *destination_width)},
+                                    GlobalDfgValueFlowSemantics::unresolved_dependency,
+                                    GlobalDfgValueFlowPrecision::unresolved,
+                                    "Call boundary widths differ; no reviewed subrange map is available"};
+                    add_transition(source, destination, std::move(mapping), {}, {},
+                                   GlobalDfgValueFlowRole::payload, trace.guard, trace.certainty,
+                                   trace.call_chain, pending, trace.witnesses);
+                }
+                result.incomplete = true;
+                if (result.incomplete_reason.empty())
+                    result.incomplete_reason = "unmapped_call_range";
+            }
+        }
+    }
+
+    /// Orders data references deterministically across function revisions and operation/value namespaces.
+    /// @param left First stable graph node.
+    /// @param right Second stable graph node.
+    /// @return True when left sorts before right.
+    const auto node_less = [](const GlobalDfgNodeRef& left, const GlobalDfgNodeRef& right) {
+        const auto left_function = function_key(left.function);
+        const auto right_function = function_key(right.function);
+        if (left_function != right_function)
+            return left_function < right_function;
+        if (left.graph_version != right.graph_version)
+            return left.graph_version < right.graph_version;
+        if (left.is_operation != right.is_operation)
+            return left.is_operation < right.is_operation;
+        return left.id < right.id;
+    };
+    std::ranges::sort(result.nodes, node_less);
+    result.nodes.erase(std::unique(result.nodes.begin(), result.nodes.end()), result.nodes.end());
+    std::ranges::sort(result.transitions, [&](const auto& left, const auto& right) {
+        if (left.source && right.source && *left.source != *right.source)
+            return node_less(*left.source, *right.source);
+        if (left.source.has_value() != right.source.has_value())
+            return left.source.has_value();
+        if (left.destination != right.destination)
+            return node_less(left.destination, right.destination);
+        const auto range_key = [](const auto& ranges) {
+            std::string key;
+            for (const auto& range : ranges)
+                key += std::to_string(range.begin_bit) + ":" + std::to_string(range.end_bit) + ";";
+            return key;
+        };
+        if (range_key(left.destination_ranges) != range_key(right.destination_ranges))
+            return range_key(left.destination_ranges) < range_key(right.destination_ranges);
+        if (left.semantics != right.semantics)
+            return left.semantics < right.semantics;
+        return left.guard < right.guard;
+    });
+    return result;
+}
 
 } // namespace recode::services::global_dfg::detail
 
