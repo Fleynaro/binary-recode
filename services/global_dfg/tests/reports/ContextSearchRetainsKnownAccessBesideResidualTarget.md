@@ -322,11 +322,11 @@ F0_V3(["residual_context_target / V3 local entry<br/>object_pointer"])
 F0_O1["residual_context_target / O1 INT_ADD<br/>ram:0x19000<br/>writes u_28:8<br/>inputs object_pointer, 0x30:8"]
 F0_O2["residual_context_target / O2 LOAD<br/>ram:0x19001<br/>writes u_30:4<br/>inputs 0x1:4, u_28:8"]
 F1_V2 -->|value / def-use / must| F1_O3
-F1_O3 -.->|call input / may| F0_V3
-F0_V1 -->|address / must| F0_O2
-F0_V3 -->|value / def-use / must| F0_O1
-F0_O1 -->|value / def-use / must| F0_V1
-F0_O2 -->|value / def-use / must| F0_V2
+F1_O3 -.->|call input / may / call chain residual_context_caller@ram:102656/g:2/call:102658:0| F0_V3
+F0_V1 -->|address / must / call chain residual_context_caller@ram:102656/g:2/call:102658:0| F0_O2
+F0_V3 -->|value / def-use / must / call chain residual_context_caller@ram:102656/g:2/call:102658:0| F0_O1
+F0_O1 -->|value / def-use / must / call chain residual_context_caller@ram:102656/g:2/call:102658:0| F0_V1
+F0_O2 -->|value / def-use / must / call chain residual_context_caller@ram:102656/g:2/call:102658:0| F0_V2
 class F1_V2 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 F1_V2_FORWARD_NOTE{{"Unresolved remainder: residual_return_target"}}

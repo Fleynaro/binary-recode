@@ -396,7 +396,7 @@ the definitions and machine-state origins that the selected node depends on. The
 local ID, value-versus-operation bit, and optionally the graph version. The service returns:
 
 - stable function/revision-scoped nodes;
-- typed edges, each with a path guard and proof certainty;
+- typed edges, each with a path guard, proof certainty, and the exact outer-to-inner call-site chain that selected it;
 - guarded resolver alternatives and provenance;
 - visited-state count, target snapshot version, and an explicit incomplete marker/reason.
 
@@ -584,8 +584,8 @@ The authoritative signatures and error behavior are in [`IGlobalDataFlowService`
 | `save_portable_snapshot()` | Return versioned JSON containing source snapshots, defaults, and target overlays. |
 | `load_portable_snapshot(json)` | Validate and rebuild in temporary state, then atomically swap on success. |
 | `get_local_graph(function, expected_version?)` | Return the immutable local graph or a not-found/stale diagnostic. |
-| `update_call_targets(call_site, candidates, residual_unknown)` | Replace candidate FunctionKeys for one known site; returns target snapshot revision. |
-| `update_call_targets_at(caller, instruction_address, candidate_entries, residual_unknown)` | Publish one or more externally recovered function entry addresses for an exact transfer instruction. |
+| `update_call_targets(call_site, candidates, residual_unknown, source_change_sequence?)` | Replace candidate FunctionKeys for one known site; an optional producer sequence makes exact replay idempotent and rejects stale or conflicting deltas. |
+| `update_call_targets_at(caller, instruction_address, candidate_entries, residual_unknown, source_change_sequence?)` | Publish one or more externally recovered function entry addresses for an exact transfer instruction, optionally ordered by the producer sequence. |
 | `get_call_targets(call_site)` | Read functions, retained addresses, explicit-overlay status, residual uncertainty, and target-set version. |
 | `resolve_value_at(function, point, location, policy)` | Resolve local pre/post state, expanding relevant call/memory effects on demand. |
 | `resolve_call_input(call_site, callee_location, policy)` | Map caller pre-call state into requested callee-entry storage. |

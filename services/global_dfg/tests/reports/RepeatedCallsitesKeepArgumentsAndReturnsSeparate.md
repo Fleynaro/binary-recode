@@ -351,12 +351,12 @@ F1_V3 -.->|call input / may / target&#40;repeated_callsite_helper@ram:106752&#41
 F0_O1 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41;| F0_V9
 F0_V3 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41;| F0_O1
 F0_V4 -->|value / def-use / must| F0_O3
-F1_O2 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41;| F1_V1
-F0_V1 -.->|call effect / return state / may / target&#40;repeated_callsite_helper@ram:106752&#41;| F1_V2
-F1_O1 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41;| F1_V3
-F1_O1 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41;| F1_V4
-F1_V1 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41;| F1_O1
-F1_V2 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41;| F1_O2
+F1_O2 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41; / call chain repeated_callsite_caller@ram:106496/g:2/call:106497:0| F1_V1
+F0_V1 -.->|call effect / return state / may / target&#40;repeated_callsite_helper@ram:106752&#41; / call chain repeated_callsite_caller@ram:106496/g:2/call:106497:0| F1_V2
+F1_O1 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41; / call chain repeated_callsite_caller@ram:106496/g:2/call:106497:0| F1_V3
+F1_O1 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41; / call chain repeated_callsite_caller@ram:106496/g:2/call:106497:0| F1_V4
+F1_V1 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41; / call chain repeated_callsite_caller@ram:106496/g:2/call:106497:0| F1_O1
+F1_V2 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41; / call chain repeated_callsite_caller@ram:106496/g:2/call:106497:0| F1_O2
 class F0_V4 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
@@ -405,12 +405,12 @@ F1_V3 -.->|call input / may / target&#40;repeated_callsite_helper@ram:106752&#41
 F0_O4 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41;| F0_V11
 F0_V5 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41;| F0_O4
 F0_V6 -->|value / def-use / must| F0_O6
-F1_O2 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41;| F1_V1
-F0_V2 -.->|call effect / return state / may / target&#40;repeated_callsite_helper@ram:106752&#41;| F1_V2
-F1_O1 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41;| F1_V3
-F1_O1 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41;| F1_V4
-F1_V1 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41;| F1_O1
-F1_V2 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41;| F1_O2
+F1_O2 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41; / call chain repeated_callsite_caller@ram:106496/g:2/call:106500:0| F1_V1
+F0_V2 -.->|call effect / return state / may / target&#40;repeated_callsite_helper@ram:106752&#41; / call chain repeated_callsite_caller@ram:106496/g:2/call:106500:0| F1_V2
+F1_O1 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41; / call chain repeated_callsite_caller@ram:106496/g:2/call:106500:0| F1_V3
+F1_O1 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41; / call chain repeated_callsite_caller@ram:106496/g:2/call:106500:0| F1_V4
+F1_V1 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41; / call chain repeated_callsite_caller@ram:106496/g:2/call:106500:0| F1_O1
+F1_V2 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41; / call chain repeated_callsite_caller@ram:106496/g:2/call:106500:0| F1_O2
 class F0_V6 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
@@ -438,7 +438,7 @@ classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222
 
 #### Backward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **28**; nodes: **20**; edges: **20**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **28**; nodes: **20**; edges: **25**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -475,13 +475,18 @@ F0_V4 -->|value / def-use / must| F0_O3
 F0_V5 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41;| F0_O4
 F0_V6 -->|value / def-use / must| F0_O6
 F0_V7 -->|value / def-use / must| F0_O7
-F1_O2 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41;| F1_V1
-F0_V1 -.->|call effect / return state / may / target&#40;repeated_callsite_helper@ram:106752&#41;| F1_V2
-F0_V2 -.->|call effect / return state / may / target&#40;repeated_callsite_helper@ram:106752&#41;| F1_V2
-F1_O1 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41;| F1_V3
-F1_O1 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41;| F1_V4
-F1_V1 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41;| F1_O1
-F1_V2 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41;| F1_O2
+F1_O2 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41; / call chain repeated_callsite_caller@ram:106496/g:2/call:106497:0| F1_V1
+F1_O2 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41; / call chain repeated_callsite_caller@ram:106496/g:2/call:106500:0| F1_V1
+F0_V1 -.->|call effect / return state / may / target&#40;repeated_callsite_helper@ram:106752&#41; / call chain repeated_callsite_caller@ram:106496/g:2/call:106497:0| F1_V2
+F0_V2 -.->|call effect / return state / may / target&#40;repeated_callsite_helper@ram:106752&#41; / call chain repeated_callsite_caller@ram:106496/g:2/call:106500:0| F1_V2
+F1_O1 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41; / call chain repeated_callsite_caller@ram:106496/g:2/call:106497:0| F1_V3
+F1_O1 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41; / call chain repeated_callsite_caller@ram:106496/g:2/call:106500:0| F1_V3
+F1_O1 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41; / call chain repeated_callsite_caller@ram:106496/g:2/call:106497:0| F1_V4
+F1_O1 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41; / call chain repeated_callsite_caller@ram:106496/g:2/call:106500:0| F1_V4
+F1_V1 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41; / call chain repeated_callsite_caller@ram:106496/g:2/call:106497:0| F1_O1
+F1_V1 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41; / call chain repeated_callsite_caller@ram:106496/g:2/call:106500:0| F1_O1
+F1_V2 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41; / call chain repeated_callsite_caller@ram:106496/g:2/call:106497:0| F1_O2
+F1_V2 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41; / call chain repeated_callsite_caller@ram:106496/g:2/call:106500:0| F1_O2
 class F0_V7 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```

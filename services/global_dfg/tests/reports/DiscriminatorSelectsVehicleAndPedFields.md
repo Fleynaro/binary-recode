@@ -137,10 +137,10 @@ F0_B2 -->|e5 fallthrough / in-slot 0| F0_B3
 | Edge | Source | Out slot | Destination | In slot | Predicate | Guard | Back edge |
 |---:|---:|---:|---:|---:|---|---|---|
 | e1 | entry | 0 | B1 | 0 | unconditional | true | no |
-| e2 | B1 | 0 | B4 | 0 | taken | u_40:4 == 0x1:4 | no |
-| e3 | B1 | 1 | B2 | 0 | fallthrough | !(u_40:4 == 0x1:4) | no |
-| e4 | B2 | 0 | B5 | 0 | taken | u_40:4 == 0x2:4 | no |
-| e5 | B2 | 1 | B3 | 0 | fallthrough | !(u_40:4 == 0x2:4) | no |
+| e2 | B1 | 0 | B4 | 0 | taken | value:v5[u_40:4] == 0x1:4 | no |
+| e3 | B1 | 1 | B2 | 0 | fallthrough | value:v5[u_40:4] != 0x1:4 | no |
+| e4 | B2 | 0 | B5 | 0 | taken | value:v5[u_40:4] == 0x2:4 | no |
+| e5 | B2 | 1 | B3 | 0 | fallthrough | value:v5[u_40:4] != 0x2:4 | no |
 </details>
 
 ### Local DFG
@@ -246,22 +246,22 @@ F0_V20 -->|input 0| F0_O23
 | O5 | B1 | ram:0xf004 + 0 | LOAD | V21, V4 | V5 | true | exact under CFG |
 | O6 | B1 | ram:0xf005 + 0 | INT_EQUAL | V5, V23 | V6 | true | exact under CFG |
 | O7 | B1 | ram:0xf006 + 0 | CBRANCH | V24, V6 | — | true | exact under CFG |
-| O8 | B2 | ram:0xf007 + 0 | INT_EQUAL | V5, V25 | V7 | (true && !(u_40:4 == 0x1:4)) | exact under CFG |
-| O9 | B2 | ram:0xf008 + 0 | CBRANCH | V26, V7 | — | (true && !(u_40:4 == 0x1:4)) | exact under CFG |
-| O10 | B3 | ram:0xf009 + 0 | COPY | V27 | V8 | ((true && !(u_40:4 == 0x1:4)) && !(u_40:4 == 0x2:4)) | exact under CFG |
-| O11 | B3 | ram:0xf00a + 0 | RETURN | V20 | — | ((true && !(u_40:4 == 0x1:4)) && !(u_40:4 == 0x2:4)) | exact under CFG |
-| O12 | B4 | ram:0xf00b + 0 | INT_ADD | V19, V28 | V9 | (true && u_40:4 == 0x1:4) | exact under CFG |
-| O13 | B4 | ram:0xf00c + 0 | LOAD | V21, V9 | V10 | (true && u_40:4 == 0x1:4) | exact under CFG |
-| O14 | B4 | ram:0xf00d + 0 | INT_ADD | V19, V29 | V11 | (true && u_40:4 == 0x1:4) | exact under CFG |
-| O15 | B4 | ram:0xf00e + 0 | LOAD | V21, V11 | V12 | (true && u_40:4 == 0x1:4) | exact under CFG |
-| O16 | B4 | ram:0xf00f + 0 | FLOAT_ADD | V10, V12 | V13 | (true && u_40:4 == 0x1:4) | exact under CFG |
-| O17 | B4 | ram:0xf010 + 0 | RETURN | V20 | — | (true && u_40:4 == 0x1:4) | exact under CFG |
-| O18 | B5 | ram:0xf011 + 0 | INT_ADD | V19, V30 | V14 | ((true && !(u_40:4 == 0x1:4)) && u_40:4 == 0x2:4) | exact under CFG |
-| O19 | B5 | ram:0xf012 + 0 | LOAD | V21, V14 | V15 | ((true && !(u_40:4 == 0x1:4)) && u_40:4 == 0x2:4) | exact under CFG |
-| O20 | B5 | ram:0xf013 + 0 | INT_ADD | V19, V31 | V16 | ((true && !(u_40:4 == 0x1:4)) && u_40:4 == 0x2:4) | exact under CFG |
-| O21 | B5 | ram:0xf014 + 0 | LOAD | V21, V16 | V17 | ((true && !(u_40:4 == 0x1:4)) && u_40:4 == 0x2:4) | exact under CFG |
-| O22 | B5 | ram:0xf015 + 0 | FLOAT_ADD | V15, V17 | V18 | ((true && !(u_40:4 == 0x1:4)) && u_40:4 == 0x2:4) | exact under CFG |
-| O23 | B5 | ram:0xf016 + 0 | RETURN | V20 | — | ((true && !(u_40:4 == 0x1:4)) && u_40:4 == 0x2:4) | exact under CFG |
+| O8 | B2 | ram:0xf007 + 0 | INT_EQUAL | V5, V25 | V7 | (true && value:v5[u_40:4] != 0x1:4) | exact under CFG |
+| O9 | B2 | ram:0xf008 + 0 | CBRANCH | V26, V7 | — | (true && value:v5[u_40:4] != 0x1:4) | exact under CFG |
+| O10 | B3 | ram:0xf009 + 0 | COPY | V27 | V8 | ((true && value:v5[u_40:4] != 0x1:4) && value:v5[u_40:4] != 0x2:4) | exact under CFG |
+| O11 | B3 | ram:0xf00a + 0 | RETURN | V20 | — | ((true && value:v5[u_40:4] != 0x1:4) && value:v5[u_40:4] != 0x2:4) | exact under CFG |
+| O12 | B4 | ram:0xf00b + 0 | INT_ADD | V19, V28 | V9 | (true && value:v5[u_40:4] == 0x1:4) | exact under CFG |
+| O13 | B4 | ram:0xf00c + 0 | LOAD | V21, V9 | V10 | (true && value:v5[u_40:4] == 0x1:4) | exact under CFG |
+| O14 | B4 | ram:0xf00d + 0 | INT_ADD | V19, V29 | V11 | (true && value:v5[u_40:4] == 0x1:4) | exact under CFG |
+| O15 | B4 | ram:0xf00e + 0 | LOAD | V21, V11 | V12 | (true && value:v5[u_40:4] == 0x1:4) | exact under CFG |
+| O16 | B4 | ram:0xf00f + 0 | FLOAT_ADD | V10, V12 | V13 | (true && value:v5[u_40:4] == 0x1:4) | exact under CFG |
+| O17 | B4 | ram:0xf010 + 0 | RETURN | V20 | — | (true && value:v5[u_40:4] == 0x1:4) | exact under CFG |
+| O18 | B5 | ram:0xf011 + 0 | INT_ADD | V19, V30 | V14 | ((true && value:v5[u_40:4] != 0x1:4) && value:v5[u_40:4] == 0x2:4) | exact under CFG |
+| O19 | B5 | ram:0xf012 + 0 | LOAD | V21, V14 | V15 | ((true && value:v5[u_40:4] != 0x1:4) && value:v5[u_40:4] == 0x2:4) | exact under CFG |
+| O20 | B5 | ram:0xf013 + 0 | INT_ADD | V19, V31 | V16 | ((true && value:v5[u_40:4] != 0x1:4) && value:v5[u_40:4] == 0x2:4) | exact under CFG |
+| O21 | B5 | ram:0xf014 + 0 | LOAD | V21, V16 | V17 | ((true && value:v5[u_40:4] != 0x1:4) && value:v5[u_40:4] == 0x2:4) | exact under CFG |
+| O22 | B5 | ram:0xf015 + 0 | FLOAT_ADD | V15, V17 | V18 | ((true && value:v5[u_40:4] != 0x1:4) && value:v5[u_40:4] == 0x2:4) | exact under CFG |
+| O23 | B5 | ram:0xf016 + 0 | RETURN | V20 | — | ((true && value:v5[u_40:4] != 0x1:4) && value:v5[u_40:4] == 0x2:4) | exact under CFG |
 </details>
 
 ### SSA values and sparse entries

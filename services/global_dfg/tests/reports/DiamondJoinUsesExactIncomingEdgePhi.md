@@ -98,7 +98,7 @@ F0_B3 -->|e5 unconditional / in-slot 1| F0_B4
 |---:|---:|---:|---:|---:|---|---|---|
 | e1 | entry | 0 | B1 | 0 | unconditional | true | no |
 | e2 | B1 | 0 | B3 | 0 | taken | selector == 0x0:8 | no |
-| e3 | B1 | 1 | B2 | 0 | fallthrough | !(selector == 0x0:8) | no |
+| e3 | B1 | 1 | B2 | 0 | fallthrough | selector != 0x0:8 | no |
 | e4 | B2 | 0 | B4 | 0 | unconditional | true | no |
 | e5 | B3 | 0 | B4 | 1 | unconditional | true | no |
 </details>
@@ -143,11 +143,11 @@ F0_O5 -->|writes u_20:8 / phi e5 slot 1| F0_V11
 |---:|---:|---|---|---|---|---|---|
 | O1 | B1 | ram:0xc000 + 0 | INT_EQUAL | V5, V6 | V1 | true | exact under CFG |
 | O2 | B1 | ram:0xc001 + 0 | CBRANCH | V7, V1 | — | true | exact under CFG |
-| O3 | B2 | ram:0xc002 + 0 | COPY | V8 | V2 | (true && !(selector == 0x0:8)) | exact under CFG |
-| O4 | B2 | ram:0xc003 + 0 | BRANCH | V9 | — | (true && !(selector == 0x0:8)) | exact under CFG |
+| O3 | B2 | ram:0xc002 + 0 | COPY | V8 | V2 | (true && selector != 0x0:8) | exact under CFG |
+| O4 | B2 | ram:0xc003 + 0 | BRANCH | V9 | — | (true && selector != 0x0:8) | exact under CFG |
 | O5 | B3 | ram:0xc004 + 0 | COPY | V10 | V3 | (true && selector == 0x0:8) | exact under CFG |
-| O6 | B4 | ram:0xc005 + 0 | COPY | V11 | V4 | ((true && !(selector == 0x0:8)) \|\| (true && selector == 0x0:8)) | exact under CFG |
-| O7 | B4 | ram:0xc006 + 0 | RETURN | V6 | — | ((true && !(selector == 0x0:8)) \|\| (true && selector == 0x0:8)) | exact under CFG |
+| O6 | B4 | ram:0xc005 + 0 | COPY | V11 | V4 | ((true && selector != 0x0:8) \|\| (true && selector == 0x0:8)) | exact under CFG |
+| O7 | B4 | ram:0xc006 + 0 | RETURN | V6 | — | ((true && selector != 0x0:8) \|\| (true && selector == 0x0:8)) | exact under CFG |
 </details>
 
 ### SSA values and sparse entries

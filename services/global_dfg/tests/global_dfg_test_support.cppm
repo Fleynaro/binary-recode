@@ -96,12 +96,15 @@ microsoft_x64_test_profile() {
 /// @param output Optional destination storage written by the operation.
 /// @param inputs Ordered source varnodes retained exactly as supplied.
 /// @param memory_space Address space selected by a LOAD or STORE operation, when applicable.
+/// @param volatile_access True when the fixture models externally observable or mutable memory.
 /// @return A core-owned portable Low P-code operation.
 [[nodiscard]] recode::core::PcodeOp operation(
     recode::core::PcodeOpcode opcode, std::optional<recode::core::StorageLocation> output,
     std::vector<recode::core::StorageLocation> inputs,
-    std::optional<recode::core::AddressSpaceId> memory_space = std::nullopt) {
-    return recode::core::PcodeOp{opcode, std::move(output), std::move(inputs), std::move(memory_space)};
+    std::optional<recode::core::AddressSpaceId> memory_space = std::nullopt,
+    bool volatile_access = false) {
+    return recode::core::PcodeOp{opcode, std::move(output), std::move(inputs), std::move(memory_space),
+                                 0U, std::nullopt, volatile_access};
 }
 
 /// Creates one decoded instruction snapshot with a single canonical P-code sequence.

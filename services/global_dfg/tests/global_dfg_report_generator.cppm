@@ -1211,6 +1211,14 @@ void write_traversal_diagram(std::ostringstream& output, std::string_view headin
         label += traversal_certainty_text(edge.certainty);
         if (!edge.guard.empty() && edge.guard != "true")
             label += " / " + normalize_storage_tokens(edge.guard);
+        if (!edge.call_chain.empty()) {
+            label += " / call chain ";
+            for (std::size_t index = 0U; index < edge.call_chain.size(); ++index) {
+                if (index != 0U)
+                    label += " -> ";
+                label += edge.call_chain[index];
+            }
+        }
         const auto mermaid_edge = edge.certainty == recode::core::contracts::GlobalDfgProofState::must
                                       ? " -->|"
                                       : " -.->|";

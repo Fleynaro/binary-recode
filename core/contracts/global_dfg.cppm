@@ -358,6 +358,8 @@ struct GlobalDfgMemoryAccess final {
     std::uint32_t size_bytes{};
     /// True when the access changes memory contents.
     bool is_write{};
+    /// True when the original P-code source marks this operation volatile or externally observable.
+    bool volatile_access{};
     /// Immediate predecessor access IDs in the compact ordered memory chain. Transitive may-reach candidates are
     /// recovered by following predecessor links, avoiding one stored edge for every earlier access.
     std::vector<GlobalDfgId> may_reach_accesses;
@@ -623,6 +625,8 @@ struct GlobalDfgSliceEdge final {
     std::string guard{"true"};
     /// Confidence that the represented relationship exists under its recorded guard.
     GlobalDfgProofState certainty{GlobalDfgProofState::unknown};
+    /// Exact outer-to-inner static call-site route that selected this edge; empty for a local-only dependency.
+    std::vector<GlobalDfgCallSiteId> call_chain;
 };
 
 /// Reports graph nodes reached by a bounded global backward or forward dependency traversal.
@@ -649,6 +653,9 @@ struct GlobalDfgContextSearchPolicy final {
     GlobalDfgQueryPolicy query;
     /// Maximum number of caller edges included in one contextual result.
     std::size_t maximum_contexts{256U};
+    /// Optional direct call edge that must be the first hop from the observed function toward its callers.
+    /// Ancestors of that selected invocation may still be explored, but sibling callers are excluded at the root.
+    std::optional<GlobalDfgCallSiteId> root_call_site;
 };
 
 /// Classifies whether a caller's object-tag predicates can execute a callee-local guarded access.
@@ -805,6 +812,8 @@ struct GlobalDfgPortableCallTargetSet final {
     std::vector<Address> candidate_entries;
     /// True while an unlisted target/effect alternative remains possible.
     bool residual_unknown{true};
+    /// Last producer sequence accepted for this target row, when the mutation source is ordered.
+    std::optional<std::uint64_t> source_change_sequence;
 };
 
 /// Returns the currently indexed candidate functions and address-only targets for one call boundary.
@@ -819,6 +828,32 @@ struct GlobalDfgCallTargetSnapshot final {
     bool residual_unknown{true};
     /// Target-set revision captured with the candidate lists.
     std::uint64_t version{};
+    /// Last producer sequence accepted for this row, when updates use the ordered mutation contract.
+    std::optional<std::uint64_t> source_change_sequence;
+};
+
+/// Captures one indexed call boundary, its caller revision, target row, and service-wide target revision coherently.
+struct GlobalDfgCallSiteSnapshot final {
+    /// Stable call boundary identity supplied by the caller.
+    GlobalDfgCallSiteId call_site;
+    /// Function graph that owns the call and its exact continuation.
+    FunctionKey caller;
+    /// Immutable local graph revision that qualifies the call operation ID.
+    std::uint64_t caller_graph_version{};
+    /// Local call boundary containing transfer kind, operation, and any raw direct target.
+    GlobalDfgCallBoundary boundary;
+    /// Candidate targets and residual uncertainty captured under the same service lock.
+    GlobalDfgCallTargetSnapshot targets;
+    /// Service-wide monotone revision used to reject any target-set mutation during a larger query.
+    std::uint64_t target_snapshot_version{};
+};
+
+/// Pins the installed immutable local graphs and call-target coherence revision for whole-program discovery.
+struct GlobalDfgFunctionInventorySnapshot final {
+    /// Deterministically ordered immutable function graphs visible at target_snapshot_version.
+    std::vector<std::shared_ptr<const GlobalDfgLocalGraph>> functions;
+    /// Monotonic service revision changed by graph publication/removal or call-target mutation.
+    std::uint64_t target_snapshot_version{};
 };
 
 /// Portable rebuild input for an isolated service instance; contains no native pointers or derived graph handles.
@@ -869,14 +904,24 @@ public:
     [[nodiscard]] virtual Result<std::shared_ptr<const GlobalDfgLocalGraph>> get_local_graph(
         const FunctionKey& function, std::optional<std::uint64_t> expected_graph_version = {}) const = 0;
 
+    /// Returns every installed local graph and the exact service revision observed under one read lock.
+    /// @return Immutable function inventory and target revision suitable for automatic semantic discovery.
+    /// @errors The current implementation has no recoverable failure path; allocation failure follows the process policy.
+    [[nodiscard]] virtual GlobalDfgFunctionInventorySnapshot get_function_inventory_snapshot() const = 0;
+
     /// Publishes a candidate set for one call without rebuilding its owning local graph.
     /// @param call_site Stable call-boundary identity returned by the local graph.
     /// @param candidates Candidate target functions, retained as one coherent target-set revision.
     /// @param residual_unknown_target True unless the supplied target set is proven exhaustive.
-    /// @return The new monotonic target-set revision.
-    /// @errors Returns resource_unavailable when the call site does not belong to an installed local graph.
+    /// @param source_change_sequence Optional monotone sequence assigned by the mutation producer. Replaying the same
+    ///        sequence and payload is idempotent; stale or same-sequence conflicting payloads are rejected. Omitting
+    ///        the value retains legacy last-writer-wins behavior and clears the sequence watermark for this row.
+    /// @return The new monotonic target-set revision, or the current revision for an idempotent replay.
+    /// @errors Returns resource_unavailable when the call site does not belong to an installed local graph, or
+    ///         conflict when a sequenced update is stale or reuses a sequence for different target facts.
     [[nodiscard]] virtual Result<std::uint64_t> update_call_targets(
-        std::string_view call_site, std::vector<FunctionKey> candidates, bool residual_unknown_target) = 0;
+        std::string_view call_site, std::vector<FunctionKey> candidates, bool residual_unknown_target,
+        std::optional<std::uint64_t> source_change_sequence = {}) = 0;
 
     /// Publishes external target addresses for one CALL/CALLIND or modeled tail JMP instruction.
     /// Candidate entry addresses are resolved against installed function graphs as they become available.
@@ -884,18 +929,28 @@ public:
     /// @param call_instruction Exact machine instruction address that owns the transfer.
     /// @param candidate_entries Possible function entry addresses identified by external analysis.
     /// @param residual_unknown_target True unless the supplied address set is proven exhaustive.
-    /// @return The new monotonic target-set revision.
-    /// @errors Returns resource_unavailable when the caller or matching transfer is not installed, or
-    ///         invalid_argument when multiple transfer boundaries share the exact instruction address.
+    /// @param source_change_sequence Optional monotone sequence assigned by the mutation producer; its replay and
+    ///        stale-update behavior matches update_call_targets.
+    /// @return The new monotonic target-set revision, or the current revision for an idempotent replay.
+    /// @errors Returns resource_unavailable when the caller or matching transfer is not installed, invalid_argument
+    ///         when multiple transfer boundaries share the exact instruction address, or conflict for a stale or
+    ///         same-sequence conflicting producer update.
     [[nodiscard]] virtual Result<std::uint64_t> update_call_targets_at(
         const FunctionKey& caller, const Address& call_instruction, std::vector<Address> candidate_entries,
-        bool residual_unknown_target) = 0;
+        bool residual_unknown_target, std::optional<std::uint64_t> source_change_sequence = {}) = 0;
 
     /// Reads the coherent candidate-target snapshot currently associated with one call boundary.
     /// @param call_site Stable boundary identity returned by the installed local graph.
     /// @return Resolved candidate functions, retained entry addresses, completeness, and target revision.
     /// @errors Returns resource_unavailable when the call boundary is not installed.
     [[nodiscard]] virtual Result<GlobalDfgCallTargetSnapshot> get_call_targets(
+        std::string_view call_site) const = 0;
+
+    /// Reads one call boundary and its target set without scanning the installed function inventory.
+    /// @param call_site Stable call-site identity returned by the owning local graph.
+    /// @return Caller revision, exact local boundary, candidate target row, and global target-set revision.
+    /// @errors Returns resource_unavailable when the call boundary is not installed.
+    [[nodiscard]] virtual Result<GlobalDfgCallSiteSnapshot> get_call_site_snapshot(
         std::string_view call_site) const = 0;
 
     /// Resolves the value in one function immediately before or after a local operation.
@@ -974,7 +1029,8 @@ public:
     /// Finds indexed caller contexts for one memory access without changing its local guard.
     /// @param function Function containing the queried access.
     /// @param memory_access Stable local memory access identity.
-    /// @param policy Context count and call traversal budgets.
+    /// @param policy Context count and call traversal budgets; root_call_site, when present, filters only the first
+    ///        caller edge while retaining ancestors of that selected invocation.
     /// @return Context-specific caller conditions and machine-state binding confidence.
     [[nodiscard]] virtual Result<GlobalDfgContextSearchResult> find_contexts_of_access(
         const FunctionKey& function, GlobalDfgId memory_access, GlobalDfgContextSearchPolicy policy = {}) const = 0;

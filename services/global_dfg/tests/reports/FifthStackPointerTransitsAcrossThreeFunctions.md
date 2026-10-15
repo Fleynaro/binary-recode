@@ -509,8 +509,8 @@ F0_O1 -->|value / def-use / must| F0_V3
 F0_O2 -->|value / def-use / must| F0_V4
 F0_O2 -->|value / def-use / must| F0_V5
 F0_V1 -->|value / def-use / must| F0_O1
-F0_O3 -.->|call input / may| F0_O2
-F1_O2 -.->|call input / may| F0_O3
+F0_O3 -.->|call input / may / call chain stack_transit_A@ram:98304/g:3/call:98306:0| F0_O2
+F1_O2 -.->|call input / may / call chain stack_transit_A@ram:98304/g:3/call:98306:0| F0_O3
 F1_O2 -->|address / must| F1_V1
 F1_O4 -->|value / def-use / must| F1_V2
 F1_O4 -->|address / must| F1_V3
@@ -524,8 +524,8 @@ F1_O3 -->|value / def-use / must| F1_V7
 F1_V1 -->|value / def-use / must| F1_O1
 F1_V2 -->|value / def-use / must| F1_O2
 F1_V3 -->|value / def-use / must| F1_O3
-F1_O5 -.->|call input / may| F1_O4
-F2_O2 -.->|call input / may| F1_O5
+F1_O5 -.->|call input / may / call chain stack_transit_B@ram:98560/g:2/call:98564:0| F1_O4
+F2_O2 -.->|call input / may / call chain stack_transit_B@ram:98560/g:2/call:98564:0| F1_O5
 F2_O2 -->|address / must| F2_V1
 F2_O1 -->|value / def-use / must| F2_V6
 F2_O1 -->|value / def-use / must| F2_V7

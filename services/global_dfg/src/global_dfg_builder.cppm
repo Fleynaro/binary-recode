@@ -1361,6 +1361,7 @@ private:
                                            ? operation.low_pcode.inputs[2].size
                                            : 0U);
             access.is_write = is_store;
+            access.volatile_access = operation.low_pcode.volatile_access;
             access.has_unknown_effect = preceding_unknown_call || graph_.cfg_incomplete;
             if (operation.inputs.size() > 1U) {
                 access.address_value = operation.inputs[1];
@@ -1412,6 +1413,78 @@ private:
         }
     }
 
+    /// Complements a bounded predicate while canonicalizing supported comparison polarity.
+    /// @param expression Predicate spelling produced from linked SSA values.
+    /// @return Canonical opposite comparison when supported; otherwise a visibly negated expression.
+    [[nodiscard]] static std::string complement_condition_text(std::string_view expression) {
+        if (expression.starts_with("!(") && expression.size() >= 3U) {
+            std::size_t depth = 0U;
+            for (std::size_t index = 1U; index < expression.size(); ++index) {
+                if (expression[index] == '(')
+                    ++depth;
+                else if (expression[index] == ')') {
+                    if (depth == 0U)
+                        break;
+                    --depth;
+                    if (depth == 0U) {
+                        if (index + 1U == expression.size())
+                            return complement_condition_text(expression.substr(2U, expression.size() - 3U));
+                        break;
+                    }
+                }
+            }
+        }
+
+        constexpr std::array comparisons{
+            std::pair<std::string_view, std::string_view>{" <=s ", " >s "},
+            std::pair<std::string_view, std::string_view>{" <s ", " >=s "},
+            std::pair<std::string_view, std::string_view>{" <=u ", " >u "},
+            std::pair<std::string_view, std::string_view>{" <u ", " >=u "},
+            std::pair<std::string_view, std::string_view>{" == ", " != "},
+            std::pair<std::string_view, std::string_view>{" != ", " == "},
+            std::pair<std::string_view, std::string_view>{" >s ", " <=s "},
+            std::pair<std::string_view, std::string_view>{" >=s ", " <s "},
+            std::pair<std::string_view, std::string_view>{" >u ", " <=u "},
+            std::pair<std::string_view, std::string_view>{" >=u ", " <u "}};
+        std::optional<std::pair<std::string_view, std::string_view>> matched_comparison;
+        std::size_t comparison_position = std::string_view::npos;
+        for (const auto& [relation, inverse] : comparisons) {
+            const auto position = expression.find(relation);
+            if (position == std::string_view::npos)
+                continue;
+            if (matched_comparison)
+                return "!(" + std::string(expression) + ")";
+            matched_comparison = std::pair{relation, inverse};
+            comparison_position = position;
+        }
+        if (matched_comparison && expression.find_first_of("()") == std::string_view::npos &&
+            expression.find(" && ") == std::string_view::npos &&
+            expression.find(" || ") == std::string_view::npos) {
+            const auto [relation, inverse] = *matched_comparison;
+            return std::string(expression.substr(0U, comparison_position)) + std::string(inverse) +
+                   std::string(expression.substr(comparison_position + relation.size()));
+        }
+        return "!(" + std::string(expression) + ")";
+    }
+
+    /// Renders one comparison operand without conflating different SSA definitions in reused temporary storage.
+    /// @param value_id Linked SSA value consumed by the comparison.
+    /// @param fallback_storage Raw operand storage retained if the graph value is unavailable.
+    /// @return Address-space, width, and definition-qualified operand text.
+    [[nodiscard]] std::string condition_operand_text(GlobalDfgId value_id,
+                                                     const StorageLocation& fallback_storage) const {
+        const auto found = value_indices_.find(value_id);
+        if (found == value_indices_.end())
+            return storage_key(fallback_storage);
+        const auto& value = graph_.values[found->second];
+        if ((value.kind == GlobalDfgValueKind::constant || value.kind == GlobalDfgValueKind::local_entry) &&
+            value.storage)
+            return storage_key(*value.storage);
+        if (value.storage)
+            return "value:v" + std::to_string(value.id) + "[" + storage_key(*value.storage) + "]";
+        return "value:v" + std::to_string(value.id);
+    }
+
     /// Renders a predicate from the branch's linked SSA condition rather than a same-named earlier varnode.
     /// @param value_id SSA value consumed as the conditional branch predicate.
     /// @param active Values already expanded while following boolean operations.
@@ -1455,14 +1528,8 @@ private:
                                   : definition.low_pcode.opcode == PcodeOpcode::int_sless_equal ? " <=s "
                                   : definition.low_pcode.opcode == PcodeOpcode::int_less        ? " <u "
                                                                                                 : " <=u ";
-            const auto left_index = value_indices_.find(inputs[0]);
-            const auto right_index = value_indices_.find(inputs[1]);
-            const auto left = left_index == value_indices_.end() || !graph_.values[left_index->second].storage
-                                  ? storage_key(raw_inputs[0])
-                                  : storage_key(*graph_.values[left_index->second].storage);
-            const auto right = right_index == value_indices_.end() || !graph_.values[right_index->second].storage
-                                   ? storage_key(raw_inputs[1])
-                                   : storage_key(*graph_.values[right_index->second].storage);
+            const auto left = condition_operand_text(inputs[0], raw_inputs[0]);
+            const auto right = condition_operand_text(inputs[1], raw_inputs[1]);
             return left + relation + right;
         };
         switch (definition.low_pcode.opcode) {
@@ -1475,8 +1542,12 @@ private:
             expression = comparison();
             break;
         case PcodeOpcode::bool_negate:
-            expression = inputs.size() == 1U ? "!(" + condition_text(inputs.front(), active) + ")"
-                                             : "unknown(malformed_boolean_negation)";
+            if (inputs.size() == 1U) {
+                const auto inner = condition_text(inputs.front(), active);
+                expression = inner.starts_with("unknown") ? inner : complement_condition_text(inner);
+            } else {
+                expression = "unknown(malformed_boolean_negation)";
+            }
             break;
         case PcodeOpcode::copy:
             expression = inputs.size() == 1U ? condition_text(inputs.front(), active)
@@ -1534,7 +1605,7 @@ private:
             std::set<GlobalDfgId> active;
             auto expression = condition_text(operation.inputs[1], active);
             if (edge.predicate == GlobalDfgEdgePredicate::branch_not_taken)
-                expression = "!(" + expression + ")";
+                expression = complement_condition_text(expression);
             edge.guard_expression = std::move(expression);
         }
     }

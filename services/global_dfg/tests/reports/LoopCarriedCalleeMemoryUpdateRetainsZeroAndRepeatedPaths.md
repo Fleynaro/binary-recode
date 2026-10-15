@@ -100,11 +100,11 @@ F0_B4 -->|e7 fallthrough / in-slot 1| F0_B5
 |---:|---:|---:|---:|---:|---|---|---|
 | e1 | entry | 0 | B1 | 0 | unconditional | true | no |
 | e2 | B1 | 0 | B3 | 0 | taken | loop_condition != 0 | no |
-| e3 | B1 | 1 | B2 | 0 | fallthrough | !(loop_condition != 0) | no |
+| e3 | B1 | 1 | B2 | 0 | fallthrough | loop_condition == 0 | no |
 | e4 | B2 | 0 | B5 | 0 | unconditional | true | no |
 | e5 | B3 | 0 | B4 | 0 | unconditional | true | no |
 | e6 | B4 | 0 | B3 | 1 | taken | value:v1 != 0 | yes |
-| e7 | B4 | 1 | B5 | 1 | fallthrough | !(value:v1 != 0) | no |
+| e7 | B4 | 1 | B5 | 1 | fallthrough | value:v1 == 0 | no |
 </details>
 
 ### Local DFG
@@ -156,13 +156,13 @@ F0_V12 -->|input 0| F0_O9
 |---:|---:|---|---|---|---|---|---|
 | O1 | B1 | ram:0x21000 + 0 | STORE | V5, V6, V7 | — | true | exact under CFG |
 | O2 | B1 | ram:0x21001 + 0 | CBRANCH | V8, V9 | — | true | exact under CFG |
-| O3 | B2 | ram:0x21002 + 0 | BRANCH | V10 | — | (true && !(loop_condition != 0)) | exact under CFG |
+| O3 | B2 | ram:0x21002 + 0 | BRANCH | V10 | — | (true && loop_condition == 0) | exact under CFG |
 | O4 | B3 | ram:0x21003 + 0 | COPY | V6 | V2 | unknown(widened:(true && loop_condition != 0)) | incomplete |
 | O5 | B3 | ram:0x21004 + 0 | CALL | V11 | — | unknown(widened:(true && loop_condition != 0)) | incomplete |
 | O6 | B4 | ram:0x21005 + 0 | CBRANCH | V8, V1 | — | unknown(cfg_path) | incomplete |
-| O7 | B5 | ram:0x21006 + 0 | LOAD | V5, V6 | V3 | unknown(widened:(true && !(loop_condition != 0))) | incomplete |
-| O8 | B5 | ram:0x21007 + 0 | COPY | V3 | V4 | unknown(widened:(true && !(loop_condition != 0))) | incomplete |
-| O9 | B5 | ram:0x21008 + 0 | RETURN | V12 | — | unknown(widened:(true && !(loop_condition != 0))) | incomplete |
+| O7 | B5 | ram:0x21006 + 0 | LOAD | V5, V6 | V3 | unknown(widened:(true && loop_condition == 0)) | incomplete |
+| O8 | B5 | ram:0x21007 + 0 | COPY | V3 | V4 | unknown(widened:(true && loop_condition == 0)) | incomplete |
+| O9 | B5 | ram:0x21008 + 0 | RETURN | V12 | — | unknown(widened:(true && loop_condition == 0)) | incomplete |
 </details>
 
 ### SSA values and sparse entries

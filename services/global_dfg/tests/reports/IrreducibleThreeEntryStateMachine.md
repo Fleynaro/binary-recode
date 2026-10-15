@@ -179,25 +179,25 @@ F0_B12 -->|e21 unconditional / in-slot 2| F0_B7
 | Edge | Source | Out slot | Destination | In slot | Predicate | Guard | Back edge |
 |---:|---:|---:|---:|---:|---|---|---|
 | e1 | entry | 0 | B1 | 0 | unconditional | true | no |
-| e2 | B1 | 0 | B4 | 0 | taken | start == 0x0:4 | no |
-| e3 | B1 | 1 | B2 | 0 | fallthrough | !(start == 0x0:4) | no |
-| e4 | B2 | 0 | B7 | 0 | taken | start == 0x1:4 | no |
-| e5 | B2 | 1 | B3 | 0 | fallthrough | !(start == 0x1:4) | no |
+| e2 | B1 | 0 | B4 | 0 | taken | value:v3[start] == 0x0:4 | no |
+| e3 | B1 | 1 | B2 | 0 | fallthrough | value:v3[start] != 0x0:4 | no |
+| e4 | B2 | 0 | B7 | 0 | taken | value:v3[start] == 0x1:4 | no |
+| e5 | B2 | 1 | B3 | 0 | fallthrough | value:v3[start] != 0x1:4 | no |
 | e6 | B3 | 0 | B10 | 0 | unconditional | true | no |
-| e7 | B4 | 0 | B13 | 0 | taken | left == 0x0:4 | no |
-| e8 | B4 | 1 | B5 | 0 | fallthrough | !(left == 0x0:4) | no |
-| e9 | B5 | 0 | B7 | 1 | taken | bit != 0x0:4 | no |
-| e10 | B5 | 1 | B6 | 0 | fallthrough | !(bit != 0x0:4) | no |
+| e7 | B4 | 0 | B13 | 0 | taken | value:v32[left] == 0x0:4 | no |
+| e8 | B4 | 1 | B5 | 0 | fallthrough | value:v32[left] != 0x0:4 | no |
+| e9 | B5 | 0 | B7 | 1 | taken | value:v9[bit] != 0x0:4 | no |
+| e10 | B5 | 1 | B6 | 0 | fallthrough | value:v9[bit] == 0x0:4 | no |
 | e11 | B6 | 0 | B10 | 1 | unconditional | true | no |
-| e12 | B7 | 0 | B13 | 1 | taken | left == 0x0:4 | no |
-| e13 | B7 | 1 | B8 | 0 | fallthrough | !(left == 0x0:4) | no |
-| e14 | B8 | 0 | B10 | 2 | taken | bit == 0x0:4 | no |
-| e15 | B8 | 1 | B9 | 0 | fallthrough | !(bit == 0x0:4) | no |
+| e12 | B7 | 0 | B13 | 1 | taken | value:v35[left] == 0x0:4 | no |
+| e13 | B7 | 1 | B8 | 0 | fallthrough | value:v35[left] != 0x0:4 | no |
+| e14 | B8 | 0 | B10 | 2 | taken | value:v14[bit] == 0x0:4 | no |
+| e15 | B8 | 1 | B9 | 0 | fallthrough | value:v14[bit] != 0x0:4 | no |
 | e16 | B9 | 0 | B4 | 1 | unconditional | true | yes |
-| e17 | B10 | 0 | B13 | 2 | taken | left == 0x0:4 | no |
-| e18 | B10 | 1 | B11 | 0 | fallthrough | !(left == 0x0:4) | no |
-| e19 | B11 | 0 | B4 | 2 | taken | bit != 0x0:4 | yes |
-| e20 | B11 | 1 | B12 | 0 | fallthrough | !(bit != 0x0:4) | no |
+| e17 | B10 | 0 | B13 | 2 | taken | value:v37[left] == 0x0:4 | no |
+| e18 | B10 | 1 | B11 | 0 | fallthrough | value:v37[left] != 0x0:4 | no |
+| e19 | B11 | 0 | B4 | 2 | taken | value:v20[bit] != 0x0:4 | yes |
+| e20 | B11 | 1 | B12 | 0 | fallthrough | value:v20[bit] == 0x0:4 | no |
 | e21 | B12 | 0 | B7 | 2 | unconditional | true | yes |
 </details>
 
@@ -358,27 +358,27 @@ F0_V38 -->|phi e17 slot 2| F0_V42
 | O3 | B1 | ram:0x8002 + 0 | INT_AND | V25, V26 | V3 | true | exact under CFG |
 | O4 | B1 | ram:0x8003 + 0 | INT_EQUAL | V3, V27 | V4 | true | exact under CFG |
 | O5 | B1 | ram:0x8004 + 0 | CBRANCH | V28, V4 | — | true | exact under CFG |
-| O6 | B2 | ram:0x8005 + 0 | INT_EQUAL | V3, V29 | V5 | (true && !(start == 0x0:4)) | exact under CFG |
-| O7 | B2 | ram:0x8006 + 0 | CBRANCH | V30, V5 | — | (true && !(start == 0x0:4)) | exact under CFG |
-| O8 | B3 | ram:0x8007 + 0 | BRANCH | V31 | — | ((true && !(start == 0x0:4)) && !(start == 0x1:4)) | exact under CFG |
-| O9 | B4 | ram:0x8008 + 0 | INT_EQUAL | V32, V27 | V6 | unknown(widened:(true && start == 0x0:4)) | incomplete |
-| O10 | B4 | ram:0x8009 + 0 | CBRANCH | V33, V6 | — | unknown(widened:(true && start == 0x0:4)) | incomplete |
+| O6 | B2 | ram:0x8005 + 0 | INT_EQUAL | V3, V29 | V5 | (true && value:v3[start] != 0x0:4) | exact under CFG |
+| O7 | B2 | ram:0x8006 + 0 | CBRANCH | V30, V5 | — | (true && value:v3[start] != 0x0:4) | exact under CFG |
+| O8 | B3 | ram:0x8007 + 0 | BRANCH | V31 | — | ((true && value:v3[start] != 0x0:4) && value:v3[start] != 0x1:4) | exact under CFG |
+| O9 | B4 | ram:0x8008 + 0 | INT_EQUAL | V32, V27 | V6 | unknown(widened:(true && value:v3[start] == 0x0:4)) | incomplete |
+| O10 | B4 | ram:0x8009 + 0 | CBRANCH | V33, V6 | — | unknown(widened:(true && value:v3[start] == 0x0:4)) | incomplete |
 | O11 | B5 | ram:0x800a + 0 | INT_SUB | V32, V29 | V7 | unknown(cfg_path) | incomplete |
 | O12 | B5 | ram:0x800b + 0 | INT_XOR | V34, V29 | V8 | unknown(cfg_path) | incomplete |
 | O13 | B5 | ram:0x800c + 0 | INT_AND | V8, V29 | V9 | unknown(cfg_path) | incomplete |
 | O14 | B5 | ram:0x800d + 0 | INT_NOTEQUAL | V9, V27 | V10 | unknown(cfg_path) | incomplete |
 | O15 | B5 | ram:0x800e + 0 | CBRANCH | V30, V10 | — | unknown(cfg_path) | incomplete |
 | O16 | B6 | ram:0x800f + 0 | BRANCH | V31 | — | unknown(cfg_path) | incomplete |
-| O17 | B7 | ram:0x8010 + 0 | INT_EQUAL | V35, V27 | V11 | unknown(widened:((true && !(start == 0x0:4)) && start == 0x1:4)) | incomplete |
-| O18 | B7 | ram:0x8011 + 0 | CBRANCH | V33, V11 | — | unknown(widened:((true && !(start == 0x0:4)) && start == 0x1:4)) | incomplete |
+| O17 | B7 | ram:0x8010 + 0 | INT_EQUAL | V35, V27 | V11 | unknown(widened:((true && value:v3[start] != 0x0:4) && value:v3[start] == 0x1:4)) | incomplete |
+| O18 | B7 | ram:0x8011 + 0 | CBRANCH | V33, V11 | — | unknown(widened:((true && value:v3[start] != 0x0:4) && value:v3[start] == 0x1:4)) | incomplete |
 | O19 | B8 | ram:0x8012 + 0 | INT_SUB | V35, V29 | V12 | unknown(cfg_path) | incomplete |
 | O20 | B8 | ram:0x8013 + 0 | INT_ADD | V36, V26 | V13 | unknown(cfg_path) | incomplete |
 | O21 | B8 | ram:0x8014 + 0 | INT_AND | V13, V26 | V14 | unknown(cfg_path) | incomplete |
 | O22 | B8 | ram:0x8015 + 0 | INT_EQUAL | V14, V27 | V15 | unknown(cfg_path) | incomplete |
 | O23 | B8 | ram:0x8016 + 0 | CBRANCH | V31, V15 | — | unknown(cfg_path) | incomplete |
 | O24 | B9 | ram:0x8017 + 0 | BRANCH | V28 | — | unknown(cfg_path) | incomplete |
-| O25 | B10 | ram:0x8018 + 0 | INT_EQUAL | V37, V27 | V16 | unknown(widened:((true && !(start == 0x0:4)) && !(start == 0x1:4))) | incomplete |
-| O26 | B10 | ram:0x8019 + 0 | CBRANCH | V33, V16 | — | unknown(widened:((true && !(start == 0x0:4)) && !(start == 0x1:4))) | incomplete |
+| O25 | B10 | ram:0x8018 + 0 | INT_EQUAL | V37, V27 | V16 | unknown(widened:((true && value:v3[start] != 0x0:4) && value:v3[start] != 0x1:4)) | incomplete |
+| O26 | B10 | ram:0x8019 + 0 | CBRANCH | V33, V16 | — | unknown(widened:((true && value:v3[start] != 0x0:4) && value:v3[start] != 0x1:4)) | incomplete |
 | O27 | B11 | ram:0x801a + 0 | INT_SUB | V37, V29 | V17 | unknown(cfg_path) | incomplete |
 | O28 | B11 | ram:0x801b + 0 | INT_MULT | V38, V39 | V18 | unknown(cfg_path) | incomplete |
 | O29 | B11 | ram:0x801c + 0 | INT_ADD | V18, V40 | V19 | unknown(cfg_path) | incomplete |
@@ -533,8 +533,8 @@ F0_O2["irreducible_state_machine / O2 COPY<br/>ram:0x8001<br/>writes left<br/>in
 F0_O11["irreducible_state_machine / O11 INT_SUB<br/>ram:0x800a<br/>writes left<br/>inputs left, 0x1:4"]
 F0_O19["irreducible_state_machine / O19 INT_SUB<br/>ram:0x8012<br/>writes left<br/>inputs left, 0x1:4"]
 F0_O27["irreducible_state_machine / O27 INT_SUB<br/>ram:0x801a<br/>writes left<br/>inputs left, 0x1:4"]
-F0_V32 -.->|PHI alternative / may / register:144:4 == 0x0:4| F0_V2
 F0_V32 -.->|PHI alternative / may / unknown&#40;slice_loop_guard&#41;| F0_V2
+F0_V32 -.->|PHI alternative / may / value:v3[register:144:4] == 0x0:4| F0_V2
 F0_V35 -.->|PHI alternative / may / unknown&#40;slice_loop_guard&#41;| F0_V2
 F0_V37 -.->|PHI alternative / may / unknown&#40;slice_loop_guard&#41;| F0_V2
 F0_V35 -.->|PHI alternative / may / unknown&#40;slice_loop_guard&#41;| F0_V7
@@ -543,16 +543,16 @@ F0_V32 -.->|PHI alternative / may / unknown&#40;slice_loop_guard&#41;| F0_V12
 F0_V37 -.->|PHI alternative / may / unknown&#40;slice_loop_guard&#41;| F0_V12
 F0_V32 -.->|PHI alternative / may / unknown&#40;slice_loop_guard&#41;| F0_V17
 F0_V35 -.->|PHI alternative / may / unknown&#40;slice_loop_guard&#41;| F0_V17
-F0_O2 -->|value / def-use / must / register:144:4 == 0x0:4| F0_V24
 F0_O2 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_V24
+F0_O2 -->|value / def-use / must / value:v3[register:144:4] == 0x0:4| F0_V24
 F0_O11 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_V29
 F0_O19 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_V29
 F0_O27 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_V29
 F0_O11 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_V32
 F0_O19 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_V35
 F0_O27 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_V37
-F0_V2 -->|value / def-use / must / register:144:4 == 0x0:4| F0_O2
 F0_V2 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_O2
+F0_V2 -->|value / def-use / must / value:v3[register:144:4] == 0x0:4| F0_O2
 F0_V7 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_O11
 F0_V12 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_O19
 F0_V17 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_O27
@@ -588,16 +588,16 @@ F0_O26["irreducible_state_machine / O26 CBRANCH<br/>ram:0x8019<br/>inputs 0x8021
 F0_O27["irreducible_state_machine / O27 INT_SUB<br/>ram:0x801a<br/>writes left<br/>inputs left, 0x1:4"]
 F0_V6 -->|control / must| F0_O10
 F0_V6 -->|control / must / unknown&#40;slice_loop_guard&#41;| F0_O10
-F0_V7 -.->|PHI alternative / may / register:152:4 != 0x0:4| F0_V35
 F0_V7 -.->|PHI alternative / may / unknown&#40;slice_loop_guard&#41;| F0_V35
+F0_V7 -.->|PHI alternative / may / value:v9[register:152:4] != 0x0:4| F0_V35
 F0_V7 -.->|PHI alternative / may| F0_V37
 F0_V7 -.->|PHI alternative / may / unknown&#40;slice_loop_guard&#41;| F0_V37
-F0_V11 -->|control / must / register:152:4 != 0x0:4| F0_O18
 F0_V11 -->|control / must / unknown&#40;slice_loop_guard&#41;| F0_O18
+F0_V11 -->|control / must / value:v9[register:152:4] != 0x0:4| F0_O18
 F0_V12 -.->|PHI alternative / may / unknown&#40;slice_loop_guard&#41;| F0_V32
-F0_V12 -.->|PHI alternative / may / &#40;register:152:4 != 0x0:4 &amp;&amp; register:152:4 == 0x0:4&#41;| F0_V37
+F0_V12 -.->|PHI alternative / may / &#40;value:v9[register:152:4] != 0x0:4 &amp;&amp; value:v14[register:152:4] == 0x0:4&#41;| F0_V37
 F0_V12 -.->|PHI alternative / may / unknown&#40;slice_loop_guard&#41;| F0_V37
-F0_V16 -->|control / must / &#40;register:152:4 != 0x0:4 &amp;&amp; register:152:4 == 0x0:4&#41;| F0_O26
+F0_V16 -->|control / must / &#40;value:v9[register:152:4] != 0x0:4 &amp;&amp; value:v14[register:152:4] == 0x0:4&#41;| F0_O26
 F0_V16 -->|control / must| F0_O26
 F0_V16 -->|control / must / unknown&#40;slice_loop_guard&#41;| F0_O26
 F0_V17 -.->|PHI alternative / may / unknown&#40;slice_loop_guard&#41;| F0_V32
@@ -606,28 +606,28 @@ F0_V32 -->|value / def-use / must| F0_O9
 F0_V32 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_O9
 F0_V32 -->|value / def-use / must| F0_O11
 F0_V32 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_O11
-F0_V35 -->|value / def-use / must / register:152:4 != 0x0:4| F0_O17
 F0_V35 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_O17
-F0_V35 -->|value / def-use / must / register:152:4 != 0x0:4| F0_O19
+F0_V35 -->|value / def-use / must / value:v9[register:152:4] != 0x0:4| F0_O17
 F0_V35 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_O19
-F0_V37 -->|value / def-use / must / &#40;register:152:4 != 0x0:4 &amp;&amp; register:152:4 == 0x0:4&#41;| F0_O25
+F0_V35 -->|value / def-use / must / value:v9[register:152:4] != 0x0:4| F0_O19
+F0_V37 -->|value / def-use / must / &#40;value:v9[register:152:4] != 0x0:4 &amp;&amp; value:v14[register:152:4] == 0x0:4&#41;| F0_O25
 F0_V37 -->|value / def-use / must| F0_O25
 F0_V37 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_O25
-F0_V37 -->|value / def-use / must / &#40;register:152:4 != 0x0:4 &amp;&amp; register:152:4 == 0x0:4&#41;| F0_O27
+F0_V37 -->|value / def-use / must / &#40;value:v9[register:152:4] != 0x0:4 &amp;&amp; value:v14[register:152:4] == 0x0:4&#41;| F0_O27
 F0_V37 -->|value / def-use / must| F0_O27
 F0_V37 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_O27
 F0_O9 -->|value / def-use / must| F0_V6
 F0_O9 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_V6
 F0_O11 -->|value / def-use / must| F0_V7
 F0_O11 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_V7
-F0_O17 -->|value / def-use / must / register:152:4 != 0x0:4| F0_V11
 F0_O17 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_V11
-F0_O19 -->|value / def-use / must / register:152:4 != 0x0:4| F0_V12
+F0_O17 -->|value / def-use / must / value:v9[register:152:4] != 0x0:4| F0_V11
 F0_O19 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_V12
-F0_O25 -->|value / def-use / must / &#40;register:152:4 != 0x0:4 &amp;&amp; register:152:4 == 0x0:4&#41;| F0_V16
+F0_O19 -->|value / def-use / must / value:v9[register:152:4] != 0x0:4| F0_V12
+F0_O25 -->|value / def-use / must / &#40;value:v9[register:152:4] != 0x0:4 &amp;&amp; value:v14[register:152:4] == 0x0:4&#41;| F0_V16
 F0_O25 -->|value / def-use / must| F0_V16
 F0_O25 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_V16
-F0_O27 -->|value / def-use / must / &#40;register:152:4 != 0x0:4 &amp;&amp; register:152:4 == 0x0:4&#41;| F0_V17
+F0_O27 -->|value / def-use / must / &#40;value:v9[register:152:4] != 0x0:4 &amp;&amp; value:v14[register:152:4] == 0x0:4&#41;| F0_V17
 F0_O27 -->|value / def-use / must| F0_V17
 F0_O27 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_V17
 class F0_V32 traversalOrigin;

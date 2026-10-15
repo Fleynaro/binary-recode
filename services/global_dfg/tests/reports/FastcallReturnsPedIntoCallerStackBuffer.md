@@ -499,19 +499,19 @@ F1_O7["create_ped / O7 COPY<br/>ram:0x1c906<br/>writes RAX<br/>inputs RCX"]
 F0_V3(("ped_value_caller / V3 SSA output<br/>u_20:8<br/>def O2<br/>[TRAVERSAL ORIGIN]"))
 F0_V4(["ped_value_caller / V4 SSA output<br/>RCX<br/>def O3"])
 F0_O3["ped_value_caller / O3 COPY<br/>ram:0x1c802<br/>writes RCX<br/>inputs u_20:8"]
-F1_V1 -->|address / must| F1_O2
-F1_V2 -->|address / must| F1_O4
-F1_V3 -->|address / must| F1_O6
-F1_V5 -->|value / def-use / must| F1_O1
-F1_V5 -->|value / def-use / must| F1_O3
-F1_V5 -->|value / def-use / must| F1_O5
-F1_V5 -->|value / def-use / must| F1_O7
-F1_O1 -->|value / def-use / must| F1_V1
-F1_O3 -->|value / def-use / must| F1_V2
-F1_O5 -->|value / def-use / must| F1_V3
-F1_O7 -->|value / def-use / must| F1_V4
+F1_V1 -->|address / must / call chain ped_value_caller@ram:116736/g:2/call:116739:0| F1_O2
+F1_V2 -->|address / must / call chain ped_value_caller@ram:116736/g:2/call:116739:0| F1_O4
+F1_V3 -->|address / must / call chain ped_value_caller@ram:116736/g:2/call:116739:0| F1_O6
+F1_V5 -->|value / def-use / must / call chain ped_value_caller@ram:116736/g:2/call:116739:0| F1_O1
+F1_V5 -->|value / def-use / must / call chain ped_value_caller@ram:116736/g:2/call:116739:0| F1_O3
+F1_V5 -->|value / def-use / must / call chain ped_value_caller@ram:116736/g:2/call:116739:0| F1_O5
+F1_V5 -->|value / def-use / must / call chain ped_value_caller@ram:116736/g:2/call:116739:0| F1_O7
+F1_O1 -->|value / def-use / must / call chain ped_value_caller@ram:116736/g:2/call:116739:0| F1_V1
+F1_O3 -->|value / def-use / must / call chain ped_value_caller@ram:116736/g:2/call:116739:0| F1_V2
+F1_O5 -->|value / def-use / must / call chain ped_value_caller@ram:116736/g:2/call:116739:0| F1_V3
+F1_O7 -->|value / def-use / must / call chain ped_value_caller@ram:116736/g:2/call:116739:0| F1_V4
 F0_V3 -->|value / def-use / must| F0_O3
-F0_V4 -.->|call input / may| F1_V5
+F0_V4 -.->|call input / may / call chain ped_value_caller@ram:116736/g:2/call:116739:0| F1_V5
 F0_O3 -->|value / def-use / must| F0_V4
 class F0_V3 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;

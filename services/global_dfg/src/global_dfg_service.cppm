@@ -163,6 +163,22 @@ void annotate_query_identity(telemetry::Span& span, const FunctionKey& function)
     return found->id == id ? found : graph.values.end();
 }
 
+/// Renders one linked comparison operand using the exact SSA identity emitted by the CFG guard builder.
+/// @param graph Immutable local graph owning the linked value.
+/// @param value_id Stable SSA value ID consumed by the comparison.
+/// @return Width-qualified storage for constants/entry values or definition-qualified storage for derived values.
+[[nodiscard]] std::string guard_value_key(const GlobalDfgLocalGraph& graph, GlobalDfgId value_id) {
+    const auto value = find_value(graph, value_id);
+    if (value == graph.values.end())
+        return "value:v" + std::to_string(value_id);
+    if ((value->kind == GlobalDfgValueKind::constant || value->kind == GlobalDfgValueKind::local_entry) &&
+        value->storage)
+        return storage_key(*value->storage);
+    if (value->storage)
+        return "value:v" + std::to_string(value->id) + "[" + storage_key(*value->storage) + "]";
+    return "value:v" + std::to_string(value->id);
+}
+
 /// Stores one equality or inequality against an object-relative field loaded by a local access.
 struct GuardTagConstraint final {
     /// Signed byte offset of the discriminator load from its normalized object base.
@@ -231,7 +247,7 @@ struct GuardTagConstraint final {
         const auto value = find_value(graph, *access.content_value);
         if (value == graph.values.end() || !value->storage)
             continue;
-        const auto value_key = storage_key(*value->storage);
+        const auto value_key = guard_value_key(graph, value->id);
         for (const auto& [relation, equality] :
              std::array{std::pair<std::string_view, bool>{" == const:", true},
                         std::pair<std::string_view, bool>{" != const:", false}}) {
@@ -515,6 +531,8 @@ struct CallTargetSet final {
     bool residual_unknown{true};
     /// Revision incremented whenever candidate membership or completeness changes.
     std::uint64_t version{};
+    /// Last accepted ordered producer sequence; absent rows retain legacy unordered update semantics.
+    std::optional<std::uint64_t> source_change_sequence;
 };
 
 /// Locates one immutable caller graph and the call boundary stored inside it.
@@ -659,15 +677,43 @@ public:
         return found->second;
     }
 
+    /// Copies immutable graph handles and their shared mutation revision for automatic semantic scans.
+    /// @return Deterministic graph inventory whose members were all current at target_snapshot_version.
+    [[nodiscard]] GlobalDfgFunctionInventorySnapshot get_function_inventory_snapshot() const override {
+        telemetry::Span span{"global_dfg.service.function_inventory_snapshot", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "global_dfg"};
+        std::shared_lock lock{mutex_};
+        GlobalDfgFunctionInventorySnapshot snapshot;
+        snapshot.target_snapshot_version = target_snapshot_version_;
+        snapshot.functions.reserve(functions_.size());
+        for (const auto& [key, graph] : functions_) {
+            static_cast<void>(key);
+            snapshot.functions.push_back(graph);
+        }
+        std::ranges::sort(snapshot.functions, [](const auto& left, const auto& right) {
+            if (left->function.entry != right->function.entry)
+                return left->function.entry < right->function.entry;
+            return left->function.entity.value() < right->function.entity.value();
+        });
+        span.attribute("recode.global_dfg.function_count", static_cast<std::int64_t>(snapshot.functions.size()));
+        span.attribute("recode.global_dfg.target_snapshot_version",
+                       static_cast<std::int64_t>(snapshot.target_snapshot_version));
+        span.result("ok");
+        return snapshot;
+    }
+
     /// Publishes a candidate set for one call without rebuilding its owning local graph.
     /// @param call_site Stable call-boundary identity returned by the local graph.
     /// @param candidates Candidate target functions, retained as one coherent target-set revision.
     /// @param residual_unknown_target True unless the supplied target set is proven exhaustive.
-    /// @return New call-specific target-set revision.
-    /// @errors Returns resource_unavailable when the call site is not installed.
+    /// @param source_change_sequence Optional producer sequence that rejects delayed updates and makes exact replay a no-op.
+    /// @return New call-specific target-set revision, or the current revision for an idempotent replay.
+    /// @errors Returns resource_unavailable when the call site is not installed, or conflict for stale or reused
+    ///         sequences with different target facts.
     [[nodiscard]] Result<std::uint64_t>
     update_call_targets(std::string_view call_site, std::vector<FunctionKey> candidates,
-                        bool residual_unknown_target) override {
+                        bool residual_unknown_target,
+                        std::optional<std::uint64_t> source_change_sequence = {}) override {
         std::unique_lock publication_lock{publication_mutex_};
         telemetry::Span span{"global_dfg.service.update_call_targets", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "global_dfg"};
@@ -687,8 +733,34 @@ public:
             if (unique_keys.insert(key).second)
                 unique_candidates.push_back(std::move(candidate));
         }
-        const auto [target_set_version, reverse_link_delta] =
-            publish_call_target_set_locked(call_site, std::move(unique_candidates), {}, residual_unknown_target);
+        const auto sequence_check = inspect_target_sequence_locked(
+            call_site, unique_candidates, {}, residual_unknown_target, source_change_sequence);
+        if (!sequence_check) {
+            span.attribute("recode.global_dfg.source_sequence_action", "rejected");
+            span.fail(sequence_check.error(), "producer_sequence_validation");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "global_dfg",
+                                      "call_target_sequence_validation", sequence_check.error());
+            return std::unexpected(sequence_check.error());
+        }
+        // A no-op keeps semantic consumers valid because target membership and completeness did not change.
+        if (sequence_check->has_value()) {
+            span.attribute("recode.global_dfg.source_sequence_action",
+                           "idempotent_or_content_unchanged");
+            span.attribute("recode.global_dfg.target_set_version",
+                           static_cast<std::int64_t>(sequence_check->value()));
+            span.result("unchanged");
+            telemetry::log(telemetry::Severity::info, "global_dfg",
+                           "Call target producer replay left the published target row unchanged",
+                           std::array{telemetry::Field{"recode.global_dfg.source_sequence_action",
+                                                       "idempotent_or_content_unchanged"},
+                                      telemetry::Field{"recode.global_dfg.target_set_version",
+                                                      static_cast<std::int64_t>(sequence_check->value())}});
+            return sequence_check->value();
+        }
+        const auto [target_set_version, reverse_link_delta] = publish_call_target_set_locked(
+            call_site, std::move(unique_candidates), {}, residual_unknown_target, source_change_sequence);
+        span.attribute("recode.global_dfg.source_sequence_action",
+                       source_change_sequence ? "published" : "unordered_override");
         span.attribute("recode.global_dfg.candidate_count",
                        static_cast<std::int64_t>(unique_keys.size()));
         span.attribute("recode.global_dfg.residual_unknown_target", residual_unknown_target);
@@ -715,11 +787,14 @@ public:
     /// @param call_instruction Exact instruction address owning the CALL, CALLIND, or tail JMP.
     /// @param candidate_entries Possible target function entry addresses supplied by external analysis.
     /// @param residual_unknown_target True while an unlisted target or effect remains possible.
-    /// @return Monotonic target-set revision after reverse caller links have been refreshed.
-    /// @errors Returns a typed diagnostic when the caller or a unique transfer at this address is unavailable.
+    /// @param source_change_sequence Optional ordered producer token used to reject delayed address-target updates.
+    /// @return Monotonic target-set revision after reverse caller links have been refreshed, or the unchanged current
+    ///         revision when this is an idempotent replay.
+    /// @errors Returns a typed diagnostic when the caller or transfer is unavailable, when transfer identity is
+    ///         ambiguous, or when the producer sequence is stale or conflicts with an accepted payload.
     [[nodiscard]] Result<std::uint64_t> update_call_targets_at(
         const FunctionKey& caller, const Address& call_instruction, std::vector<Address> candidate_entries,
-        bool residual_unknown_target) override {
+        bool residual_unknown_target, std::optional<std::uint64_t> source_change_sequence = {}) override {
         std::unique_lock publication_lock{publication_mutex_};
         telemetry::Span span{"global_dfg.service.update_call_targets_at", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "global_dfg"};
@@ -765,8 +840,34 @@ public:
                 unique_entries.push_back(std::move(entry));
         }
         std::ranges::sort(unique_entries);
+        const auto sequence_check = inspect_target_sequence_locked(
+            matching_boundary->id, {}, unique_entries, residual_unknown_target, source_change_sequence);
+        if (!sequence_check) {
+            span.attribute("recode.global_dfg.source_sequence_action", "rejected");
+            span.fail(sequence_check.error(), "producer_sequence_validation");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "global_dfg",
+                                      "call_target_sequence_validation", sequence_check.error());
+            return std::unexpected(sequence_check.error());
+        }
+        // A no-op keeps semantic consumers valid because target membership and completeness did not change.
+        if (sequence_check->has_value()) {
+            span.attribute("recode.global_dfg.source_sequence_action",
+                           "idempotent_or_content_unchanged");
+            span.attribute("recode.global_dfg.target_set_version",
+                           static_cast<std::int64_t>(sequence_check->value()));
+            span.result("unchanged");
+            telemetry::log(telemetry::Severity::info, "global_dfg",
+                           "Address-based call target producer replay left the published target row unchanged",
+                           std::array{telemetry::Field{"recode.global_dfg.source_sequence_action",
+                                                       "idempotent_or_content_unchanged"},
+                                      telemetry::Field{"recode.global_dfg.target_set_version",
+                                                      static_cast<std::int64_t>(sequence_check->value())}});
+            return sequence_check->value();
+        }
         const auto [target_set_version, reverse_link_delta] = publish_call_target_set_locked(
-            matching_boundary->id, {}, std::move(unique_entries), residual_unknown_target);
+            matching_boundary->id, {}, std::move(unique_entries), residual_unknown_target, source_change_sequence);
+        span.attribute("recode.global_dfg.source_sequence_action",
+                       source_change_sequence ? "published" : "unordered_override");
         const auto [resolved_targets, residual, published_revision] =
             target_keys_locked(matching_boundary->id, *matching_boundary);
         static_cast<void>(published_revision);
@@ -823,6 +924,7 @@ public:
         }
         if (snapshot.explicit_overlay) {
             const auto& overlay = target_sets_.at(std::string{call_site});
+            snapshot.source_change_sequence = overlay.source_change_sequence;
             snapshot.entries.insert(snapshot.entries.end(), overlay.candidate_entries.begin(),
                                     overlay.candidate_entries.end());
             for (const auto& target : overlay.candidates)
@@ -848,6 +950,71 @@ public:
         span.attribute("recode.global_dfg.explicit_target_overlay", snapshot.explicit_overlay);
         span.attribute("recode.global_dfg.residual_unknown_target", snapshot.residual_unknown);
         span.attribute("recode.global_dfg.target_set_version", static_cast<std::int64_t>(snapshot.version));
+        span.result("ok");
+        return snapshot;
+    }
+
+    /// Captures exact call-site ownership and target provenance through the service's indexed reverse lookup.
+    /// @param call_site Stable call-boundary identity returned by the owning graph.
+    /// @return Caller operation, caller graph revision, local target row, and global target revision from one lock.
+    /// @errors Returns resource_unavailable when the call boundary is no longer installed.
+    [[nodiscard]] Result<GlobalDfgCallSiteSnapshot> get_call_site_snapshot(
+        std::string_view call_site) const override {
+        telemetry::Span span{"global_dfg.service.get_call_site_snapshot", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "global_dfg"};
+        std::shared_lock lock{mutex_};
+        const auto call = locate_call_locked(call_site);
+        if (!call.boundary || !call.graph) {
+            auto error = Error::make(DiagnosticCode::resource_unavailable,
+                                     "Global DFG call boundary is not installed",
+                                     "Use a call-site ID from a currently installed local function graph.");
+            span.fail(error, "get_call_site_snapshot");
+            return std::unexpected(std::move(error));
+        }
+        annotate_query_identity(span, call.graph->function);
+
+        const auto [target_keys, residual, revision] = target_keys_locked(call_site, *call.boundary);
+        GlobalDfgCallTargetSnapshot targets;
+        targets.explicit_overlay = target_sets_.contains(std::string{call_site});
+        targets.residual_unknown = residual;
+        targets.version = revision;
+        for (const auto& key : target_keys) {
+            const auto graph = functions_.find(key);
+            if (graph != functions_.end())
+                targets.functions.push_back(graph->second->function);
+        }
+        if (targets.explicit_overlay) {
+            const auto& overlay = target_sets_.at(std::string{call_site});
+            targets.source_change_sequence = overlay.source_change_sequence;
+            targets.entries.insert(targets.entries.end(), overlay.candidate_entries.begin(),
+                                   overlay.candidate_entries.end());
+            for (const auto& target : overlay.candidates)
+                targets.entries.push_back(target.entry);
+        } else if (call.boundary->direct_target) {
+            targets.entries.push_back(Address{call.graph->function.entry.space, *call.boundary->direct_target});
+        }
+        for (const auto& target : targets.functions)
+            targets.entries.push_back(target.entry);
+        std::ranges::sort(targets.functions, [](const FunctionKey& left, const FunctionKey& right) {
+            return function_key(left) < function_key(right);
+        });
+        targets.functions.erase(std::unique(targets.functions.begin(), targets.functions.end()), targets.functions.end());
+        std::ranges::sort(targets.entries);
+        targets.entries.erase(std::unique(targets.entries.begin(), targets.entries.end()), targets.entries.end());
+
+        GlobalDfgCallSiteSnapshot snapshot;
+        snapshot.call_site = std::string{call_site};
+        snapshot.caller = call.graph->function;
+        snapshot.caller_graph_version = call.graph->graph_version;
+        snapshot.boundary = *call.boundary;
+        snapshot.targets = std::move(targets);
+        snapshot.target_snapshot_version = target_snapshot_version_;
+        span.attribute("recode.global_dfg.graph_version", static_cast<std::int64_t>(snapshot.caller_graph_version));
+        span.attribute("recode.global_dfg.target_snapshot_version",
+                       static_cast<std::int64_t>(snapshot.target_snapshot_version));
+        span.attribute("recode.global_dfg.candidate_function_count",
+                       static_cast<std::int64_t>(snapshot.targets.functions.size()));
+        span.attribute("recode.global_dfg.residual_unknown_target", snapshot.targets.residual_unknown);
         span.result("ok");
         return snapshot;
     }
@@ -882,6 +1049,7 @@ public:
                 portable_target.candidates = target_set.candidates;
                 portable_target.candidate_entries = target_set.candidate_entries;
                 portable_target.residual_unknown = target_set.residual_unknown;
+                portable_target.source_change_sequence = target_set.source_change_sequence;
                 snapshot.call_targets.push_back(std::move(portable_target));
             }
         }
@@ -965,11 +1133,13 @@ public:
             }
             const auto updated = portable_target.candidate_entries.empty()
                                      ? staged.update_call_targets(boundary->id, portable_target.candidates,
-                                                                 portable_target.residual_unknown)
+                                                                 portable_target.residual_unknown,
+                                                                 portable_target.source_change_sequence)
                                      : staged.update_call_targets_at(portable_target.caller,
                                                                      portable_target.call_instruction,
                                                                      portable_target.candidate_entries,
-                                                                     portable_target.residual_unknown);
+                                                                     portable_target.residual_unknown,
+                                                                     portable_target.source_change_sequence);
             if (!updated) {
                 span.fail(updated.error(), "snapshot_target_publish");
                 return std::unexpected(updated.error());
@@ -1096,6 +1266,13 @@ public:
         apply_unknown_remainder_policy(*result, policy);
         result->graph_version = found->second->graph_version;
         result->target_snapshot_version = target_snapshot_version_;
+        // Report bounded composition shape without emitting storage coordinates or source byte contents.
+        std::size_t memory_fragment_count = 0U;
+        for (const auto& alternative : result->alternatives)
+            memory_fragment_count += alternative.value.memory_components.size();
+        span.attribute("recode.global_dfg.memory_fragment_count",
+                       static_cast<std::int64_t>(memory_fragment_count));
+        span.attribute("recode.global_dfg.memory_composition_applied", memory_fragment_count != 0U);
         span.attribute("recode.global_dfg.graph_version", static_cast<std::int64_t>(found->second->graph_version));
         span.attribute("recode.global_dfg.target_snapshot_version",
                        static_cast<std::int64_t>(target_snapshot_version_));
@@ -1433,6 +1610,34 @@ public:
             span.fail(error, "contextual_access");
             return std::unexpected(std::move(error));
         }
+        if (policy.root_call_site) {
+            // Validate the selected first hop before traversing so a misspelled or unrelated callsite cannot turn a
+            // specific-invocation query into an apparently complete empty context set.
+            const auto selected = locate_call_locked(*policy.root_call_site);
+            if (!selected.boundary || !selected.graph) {
+                auto error = missing_call_error();
+                span.fail(error, "root_callsite_lookup");
+                telemetry::log_diagnostic(telemetry::Severity::warning, "global_dfg",
+                                          "context_root_callsite_missing", error);
+                return std::unexpected(std::move(error));
+            }
+            const auto [selected_targets, selected_residual, selected_revision] =
+                target_keys_locked(*policy.root_call_site, *selected.boundary);
+            static_cast<void>(selected_residual);
+            static_cast<void>(selected_revision);
+            if (std::ranges::find(selected_targets, function_key(function)) == selected_targets.end()) {
+                auto error = Error::make(DiagnosticCode::invalid_argument,
+                                         "The selected context call site does not target the observed function",
+                                         "Select a current call site whose target set contains this access's function.");
+                span.fail(error, "root_callsite_target_mismatch");
+                telemetry::log_diagnostic(telemetry::Severity::warning, "global_dfg",
+                                          "context_root_callsite_target_mismatch", error);
+                return std::unexpected(std::move(error));
+            }
+            span.attribute("recode.global_dfg.context.root_callsite_selected", true);
+        } else {
+            span.attribute("recode.global_dfg.context.root_callsite_selected", false);
+        }
         const auto local_guard = found->second->operation_guards.find(access->operation);
         GlobalDfgContextSearchResult result;
         result.target_snapshot_version = target_snapshot_version_;
@@ -1463,6 +1668,35 @@ public:
             result.incomplete = true;
             if (result.incomplete_reason.empty())
                 result.incomplete_reason = std::move(reason);
+        };
+        /// Determines whether one caller call block is reached by the installed function's known local CFG.
+        /// @param graph Immutable caller graph whose synthetic entry edges and exact CFG edges are traversed.
+        /// @param target_block Call block whose reachability controls whether its caller support is live.
+        /// @return True or false when CFG edges establish the answer; no value when unresolved control flow can hide a path.
+        const auto caller_block_reachability = [](const GlobalDfgLocalGraph& graph,
+                                                  const GlobalDfgId target_block) -> std::optional<bool> {
+            std::vector<GlobalDfgId> pending;
+            std::unordered_set<GlobalDfgId> reached;
+            for (const auto& edge : graph.cfg_edges) {
+                if (edge.source != 0U)
+                    continue;
+                if (edge.destination)
+                    pending.push_back(*edge.destination);
+            }
+            while (!pending.empty()) {
+                const auto block = pending.back();
+                pending.pop_back();
+                if (!reached.insert(block).second)
+                    continue;
+                if (block == target_block)
+                    return true;
+                for (const auto& edge : graph.cfg_edges)
+                    if (edge.source == block && edge.destination)
+                        pending.push_back(*edge.destination);
+            }
+            if (graph.cfg_incomplete || graph.has_unmodeled_control_flow)
+                return std::nullopt;
+            return false;
         };
         /// Combines context predicates with a fixed rendering limit to prevent recursive formula growth.
         /// @param existing Guard facts accumulated from closer callers.
@@ -1508,6 +1742,10 @@ public:
             if (incoming == incoming_calls_.end())
                 continue;
             for (const auto& site : incoming->second) {
+                // A specific invocation filters only the first edge leaving the observed function; once that caller
+                // is selected, its own ancestors remain available as provenance for the same invocation.
+                if (current.call_chain.empty() && policy.root_call_site && site != *policy.root_call_site)
+                    continue;
                 if (result.visited_states >= policy.query.maximum_visited_states) {
                     mark_incomplete("context_visited_state_budget");
                     break;
@@ -1525,6 +1763,12 @@ public:
                     mark_incomplete("context_residual_target");
                 if (std::ranges::find(candidate_targets, current.function_key) == candidate_targets.end())
                     continue;
+                const auto call_block_reachable = caller_block_reachability(*owner.graph, owner.boundary->block);
+                if (call_block_reachable == std::optional<bool>{false})
+                    continue;
+                const bool call_reachability_unknown = !call_block_reachable.has_value();
+                if (call_reachability_unknown)
+                    mark_incomplete("caller_callsite_reachability_unknown");
                 if (std::ranges::find(current.call_chain, site) != current.call_chain.end()) {
                     // Repeating a call site would produce infinitely many unrolled context chains; report the
                     // widening so callers cannot mistake the retained finite prefix for an exhaustive result.
@@ -1541,9 +1785,11 @@ public:
                 const auto caller_guard = combine_context_guards(current.accumulated_guard, edge_guard);
                 const bool edge_guard_complete = guard != owner.graph->operation_guards.end() &&
                                                  guard->second.complete &&
+                                                 !call_reachability_unknown &&
                                                  !edge_guard.starts_with("unknown") &&
                                                  !caller_guard.starts_with("unknown");
                 const bool binding_unresolved = current.binding_unresolved || residual_target ||
+                                                call_reachability_unknown ||
                                                 guard == owner.graph->operation_guards.end() ||
                                                 !edge_guard_complete;
                 std::vector<std::optional<StorageLocation>> mapped_bases;
@@ -1729,10 +1975,15 @@ public:
             const auto field_guard = graph.operation_guards.find(field_access.operation);
             if (field_guard == graph.operation_guards.end())
                 continue;
-            // Interpret the complete path predicate so a failed earlier tag comparison is not mistaken for the
-            // value selected by a later equality branch (for example, `tag != 1 && tag == 2`).
-            const auto local_constraints = guard_tag_constraints(
-                graph, candidate.base_storage, field_guard->second.expression);
+            // A condition printed inside a widened loop predicate is one observed route, not a condition that
+            // holds for every execution reaching this access. Only exact, complete local guards may establish a
+            // discriminator equality; retaining an attractive equality substring would invent a variant.
+            const bool exact_local_guard = field_guard->second.complete &&
+                                           field_guard->second.precision == GlobalDfgGuardPrecision::exact_under_cfg;
+            const auto local_constraints = exact_local_guard
+                                               ? guard_tag_constraints(
+                                                     graph, candidate.base_storage, field_guard->second.expression)
+                                               : std::vector<GuardTagConstraint>{};
             // A candidate tag that reaches a disjunctive or unsupported predicate cannot be silently treated as
             // an untagged access: Boolean simplification must not erase uncertainty about object identity.
             const bool candidate_tag_in_guard = std::ranges::any_of(graph.memory_accesses, [&](const auto& access) {
@@ -1758,7 +2009,7 @@ public:
                     const auto value = find_value(graph, *access.content_value);
                     if (value == graph.values.end() || !value->storage)
                         return false;
-                    const auto exact_equality = storage_key(*value->storage) + " == const:" +
+                    const auto exact_equality = guard_value_key(graph, value->id) + " == const:" +
                                                 std::to_string(constraint.value) + ":";
                     return field_guard->second.expression.find(exact_equality) != std::string::npos;
                 });
@@ -1768,18 +2019,18 @@ public:
                 const auto tag_load = find_operation(graph, tag_access->operation);
                 if (tag_value == graph.values.end() || !tag_value->storage || tag_load == graph.operations.end())
                     continue;
-                const auto tag_token = storage_key(*tag_value->storage);
+                const auto tag_token = guard_value_key(graph, tag_value->id);
                 const auto comparison_text = tag_token + " == const:" + std::to_string(constraint.value) + ":";
                 const auto comparison = std::ranges::find_if(graph.operations, [&](const auto& operation) {
                     if (operation.low_pcode.opcode != PcodeOpcode::int_equal ||
-                        operation.low_pcode.inputs.size() < 2U ||
+                        operation.low_pcode.inputs.size() < 2U || operation.inputs.size() < 2U ||
                         field_guard->second.expression.find(comparison_text) == std::string::npos)
                         return false;
                     const auto& left = operation.low_pcode.inputs[0];
                     const auto& right = operation.low_pcode.inputs[1];
-                    return (storage_key(left) == tag_token && right.space.name() == "const" &&
+                    return (operation.inputs[0] == tag_value->id && right.space.name() == "const" &&
                             right.offset == constraint.value) ||
-                           (storage_key(right) == tag_token && left.space.name() == "const" &&
+                           (operation.inputs[1] == tag_value->id && left.space.name() == "const" &&
                             left.offset == constraint.value);
                 });
                 if (comparison == graph.operations.end())
@@ -1902,8 +2153,9 @@ public:
                                     const auto& inputs = comparison.low_pcode.inputs;
                                     if (inputs.size() < 2U)
                                         continue;
-                                    const bool reads_tag = inputs[0] == *tag_value->storage ||
-                                                           inputs[1] == *tag_value->storage;
+                                    const bool reads_tag = comparison.inputs.size() >= 2U &&
+                                                           (comparison.inputs[0] == tag_value->id ||
+                                                            comparison.inputs[1] == tag_value->id);
                                     const auto constant_input = inputs[0].space.name() == "const"
                                                                     ? std::optional<StorageLocation>{inputs[0]}
                                                                     : inputs[1].space.name() == "const"
@@ -1916,8 +2168,11 @@ public:
                                                           : opcode == PcodeOpcode::int_sless ? " <s "
                                                           : opcode == PcodeOpcode::int_less  ? " <u "
                                                                                              : " == ";
-                                    const auto comparison_text = storage_key(inputs[0]) + relation +
-                                                                 storage_key(inputs[1]);
+                                    const auto comparison_text = guard_value_key(*call.graph,
+                                                                                 comparison.inputs[0]) +
+                                                                 relation +
+                                                                 guard_value_key(*call.graph,
+                                                                                 comparison.inputs[1]);
                                     if (call_guard->second.expression.find(comparison_text) == std::string::npos)
                                         continue;
 
@@ -2000,19 +2255,89 @@ private:
     /// @param candidates Function identities supplied by an in-process caller.
     /// @param candidate_entries Function entry addresses supplied by external analysis.
     /// @param residual_unknown_target True when an unlisted target/effect can still occur.
+    /// @param source_change_sequence Ordered producer watermark to retain, or empty for legacy unordered updates.
     /// @return New target-set revision and the number of reverse caller links changed.
     /// @pre The caller holds the graph-state mutex and has serialized publication.
     [[nodiscard]] std::pair<std::uint64_t, std::size_t> publish_call_target_set_locked(
         std::string_view call_site, std::vector<FunctionKey> candidates, std::vector<Address> candidate_entries,
-        bool residual_unknown_target) {
+        bool residual_unknown_target, std::optional<std::uint64_t> source_change_sequence = {}) {
         auto& target_set = target_sets_[std::string{call_site}];
         target_set.candidates = std::move(candidates);
         target_set.candidate_entries = std::move(candidate_entries);
         target_set.residual_unknown = residual_unknown_target;
+        target_set.source_change_sequence = source_change_sequence;
         target_set.version = ++next_target_revision_;
         const auto reverse_link_delta = refresh_incoming_site_locked(call_site);
         ++target_snapshot_version_;
         return {target_set.version, reverse_link_delta};
+    }
+
+    /// Checks sequence ordering and exact-payload replay for one serialized target-row mutation.
+    /// @param call_site Stable call boundary whose current target row is protected by the caller-held graph mutex.
+    /// @param candidates Canonicalized in-process function targets requested by the producer.
+    /// @param candidate_entries Address-only targets requested by the producer.
+    /// @param residual_unknown_target Whether unlisted target effects remain possible.
+    /// @param source_change_sequence Optional producer sequence; absent values preserve legacy overwrite semantics.
+    /// @return Current row revision for an idempotent replay or unchanged higher-sequence payload; empty when publish
+    ///         must proceed. A failed result identifies a stale or conflicting sequence without changing target facts.
+    [[nodiscard]] Result<std::optional<std::uint64_t>> inspect_target_sequence_locked(
+        std::string_view call_site, const std::vector<FunctionKey>& candidates,
+        const std::vector<Address>& candidate_entries, bool residual_unknown_target,
+        std::optional<std::uint64_t> source_change_sequence) {
+        if (!source_change_sequence)
+            return std::optional<std::uint64_t>{};
+        const auto current = target_sets_.find(std::string{call_site});
+        if (current == target_sets_.end() || !current->second.source_change_sequence)
+            return std::optional<std::uint64_t>{};
+
+        const auto previous_sequence = *current->second.source_change_sequence;
+        const bool identical_payload = same_target_payload(current->second, candidates, candidate_entries,
+                                                           residual_unknown_target);
+        if (*source_change_sequence < previous_sequence ||
+            (*source_change_sequence == previous_sequence && !identical_payload)) {
+            return std::unexpected(Error::make(
+                DiagnosticCode::conflict,
+                "Call target producer sequence is stale or was reused for different target facts",
+                "Read the current call-target snapshot and publish a changed target set with a larger producer sequence."));
+        }
+        if (*source_change_sequence == previous_sequence || identical_payload) {
+            // A newer sequence may attest unchanged facts; advance only its watermark without invalidating semantic
+            // consumers whose target membership and completeness did not change.
+            current->second.source_change_sequence = source_change_sequence;
+            return std::optional<std::uint64_t>{current->second.version};
+        }
+        return std::optional<std::uint64_t>{};
+    }
+
+    /// Compares target membership independent of producer vector ordering.
+    /// @param current Previously published target row protected by the graph-state mutex.
+    /// @param candidates Proposed function targets.
+    /// @param candidate_entries Proposed address-only targets.
+    /// @param residual_unknown_target Proposed residual-target completeness bit.
+    /// @return True only when candidate identities, entry addresses, and residual state all match exactly as sets.
+    [[nodiscard]] static bool same_target_payload(const CallTargetSet& current,
+                                                  const std::vector<FunctionKey>& candidates,
+                                                  const std::vector<Address>& candidate_entries,
+                                                  bool residual_unknown_target) {
+        if (current.residual_unknown != residual_unknown_target)
+            return false;
+        std::vector<std::string> current_keys;
+        std::vector<std::string> proposed_keys;
+        current_keys.reserve(current.candidates.size());
+        proposed_keys.reserve(candidates.size());
+        for (const auto& function : current.candidates)
+            current_keys.push_back(function_key(function));
+        for (const auto& function : candidates)
+            proposed_keys.push_back(function_key(function));
+        std::ranges::sort(current_keys);
+        std::ranges::sort(proposed_keys);
+        if (current_keys != proposed_keys)
+            return false;
+        auto current_entries = current.candidate_entries;
+        auto proposed_entries = candidate_entries;
+        std::ranges::sort(current_entries);
+        std::ranges::sort(proposed_entries);
+        return current_entries == proposed_entries;
     }
 
     /// Reserves a globally unique graph revision no lower than the caller's source body revision.
@@ -2750,24 +3075,30 @@ private:
         bool budget_exhausted{};
     };
 
-    /// Resolves absolute byte fragments from unconditional stores in the current basic block.
-    /// @param graph Immutable local graph owning all candidate stores and their SSA content values.
-    /// @param position Block and operation ordinal at the selected point.
-    /// @param location Absolute constant-space memory range requested by the client.
+    /// Resolves address-ordered fragments from unconditional stores to one constant or exact symbolic byte range.
+    /// @param graph Immutable local graph owning candidate stores and their SSA content values.
+    /// @param position Block and operation ordinal at the selected query point.
+    /// @param location Absolute constant-space bytes or an exact object-relative base-plus-offset range.
     /// @param policy Shared per-query work and alias limits.
     /// @param include_selected_operation True when the query point is after its selected operation.
-    /// @return Address-ordered source fragments for a complete local write or for bytes that reach the function
-    ///         entry unchanged; otherwise the caller should use the ordinary conservative memory resolver.
-    [[nodiscard]] MemoryCompositionProbe probe_absolute_memory_composition_locked(
+    /// @return Composed fragments when one straight-line path proves their sources; otherwise an empty probe asks
+    ///         the ordinary memory resolver to preserve CFG, call, alias, or caller-entry uncertainty.
+    [[nodiscard]] MemoryCompositionProbe probe_memory_composition_locked(
         const GlobalDfgLocalGraph& graph, std::pair<GlobalDfgId, std::size_t> position,
         const GlobalDfgLocation& location, const GlobalDfgQueryPolicy& policy,
         bool include_selected_operation) const {
         MemoryCompositionProbe probe;
-        if (!location.memory_contents || location.memory_base || location.memory_offset ||
-            location.storage.space.name() != "const" || location.storage.size == 0U ||
+        const bool absolute_query = location.memory_contents && !location.memory_base && !location.memory_offset &&
+                                    location.storage.space.name() == "const";
+        const bool symbolic_query = location.memory_contents && location.memory_base && location.memory_offset &&
+                                    *location.memory_offset >= 0;
+        if ((!absolute_query && !symbolic_query) || location.storage.size == 0U ||
             location.storage.size > 4096U || position.first == 0U || position.first > graph.blocks.size())
             return probe;
-        if (location.storage.offset > std::numeric_limits<std::uint64_t>::max() - location.storage.size)
+
+        const auto query_start = absolute_query ? location.storage.offset
+                                                : static_cast<std::uint64_t>(*location.memory_offset);
+        if (query_start > std::numeric_limits<std::uint64_t>::max() - location.storage.size)
             return probe;
 
         /// Records the latest store fragment assigned to one byte of the query interval.
@@ -2777,7 +3108,7 @@ private:
             /// Byte displacement within the STORE address interval.
             std::uint32_t source_offset{};
         };
-        const auto query_end = location.storage.offset + location.storage.size;
+        const auto query_end = query_start + location.storage.size;
         std::vector<std::optional<ByteSource>> byte_sources(location.storage.size);
         const auto& block = graph.blocks[static_cast<std::size_t>(position.first - 1U)];
         auto operation_limit = std::min(position.second + (include_selected_operation ? 1U : 0U),
@@ -2794,6 +3125,10 @@ private:
             const auto operation_id = block.operations[--operation_limit];
             ++probe.visited_states;
             const auto& operation = graph.operations[static_cast<std::size_t>(operation_id - 1U)];
+            if (operation.low_pcode.volatile_access &&
+                (!operation.low_pcode.memory_space ||
+                 operation.low_pcode.memory_space == location.memory_space))
+                break;
             const auto call = std::ranges::find(graph.call_boundaries, operation_id,
                                                 &GlobalDfgCallBoundary::operation);
             if (call != graph.call_boundaries.end())
@@ -2802,17 +3137,39 @@ private:
                 operation.low_pcode.inputs.size() < 3U || operation.inputs.size() < 3U)
                 continue;
 
-            // A missing/dynamic space or address may clobber any still-uncovered byte, so exact fragments cannot
-            // skip past it. A known different memory space is safely disjoint from this query.
+            // A store in another address space is disjoint. Missing or mismatched space metadata is a boundary,
+            // because the same numeric offset cannot prove which memory bytes it changes.
             if (location.memory_space && operation.low_pcode.memory_space &&
                 location.memory_space != operation.low_pcode.memory_space)
                 continue;
             if (location.memory_space != operation.low_pcode.memory_space)
                 break;
-            const auto& address = operation.low_pcode.inputs[1];
+
             const auto write_size = operation.low_pcode.inputs[2].size;
-            if (address.space.name() != "const" || write_size == 0U ||
-                address.offset > std::numeric_limits<std::uint64_t>::max() - write_size)
+            if (write_size == 0U)
+                break;
+            std::uint64_t write_start{};
+            if (absolute_query) {
+                const auto& address = operation.low_pcode.inputs[1];
+                if (address.space.name() != "const")
+                    break;
+                write_start = address.offset;
+            } else {
+                // Symbolic composition is sound only when the STORE and requested range share the exact
+                // normalized base expression; a different or opaque pointer remains a possible alias boundary.
+                const auto access_index = operation.memory_access
+                                              ? graph.memory_access_index.find(*operation.memory_access)
+                                              : graph.memory_access_index.end();
+                if (access_index == graph.memory_access_index.end() ||
+                    access_index->second >= graph.memory_accesses.size())
+                    break;
+                const auto& access = graph.memory_accesses[access_index->second];
+                if (access.normalized_base != location.memory_base || !access.normalized_offset ||
+                    *access.normalized_offset < 0)
+                    break;
+                write_start = static_cast<std::uint64_t>(*access.normalized_offset);
+            }
+            if (write_start > std::numeric_limits<std::uint64_t>::max() - write_size)
                 break;
 
             const auto guard = graph.operation_guards.find(operation_id);
@@ -2820,20 +3177,20 @@ private:
                 guard->second.expression != "true")
                 break;
 
-            const auto write_end = address.offset + write_size;
-            const auto overlap_start = std::max(location.storage.offset, address.offset);
+            const auto write_end = write_start + write_size;
+            const auto overlap_start = std::max(query_start, write_start);
             const auto overlap_end = std::min(query_end, write_end);
             if (overlap_start >= overlap_end)
                 continue;
             const auto source = find_value(graph, operation.inputs[2]);
             if (source == graph.values.end())
                 break;
-            for (auto absolute = overlap_start; absolute < overlap_end; ++absolute) {
-                const auto destination_offset = static_cast<std::size_t>(absolute - location.storage.offset);
+            for (auto byte = overlap_start; byte < overlap_end; ++byte) {
+                const auto destination_offset = static_cast<std::size_t>(byte - query_start);
                 if (byte_sources[destination_offset])
                     continue;
                 byte_sources[destination_offset] = ByteSource{
-                    source->id, static_cast<std::uint32_t>(absolute - address.offset)};
+                    source->id, static_cast<std::uint32_t>(byte - write_start)};
             }
         }
         const bool complete_coverage = fully_covered();
@@ -2854,24 +3211,26 @@ private:
         composed.storage = location.storage;
         composed.memory_reaches_entry = !complete_coverage;
         composed.detail = complete_coverage
-                              ? "address_ordered_byte_fragments; scalar endianness is not inferred"
+                              ? (absolute_query ? "address_ordered_byte_fragments; scalar endianness is not inferred"
+                                                : "symbolic_base_address_ordered_byte_fragments; scalar endianness is not inferred")
                               : "partial_address_ordered_byte_fragments; uncovered bytes reach function entry";
-        for (std::size_t start = 0U; start < byte_sources.size();) {
-            if (!byte_sources[start]) {
-                ++start;
+        for (std::size_t start_offset = 0U; start_offset < byte_sources.size();) {
+            if (!byte_sources[start_offset]) {
+                ++start_offset;
                 continue;
             }
-            const auto source_value = byte_sources[start]->value;
-            const auto source_offset = byte_sources[start]->source_offset;
-            std::size_t end = start + 1U;
-            while (end < byte_sources.size() && byte_sources[end] &&
-                   byte_sources[end]->value == source_value &&
-                   byte_sources[end]->source_offset == source_offset + end - start)
-                ++end;
+            const auto source_value = byte_sources[start_offset]->value;
+            const auto source_offset = byte_sources[start_offset]->source_offset;
+            std::size_t end_offset = start_offset + 1U;
+            while (end_offset < byte_sources.size() && byte_sources[end_offset] &&
+                   byte_sources[end_offset]->value == source_value &&
+                   byte_sources[end_offset]->source_offset == source_offset + end_offset - start_offset)
+                ++end_offset;
             composed.memory_components.push_back(GlobalDfgMemoryComponent{
                 GlobalDfgNodeRef{graph.function, graph.graph_version, source_value, false},
-                static_cast<std::uint32_t>(start), source_offset, static_cast<std::uint32_t>(end - start)});
-            start = end;
+                static_cast<std::uint32_t>(start_offset), source_offset,
+                static_cast<std::uint32_t>(end_offset - start_offset)});
+            start_offset = end_offset;
         }
         if (complete_coverage && composed.memory_components.size() < 2U)
             return probe;
@@ -2899,7 +3258,6 @@ private:
         probe.composed_result = std::move(result);
         return probe;
     }
-
     /// Resolves same-function reaching stores across CFG predecessors without assuming heap non-aliasing.
     /// @param graph Function graph that owns the queried memory program point.
     /// @param position Block and operation ordinal selected by the resolver.
@@ -2913,7 +3271,34 @@ private:
         bool include_selected_operation, std::set<std::string>& active_calls, std::size_t call_depth,
         std::size_t pointer_depth) const {
         GlobalDfgResolutionResult result;
-        const auto composition_probe = probe_absolute_memory_composition_locked(
+        if (location.memory_contents && !location.memory_space) {
+            // Without an address-space identity, the same numeric pointer offset may refer to an unrelated region.
+            // Preserve the query as explicit Unknown instead of selecting a store from an arbitrary space.
+            result.has_unresolved_remainder = true;
+            result.incomplete_reason = "memory_space_unknown";
+            append_alternative(result, unknown_alternative(
+                                           graph.function, location.storage,
+                                           "memory contents cannot be matched without an address-space identity"));
+            return result;
+        }
+        const auto& selected_block = graph.blocks[static_cast<std::size_t>(position.first - 1U)];
+        if (!selected_block.operations.empty()) {
+            const auto selected_ordinal = std::min(position.second, selected_block.operations.size() - 1U);
+            const auto selected_operation_id = selected_block.operations[selected_ordinal];
+            const auto& selected_operation = graph.operations[static_cast<std::size_t>(selected_operation_id - 1U)];
+            if (location.memory_contents && selected_operation.low_pcode.volatile_access &&
+                (!selected_operation.low_pcode.memory_space ||
+                 selected_operation.low_pcode.memory_space == location.memory_space)) {
+                // A volatile LOAD/STORE can observe or change device state outside the local memory chain.
+                result.has_unresolved_remainder = true;
+                result.incomplete_reason = "volatile_memory_access";
+                append_alternative(result, unknown_alternative(
+                                               graph.function, location.storage,
+                                               "volatile memory cannot be treated as a stable local value"));
+                return result;
+            }
+        }
+        const auto composition_probe = probe_memory_composition_locked(
             graph, position, location, policy, include_selected_operation);
         if (composition_probe.composed_result)
             return *composition_probe.composed_result;
@@ -3199,6 +3584,19 @@ private:
                 const auto operation_id = block.operations[--point.operation_limit];
                 ++result.visited_states;
                 const auto& operation = graph.operations[static_cast<std::size_t>(operation_id - 1U)];
+                if (operation.low_pcode.volatile_access &&
+                    (!operation.low_pcode.memory_space ||
+                     operation.low_pcode.memory_space == location.memory_space)) {
+                    result.has_unresolved_remainder = true;
+                    result.incomplete_reason = "volatile_memory_access";
+                    auto unknown = unknown_alternative(
+                        graph.function, location.storage,
+                        "volatile access interrupts the local memory-state proof");
+                    unknown.guard = guarded_by_operation(point.guard, operation);
+                    append_alternative(result, std::move(unknown));
+                    path_stopped = true;
+                    break;
+                }
                 const bool call_boundary = std::ranges::any_of(
                     graph.call_boundaries, [&](const GlobalDfgCallBoundary& boundary) {
                         return boundary.operation == operation_id;
@@ -5105,6 +5503,16 @@ private:
             context.push_back(SliceCallFrame{std::move(site), std::move(callee)});
             return context;
         };
+        /// Projects the internal callee-matching frames into the public provenance route for one dependency edge.
+        /// @param context Ordered call frames accumulated while resolving this exact traversal path.
+        /// @return Stable call-site IDs in outer-to-inner order, or an empty list for local-only evidence.
+        const auto public_call_chain = [](const std::vector<SliceCallFrame>& context) {
+            std::vector<GlobalDfgCallSiteId> call_chain;
+            call_chain.reserve(context.size());
+            for (const auto& frame : context)
+                call_chain.push_back(frame.call_site);
+            return call_chain;
+        };
         /// Combines two route predicates without letting an already widened condition grow further.
         /// @param existing Predicate accumulated by the current traversal state.
         /// @param added Predicate introduced by one CFG or caller edge.
@@ -5213,6 +5621,13 @@ private:
                     edge.kind = kind;
                     edge.guard = next.guard;
                     edge.certainty = certainty;
+                    // Entry bindings are selected by the newly entered frame; local and return edges retain the
+                    // active context so identical static endpoints do not erase distinct call-site provenance.
+                    const auto& edge_context = kind == GlobalDfgEdgeKind::call_argument_binding ||
+                                                       next.call_context.size() > current.call_context.size()
+                                                   ? next.call_context
+                                                   : current.call_context;
+                    edge.call_chain = public_call_chain(edge_context);
                     result.edges.push_back(std::move(edge));
                 }
                 pending.push_back(std::move(next));
@@ -5233,6 +5648,7 @@ private:
                 result.edges.push_back(GlobalDfgSliceEdge{dependency, dependent,
                                                          GlobalDfgEdgeKind::call_effect,
                                                          std::move(guard), certainty});
+                result.edges.back().call_chain = public_call_chain(current.call_context);
             };
             /// Selects call-boundary operations in provenance order for interprocedural value and argument routes.
             /// @param provenance Ordered resolver evidence attached to one symbolic result alternative.
@@ -5349,11 +5765,24 @@ private:
                 if (source == destination)
                     return;
                 std::vector<GlobalDfgNodeRef> route{source};
+                auto route_call_chain = public_call_chain(current.call_context);
                 for (const auto& relay : call_relays)
                     if (route.back() != relay)
                         route.push_back(relay);
                 if (route.back() != destination)
                     route.push_back(destination);
+                // Transit-only stack arguments can cross calls without an SSA argument binding, so recover each
+                // relay's exact boundary identity from the immutable caller graph before recording the edge path.
+                for (const auto& relay : call_relays) {
+                    const auto owner = functions_.find(function_key(relay.function));
+                    if (owner == functions_.end() || owner->second->graph_version != relay.graph_version)
+                        continue;
+                    const auto boundary = std::ranges::find(owner->second->call_boundaries, relay.id,
+                                                            &GlobalDfgCallBoundary::operation);
+                    if (boundary != owner->second->call_boundaries.end() &&
+                        std::ranges::find(route_call_chain, boundary->id) == route_call_chain.end())
+                        route_call_chain.push_back(boundary->id);
+                }
                 for (std::size_t index = 1U; index < route.size(); ++index) {
                     const auto& dependency = route[index - 1U];
                     const auto& dependent = route[index];
@@ -5363,7 +5792,7 @@ private:
                     result.nodes.push_back(dependent);
                     result.edges.push_back(GlobalDfgSliceEdge{dependency, dependent,
                                                              GlobalDfgEdgeKind::call_argument_binding,
-                                                             guard, certainty});
+                                                             guard, certainty, route_call_chain});
                 }
             };
             std::string serialized_call_context;
@@ -6021,9 +6450,18 @@ private:
                                     const bool transit_only = value->storage == read_storage && transit_summary &&
                                         transit_summary->state != GlobalDfgProofState::proven_no;
                                     for (const auto& binding : mapped->alternatives) {
-                                        if (!binding.value.function ||
-                                            function_key(*binding.value.function) != function_key(graph.function) ||
-                                            binding.value.value_id != current.node)
+                                        const bool same_graph = binding.value.function &&
+                                            function_key(*binding.value.function) == function_key(graph.function);
+                                        const bool exact_local_value = binding.value.value_id == current.node;
+                                        // Invocation resolution intentionally keeps unchanged ABI inputs symbolic;
+                                        // reconnect that local-entry abstraction only to the exact same storage slice.
+                                        const bool same_implicit_entry =
+                                            binding.value.kind == GlobalDfgValueKind::local_entry &&
+                                            !binding.value.value_id && binding.value.storage &&
+                                            *binding.value.storage == read_storage &&
+                                            value->kind == GlobalDfgValueKind::local_entry &&
+                                            value->storage == read_storage;
+                                        if (!same_graph || (!exact_local_value && !same_implicit_entry))
                                             continue;
                                         const auto bound_guard = combine_guard(current.guard, binding.guard);
                                         if (bound_guard.starts_with("unknown"))
@@ -6776,7 +7214,9 @@ private:
                 return left.kind < right.kind;
             if (left.guard != right.guard)
                 return left.guard < right.guard;
-            return left.certainty < right.certainty;
+            if (left.certainty != right.certainty)
+                return left.certainty < right.certainty;
+            return left.call_chain < right.call_chain;
         });
         result.edges.erase(std::unique(result.edges.begin(), result.edges.end(), [](const auto& left, const auto& right) {
                                return function_key(left.dependency.function) ==
@@ -6789,7 +7229,7 @@ private:
                                       left.dependent.id == right.dependent.id &&
                                       left.dependent.is_operation == right.dependent.is_operation &&
                                       left.kind == right.kind && left.guard == right.guard &&
-                                      left.certainty == right.certainty;
+                                      left.certainty == right.certainty && left.call_chain == right.call_chain;
                            }),
                            result.edges.end());
         apply_unknown_remainder_policy(result, policy);

@@ -49,7 +49,7 @@ These rows show demand-driven `resolve_call_input` results. A raw `LOAD` reads m
 
 | Call site | Callee function | Requested callee location | Callee LOAD | Resolved value / guard | Caller STORE evidence | Result |
 |---|---|---|---|---|---|---|
-| guarded_shared_callsite -> guarded_shared_callee | guarded_shared_callee | `RCX_input` | No direct callee LOAD supplied | guarded_shared_callsite SSA output V2 (`RCX_input`): local SSA value when `((true && !(register:128:1 != 0)) \|\| (true && register:128:1 != 0))`<br/>guarded_shared_callsite SSA output V1 (`RCX_input`): local SSA value when `((true && !(register:128:1 != 0)) \|\| (true && register:128:1 != 0))` | No exact caller STORE in query provenance | complete |
+| guarded_shared_callsite -> guarded_shared_callee | guarded_shared_callee | `RCX_input` | No direct callee LOAD supplied | guarded_shared_callsite SSA output V2 (`RCX_input`): local SSA value when `((true && register:128:1 != 0) \|\| (true && register:128:1 == 0))`<br/>guarded_shared_callsite SSA output V1 (`RCX_input`): local SSA value when `((true && register:128:1 != 0) \|\| (true && register:128:1 == 0))` | No exact caller STORE in query provenance | complete |
 
 ## Function guarded_shared_callsite
 
@@ -102,7 +102,7 @@ F0_B4 -->|e6 unconditional / in-slot 0| F0_B5
 |---:|---:|---:|---:|---:|---|---|---|
 | e1 | entry | 0 | B1 | 0 | unconditional | true | no |
 | e2 | B1 | 0 | B3 | 0 | taken | alternate_condition != 0 | no |
-| e3 | B1 | 1 | B2 | 0 | fallthrough | !(alternate_condition != 0) | no |
+| e3 | B1 | 1 | B2 | 0 | fallthrough | alternate_condition == 0 | no |
 | e4 | B2 | 0 | B4 | 0 | unconditional | true | no |
 | e5 | B3 | 0 | B4 | 1 | unconditional | true | no |
 | e6 | B4 | 0 | B5 | 0 | unconditional | true | no |
@@ -144,11 +144,11 @@ F0_V9 -->|input 0| F0_O6
 | Op | Block | Address + ordinal | Low P-code | SSA inputs | SSA output | Local guard | Guard precision |
 |---:|---:|---|---|---|---|---|---|
 | O1 | B1 | ram:0x15000 + 0 | CBRANCH | V3, V4 | — | true | exact under CFG |
-| O2 | B2 | ram:0x15001 + 0 | COPY | V5 | V1 | (true && !(alternate_condition != 0)) | exact under CFG |
-| O3 | B2 | ram:0x15002 + 0 | BRANCH | V6 | — | (true && !(alternate_condition != 0)) | exact under CFG |
+| O2 | B2 | ram:0x15001 + 0 | COPY | V5 | V1 | (true && alternate_condition == 0) | exact under CFG |
+| O3 | B2 | ram:0x15002 + 0 | BRANCH | V6 | — | (true && alternate_condition == 0) | exact under CFG |
 | O4 | B3 | ram:0x15003 + 0 | COPY | V7 | V2 | (true && alternate_condition != 0) | exact under CFG |
-| O5 | B4 | ram:0x15004 + 0 | CALL | V8 | — | ((true && !(alternate_condition != 0)) \|\| (true && alternate_condition != 0)) | exact under CFG |
-| O6 | B5 | ram:0x15005 + 0 | RETURN | V9 | — | ((true && !(alternate_condition != 0)) \|\| (true && alternate_condition != 0)) | exact under CFG |
+| O5 | B4 | ram:0x15004 + 0 | CALL | V8 | — | ((true && alternate_condition != 0) \|\| (true && alternate_condition == 0)) | exact under CFG |
+| O6 | B5 | ram:0x15005 + 0 | RETURN | V9 | — | ((true && alternate_condition != 0) \|\| (true && alternate_condition == 0)) | exact under CFG |
 </details>
 
 ### SSA values and sparse entries
@@ -333,9 +333,9 @@ F1_V1(["guarded_shared_callee / V1 SSA output<br/>RAX_return<br/>def O1"])
 F1_V2(["guarded_shared_callee / V2 local entry<br/>RCX_input"])
 F1_O1["guarded_shared_callee / O1 COPY<br/>ram:0x15100<br/>writes RAX_return<br/>inputs RCX_input"]
 F0_V1(("guarded_shared_callsite / V1 SSA output<br/>RCX_input<br/>def O2<br/>[TRAVERSAL ORIGIN]"))
-F1_V2 -->|value / def-use / must / &#40;&#40;true &amp;&amp; !&#40;register:128:1 != 0&#41;&#41; &#124;&#124; &#40;true &amp;&amp; register:128:1 != 0&#41;&#41;| F1_O1
-F1_O1 -->|value / def-use / must / &#40;&#40;true &amp;&amp; !&#40;register:128:1 != 0&#41;&#41; &#124;&#124; &#40;true &amp;&amp; register:128:1 != 0&#41;&#41;| F1_V1
-F0_V1 -.->|call input / may / &#40;&#40;true &amp;&amp; !&#40;register:128:1 != 0&#41;&#41; &#124;&#124; &#40;true &amp;&amp; register:128:1 != 0&#41;&#41;| F1_V2
+F1_V2 -->|value / def-use / must / &#40;&#40;true &amp;&amp; register:128:1 != 0&#41; &#124;&#124; &#40;true &amp;&amp; register:128:1 == 0&#41;&#41; / call chain guarded_shared_callsite@ram:86016/g:2/call:86020:0| F1_O1
+F1_O1 -->|value / def-use / must / &#40;&#40;true &amp;&amp; register:128:1 != 0&#41; &#124;&#124; &#40;true &amp;&amp; register:128:1 == 0&#41;&#41; / call chain guarded_shared_callsite@ram:86016/g:2/call:86020:0| F1_V1
+F0_V1 -.->|call input / may / &#40;&#40;true &amp;&amp; register:128:1 != 0&#41; &#124;&#124; &#40;true &amp;&amp; register:128:1 == 0&#41;&#41; / call chain guarded_shared_callsite@ram:86016/g:2/call:86020:0| F1_V2
 class F0_V1 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```

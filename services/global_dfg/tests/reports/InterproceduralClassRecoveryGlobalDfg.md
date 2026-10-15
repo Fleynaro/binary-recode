@@ -185,9 +185,9 @@ Completeness: **complete**; reason: `none`; visited states: **14**; target snaps
 
 | Context | Call-site chain | Caller guard | Callee-local guard | Predicate compatibility | Object binding | Context status | Graph revision | Target snapshot |
 |---:|---|---|---|---|---|---|---:|---:|
-| 1 | entity_parameter_B@ram:77824/g:24/call:77824:0 | true | (true && unique:65832:4 == const:1:4) (complete) | unknown | unproven | resolved context | 6 | 28 |
-| 2 | handle_vehicle@ram:69632/g:18/call:69637:0 | (true && unique:69896:4 == const:1:4) | (true && unique:65832:4 == const:1:4) (complete) | compatible | proven | resolved context | 6 | 28 |
-| 3 | entity_parameter_B@ram:77824/g:24/call:77824:0<br/>entity_parameter_A@ram:78080/g:25/call:78080:0 | true | (true && unique:65832:4 == const:1:4) (complete) | unknown | unproven | resolved context | 6 | 28 |
+| 1 | entity_parameter_B@ram:77824/g:24/call:77824:0 | true | (true && value:v5[unique:65832:4] == const:1:4) (complete) | unknown | unproven | resolved context | 6 | 28 |
+| 2 | handle_vehicle@ram:69632/g:18/call:69637:0 | (true && value:v2[unique:69896:4] == const:1:4) | (true && value:v5[unique:65832:4] == const:1:4) (complete) | compatible | proven | resolved context | 6 | 28 |
+| 3 | entity_parameter_B@ram:77824/g:24/call:77824:0<br/>entity_parameter_A@ram:78080/g:25/call:78080:0 | true | (true && value:v5[unique:65832:4] == const:1:4) (complete) | unknown | unproven | resolved context | 6 | 28 |
 
 
 ### Entity ped_value contexts
@@ -196,9 +196,9 @@ Completeness: **complete**; reason: `none`; visited states: **14**; target snaps
 
 | Context | Call-site chain | Caller guard | Callee-local guard | Predicate compatibility | Object binding | Context status | Graph revision | Target snapshot |
 |---:|---|---|---|---|---|---|---:|---:|
-| 1 | entity_parameter_B@ram:77824/g:24/call:77824:0 | true | ((true && !(unique:65832:4 == const:1:4)) && unique:65832:4 == const:2:4) (complete) | unknown | unproven | resolved context | 6 | 28 |
-| 2 | handle_ped@ram:73728/g:19/call:73733:0 | (true && unique:73992:4 == const:2:4) | ((true && !(unique:65832:4 == const:1:4)) && unique:65832:4 == const:2:4) (complete) | compatible | proven | resolved context | 6 | 28 |
-| 3 | entity_parameter_B@ram:77824/g:24/call:77824:0<br/>entity_parameter_A@ram:78080/g:25/call:78080:0 | true | ((true && !(unique:65832:4 == const:1:4)) && unique:65832:4 == const:2:4) (complete) | unknown | unproven | resolved context | 6 | 28 |
+| 1 | entity_parameter_B@ram:77824/g:24/call:77824:0 | true | ((true && value:v5[unique:65832:4] != const:1:4) && value:v5[unique:65832:4] == const:2:4) (complete) | unknown | unproven | resolved context | 6 | 28 |
+| 2 | handle_ped@ram:73728/g:19/call:73733:0 | (true && value:v2[unique:73992:4] == const:2:4) | ((true && value:v5[unique:65832:4] != const:1:4) && value:v5[unique:65832:4] == const:2:4) (complete) | compatible | proven | resolved context | 6 | 28 |
+| 3 | entity_parameter_B@ram:77824/g:24/call:77824:0<br/>entity_parameter_A@ram:78080/g:25/call:78080:0 | true | ((true && value:v5[unique:65832:4] != const:1:4) && value:v5[unique:65832:4] == const:2:4) (complete) | unknown | unproven | resolved context | 6 | 28 |
 
 
 ### Actor player_value contexts
@@ -207,7 +207,7 @@ Completeness: **complete**; reason: `none`; visited states: **8**; target snapsh
 
 | Context | Call-site chain | Caller guard | Callee-local guard | Predicate compatibility | Object binding | Context status | Graph revision | Target snapshot |
 |---:|---|---|---|---|---|---|---:|---:|
-| 1 | actor_player_guard@ram:135168/g:20/call:135173:0 | (true && unique:135432:4 == const:10:4) | (true && unique:131368:4 == const:10:4) (complete) | compatible | proven | resolved context | 8 | 28 |
+| 1 | actor_player_guard@ram:135168/g:20/call:135173:0 | (true && value:v2[unique:135432:4] == const:10:4) | (true && value:v5[unique:131368:4] == const:10:4) (complete) | compatible | proven | resolved context | 8 | 28 |
 
 
 ### Actor npc_value contexts
@@ -216,7 +216,7 @@ Completeness: **complete**; reason: `none`; visited states: **8**; target snapsh
 
 | Context | Call-site chain | Caller guard | Callee-local guard | Predicate compatibility | Object binding | Context status | Graph revision | Target snapshot |
 |---:|---|---|---|---|---|---|---:|---:|
-| 1 | actor_npc_guard@ram:139264/g:21/call:139269:0 | (true && unique:139528:4 == const:11:4) | ((true && !(unique:131368:4 == const:10:4)) && unique:131368:4 == const:11:4) (complete) | compatible | proven | resolved context | 8 | 28 |
+| 1 | actor_npc_guard@ram:139264/g:21/call:139269:0 | (true && value:v2[unique:139528:4] == const:11:4) | ((true && value:v5[unique:131368:4] != const:10:4) && value:v5[unique:131368:4] == const:11:4) (complete) | compatible | proven | resolved context | 8 | 28 |
 
 
 ## Function xxx_constructor
@@ -1175,10 +1175,10 @@ F5_B2 -->|e5 fallthrough / in-slot 0| F5_B3
 | Edge | Source | Out slot | Destination | In slot | Predicate | Guard | Back edge |
 |---:|---:|---:|---:|---:|---|---|---|
 | e1 | entry | 0 | B1 | 0 | unconditional | true | no |
-| e2 | B1 | 0 | B4 | 0 | taken | u_10128:4 == 0x1:4 | no |
-| e3 | B1 | 1 | B2 | 0 | fallthrough | !(u_10128:4 == 0x1:4) | no |
-| e4 | B2 | 0 | B5 | 0 | taken | u_10128:4 == 0x2:4 | no |
-| e5 | B2 | 1 | B3 | 0 | fallthrough | !(u_10128:4 == 0x2:4) | no |
+| e2 | B1 | 0 | B4 | 0 | taken | value:v5[u_10128:4] == 0x1:4 | no |
+| e3 | B1 | 1 | B2 | 0 | fallthrough | value:v5[u_10128:4] != 0x1:4 | no |
+| e4 | B2 | 0 | B5 | 0 | taken | value:v5[u_10128:4] == 0x2:4 | no |
+| e5 | B2 | 1 | B3 | 0 | fallthrough | value:v5[u_10128:4] != 0x2:4 | no |
 </details>
 
 ### Local DFG
@@ -1325,34 +1325,34 @@ F5_V30 -->|input 0| F5_O35
 | O5 | B1 | ram:0x10004 + 0 | LOAD | V31, V4 | V5 | true | exact under CFG |
 | O6 | B1 | ram:0x10005 + 0 | INT_EQUAL | V5, V33 | V6 | true | exact under CFG |
 | O7 | B1 | ram:0x10006 + 0 | CBRANCH | V34, V6 | — | true | exact under CFG |
-| O8 | B2 | ram:0x10007 + 0 | INT_EQUAL | V5, V35 | V7 | (true && !(u_10128:4 == 0x1:4)) | exact under CFG |
-| O9 | B2 | ram:0x10008 + 0 | CBRANCH | V36, V7 | — | (true && !(u_10128:4 == 0x1:4)) | exact under CFG |
-| O10 | B3 | ram:0x10009 + 0 | RETURN | V30 | — | ((true && !(u_10128:4 == 0x1:4)) && !(u_10128:4 == 0x2:4)) | exact under CFG |
-| O11 | B4 | ram:0x1000a + 0 | INT_ADD | V29, V37 | V8 | (true && u_10128:4 == 0x1:4) | exact under CFG |
-| O12 | B4 | ram:0x1000b + 0 | LOAD | V31, V8 | V9 | (true && u_10128:4 == 0x1:4) | exact under CFG |
-| O13 | B4 | ram:0x1000c + 0 | COPY | V9 | V10 | (true && u_10128:4 == 0x1:4) | exact under CFG |
-| O14 | B4 | ram:0x1000d + 0 | INT_ADD | V29, V38 | V11 | (true && u_10128:4 == 0x1:4) | exact under CFG |
-| O15 | B4 | ram:0x1000e + 0 | LOAD | V31, V11 | V12 | (true && u_10128:4 == 0x1:4) | exact under CFG |
-| O16 | B4 | ram:0x1000f + 0 | INT_ADD | V12, V37 | V13 | (true && u_10128:4 == 0x1:4) | exact under CFG |
-| O17 | B4 | ram:0x10010 + 0 | LOAD | V31, V13 | V14 | (true && u_10128:4 == 0x1:4) | exact under CFG |
-| O18 | B4 | ram:0x10011 + 0 | COPY | V14 | V15 | (true && u_10128:4 == 0x1:4) | exact under CFG |
-| O19 | B4 | ram:0x10012 + 0 | INT_ADD | V29, V39 | V16 | (true && u_10128:4 == 0x1:4) | exact under CFG |
-| O20 | B4 | ram:0x10013 + 0 | LOAD | V31, V16 | V17 | (true && u_10128:4 == 0x1:4) | exact under CFG |
-| O21 | B4 | ram:0x10014 + 0 | INT_ADD | V17, V37 | V18 | (true && u_10128:4 == 0x1:4) | exact under CFG |
-| O22 | B4 | ram:0x10015 + 0 | LOAD | V31, V18 | V19 | (true && u_10128:4 == 0x1:4) | exact under CFG |
-| O23 | B4 | ram:0x10016 + 0 | INT_ADD | V29, V37 | V20 | (true && u_10128:4 == 0x1:4) | exact under CFG |
-| O24 | B4 | ram:0x10017 + 0 | STORE | V31, V20, V40 | — | (true && u_10128:4 == 0x1:4) | exact under CFG |
-| O25 | B4 | ram:0x10018 + 0 | RETURN | V30 | — | (true && u_10128:4 == 0x1:4) | exact under CFG |
-| O26 | B5 | ram:0x10019 + 0 | INT_ADD | V29, V41 | V21 | ((true && !(u_10128:4 == 0x1:4)) && u_10128:4 == 0x2:4) | exact under CFG |
-| O27 | B5 | ram:0x1001a + 0 | LOAD | V31, V21 | V22 | ((true && !(u_10128:4 == 0x1:4)) && u_10128:4 == 0x2:4) | exact under CFG |
-| O28 | B5 | ram:0x1001b + 0 | COPY | V22 | V23 | ((true && !(u_10128:4 == 0x1:4)) && u_10128:4 == 0x2:4) | exact under CFG |
-| O29 | B5 | ram:0x1001c + 0 | INT_ADD | V29, V38 | V24 | ((true && !(u_10128:4 == 0x1:4)) && u_10128:4 == 0x2:4) | exact under CFG |
-| O30 | B5 | ram:0x1001d + 0 | LOAD | V31, V24 | V25 | ((true && !(u_10128:4 == 0x1:4)) && u_10128:4 == 0x2:4) | exact under CFG |
-| O31 | B5 | ram:0x1001e + 0 | INT_ADD | V25, V37 | V26 | ((true && !(u_10128:4 == 0x1:4)) && u_10128:4 == 0x2:4) | exact under CFG |
-| O32 | B5 | ram:0x1001f + 0 | LOAD | V31, V26 | V27 | ((true && !(u_10128:4 == 0x1:4)) && u_10128:4 == 0x2:4) | exact under CFG |
-| O33 | B5 | ram:0x10020 + 0 | INT_ADD | V29, V41 | V28 | ((true && !(u_10128:4 == 0x1:4)) && u_10128:4 == 0x2:4) | exact under CFG |
-| O34 | B5 | ram:0x10021 + 0 | STORE | V31, V28, V42 | — | ((true && !(u_10128:4 == 0x1:4)) && u_10128:4 == 0x2:4) | exact under CFG |
-| O35 | B5 | ram:0x10022 + 0 | RETURN | V30 | — | ((true && !(u_10128:4 == 0x1:4)) && u_10128:4 == 0x2:4) | exact under CFG |
+| O8 | B2 | ram:0x10007 + 0 | INT_EQUAL | V5, V35 | V7 | (true && value:v5[u_10128:4] != 0x1:4) | exact under CFG |
+| O9 | B2 | ram:0x10008 + 0 | CBRANCH | V36, V7 | — | (true && value:v5[u_10128:4] != 0x1:4) | exact under CFG |
+| O10 | B3 | ram:0x10009 + 0 | RETURN | V30 | — | ((true && value:v5[u_10128:4] != 0x1:4) && value:v5[u_10128:4] != 0x2:4) | exact under CFG |
+| O11 | B4 | ram:0x1000a + 0 | INT_ADD | V29, V37 | V8 | (true && value:v5[u_10128:4] == 0x1:4) | exact under CFG |
+| O12 | B4 | ram:0x1000b + 0 | LOAD | V31, V8 | V9 | (true && value:v5[u_10128:4] == 0x1:4) | exact under CFG |
+| O13 | B4 | ram:0x1000c + 0 | COPY | V9 | V10 | (true && value:v5[u_10128:4] == 0x1:4) | exact under CFG |
+| O14 | B4 | ram:0x1000d + 0 | INT_ADD | V29, V38 | V11 | (true && value:v5[u_10128:4] == 0x1:4) | exact under CFG |
+| O15 | B4 | ram:0x1000e + 0 | LOAD | V31, V11 | V12 | (true && value:v5[u_10128:4] == 0x1:4) | exact under CFG |
+| O16 | B4 | ram:0x1000f + 0 | INT_ADD | V12, V37 | V13 | (true && value:v5[u_10128:4] == 0x1:4) | exact under CFG |
+| O17 | B4 | ram:0x10010 + 0 | LOAD | V31, V13 | V14 | (true && value:v5[u_10128:4] == 0x1:4) | exact under CFG |
+| O18 | B4 | ram:0x10011 + 0 | COPY | V14 | V15 | (true && value:v5[u_10128:4] == 0x1:4) | exact under CFG |
+| O19 | B4 | ram:0x10012 + 0 | INT_ADD | V29, V39 | V16 | (true && value:v5[u_10128:4] == 0x1:4) | exact under CFG |
+| O20 | B4 | ram:0x10013 + 0 | LOAD | V31, V16 | V17 | (true && value:v5[u_10128:4] == 0x1:4) | exact under CFG |
+| O21 | B4 | ram:0x10014 + 0 | INT_ADD | V17, V37 | V18 | (true && value:v5[u_10128:4] == 0x1:4) | exact under CFG |
+| O22 | B4 | ram:0x10015 + 0 | LOAD | V31, V18 | V19 | (true && value:v5[u_10128:4] == 0x1:4) | exact under CFG |
+| O23 | B4 | ram:0x10016 + 0 | INT_ADD | V29, V37 | V20 | (true && value:v5[u_10128:4] == 0x1:4) | exact under CFG |
+| O24 | B4 | ram:0x10017 + 0 | STORE | V31, V20, V40 | — | (true && value:v5[u_10128:4] == 0x1:4) | exact under CFG |
+| O25 | B4 | ram:0x10018 + 0 | RETURN | V30 | — | (true && value:v5[u_10128:4] == 0x1:4) | exact under CFG |
+| O26 | B5 | ram:0x10019 + 0 | INT_ADD | V29, V41 | V21 | ((true && value:v5[u_10128:4] != 0x1:4) && value:v5[u_10128:4] == 0x2:4) | exact under CFG |
+| O27 | B5 | ram:0x1001a + 0 | LOAD | V31, V21 | V22 | ((true && value:v5[u_10128:4] != 0x1:4) && value:v5[u_10128:4] == 0x2:4) | exact under CFG |
+| O28 | B5 | ram:0x1001b + 0 | COPY | V22 | V23 | ((true && value:v5[u_10128:4] != 0x1:4) && value:v5[u_10128:4] == 0x2:4) | exact under CFG |
+| O29 | B5 | ram:0x1001c + 0 | INT_ADD | V29, V38 | V24 | ((true && value:v5[u_10128:4] != 0x1:4) && value:v5[u_10128:4] == 0x2:4) | exact under CFG |
+| O30 | B5 | ram:0x1001d + 0 | LOAD | V31, V24 | V25 | ((true && value:v5[u_10128:4] != 0x1:4) && value:v5[u_10128:4] == 0x2:4) | exact under CFG |
+| O31 | B5 | ram:0x1001e + 0 | INT_ADD | V25, V37 | V26 | ((true && value:v5[u_10128:4] != 0x1:4) && value:v5[u_10128:4] == 0x2:4) | exact under CFG |
+| O32 | B5 | ram:0x1001f + 0 | LOAD | V31, V26 | V27 | ((true && value:v5[u_10128:4] != 0x1:4) && value:v5[u_10128:4] == 0x2:4) | exact under CFG |
+| O33 | B5 | ram:0x10020 + 0 | INT_ADD | V29, V41 | V28 | ((true && value:v5[u_10128:4] != 0x1:4) && value:v5[u_10128:4] == 0x2:4) | exact under CFG |
+| O34 | B5 | ram:0x10021 + 0 | STORE | V31, V28, V42 | — | ((true && value:v5[u_10128:4] != 0x1:4) && value:v5[u_10128:4] == 0x2:4) | exact under CFG |
+| O35 | B5 | ram:0x10022 + 0 | RETURN | V30 | — | ((true && value:v5[u_10128:4] != 0x1:4) && value:v5[u_10128:4] == 0x2:4) | exact under CFG |
 </details>
 
 ### SSA values and sparse entries
@@ -1691,10 +1691,10 @@ F7_B2 -->|e5 fallthrough / in-slot 0| F7_B3
 | Edge | Source | Out slot | Destination | In slot | Predicate | Guard | Back edge |
 |---:|---:|---:|---:|---:|---|---|---|
 | e1 | entry | 0 | B1 | 0 | unconditional | true | no |
-| e2 | B1 | 0 | B4 | 0 | taken | u_20128:4 == 0xa:4 | no |
-| e3 | B1 | 1 | B2 | 0 | fallthrough | !(u_20128:4 == 0xa:4) | no |
-| e4 | B2 | 0 | B5 | 0 | taken | u_20128:4 == 0xb:4 | no |
-| e5 | B2 | 1 | B3 | 0 | fallthrough | !(u_20128:4 == 0xb:4) | no |
+| e2 | B1 | 0 | B4 | 0 | taken | value:v5[u_20128:4] == 0xa:4 | no |
+| e3 | B1 | 1 | B2 | 0 | fallthrough | value:v5[u_20128:4] != 0xa:4 | no |
+| e4 | B2 | 0 | B5 | 0 | taken | value:v5[u_20128:4] == 0xb:4 | no |
+| e5 | B2 | 1 | B3 | 0 | fallthrough | value:v5[u_20128:4] != 0xb:4 | no |
 </details>
 
 ### Local DFG
@@ -1827,30 +1827,30 @@ F7_V26 -->|input 0| F7_O31
 | O5 | B1 | ram:0x20004 + 0 | LOAD | V27, V4 | V5 | true | exact under CFG |
 | O6 | B1 | ram:0x20005 + 0 | INT_EQUAL | V5, V29 | V6 | true | exact under CFG |
 | O7 | B1 | ram:0x20006 + 0 | CBRANCH | V30, V6 | — | true | exact under CFG |
-| O8 | B2 | ram:0x20007 + 0 | INT_EQUAL | V5, V31 | V7 | (true && !(u_20128:4 == 0xa:4)) | exact under CFG |
-| O9 | B2 | ram:0x20008 + 0 | CBRANCH | V32, V7 | — | (true && !(u_20128:4 == 0xa:4)) | exact under CFG |
-| O10 | B3 | ram:0x20009 + 0 | RETURN | V26 | — | ((true && !(u_20128:4 == 0xa:4)) && !(u_20128:4 == 0xb:4)) | exact under CFG |
-| O11 | B4 | ram:0x2000a + 0 | INT_ADD | V25, V33 | V8 | (true && u_20128:4 == 0xa:4) | exact under CFG |
-| O12 | B4 | ram:0x2000b + 0 | LOAD | V27, V8 | V9 | (true && u_20128:4 == 0xa:4) | exact under CFG |
-| O13 | B4 | ram:0x2000c + 0 | COPY | V9 | V10 | (true && u_20128:4 == 0xa:4) | exact under CFG |
-| O14 | B4 | ram:0x2000d + 0 | INT_ADD | V25, V34 | V11 | (true && u_20128:4 == 0xa:4) | exact under CFG |
-| O15 | B4 | ram:0x2000e + 0 | LOAD | V27, V11 | V12 | (true && u_20128:4 == 0xa:4) | exact under CFG |
-| O16 | B4 | ram:0x2000f + 0 | INT_ADD | V12, V35 | V13 | (true && u_20128:4 == 0xa:4) | exact under CFG |
-| O17 | B4 | ram:0x20010 + 0 | LOAD | V27, V13 | V14 | (true && u_20128:4 == 0xa:4) | exact under CFG |
-| O18 | B4 | ram:0x20011 + 0 | COPY | V14 | V15 | (true && u_20128:4 == 0xa:4) | exact under CFG |
-| O19 | B4 | ram:0x20012 + 0 | INT_ADD | V25, V33 | V16 | (true && u_20128:4 == 0xa:4) | exact under CFG |
-| O20 | B4 | ram:0x20013 + 0 | STORE | V27, V16, V36 | — | (true && u_20128:4 == 0xa:4) | exact under CFG |
-| O21 | B4 | ram:0x20014 + 0 | RETURN | V26 | — | (true && u_20128:4 == 0xa:4) | exact under CFG |
-| O22 | B5 | ram:0x20015 + 0 | INT_ADD | V25, V37 | V17 | ((true && !(u_20128:4 == 0xa:4)) && u_20128:4 == 0xb:4) | exact under CFG |
-| O23 | B5 | ram:0x20016 + 0 | LOAD | V27, V17 | V18 | ((true && !(u_20128:4 == 0xa:4)) && u_20128:4 == 0xb:4) | exact under CFG |
-| O24 | B5 | ram:0x20017 + 0 | COPY | V18 | V19 | ((true && !(u_20128:4 == 0xa:4)) && u_20128:4 == 0xb:4) | exact under CFG |
-| O25 | B5 | ram:0x20018 + 0 | INT_ADD | V25, V34 | V20 | ((true && !(u_20128:4 == 0xa:4)) && u_20128:4 == 0xb:4) | exact under CFG |
-| O26 | B5 | ram:0x20019 + 0 | LOAD | V27, V20 | V21 | ((true && !(u_20128:4 == 0xa:4)) && u_20128:4 == 0xb:4) | exact under CFG |
-| O27 | B5 | ram:0x2001a + 0 | INT_ADD | V21, V35 | V22 | ((true && !(u_20128:4 == 0xa:4)) && u_20128:4 == 0xb:4) | exact under CFG |
-| O28 | B5 | ram:0x2001b + 0 | LOAD | V27, V22 | V23 | ((true && !(u_20128:4 == 0xa:4)) && u_20128:4 == 0xb:4) | exact under CFG |
-| O29 | B5 | ram:0x2001c + 0 | INT_ADD | V25, V37 | V24 | ((true && !(u_20128:4 == 0xa:4)) && u_20128:4 == 0xb:4) | exact under CFG |
-| O30 | B5 | ram:0x2001d + 0 | STORE | V27, V24, V38 | — | ((true && !(u_20128:4 == 0xa:4)) && u_20128:4 == 0xb:4) | exact under CFG |
-| O31 | B5 | ram:0x2001e + 0 | RETURN | V26 | — | ((true && !(u_20128:4 == 0xa:4)) && u_20128:4 == 0xb:4) | exact under CFG |
+| O8 | B2 | ram:0x20007 + 0 | INT_EQUAL | V5, V31 | V7 | (true && value:v5[u_20128:4] != 0xa:4) | exact under CFG |
+| O9 | B2 | ram:0x20008 + 0 | CBRANCH | V32, V7 | — | (true && value:v5[u_20128:4] != 0xa:4) | exact under CFG |
+| O10 | B3 | ram:0x20009 + 0 | RETURN | V26 | — | ((true && value:v5[u_20128:4] != 0xa:4) && value:v5[u_20128:4] != 0xb:4) | exact under CFG |
+| O11 | B4 | ram:0x2000a + 0 | INT_ADD | V25, V33 | V8 | (true && value:v5[u_20128:4] == 0xa:4) | exact under CFG |
+| O12 | B4 | ram:0x2000b + 0 | LOAD | V27, V8 | V9 | (true && value:v5[u_20128:4] == 0xa:4) | exact under CFG |
+| O13 | B4 | ram:0x2000c + 0 | COPY | V9 | V10 | (true && value:v5[u_20128:4] == 0xa:4) | exact under CFG |
+| O14 | B4 | ram:0x2000d + 0 | INT_ADD | V25, V34 | V11 | (true && value:v5[u_20128:4] == 0xa:4) | exact under CFG |
+| O15 | B4 | ram:0x2000e + 0 | LOAD | V27, V11 | V12 | (true && value:v5[u_20128:4] == 0xa:4) | exact under CFG |
+| O16 | B4 | ram:0x2000f + 0 | INT_ADD | V12, V35 | V13 | (true && value:v5[u_20128:4] == 0xa:4) | exact under CFG |
+| O17 | B4 | ram:0x20010 + 0 | LOAD | V27, V13 | V14 | (true && value:v5[u_20128:4] == 0xa:4) | exact under CFG |
+| O18 | B4 | ram:0x20011 + 0 | COPY | V14 | V15 | (true && value:v5[u_20128:4] == 0xa:4) | exact under CFG |
+| O19 | B4 | ram:0x20012 + 0 | INT_ADD | V25, V33 | V16 | (true && value:v5[u_20128:4] == 0xa:4) | exact under CFG |
+| O20 | B4 | ram:0x20013 + 0 | STORE | V27, V16, V36 | — | (true && value:v5[u_20128:4] == 0xa:4) | exact under CFG |
+| O21 | B4 | ram:0x20014 + 0 | RETURN | V26 | — | (true && value:v5[u_20128:4] == 0xa:4) | exact under CFG |
+| O22 | B5 | ram:0x20015 + 0 | INT_ADD | V25, V37 | V17 | ((true && value:v5[u_20128:4] != 0xa:4) && value:v5[u_20128:4] == 0xb:4) | exact under CFG |
+| O23 | B5 | ram:0x20016 + 0 | LOAD | V27, V17 | V18 | ((true && value:v5[u_20128:4] != 0xa:4) && value:v5[u_20128:4] == 0xb:4) | exact under CFG |
+| O24 | B5 | ram:0x20017 + 0 | COPY | V18 | V19 | ((true && value:v5[u_20128:4] != 0xa:4) && value:v5[u_20128:4] == 0xb:4) | exact under CFG |
+| O25 | B5 | ram:0x20018 + 0 | INT_ADD | V25, V34 | V20 | ((true && value:v5[u_20128:4] != 0xa:4) && value:v5[u_20128:4] == 0xb:4) | exact under CFG |
+| O26 | B5 | ram:0x20019 + 0 | LOAD | V27, V20 | V21 | ((true && value:v5[u_20128:4] != 0xa:4) && value:v5[u_20128:4] == 0xb:4) | exact under CFG |
+| O27 | B5 | ram:0x2001a + 0 | INT_ADD | V21, V35 | V22 | ((true && value:v5[u_20128:4] != 0xa:4) && value:v5[u_20128:4] == 0xb:4) | exact under CFG |
+| O28 | B5 | ram:0x2001b + 0 | LOAD | V27, V22 | V23 | ((true && value:v5[u_20128:4] != 0xa:4) && value:v5[u_20128:4] == 0xb:4) | exact under CFG |
+| O29 | B5 | ram:0x2001c + 0 | INT_ADD | V25, V37 | V24 | ((true && value:v5[u_20128:4] != 0xa:4) && value:v5[u_20128:4] == 0xb:4) | exact under CFG |
+| O30 | B5 | ram:0x2001d + 0 | STORE | V27, V24, V38 | — | ((true && value:v5[u_20128:4] != 0xa:4) && value:v5[u_20128:4] == 0xb:4) | exact under CFG |
+| O31 | B5 | ram:0x2001e + 0 | RETURN | V26 | — | ((true && value:v5[u_20128:4] != 0xa:4) && value:v5[u_20128:4] == 0xb:4) | exact under CFG |
 </details>
 
 ### SSA values and sparse entries
@@ -2787,8 +2787,8 @@ F13_B2 -->|e4 unconditional / in-slot 0| F13_B3
 | Edge | Source | Out slot | Destination | In slot | Predicate | Guard | Back edge |
 |---:|---:|---:|---:|---:|---|---|---|
 | e1 | entry | 0 | B1 | 0 | unconditional | true | no |
-| e2 | B1 | 0 | B4 | 0 | taken | u_50010:4 == 0x0:4 | no |
-| e3 | B1 | 1 | B2 | 0 | fallthrough | !(u_50010:4 == 0x0:4) | no |
+| e2 | B1 | 0 | B4 | 0 | taken | value:v4[u_50010:4] == 0x0:4 | no |
+| e3 | B1 | 1 | B2 | 0 | fallthrough | value:v4[u_50010:4] != 0x0:4 | no |
 | e4 | B2 | 0 | B3 | 0 | unconditional | true | no |
 </details>
 
@@ -2844,11 +2844,11 @@ F13_V14 -->|input 0| F13_O10
 | O3 | B1 | ram:0x50002 + 0 | COPY | V3 | V4 | true | exact under CFG |
 | O4 | B1 | ram:0x50003 + 0 | INT_EQUAL | V4, V11 | V5 | true | exact under CFG |
 | O5 | B1 | ram:0x50004 + 0 | CBRANCH | V12, V5 | — | true | exact under CFG |
-| O6 | B2 | ram:0x50005 + 0 | CALL | V13 | — | (true && !(u_50010:4 == 0x0:4)) | exact under CFG |
-| O7 | B3 | ram:0x50006 + 0 | COPY | V1 | V6 | (true && !(u_50010:4 == 0x0:4)) | exact under CFG |
-| O8 | B3 | ram:0x50007 + 0 | RETURN | V14 | — | (true && !(u_50010:4 == 0x0:4)) | exact under CFG |
-| O9 | B4 | ram:0x50008 + 0 | COPY | V14 | V7 | (true && u_50010:4 == 0x0:4) | exact under CFG |
-| O10 | B4 | ram:0x50009 + 0 | RETURN | V14 | — | (true && u_50010:4 == 0x0:4) | exact under CFG |
+| O6 | B2 | ram:0x50005 + 0 | CALL | V13 | — | (true && value:v4[u_50010:4] != 0x0:4) | exact under CFG |
+| O7 | B3 | ram:0x50006 + 0 | COPY | V1 | V6 | (true && value:v4[u_50010:4] != 0x0:4) | exact under CFG |
+| O8 | B3 | ram:0x50007 + 0 | RETURN | V14 | — | (true && value:v4[u_50010:4] != 0x0:4) | exact under CFG |
+| O9 | B4 | ram:0x50008 + 0 | COPY | V14 | V7 | (true && value:v4[u_50010:4] == 0x0:4) | exact under CFG |
+| O10 | B4 | ram:0x50009 + 0 | RETURN | V14 | — | (true && value:v4[u_50010:4] == 0x0:4) | exact under CFG |
 </details>
 
 ### SSA values and sparse entries
@@ -3258,8 +3258,8 @@ F17_B3 -->|e4 unconditional / in-slot 0| F17_B4
 | Edge | Source | Out slot | Destination | In slot | Predicate | Guard | Back edge |
 |---:|---:|---:|---:|---:|---|---|---|
 | e1 | entry | 0 | B1 | 0 | unconditional | true | no |
-| e2 | B1 | 0 | B3 | 0 | taken | u_11108:4 == 0x1:4 | no |
-| e3 | B1 | 1 | B2 | 0 | fallthrough | !(u_11108:4 == 0x1:4) | no |
+| e2 | B1 | 0 | B3 | 0 | taken | value:v2[u_11108:4] == 0x1:4 | no |
+| e3 | B1 | 1 | B2 | 0 | fallthrough | value:v2[u_11108:4] != 0x1:4 | no |
 | e4 | B3 | 0 | B4 | 0 | unconditional | true | no |
 </details>
 
@@ -3303,9 +3303,9 @@ F17_V9 -->|input 0| F17_O7
 | O2 | B1 | ram:0x11001 + 0 | LOAD | V6, V1 | V2 | true | exact under CFG |
 | O3 | B1 | ram:0x11002 + 0 | INT_EQUAL | V2, V7 | V3 | true | exact under CFG |
 | O4 | B1 | ram:0x11003 + 0 | CBRANCH | V8, V3 | — | true | exact under CFG |
-| O5 | B2 | ram:0x11004 + 0 | RETURN | V9 | — | (true && !(u_11108:4 == 0x1:4)) | exact under CFG |
-| O6 | B3 | ram:0x11005 + 0 | CALL | V10 | — | (true && u_11108:4 == 0x1:4) | exact under CFG |
-| O7 | B4 | ram:0x11006 + 0 | RETURN | V9 | — | (true && u_11108:4 == 0x1:4) | exact under CFG |
+| O5 | B2 | ram:0x11004 + 0 | RETURN | V9 | — | (true && value:v2[u_11108:4] != 0x1:4) | exact under CFG |
+| O6 | B3 | ram:0x11005 + 0 | CALL | V10 | — | (true && value:v2[u_11108:4] == 0x1:4) | exact under CFG |
+| O7 | B4 | ram:0x11006 + 0 | RETURN | V9 | — | (true && value:v2[u_11108:4] == 0x1:4) | exact under CFG |
 </details>
 
 ### SSA values and sparse entries
@@ -3409,8 +3409,8 @@ F18_B3 -->|e4 unconditional / in-slot 0| F18_B4
 | Edge | Source | Out slot | Destination | In slot | Predicate | Guard | Back edge |
 |---:|---:|---:|---:|---:|---|---|---|
 | e1 | entry | 0 | B1 | 0 | unconditional | true | no |
-| e2 | B1 | 0 | B3 | 0 | taken | u_12108:4 == 0x2:4 | no |
-| e3 | B1 | 1 | B2 | 0 | fallthrough | !(u_12108:4 == 0x2:4) | no |
+| e2 | B1 | 0 | B3 | 0 | taken | value:v2[u_12108:4] == 0x2:4 | no |
+| e3 | B1 | 1 | B2 | 0 | fallthrough | value:v2[u_12108:4] != 0x2:4 | no |
 | e4 | B3 | 0 | B4 | 0 | unconditional | true | no |
 </details>
 
@@ -3454,9 +3454,9 @@ F18_V9 -->|input 0| F18_O7
 | O2 | B1 | ram:0x12001 + 0 | LOAD | V6, V1 | V2 | true | exact under CFG |
 | O3 | B1 | ram:0x12002 + 0 | INT_EQUAL | V2, V7 | V3 | true | exact under CFG |
 | O4 | B1 | ram:0x12003 + 0 | CBRANCH | V8, V3 | — | true | exact under CFG |
-| O5 | B2 | ram:0x12004 + 0 | RETURN | V9 | — | (true && !(u_12108:4 == 0x2:4)) | exact under CFG |
-| O6 | B3 | ram:0x12005 + 0 | CALL | V10 | — | (true && u_12108:4 == 0x2:4) | exact under CFG |
-| O7 | B4 | ram:0x12006 + 0 | RETURN | V9 | — | (true && u_12108:4 == 0x2:4) | exact under CFG |
+| O5 | B2 | ram:0x12004 + 0 | RETURN | V9 | — | (true && value:v2[u_12108:4] != 0x2:4) | exact under CFG |
+| O6 | B3 | ram:0x12005 + 0 | CALL | V10 | — | (true && value:v2[u_12108:4] == 0x2:4) | exact under CFG |
+| O7 | B4 | ram:0x12006 + 0 | RETURN | V9 | — | (true && value:v2[u_12108:4] == 0x2:4) | exact under CFG |
 </details>
 
 ### SSA values and sparse entries
@@ -3560,8 +3560,8 @@ F19_B3 -->|e4 unconditional / in-slot 0| F19_B4
 | Edge | Source | Out slot | Destination | In slot | Predicate | Guard | Back edge |
 |---:|---:|---:|---:|---:|---|---|---|
 | e1 | entry | 0 | B1 | 0 | unconditional | true | no |
-| e2 | B1 | 0 | B3 | 0 | taken | u_21108:4 == 0xa:4 | no |
-| e3 | B1 | 1 | B2 | 0 | fallthrough | !(u_21108:4 == 0xa:4) | no |
+| e2 | B1 | 0 | B3 | 0 | taken | value:v2[u_21108:4] == 0xa:4 | no |
+| e3 | B1 | 1 | B2 | 0 | fallthrough | value:v2[u_21108:4] != 0xa:4 | no |
 | e4 | B3 | 0 | B4 | 0 | unconditional | true | no |
 </details>
 
@@ -3605,9 +3605,9 @@ F19_V9 -->|input 0| F19_O7
 | O2 | B1 | ram:0x21001 + 0 | LOAD | V6, V1 | V2 | true | exact under CFG |
 | O3 | B1 | ram:0x21002 + 0 | INT_EQUAL | V2, V7 | V3 | true | exact under CFG |
 | O4 | B1 | ram:0x21003 + 0 | CBRANCH | V8, V3 | — | true | exact under CFG |
-| O5 | B2 | ram:0x21004 + 0 | RETURN | V9 | — | (true && !(u_21108:4 == 0xa:4)) | exact under CFG |
-| O6 | B3 | ram:0x21005 + 0 | CALL | V10 | — | (true && u_21108:4 == 0xa:4) | exact under CFG |
-| O7 | B4 | ram:0x21006 + 0 | RETURN | V9 | — | (true && u_21108:4 == 0xa:4) | exact under CFG |
+| O5 | B2 | ram:0x21004 + 0 | RETURN | V9 | — | (true && value:v2[u_21108:4] != 0xa:4) | exact under CFG |
+| O6 | B3 | ram:0x21005 + 0 | CALL | V10 | — | (true && value:v2[u_21108:4] == 0xa:4) | exact under CFG |
+| O7 | B4 | ram:0x21006 + 0 | RETURN | V9 | — | (true && value:v2[u_21108:4] == 0xa:4) | exact under CFG |
 </details>
 
 ### SSA values and sparse entries
@@ -3711,8 +3711,8 @@ F20_B3 -->|e4 unconditional / in-slot 0| F20_B4
 | Edge | Source | Out slot | Destination | In slot | Predicate | Guard | Back edge |
 |---:|---:|---:|---:|---:|---|---|---|
 | e1 | entry | 0 | B1 | 0 | unconditional | true | no |
-| e2 | B1 | 0 | B3 | 0 | taken | u_22108:4 == 0xb:4 | no |
-| e3 | B1 | 1 | B2 | 0 | fallthrough | !(u_22108:4 == 0xb:4) | no |
+| e2 | B1 | 0 | B3 | 0 | taken | value:v2[u_22108:4] == 0xb:4 | no |
+| e3 | B1 | 1 | B2 | 0 | fallthrough | value:v2[u_22108:4] != 0xb:4 | no |
 | e4 | B3 | 0 | B4 | 0 | unconditional | true | no |
 </details>
 
@@ -3756,9 +3756,9 @@ F20_V9 -->|input 0| F20_O7
 | O2 | B1 | ram:0x22001 + 0 | LOAD | V6, V1 | V2 | true | exact under CFG |
 | O3 | B1 | ram:0x22002 + 0 | INT_EQUAL | V2, V7 | V3 | true | exact under CFG |
 | O4 | B1 | ram:0x22003 + 0 | CBRANCH | V8, V3 | — | true | exact under CFG |
-| O5 | B2 | ram:0x22004 + 0 | RETURN | V9 | — | (true && !(u_22108:4 == 0xb:4)) | exact under CFG |
-| O6 | B3 | ram:0x22005 + 0 | CALL | V10 | — | (true && u_22108:4 == 0xb:4) | exact under CFG |
-| O7 | B4 | ram:0x22006 + 0 | RETURN | V9 | — | (true && u_22108:4 == 0xb:4) | exact under CFG |
+| O5 | B2 | ram:0x22004 + 0 | RETURN | V9 | — | (true && value:v2[u_22108:4] != 0xb:4) | exact under CFG |
+| O6 | B3 | ram:0x22005 + 0 | CALL | V10 | — | (true && value:v2[u_22108:4] == 0xb:4) | exact under CFG |
+| O7 | B4 | ram:0x22006 + 0 | RETURN | V9 | — | (true && value:v2[u_22108:4] == 0xb:4) | exact under CFG |
 </details>
 
 ### SSA values and sparse entries
@@ -3862,8 +3862,8 @@ F21_B3 -->|e4 unconditional / in-slot 0| F21_B4
 | Edge | Source | Out slot | Destination | In slot | Predicate | Guard | Back edge |
 |---:|---:|---:|---:|---:|---|---|---|
 | e1 | entry | 0 | B1 | 0 | unconditional | true | no |
-| e2 | B1 | 0 | B3 | 0 | taken | u_17108:4 == 0x1:4 | no |
-| e3 | B1 | 1 | B2 | 0 | fallthrough | !(u_17108:4 == 0x1:4) | no |
+| e2 | B1 | 0 | B3 | 0 | taken | value:v2[u_17108:4] == 0x1:4 | no |
+| e3 | B1 | 1 | B2 | 0 | fallthrough | value:v2[u_17108:4] != 0x1:4 | no |
 | e4 | B3 | 0 | B4 | 0 | unconditional | true | no |
 </details>
 
@@ -3907,9 +3907,9 @@ F21_V9 -->|input 0| F21_O7
 | O2 | B1 | ram:0x17001 + 0 | LOAD | V6, V1 | V2 | true | exact under CFG |
 | O3 | B1 | ram:0x17002 + 0 | INT_EQUAL | V2, V7 | V3 | true | exact under CFG |
 | O4 | B1 | ram:0x17003 + 0 | CBRANCH | V8, V3 | — | true | exact under CFG |
-| O5 | B2 | ram:0x17004 + 0 | RETURN | V9 | — | (true && !(u_17108:4 == 0x1:4)) | exact under CFG |
-| O6 | B3 | ram:0x17005 + 0 | CALL | V10 | — | (true && u_17108:4 == 0x1:4) | exact under CFG |
-| O7 | B4 | ram:0x17006 + 0 | RETURN | V9 | — | (true && u_17108:4 == 0x1:4) | exact under CFG |
+| O5 | B2 | ram:0x17004 + 0 | RETURN | V9 | — | (true && value:v2[u_17108:4] != 0x1:4) | exact under CFG |
+| O6 | B3 | ram:0x17005 + 0 | CALL | V10 | — | (true && value:v2[u_17108:4] == 0x1:4) | exact under CFG |
+| O7 | B4 | ram:0x17006 + 0 | RETURN | V9 | — | (true && value:v2[u_17108:4] == 0x1:4) | exact under CFG |
 </details>
 
 ### SSA values and sparse entries
@@ -4013,8 +4013,8 @@ F22_B3 -->|e4 unconditional / in-slot 0| F22_B4
 | Edge | Source | Out slot | Destination | In slot | Predicate | Guard | Back edge |
 |---:|---:|---:|---:|---:|---|---|---|
 | e1 | entry | 0 | B1 | 0 | unconditional | true | no |
-| e2 | B1 | 0 | B3 | 0 | taken | u_27108:4 == 0xa:4 | no |
-| e3 | B1 | 1 | B2 | 0 | fallthrough | !(u_27108:4 == 0xa:4) | no |
+| e2 | B1 | 0 | B3 | 0 | taken | value:v2[u_27108:4] == 0xa:4 | no |
+| e3 | B1 | 1 | B2 | 0 | fallthrough | value:v2[u_27108:4] != 0xa:4 | no |
 | e4 | B3 | 0 | B4 | 0 | unconditional | true | no |
 </details>
 
@@ -4058,9 +4058,9 @@ F22_V9 -->|input 0| F22_O7
 | O2 | B1 | ram:0x27001 + 0 | LOAD | V6, V1 | V2 | true | exact under CFG |
 | O3 | B1 | ram:0x27002 + 0 | INT_EQUAL | V2, V7 | V3 | true | exact under CFG |
 | O4 | B1 | ram:0x27003 + 0 | CBRANCH | V8, V3 | — | true | exact under CFG |
-| O5 | B2 | ram:0x27004 + 0 | RETURN | V9 | — | (true && !(u_27108:4 == 0xa:4)) | exact under CFG |
-| O6 | B3 | ram:0x27005 + 0 | CALL | V10 | — | (true && u_27108:4 == 0xa:4) | exact under CFG |
-| O7 | B4 | ram:0x27006 + 0 | RETURN | V9 | — | (true && u_27108:4 == 0xa:4) | exact under CFG |
+| O5 | B2 | ram:0x27004 + 0 | RETURN | V9 | — | (true && value:v2[u_27108:4] != 0xa:4) | exact under CFG |
+| O6 | B3 | ram:0x27005 + 0 | CALL | V10 | — | (true && value:v2[u_27108:4] == 0xa:4) | exact under CFG |
+| O7 | B4 | ram:0x27006 + 0 | RETURN | V9 | — | (true && value:v2[u_27108:4] == 0xa:4) | exact under CFG |
 </details>
 
 ### SSA values and sparse entries
@@ -4687,8 +4687,8 @@ F5_V8 -->|value / def-use / must| F5_O11
 F5_V9 -->|value / def-use / must| F5_O12
 F23_O1 -.->|call input / may| F24_O1
 F5_V29 -.->|call input / may| F23_O1
-F5_V29 -.->|call input / may / &#40;&#40;true &amp;&amp; u_12108:4 == 0x2:4&#41; &amp;&amp; u_12108:4 == 0x2:4&#41;| F18_V4
-F5_V29 -.->|call input / may / &#40;&#40;true &amp;&amp; u_11108:4 == 0x1:4&#41; &amp;&amp; u_11108:4 == 0x1:4&#41;| F17_V4
+F5_V29 -.->|call input / may / &#40;&#40;true &amp;&amp; value:v2[u_12108:4] == 0x2:4&#41; &amp;&amp; value:v2[u_12108:4] == 0x2:4&#41;| F18_V4
+F5_V29 -.->|call input / may / &#40;&#40;true &amp;&amp; value:v2[u_11108:4] == 0x1:4&#41; &amp;&amp; value:v2[u_11108:4] == 0x1:4&#41;| F17_V4
 class F5_V9 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 F5_V9_BACKWARD_NOTE{{"Unresolved remainder: no_caller_for_implicit_entry"}}
@@ -4733,16 +4733,16 @@ F9_O3["entity_return_C / O3 COPY<br/>ram:0x14002<br/>writes RAX<br/>inputs u_141
 F26_V1 -.->|call effect / return state / may / &#40;target&#40;entity_return_B@ram:82176&#41; &amp;&amp; target&#40;entity_return_C@ram:81920&#41;&#41;| F26_O1
 F25_O1 -.->|call input / may / &#40;target&#40;entity_return_B@ram:82176&#41; &amp;&amp; target&#40;entity_return_C@ram:81920&#41;&#41;| F26_O1
 F26_O1 -.->|call effect / return state / may / &#40;target&#40;entity_return_B@ram:82176&#41; &amp;&amp; target&#40;entity_return_C@ram:81920&#41;&#41;| F25_O1
-F9_V4 -.->|call input / may / &#40;target&#40;entity_return_B@ram:82176&#41; &amp;&amp; target&#40;entity_return_C@ram:81920&#41;&#41;| F25_O1
-F9_O2 -->|address / must / &#40;target&#40;entity_return_B@ram:82176&#41; &amp;&amp; target&#40;entity_return_C@ram:81920&#41;&#41;| F9_V1
-F9_O3 -->|value / def-use / must / &#40;target&#40;entity_return_B@ram:82176&#41; &amp;&amp; target&#40;entity_return_C@ram:81920&#41;&#41;| F9_V2
+F9_V4 -.->|call input / may / &#40;target&#40;entity_return_B@ram:82176&#41; &amp;&amp; target&#40;entity_return_C@ram:81920&#41;&#41; / call chain entity_return_A@ram:82432/g:27/call:82432:0| F25_O1
+F9_O2 -->|address / must / &#40;target&#40;entity_return_B@ram:82176&#41; &amp;&amp; target&#40;entity_return_C@ram:81920&#41;&#41; / call chain entity_return_A@ram:82432/g:27/call:82432:0 -&gt; entity_return_B@ram:82176/g:26/call:82176:0| F9_V1
+F9_O3 -->|value / def-use / must / &#40;target&#40;entity_return_B@ram:82176&#41; &amp;&amp; target&#40;entity_return_C@ram:81920&#41;&#41; / call chain entity_return_A@ram:82432/g:27/call:82432:0 -&gt; entity_return_B@ram:82176/g:26/call:82176:0| F9_V2
 F25_O1 -.->|call effect / return state / may / &#40;target&#40;entity_return_B@ram:82176&#41; &amp;&amp; target&#40;entity_return_C@ram:81920&#41;&#41;| F9_V3
-F9_O1 -->|value / def-use / must / &#40;target&#40;entity_return_B@ram:82176&#41; &amp;&amp; target&#40;entity_return_C@ram:81920&#41;&#41;| F9_V4
-F9_O1 -->|value / def-use / must / &#40;target&#40;entity_return_B@ram:82176&#41; &amp;&amp; target&#40;entity_return_C@ram:81920&#41;&#41;| F9_V5
-F9_O2 -->|value / def-use / must / &#40;target&#40;entity_return_B@ram:82176&#41; &amp;&amp; target&#40;entity_return_C@ram:81920&#41;&#41;| F9_V6
-F9_V1 -->|value / def-use / must / &#40;target&#40;entity_return_B@ram:82176&#41; &amp;&amp; target&#40;entity_return_C@ram:81920&#41;&#41;| F9_O1
-F9_V2 -->|value / def-use / must / &#40;target&#40;entity_return_B@ram:82176&#41; &amp;&amp; target&#40;entity_return_C@ram:81920&#41;&#41;| F9_O2
-F9_V3 -->|value / def-use / must / &#40;target&#40;entity_return_B@ram:82176&#41; &amp;&amp; target&#40;entity_return_C@ram:81920&#41;&#41;| F9_O3
+F9_O1 -->|value / def-use / must / &#40;target&#40;entity_return_B@ram:82176&#41; &amp;&amp; target&#40;entity_return_C@ram:81920&#41;&#41; / call chain entity_return_A@ram:82432/g:27/call:82432:0 -&gt; entity_return_B@ram:82176/g:26/call:82176:0| F9_V4
+F9_O1 -->|value / def-use / must / &#40;target&#40;entity_return_B@ram:82176&#41; &amp;&amp; target&#40;entity_return_C@ram:81920&#41;&#41; / call chain entity_return_A@ram:82432/g:27/call:82432:0 -&gt; entity_return_B@ram:82176/g:26/call:82176:0| F9_V5
+F9_O2 -->|value / def-use / must / &#40;target&#40;entity_return_B@ram:82176&#41; &amp;&amp; target&#40;entity_return_C@ram:81920&#41;&#41; / call chain entity_return_A@ram:82432/g:27/call:82432:0 -&gt; entity_return_B@ram:82176/g:26/call:82176:0| F9_V6
+F9_V1 -->|value / def-use / must / &#40;target&#40;entity_return_B@ram:82176&#41; &amp;&amp; target&#40;entity_return_C@ram:81920&#41;&#41; / call chain entity_return_A@ram:82432/g:27/call:82432:0 -&gt; entity_return_B@ram:82176/g:26/call:82176:0| F9_O1
+F9_V2 -->|value / def-use / must / &#40;target&#40;entity_return_B@ram:82176&#41; &amp;&amp; target&#40;entity_return_C@ram:81920&#41;&#41; / call chain entity_return_A@ram:82432/g:27/call:82432:0 -&gt; entity_return_B@ram:82176/g:26/call:82176:0| F9_O2
+F9_V3 -->|value / def-use / must / &#40;target&#40;entity_return_B@ram:82176&#41; &amp;&amp; target&#40;entity_return_C@ram:81920&#41;&#41; / call chain entity_return_A@ram:82432/g:27/call:82432:0 -&gt; entity_return_B@ram:82176/g:26/call:82176:0| F9_O3
 class F26_V1 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 F26_V1_BACKWARD_NOTE{{"Unresolved remainder: no_caller_for_implicit_entry"}}
@@ -4857,8 +4857,8 @@ F27_O2 -->|value / def-use / must| F27_V5
 F27_O3 -->|value / def-use / must| F27_V6
 F27_V1 -->|value / def-use / must| F27_O1
 F27_V2 -->|value / def-use / must| F27_O2
-F27_O4 -.->|call input / may| F27_O3
-F12_O2 -.->|call input / may| F27_O4
+F27_O4 -.->|call input / may / call chain fifth_argument_caller@ram:262400/g:28/call:262403:0| F27_O3
+F12_O2 -.->|call input / may / call chain fifth_argument_caller@ram:262400/g:28/call:262403:0| F27_O4
 F12_O2 -->|address / must| F12_V1
 F12_O3 -->|value / def-use / must| F12_V2
 F12_O4 -->|address / must| F12_V3
@@ -4928,15 +4928,15 @@ F12_O3["fifth_argument_method / O3 INT_ADD<br/>ram:0x40002<br/>writes u_40110:8<
 F12_O4["fifth_argument_method / O4 LOAD<br/>ram:0x40003<br/>writes u_40118:8<br/>inputs 0x1:8, u_40110:8"]
 F12_O5["fifth_argument_method / O5 COPY<br/>ram:0x40004<br/>writes register:0xa0:8<br/>inputs u_40118:8"]
 F27_V1 -->|value / def-use / must| F27_O3
-F27_O3 -.->|call input / may| F27_O4
-F27_O4 -.->|call input / may| F12_O2
-F12_V2 -->|value / def-use / must| F12_O3
-F12_V3 -->|address / must| F12_O4
-F12_V4 -->|value / def-use / must| F12_O5
-F12_O2 -->|value / def-use / must| F12_V2
-F12_O3 -->|value / def-use / must| F12_V3
-F12_O4 -->|value / def-use / must| F12_V4
-F12_O5 -->|value / def-use / must| F12_V5
+F27_O3 -.->|call input / may / call chain fifth_argument_caller@ram:262400/g:28/call:262403:0| F27_O4
+F27_O4 -.->|call input / may / call chain fifth_argument_caller@ram:262400/g:28/call:262403:0| F12_O2
+F12_V2 -->|value / def-use / must / call chain fifth_argument_caller@ram:262400/g:28/call:262403:0| F12_O3
+F12_V3 -->|address / must / call chain fifth_argument_caller@ram:262400/g:28/call:262403:0| F12_O4
+F12_V4 -->|value / def-use / must / call chain fifth_argument_caller@ram:262400/g:28/call:262403:0| F12_O5
+F12_O2 -->|value / def-use / must / call chain fifth_argument_caller@ram:262400/g:28/call:262403:0| F12_V2
+F12_O3 -->|value / def-use / must / call chain fifth_argument_caller@ram:262400/g:28/call:262403:0| F12_V3
+F12_O4 -->|value / def-use / must / call chain fifth_argument_caller@ram:262400/g:28/call:262403:0| F12_V4
+F12_O5 -->|value / def-use / must / call chain fifth_argument_caller@ram:262400/g:28/call:262403:0| F12_V5
 class F27_V1 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
@@ -4959,18 +4959,18 @@ F13_O1["recursive_A / O1 INT_ADD<br/>ram:0x50000<br/>writes u_50100:8<br/>inputs
 F13_O2["recursive_A / O2 LOAD<br/>ram:0x50001<br/>writes u_50108:4<br/>inputs 0x1:8, u_50100:8"]
 F14_O1["recursive_B / O1 CALL<br/>ram:0x50100<br/>inputs 0x50200:8"]
 F15_O1["recursive_C / O1 CALL<br/>ram:0x50200<br/>inputs 0x50000:8"]
-F13_V8 -.->|call input / may / &#40;&#40;true &amp;&amp; !&#40;u_50010:4 == 0x0:4&#41;&#41; &amp;&amp; !&#40;u_50010:4 == 0x0:4&#41;&#41;| F16_O1
+F13_V8 -.->|call input / may / &#40;&#40;true &amp;&amp; value:v4[u_50010:4] != 0x0:4&#41; &amp;&amp; value:v4[u_50010:4] != 0x0:4&#41;| F16_O1
 F13_V8 -.->|call input / may| F16_O1
 F13_O2 -->|address / must| F13_V2
 F13_O1 -->|value / def-use / must| F13_V8
-F14_O1 -.->|call input / may / &#40;&#40;true &amp;&amp; !&#40;u_50010:4 == 0x0:4&#41;&#41; &amp;&amp; !&#40;u_50010:4 == 0x0:4&#41;&#41;| F13_V8
+F14_O1 -.->|call input / may / &#40;&#40;true &amp;&amp; value:v4[u_50010:4] != 0x0:4&#41; &amp;&amp; value:v4[u_50010:4] != 0x0:4&#41;| F13_V8
 F13_O1 -->|value / def-use / must| F13_V9
 F13_O2 -->|value / def-use / must| F13_V10
 F13_V2 -->|value / def-use / must| F13_O1
 F13_V3 -->|value / def-use / must| F13_O2
-F15_O1 -.->|call input / may / &#40;&#40;true &amp;&amp; !&#40;u_50010:4 == 0x0:4&#41;&#41; &amp;&amp; !&#40;u_50010:4 == 0x0:4&#41;&#41;| F14_O1
+F15_O1 -.->|call input / may / &#40;&#40;true &amp;&amp; value:v4[u_50010:4] != 0x0:4&#41; &amp;&amp; value:v4[u_50010:4] != 0x0:4&#41;| F14_O1
 F15_O1 -.->|call input / may| F14_O1
-F13_V8 -.->|call input / may / &#40;&#40;true &amp;&amp; !&#40;u_50010:4 == 0x0:4&#41;&#41; &amp;&amp; !&#40;u_50010:4 == 0x0:4&#41;&#41;| F15_O1
+F13_V8 -.->|call input / may / &#40;&#40;true &amp;&amp; value:v4[u_50010:4] != 0x0:4&#41; &amp;&amp; value:v4[u_50010:4] != 0x0:4&#41;| F15_O1
 F13_V8 -.->|call input / may| F15_O1
 class F13_V3 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;

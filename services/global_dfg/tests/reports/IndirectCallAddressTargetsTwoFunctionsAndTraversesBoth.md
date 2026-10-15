@@ -443,15 +443,15 @@ F0_V1(["multiply_by_two / V1 SSA output<br/>RAX<br/>def O1"])
 F0_V2(["multiply_by_two / V2 local entry<br/>RCX"])
 F0_O1["multiply_by_two / O1 INT_MULT<br/>ram:0x13500<br/>writes RAX<br/>inputs RCX, 0x2:8"]
 F2_V1 -->|value / def-use / must| F2_O4
-F2_V2 -.->|call input / may| F1_V2
-F2_V2 -.->|call input / may| F0_V2
+F2_V2 -.->|call input / may / call chain external_dispatch@ram:78848/g:1/call:78850:0| F1_V2
+F2_V2 -.->|call input / may / call chain external_dispatch@ram:78848/g:1/call:78850:0| F0_V2
 F2_O4 -->|value / def-use / must| F2_V4
-F1_V1 -.->|call effect / return state / may| F2_V1
-F1_V2 -->|value / def-use / must| F1_O1
-F1_O1 -->|value / def-use / must| F1_V1
-F0_V1 -.->|call effect / return state / may| F2_V1
-F0_V2 -->|value / def-use / must| F0_O1
-F0_O1 -->|value / def-use / must| F0_V1
+F1_V1 -.->|call effect / return state / may / call chain external_dispatch@ram:78848/g:1/call:78850:0| F2_V1
+F1_V2 -->|value / def-use / must / call chain external_dispatch@ram:78848/g:1/call:78850:0| F1_O1
+F1_O1 -->|value / def-use / must / call chain external_dispatch@ram:78848/g:1/call:78850:0| F1_V1
+F0_V1 -.->|call effect / return state / may / call chain external_dispatch@ram:78848/g:1/call:78850:0| F2_V1
+F0_V2 -->|value / def-use / must / call chain external_dispatch@ram:78848/g:1/call:78850:0| F0_O1
+F0_O1 -->|value / def-use / must / call chain external_dispatch@ram:78848/g:1/call:78850:0| F0_V1
 class F2_V2 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
@@ -482,14 +482,14 @@ F2_O1 -->|value / def-use / must / target&#40;increment_by_one@ram:79360&#41;| F
 F2_O1 -->|value / def-use / must / target&#40;multiply_by_two@ram:79104&#41;| F2_V5
 F2_V2 -->|value / def-use / must / target&#40;increment_by_one@ram:79360&#41;| F2_O1
 F2_V2 -->|value / def-use / must / target&#40;multiply_by_two@ram:79104&#41;| F2_O1
-F2_V1 -.->|call effect / return state / may / target&#40;increment_by_one@ram:79360&#41;| F1_V1
-F1_O1 -->|value / def-use / must / target&#40;increment_by_one@ram:79360&#41;| F1_V2
-F1_O1 -->|value / def-use / must / target&#40;increment_by_one@ram:79360&#41;| F1_V3
-F1_V1 -->|value / def-use / must / target&#40;increment_by_one@ram:79360&#41;| F1_O1
-F2_V1 -.->|call effect / return state / may / target&#40;multiply_by_two@ram:79104&#41;| F0_V1
-F0_O1 -->|value / def-use / must / target&#40;multiply_by_two@ram:79104&#41;| F0_V2
-F0_O1 -->|value / def-use / must / target&#40;multiply_by_two@ram:79104&#41;| F0_V3
-F0_V1 -->|value / def-use / must / target&#40;multiply_by_two@ram:79104&#41;| F0_O1
+F2_V1 -.->|call effect / return state / may / target&#40;increment_by_one@ram:79360&#41; / call chain external_dispatch@ram:78848/g:1/call:78850:0| F1_V1
+F1_O1 -->|value / def-use / must / target&#40;increment_by_one@ram:79360&#41; / call chain external_dispatch@ram:78848/g:1/call:78850:0| F1_V2
+F1_O1 -->|value / def-use / must / target&#40;increment_by_one@ram:79360&#41; / call chain external_dispatch@ram:78848/g:1/call:78850:0| F1_V3
+F1_V1 -->|value / def-use / must / target&#40;increment_by_one@ram:79360&#41; / call chain external_dispatch@ram:78848/g:1/call:78850:0| F1_O1
+F2_V1 -.->|call effect / return state / may / target&#40;multiply_by_two@ram:79104&#41; / call chain external_dispatch@ram:78848/g:1/call:78850:0| F0_V1
+F0_O1 -->|value / def-use / must / target&#40;multiply_by_two@ram:79104&#41; / call chain external_dispatch@ram:78848/g:1/call:78850:0| F0_V2
+F0_O1 -->|value / def-use / must / target&#40;multiply_by_two@ram:79104&#41; / call chain external_dispatch@ram:78848/g:1/call:78850:0| F0_V3
+F0_V1 -->|value / def-use / must / target&#40;multiply_by_two@ram:79104&#41; / call chain external_dispatch@ram:78848/g:1/call:78850:0| F0_O1
 class F2_V1 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```

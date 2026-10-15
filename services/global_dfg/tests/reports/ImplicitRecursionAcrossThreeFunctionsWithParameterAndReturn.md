@@ -112,7 +112,7 @@ F0_B4 -->|e6 unconditional / in-slot 1| F0_B5
 |---:|---:|---:|---:|---:|---|---|---|
 | e1 | entry | 0 | B1 | 0 | unconditional | true | no |
 | e2 | B1 | 0 | B4 | 0 | taken | RCX == 0x0:8 | no |
-| e3 | B1 | 1 | B2 | 0 | fallthrough | !(RCX == 0x0:8) | no |
+| e3 | B1 | 1 | B2 | 0 | fallthrough | RCX != 0x0:8 | no |
 | e4 | B2 | 0 | B3 | 0 | unconditional | true | no |
 | e5 | B3 | 0 | B5 | 0 | unconditional | true | no |
 | e6 | B4 | 0 | B5 | 1 | unconditional | true | no |
@@ -166,13 +166,13 @@ F0_V8 -->|input 0| F0_O9
 |---:|---:|---|---|---|---|---|---|
 | O1 | B1 | ram:0x13000 + 0 | INT_EQUAL | V7, V8 | V2 | true | exact under CFG |
 | O2 | B1 | ram:0x13001 + 0 | CBRANCH | V9, V2 | — | true | exact under CFG |
-| O3 | B2 | ram:0x13002 + 0 | INT_SUB | V7, V10 | V3 | (true && !(RCX == 0x0:8)) | exact under CFG |
-| O4 | B2 | ram:0x13003 + 0 | COPY | V3 | V4 | (true && !(RCX == 0x0:8)) | exact under CFG |
-| O5 | B2 | ram:0x13004 + 0 | CALL | V11 | — | (true && !(RCX == 0x0:8)) | exact under CFG |
-| O6 | B3 | ram:0x13005 + 0 | COPY | V1 | V5 | (true && !(RCX == 0x0:8)) | exact under CFG |
-| O7 | B3 | ram:0x13006 + 0 | BRANCH | V12 | — | (true && !(RCX == 0x0:8)) | exact under CFG |
+| O3 | B2 | ram:0x13002 + 0 | INT_SUB | V7, V10 | V3 | (true && RCX != 0x0:8) | exact under CFG |
+| O4 | B2 | ram:0x13003 + 0 | COPY | V3 | V4 | (true && RCX != 0x0:8) | exact under CFG |
+| O5 | B2 | ram:0x13004 + 0 | CALL | V11 | — | (true && RCX != 0x0:8) | exact under CFG |
+| O6 | B3 | ram:0x13005 + 0 | COPY | V1 | V5 | (true && RCX != 0x0:8) | exact under CFG |
+| O7 | B3 | ram:0x13006 + 0 | BRANCH | V12 | — | (true && RCX != 0x0:8) | exact under CFG |
 | O8 | B4 | ram:0x13007 + 0 | COPY | V13 | V6 | (true && RCX == 0x0:8) | exact under CFG |
-| O9 | B5 | ram:0x13008 + 0 | RETURN | V8 | — | ((true && !(RCX == 0x0:8)) \|\| (true && RCX == 0x0:8)) | exact under CFG |
+| O9 | B5 | ram:0x13008 + 0 | RETURN | V8 | — | ((true && RCX != 0x0:8) \|\| (true && RCX == 0x0:8)) | exact under CFG |
 </details>
 
 ### SSA values and sparse entries
@@ -457,20 +457,20 @@ F0_O3["recursive_A / O3 INT_SUB<br/>ram:0x13002<br/>writes u_38:8<br/>inputs RCX
 F0_O4["recursive_A / O4 COPY<br/>ram:0x13003<br/>writes RCX<br/>inputs u_38:8"]
 F1_O1["recursive_B / O1 CALL<br/>ram:0x13100<br/>inputs 0x13200:8"]
 F2_O1["recursive_C / O1 CALL<br/>ram:0x13200<br/>inputs 0x13000:8"]
-F0_O4 -->|value / def-use / must / &#40;true &amp;&amp; !&#40;register:8:8 == 0x0:8&#41;&#41;| F0_V3
+F0_O4 -->|value / def-use / must / &#40;true &amp;&amp; register:8:8 != 0x0:8&#41;| F0_V3
 F0_O4 -->|value / def-use / must| F0_V3
-F1_O1 -.->|call input / may / &#40;true &amp;&amp; !&#40;register:8:8 == 0x0:8&#41;&#41;| F0_V4
-F0_O3 -->|value / def-use / must / &#40;true &amp;&amp; !&#40;register:8:8 == 0x0:8&#41;&#41;| F0_V7
+F1_O1 -.->|call input / may / &#40;true &amp;&amp; register:8:8 != 0x0:8&#41;| F0_V4
+F0_O3 -->|value / def-use / must / &#40;true &amp;&amp; register:8:8 != 0x0:8&#41;| F0_V7
 F0_O3 -->|value / def-use / must| F0_V7
-F0_O3 -->|value / def-use / must / &#40;true &amp;&amp; !&#40;register:8:8 == 0x0:8&#41;&#41;| F0_V10
+F0_O3 -->|value / def-use / must / &#40;true &amp;&amp; register:8:8 != 0x0:8&#41;| F0_V10
 F0_O3 -->|value / def-use / must| F0_V10
-F0_V3 -->|value / def-use / must / &#40;true &amp;&amp; !&#40;register:8:8 == 0x0:8&#41;&#41;| F0_O3
+F0_V3 -->|value / def-use / must / &#40;true &amp;&amp; register:8:8 != 0x0:8&#41;| F0_O3
 F0_V3 -->|value / def-use / must| F0_O3
-F0_V4 -->|value / def-use / must / &#40;true &amp;&amp; !&#40;register:8:8 == 0x0:8&#41;&#41;| F0_O4
+F0_V4 -->|value / def-use / must / &#40;true &amp;&amp; register:8:8 != 0x0:8&#41;| F0_O4
 F0_V4 -->|value / def-use / must| F0_O4
-F2_O1 -.->|call input / may / &#40;true &amp;&amp; !&#40;register:8:8 == 0x0:8&#41;&#41;| F1_O1
+F2_O1 -.->|call input / may / &#40;true &amp;&amp; register:8:8 != 0x0:8&#41;| F1_O1
 F2_O1 -.->|call input / may| F1_O1
-F0_V7 -.->|call input / may / &#40;true &amp;&amp; !&#40;register:8:8 == 0x0:8&#41;&#41;| F2_O1
+F0_V7 -.->|call input / may / &#40;true &amp;&amp; register:8:8 != 0x0:8&#41;| F2_O1
 F0_V7 -.->|call input / may| F2_O1
 class F0_V4 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
@@ -480,7 +480,7 @@ F0_V4 -.->|incomplete frontier| F0_V4_BACKWARD_NOTE
 
 #### Forward traversal
 
-Completeness: **partial**; reason: `call_depth_budget`; traversed states: **139**; nodes: **10**; edges: **10**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `call_depth_budget`; traversed states: **139**; nodes: **10**; edges: **21**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -494,16 +494,27 @@ F0_O3["recursive_A / O3 INT_SUB<br/>ram:0x13002<br/>writes u_38:8<br/>inputs RCX
 F0_O4["recursive_A / O4 COPY<br/>ram:0x13003<br/>writes RCX<br/>inputs u_38:8"]
 F1_O1["recursive_B / O1 CALL<br/>ram:0x13100<br/>inputs 0x13200:8"]
 F2_O1["recursive_C / O1 CALL<br/>ram:0x13200<br/>inputs 0x13000:8"]
-F0_V2 -->|control / must / &#40;true &amp;&amp; !&#40;register:8:8 == 0x0:8&#41;&#41;| F0_O2
-F0_V3 -->|value / def-use / must / &#40;true &amp;&amp; !&#40;register:8:8 == 0x0:8&#41;&#41;| F0_O4
-F0_V4 -.->|call input / may / &#40;true &amp;&amp; !&#40;register:8:8 == 0x0:8&#41;&#41;| F1_O1
-F0_V7 -->|value / def-use / must / &#40;true &amp;&amp; !&#40;register:8:8 == 0x0:8&#41;&#41;| F0_O1
-F0_V7 -->|value / def-use / must / &#40;true &amp;&amp; !&#40;register:8:8 == 0x0:8&#41;&#41;| F0_O3
-F0_O1 -->|value / def-use / must / &#40;true &amp;&amp; !&#40;register:8:8 == 0x0:8&#41;&#41;| F0_V2
-F0_O3 -->|value / def-use / must / &#40;true &amp;&amp; !&#40;register:8:8 == 0x0:8&#41;&#41;| F0_V3
-F0_O4 -->|value / def-use / must / &#40;true &amp;&amp; !&#40;register:8:8 == 0x0:8&#41;&#41;| F0_V4
-F1_O1 -.->|call input / may / &#40;true &amp;&amp; !&#40;register:8:8 == 0x0:8&#41;&#41;| F2_O1
-F2_O1 -.->|call input / may / &#40;true &amp;&amp; !&#40;register:8:8 == 0x0:8&#41;&#41;| F0_V7
+F0_V2 -->|control / must / &#40;true &amp;&amp; register:8:8 != 0x0:8&#41; / call chain recursive_A@ram:77824/g:3/call:77828:0 -&gt; recursive_B@ram:78080/g:2/call:78080:0 -&gt; recursive_C@ram:78336/g:1/call:78336:0| F0_O2
+F0_V2 -->|control / must / &#40;true &amp;&amp; register:8:8 != 0x0:8&#41; / call chain recursive_A@ram:77824/g:3/call:77828:0 -&gt; recursive_B@ram:78080/g:2/call:78080:0 -&gt; recursive_C@ram:78336/g:1/call:78336:0 -&gt; recursive_A@ram:77824/g:3/call:77828:0 -&gt; recursive_B@ram:78080/g:2/call:78080:0 -&gt; recursive_C@ram:78336/g:1/call:78336:0| F0_O2
+F0_V3 -->|value / def-use / must / &#40;true &amp;&amp; register:8:8 != 0x0:8&#41; / call chain recursive_A@ram:77824/g:3/call:77828:0 -&gt; recursive_B@ram:78080/g:2/call:78080:0 -&gt; recursive_C@ram:78336/g:1/call:78336:0| F0_O4
+F0_V3 -->|value / def-use / must / &#40;true &amp;&amp; register:8:8 != 0x0:8&#41; / call chain recursive_A@ram:77824/g:3/call:77828:0 -&gt; recursive_B@ram:78080/g:2/call:78080:0 -&gt; recursive_C@ram:78336/g:1/call:78336:0 -&gt; recursive_A@ram:77824/g:3/call:77828:0 -&gt; recursive_B@ram:78080/g:2/call:78080:0 -&gt; recursive_C@ram:78336/g:1/call:78336:0| F0_O4
+F0_V4 -.->|call input / may / &#40;true &amp;&amp; register:8:8 != 0x0:8&#41; / call chain recursive_A@ram:77824/g:3/call:77828:0| F1_O1
+F0_V4 -.->|call input / may / &#40;true &amp;&amp; register:8:8 != 0x0:8&#41; / call chain recursive_A@ram:77824/g:3/call:77828:0 -&gt; recursive_B@ram:78080/g:2/call:78080:0 -&gt; recursive_C@ram:78336/g:1/call:78336:0 -&gt; recursive_A@ram:77824/g:3/call:77828:0| F1_O1
+F0_V4 -.->|call input / may / &#40;true &amp;&amp; register:8:8 != 0x0:8&#41; / call chain recursive_A@ram:77824/g:3/call:77828:0 -&gt; recursive_B@ram:78080/g:2/call:78080:0 -&gt; recursive_C@ram:78336/g:1/call:78336:0 -&gt; recursive_A@ram:77824/g:3/call:77828:0 -&gt; recursive_B@ram:78080/g:2/call:78080:0 -&gt; recursive_C@ram:78336/g:1/call:78336:0 -&gt; recursive_A@ram:77824/g:3/call:77828:0| F1_O1
+F0_V7 -->|value / def-use / must / &#40;true &amp;&amp; register:8:8 != 0x0:8&#41; / call chain recursive_A@ram:77824/g:3/call:77828:0 -&gt; recursive_B@ram:78080/g:2/call:78080:0 -&gt; recursive_C@ram:78336/g:1/call:78336:0| F0_O1
+F0_V7 -->|value / def-use / must / &#40;true &amp;&amp; register:8:8 != 0x0:8&#41; / call chain recursive_A@ram:77824/g:3/call:77828:0 -&gt; recursive_B@ram:78080/g:2/call:78080:0 -&gt; recursive_C@ram:78336/g:1/call:78336:0 -&gt; recursive_A@ram:77824/g:3/call:77828:0 -&gt; recursive_B@ram:78080/g:2/call:78080:0 -&gt; recursive_C@ram:78336/g:1/call:78336:0| F0_O1
+F0_V7 -->|value / def-use / must / &#40;true &amp;&amp; register:8:8 != 0x0:8&#41; / call chain recursive_A@ram:77824/g:3/call:77828:0 -&gt; recursive_B@ram:78080/g:2/call:78080:0 -&gt; recursive_C@ram:78336/g:1/call:78336:0| F0_O3
+F0_V7 -->|value / def-use / must / &#40;true &amp;&amp; register:8:8 != 0x0:8&#41; / call chain recursive_A@ram:77824/g:3/call:77828:0 -&gt; recursive_B@ram:78080/g:2/call:78080:0 -&gt; recursive_C@ram:78336/g:1/call:78336:0 -&gt; recursive_A@ram:77824/g:3/call:77828:0 -&gt; recursive_B@ram:78080/g:2/call:78080:0 -&gt; recursive_C@ram:78336/g:1/call:78336:0| F0_O3
+F0_O1 -->|value / def-use / must / &#40;true &amp;&amp; register:8:8 != 0x0:8&#41; / call chain recursive_A@ram:77824/g:3/call:77828:0 -&gt; recursive_B@ram:78080/g:2/call:78080:0 -&gt; recursive_C@ram:78336/g:1/call:78336:0| F0_V2
+F0_O1 -->|value / def-use / must / &#40;true &amp;&amp; register:8:8 != 0x0:8&#41; / call chain recursive_A@ram:77824/g:3/call:77828:0 -&gt; recursive_B@ram:78080/g:2/call:78080:0 -&gt; recursive_C@ram:78336/g:1/call:78336:0 -&gt; recursive_A@ram:77824/g:3/call:77828:0 -&gt; recursive_B@ram:78080/g:2/call:78080:0 -&gt; recursive_C@ram:78336/g:1/call:78336:0| F0_V2
+F0_O3 -->|value / def-use / must / &#40;true &amp;&amp; register:8:8 != 0x0:8&#41; / call chain recursive_A@ram:77824/g:3/call:77828:0 -&gt; recursive_B@ram:78080/g:2/call:78080:0 -&gt; recursive_C@ram:78336/g:1/call:78336:0| F0_V3
+F0_O3 -->|value / def-use / must / &#40;true &amp;&amp; register:8:8 != 0x0:8&#41; / call chain recursive_A@ram:77824/g:3/call:77828:0 -&gt; recursive_B@ram:78080/g:2/call:78080:0 -&gt; recursive_C@ram:78336/g:1/call:78336:0 -&gt; recursive_A@ram:77824/g:3/call:77828:0 -&gt; recursive_B@ram:78080/g:2/call:78080:0 -&gt; recursive_C@ram:78336/g:1/call:78336:0| F0_V3
+F0_O4 -->|value / def-use / must / &#40;true &amp;&amp; register:8:8 != 0x0:8&#41; / call chain recursive_A@ram:77824/g:3/call:77828:0 -&gt; recursive_B@ram:78080/g:2/call:78080:0 -&gt; recursive_C@ram:78336/g:1/call:78336:0| F0_V4
+F0_O4 -->|value / def-use / must / &#40;true &amp;&amp; register:8:8 != 0x0:8&#41; / call chain recursive_A@ram:77824/g:3/call:77828:0 -&gt; recursive_B@ram:78080/g:2/call:78080:0 -&gt; recursive_C@ram:78336/g:1/call:78336:0 -&gt; recursive_A@ram:77824/g:3/call:77828:0 -&gt; recursive_B@ram:78080/g:2/call:78080:0 -&gt; recursive_C@ram:78336/g:1/call:78336:0| F0_V4
+F1_O1 -.->|call input / may / &#40;true &amp;&amp; register:8:8 != 0x0:8&#41; / call chain recursive_A@ram:77824/g:3/call:77828:0 -&gt; recursive_B@ram:78080/g:2/call:78080:0| F2_O1
+F1_O1 -.->|call input / may / &#40;true &amp;&amp; register:8:8 != 0x0:8&#41; / call chain recursive_A@ram:77824/g:3/call:77828:0 -&gt; recursive_B@ram:78080/g:2/call:78080:0 -&gt; recursive_C@ram:78336/g:1/call:78336:0 -&gt; recursive_A@ram:77824/g:3/call:77828:0 -&gt; recursive_B@ram:78080/g:2/call:78080:0| F2_O1
+F2_O1 -.->|call input / may / &#40;true &amp;&amp; register:8:8 != 0x0:8&#41; / call chain recursive_A@ram:77824/g:3/call:77828:0 -&gt; recursive_B@ram:78080/g:2/call:78080:0 -&gt; recursive_C@ram:78336/g:1/call:78336:0| F0_V7
+F2_O1 -.->|call input / may / &#40;true &amp;&amp; register:8:8 != 0x0:8&#41; / call chain recursive_A@ram:77824/g:3/call:77828:0 -&gt; recursive_B@ram:78080/g:2/call:78080:0 -&gt; recursive_C@ram:78336/g:1/call:78336:0 -&gt; recursive_A@ram:77824/g:3/call:77828:0 -&gt; recursive_B@ram:78080/g:2/call:78080:0 -&gt; recursive_C@ram:78336/g:1/call:78336:0| F0_V7
 class F0_V4 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 F0_V4_FORWARD_NOTE{{"Unresolved remainder: call_depth_budget"}}
@@ -525,12 +536,12 @@ F0_O5["recursive_A / O5 CALL<br/>ram:0x13004<br/>inputs 0x13100:8"]
 F0_O8["recursive_A / O8 COPY<br/>ram:0x13007<br/>writes RAX<br/>inputs 0x42:8"]
 F1_O1["recursive_B / O1 CALL<br/>ram:0x13100<br/>inputs 0x13200:8"]
 F2_O1["recursive_C / O1 CALL<br/>ram:0x13200<br/>inputs 0x13000:8"]
-F2_O1 -.->|call effect / return state / may / &#40;target&#40;recursive_B@ram:78080&#41; &amp;&amp; &#40;target&#40;recursive_C@ram:78336&#41; &amp;&amp; &#40;target&#40;recursive_A@ram:77824&#41; &amp;&amp; &#40;&#40;true &amp;&amp; !&#40;register:8:8 == 0x0:8&#41;&#41; &#124;&#124; &#40;true &amp;&amp; register:8:8 == 0x0:8&#41;&#41;&#41;&#41;&#41;| F0_V6
-F0_O8 -->|value / def-use / must / &#40;target&#40;recursive_B@ram:78080&#41; &amp;&amp; &#40;target&#40;recursive_C@ram:78336&#41; &amp;&amp; &#40;target&#40;recursive_A@ram:77824&#41; &amp;&amp; &#40;&#40;true &amp;&amp; !&#40;register:8:8 == 0x0:8&#41;&#41; &#124;&#124; &#40;true &amp;&amp; register:8:8 == 0x0:8&#41;&#41;&#41;&#41;&#41;| F0_V13
-F0_V1 -.->|call effect / return state / may / &#40;target&#40;recursive_B@ram:78080&#41; &amp;&amp; &#40;target&#40;recursive_C@ram:78336&#41; &amp;&amp; &#40;target&#40;recursive_A@ram:77824&#41; &amp;&amp; &#40;&#40;true &amp;&amp; !&#40;register:8:8 == 0x0:8&#41;&#41; &#124;&#124; &#40;true &amp;&amp; register:8:8 == 0x0:8&#41;&#41;&#41;&#41;&#41;| F0_O5
-F0_V6 -->|value / def-use / must / &#40;target&#40;recursive_B@ram:78080&#41; &amp;&amp; &#40;target&#40;recursive_C@ram:78336&#41; &amp;&amp; &#40;target&#40;recursive_A@ram:77824&#41; &amp;&amp; &#40;&#40;true &amp;&amp; !&#40;register:8:8 == 0x0:8&#41;&#41; &#124;&#124; &#40;true &amp;&amp; register:8:8 == 0x0:8&#41;&#41;&#41;&#41;&#41;| F0_O8
-F0_O5 -.->|call effect / return state / may / &#40;target&#40;recursive_B@ram:78080&#41; &amp;&amp; &#40;target&#40;recursive_C@ram:78336&#41; &amp;&amp; &#40;target&#40;recursive_A@ram:77824&#41; &amp;&amp; &#40;&#40;true &amp;&amp; !&#40;register:8:8 == 0x0:8&#41;&#41; &#124;&#124; &#40;true &amp;&amp; register:8:8 == 0x0:8&#41;&#41;&#41;&#41;&#41;| F1_O1
-F1_O1 -.->|call effect / return state / may / &#40;target&#40;recursive_B@ram:78080&#41; &amp;&amp; &#40;target&#40;recursive_C@ram:78336&#41; &amp;&amp; &#40;target&#40;recursive_A@ram:77824&#41; &amp;&amp; &#40;&#40;true &amp;&amp; !&#40;register:8:8 == 0x0:8&#41;&#41; &#124;&#124; &#40;true &amp;&amp; register:8:8 == 0x0:8&#41;&#41;&#41;&#41;&#41;| F2_O1
+F2_O1 -.->|call effect / return state / may / &#40;target&#40;recursive_B@ram:78080&#41; &amp;&amp; &#40;target&#40;recursive_C@ram:78336&#41; &amp;&amp; &#40;target&#40;recursive_A@ram:77824&#41; &amp;&amp; &#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &#124;&#124; &#40;true &amp;&amp; register:8:8 == 0x0:8&#41;&#41;&#41;&#41;&#41;| F0_V6
+F0_O8 -->|value / def-use / must / &#40;target&#40;recursive_B@ram:78080&#41; &amp;&amp; &#40;target&#40;recursive_C@ram:78336&#41; &amp;&amp; &#40;target&#40;recursive_A@ram:77824&#41; &amp;&amp; &#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &#124;&#124; &#40;true &amp;&amp; register:8:8 == 0x0:8&#41;&#41;&#41;&#41;&#41; / call chain recursive_A@ram:77824/g:3/call:77828:0 -&gt; recursive_B@ram:78080/g:2/call:78080:0 -&gt; recursive_C@ram:78336/g:1/call:78336:0| F0_V13
+F0_V1 -.->|call effect / return state / may / &#40;target&#40;recursive_B@ram:78080&#41; &amp;&amp; &#40;target&#40;recursive_C@ram:78336&#41; &amp;&amp; &#40;target&#40;recursive_A@ram:77824&#41; &amp;&amp; &#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &#124;&#124; &#40;true &amp;&amp; register:8:8 == 0x0:8&#41;&#41;&#41;&#41;&#41;| F0_O5
+F0_V6 -->|value / def-use / must / &#40;target&#40;recursive_B@ram:78080&#41; &amp;&amp; &#40;target&#40;recursive_C@ram:78336&#41; &amp;&amp; &#40;target&#40;recursive_A@ram:77824&#41; &amp;&amp; &#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &#124;&#124; &#40;true &amp;&amp; register:8:8 == 0x0:8&#41;&#41;&#41;&#41;&#41; / call chain recursive_A@ram:77824/g:3/call:77828:0 -&gt; recursive_B@ram:78080/g:2/call:78080:0 -&gt; recursive_C@ram:78336/g:1/call:78336:0| F0_O8
+F0_O5 -.->|call effect / return state / may / &#40;target&#40;recursive_B@ram:78080&#41; &amp;&amp; &#40;target&#40;recursive_C@ram:78336&#41; &amp;&amp; &#40;target&#40;recursive_A@ram:77824&#41; &amp;&amp; &#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &#124;&#124; &#40;true &amp;&amp; register:8:8 == 0x0:8&#41;&#41;&#41;&#41;&#41;| F1_O1
+F1_O1 -.->|call effect / return state / may / &#40;target&#40;recursive_B@ram:78080&#41; &amp;&amp; &#40;target&#40;recursive_C@ram:78336&#41; &amp;&amp; &#40;target&#40;recursive_A@ram:77824&#41; &amp;&amp; &#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &#124;&#124; &#40;true &amp;&amp; register:8:8 == 0x0:8&#41;&#41;&#41;&#41;&#41;| F2_O1
 class F0_V1 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 F0_V1_BACKWARD_NOTE{{"Unresolved remainder: unmodeled_dependency_relation"}}

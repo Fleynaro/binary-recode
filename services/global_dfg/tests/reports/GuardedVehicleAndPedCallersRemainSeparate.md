@@ -57,8 +57,8 @@ Completeness: **complete**; reason: `none`; visited states: **9**; target snapsh
 
 | Context | Call-site chain | Caller guard | Callee-local guard | Predicate compatibility | Object binding | Context status | Graph revision | Target snapshot |
 |---:|---|---|---|---|---|---|---:|---:|
-| 1 | handle_ped@ram:77824/g:3/call:77829:0 | (true && unique:77848:4 == const:2:4) | true (complete) | unknown | proven | resolved context | 1 | 3 |
-| 2 | handle_vehicle@ram:73728/g:2/call:73733:0 | (true && unique:73752:4 == const:1:4) | true (complete) | unknown | proven | resolved context | 1 | 3 |
+| 1 | handle_ped@ram:77824/g:3/call:77829:0 | (true && value:v2[unique:77848:4] == const:2:4) | true (complete) | unknown | proven | resolved context | 1 | 3 |
+| 2 | handle_vehicle@ram:73728/g:2/call:73733:0 | (true && value:v2[unique:73752:4] == const:1:4) | true (complete) | unknown | proven | resolved context | 1 | 3 |
 
 
 ## Function entity_inspect
@@ -275,8 +275,8 @@ F1_B3 -->|e4 unconditional / in-slot 0| F1_B4
 | Edge | Source | Out slot | Destination | In slot | Predicate | Guard | Back edge |
 |---:|---:|---:|---:|---:|---|---|---|
 | e1 | entry | 0 | B1 | 0 | unconditional | true | no |
-| e2 | B1 | 0 | B3 | 0 | taken | u_12018:4 == 0x1:4 | no |
-| e3 | B1 | 1 | B2 | 0 | fallthrough | !(u_12018:4 == 0x1:4) | no |
+| e2 | B1 | 0 | B3 | 0 | taken | value:v2[u_12018:4] == 0x1:4 | no |
+| e3 | B1 | 1 | B2 | 0 | fallthrough | value:v2[u_12018:4] != 0x1:4 | no |
 | e4 | B3 | 0 | B4 | 0 | unconditional | true | no |
 </details>
 
@@ -320,9 +320,9 @@ F1_V9 -->|input 0| F1_O7
 | O2 | B1 | ram:0x12001 + 0 | LOAD | V6, V1 | V2 | true | exact under CFG |
 | O3 | B1 | ram:0x12002 + 0 | INT_EQUAL | V2, V7 | V3 | true | exact under CFG |
 | O4 | B1 | ram:0x12003 + 0 | CBRANCH | V8, V3 | — | true | exact under CFG |
-| O5 | B2 | ram:0x12004 + 0 | RETURN | V9 | — | (true && !(u_12018:4 == 0x1:4)) | exact under CFG |
-| O6 | B3 | ram:0x12005 + 0 | CALL | V10 | — | (true && u_12018:4 == 0x1:4) | exact under CFG |
-| O7 | B4 | ram:0x12006 + 0 | RETURN | V9 | — | (true && u_12018:4 == 0x1:4) | exact under CFG |
+| O5 | B2 | ram:0x12004 + 0 | RETURN | V9 | — | (true && value:v2[u_12018:4] != 0x1:4) | exact under CFG |
+| O6 | B3 | ram:0x12005 + 0 | CALL | V10 | — | (true && value:v2[u_12018:4] == 0x1:4) | exact under CFG |
+| O7 | B4 | ram:0x12006 + 0 | RETURN | V9 | — | (true && value:v2[u_12018:4] == 0x1:4) | exact under CFG |
 </details>
 
 ### SSA values and sparse entries
@@ -438,8 +438,8 @@ F2_B3 -->|e4 unconditional / in-slot 0| F2_B4
 | Edge | Source | Out slot | Destination | In slot | Predicate | Guard | Back edge |
 |---:|---:|---:|---:|---:|---|---|---|
 | e1 | entry | 0 | B1 | 0 | unconditional | true | no |
-| e2 | B1 | 0 | B3 | 0 | taken | u_13018:4 == 0x2:4 | no |
-| e3 | B1 | 1 | B2 | 0 | fallthrough | !(u_13018:4 == 0x2:4) | no |
+| e2 | B1 | 0 | B3 | 0 | taken | value:v2[u_13018:4] == 0x2:4 | no |
+| e3 | B1 | 1 | B2 | 0 | fallthrough | value:v2[u_13018:4] != 0x2:4 | no |
 | e4 | B3 | 0 | B4 | 0 | unconditional | true | no |
 </details>
 
@@ -483,9 +483,9 @@ F2_V9 -->|input 0| F2_O7
 | O2 | B1 | ram:0x13001 + 0 | LOAD | V6, V1 | V2 | true | exact under CFG |
 | O3 | B1 | ram:0x13002 + 0 | INT_EQUAL | V2, V7 | V3 | true | exact under CFG |
 | O4 | B1 | ram:0x13003 + 0 | CBRANCH | V8, V3 | — | true | exact under CFG |
-| O5 | B2 | ram:0x13004 + 0 | RETURN | V9 | — | (true && !(u_13018:4 == 0x2:4)) | exact under CFG |
-| O6 | B3 | ram:0x13005 + 0 | CALL | V10 | — | (true && u_13018:4 == 0x2:4) | exact under CFG |
-| O7 | B4 | ram:0x13006 + 0 | RETURN | V9 | — | (true && u_13018:4 == 0x2:4) | exact under CFG |
+| O5 | B2 | ram:0x13004 + 0 | RETURN | V9 | — | (true && value:v2[u_13018:4] != 0x2:4) | exact under CFG |
+| O6 | B3 | ram:0x13005 + 0 | CALL | V10 | — | (true && value:v2[u_13018:4] == 0x2:4) | exact under CFG |
+| O7 | B4 | ram:0x13006 + 0 | RETURN | V9 | — | (true && value:v2[u_13018:4] == 0x2:4) | exact under CFG |
 </details>
 
 ### SSA values and sparse entries
@@ -557,8 +557,8 @@ graph LR
 F0_V7(("entity_inspect / V7 local entry<br/>entity<br/>[TRAVERSAL ORIGIN]"))
 F2_V4(["handle_ped / V4 local entry<br/>entity"])
 F1_V4(["handle_vehicle / V4 local entry<br/>entity"])
-F0_V7 -.->|call input / may / &#40;&#40;true &amp;&amp; u_13018:4 == 0x2:4&#41; &amp;&amp; u_13018:4 == 0x2:4&#41;| F2_V4
-F0_V7 -.->|call input / may / &#40;&#40;true &amp;&amp; u_12018:4 == 0x1:4&#41; &amp;&amp; u_12018:4 == 0x1:4&#41;| F1_V4
+F0_V7 -.->|call input / may / &#40;&#40;true &amp;&amp; value:v2[u_13018:4] == 0x2:4&#41; &amp;&amp; value:v2[u_13018:4] == 0x2:4&#41;| F2_V4
+F0_V7 -.->|call input / may / &#40;&#40;true &amp;&amp; value:v2[u_12018:4] == 0x1:4&#41; &amp;&amp; value:v2[u_12018:4] == 0x1:4&#41;| F1_V4
 class F0_V7 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 F0_V7_BACKWARD_NOTE{{"Unresolved remainder: no_caller_for_implicit_entry"}}

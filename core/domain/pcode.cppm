@@ -20,6 +20,8 @@ struct PcodeOp {
     std::vector<StorageLocation> inputs;
     /// Address-space identity used for memory accesses.
     std::optional<AddressSpaceId> memory_space;
+    /// True when the source architecture marks this memory operation as externally observable.
+    bool volatile_access{};
     /// Zero-based position of this operation within its instruction.
     std::size_t sequence_index{};
     /// Operand from which the value or operation was derived.
@@ -35,13 +37,16 @@ struct PcodeOp {
     /// @param operation_memory_space Address-space name used by the operation memory access.
     /// @param operation_sequence_index Sequence index of the P-code operation within its instruction.
     /// @param operation_source_operand Operand index associated with the P-code operation.
+    /// @param operation_volatile_access True when the operation must not be treated as stable ordinary memory.
     PcodeOp(PcodeOpcode operation_opcode, std::optional<StorageLocation> operation_output,
             std::vector<StorageLocation> operation_inputs,
             std::optional<AddressSpaceId> operation_memory_space = std::nullopt,
             std::size_t operation_sequence_index = 0,
-            std::optional<std::size_t> operation_source_operand = std::nullopt)
+            std::optional<std::size_t> operation_source_operand = std::nullopt,
+            bool operation_volatile_access = false)
         : opcode(operation_opcode), output(std::move(operation_output)), inputs(std::move(operation_inputs)),
-          memory_space(std::move(operation_memory_space)), sequence_index(operation_sequence_index),
+          memory_space(std::move(operation_memory_space)), volatile_access(operation_volatile_access),
+          sequence_index(operation_sequence_index),
           source_operand(operation_source_operand) {}
 
     /// Constructs an operation from the numeric opcode form used by native provider fixtures.
@@ -51,15 +56,18 @@ struct PcodeOp {
     /// @param operation_memory_space Address-space name used by the operation memory access.
     /// @param operation_sequence_index Sequence index of the P-code operation within its instruction.
     /// @param operation_source_operand Operand index associated with the P-code operation.
+    /// @param operation_volatile_access True when the operation must not be treated as stable ordinary memory.
     PcodeOp(std::uint32_t operation_opcode, std::optional<StorageLocation> operation_output,
             std::vector<StorageLocation> operation_inputs,
             std::optional<AddressSpaceId> operation_memory_space = std::nullopt,
             std::size_t operation_sequence_index = 0,
-            std::optional<std::size_t> operation_source_operand = std::nullopt)
+            std::optional<std::size_t> operation_source_operand = std::nullopt,
+            bool operation_volatile_access = false)
         : PcodeOp(static_cast<PcodeOpcode>(operation_opcode), std::move(operation_output), std::move(operation_inputs),
-                  std::move(operation_memory_space), operation_sequence_index, operation_source_operand) {}
+                  std::move(operation_memory_space), operation_sequence_index, operation_source_operand,
+                  operation_volatile_access) {}
 
-    /// Compares every native opcode, ordered operand, and provider provenance field.
+    /// Compares the opcode, ordered operands, address-space and volatility metadata, and provider provenance.
     friend bool operator==(const PcodeOp&, const PcodeOp&) = default;
 };
 

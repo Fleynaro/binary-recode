@@ -268,6 +268,7 @@ using Json = nlohmann::json;
                                   {"output", encode_optional_storage(operation.output)},
                                   {"inputs", std::move(inputs)},
                                   {"memorySpace", operation.memory_space ? Json(operation.memory_space->name()) : Json{}},
+                                  {"volatileAccess", operation.volatile_access},
                                   {"sequence", operation.sequence_index},
                                   {"sourceOperand", operation.source_operand ? Json(*operation.source_operand) : Json{}}});
     }
@@ -313,6 +314,7 @@ using Json = nlohmann::json;
         for (const auto& input : operation_value.at("inputs"))
             inputs.push_back(decode_storage(input));
         std::optional<AddressSpaceId> memory_space;
+        const bool volatile_access = operation_value.value("volatileAccess", false);
         if (!operation_value.at("memorySpace").is_null()) {
             const auto name = operation_value.at("memorySpace").get<std::string>();
             if (name.empty())
@@ -325,7 +327,8 @@ using Json = nlohmann::json;
         instruction.pcode.operations.emplace_back(static_cast<PcodeOpcode>(opcode),
                                                    decode_optional_storage(operation_value.at("output")),
                                                    std::move(inputs), std::move(memory_space),
-                                                   operation_value.at("sequence").get<std::size_t>(), source_operand);
+                                                   operation_value.at("sequence").get<std::size_t>(), source_operand,
+                                                   volatile_access);
     }
     return instruction;
 }
@@ -477,7 +480,10 @@ export namespace recode::services::global_dfg {
                                            {"pcodeOrdinal", target_set->pcode_ordinal},
                                            {"candidates", std::move(encoded_candidates)},
                                            {"candidateEntries", std::move(encoded_candidate_entries)},
-                                           {"residualUnknown", target_set->residual_unknown}});
+                                           {"residualUnknown", target_set->residual_unknown},
+                                           {"sourceChangeSequence", target_set->source_change_sequence
+                                                                        ? Json(*target_set->source_change_sequence)
+                                                                        : Json{}}});
         }
         return Json{{"schemaVersion", snapshot.schema_version},
                     {"defaultCallingConventionProfile",
@@ -532,6 +538,10 @@ decode_global_dfg_snapshot(std::string_view encoded_snapshot) {
             target_set.call_instruction = decode_address(target_value.at("instruction"));
             target_set.pcode_ordinal = target_value.at("pcodeOrdinal").get<std::uint32_t>();
             target_set.residual_unknown = target_value.at("residualUnknown").get<bool>();
+            if (target_value.contains("sourceChangeSequence") &&
+                !target_value.at("sourceChangeSequence").is_null())
+                target_set.source_change_sequence =
+                    target_value.at("sourceChangeSequence").get<std::uint64_t>();
             for (const auto& candidate : target_value.at("candidates"))
                 target_set.candidates.push_back(decode_function_key(candidate));
             if (target_value.contains("candidateEntries")) {

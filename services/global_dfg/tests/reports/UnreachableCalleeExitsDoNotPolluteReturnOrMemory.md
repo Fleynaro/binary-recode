@@ -340,9 +340,9 @@ F1_V2(["reachable_exit_callee / V2 SSA output<br/>RAX<br/>def O5"])
 F1_V9(["reachable_exit_callee / V9 constant<br/>0x11:8<br/>0x11"])
 F1_O5["reachable_exit_callee / O5 COPY<br/>ram:0x1b110<br/>writes RAX<br/>inputs 0x11:8"]
 F0_V1(("reachable_exit_caller / V1 call effect<br/>RAX<br/>def O1<br/>[TRAVERSAL ORIGIN]"))
-F0_V1 -.->|call effect / return state / may / target&#40;reachable_exit_callee@ram:110848&#41;| F1_V2
-F1_O5 -->|value / def-use / must / target&#40;reachable_exit_callee@ram:110848&#41;| F1_V9
-F1_V2 -->|value / def-use / must / target&#40;reachable_exit_callee@ram:110848&#41;| F1_O5
+F0_V1 -.->|call effect / return state / may / target&#40;reachable_exit_callee@ram:110848&#41; / call chain reachable_exit_caller@ram:110592/g:2/call:110592:0| F1_V2
+F1_O5 -->|value / def-use / must / target&#40;reachable_exit_callee@ram:110848&#41; / call chain reachable_exit_caller@ram:110592/g:2/call:110592:0| F1_V9
+F1_V2 -->|value / def-use / must / target&#40;reachable_exit_callee@ram:110848&#41; / call chain reachable_exit_caller@ram:110592/g:2/call:110592:0| F1_O5
 class F0_V1 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```

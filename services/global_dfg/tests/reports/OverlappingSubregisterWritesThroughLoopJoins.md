@@ -130,10 +130,10 @@ F0_B6 -->|e9 unconditional / in-slot 1| F0_B2
 |---:|---:|---:|---:|---:|---|---|---|
 | e1 | entry | 0 | B1 | 0 | unconditional | true | no |
 | e2 | B1 | 0 | B2 | 0 | unconditional | true | no |
-| e3 | B2 | 0 | B7 | 0 | taken | count == 0x0:4 | no |
-| e4 | B2 | 1 | B3 | 0 | fallthrough | !(count == 0x0:4) | no |
-| e5 | B3 | 0 | B5 | 0 | taken | mask != 0x0:4 | no |
-| e6 | B3 | 1 | B4 | 0 | fallthrough | !(mask != 0x0:4) | no |
+| e3 | B2 | 0 | B7 | 0 | taken | value:v17[count] == 0x0:4 | no |
+| e4 | B2 | 1 | B3 | 0 | fallthrough | value:v17[count] != 0x0:4 | no |
+| e5 | B3 | 0 | B5 | 0 | taken | value:v5[mask] != 0x0:4 | no |
+| e6 | B3 | 1 | B4 | 0 | fallthrough | value:v5[mask] == 0x0:4 | no |
 | e7 | B4 | 0 | B6 | 0 | unconditional | true | no |
 | e8 | B5 | 0 | B6 | 1 | unconditional | true | no |
 | e9 | B6 | 0 | B2 | 1 | unconditional | true | yes |

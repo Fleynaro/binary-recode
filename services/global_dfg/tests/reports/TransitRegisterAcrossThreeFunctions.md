@@ -438,14 +438,14 @@ F2_V4(["transit_C / V4 local entry<br/>RCX"])
 F2_O1["transit_C / O1 INT_ADD<br/>ram:0xb000<br/>writes u_20:8<br/>inputs RCX, 0x30:8"]
 F2_O2["transit_C / O2 LOAD<br/>ram:0xb001<br/>writes u_28:4<br/>inputs 0x1:8, u_20:8"]
 F2_O3["transit_C / O3 COPY<br/>ram:0xb002<br/>writes return_value<br/>inputs u_28:4"]
-F0_V1 -.->|call input / may| F1_O1
-F1_O1 -.->|call input / may| F2_V4
-F2_V1 -->|address / must| F2_O2
-F2_V2 -->|value / def-use / must| F2_O3
-F2_V4 -->|value / def-use / must| F2_O1
-F2_O1 -->|value / def-use / must| F2_V1
-F2_O2 -->|value / def-use / must| F2_V2
-F2_O3 -->|value / def-use / must| F2_V3
+F0_V1 -.->|call input / may / call chain transit_A@ram:36864/g:3/call:36865:0| F1_O1
+F1_O1 -.->|call input / may / call chain transit_A@ram:36864/g:3/call:36865:0 -&gt; transit_B@ram:40960/g:2/call:40960:0| F2_V4
+F2_V1 -->|address / must / call chain transit_A@ram:36864/g:3/call:36865:0 -&gt; transit_B@ram:40960/g:2/call:40960:0| F2_O2
+F2_V2 -->|value / def-use / must / call chain transit_A@ram:36864/g:3/call:36865:0 -&gt; transit_B@ram:40960/g:2/call:40960:0| F2_O3
+F2_V4 -->|value / def-use / must / call chain transit_A@ram:36864/g:3/call:36865:0 -&gt; transit_B@ram:40960/g:2/call:40960:0| F2_O1
+F2_O1 -->|value / def-use / must / call chain transit_A@ram:36864/g:3/call:36865:0 -&gt; transit_B@ram:40960/g:2/call:40960:0| F2_V1
+F2_O2 -->|value / def-use / must / call chain transit_A@ram:36864/g:3/call:36865:0 -&gt; transit_B@ram:40960/g:2/call:40960:0| F2_V2
+F2_O3 -->|value / def-use / must / call chain transit_A@ram:36864/g:3/call:36865:0 -&gt; transit_B@ram:40960/g:2/call:40960:0| F2_V3
 class F0_V1 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```

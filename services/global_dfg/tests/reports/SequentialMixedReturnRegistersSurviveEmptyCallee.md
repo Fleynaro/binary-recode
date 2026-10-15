@@ -521,7 +521,7 @@ F3_O3["mixed_return_caller / O3 CALL<br/>ram:0x12902<br/>inputs 0x12800:8"]
 F1_V1(["return_eax_Y / V1 SSA output<br/>EAX<br/>def O1"])
 F1_V2(["return_eax_Y / V2 constant<br/>0x3:4<br/>0x3"])
 F1_O1["return_eax_Y / O1 COPY<br/>ram:0x12700<br/>writes EAX<br/>inputs 0x3:4"]
-F3_V1 -.->|call effect / return state / may / target&#40;empty_Z@ram:75776&#41;| F3_O3
+F3_V1 -.->|call effect / return state / may / target&#40;empty_Z@ram:75776&#41; / call chain mixed_return_caller@ram:76032/g:4/call:76034:0| F3_O3
 F3_O3 -.->|call input / may / &#40;target&#40;empty_Z@ram:75776&#41; &amp;&amp; target&#40;return_eax_Y@ram:75520&#41;&#41;| F1_V1
 F1_O1 -->|value / def-use / must / &#40;target&#40;empty_Z@ram:75776&#41; &amp;&amp; target&#40;return_eax_Y@ram:75520&#41;&#41;| F1_V2
 F1_V1 -->|value / def-use / must / &#40;target&#40;empty_Z@ram:75776&#41; &amp;&amp; target&#40;return_eax_Y@ram:75520&#41;&#41;| F1_O1
@@ -561,7 +561,7 @@ F3_O3["mixed_return_caller / O3 CALL<br/>ram:0x12902<br/>inputs 0x12800:8"]
 F0_V1(["return_xmm_X / V1 SSA output<br/>XMM0_Da<br/>def O1"])
 F0_V2(["return_xmm_X / V2 constant<br/>0x40000000:4<br/>0x40000000"])
 F0_O1["return_xmm_X / O1 COPY<br/>ram:0x12600<br/>writes XMM0_Da<br/>inputs 0x40000000:4"]
-F3_V2 -.->|call effect / return state / may / target&#40;empty_Z@ram:75776&#41;| F3_O3
+F3_V2 -.->|call effect / return state / may / target&#40;empty_Z@ram:75776&#41; / call chain mixed_return_caller@ram:76032/g:4/call:76034:0| F3_O3
 F3_O3 -.->|call input / may / &#40;target&#40;empty_Z@ram:75776&#41; &amp;&amp; target&#40;return_eax_Y@ram:75520&#41; &amp;&amp; target&#40;return_xmm_X@ram:75264&#41;&#41;| F0_V1
 F0_O1 -->|value / def-use / must / &#40;target&#40;empty_Z@ram:75776&#41; &amp;&amp; target&#40;return_eax_Y@ram:75520&#41; &amp;&amp; target&#40;return_xmm_X@ram:75264&#41;&#41;| F0_V2
 F0_V1 -->|value / def-use / must / &#40;target&#40;empty_Z@ram:75776&#41; &amp;&amp; target&#40;return_eax_Y@ram:75520&#41; &amp;&amp; target&#40;return_xmm_X@ram:75264&#41;&#41;| F0_O1

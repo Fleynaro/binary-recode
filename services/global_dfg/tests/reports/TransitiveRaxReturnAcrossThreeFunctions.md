@@ -405,12 +405,12 @@ F2_O1["return_C / O1 INT_ADD<br/>ram:0x12200<br/>writes u_20:8<br/>inputs 0x20:8
 F2_O2["return_C / O2 COPY<br/>ram:0x12201<br/>writes RAX<br/>inputs u_20:8"]
 F0_V1 -.->|call effect / return state / may / &#40;target&#40;return_B@ram:73984&#41; &amp;&amp; target&#40;return_C@ram:74240&#41;&#41;| F0_O1
 F0_O1 -.->|call effect / return state / may / &#40;target&#40;return_B@ram:73984&#41; &amp;&amp; target&#40;return_C@ram:74240&#41;&#41;| F1_O1
-F2_O2 -->|value / def-use / must / &#40;target&#40;return_B@ram:73984&#41; &amp;&amp; target&#40;return_C@ram:74240&#41;&#41;| F2_V1
+F2_O2 -->|value / def-use / must / &#40;target&#40;return_B@ram:73984&#41; &amp;&amp; target&#40;return_C@ram:74240&#41;&#41; / call chain return_A@ram:73728/g:3/call:73728:0 -&gt; return_B@ram:73984/g:2/call:73984:0| F2_V1
 F1_O1 -.->|call effect / return state / may / &#40;target&#40;return_B@ram:73984&#41; &amp;&amp; target&#40;return_C@ram:74240&#41;&#41;| F2_V2
-F2_O1 -->|value / def-use / must / &#40;target&#40;return_B@ram:73984&#41; &amp;&amp; target&#40;return_C@ram:74240&#41;&#41;| F2_V3
-F2_O1 -->|value / def-use / must / &#40;target&#40;return_B@ram:73984&#41; &amp;&amp; target&#40;return_C@ram:74240&#41;&#41;| F2_V4
-F2_V1 -->|value / def-use / must / &#40;target&#40;return_B@ram:73984&#41; &amp;&amp; target&#40;return_C@ram:74240&#41;&#41;| F2_O1
-F2_V2 -->|value / def-use / must / &#40;target&#40;return_B@ram:73984&#41; &amp;&amp; target&#40;return_C@ram:74240&#41;&#41;| F2_O2
+F2_O1 -->|value / def-use / must / &#40;target&#40;return_B@ram:73984&#41; &amp;&amp; target&#40;return_C@ram:74240&#41;&#41; / call chain return_A@ram:73728/g:3/call:73728:0 -&gt; return_B@ram:73984/g:2/call:73984:0| F2_V3
+F2_O1 -->|value / def-use / must / &#40;target&#40;return_B@ram:73984&#41; &amp;&amp; target&#40;return_C@ram:74240&#41;&#41; / call chain return_A@ram:73728/g:3/call:73728:0 -&gt; return_B@ram:73984/g:2/call:73984:0| F2_V4
+F2_V1 -->|value / def-use / must / &#40;target&#40;return_B@ram:73984&#41; &amp;&amp; target&#40;return_C@ram:74240&#41;&#41; / call chain return_A@ram:73728/g:3/call:73728:0 -&gt; return_B@ram:73984/g:2/call:73984:0| F2_O1
+F2_V2 -->|value / def-use / must / &#40;target&#40;return_B@ram:73984&#41; &amp;&amp; target&#40;return_C@ram:74240&#41;&#41; / call chain return_A@ram:73728/g:3/call:73728:0 -&gt; return_B@ram:73984/g:2/call:73984:0| F2_O2
 class F0_V1 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```

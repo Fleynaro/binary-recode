@@ -217,7 +217,7 @@ F1_B1 -->|e3 fallthrough / in-slot 0| F1_B2
 |---:|---:|---:|---:|---:|---|---|---|
 | e1 | entry | 0 | B1 | 0 | unconditional | true | no |
 | e2 | B1 | 0 | B3 | 0 | taken | write_condition != 0 | no |
-| e3 | B1 | 1 | B2 | 0 | fallthrough | !(write_condition != 0) | no |
+| e3 | B1 | 1 | B2 | 0 | fallthrough | write_condition == 0 | no |
 </details>
 
 ### Local DFG
@@ -247,7 +247,7 @@ F1_V4 -->|input 0| F1_O4
 | Op | Block | Address + ordinal | Low P-code | SSA inputs | SSA output | Local guard | Guard precision |
 |---:|---:|---|---|---|---|---|---|
 | O1 | B1 | ram:0x1d100 + 0 | CBRANCH | V2, V3 | — | true | exact under CFG |
-| O2 | B2 | ram:0x1d101 + 0 | RETURN | V4 | — | (true && !(write_condition != 0)) | exact under CFG |
+| O2 | B2 | ram:0x1d101 + 0 | RETURN | V4 | — | (true && write_condition == 0) | exact under CFG |
 | O3 | B3 | ram:0x1d102 + 0 | COPY | V5 | V1 | (true && write_condition != 0) | exact under CFG |
 | O4 | B3 | ram:0x1d103 + 0 | RETURN | V4 | — | (true && write_condition != 0) | exact under CFG |
 </details>
@@ -316,13 +316,13 @@ F0_V2(["conditional_rax_caller / V2 SSA output<br/>RAX<br/>def O1"])
 F0_V5(["conditional_rax_caller / V5 constant<br/>0x1111:8<br/>0x1111"])
 F0_O1["conditional_rax_caller / O1 COPY<br/>ram:0x1d000<br/>writes RAX<br/>inputs 0x1111:8"]
 F0_O3["conditional_rax_caller / O3 CALL<br/>ram:0x1d002<br/>inputs 0x1d100:8"]
-F0_V1 -.->|call effect / return state / may / &#40;target&#40;conditional_rax_callee@ram:119040&#41; &amp;&amp; &#40;true &amp;&amp; register:144:1 != 0&#41;&#41;| F1_V1
-F1_O3 -->|value / def-use / must / &#40;target&#40;conditional_rax_callee@ram:119040&#41; &amp;&amp; &#40;true &amp;&amp; register:144:1 != 0&#41;&#41;| F1_V5
-F1_V1 -->|value / def-use / must / &#40;target&#40;conditional_rax_callee@ram:119040&#41; &amp;&amp; &#40;true &amp;&amp; register:144:1 != 0&#41;&#41;| F1_O3
-F0_O3 -.->|call input / may / &#40;target&#40;conditional_rax_callee@ram:119040&#41; &amp;&amp; &#40;&#40;true &amp;&amp; !&#40;register:144:1 != 0&#41;&#41; &amp;&amp; !&#40;register:144:1 != 0&#41;&#41;&#41;| F0_V2
-F0_O1 -->|value / def-use / must / &#40;target&#40;conditional_rax_callee@ram:119040&#41; &amp;&amp; &#40;&#40;true &amp;&amp; !&#40;register:144:1 != 0&#41;&#41; &amp;&amp; !&#40;register:144:1 != 0&#41;&#41;&#41;| F0_V5
-F0_V2 -->|value / def-use / must / &#40;target&#40;conditional_rax_callee@ram:119040&#41; &amp;&amp; &#40;&#40;true &amp;&amp; !&#40;register:144:1 != 0&#41;&#41; &amp;&amp; !&#40;register:144:1 != 0&#41;&#41;&#41;| F0_O1
-F0_V1 -.->|call effect / return state / may / &#40;target&#40;conditional_rax_callee@ram:119040&#41; &amp;&amp; &#40;&#40;true &amp;&amp; !&#40;register:144:1 != 0&#41;&#41; &amp;&amp; !&#40;register:144:1 != 0&#41;&#41;&#41;| F0_O3
+F0_V1 -.->|call effect / return state / may / &#40;target&#40;conditional_rax_callee@ram:119040&#41; &amp;&amp; &#40;true &amp;&amp; register:144:1 != 0&#41;&#41; / call chain conditional_rax_caller@ram:118784/g:2/call:118786:0| F1_V1
+F1_O3 -->|value / def-use / must / &#40;target&#40;conditional_rax_callee@ram:119040&#41; &amp;&amp; &#40;true &amp;&amp; register:144:1 != 0&#41;&#41; / call chain conditional_rax_caller@ram:118784/g:2/call:118786:0| F1_V5
+F1_V1 -->|value / def-use / must / &#40;target&#40;conditional_rax_callee@ram:119040&#41; &amp;&amp; &#40;true &amp;&amp; register:144:1 != 0&#41;&#41; / call chain conditional_rax_caller@ram:118784/g:2/call:118786:0| F1_O3
+F0_O3 -.->|call input / may / &#40;target&#40;conditional_rax_callee@ram:119040&#41; &amp;&amp; &#40;&#40;true &amp;&amp; register:144:1 == 0&#41; &amp;&amp; register:144:1 == 0&#41;&#41;| F0_V2
+F0_O1 -->|value / def-use / must / &#40;target&#40;conditional_rax_callee@ram:119040&#41; &amp;&amp; &#40;&#40;true &amp;&amp; register:144:1 == 0&#41; &amp;&amp; register:144:1 == 0&#41;&#41;| F0_V5
+F0_V2 -->|value / def-use / must / &#40;target&#40;conditional_rax_callee@ram:119040&#41; &amp;&amp; &#40;&#40;true &amp;&amp; register:144:1 == 0&#41; &amp;&amp; register:144:1 == 0&#41;&#41;| F0_O1
+F0_V1 -.->|call effect / return state / may / &#40;target&#40;conditional_rax_callee@ram:119040&#41; &amp;&amp; &#40;&#40;true &amp;&amp; register:144:1 == 0&#41; &amp;&amp; register:144:1 == 0&#41;&#41; / call chain conditional_rax_caller@ram:118784/g:2/call:118786:0| F0_O3
 class F0_V1 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```

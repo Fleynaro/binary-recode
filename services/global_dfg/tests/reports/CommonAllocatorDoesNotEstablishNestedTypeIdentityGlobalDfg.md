@@ -589,9 +589,9 @@ F1_O6["small_allocation_parent / O6 STORE<br/>ram:0x23105<br/>inputs 0x1:8, u_28
 F1_O7["small_allocation_parent / O7 LOAD<br/>ram:0x23106<br/>writes u_30:8<br/>inputs 0x1:8, u_28:8"]
 F1_O8["small_allocation_parent / O8 INT_ADD<br/>ram:0x23107<br/>writes u_38:8<br/>inputs u_30:8, 0x20:8"]
 F1_O9["small_allocation_parent / O9 LOAD<br/>ram:0x23108<br/>writes u_40:4<br/>inputs 0x1:8, u_38:8"]
-F1_V1 -.->|call effect / return state / may / target&#40;opaque_raw_allocator@ram:143360&#41;| F0_V2
-F0_O2 -->|value / def-use / must / target&#40;opaque_raw_allocator@ram:143360&#41;| F0_V4
-F0_V2 -->|value / def-use / must / target&#40;opaque_raw_allocator@ram:143360&#41;| F0_O2
+F1_V1 -.->|call effect / return state / may / target&#40;opaque_raw_allocator@ram:143360&#41; / call chain small_allocation_parent@ram:143616/g:2/call:143618:0| F0_V2
+F0_O2 -->|value / def-use / must / target&#40;opaque_raw_allocator@ram:143360&#41; / call chain small_allocation_parent@ram:143616/g:2/call:143618:0| F0_V4
+F0_V2 -->|value / def-use / must / target&#40;opaque_raw_allocator@ram:143360&#41; / call chain small_allocation_parent@ram:143616/g:2/call:143618:0| F0_O2
 F1_O4 -->|value / def-use / must| F1_V1
 F1_O5 -->|value / def-use / must| F1_V2
 F1_O6 -->|value / def-use / must| F1_V4
@@ -684,9 +684,9 @@ F2_V6 -->|value / def-use / must| F2_O7
 F2_O9 -.->|memory contents / unknown| F2_O7
 F2_V7 -->|value / def-use / must| F2_O8
 F2_V8 -->|value / def-use / must| F2_O9
-F2_V1 -.->|call effect / return state / may / target&#40;opaque_raw_allocator@ram:143360&#41;| F0_V2
-F0_O2 -->|value / def-use / must / target&#40;opaque_raw_allocator@ram:143360&#41;| F0_V4
-F0_V2 -->|value / def-use / must / target&#40;opaque_raw_allocator@ram:143360&#41;| F0_O2
+F2_V1 -.->|call effect / return state / may / target&#40;opaque_raw_allocator@ram:143360&#41; / call chain large_allocation_parent@ram:143872/g:3/call:143874:0| F0_V2
+F0_O2 -->|value / def-use / must / target&#40;opaque_raw_allocator@ram:143360&#41; / call chain large_allocation_parent@ram:143872/g:3/call:143874:0| F0_V4
+F0_V2 -->|value / def-use / must / target&#40;opaque_raw_allocator@ram:143360&#41; / call chain large_allocation_parent@ram:143872/g:3/call:143874:0| F0_O2
 class F2_V8 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 F2_V8_BACKWARD_NOTE{{"Unresolved remainder: unknown_memory_effect"}}

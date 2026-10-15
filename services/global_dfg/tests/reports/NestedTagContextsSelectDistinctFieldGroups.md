@@ -56,7 +56,7 @@ Completeness: **complete**; reason: `none`; visited states: **10**; target snaps
 
 | Context | Call-site chain | Caller guard | Callee-local guard | Predicate compatibility | Object binding | Context status | Graph revision | Target snapshot |
 |---:|---|---|---|---|---|---|---:|---:|
-| 1 | nested_vehicle_handler@ram:90112/g:2/call:90122:0 | ((true && unique:90136:4 == const:1:4) && unique:90152:4 == const:3:4) | ((true && unique:86040:4 == const:1:4) && unique:86056:4 == const:3:4) (complete) | compatible | proven | resolved context | 1 | 3 |
+| 1 | nested_vehicle_handler@ram:90112/g:2/call:90122:0 | ((true && value:v2[unique:90136:4] == const:1:4) && value:v5[unique:90152:4] == const:3:4) | ((true && value:v2[unique:86040:4] == const:1:4) && value:v6[unique:86056:4] == const:3:4) (complete) | compatible | proven | resolved context | 1 | 3 |
 
 
 ### Incoming contexts for the Entity.ped_payload LOAD
@@ -65,7 +65,7 @@ Completeness: **complete**; reason: `none`; visited states: **10**; target snaps
 
 | Context | Call-site chain | Caller guard | Callee-local guard | Predicate compatibility | Object binding | Context status | Graph revision | Target snapshot |
 |---:|---|---|---|---|---|---|---:|---:|
-| 1 | nested_ped_handler@ram:94208/g:3/call:94218:0 | ((true && unique:94232:4 == const:2:4) && unique:94248:4 == const:4:4) | (((true && !(unique:86040:4 == const:1:4)) && unique:86040:4 == const:2:4) && unique:86056:4 == const:4:4) (complete) | compatible | proven | resolved context | 1 | 3 |
+| 1 | nested_ped_handler@ram:94208/g:3/call:94218:0 | ((true && value:v2[unique:94232:4] == const:2:4) && value:v5[unique:94248:4] == const:4:4) | (((true && value:v2[unique:86040:4] != const:1:4) && value:v2[unique:86040:4] == const:2:4) && value:v11[unique:86056:4] == const:4:4) (complete) | compatible | proven | resolved context | 1 | 3 |
 
 
 ## Function nested_entity_access
@@ -161,14 +161,14 @@ F0_B7 -->|e9 fallthrough / in-slot 0| F0_B8
 | Edge | Source | Out slot | Destination | In slot | Predicate | Guard | Back edge |
 |---:|---:|---:|---:|---:|---|---|---|
 | e1 | entry | 0 | B1 | 0 | unconditional | true | no |
-| e2 | B1 | 0 | B4 | 0 | taken | u_15018:4 == 0x1:4 | no |
-| e3 | B1 | 1 | B2 | 0 | fallthrough | !(u_15018:4 == 0x1:4) | no |
-| e4 | B2 | 0 | B7 | 0 | taken | u_15018:4 == 0x2:4 | no |
-| e5 | B2 | 1 | B3 | 0 | fallthrough | !(u_15018:4 == 0x2:4) | no |
-| e6 | B4 | 0 | B6 | 0 | taken | u_15028:4 == 0x3:4 | no |
-| e7 | B4 | 1 | B5 | 0 | fallthrough | !(u_15028:4 == 0x3:4) | no |
-| e8 | B7 | 0 | B9 | 0 | taken | u_15028:4 == 0x4:4 | no |
-| e9 | B7 | 1 | B8 | 0 | fallthrough | !(u_15028:4 == 0x4:4) | no |
+| e2 | B1 | 0 | B4 | 0 | taken | value:v2[u_15018:4] == 0x1:4 | no |
+| e3 | B1 | 1 | B2 | 0 | fallthrough | value:v2[u_15018:4] != 0x1:4 | no |
+| e4 | B2 | 0 | B7 | 0 | taken | value:v2[u_15018:4] == 0x2:4 | no |
+| e5 | B2 | 1 | B3 | 0 | fallthrough | value:v2[u_15018:4] != 0x2:4 | no |
+| e6 | B4 | 0 | B6 | 0 | taken | value:v6[u_15028:4] == 0x3:4 | no |
+| e7 | B4 | 1 | B5 | 0 | fallthrough | value:v6[u_15028:4] != 0x3:4 | no |
+| e8 | B7 | 0 | B9 | 0 | taken | value:v11[u_15028:4] == 0x4:4 | no |
+| e9 | B7 | 1 | B8 | 0 | fallthrough | value:v11[u_15028:4] != 0x4:4 | no |
 </details>
 
 ### Local DFG
@@ -269,25 +269,25 @@ F0_V22 -->|input 0| F0_O23
 | O2 | B1 | ram:0x15001 + 0 | LOAD | V17, V1 | V2 | true | exact under CFG |
 | O3 | B1 | ram:0x15002 + 0 | INT_EQUAL | V2, V18 | V3 | true | exact under CFG |
 | O4 | B1 | ram:0x15003 + 0 | CBRANCH | V19, V3 | — | true | exact under CFG |
-| O5 | B2 | ram:0x15004 + 0 | INT_EQUAL | V2, V20 | V4 | (true && !(u_15018:4 == 0x1:4)) | exact under CFG |
-| O6 | B2 | ram:0x15005 + 0 | CBRANCH | V21, V4 | — | (true && !(u_15018:4 == 0x1:4)) | exact under CFG |
-| O7 | B3 | ram:0x15006 + 0 | RETURN | V22 | — | ((true && !(u_15018:4 == 0x1:4)) && !(u_15018:4 == 0x2:4)) | exact under CFG |
-| O8 | B4 | ram:0x15007 + 0 | INT_ADD | V15, V23 | V5 | (true && u_15018:4 == 0x1:4) | exact under CFG |
-| O9 | B4 | ram:0x15008 + 0 | LOAD | V17, V5 | V6 | (true && u_15018:4 == 0x1:4) | exact under CFG |
-| O10 | B4 | ram:0x15009 + 0 | INT_EQUAL | V6, V24 | V7 | (true && u_15018:4 == 0x1:4) | exact under CFG |
-| O11 | B4 | ram:0x1500a + 0 | CBRANCH | V25, V7 | — | (true && u_15018:4 == 0x1:4) | exact under CFG |
-| O12 | B5 | ram:0x1500b + 0 | RETURN | V22 | — | ((true && u_15018:4 == 0x1:4) && !(u_15028:4 == 0x3:4)) | exact under CFG |
-| O13 | B6 | ram:0x1500c + 0 | INT_ADD | V15, V26 | V8 | ((true && u_15018:4 == 0x1:4) && u_15028:4 == 0x3:4) | exact under CFG |
-| O14 | B6 | ram:0x1500d + 0 | LOAD | V17, V8 | V9 | ((true && u_15018:4 == 0x1:4) && u_15028:4 == 0x3:4) | exact under CFG |
-| O15 | B6 | ram:0x1500e + 0 | RETURN | V22 | — | ((true && u_15018:4 == 0x1:4) && u_15028:4 == 0x3:4) | exact under CFG |
-| O16 | B7 | ram:0x1500f + 0 | INT_ADD | V15, V23 | V10 | ((true && !(u_15018:4 == 0x1:4)) && u_15018:4 == 0x2:4) | exact under CFG |
-| O17 | B7 | ram:0x15010 + 0 | LOAD | V17, V10 | V11 | ((true && !(u_15018:4 == 0x1:4)) && u_15018:4 == 0x2:4) | exact under CFG |
-| O18 | B7 | ram:0x15011 + 0 | INT_EQUAL | V11, V27 | V12 | ((true && !(u_15018:4 == 0x1:4)) && u_15018:4 == 0x2:4) | exact under CFG |
-| O19 | B7 | ram:0x15012 + 0 | CBRANCH | V28, V12 | — | ((true && !(u_15018:4 == 0x1:4)) && u_15018:4 == 0x2:4) | exact under CFG |
-| O20 | B8 | ram:0x15013 + 0 | RETURN | V22 | — | (((true && !(u_15018:4 == 0x1:4)) && u_15018:4 == 0x2:4) && !(u_15028:4 == 0x4:4)) | exact under CFG |
-| O21 | B9 | ram:0x15014 + 0 | INT_ADD | V15, V29 | V13 | (((true && !(u_15018:4 == 0x1:4)) && u_15018:4 == 0x2:4) && u_15028:4 == 0x4:4) | exact under CFG |
-| O22 | B9 | ram:0x15015 + 0 | LOAD | V17, V13 | V14 | (((true && !(u_15018:4 == 0x1:4)) && u_15018:4 == 0x2:4) && u_15028:4 == 0x4:4) | exact under CFG |
-| O23 | B9 | ram:0x15016 + 0 | RETURN | V22 | — | (((true && !(u_15018:4 == 0x1:4)) && u_15018:4 == 0x2:4) && u_15028:4 == 0x4:4) | exact under CFG |
+| O5 | B2 | ram:0x15004 + 0 | INT_EQUAL | V2, V20 | V4 | (true && value:v2[u_15018:4] != 0x1:4) | exact under CFG |
+| O6 | B2 | ram:0x15005 + 0 | CBRANCH | V21, V4 | — | (true && value:v2[u_15018:4] != 0x1:4) | exact under CFG |
+| O7 | B3 | ram:0x15006 + 0 | RETURN | V22 | — | ((true && value:v2[u_15018:4] != 0x1:4) && value:v2[u_15018:4] != 0x2:4) | exact under CFG |
+| O8 | B4 | ram:0x15007 + 0 | INT_ADD | V15, V23 | V5 | (true && value:v2[u_15018:4] == 0x1:4) | exact under CFG |
+| O9 | B4 | ram:0x15008 + 0 | LOAD | V17, V5 | V6 | (true && value:v2[u_15018:4] == 0x1:4) | exact under CFG |
+| O10 | B4 | ram:0x15009 + 0 | INT_EQUAL | V6, V24 | V7 | (true && value:v2[u_15018:4] == 0x1:4) | exact under CFG |
+| O11 | B4 | ram:0x1500a + 0 | CBRANCH | V25, V7 | — | (true && value:v2[u_15018:4] == 0x1:4) | exact under CFG |
+| O12 | B5 | ram:0x1500b + 0 | RETURN | V22 | — | ((true && value:v2[u_15018:4] == 0x1:4) && value:v6[u_15028:4] != 0x3:4) | exact under CFG |
+| O13 | B6 | ram:0x1500c + 0 | INT_ADD | V15, V26 | V8 | ((true && value:v2[u_15018:4] == 0x1:4) && value:v6[u_15028:4] == 0x3:4) | exact under CFG |
+| O14 | B6 | ram:0x1500d + 0 | LOAD | V17, V8 | V9 | ((true && value:v2[u_15018:4] == 0x1:4) && value:v6[u_15028:4] == 0x3:4) | exact under CFG |
+| O15 | B6 | ram:0x1500e + 0 | RETURN | V22 | — | ((true && value:v2[u_15018:4] == 0x1:4) && value:v6[u_15028:4] == 0x3:4) | exact under CFG |
+| O16 | B7 | ram:0x1500f + 0 | INT_ADD | V15, V23 | V10 | ((true && value:v2[u_15018:4] != 0x1:4) && value:v2[u_15018:4] == 0x2:4) | exact under CFG |
+| O17 | B7 | ram:0x15010 + 0 | LOAD | V17, V10 | V11 | ((true && value:v2[u_15018:4] != 0x1:4) && value:v2[u_15018:4] == 0x2:4) | exact under CFG |
+| O18 | B7 | ram:0x15011 + 0 | INT_EQUAL | V11, V27 | V12 | ((true && value:v2[u_15018:4] != 0x1:4) && value:v2[u_15018:4] == 0x2:4) | exact under CFG |
+| O19 | B7 | ram:0x15012 + 0 | CBRANCH | V28, V12 | — | ((true && value:v2[u_15018:4] != 0x1:4) && value:v2[u_15018:4] == 0x2:4) | exact under CFG |
+| O20 | B8 | ram:0x15013 + 0 | RETURN | V22 | — | (((true && value:v2[u_15018:4] != 0x1:4) && value:v2[u_15018:4] == 0x2:4) && value:v11[u_15028:4] != 0x4:4) | exact under CFG |
+| O21 | B9 | ram:0x15014 + 0 | INT_ADD | V15, V29 | V13 | (((true && value:v2[u_15018:4] != 0x1:4) && value:v2[u_15018:4] == 0x2:4) && value:v11[u_15028:4] == 0x4:4) | exact under CFG |
+| O22 | B9 | ram:0x15015 + 0 | LOAD | V17, V13 | V14 | (((true && value:v2[u_15018:4] != 0x1:4) && value:v2[u_15018:4] == 0x2:4) && value:v11[u_15028:4] == 0x4:4) | exact under CFG |
+| O23 | B9 | ram:0x15016 + 0 | RETURN | V22 | — | (((true && value:v2[u_15018:4] != 0x1:4) && value:v2[u_15018:4] == 0x2:4) && value:v11[u_15028:4] == 0x4:4) | exact under CFG |
 </details>
 
 ### SSA values and sparse entries
@@ -441,10 +441,10 @@ F1_B5 -->|e6 unconditional / in-slot 0| F1_B6
 | Edge | Source | Out slot | Destination | In slot | Predicate | Guard | Back edge |
 |---:|---:|---:|---:|---:|---|---|---|
 | e1 | entry | 0 | B1 | 0 | unconditional | true | no |
-| e2 | B1 | 0 | B3 | 0 | taken | u_16018:4 == 0x1:4 | no |
-| e3 | B1 | 1 | B2 | 0 | fallthrough | !(u_16018:4 == 0x1:4) | no |
-| e4 | B3 | 0 | B5 | 0 | taken | u_16028:4 == 0x3:4 | no |
-| e5 | B3 | 1 | B4 | 0 | fallthrough | !(u_16028:4 == 0x3:4) | no |
+| e2 | B1 | 0 | B3 | 0 | taken | value:v2[u_16018:4] == 0x1:4 | no |
+| e3 | B1 | 1 | B2 | 0 | fallthrough | value:v2[u_16018:4] != 0x1:4 | no |
+| e4 | B3 | 0 | B5 | 0 | taken | value:v5[u_16028:4] == 0x3:4 | no |
+| e5 | B3 | 1 | B4 | 0 | fallthrough | value:v5[u_16028:4] != 0x3:4 | no |
 | e6 | B5 | 0 | B6 | 0 | unconditional | true | no |
 </details>
 
@@ -505,14 +505,14 @@ F1_V12 -->|input 0| F1_O12
 | O2 | B1 | ram:0x16001 + 0 | LOAD | V9, V1 | V2 | true | exact under CFG |
 | O3 | B1 | ram:0x16002 + 0 | INT_EQUAL | V2, V10 | V3 | true | exact under CFG |
 | O4 | B1 | ram:0x16003 + 0 | CBRANCH | V11, V3 | — | true | exact under CFG |
-| O5 | B2 | ram:0x16004 + 0 | RETURN | V12 | — | (true && !(u_16018:4 == 0x1:4)) | exact under CFG |
-| O6 | B3 | ram:0x16005 + 0 | INT_ADD | V7, V13 | V4 | (true && u_16018:4 == 0x1:4) | exact under CFG |
-| O7 | B3 | ram:0x16006 + 0 | LOAD | V9, V4 | V5 | (true && u_16018:4 == 0x1:4) | exact under CFG |
-| O8 | B3 | ram:0x16007 + 0 | INT_EQUAL | V5, V14 | V6 | (true && u_16018:4 == 0x1:4) | exact under CFG |
-| O9 | B3 | ram:0x16008 + 0 | CBRANCH | V15, V6 | — | (true && u_16018:4 == 0x1:4) | exact under CFG |
-| O10 | B4 | ram:0x16009 + 0 | RETURN | V12 | — | ((true && u_16018:4 == 0x1:4) && !(u_16028:4 == 0x3:4)) | exact under CFG |
-| O11 | B5 | ram:0x1600a + 0 | CALL | V16 | — | ((true && u_16018:4 == 0x1:4) && u_16028:4 == 0x3:4) | exact under CFG |
-| O12 | B6 | ram:0x1600b + 0 | RETURN | V12 | — | ((true && u_16018:4 == 0x1:4) && u_16028:4 == 0x3:4) | exact under CFG |
+| O5 | B2 | ram:0x16004 + 0 | RETURN | V12 | — | (true && value:v2[u_16018:4] != 0x1:4) | exact under CFG |
+| O6 | B3 | ram:0x16005 + 0 | INT_ADD | V7, V13 | V4 | (true && value:v2[u_16018:4] == 0x1:4) | exact under CFG |
+| O7 | B3 | ram:0x16006 + 0 | LOAD | V9, V4 | V5 | (true && value:v2[u_16018:4] == 0x1:4) | exact under CFG |
+| O8 | B3 | ram:0x16007 + 0 | INT_EQUAL | V5, V14 | V6 | (true && value:v2[u_16018:4] == 0x1:4) | exact under CFG |
+| O9 | B3 | ram:0x16008 + 0 | CBRANCH | V15, V6 | — | (true && value:v2[u_16018:4] == 0x1:4) | exact under CFG |
+| O10 | B4 | ram:0x16009 + 0 | RETURN | V12 | — | ((true && value:v2[u_16018:4] == 0x1:4) && value:v5[u_16028:4] != 0x3:4) | exact under CFG |
+| O11 | B5 | ram:0x1600a + 0 | CALL | V16 | — | ((true && value:v2[u_16018:4] == 0x1:4) && value:v5[u_16028:4] == 0x3:4) | exact under CFG |
+| O12 | B6 | ram:0x1600b + 0 | RETURN | V12 | — | ((true && value:v2[u_16018:4] == 0x1:4) && value:v5[u_16028:4] == 0x3:4) | exact under CFG |
 </details>
 
 ### SSA values and sparse entries
@@ -641,10 +641,10 @@ F2_B5 -->|e6 unconditional / in-slot 0| F2_B6
 | Edge | Source | Out slot | Destination | In slot | Predicate | Guard | Back edge |
 |---:|---:|---:|---:|---:|---|---|---|
 | e1 | entry | 0 | B1 | 0 | unconditional | true | no |
-| e2 | B1 | 0 | B3 | 0 | taken | u_17018:4 == 0x2:4 | no |
-| e3 | B1 | 1 | B2 | 0 | fallthrough | !(u_17018:4 == 0x2:4) | no |
-| e4 | B3 | 0 | B5 | 0 | taken | u_17028:4 == 0x4:4 | no |
-| e5 | B3 | 1 | B4 | 0 | fallthrough | !(u_17028:4 == 0x4:4) | no |
+| e2 | B1 | 0 | B3 | 0 | taken | value:v2[u_17018:4] == 0x2:4 | no |
+| e3 | B1 | 1 | B2 | 0 | fallthrough | value:v2[u_17018:4] != 0x2:4 | no |
+| e4 | B3 | 0 | B5 | 0 | taken | value:v5[u_17028:4] == 0x4:4 | no |
+| e5 | B3 | 1 | B4 | 0 | fallthrough | value:v5[u_17028:4] != 0x4:4 | no |
 | e6 | B5 | 0 | B6 | 0 | unconditional | true | no |
 </details>
 
@@ -705,14 +705,14 @@ F2_V12 -->|input 0| F2_O12
 | O2 | B1 | ram:0x17001 + 0 | LOAD | V9, V1 | V2 | true | exact under CFG |
 | O3 | B1 | ram:0x17002 + 0 | INT_EQUAL | V2, V10 | V3 | true | exact under CFG |
 | O4 | B1 | ram:0x17003 + 0 | CBRANCH | V11, V3 | — | true | exact under CFG |
-| O5 | B2 | ram:0x17004 + 0 | RETURN | V12 | — | (true && !(u_17018:4 == 0x2:4)) | exact under CFG |
-| O6 | B3 | ram:0x17005 + 0 | INT_ADD | V7, V13 | V4 | (true && u_17018:4 == 0x2:4) | exact under CFG |
-| O7 | B3 | ram:0x17006 + 0 | LOAD | V9, V4 | V5 | (true && u_17018:4 == 0x2:4) | exact under CFG |
-| O8 | B3 | ram:0x17007 + 0 | INT_EQUAL | V5, V14 | V6 | (true && u_17018:4 == 0x2:4) | exact under CFG |
-| O9 | B3 | ram:0x17008 + 0 | CBRANCH | V15, V6 | — | (true && u_17018:4 == 0x2:4) | exact under CFG |
-| O10 | B4 | ram:0x17009 + 0 | RETURN | V12 | — | ((true && u_17018:4 == 0x2:4) && !(u_17028:4 == 0x4:4)) | exact under CFG |
-| O11 | B5 | ram:0x1700a + 0 | CALL | V16 | — | ((true && u_17018:4 == 0x2:4) && u_17028:4 == 0x4:4) | exact under CFG |
-| O12 | B6 | ram:0x1700b + 0 | RETURN | V12 | — | ((true && u_17018:4 == 0x2:4) && u_17028:4 == 0x4:4) | exact under CFG |
+| O5 | B2 | ram:0x17004 + 0 | RETURN | V12 | — | (true && value:v2[u_17018:4] != 0x2:4) | exact under CFG |
+| O6 | B3 | ram:0x17005 + 0 | INT_ADD | V7, V13 | V4 | (true && value:v2[u_17018:4] == 0x2:4) | exact under CFG |
+| O7 | B3 | ram:0x17006 + 0 | LOAD | V9, V4 | V5 | (true && value:v2[u_17018:4] == 0x2:4) | exact under CFG |
+| O8 | B3 | ram:0x17007 + 0 | INT_EQUAL | V5, V14 | V6 | (true && value:v2[u_17018:4] == 0x2:4) | exact under CFG |
+| O9 | B3 | ram:0x17008 + 0 | CBRANCH | V15, V6 | — | (true && value:v2[u_17018:4] == 0x2:4) | exact under CFG |
+| O10 | B4 | ram:0x17009 + 0 | RETURN | V12 | — | ((true && value:v2[u_17018:4] == 0x2:4) && value:v5[u_17028:4] != 0x4:4) | exact under CFG |
+| O11 | B5 | ram:0x1700a + 0 | CALL | V16 | — | ((true && value:v2[u_17018:4] == 0x2:4) && value:v5[u_17028:4] == 0x4:4) | exact under CFG |
+| O12 | B6 | ram:0x1700b + 0 | RETURN | V12 | — | ((true && value:v2[u_17018:4] == 0x2:4) && value:v5[u_17028:4] == 0x4:4) | exact under CFG |
 </details>
 
 ### SSA values and sparse entries
@@ -795,8 +795,8 @@ graph LR
 F0_V15(("nested_entity_access / V15 local entry<br/>entity<br/>[TRAVERSAL ORIGIN]"))
 F2_V7(["nested_ped_handler / V7 local entry<br/>entity"])
 F1_V7(["nested_vehicle_handler / V7 local entry<br/>entity"])
-F0_V15 -.->|call input / may / &#40;&#40;&#40;&#40;true &amp;&amp; u_17018:4 == 0x2:4&#41; &amp;&amp; u_17028:4 == 0x4:4&#41; &amp;&amp; u_17028:4 == 0x4:4&#41; &amp;&amp; u_17018:4 == 0x2:4&#41;| F2_V7
-F0_V15 -.->|call input / may / &#40;&#40;&#40;&#40;true &amp;&amp; u_16018:4 == 0x1:4&#41; &amp;&amp; u_16028:4 == 0x3:4&#41; &amp;&amp; u_16028:4 == 0x3:4&#41; &amp;&amp; u_16018:4 == 0x1:4&#41;| F1_V7
+F0_V15 -.->|call input / may / &#40;&#40;&#40;&#40;true &amp;&amp; value:v2[u_17018:4] == 0x2:4&#41; &amp;&amp; value:v5[u_17028:4] == 0x4:4&#41; &amp;&amp; value:v5[u_17028:4] == 0x4:4&#41; &amp;&amp; value:v2[u_17018:4] == 0x2:4&#41;| F2_V7
+F0_V15 -.->|call input / may / &#40;&#40;&#40;&#40;true &amp;&amp; value:v2[u_16018:4] == 0x1:4&#41; &amp;&amp; value:v5[u_16028:4] == 0x3:4&#41; &amp;&amp; value:v5[u_16028:4] == 0x3:4&#41; &amp;&amp; value:v2[u_16018:4] == 0x1:4&#41;| F1_V7
 class F0_V15 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 F0_V15_BACKWARD_NOTE{{"Unresolved remainder: no_caller_for_implicit_entry"}}
