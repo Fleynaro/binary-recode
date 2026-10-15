@@ -2,9 +2,10 @@
 
 This package contains the endpoint collaborators and service-owned values
 composed by [`../backend_service.cppm`](../backend_service.cppm). Function, listing,
-type, project, search, analyzer, and project event-history endpoints receive narrow snapshots and
-callbacks; the composition root retains project/session ownership and the
-request lock. Generated-source algorithms live in the `source/` child package.
+type, project, search, analyzer, project event-history, snapshot-target,
+trace-recorder and trace-test snapshot endpoints receive narrow snapshots and callbacks; the composition
+root retains project/session ownership and the request lock. Generated-source
+algorithms live in the `source/` child package.
 
 ## Navigation
 
@@ -12,6 +13,13 @@ request lock. Generated-source algorithms live in the `source/` child package.
   operation filters, snapshot-bound keyset pages, complete-history facets, and selected-event inspector reads.
   Opaque IDs and canonical payload bytes stay in the selected detail response; list rows carry readable titles.
   Unknown payload formats use an explicit opaque/Base64 inspector representation instead of being mislabeled as text.
+- [`backend_state.cppm`](backend_state.cppm) defines the project, query, listing,
+  and source-state values still owned by `BackendService`; focused services borrow
+  these explicit state bundles while the composition root retains lifecycle locks.
+- [`backend_source_rpc.cppm`](backend_source_rpc.cppm) adapts those state bundles to
+  generated tree publication, background generation, source maps/resolution,
+  mutation callbacks, and type endpoints. The persistent adapter owns no project
+  resources and keeps its worker callbacks valid for the backend lifetime.
 - [`analysis.cppm`](analysis.cppm) owns the built-in analyzer catalog, option
   validation, and analysis response mapping; it invokes project work through a
   narrow callback supplied by the backend composition root.
@@ -40,6 +48,20 @@ request lock. Generated-source algorithms live in the `source/` child package.
   checkout into the active project, preserves existing user-owned files, and
   reports bounded failure-stage labels to the RPC handler for correlated
   diagnostics without adding paths or source payloads to telemetry.
+- [`snapshot_targets.cppm`](snapshot_targets.cppm) owns RPC-local bounded ABI
+  facts, identity-matched PDB recovery, allowlisted Kernel32 import signatures,
+  and trace module-entry resolution used by snapshot schema preparation. These
+  facts remain outside core contracts because they only support the runtime RPC
+  snapshot flow.
+- [`trace_recording_rpc.cppm`](trace_recording_rpc.cppm) maps the portable trace
+  recording coordinator into request validation and the stable provider, target,
+  process, and session lifecycle DTOs. The backend keeps recorder and project
+  ownership and supplies a request-scoped copy of the project identity.
+- [`trace_test_snapshot_rpc.cppm`](trace_test_snapshot_rpc.cppm) owns generated-test
+  snapshot request orchestration, ABI-backed High-Pcode schema preparation, custom
+  schema validation, and TTD replay outcomes. It borrows the project facade,
+  canonical function/instruction indexes, and trace-path validator only while the
+  backend holds the serialized request and state locks.
 - [`types.cppm`](types.cppm) owns type and generated-file DTOs, descriptor
   validation, CRUD, impact queries, member rebinding, and source-mutation
   responses. It commits canonical changes through `ProjectFacade` and asks the

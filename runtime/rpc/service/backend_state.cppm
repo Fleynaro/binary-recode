@@ -1,0 +1,149 @@
+// Module Purpose: Defines the backend-owned RPC presentation and query state bundles shared by focused services.
+// These values stay owned by BackendService; the module only gives collaborators stable types for explicit borrowed
+// contexts, keeping request locking and process/project lifetime decisions in the composition root.
+export module recode.runtime.rpc.service.backend_state;
+
+import recode.core;
+import recode.runtime.api.project;
+import recode.runtime.rpc.json;
+import recode.runtime.rpc.service.listing;
+import recode.runtime.rpc.service.listing_row;
+import recode.runtime.rpc.service.source.generated_source_repository;
+import recode.runtime.rpc.service.source.tree;
+import std;
+
+export namespace recode::runtime::rpc::service {
+namespace api = recode::runtime::api;
+namespace core = recode::core;
+using recode::runtime::rpc::JsonValue;
+using recode::runtime::rpc::service::ListingRow;
+using recode::runtime::rpc::service::ListingRpcService;
+using recode::runtime::rpc::service::source::GeneratedSourceRepository;
+
+    /// Stores the frontend project identity while the runtime facade owns project resources.
+    struct BackendProjectDescriptor final {
+        /// Identity of the project described by this descriptor.
+        std::string id;
+        /// Project name shown to clients while this project is open.
+        std::string name;
+        /// Absolute or workspace-relative directory containing the project files.
+        std::string rootPath;
+        /// Configured path of the primary binary loaded for the project.
+        std::string binaryPath;
+        /// Processor architecture identifier reported for the primary binary.
+        std::string architecture;
+        /// Compiler specification used to interpret calling conventions and storage.
+        std::string compiler;
+        /// Explicit opt-in fixture profile; empty for ordinary user projects.
+        std::string fixtureProfile;
+        /// Whether initial analysis has completed for the current project revision.
+        bool analysisComplete{};
+    };
+
+    /// Groups project lifecycle values that are replaced or cleared together after open and close transitions.
+    struct BackendProjectState final {
+        /// Public API facade through which project operations are invoked.
+        std::shared_ptr<api::ProjectFacade> facade;
+        /// Analyzer metadata used to select and schedule the implementation.
+        BackendProjectDescriptor descriptor;
+        /// Last cleanup diagnostic retained after a project close failure.
+        std::string cleanup_error;
+        /// Whether the current project has completed its initial analysis pass.
+        bool analyzed{};
+    };
+
+    /// Keeps canonical query snapshots and their address indexes coherent under the backend request lock.
+    struct BackendQueryState final {
+        /// Projected function records owned or indexed by this value.
+        std::vector<core::FunctionSnapshot> functions;
+        /// Decoded instructions that make up the represented function or range.
+        std::vector<core::Instruction> instructions;
+        /// Canonical symbol snapshots indexed by name and address for RPC queries.
+        std::vector<core::Symbol> symbols;
+        /// Projected listing rows returned for the requested range.
+        std::vector<ListingRow> listing_rows;
+        /// Instruction locations indexed for listing lookup.
+        std::vector<std::size_t> instruction_positions;
+        /// Map from function entry addresses to their positions in the function vector.
+        std::map<core::Address, std::size_t> function_index_by_entry;
+        /// Map from instruction addresses to their positions in the instruction vector.
+        std::map<core::Address, std::size_t> instruction_index_by_address;
+        /// Mapping from function identities to their listing instruction positions.
+        std::vector<std::vector<std::size_t>> function_instruction_indices;
+        /// Identity of the binary image loaded into the project.
+        std::string image_id{"no-image"};
+        /// Preferred image base recorded for this query index state.
+        std::uint64_t preferred_image_base{};
+        /// Cached instruction p-code responses indexed by address text.
+        mutable std::map<std::string, JsonValue::Array> instruction_pcode_cache;
+        /// Cache-key insertion order used to evict the oldest instruction p-code response.
+        mutable std::deque<std::string> instruction_pcode_cache_order;
+    };
+
+    /// Owns UI-facing listing markers, settings, and stable service timestamps independently of canonical facts.
+    struct BackendListingState final {
+        /// UI bookmark markers retained independently of canonical project facts.
+        JsonValue::Array bookmarks;
+        /// Breakpoint definitions owned by the session.
+        JsonValue::Array breakpoints;
+        /// Listing display settings exposed by the frontend.
+        JsonValue settings{ListingRpcService::default_settings()};
+        /// Version of listing state associated with this snapshot.
+        std::uint64_t listing_version{};
+        /// Sequence number used to identify the active marker update.
+        std::uint64_t marker_sequence{};
+        /// Service timestamp recorded for this listing presentation state.
+        std::uint64_t service_timestamp{};
+    };
+
+    /// Owns process-local naming overlays and generated source artifacts layered over canonical project data.
+    struct BackendSourceState final {
+        /// Generated-source repository that owns artifact caching and lookup.
+        GeneratedSourceRepository repository;
+        /// User-selected function names indexed by function identity.
+        std::map<std::string, std::pair<std::string, std::string>> function_renames;
+        /// Name overrides applied to variables in generated function sources.
+        std::map<std::string, std::pair<std::string, std::string>> variable_renames;
+        /// User-selected global names indexed by symbol identity.
+        std::map<std::string, std::pair<std::string, std::string>> global_renames;
+        /// User-selected source types indexed by symbol identity.
+        std::map<std::string, std::string> global_type_overrides;
+        /// User-selected source types indexed by stable function-scoped local identity.
+        std::map<std::string, std::string> local_type_overrides;
+        /// User-selected local variables with the mapped storage and type sent to native decompilation.
+        std::map<std::string, core::VariableDescription> local_variable_type_bindings;
+        /// Function ABI inferred before local type locks, reused to keep native casts and declarations stable.
+        std::map<std::string, core::FunctionSignature> local_type_signature_overrides;
+        /// Resolved global names indexed by symbol identity.
+        mutable std::map<std::string, std::string> global_symbol_names;
+        /// Stable symbol names assigned to function parameters.
+        mutable std::map<std::string, std::string> parameter_symbol_names;
+        /// Stable symbol names assigned to function locals.
+        mutable std::map<std::string, std::string> local_symbol_names;
+        /// Revision from which the generated source was produced.
+        std::uint64_t source_revision{};
+        /// Project identity for which the current asynchronous function-source generation is running.
+        std::string generation_project_id;
+        /// True while the background worker is producing functions for the current project revision.
+        bool generation_pending{};
+        /// True once every function for the current source version was attempted.
+        bool generation_complete{};
+        /// True while the source-generation worker still owns a batch, including cancellation between projects.
+        bool generation_worker_running{};
+        /// Monotonic token preventing a stale project worker from publishing into a replacement project.
+        std::uint64_t generation_epoch{};
+        /// Canonical source version associated with the current generation status.
+        std::uint64_t generation_source_version{};
+        /// Number of functions whose source and header have been materialized.
+        std::size_t generation_completed_functions{};
+        /// Number of functions scheduled for the current generation pass.
+        std::size_t generation_total_functions{};
+        /// One bounded repair pass for cache entries lost during concurrent project refreshes.
+        std::size_t generation_repair_attempts{};
+        /// Failures retained so callers can distinguish partial output from active generation.
+        std::vector<source::SourceTreeGenerationError> generation_errors;
+        /// Function source/header pairs already published in the current source revision.
+        std::set<std::string> materialized_function_ids;
+    };
+
+ } // namespace recode::runtime::rpc::service

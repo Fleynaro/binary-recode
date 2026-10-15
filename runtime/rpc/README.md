@@ -4,10 +4,10 @@ This package is the process boundary between the C++ runtime and the VS Code ext
 
 ## Modules and navigation
 
-- [`backend_service.cppm`](backend_service.cppm) composes project lifecycle, analysis, source generation, debugger, trace recording, listing, and type endpoints.
+- [`backend_service.cppm`](backend_service.cppm) composes project lifecycle, analysis, source generation, debugger, trace recording, listing, and type endpoints while delegating trace-test snapshot orchestration to a focused service.
 - [`protocol/`](protocol/README.md) owns stable JSON-RPC errors, shared parameter validation, and method metadata for write-completion and source invalidation notifications.
 - [`http/`](http/README.md) contains the bounded HTTP request-head parser and bearer-token comparison; platform networking and discovery remain in `http_server.cppm`.
-- [`service/`](service/README.md) contains collaborators for analysis, event history, functions, listing, project lifecycle, search, source, and types.
+- [`service/`](service/README.md) contains collaborators for analysis, backend state/source adaptation, event history, functions, listing, project lifecycle, search, snapshot target discovery and recording, trace recording, source, and types.
 - [`functions.cppm`](service/functions.cppm) serves function metadata, prototypes, address resolution, CFG, instruction, decompiler, and High P-Code queries.
 - [`search.cppm`](service/search.cppm) owns deterministic global search, direct function dependencies, and generated-source symbol references.
 - [`source/`](service/source/README.md) contains source rendering, artifact caching, source-map conversion, and source-tree support.

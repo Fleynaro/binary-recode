@@ -1,0 +1,1764 @@
+// Module Purpose: Adapts canonical project state and generated-source collaborators to source, mapping, and type RPCs.
+// It owns the RPC-facing generation orchestration and editor DTO assembly while borrowing backend state, locks, the
+// background worker, and lifecycle callbacks from the long-lived composition root.
+export module recode.runtime.rpc.service.backend_source_rpc;
+
+import recode.core;
+import recode.observability.telemetry;
+import recode.runtime.api.project;
+import recode.runtime.rpc.json;
+import recode.runtime.rpc.protocol.error;
+import recode.runtime.rpc.service.backend_state;
+import recode.runtime.rpc.service.functions;
+import recode.runtime.rpc.service.types;
+import recode.runtime.rpc.service.source.artifact_change_set;
+import recode.runtime.rpc.service.source.function_artifact_builder;
+import recode.runtime.rpc.service.source.generated_function_artifact;
+import recode.runtime.rpc.service.source.generated_global_symbol;
+import recode.runtime.rpc.service.source.generated_source_repository;
+import recode.runtime.rpc.service.source.mapping;
+import recode.runtime.rpc.service.source.mutations;
+import recode.runtime.rpc.service.source.resolution;
+import recode.runtime.rpc.service.source.text_builder;
+import recode.runtime.rpc.service.source.tree;
+import std;
+
+export namespace recode::runtime::rpc::service {
+namespace api = recode::runtime::api;
+namespace core = recode::core;
+namespace telemetry = recode::observability::telemetry;
+using recode::runtime::rpc::JsonValue;
+using recode::runtime::rpc::RpcError;
+using recode::runtime::rpc::object;
+using recode::runtime::rpc::service::source::ArtifactChangeSet;
+using recode::runtime::rpc::service::source::GeneratedFunctionArtifact;
+using recode::runtime::rpc::service::source::GeneratedGlobalSymbol;
+using recode::runtime::rpc::service::source::GeneratedSourceRepository;
+using recode::runtime::rpc::service::source::SourceResolutionContext;
+using recode::runtime::rpc::service::source::SourceResolutionService;
+using recode::runtime::rpc::service::source::TypeRendering;
+using recode::runtime::rpc::service::TypeRpcContext;
+using recode::runtime::rpc::service::TypeRpcService;
+using recode::runtime::rpc::service::BackendListingState;
+using recode::runtime::rpc::service::BackendProjectState;
+using recode::runtime::rpc::service::BackendQueryState;
+using recode::runtime::rpc::service::BackendSourceState;
+
+/// Provides the source service with borrowed backend state and lifecycle callbacks.
+/// These references remain valid while the owning BackendService is alive and its request/state locks are held.
+struct BackendSourceRpcContext final {
+    /// Current facade, descriptor, and analysis gate used by generated-source RPCs.
+    BackendProjectState& project_state;
+    /// Canonical function, instruction, and address indexes used to assemble source views.
+    BackendQueryState& query_state;
+    /// Listing marker sequence included in type-mutation invalidation responses.
+    BackendListingState& listing_state;
+    /// Source overlays, generation status, and generated-artifact repository owned by BackendService.
+    BackendSourceState& source_state;
+    /// Validated startup threshold and provenance for automatic function-source generation.
+    const source::FunctionGenerationConfiguration& generation_configuration;
+    /// Backend-owned worker slot whose lifetime outlives this persistent service collaborator.
+    std::jthread& generation_worker;
+    /// State mutex shared with the worker and request router while generated artifacts are published.
+    std::mutex& state_mutex;
+    /// Callback that rebuilds canonical query projections under the backend lifecycle lock.
+    std::function<void(bool)> refresh_model;
+    /// Callback that reads a durable revision timestamp from the active project facade.
+    std::function<std::uint64_t(std::string_view)> entity_last_modified;
+    /// Callback that invalidates generated artifacts for one edited function under the backend lock.
+    std::function<void(std::string_view)> invalidate_function_source_artifacts;
+    /// Callback that invalidates every function artifact affected by one canonical type edit.
+    std::function<void(std::string_view)> invalidate_function_source_artifacts_for_type;
+    /// Formatter preserving the backend's canonical wire spelling for a program address.
+    std::function<std::string(const core::Address&)> address_string;
+    /// Parser preserving the backend's RAM-space address and validation contract.
+    std::function<core::Address(std::string_view)> parse_address;
+};
+
+/// Coordinates RPC-facing generated-source, source-map, mutation, and type operations over backend-owned state.
+/// The persistent instance is required because its worker callbacks and asynchronous generation batch capture `this`.
+class BackendSourceRpcService final {
+public:
+    /// Binds stable backend-owned state and callbacks for the lifetime of the composing BackendService.
+    /// @param context Borrowed state references and lifecycle callbacks owned by BackendService.
+    explicit BackendSourceRpcService(BackendSourceRpcContext context) : context_(std::move(context)) {}
+
+private:
+    /// Converts a required JSON string member to a stable invalid-parameter diagnostic.
+    /// @param value JSON object from which the required string field is read.
+    /// @param key Required non-empty string member name.
+    /// @return The validated string value owned by the input JSON object.
+    /// @throws RpcError When the member is missing, not a string, or empty.
+    [[nodiscard]] static std::string required_string(const JsonValue& value, std::string_view key) {
+        const auto* member = value.find(key);
+        if (member == nullptr || !member->is_string() || member->string().empty())
+            throw RpcError{-32602, "Missing or invalid parameter: " + std::string(key)};
+        return member->string();
+    }
+
+    /// Rebuilds canonical backend indexes through the callback that holds lifecycle/resource ownership.
+    /// @param preserve_source_artifacts Whether unaffected process-local artifacts remain reusable after refresh.
+    void invoke_refresh_model(bool preserve_source_artifacts) {
+        context_.refresh_model(preserve_source_artifacts);
+    }
+
+    /// Reads one durable entity timestamp while keeping project query ownership in BackendService.
+    /// @param id Stable canonical entity identity whose last-modified timestamp is requested.
+    /// @return Durable timestamp, or zero for legacy/non-projected entities as defined by the backend callback.
+    [[nodiscard]] std::uint64_t invoke_entity_last_modified(std::string_view id) const {
+        return context_.entity_last_modified(id);
+    }
+
+    /// Request-scoped backend state and callbacks; only the service object persists beyond an individual RPC call.
+    BackendSourceRpcContext context_;
+
+private:
+    /// Finds directly called project functions in deterministic generated-source order.
+    /// @param function Caller snapshot whose flow targets are resolved against the borrowed canonical index.
+    /// @return Stable pointers into the current function vector; the request lock must remain held while used.
+    [[nodiscard]] std::vector<const core::FunctionSnapshot*>
+    called_functions(const core::FunctionSnapshot& function) const {
+        const auto function_index = context_.query_state.function_index_by_entry.find(function.key.entry);
+        if (function_index == context_.query_state.function_index_by_entry.end())
+            return {};
+        std::set<std::size_t> callee_indices;
+        for (const auto instruction_index : context_.query_state.function_instruction_indices[function_index->second]) {
+            const auto& instruction = context_.query_state.instructions[instruction_index];
+            const bool is_call = instruction.flow.kind == core::FlowKind::call ||
+                                 instruction.flow.kind == core::FlowKind::conditional_call ||
+                                 instruction.flow.kind == core::FlowKind::indirect_call ||
+                                 instruction.flow.kind == core::FlowKind::branch ||
+                                 instruction.flow.kind == core::FlowKind::conditional_branch;
+            if (!is_call || !instruction.flow.target)
+                continue;
+            const auto callee = context_.query_state.function_index_by_entry.find(*instruction.flow.target);
+            if (callee != context_.query_state.function_index_by_entry.end() &&
+                context_.query_state.functions[callee->second].key.entity != function.key.entity)
+                callee_indices.insert(callee->second);
+        }
+        std::vector<const core::FunctionSnapshot*> result;
+        result.reserve(callee_indices.size());
+        for (const auto index : callee_indices)
+            result.push_back(&context_.query_state.functions[index]);
+        std::ranges::sort(result, [](const auto* left, const auto* right) {
+            return GeneratedSourceRepository::function_source_name(*left) <
+                   GeneratedSourceRepository::function_source_name(*right);
+        });
+        return result;
+    }
+
+public:
+    /// Adapts canonical query values and backend renderers to the generated source-tree publisher.
+    /// @param background_generation Starts/reuses nonblocking materialization instead of awaiting missing functions.
+    /// @param generate_all Explicitly bypasses the automatic project-size limit for full function generation.
+    /// @return Canonical generated file inventory and current function-generation progress.
+    [[nodiscard]] JsonValue source_tree(bool background_generation = false, bool generate_all = false) {
+        telemetry::Span span{"source.tree", telemetry::current_operation_id(), telemetry::SpanKind::internal, "source"};
+        if (!context_.project_state.facade) {
+            span.result("no_project");
+            return object({{"rootRelativePath", "recode"},
+                           {"rootPath", ""},
+                           {"sourceVersion", std::int64_t{0}},
+                           {"generationPending", false},
+                           {"generation", object({{"state", "idle"},
+                                                  {"completedFunctions", std::int64_t{0}},
+                                                  {"totalFunctions", std::int64_t{0}},
+                                                  {"errors", JsonValue::Array{}}})},
+                           {"removedFiles", JsonValue::Array{}},
+                           {"files", JsonValue::Array{}}});
+        }
+
+        // Source generation follows accepted analysis; opening a binary alone must leave lifted function files absent.
+        const bool function_generation_allowed = context_.project_state.analyzed;
+        span.attribute("recode.source.tree.analysis_complete", function_generation_allowed);
+        const auto functions_to_publish = function_generation_allowed
+                                               ? std::span<const core::FunctionSnapshot>{context_.query_state.functions}
+                                               : std::span<const core::FunctionSnapshot>{};
+
+        const auto query = context_.project_state.facade->query();
+        const auto types = query->data_types();
+        const auto current_source_version = source_version();
+        const auto project_id = context_.project_state.descriptor.id;
+        const auto generated_root = std::filesystem::path(context_.project_state.descriptor.rootPath) / "recode";
+        // Ordinary reads never launch a whole-project pass above the limit; the command opts in through generateAll.
+        const bool full_function_generation_allowed =
+            source::should_generate_all_functions(
+                context_.query_state.functions.size(), generate_all,
+                context_.generation_configuration.automatic_full_generation_limit);
+        const bool background_generation_allowed = background_generation && full_function_generation_allowed;
+        span.attribute("recode.source.tree.generate_all_requested", generate_all);
+        span.attribute("recode.source.tree.full_generation_allowed", full_function_generation_allowed);
+        span.attribute("recode.source.tree.generation_limit_source",
+                       source::function_generation_limit_source_name(context_.generation_configuration.source));
+        span.attribute("recode.source.tree.generation_limit_invalid_override",
+                       context_.generation_configuration.invalid_override);
+        const bool manifest_current =
+            function_generation_allowed && source::GeneratedSourceRepository::has_current_function_manifest(
+                                              generated_root, current_source_version, context_.query_state.functions);
+        if (context_.source_state.generation_project_id != project_id) {
+            context_.source_state.materialized_function_ids.clear();
+            if (context_.source_state.generation_worker_running) {
+                ++context_.source_state.generation_epoch;
+                if (context_.generation_worker.joinable())
+                    context_.generation_worker.request_stop();
+                context_.source_state.generation_project_id = project_id;
+                context_.source_state.generation_pending = true;
+                context_.source_state.generation_complete = false;
+                context_.source_state.generation_source_version = current_source_version;
+                context_.source_state.generation_completed_functions = 0U;
+                context_.source_state.generation_total_functions = context_.query_state.functions.size();
+                context_.source_state.generation_errors.clear();
+                context_.source_state.generation_repair_attempts = 0U;
+            } else {
+                context_.source_state.generation_project_id = project_id;
+                context_.source_state.generation_pending = false;
+                context_.source_state.generation_complete = false;
+                context_.source_state.generation_source_version = 0U;
+                context_.source_state.generation_completed_functions = 0U;
+                context_.source_state.generation_total_functions = 0U;
+                context_.source_state.generation_errors.clear();
+                context_.source_state.generation_repair_attempts = 0U;
+            }
+        }
+        const auto bindings = query->data_type_files();
+        std::vector<source::SourceTreeTypeFile> type_files;
+        type_files.reserve(bindings.size());
+        for (const auto& binding : bindings) {
+            std::vector<core::DataTypeDescriptor> bound_types;
+            for (const auto& type_id : binding.type_ids) {
+                const auto iterator = std::ranges::find(types, type_id, [](const auto& type) { return type.id; });
+                if (iterator != types.end() && iterator->kind != core::DataTypeKind::pointer &&
+                    iterator->kind != core::DataTypeKind::array)
+                    bound_types.push_back(*iterator);
+            }
+            type_files.push_back(source::SourceTreeTypeFile{binding, std::move(bound_types)});
+        }
+
+        if (manifest_current && !context_.source_state.generation_worker_running) {
+            context_.source_state.generation_pending = false;
+            context_.source_state.generation_complete = true;
+            context_.source_state.generation_source_version = current_source_version;
+            context_.source_state.generation_completed_functions = context_.query_state.functions.size();
+            context_.source_state.generation_total_functions = context_.query_state.functions.size();
+            context_.source_state.generation_errors.clear();
+            context_.source_state.generation_repair_attempts = 0U;
+            for (const auto& function : context_.query_state.functions)
+                context_.source_state.materialized_function_ids.insert(function.key.entity.value());
+        }
+
+        std::vector<core::FunctionSnapshot> pending_functions;
+        std::vector<core::FunctionKey> pending_keys;
+        std::size_t cached_function_artifact_count{};
+        std::size_t materialized_function_file_count{};
+        pending_functions.reserve(context_.query_state.functions.size());
+        pending_keys.reserve(context_.query_state.functions.size());
+        for (const auto& function : context_.query_state.functions) {
+            if (function_generation_allowed &&
+                (manifest_current || context_.source_state.materialized_function_ids.contains(function.key.entity.value()))) {
+                ++materialized_function_file_count;
+                continue;
+            }
+            if (function_generation_allowed &&
+                context_.source_state.repository.contains_artifact(source_artifact_cache_key(function))) {
+                ++cached_function_artifact_count;
+                continue;
+            }
+            pending_functions.push_back(function);
+            pending_keys.push_back(function.key);
+        }
+
+        if (function_generation_allowed && background_generation_allowed && !context_.source_state.generation_pending &&
+            !context_.source_state.generation_complete && pending_keys.empty()) {
+            context_.source_state.generation_complete = true;
+            context_.source_state.generation_source_version = current_source_version;
+            context_.source_state.generation_completed_functions = context_.query_state.functions.size();
+            context_.source_state.generation_total_functions = context_.query_state.functions.size();
+        }
+        const bool generation_revision_matches =
+            context_.source_state.generation_complete && context_.source_state.generation_source_version == current_source_version &&
+            (!generate_all || context_.source_state.generation_errors.empty());
+        if (function_generation_allowed && background_generation_allowed && !manifest_current &&
+            !context_.source_state.generation_worker_running && !generation_revision_matches && !pending_keys.empty()) {
+            if (context_.generation_worker.joinable() &&
+                context_.generation_worker.get_id() != std::this_thread::get_id())
+                context_.generation_worker.join();
+            if (!context_.source_state.generation_pending || context_.source_state.generation_source_version != current_source_version)
+                ++context_.source_state.generation_epoch;
+            context_.source_state.generation_project_id = context_.project_state.descriptor.id;
+            context_.source_state.generation_pending = true;
+            context_.source_state.generation_complete = false;
+            if (context_.source_state.generation_source_version != current_source_version)
+                context_.source_state.generation_repair_attempts = 0U;
+            context_.source_state.generation_source_version = current_source_version;
+            context_.source_state.generation_completed_functions = context_.query_state.functions.size() - pending_keys.size();
+            context_.source_state.generation_total_functions = context_.query_state.functions.size();
+            context_.source_state.generation_errors.clear();
+            context_.source_state.generation_worker_running = true;
+            try {
+                start_function_source_generation(context_.project_state.facade, std::move(pending_functions),
+                                                 context_.source_state.generation_epoch,
+                                                 telemetry::capture_context(telemetry::current_operation_id()));
+            } catch (const std::exception& error) {
+                context_.source_state.generation_pending = false;
+                context_.source_state.generation_complete = true;
+                context_.source_state.generation_worker_running = false;
+                context_.source_state.generation_errors.push_back(
+                    source::SourceTreeGenerationError{"background-worker", error.what()});
+            }
+        }
+
+        const bool defer_function_materialization =
+            !function_generation_allowed || !full_function_generation_allowed || context_.source_state.generation_pending ||
+            (background_generation_allowed && !context_.source_state.generation_complete) ||
+            !context_.source_state.generation_errors.empty();
+        const bool synchronous_generation = function_generation_allowed && full_function_generation_allowed &&
+                                            !defer_function_materialization && !manifest_current;
+        const auto generation_state =
+            !function_generation_allowed ? std::string{"idle"}
+            : context_.source_state.generation_pending
+                ? context_.source_state.generation_worker_running ? std::string{"running"} : std::string{"queued"}
+            : !context_.source_state.generation_errors.empty()                                        ? std::string{"partial"}
+            : context_.source_state.generation_complete || manifest_current || synchronous_generation ? std::string{"complete"}
+                                                                                              : std::string{"idle"};
+        const source::SourceTreeGenerationStatus generation{
+            generation_state,
+            !function_generation_allowed ? 0U
+            : synchronous_generation     ? context_.query_state.functions.size()
+                                          : context_.source_state.generation_completed_functions,
+            !function_generation_allowed ? 0U
+            : synchronous_generation     ? context_.query_state.functions.size()
+                                          : context_.source_state.generation_total_functions,
+            context_.source_state.generation_errors};
+        // These bounded counts make cache misses visible without attaching function IDs or source contents to telemetry.
+        span.attribute("recode.source.tree.function_count",
+                       static_cast<std::int64_t>(context_.query_state.functions.size()));
+        span.attribute("recode.source.tree.pending_function_count", static_cast<std::int64_t>(pending_keys.size()));
+        span.attribute("recode.source.tree.reusable_function_count",
+                       static_cast<std::int64_t>(context_.query_state.functions.size() - pending_keys.size()));
+        span.attribute("recode.source.tree.generation_mode",
+                       !function_generation_allowed      ? "deferred_until_analysis"
+                       : !full_function_generation_allowed ? "deferred_over_function_limit"
+                       : context_.source_state.generation_pending ? "background"
+                       : synchronous_generation         ? "synchronous"
+                                                        : "cached");
+        const source::SourceTreeContext context{
+            .project_root = std::filesystem::path(context_.project_state.descriptor.rootPath),
+            .source_version = current_source_version,
+            .type_files = std::span<const source::SourceTreeTypeFile>{type_files},
+            .functions = functions_to_publish,
+            .function_materialization_pending = defer_function_materialization,
+            .function_files_are_current = function_generation_allowed && manifest_current,
+            .cached_function_artifact_count = cached_function_artifact_count,
+            .materialized_function_file_count = materialized_function_file_count,
+            .generation_candidate_count = pending_keys.size(),
+            .allow_single_missing_artifact_repair = function_generation_allowed && background_generation_allowed &&
+                                                    context_.source_state.generation_complete &&
+                                                    context_.source_state.generation_errors.empty(),
+            .function_generation = generation,
+            .render_type_file =
+                [this](const auto& bound_types, std::string_view relative_path) {
+                    return generated_type_file(bound_types, relative_path);
+                },
+            .prepare_function_artifacts =
+                [this, &pending_functions, &pending_keys, defer_function_materialization, manifest_current] {
+                    if (defer_function_materialization || manifest_current || !context_.source_state.generation_errors.empty())
+                        return;
+                    if (pending_keys.empty())
+                        return;
+                    const auto completed = context_.project_state.facade->decompile_batch(
+                        pending_keys,
+                        [this, &pending_functions](std::size_t offset, std::span<const core::Decompilation> results) {
+                            if (offset > pending_functions.size() || results.size() > pending_functions.size() - offset)
+                                return core::Result<void>{
+                                    std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                                      "Decompiler returned a malformed batch range"))};
+                            for (std::size_t index = 0; index < results.size(); ++index)
+                                static_cast<void>(
+                                    generated_function_artifact(pending_functions[offset + index], &results[index]));
+                            return core::Result<void>{};
+                        });
+                    if (!completed)
+                        throw RpcError{-32001, "Batch decompilation failed: " + completed.error().message};
+                },
+            .function_artifact = [this](const auto& function) -> const GeneratedFunctionArtifact& {
+                return generated_function_artifact(function);
+            },
+            .function_artifact_available =
+                [this, function_generation_allowed](const auto& function) {
+                    return function_generation_allowed &&
+                           context_.source_state.repository.contains_artifact(source_artifact_cache_key(function));
+                },
+            .function_files_materialized =
+                [this, function_generation_allowed](const auto& function) {
+                    return function_generation_allowed &&
+                           context_.source_state.materialized_function_ids.contains(function.key.entity.value());
+                },
+            .render_function_header =
+                [this](const auto& function, const auto& artifact) {
+                    return generated_function_header(function, artifact.source, artifact.signature);
+                },
+            .prepare_global_source =
+                [this, defer_function_materialization, manifest_current] {
+                    auto symbols = collect_generated_global_symbols(defer_function_materialization || manifest_current);
+                    context_.source_state.repository.set_generated_global_symbols(symbols);
+                    return generated_global_file(symbols);
+                }};
+        const auto tree = source::GeneratedSourceTreeService::publish(context);
+        if (function_generation_allowed && manifest_current) {
+            for (const auto& function : context_.query_state.functions)
+                context_.source_state.materialized_function_ids.insert(function.key.entity.value());
+        } else if (function_generation_allowed) {
+            // The publisher writes every cached artifact it reports as materialized, including artifacts queried before
+            // startup generation; record that fact so later projection refreshes cannot lose file inventory state.
+            for (const auto& function : context_.query_state.functions)
+                if (context_.source_state.repository.contains_artifact(source_artifact_cache_key(function)))
+                    context_.source_state.materialized_function_ids.insert(function.key.entity.value());
+        }
+        if (function_generation_allowed && !defer_function_materialization && !manifest_current &&
+            context_.source_state.generation_errors.empty()) {
+            context_.source_state.generation_pending = false;
+            context_.source_state.generation_complete = true;
+            context_.source_state.generation_source_version = current_source_version;
+            context_.source_state.generation_completed_functions = context_.query_state.functions.size();
+            context_.source_state.generation_total_functions = context_.query_state.functions.size();
+            for (const auto& function : context_.query_state.functions)
+                context_.source_state.materialized_function_ids.insert(function.key.entity.value());
+        }
+        span.result(generation_state);
+        return tree;
+    }
+
+    /// Returns lightweight asynchronous generated-source progress without rendering or scanning the source tree.
+    /// @return Current queue state, attempted function count, and bounded per-function failures.
+    [[nodiscard]] JsonValue source_tree_status() {
+        JsonValue::Array errors;
+        for (const auto& error : context_.source_state.generation_errors)
+            errors.push_back(object({{"functionId", error.function_id}, {"message", error.message}}));
+        const auto state = context_.source_state.generation_pending
+                               ? context_.source_state.generation_worker_running ? "running" : "queued"
+                           : !context_.source_state.generation_errors.empty() ? "partial"
+                           : context_.source_state.generation_complete        ? "complete"
+                                                                      : "idle";
+        return object({{"state", state},
+                       {"completedFunctions", static_cast<std::int64_t>(context_.source_state.generation_completed_functions)},
+                       {"totalFunctions", static_cast<std::int64_t>(context_.source_state.generation_total_functions)},
+                       {"errors", std::move(errors)}});
+    }
+
+    /// Runs a small batch of native decompilations outside the backend request lock and publishes each file under it.
+    /// @param facade Stable project facade retained for the lifetime of this generation pass.
+    /// @param functions Function snapshots whose missing source/header artifacts must be generated.
+    /// @param generation_epoch Token used to discard late work after a project replacement.
+    /// @param parent_context Captured RPC trace context propagated into the background worker.
+    void start_function_source_generation(std::shared_ptr<api::ProjectFacade> facade,
+                                          std::vector<core::FunctionSnapshot> functions, std::uint64_t generation_epoch,
+                                          telemetry::ContextSnapshot parent_context) {
+        context_.generation_worker = std::jthread([this, facade = std::move(facade), functions = std::move(functions),
+                                                  generation_epoch, parent_context = std::move(parent_context)](
+                                                     std::stop_token stop) mutable {
+            telemetry::ContextScope context_scope{parent_context};
+            telemetry::Span span{"source.functions.background_generation", telemetry::current_operation_id(),
+                                 telemetry::SpanKind::internal, "source", &parent_context};
+            constexpr std::size_t generation_batch_width{2U};
+            for (std::size_t offset = 0U; offset < functions.size() && !stop.stop_requested();
+                 offset += generation_batch_width) {
+                const auto count = std::min(generation_batch_width, functions.size() - offset);
+                using DecompileTask = core::contracts::Task<core::Result<core::Decompilation>>;
+                std::vector<std::pair<std::size_t, DecompileTask>> tasks;
+                tasks.reserve(count);
+                bool discard_completed_batch{};
+                for (std::size_t index = 0U; index < count; ++index) {
+                    const auto function_index = offset + index;
+                    try {
+                        tasks.emplace_back(function_index,
+                                           facade->decompile(functions[function_index].key,
+                                                             core::contracts::WorkPriority::background));
+                    } catch (const std::exception& error) {
+                        std::unique_lock lock{context_.state_mutex};
+                        if (context_.source_state.generation_epoch != generation_epoch || stop.stop_requested()) {
+                            discard_completed_batch = true;
+                            break;
+                        }
+                        if (context_.source_state.generation_errors.size() < 100U)
+                            context_.source_state.generation_errors.push_back(source::SourceTreeGenerationError{
+                                functions[function_index].key.entity.value(),
+                                std::string{"Unable to queue background function decompilation: "} + error.what()});
+                        ++context_.source_state.generation_completed_functions;
+                    } catch (...) {
+                        std::unique_lock lock{context_.state_mutex};
+                        if (context_.source_state.generation_epoch != generation_epoch || stop.stop_requested()) {
+                            discard_completed_batch = true;
+                            break;
+                        }
+                        if (context_.source_state.generation_errors.size() < 100U)
+                            context_.source_state.generation_errors.push_back(
+                                source::SourceTreeGenerationError{functions[function_index].key.entity.value(),
+                                                                  "Unable to queue background function decompilation"});
+                        ++context_.source_state.generation_completed_functions;
+                    }
+                }
+
+                for (auto& [function_index, task] : tasks) {
+                    std::optional<core::Result<core::Decompilation>> decompilation;
+                    std::string task_exception;
+                    try {
+                        decompilation.emplace(task.get());
+                    } catch (const std::exception& error) {
+                        task_exception = std::string{"Background function decompilation threw: "} + error.what();
+                    } catch (...) {
+                        task_exception = "Background function decompilation threw an unknown exception";
+                    }
+                    if (stop.stop_requested()) {
+                        discard_completed_batch = true;
+                        continue;
+                    }
+                    std::unique_lock lock{context_.state_mutex};
+                    if (context_.source_state.generation_epoch != generation_epoch) {
+                        discard_completed_batch = true;
+                        continue;
+                    }
+                    const auto& function = functions[function_index];
+                    if (!task_exception.empty() || !*decompilation) {
+                        if (context_.source_state.generation_errors.size() < 100U)
+                            context_.source_state.generation_errors.push_back(source::SourceTreeGenerationError{
+                                function.key.entity.value(),
+                                task_exception.empty() ? decompilation->error().message : task_exception});
+                        ++context_.source_state.generation_completed_functions;
+                        continue;
+                    }
+                    try {
+                        const auto& artifact = generated_function_artifact(function, &**decompilation);
+                        const auto generated_root =
+                            std::filesystem::path(context_.project_state.descriptor.rootPath) / "recode";
+                        const auto source_path =
+                            generated_root /
+                            source::GeneratedSourceRepository::function_source_relative_path(function, ".cpp");
+                        const auto header_path =
+                            generated_root /
+                            source::GeneratedSourceRepository::function_source_relative_path(function, ".h");
+                        std::error_code error;
+                        source::GeneratedSourceRepository::write_generated(source_path, artifact.source, error);
+                        source::GeneratedSourceRepository::write_generated(
+                            header_path, generated_function_header(function, artifact.source, artifact.signature),
+                            error);
+                        context_.source_state.materialized_function_ids.insert(function.key.entity.value());
+                        ++context_.source_state.generation_completed_functions;
+                    } catch (const std::exception& error) {
+                        if (context_.source_state.generation_errors.size() < 100U)
+                            context_.source_state.generation_errors.push_back(
+                                source::SourceTreeGenerationError{function.key.entity.value(), error.what()});
+                        ++context_.source_state.generation_completed_functions;
+                    }
+                }
+
+                // Drain every launched task before releasing the worker-running state; destroying outstanding
+                // task handles may join their decompilers and must never happen while a new RPC joins this worker.
+                if (discard_completed_batch || stop.stop_requested()) {
+                    std::unique_lock lock{context_.state_mutex};
+                    context_.source_state.generation_worker_running = false;
+                    if (context_.source_state.generation_epoch == generation_epoch) {
+                        context_.source_state.generation_pending = false;
+                        context_.source_state.generation_complete = false;
+                    }
+                    return;
+                }
+
+                // Update global declarations only at a batch boundary to avoid repeated full-cache scans.
+                if (!stop.stop_requested()) {
+                    std::unique_lock lock{context_.state_mutex};
+                    if (context_.source_state.generation_epoch != generation_epoch || stop.stop_requested()) {
+                        context_.source_state.generation_worker_running = false;
+                        return;
+                    }
+                    try {
+                        const auto symbols = collect_generated_global_symbols(true);
+                        context_.source_state.repository.set_generated_global_symbols(symbols);
+                        const auto global_path = std::filesystem::path(context_.project_state.descriptor.rootPath) / "recode" /
+                                                 source::GeneratedSourceRepository::global_header_relative_path();
+                        std::error_code error;
+                        source::GeneratedSourceRepository::write_generated(global_path, generated_global_file(symbols),
+                                                                           error);
+                    } catch (const std::exception& error) {
+                        if (context_.source_state.generation_errors.size() < 100U)
+                            context_.source_state.generation_errors.push_back(
+                                source::SourceTreeGenerationError{"global-file", error.what()});
+                    }
+                }
+            }
+
+            std::unique_lock lock{context_.state_mutex};
+            if (context_.source_state.generation_epoch != generation_epoch || stop.stop_requested()) {
+                context_.source_state.generation_worker_running = false;
+                return;
+            }
+            std::vector<core::FunctionSnapshot> missing_artifacts;
+            for (const auto& function : context_.query_state.functions) {
+                const auto& function_id = function.key.entity.value();
+                const bool already_failed =
+                    std::ranges::any_of(context_.source_state.generation_errors,
+                                        [&](const auto& failure) { return failure.function_id == function_id; });
+                if (!already_failed && !context_.source_state.materialized_function_ids.contains(function_id) &&
+                    !context_.source_state.repository.contains_artifact(source_artifact_cache_key(function)))
+                    missing_artifacts.push_back(function);
+            }
+            if (!missing_artifacts.empty() && context_.source_state.generation_repair_attempts == 0U) {
+                // Requeue only cache misses after an analysis/projection refresh raced the initial inventory.
+                context_.source_state.generation_repair_attempts = 1U;
+                context_.source_state.generation_pending = true;
+                context_.source_state.generation_complete = false;
+                context_.source_state.generation_worker_running = false;
+                context_.source_state.generation_source_version = source_version();
+                context_.source_state.generation_completed_functions = context_.query_state.functions.size() - missing_artifacts.size();
+                context_.source_state.generation_total_functions = context_.query_state.functions.size();
+                span.attribute("recode.source.generation.repair_function_count",
+                               static_cast<std::int64_t>(missing_artifacts.size()));
+                span.result("repairing_missing_artifacts");
+                return;
+            }
+            if (!missing_artifacts.empty())
+                for (const auto& function : missing_artifacts)
+                    if (context_.source_state.generation_errors.size() < 100U)
+                        context_.source_state.generation_errors.push_back(source::SourceTreeGenerationError{
+                            function.key.entity.value(),
+                            "The decompilation batch completed without a cached or materialized source artifact"});
+            context_.source_state.generation_pending = false;
+            context_.source_state.generation_complete = true;
+            context_.source_state.generation_worker_running = false;
+            context_.source_state.generation_source_version = source_version();
+            const auto failures = context_.source_state.generation_errors.size();
+            span.attribute("recode.source.generation.function_count", static_cast<std::int64_t>(functions.size()));
+            span.attribute("recode.source.generation.failure_count", static_cast<std::int64_t>(failures));
+            const auto outcome = failures == 0U ? "complete" : "partial";
+            span.result(outcome);
+            // One aggregate lifecycle record shows whether background generation completed or degraded without
+            // turning per-function identities or failures into high-cardinality log fields.
+            telemetry::log(failures == 0U ? telemetry::Severity::info : telemetry::Severity::warning, "source",
+                           "Background generated-source pass finished",
+                           std::array{telemetry::Field{"recode.source.generation.outcome", outcome},
+                                      telemetry::Field{"recode.source.generation.function_count",
+                                                       static_cast<std::int64_t>(functions.size())},
+                                      telemetry::Field{"recode.source.generation.failure_count",
+                                                       static_cast<std::int64_t>(failures)}});
+            try {
+                static_cast<void>(source_tree(true));
+            } catch (const std::exception& error) {
+                context_.source_state.generation_errors.push_back(
+                    source::SourceTreeGenerationError{"source-tree-finalize", error.what()});
+                span.fail("Background source-tree finalization failed");
+            }
+        });
+    }
+    /// Builds synchronous type lookups for generated-source rendering from the current canonical query.
+    [[nodiscard]] source::GeneratedSourceTextContext generated_source_text_context() const {
+        const auto query = context_.project_state.facade ? context_.project_state.facade->query() : nullptr;
+        return source::GeneratedSourceTextContext{
+            .data_type_files = query ? query->data_type_files() : std::vector<core::DataTypeFileBinding>{},
+            .find_type =
+                [query](std::string_view id) {
+                    return query ? query->data_type(id) : std::optional<core::DataTypeDescriptor>{};
+                },
+            .source_type_spelling = [this](std::string_view id) { return source_type_spelling_for_id(id); },
+            .source_type_declaration =
+                [this](std::string_view id, std::string declarator) {
+                    return source_type_declaration_for_id(id, std::move(declarator));
+                }};
+    }
+
+    /// Renders all types bound to one readonly header in stable binding order.
+    /// @param types Data type descriptors to validate or render.
+    /// @param relative_path Project-relative path to use for the generated file.
+    [[nodiscard]] std::string generated_type_file(const std::vector<core::DataTypeDescriptor>& types,
+                                                  std::string_view relative_path) const {
+        return source::GeneratedSourceTextBuilder::render_type_file(types, relative_path,
+                                                                    generated_source_text_context());
+    }
+
+    /// Renders all discovered globals and imports the generated headers for their canonical types.
+    /// @param symbols Symbols to resolve, index, or include in the result.
+    [[nodiscard]] std::string generated_global_file(const std::map<std::string, GeneratedGlobalSymbol>& symbols) const {
+        return source::GeneratedSourceTextBuilder::render_global_file(symbols, generated_source_text_context());
+    }
+
+    /// Maps the storage width of an untyped global to its generated unsigned primitive type.
+    /// @param size Width of the global value in bytes.
+    [[nodiscard]] static std::string primitive_global_type_id(std::uint32_t size) {
+        switch (size) {
+            case 1:
+                return "type.uint1";
+            case 2:
+                return "type.uint2";
+            case 4:
+                return "type.uint4";
+            case 8:
+                return "type.uint8";
+            default:
+                return {};
+        }
+    }
+
+    /// Maps each global name and declared type separately while preserving the global's editable type range.
+    /// @param symbols Symbols to resolve, index, or include in the result.
+    [[nodiscard]] JsonValue::Array
+    generated_global_source_entries(const std::map<std::string, GeneratedGlobalSymbol>& symbols) const {
+        JsonValue::Array entries;
+        const auto source = generated_global_file(symbols);
+        std::vector<std::string> lines;
+        std::size_t line_start = 0;
+        while (line_start <= source.size()) {
+            const auto line_end = source.find('\n', line_start);
+            lines.push_back(
+                source.substr(line_start, line_end == std::string::npos ? std::string::npos : line_end - line_start));
+            if (line_end == std::string::npos)
+                break;
+            line_start = line_end + 1U;
+        }
+        for (const auto& [id, symbol] : symbols) {
+            const auto marker = "// <recode-global id=\"" + id + "\">";
+            // The marker immediately precedes the editable declaration in generated_global_file.
+            const auto marker_line =
+                std::ranges::find_if(lines, [&](const auto& candidate) { return candidate == marker; });
+            if (marker_line == lines.end())
+                continue;
+            const auto declaration_index = static_cast<std::size_t>(std::distance(lines.begin(), marker_line)) + 1U;
+            if (declaration_index >= lines.size())
+                continue;
+            const auto declaration = std::string_view{lines[declaration_index]};
+            const auto name_position = find_identifier(declaration, symbol.name);
+            if (!name_position)
+                continue;
+            const auto line = static_cast<std::uint32_t>(declaration_index);
+            entries.push_back(
+                object({{"range", source_range(line, static_cast<std::uint32_t>(*name_position), line,
+                                               static_cast<std::uint32_t>(*name_position + symbol.name.size()))},
+                        {"entityType", "global"},
+                        {"entityId", id},
+                        {"name", symbol.name},
+                        {"editTarget", "name"}}));
+
+            auto type_id = symbol.type_id.empty() ? primitive_global_type_id(symbol.size) : symbol.type_id;
+            if (type_id.empty())
+                type_id = "type.uint1";
+            auto type = context_.project_state.facade ? context_.project_state.facade->query()->data_type(type_id) : std::nullopt;
+            if (!type)
+                continue;
+            const auto outer_type_kind = type->kind;
+            std::set<std::string> visited;
+            while ((type->kind == core::DataTypeKind::pointer || type->kind == core::DataTypeKind::array) &&
+                   visited.insert(type->id).second) {
+                type = context_.project_state.facade->query()->data_type(type->element_type);
+                if (!type)
+                    break;
+            }
+            if (!type)
+                continue;
+            const auto type_position = find_identifier(declaration.substr(0, *name_position), type->name);
+            if (!type_position)
+                continue;
+            entries.push_back(
+                object({{"range", source_range(line, static_cast<std::uint32_t>(*type_position), line,
+                                               static_cast<std::uint32_t>(*type_position + type->name.size()))},
+                        {"entityType", "global"},
+                        {"entityId", id},
+                        {"name", symbol.name},
+                        {"typeId", type_id},
+                        {"typeKind", type_wire_kind(outer_type_kind)},
+                        {"editTarget", "type"}}));
+            // Keep the referenced type identity separate from the global's editable type token for navigation.
+            entries.push_back(
+                object({{"range", source_range(line, static_cast<std::uint32_t>(*type_position), line,
+                                               static_cast<std::uint32_t>(*type_position + type->name.size()))},
+                        {"entityType", "type"},
+                        {"entityId", type->id},
+                        {"name", type->name},
+                        {"typeId", type_id}}));
+        }
+        return entries;
+    }
+
+    /// Collects stable global declarations from cached artifacts, or decompiles the full inventory for sync operations.
+    /// @param cached_only When true, skip functions without an artifact so startup lookup never schedules
+    /// decompilation.
+    [[nodiscard]] std::map<std::string, GeneratedGlobalSymbol>
+    collect_generated_global_symbols(bool cached_only = false) const {
+        std::map<std::string, GeneratedGlobalSymbol> symbols;
+        for (const auto& function : context_.query_state.functions) {
+            const GeneratedFunctionArtifact* artifact{};
+            if (cached_only) {
+                artifact = context_.source_state.repository.find_artifact(source_artifact_cache_key(function));
+                if (artifact == nullptr)
+                    continue;
+            } else {
+                artifact = &generated_function_artifact(function);
+            }
+            for (const auto& source_symbol : artifact->globals) {
+                auto symbol = source_symbol;
+                if (const auto type = context_.source_state.global_type_overrides.find(symbol.id);
+                    type != context_.source_state.global_type_overrides.end())
+                    symbol.type_id = type->second;
+                else if (symbol.type_id.empty())
+                    symbol.type_id = primitive_global_type_id(symbol.size);
+                const auto [existing, inserted] = symbols.try_emplace(symbol.id, std::move(symbol));
+                if (!inserted) {
+                    if (const auto type = context_.source_state.global_type_overrides.find(source_symbol.id);
+                        type != context_.source_state.global_type_overrides.end())
+                        existing->second.type_id = type->second;
+                    else if (!source_symbol.type_id.empty())
+                        existing->second.type_id = source_symbol.type_id;
+                }
+            }
+        }
+        return symbols;
+    }
+
+    /// Converts a half-open source range into the wire representation shared by
+    /// the extension host and WebView.
+    /// @param start_line One-based starting line of the source range.
+    /// @param start_character Zero-based starting character within the source line.
+    /// @param end_line One-based ending line of the source range.
+    /// @param end_character Zero-based ending character within the source line.
+    [[nodiscard]] static JsonValue source_range(std::uint32_t start_line, std::uint32_t start_character,
+                                                std::uint32_t end_line, std::uint32_t end_character) {
+        return object({{"startLine", static_cast<std::int64_t>(start_line)},
+                       {"startCharacter", static_cast<std::int64_t>(start_character)},
+                       {"endLine", static_cast<std::int64_t>(end_line)},
+                       {"endCharacter", static_cast<std::int64_t>(end_character)}});
+    }
+
+    /// Renders editable function and parameter documentation as stable single-line C++ comments.
+    /// @param signature Function signature to assign or inspect.
+    [[nodiscard]] static std::string function_comment_text(const core::FunctionSignature& signature) {
+        /// Replaces source line breaks so one model comment always occupies one generated line.
+        const auto single_line = [](std::string_view value) {
+            std::string result{value};
+            for (auto& character : result)
+                if (character == '\r' || character == '\n')
+                    character = ' ';
+            return result;
+        };
+        std::string result;
+        if (!signature.comment.empty())
+            result += "// Function comment: " + single_line(signature.comment) + "\n";
+        for (const auto& parameter : signature.parameters)
+            if (!parameter.comment.empty())
+                result += "// Parameter comment (" + parameter.name + "): " + single_line(parameter.comment) + "\n";
+        return result;
+    }
+
+    /// Adds exact comment-line source-map targets for function and parameter comment editing.
+    /// @param entries Entries to serialize, compare, or retrieve from the collection.
+    /// @param function Function identity or snapshot to process.
+    /// @param signature Function signature to assign or inspect.
+    /// @param source Source text to inspect or transform.
+    void append_function_comment_entries(JsonValue::Array& entries, const core::FunctionSnapshot& function,
+                                         const core::FunctionSignature& signature, std::string_view source) const {
+        /// Adds one exact generated comment range with the identity used by source/setComment.
+        const auto append = [&](std::string line, std::string_view entity_type, std::string_view entity_id,
+                                std::string_view name, std::string_view comment, std::size_t& search_start) {
+            for (auto& character : line)
+                if (character == '\r' || character == '\n')
+                    character = ' ';
+            const auto offset = source.find(line, search_start);
+            if (offset == std::string_view::npos)
+                return;
+            search_start = offset + line.size();
+            const auto [start_line, start_character] = source_position(source, offset);
+            const auto [end_line, end_character] = source_position(source, offset + line.size());
+            entries.push_back(object({{"range", source_range(start_line, start_character, end_line, end_character)},
+                                      {"entityType", std::string{entity_type}},
+                                      {"entityId", std::string{entity_id}},
+                                      {"name", std::string{name}},
+                                      {"editTarget", "comment"},
+                                      {"comment", std::string{comment}}}));
+        };
+        std::size_t search_start = 0;
+        if (!signature.comment.empty())
+            append("// Function comment: " + signature.comment, "function", function.key.entity.value(), function.name,
+                   signature.comment, search_start);
+        for (std::size_t index = 0; index < signature.parameters.size(); ++index) {
+            const auto& parameter = signature.parameters[index];
+            if (parameter.comment.empty())
+                continue;
+            const auto parameter_id = function.key.entity.value() + ".parameter." + std::to_string(index);
+            append("// Parameter comment (" + parameter.name + "): " + parameter.comment, "parameter", parameter_id,
+                   parameter.name, parameter.comment, search_start);
+        }
+    }
+
+    /// Replaces identifier tokens without changing strings or longer names.
+    /// @param source Source text to inspect or transform.
+    /// @param old_name Current name to replace.
+    /// @param new_name Replacement name to assign.
+    [[nodiscard]] static std::string replace_identifier(std::string source, std::string_view old_name,
+                                                        std::string_view new_name) {
+        if (old_name.empty() || old_name == new_name)
+            return source;
+        std::size_t cursor = 0;
+        while ((cursor = source.find(old_name, cursor)) != std::string::npos) {
+            const auto is_identifier = [](char character) {
+                return std::isalnum(static_cast<unsigned char>(character)) || character == '_';
+            };
+            const bool left_boundary = cursor == 0 || !is_identifier(source[cursor - 1]);
+            const auto end = cursor + old_name.size();
+            const bool right_boundary = end == source.size() || !is_identifier(source[end]);
+            if (left_boundary && right_boundary) {
+                source.replace(cursor, old_name.size(), new_name);
+                cursor += new_name.size();
+            } else {
+                cursor = end;
+            }
+        }
+        return source;
+    }
+
+    /// Returns a stable per-function cache key; source mutations erase or invalidate the affected cached entries.
+    /// @param function Function identity or snapshot to process.
+    [[nodiscard]] std::string source_artifact_cache_key(const core::FunctionSnapshot& function) const {
+        return function.key.entity.value() + ":source";
+    }
+
+    /// Finds the closest earlier comparison instruction for a conditional branch at one address.
+    /// The lookup borrows query indexes protected by the backend request lock and returns a wire-formatted address.
+    /// @param function Function identity or snapshot to process.
+    /// @param address Address of the instruction whose preceding branch is inspected.
+    [[nodiscard]] std::optional<std::string> preceding_branch_condition_address(const core::FunctionSnapshot& function,
+                                                                                std::uint64_t address) const {
+        const auto current =
+            context_.query_state.instruction_index_by_address.find(core::Address{function.key.entry.space, address});
+        if (current == context_.query_state.instruction_index_by_address.end())
+            return std::nullopt;
+        const auto& branch = context_.query_state.instructions[current->second];
+        if (!branch.mnemonic.starts_with("J") && !branch.mnemonic.starts_with("B"))
+            return std::nullopt;
+        const auto function_index = context_.query_state.function_index_by_entry.find(function.key.entry);
+        if (function_index == context_.query_state.function_index_by_entry.end())
+            return std::nullopt;
+        std::optional<std::size_t> previous;
+        for (const auto instruction_index : context_.query_state.function_instruction_indices[function_index->second]) {
+            const auto& candidate = context_.query_state.instructions[instruction_index];
+            if (candidate.key.address.offset < address &&
+                (candidate.mnemonic == "CMP" || candidate.mnemonic == "TEST" || candidate.mnemonic == "TST") &&
+                (!previous || candidate.key.address.offset > context_.query_state.instructions[*previous].key.address.offset))
+                previous = instruction_index;
+        }
+        if (!previous)
+            return std::nullopt;
+        return context_.address_string(context_.query_state.instructions[*previous].key.address);
+    }
+
+    /// Returns a cached function artifact, obtaining native decompilation only on a cache miss.
+    /// Artifact transformation is delegated to `GeneratedFunctionArtifactBuilder`; cache ownership stays here.
+    /// @param cache_hit Optionally receives whether this lookup returned an existing artifact.
+    /// @param function Function identity or snapshot to process.
+    /// @param supplied_decompilation Optional precomputed decompilation to reuse for source generation.
+    [[nodiscard]] const GeneratedFunctionArtifact&
+    generated_function_artifact(const core::FunctionSnapshot& function,
+                                const core::Decompilation* supplied_decompilation = nullptr,
+                                bool* cache_hit = nullptr) const {
+        if (cache_hit != nullptr)
+            *cache_hit = false;
+        const auto cache_key = source_artifact_cache_key(function);
+        if (const auto* cached = context_.source_state.repository.find_artifact(cache_key); cached != nullptr) {
+            if (cache_hit != nullptr)
+                *cache_hit = true;
+            return *cached;
+        }
+        if (!context_.project_state.facade)
+            throw RpcError{-32001, "No project is open"};
+        std::vector<core::VariableDescription> local_variable_overrides;
+        const std::string local_prefix = function.key.entity.value() + ".local.";
+        for (const auto& [symbol_id, variable] : context_.source_state.local_variable_type_bindings)
+            if (symbol_id.starts_with(local_prefix))
+                local_variable_overrides.push_back(variable);
+        const bool requires_native_local_type_overrides = !local_variable_overrides.empty();
+        std::optional<core::FunctionSignature> local_type_signature_override;
+        if (!function.signature) {
+            // A later explicit prototype is authoritative; only use the session snapshot while the model still lacks
+            // a canonical ABI so local type locks cannot replace a user's newer signature.
+            if (const auto preserved = context_.source_state.local_type_signature_overrides.find(function.key.entity.value());
+                preserved != context_.source_state.local_type_signature_overrides.end())
+                local_type_signature_override = preserved->second;
+        }
+        const core::Decompilation* result = supplied_decompilation;
+        std::optional<core::Decompilation> owned_decompilation;
+        if (!result || requires_native_local_type_overrides) {
+            // Batch callers do not yet carry per-function source overlays, so an edited local gets one request-local
+            // native pass instead of reusing output that predates its type lock.
+            auto task = context_.project_state.facade->decompile(function.key, core::contracts::WorkPriority::interactive, false,
+                                                          std::move(local_variable_overrides),
+                                                          std::move(local_type_signature_override));
+            if (!task.valid())
+                throw RpcError{-32001, "Decompiler task could not be queued for " + function.key.entity.value()};
+            auto decompiled = task.get();
+            if (!decompiled)
+                throw RpcError{-32001, "Decompiler failed for " + function.key.entity.value() + ": " +
+                                           decompiled.error().message};
+            owned_decompilation.emplace(std::move(*decompiled));
+            result = &*owned_decompilation;
+        }
+
+        const auto query = context_.project_state.facade->query();
+        const auto data_types = query->data_types();
+        const auto data_objects = query->data_objects();
+        const auto symbols = query->symbols();
+        const source::GeneratedFunctionArtifactBuildContext context{
+            .data_types = std::span<const core::DataTypeDescriptor>{data_types},
+            .data_objects = std::span<const core::DataObject>{data_objects},
+            .symbols = std::span<const core::Symbol>{symbols},
+            .variable_renames = context_.source_state.variable_renames,
+            .global_renames = context_.source_state.global_renames,
+            .function_renames = context_.source_state.function_renames,
+            .global_type_overrides = context_.source_state.global_type_overrides,
+            .local_type_overrides = context_.source_state.local_type_overrides,
+            .local_variable_type_bindings = context_.source_state.local_variable_type_bindings,
+            .global_symbol_names = context_.source_state.global_symbol_names,
+            .parameter_symbol_names = context_.source_state.parameter_symbol_names,
+            .local_symbol_names = context_.source_state.local_symbol_names,
+            .signature_for_source =
+                [this](const auto& target, std::string_view source_text) {
+                    return function_signature_for_source(target, source_text);
+                },
+            .render_function_declaration =
+                [this](const auto& target, std::string_view source_text, const auto& signature) {
+                    return source::GeneratedSourceTextBuilder::render_function_declaration(
+                        target, source_text, signature, generated_source_text_context());
+                },
+            .type_name = [this](std::string_view type_id) { return type_name_for_id(type_id); },
+            .called_functions = [this](const auto& target) { return called_functions(target); },
+            .function_source_relative_path =
+                [](const auto& target, std::string_view extension) {
+                    return GeneratedSourceRepository::function_source_relative_path(target, extension);
+                },
+            .function_source_name =
+                [](const auto& target) { return GeneratedSourceRepository::function_source_name(target); },
+            .preceding_branch_condition_address =
+                [this](const auto& target, std::uint64_t address) {
+                    return preceding_branch_condition_address(target, address);
+                },
+            .append_declaration_entries =
+                [this](auto& entries, const auto& target, const auto& signature, std::string_view source_text,
+                       std::size_t search_start) {
+                    if (signature)
+                        append_function_comment_entries(entries, target, *signature, source_text);
+                    append_function_prototype_name_entry(entries, target, source_text, search_start);
+                    append_function_signature_type_entries(entries, target, source_text, signature, search_start, true);
+                    append_function_prototype_range_entry(entries, target, source_text, search_start);
+                }};
+        auto artifact = source::GeneratedFunctionArtifactBuilder::build(function, *result, context);
+        return context_.source_state.repository.get_or_create_artifact(cache_key, [&] { return std::move(artifact); });
+    }
+
+    /// Adds exact declaration-token source-map entries so generated C++ parameter names resolve to stable IDs.
+    /// @param entries Source-map entries to extend; this method appends one entry for each mapped parameter name.
+    /// @param function Function that owns the parameter identities.
+    /// @param source Generated declaration text used to calculate the token ranges.
+    /// @param signature Signature whose parameter order and types define stable ordinal IDs.
+    void append_function_parameter_name_entries(JsonValue::Array& entries, const core::FunctionSnapshot& function,
+                                                std::string_view source,
+                                                const std::optional<core::FunctionSignature>& signature) const {
+        if (!signature || signature->parameters.empty())
+            return;
+        const auto name_offset = source.find(function.name);
+        if (name_offset == std::string_view::npos)
+            return;
+        const auto open = source.find('(', name_offset + function.name.size());
+        const auto close = open == std::string_view::npos ? std::string_view::npos : source.find(')', open + 1U);
+        if (open == std::string_view::npos || close == std::string_view::npos)
+            return;
+
+        auto segment_start = open + 1U;
+        for (std::size_t index = 0; index < signature->parameters.size(); ++index) {
+            const auto comma = source.find(',', segment_start);
+            const auto segment_end = comma == std::string_view::npos || comma > close ? close : comma;
+            const auto segment = source.substr(segment_start, segment_end - segment_start);
+            const auto& parameter = signature->parameters[index];
+            const auto parameter_id = function.key.entity.value() + ".parameter." + std::to_string(index);
+            const auto rename = context_.source_state.variable_renames.find(parameter_id);
+            const auto& effective_name =
+                rename == context_.source_state.variable_renames.end() ? parameter.name : rename->second.second;
+            if (const auto name_position = find_identifier(segment, effective_name)) {
+                const auto [start_line, start_character] = source_position(source, segment_start + *name_position);
+                const auto [end_line, end_character] =
+                    source_position(source, segment_start + *name_position + effective_name.size());
+                entries.push_back(object({{"range", source_range(start_line, start_character, end_line, end_character)},
+                                          {"entityType", "parameter"},
+                                          {"entityId", parameter_id},
+                                          {"name", effective_name},
+                                          {"typeId", parameter.type.value()},
+                                          {"ownerTypeId", function.key.entity.value()}}));
+            }
+            segment_start = segment_end + 1U;
+        }
+    }
+
+    /// Produces the readonly declaration header corresponding to one generated function implementation.
+    /// @param function Function identity or snapshot to process.
+    /// @param source Source text to inspect or transform.
+    /// @param signature Function signature to assign or inspect.
+    [[nodiscard]] std::string generated_function_header(const core::FunctionSnapshot& function, std::string_view source,
+                                                        const std::optional<core::FunctionSignature>& signature) const {
+        return source::GeneratedSourceTextBuilder::render_function_header(function, source, signature,
+                                                                          generated_source_text_context());
+    }
+
+    /// Creates a source-map DTO for a known function document without searching every function path.
+    /// @param function Function identity or snapshot to process.
+    /// @param path Filesystem path of the selected artifact or resource.
+    /// @param include_high_pcode_source_nodes Whether the response includes source-node mappings for high P-code.
+    [[nodiscard]] JsonValue generated_function_source_map(const core::FunctionSnapshot& function, std::string_view path,
+                                                          bool include_high_pcode_source_nodes = false) const {
+        JsonValue::Array entries;
+        JsonValue::Array mappings;
+        JsonValue::Array coverage_mappings;
+        const auto& artifact = generated_function_artifact(function);
+        if (std::filesystem::path(path).extension() == ".h") {
+            const auto header = generated_function_header(function, artifact.source, artifact.signature);
+            const auto comments = artifact.signature ? function_comment_text(*artifact.signature) : std::string{};
+            const auto comments_offset = comments.empty() ? std::string::npos : header.find(comments);
+            const auto declaration_search_start =
+                comments_offset == std::string::npos ? 0U : comments_offset + comments.size();
+            if (artifact.signature) {
+                append_function_comment_entries(entries, function, *artifact.signature, header);
+            }
+            append_function_prototype_name_entry(entries, function, header, declaration_search_start);
+            append_function_signature_type_entries(entries, function, header, artifact.signature,
+                                                   declaration_search_start, true);
+            append_function_prototype_range_entry(entries, function, header, declaration_search_start);
+        } else {
+            entries = artifact.entries;
+            // Refresh the declaration parameter ranges from the signature snapshot as a stable F2 fallback.
+            append_function_parameter_name_entries(entries, function, artifact.source,
+                                                   artifact.signature ? artifact.signature : function.signature);
+            mappings = artifact.instruction_mappings;
+            coverage_mappings = artifact.instruction_coverage_mappings;
+        }
+        JsonValue::Object response{{"documentPath", std::string{path}},
+                                   {"sourceVersion", static_cast<std::int64_t>(source_version())},
+                                   {"entries", std::move(entries)},
+                                   {"instructionMappings", std::move(mappings)},
+                                   {"instructionCoverageMappings", std::move(coverage_mappings)}};
+        if (include_high_pcode_source_nodes && std::filesystem::path(path).extension() == ".cpp")
+            response.emplace("highPcodeSourceNodes", artifact.high_pcode_source_nodes);
+        return JsonValue{std::move(response)};
+    }
+
+    /// Builds one source-map response through the source-mapping service while borrowing canonical project snapshots.
+    /// @param params JSON-RPC parameter object supplied by the caller.
+    [[nodiscard]] JsonValue source_map(const JsonValue& params) const {
+        const auto path = required_string(params, "documentPath");
+        const auto* include_high_pcode_source_nodes = params.find("includeHighPcodeSourceNodes");
+        if (include_high_pcode_source_nodes != nullptr && !include_high_pcode_source_nodes->is_boolean())
+            throw RpcError{-32602, "includeHighPcodeSourceNodes must be boolean"};
+
+        const auto query = context_.project_state.facade ? context_.project_state.facade->query() : nullptr;
+        const auto data_type_files = query ? query->data_type_files() : std::vector<core::DataTypeFileBinding>{};
+        const source::SourceMappingContext context{
+            .project_root = context_.project_state.descriptor.rootPath,
+            .source_version = source_version(),
+            .project_open = query != nullptr,
+            .data_type_files = std::span<const core::DataTypeFileBinding>{data_type_files},
+            .functions = std::span<const core::FunctionSnapshot>{context_.query_state.functions},
+            .find_type =
+                [query](std::string_view type_id) {
+                    return query ? query->data_type(type_id) : std::optional<core::DataTypeDescriptor>{};
+                },
+            .render_type_file =
+                [this](const auto& types, std::string_view relative_path) {
+                    return generated_type_file(types, relative_path);
+                },
+            .global_entries =
+                [this] {
+                    if (context_.source_state.repository.generated_global_symbols().empty())
+                        context_.source_state.repository.set_generated_global_symbols(collect_generated_global_symbols(true));
+                    return generated_global_source_entries(context_.source_state.repository.generated_global_symbols());
+                },
+            .function_entries =
+                [this](const auto& function, std::string_view document_path, bool include_pcode) {
+                    return generated_function_source_map(function, document_path, include_pcode);
+                }};
+        return source::SourceMappingService::map(
+            path, include_high_pcode_source_nodes != nullptr && include_high_pcode_source_nodes->boolean(), context);
+    }
+    /// Builds source resolution from canonical snapshots and narrow generation/mapping callbacks.
+    [[nodiscard]] SourceResolutionService source_resolution_service() {
+        return SourceResolutionService{SourceResolutionContext{
+            .query = context_.project_state.facade ? context_.project_state.facade->query() : nullptr,
+            .functions = context_.query_state.functions,
+            .instruction_index_by_address = context_.query_state.instruction_index_by_address,
+            .function_instruction_indices = context_.query_state.function_instruction_indices,
+            .project_root = context_.project_state.descriptor.rootPath,
+            .parse_address = [this](std::string_view address) { return context_.parse_address(address); },
+            .address_string = [this](const core::Address& address) { return context_.address_string(address); },
+            .generated_function_artifact = [this](const core::FunctionSnapshot& function)
+                -> const GeneratedFunctionArtifact& { return generated_function_artifact(function); },
+            .source_map =
+                [this](std::string_view path) { return source_map(object({{"documentPath", std::string{path}}})); },
+            .render_type_file = [this](const std::vector<core::DataTypeDescriptor>& types,
+                                       std::string_view path) { return generated_type_file(types, path); },
+            .type_wire_kind = [](core::DataTypeKind kind) { return type_wire_kind(kind); },
+            .source_type_spelling = [this](std::string_view id) { return source_type_spelling_for_id(id); }}};
+    }
+
+    /// Uses a signature preserved before a local type edit, or recovers one from generated C when analysis has not
+    /// projected it yet.
+    /// @param function Function identity or snapshot to process.
+    /// @param source Source text to inspect or transform.
+    /// @return The preserved or recovered function ABI, or no value when no usable prototype exists.
+    [[nodiscard]] std::optional<core::FunctionSignature>
+    function_signature_for_source(const core::FunctionSnapshot& function, std::string_view source) const {
+        if (function.signature)
+            return function.signature;
+        if (const auto preserved = context_.source_state.local_type_signature_overrides.find(function.key.entity.value());
+            preserved != context_.source_state.local_type_signature_overrides.end()) {
+            auto signature = preserved->second;
+            for (std::size_t index = 0; index < signature.parameters.size(); ++index) {
+                const auto symbol_id = function.key.entity.value() + ".parameter." + std::to_string(index);
+                if (const auto rename = context_.source_state.variable_renames.find(symbol_id);
+                    rename != context_.source_state.variable_renames.end())
+                    signature.parameters[index].name = rename->second.second;
+            }
+            return signature;
+        }
+        if (!context_.project_state.facade || source.empty())
+            return std::nullopt;
+
+        // The native decompiler can retain an address-derived token such as `FUN_...`
+        // after a user rename, so recover the declarator from its body boundary instead
+        // of assuming the current analysis name appears in generated C.
+        const auto body_open = source.find('{');
+        if (body_open == std::string_view::npos)
+            return std::nullopt;
+        const auto close = source.rfind(')', body_open);
+        if (close == std::string_view::npos)
+            return std::nullopt;
+        std::size_t open = std::string_view::npos;
+        std::size_t parenthesis_depth = 0;
+        for (auto cursor = close + 1U; cursor > 0U;) {
+            const auto character = source[--cursor];
+            if (character == ')')
+                ++parenthesis_depth;
+            else if (character == '(' && --parenthesis_depth == 0U) {
+                open = cursor;
+                break;
+            }
+        }
+        if (open == std::string_view::npos)
+            return std::nullopt;
+        auto name_end = open;
+        while (name_end > 0U && std::isspace(static_cast<unsigned char>(source[name_end - 1U])))
+            --name_end;
+        auto name_offset = std::string_view::npos;
+        if (!function.name.empty()) {
+            // Operator and template names contain punctuation that the plain-identifier fallback cannot recognize.
+            const auto project_name_offset = source.rfind(function.name, name_end);
+            if (project_name_offset != std::string_view::npos) {
+                const auto after_name = project_name_offset + function.name.size();
+                if (source.find_first_not_of(" \t\r\n", after_name) == open)
+                    name_offset = project_name_offset;
+            }
+        }
+        if (name_offset == std::string_view::npos) {
+            name_offset = name_end;
+            while (name_offset > 0U) {
+                const auto character = static_cast<unsigned char>(source[name_offset - 1U]);
+                if (!std::isalnum(character) && character != '_' && character != ':' && character != '~')
+                    break;
+                --name_offset;
+            }
+            if (name_offset == name_end)
+                return std::nullopt;
+        }
+        const auto name_line_start = source.rfind('\n', name_offset);
+        auto declaration_start = name_line_start == std::string_view::npos ? 0U : name_line_start + 1U;
+        while (declaration_start != 0U) {
+            const auto previous_line_end = declaration_start - 1U;
+            if (previous_line_end == 0U)
+                break;
+            const auto previous_line_break = source.rfind('\n', previous_line_end - 1U);
+            const auto previous_line_start = previous_line_break == std::string_view::npos ? 0U : previous_line_break + 1U;
+            const auto previous_line = source.substr(previous_line_start, previous_line_end - previous_line_start);
+            const auto first = previous_line.find_first_not_of(" \t\r");
+            if (first == std::string_view::npos || previous_line.substr(first).starts_with("//") ||
+                previous_line.substr(first).starts_with("/*") || previous_line.substr(first).starts_with("*"))
+                break;
+            declaration_start = previous_line_start;
+        }
+        auto return_type = std::string(source.substr(declaration_start, name_offset - declaration_start));
+        const auto trim = [](std::string& text) {
+            const auto first = text.find_first_not_of(" \t\r\n");
+            if (first == std::string::npos) {
+                text.clear();
+                return;
+            }
+            const auto last = text.find_last_not_of(" \t\r\n");
+            text = text.substr(first, last - first + 1U);
+        };
+        trim(return_type);
+        // Ghidra places convention markers such as `__thiscall` before the result type in some declarations.
+        // Remove ABI and storage modifiers before matching the remaining spelling to the project's type table.
+        /// Recognizes ABI/storage words that are not part of a return type's canonical spelling.
+        /// @param token One whitespace-delimited declaration token preceding the function name.
+        /// @return True when the token should be removed before type lookup.
+        const auto is_return_declaration_modifier = [](std::string_view token) {
+            constexpr std::array modifiers{
+                std::string_view{"__cdecl"},      std::string_view{"__stdcall"},   std::string_view{"__fastcall"},
+                std::string_view{"__thiscall"},  std::string_view{"__vectorcall"}, std::string_view{"__ptr64"},
+                std::string_view{"__unaligned"}, std::string_view{"__restrict"},  std::string_view{"static"},
+                std::string_view{"extern"},      std::string_view{"inline"},     std::string_view{"register"},
+            };
+            return std::ranges::find(modifiers, token) != modifiers.end();
+        };
+        std::string type_spelling;
+        for (std::size_t cursor = 0; cursor < return_type.size();) {
+            const auto token_start = return_type.find_first_not_of(" \t\r\n", cursor);
+            if (token_start == std::string::npos)
+                break;
+            const auto token_end = return_type.find_first_of(" \t\r\n", token_start);
+            const auto token = std::string_view{return_type}.substr(
+                token_start, token_end == std::string::npos ? return_type.size() - token_start : token_end - token_start);
+            if (!is_return_declaration_modifier(token)) {
+                if (!type_spelling.empty())
+                    type_spelling.push_back(' ');
+                type_spelling.append(token);
+            }
+            if (token_end == std::string::npos)
+                break;
+            cursor = token_end + 1U;
+        }
+        return_type = std::move(type_spelling);
+        const auto normalize = [](std::string_view spelling) {
+            std::string normalized;
+            for (const auto character : spelling)
+                if (!std::isspace(static_cast<unsigned char>(character)))
+                    normalized.push_back(character);
+            return normalized;
+        };
+        std::map<std::string, core::DataTypeId> type_ids_by_spelling;
+        for (const auto& candidate : context_.project_state.facade->query()->data_types())
+            type_ids_by_spelling.try_emplace(normalize(source_type_spelling_for_id(candidate.id)),
+                                             core::DataTypeId{candidate.id});
+        const auto resolve_type = [&](std::string_view spelling) -> std::optional<core::DataTypeId> {
+            const auto resolved = type_ids_by_spelling.find(normalize(spelling));
+            return resolved == type_ids_by_spelling.end() ? std::nullopt
+                                                          : std::optional<core::DataTypeId>{resolved->second};
+        };
+        const auto resolve_return_type = [&](std::string spelling) -> std::optional<core::DataTypeId> {
+            while (!spelling.empty()) {
+                if (const auto type_id = resolve_type(spelling))
+                    return *type_id;
+                if (spelling == "void")
+                    return core::DataTypeId{"type.void"};
+                const auto separator = spelling.find_last_of(" \t");
+                if (separator == std::string::npos)
+                    break;
+                spelling.resize(separator);
+                trim(spelling);
+            }
+            return std::nullopt;
+        };
+        const auto return_type_id = resolve_return_type(return_type);
+        if (!return_type_id)
+            return std::nullopt;
+        core::FunctionSignature signature;
+        signature.return_type = *return_type_id;
+        auto cursor = open + 1U;
+        std::uint32_t ordinal = 0;
+        while (cursor < close) {
+            const auto comma = source.find(',', cursor);
+            const auto segment_end = comma == std::string_view::npos || comma > close ? close : comma;
+            std::string parameter(source.substr(cursor, segment_end - cursor));
+            trim(parameter);
+            if (!parameter.empty() && parameter != "void") {
+                const auto separator = parameter.find_last_of(" \t");
+                const auto parameter_name = separator == std::string::npos ? "param_" + std::to_string(ordinal + 1U)
+                                                                           : parameter.substr(separator + 1U);
+                auto parameter_type = separator == std::string::npos ? parameter : parameter.substr(0, separator);
+                trim(parameter_type);
+                const auto parameter_type_id = resolve_type(parameter_type);
+                if (!parameter_type_id)
+                    return std::nullopt;
+                signature.parameters.push_back(
+                    core::FunctionParameter{parameter_name, *parameter_type_id, {}, ordinal, false});
+                ++ordinal;
+            }
+            if (segment_end == close)
+                break;
+            cursor = segment_end + 1U;
+        }
+        return signature;
+    }
+
+    /// Resolves the same analyzed-or-decompiled prototype for metadata and snapshot schema preparation.
+    /// @param function Canonical analyzed function whose ABI is required by a consumer.
+    /// @return Stored signature, recovered signature from decompiler C, or no value when neither is available.
+    /// @throws Exceptions propagated by the project's decompiler future when source recovery fails unexpectedly.
+    [[nodiscard]] std::optional<core::FunctionSignature>
+    effective_function_signature(const core::FunctionSnapshot& function) const {
+        if (function.signature || !context_.project_state.facade)
+            return function.signature;
+        const auto decompiled = context_.project_state.facade->decompile(function.key).get();
+        if (!decompiled || decompiled->c_source.empty())
+            return std::nullopt;
+        return function_signature_for_source(function, decompiled->c_source);
+    }
+
+    /// Adds the exact function-name token as a prototype-edit target without claiming adjacent tokens.
+    /// @param entries Entries to serialize, compare, or retrieve from the collection.
+    /// @param function Function identity or snapshot to process.
+    /// @param source Source text to inspect or transform.
+    /// @param search_start Initial replay position for the search.
+    void append_function_prototype_name_entry(JsonValue::Array& entries, const core::FunctionSnapshot& function,
+                                              std::string_view source, std::size_t search_start = 0U) const {
+        const auto name_offset = source.find(function.name, search_start);
+        if (name_offset == std::string_view::npos)
+            return;
+        const auto [start_line, start_character] = source_position(source, name_offset);
+        const auto [end_line, end_character] = source_position(source, name_offset + function.name.size());
+        entries.push_back(object({{"range", source_range(start_line, start_character, end_line, end_character)},
+                                  {"entityType", "function"},
+                                  {"entityId", function.key.entity.value()},
+                                  {"name", function.name},
+                                  {"editTarget", "prototype"}}));
+    }
+
+    /// Adds a fallback prototype target over the declaration after exact parameter/type ranges are recorded.
+    /// @param entries Entries to serialize, compare, or retrieve from the collection.
+    /// @param function Function identity or snapshot to process.
+    /// @param source Source text to inspect or transform.
+    /// @param search_start Initial replay position for the search.
+    void append_function_prototype_range_entry(JsonValue::Array& entries, const core::FunctionSnapshot& function,
+                                               std::string_view source, std::size_t search_start = 0U) const {
+        const auto name_offset = source.find(function.name, search_start);
+        if (name_offset == std::string_view::npos)
+            return;
+        const auto line_start = source.rfind('\n', name_offset);
+        const auto declaration_start = line_start == std::string_view::npos ? 0U : line_start + 1U;
+        const auto open = source.find('(', name_offset + function.name.size());
+        const auto close = open == std::string_view::npos ? std::string_view::npos : source.find(')', open + 1U);
+        const auto declaration_end =
+            close == std::string_view::npos ? std::string_view::npos : source.find_first_of(";{", close + 1U);
+        if (declaration_end == std::string_view::npos || declaration_start >= declaration_end)
+            return;
+        const auto [start_line, start_character] = source_position(source, declaration_start);
+        const auto [end_line, end_character] = source_position(source, declaration_end);
+        entries.push_back(object({{"range", source_range(start_line, start_character, end_line, end_character)},
+                                  {"entityType", "function"},
+                                  {"entityId", function.key.entity.value()},
+                                  {"name", function.name},
+                                  {"editTarget", "prototype"}}));
+    }
+
+    /// Converts a byte offset in generated ASCII source to a zero-based line/character pair.
+    /// @param source Source text to inspect or transform.
+    /// @param offset Offset from the start of the associated address space, buffer, or source text.
+    [[nodiscard]] static std::pair<std::uint32_t, std::uint32_t> source_position(std::string_view source,
+                                                                                 std::size_t offset) {
+        const auto bounded_offset = std::min(offset, source.size());
+        const auto line_start = source.rfind('\n', bounded_offset);
+        const auto line = static_cast<std::uint32_t>(std::count(source.begin(), source.begin() + bounded_offset, '\n'));
+        const auto character = bounded_offset - (line_start == std::string_view::npos ? 0U : line_start + 1U);
+        return {line, static_cast<std::uint32_t>(character)};
+    }
+
+    /// Maps generated function return and parameter types, optionally including declaration parameter names.
+    /// search_start skips leading implementation includes, while include_parameter_names is used for standalone
+    /// headers and function implementations.
+    /// @param entries Entries to serialize, compare, or retrieve from the collection.
+    /// @param function Function identity or snapshot to process.
+    /// @param source Source text to inspect or transform.
+    /// @param signature Function signature to assign or inspect.
+    /// @param search_start Initial replay position for the search.
+    /// @param include_parameter_names Whether parameter names are included in the generated signature type.
+    void append_function_signature_type_entries(JsonValue::Array& entries, const core::FunctionSnapshot& function,
+                                                std::string_view source,
+                                                const std::optional<core::FunctionSignature>& signature,
+                                                std::size_t search_start = 0U,
+                                                bool include_parameter_names = false) const {
+        if (!context_.project_state.facade || !signature)
+            return;
+        const auto function_id = function.key.entity.value();
+        const auto name_offset = source.find(function.name, search_start);
+        if (name_offset == std::string_view::npos)
+            return;
+        const auto open = source.find('(', name_offset + function.name.size());
+        const auto close = open == std::string_view::npos ? std::string_view::npos : source.find(')', open + 1U);
+        if (open == std::string_view::npos || close == std::string_view::npos)
+            return;
+
+        std::vector<std::size_t> line_starts{0U};
+        for (std::size_t offset = 0; offset < source.size(); ++offset)
+            if (source[offset] == '\n')
+                line_starts.push_back(offset + 1U);
+        const auto position = [&line_starts](std::size_t offset) {
+            const auto iterator = std::upper_bound(line_starts.begin(), line_starts.end(), offset);
+            const auto line = static_cast<std::uint32_t>(std::distance(line_starts.begin(), iterator) - 1);
+            return std::pair{line, static_cast<std::uint32_t>(offset - line_starts[line])};
+        };
+        const auto range_for = [&](std::size_t start, std::size_t end) {
+            const auto [start_line, start_character] = position(start);
+            const auto [end_line, end_character] = position(end);
+            return source_range(start_line, start_character, end_line, end_character);
+        };
+        const auto type_token = [&](std::string_view type_id) -> std::optional<std::string> {
+            if (type_id == "type.void")
+                return "void";
+            std::set<std::string> visited;
+            auto type = context_.project_state.facade->query()->data_type(type_id);
+            while (type && (type->kind == core::DataTypeKind::pointer || type->kind == core::DataTypeKind::array) &&
+                   visited.insert(type->id).second)
+                type = context_.project_state.facade->query()->data_type(type->element_type);
+            if (!type)
+                return std::nullopt;
+            return type->name;
+        };
+        const auto make_entry = [&](std::size_t start, std::size_t end, std::string_view type_id,
+                                    std::string_view owner_id, std::string_view parameter_id = {},
+                                    std::string_view symbol_name = {}) {
+            const auto token = type_token(type_id);
+            if (!token)
+                return;
+            auto entry = object({{"range", range_for(start, end)},
+                                 {"entityType", "type"},
+                                 {"entityId", std::string{type_id}},
+                                 {"name", symbol_name.empty() ? *token : std::string{symbol_name}},
+                                 {"typeId", std::string{type_id}},
+                                 {"ownerTypeId", std::string{owner_id}},
+                                 {"editTarget", "type"}})
+                             .object();
+            if (!parameter_id.empty())
+                entry.emplace("fieldId", std::string{parameter_id});
+            entries.emplace_back(JsonValue{std::move(entry)});
+        };
+
+        const auto declaration_start = source.rfind('\n', name_offset);
+        const auto return_start = declaration_start == std::string_view::npos ? 0U : declaration_start + 1U;
+        const auto return_type = type_token(signature->return_type.value());
+        if (return_type) {
+            const auto declaration_prefix = source.substr(return_start, name_offset - return_start);
+            if (const auto token_start = find_identifier(declaration_prefix, *return_type))
+                make_entry(return_start + *token_start, return_start + *token_start + return_type->size(),
+                           signature->return_type.value(), function_id, {}, *return_type);
+        }
+
+        auto segment_start = open + 1U;
+        for (std::size_t index = 0; index < signature->parameters.size(); ++index) {
+            const auto& parameter = signature->parameters[index];
+            const auto comma = source.find(',', segment_start);
+            const auto segment_end = comma == std::string_view::npos || comma > close ? close : comma;
+            const auto segment = source.substr(segment_start, segment_end - segment_start);
+            const auto name_position = find_identifier(segment, parameter.name);
+            const auto token = type_token(parameter.type.value());
+            const auto parameter_id = function_id + ".parameter." + std::to_string(index);
+            if (include_parameter_names && name_position) {
+                entries.push_back(object({{"range", range_for(segment_start + *name_position,
+                                                              segment_start + *name_position + parameter.name.size())},
+                                          {"entityType", "parameter"},
+                                          {"entityId", parameter_id},
+                                          {"name", parameter.name},
+                                          {"typeId", parameter.type.value()},
+                                          {"ownerTypeId", function_id}}));
+            }
+            if (name_position && token) {
+                if (const auto type_position = find_identifier(segment.substr(0, *name_position), *token)) {
+                    make_entry(segment_start + *type_position, segment_start + *type_position + token->size(),
+                               parameter.type.value(), function_id, parameter_id, parameter.name);
+                }
+            }
+            segment_start = segment_end + 1U;
+        }
+    }
+
+    /// Materializes only the requested analyzed function so a listing click does not wait for the full source tree.
+    /// @param params JSON-RPC request containing the stable function `entityId`.
+    /// @return Mutation-shaped paths for the generated function implementation and declaration header.
+    /// @throws RpcError when the project is unanalyzed, the function is unknown, or either file cannot be written.
+    [[nodiscard]] JsonValue refresh_source_entity(const JsonValue& params) {
+        const auto entity_id = required_string(params, "entityId");
+        const auto function = std::ranges::find(
+            context_.query_state.functions, entity_id,
+            [](const core::FunctionSnapshot& candidate) { return candidate.key.entity.value(); });
+        if (function == context_.query_state.functions.end())
+            return source_mutation(params, "refresh");
+        if (!context_.project_state.facade || !context_.project_state.analyzed)
+            throw RpcError{-32001, "Analyze the project before generating function source."};
+
+        telemetry::Span span{"source.function.materialize", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "source"};
+        span.attribute("recode.source.materialization.scope", "single_function");
+        try {
+            // A targeted editor request uses the interactive decompiler path and publishes this function immediately;
+            // the project-wide source worker may continue filling the rest of the tree at background priority.
+            const auto& artifact = generated_function_artifact(*function);
+            const auto generated_root = std::filesystem::path{context_.project_state.descriptor.rootPath} / "recode";
+            const auto source_relative =
+                source::GeneratedSourceRepository::function_source_relative_path(*function, ".cpp");
+            const auto header_relative =
+                source::GeneratedSourceRepository::function_source_relative_path(*function, ".h");
+            const auto source_path = generated_root / source_relative;
+            const auto header_path = generated_root / header_relative;
+            std::error_code source_error;
+            source::GeneratedSourceRepository::write_generated(source_path, artifact.source, source_error);
+            if (source_error)
+                throw RpcError{-32001, "Unable to materialize generated function source: " + source_error.message()};
+            std::error_code header_error;
+            source::GeneratedSourceRepository::write_generated(
+                header_path, generated_function_header(*function, artifact.source, artifact.signature), header_error);
+            if (header_error)
+                throw RpcError{-32001, "Unable to materialize generated function header: " + header_error.message()};
+
+            context_.source_state.materialized_function_ids.insert(entity_id);
+            span.attribute("recode.source.materialization.file_count", std::int64_t{2});
+            span.result("materialized");
+            telemetry::log(telemetry::Severity::info, "source",
+                           "Generated source for one selected function is ready",
+                           std::array{telemetry::Field{"recode.source.materialization.scope",
+                                                       std::string{"single_function"}},
+                                      telemetry::Field{"recode.source.materialization.file_count",
+                                                       std::int64_t{2}}});
+            return object({{"entityId", entity_id},
+                           {"changedFiles", JsonValue::Array{source_relative.generic_string(),
+                                                             header_relative.generic_string()}},
+                           {"removedFiles", JsonValue::Array{}},
+                           {"invalidatedFiles", JsonValue::Array{}},
+                           {"sourceVersion", static_cast<std::int64_t>(source_version())}});
+        } catch (const std::exception&) {
+            span.fail("Selected function source could not be materialized");
+            throw;
+        }
+    }
+
+    /// Builds a lock-scoped context and delegates generated-source edits to the mutation coordinator.
+    /// @param params JSON-RPC parameter object supplied by the caller.
+    /// @param operation P-code operation or JSON operation value to inspect.
+    [[nodiscard]] JsonValue source_mutation(const JsonValue& params, std::string_view operation) {
+        return source::SourceMutationCoordinator::apply(
+            params, operation,
+            source::SourceMutationContext{
+                .facade = context_.project_state.facade,
+                .project_id = context_.project_state.descriptor.id,
+                .functions = context_.query_state.functions,
+                .variable_renames = context_.source_state.variable_renames,
+                .global_renames = context_.source_state.global_renames,
+                .function_renames = context_.source_state.function_renames,
+                .global_symbol_names = context_.source_state.global_symbol_names,
+                .parameter_symbol_names = context_.source_state.parameter_symbol_names,
+                .local_symbol_names = context_.source_state.local_symbol_names,
+                .global_type_overrides = context_.source_state.global_type_overrides,
+                .local_type_overrides = context_.source_state.local_type_overrides,
+                .local_variable_type_bindings = context_.source_state.local_variable_type_bindings,
+                .local_type_signature_overrides = context_.source_state.local_type_signature_overrides,
+                .source_revision = context_.source_state.source_revision,
+                .repository = context_.source_state.repository,
+                .refresh_model = [this](bool preserve_source_artifacts) { invoke_refresh_model(preserve_source_artifacts); },
+                .invalidate_function_source_artifacts =
+                    [this](std::string_view function_id) { context_.invalidate_function_source_artifacts(function_id); },
+                .materialize_function_source = [this](std::string_view function_id) {
+                    // Local type edits must publish their affected function without waiting for the project worker.
+                    return refresh_source_entity(object({{"entityId", std::string{function_id}}}));
+                },
+                .generated_function_artifact = [this](const auto& function) -> const GeneratedFunctionArtifact& {
+                    return generated_function_artifact(function);
+                },
+                .function_signature_for_source =
+                    [this](const auto& function, std::string_view source_text) {
+                        return function_signature_for_source(function, source_text);
+                    },
+                .build_type_mutation_result =
+                    [this](std::string entity_id, std::uint64_t revision, std::string affected_type_id) {
+                        return type_mutation_result(std::move(entity_id), revision, std::move(affected_type_id));
+                    },
+                .integer_bitfield_type_width =
+                    [this](std::string_view type_id, std::set<std::string>& active_types) {
+                        return type_rpc_service().integer_bitfield_type_width(type_id, active_types);
+                    },
+                .source_version = [this] { return source_version(); },
+                .source_tree = [this] { return source_tree(); },
+                .source_artifact_cache_key =
+                    [this](const auto& function) { return source_artifact_cache_key(function); },
+                .find_identifier = [](std::string_view text, std::string_view identifier,
+                                      std::size_t start) { return find_identifier(text, identifier, start); }});
+    }
+    /// Converts a canonical type kind to the frontend wire spelling.
+    /// @param kind Data-type category to serialize for the RPC response.
+    [[nodiscard]] static std::string type_wire_kind(core::DataTypeKind kind) {
+        return TypeRendering::wire_kind(kind);
+    }
+
+    /// Finds one complete identifier token without matching a substring inside another identifier.
+    /// @param line Source line or log line to process.
+    /// @param token Cancellation token or authentication token associated with the operation.
+    /// @param start The start input used to identify or retrieve the requested value.
+    [[nodiscard]] static std::optional<std::size_t> find_identifier(std::string_view line, std::string_view token,
+                                                                    std::size_t start = 0) {
+        return TypeRendering::find_identifier(line, token, start);
+    }
+
+    /// Resolves a stable data-type ID to the unparenthesized spelling emitted in generated source.
+    /// @param id Stable identity of the item to look up or change.
+    [[nodiscard]] std::string source_type_spelling_for_id(std::string_view id) const {
+        const auto resolver = [this](std::string_view type_id) -> std::optional<core::DataTypeDescriptor> {
+            return context_.project_state.facade ? context_.project_state.facade->query()->data_type(type_id) : std::nullopt;
+        };
+        return TypeRendering::source_spelling(id, resolver);
+    }
+
+    /// Produces a valid C++ declarator for arrays and pointers while preserving the caller's stable source name.
+    /// @param id Stable ID of the data type being declared.
+    /// @param declarator Name or abstract declarator to place in the generated declaration.
+    /// @return A C++ declaration such as `uint32_t values[4]` or `uint32_t (*pointer)[4]`.
+    [[nodiscard]] std::string source_type_declaration_for_id(std::string_view id, std::string declarator) const {
+        const auto resolver = [this](std::string_view type_id) -> std::optional<core::DataTypeDescriptor> {
+            return context_.project_state.facade ? context_.project_state.facade->query()->data_type(type_id) : std::nullopt;
+        };
+        return TypeRendering::source_declaration(id, std::move(declarator), resolver);
+    }
+
+    /// Resolves a stable data-type ID to the complete C++ spelling used by DTOs.
+    /// @param id Stable identity of the item to look up or change.
+    [[nodiscard]] std::string type_name_for_id(std::string_view id) const {
+        const auto resolver = [this](std::string_view type_id) -> std::optional<core::DataTypeDescriptor> {
+            return context_.project_state.facade ? context_.project_state.facade->query()->data_type(type_id) : std::nullopt;
+        };
+        return TypeRendering::display_name(id, resolver);
+    }
+
+    /// Converts a canonical generated-file binding to its complete wire DTO.
+    /// Builds the type service with the current project and narrow rendering/source-tree callbacks.
+    [[nodiscard]] TypeRpcService type_rpc_service() {
+        return TypeRpcService{TypeRpcContext{
+            context_.project_state.facade, context_.project_state.descriptor.rootPath, context_.listing_state.marker_sequence,
+            [this](std::string_view id) { return type_name_for_id(id); },
+            [this](std::string_view id) { return invoke_entity_last_modified(id); }, [this] { return source_tree(); },
+            [this](std::string_view id) { context_.invalidate_function_source_artifacts_for_type(id); }}};
+    }
+
+    /// Shapes source-mutation responses through the type service's shared impact and DTO mapping.
+    /// @param entity_id Stable identity of the project entity to inspect or update.
+    /// @param revision Project revision associated with the requested operation.
+    /// @param affected_type_id Stable identity of the data type affected by the mutation.
+    [[nodiscard]] JsonValue type_mutation_result(std::string entity_id, std::uint64_t revision,
+                                                 std::string affected_type_id = {}) {
+        return type_rpc_service().type_mutation_result(std::move(entity_id), revision, std::move(affected_type_id));
+    }
+
+    /// Validates an image ID parameter against the loaded image.
+    /// @param params JSON-RPC parameter object supplied by the caller.
+    void validate_image(const JsonValue& params) const {
+        if (required_string(params, "imageId") != context_.query_state.image_id)
+            throw RpcError{-32602, "Unknown image ID"};
+    }
+
+    /// Returns a monotonic generated-source version that advances for canonical project revisions and process-local
+    /// source overlays. Adding the local counter ensures an overlay still invalidates the manifest when the project
+    /// already has a numerically larger persisted revision.
+    [[nodiscard]] std::uint64_t source_version() const {
+        const auto canonical =
+            context_.project_state.facade ? context_.project_state.facade->query()->current_revision().value : std::uint64_t{};
+        const auto maximum = std::numeric_limits<std::uint64_t>::max();
+        if (context_.source_state.source_revision > maximum - canonical)
+            return maximum;
+        return canonical + context_.source_state.source_revision;
+    }
+
+};
+
+} // namespace recode::runtime::rpc::service

@@ -7,6 +7,8 @@ set(RECODE_RUNTIME_RPC_MODULES
     protocol/methods.cppm
     protocol/parameters.cppm
     service/analysis.cppm
+    service/backend_state.cppm
+    service/backend_source_rpc.cppm
     service/events.cppm
     service/functions.cppm
     service/listing_row.cppm
@@ -14,6 +16,9 @@ set(RECODE_RUNTIME_RPC_MODULES
     service/project.cppm
     service/runtime_patch.cppm
     service/search.cppm
+    service/snapshot_targets.cppm
+    service/trace_recording_rpc.cppm
+    service/trace_test_snapshot_rpc.cppm
     service/types.cppm
     service/source/artifact_change_set.cppm
     service/source/function_artifact_builder.cppm
