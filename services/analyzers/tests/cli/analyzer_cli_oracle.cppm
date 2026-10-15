@@ -29,49 +29,42 @@ public:
 
     /// Checks one committed function event against the indexed oracle state.
     /// @param context Read-only analysis context after the event's mutation committed.
-    /// @param event Event emitted by the context mutation boundary.
+    /// @param mutation One committed function mutation delivered before manager scheduling.
     /// @return True while the distinct mismatch count remains within its configured limit.
     /// @remarks Unexpected entries fail immediately. Body-range disagreements remain live candidates because later
     /// analyzers can shrink or rebuild bodies; only candidates that survive final reconciliation count as errors.
-    [[nodiscard]] bool observe(const AnalysisContext& context, const AnalysisEvent& event) {
-        if (event.removed) {
+    [[nodiscard]] bool observe(const AnalysisContext& context, const AnalysisMutation& mutation) {
+        if (mutation.removed) {
             // A removed function is no longer a live body mismatch and must not remain in the pending dashboard count.
-            for (const Address address : event.addresses) {
-                pending_body_mismatches_.erase(address);
-                remove_progress_state(address);
-            }
+            pending_body_mismatches_.erase(mutation.address);
+            remove_progress_state(mutation.address);
             return within_limit();
         }
-        if (event.kind != EventKind::function_added && event.kind != EventKind::function_changed) {
+        if (mutation.kind != EventKind::function_added && mutation.kind != EventKind::function_changed) {
             return within_limit();
         }
-        for (const Address address : event.addresses) {
-            const auto* function = context.function_at(address);
-            if (function == nullptr) {
-                continue;
-            }
-            const auto expected = functions_by_entry_.find(address);
-            if (expected == functions_by_entry_.end()) {
-                record_mismatch("unexpected_entry:" + address_text(address),
-                                "Unexpected function entry " + address_text(address) + " was discovered.");
-                if (!within_limit()) {
-                    return false;
-                }
-                continue;
-            }
-            // Exact, growing, or cross-owned ranges remain provisional until later analyzers finish their edits.
-            const FunctionProgressState progress_state =
-                classify_body_progress(function->body_ranges, expected->second);
-            if (progress_state == FunctionProgressState::body_mismatch) {
-                // Function mutations are not final: carving and later body rebuilds can repair a temporary overrun.
-                pending_body_mismatches_[address] =
-                    "Function " + address_text(address) + " currently claims body ranges " +
-                    ranges_text(function->body_ranges) + "; oracle expects " + ranges_text(expected->second) + ".";
-            } else {
-                pending_body_mismatches_.erase(address);
-            }
-            set_progress_state(address, progress_state);
+        const Address address = mutation.address;
+        const auto* function = context.function_at(address);
+        if (function == nullptr) {
+            return within_limit();
         }
+        const auto expected = functions_by_entry_.find(address);
+        if (expected == functions_by_entry_.end()) {
+            record_mismatch("unexpected_entry:" + address_text(address),
+                            "Unexpected function entry " + address_text(address) + " was discovered.");
+            return within_limit();
+        }
+        // Exact, growing, or cross-owned ranges remain provisional until later analyzers finish their edits.
+        const FunctionProgressState progress_state = classify_body_progress(function->body_ranges, expected->second);
+        if (progress_state == FunctionProgressState::body_mismatch) {
+            // Function mutations are not final: carving and later body rebuilds can repair a temporary overrun.
+            pending_body_mismatches_[address] =
+                "Function " + address_text(address) + " currently claims body ranges " +
+                ranges_text(function->body_ranges) + "; oracle expects " + ranges_text(expected->second) + ".";
+        } else {
+            pending_body_mismatches_.erase(address);
+        }
+        set_progress_state(address, progress_state);
         return within_limit();
     }
 

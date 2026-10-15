@@ -54,6 +54,7 @@ void ScalarOperandReferencesAnalyzer::analyze(AnalysisContext& context, std::spa
     std::size_t instruction_offcuts{};
     std::size_t function_offcuts{};
     std::size_t duplicate_references{};
+    std::size_t duplicate_reference_probes{};
     std::size_t references_attempted{};
     std::size_t references_added{};
     bool cancelled = false;
@@ -76,49 +77,64 @@ void ScalarOperandReferencesAnalyzer::analyze(AnalysisContext& context, std::spa
         maximum_instruction_end = maximum_instruction_end ? std::max(*maximum_instruction_end, end) : end;
         instruction_offcut_index.emplace_back(start, *maximum_instruction_end);
     }
+    // Relocation queries cover only a few bytes of one operand, so sort targets once and probe that narrow range
+    // instead of rescanning every PE relocation entry for each scalar operand.
+    std::size_t relocation_target_count{};
+    for (const auto& block : context.image().relocations()) {
+        relocation_target_count += block.entries.size();
+    }
+    std::vector<std::pair<Address, std::uint32_t>> relocation_targets;
+    relocation_targets.reserve(relocation_target_count);
+    for (const auto& block : context.image().relocations()) {
+        for (const auto& relocation : block.entries) {
+            relocation_targets.emplace_back(relocation.target_va, relocation.type);
+        }
+    }
+    std::ranges::sort(relocation_targets, [](const auto& left, const auto& right) {
+        return left.first < right.first;
+    });
     const auto relocation_matches_scalar = [&](Address address, std::size_t length, std::uint64_t scalar) {
         ++relocation_checks;
-        return std::any_of(context.image().relocations().begin(), context.image().relocations().end(),
-                           [&](const pe::RelocationBlock& block) {
-                               return std::any_of(
-                                   block.entries.begin(), block.entries.end(),
-                                   [&](const pe::RelocationEntry& relocation) {
-                                       if (relocation.target_va < address || relocation.target_va - address >= length) {
-                                           return false;
-                                       }
-                                       std::size_t width = context.image().optional_header().pe32_plus ? 8U : 4U;
-                                       switch (relocation.type) {
-                                           case 1: // IMAGE_REL_BASED_HIGH
-                                           case 2: // IMAGE_REL_BASED_LOW
-                                               width = 2U;
-                                               break;
-                                           case 3: // IMAGE_REL_BASED_HIGHLOW
-                                               width = 4U;
-                                               break;
-                                           case 10: // IMAGE_REL_BASED_DIR64
-                                               width = 8U;
-                                               break;
-                                           default:
-                                               break;
-                                       }
-                                       const auto bytes = context.image().read_memory(relocation.target_va, width);
-                                       if (!bytes || bytes->size() != width) {
-                                           return false;
-                                       }
-                                       std::uint64_t encoded = 0;
-                                       for (std::size_t index = 0; index < width; ++index) {
-                                           encoded |= static_cast<std::uint64_t>((*bytes)[index]) << (index * 8U);
-                                       }
-                                       auto expected = scalar;
-                                       if (width < sizeof(std::uint64_t)) {
-                                           encoded &= (std::uint64_t{1} << (width * 8U)) - 1U;
-                                           expected &= (std::uint64_t{1} << (width * 8U)) - 1U;
-                                       }
-                                       const bool matches = encoded == expected;
-                                       relocation_matches += matches ? 1U : 0U;
-                                       return matches;
-                                   });
-                           });
+        const auto first = std::lower_bound(
+            relocation_targets.begin(), relocation_targets.end(), address,
+            [](const auto& relocation, Address query) { return relocation.first < query; });
+        for (auto relocation = first;
+             relocation != relocation_targets.end() && relocation->first - address < length; ++relocation) {
+            std::size_t width = context.image().optional_header().pe32_plus ? 8U : 4U;
+            switch (relocation->second) {
+                case 1: // IMAGE_REL_BASED_HIGH
+                case 2: // IMAGE_REL_BASED_LOW
+                    width = 2U;
+                    break;
+                case 3: // IMAGE_REL_BASED_HIGHLOW
+                    width = 4U;
+                    break;
+                case 10: // IMAGE_REL_BASED_DIR64
+                    width = 8U;
+                    break;
+                default:
+                    break;
+            }
+            const auto bytes = context.image().read_memory(relocation->first, width);
+            if (!bytes || bytes->size() != width) {
+                continue;
+            }
+            std::uint64_t encoded = 0;
+            for (std::size_t index = 0; index < width; ++index) {
+                encoded |= static_cast<std::uint64_t>((*bytes)[index]) << (index * 8U);
+            }
+            auto expected = scalar;
+            if (width < sizeof(std::uint64_t)) {
+                encoded &= (std::uint64_t{1} << (width * 8U)) - 1U;
+                expected &= (std::uint64_t{1} << (width * 8U)) - 1U;
+            }
+            const bool matches = encoded == expected;
+            relocation_matches += matches ? 1U : 0U;
+            if (matches) {
+                return true;
+            }
+        }
+        return false;
     };
     /// Checks whether an address lies strictly inside any instruction that starts before it.
     /// @param target Mapped operand value being considered as a scalar reference destination.
@@ -141,7 +157,20 @@ void ScalarOperandReferencesAnalyzer::analyze(AnalysisContext& context, std::spa
             0xffffU, 0xff00U, 0xffffffU, 0xff0000U, 0xff00ffU, 0xffffffffU, 0xffffff00U, 0xffff0000U, 0xff000000U};
         return std::ranges::find(sentinels, value) != sentinels.end();
     };
+    std::size_t instruction_progress_index{};
     for (const auto& [address, record] : context.instructions()) {
+        if ((instruction_progress_index % 4096U) == 0U) {
+            context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
+                .analyzer = "Scalar Operand References",
+                .phase = "checking decoded scalar operands",
+                .completed = instruction_progress_index,
+                .total = context.instructions().size(),
+                .instructions_examined = instruction_progress_index,
+                .references_examined = duplicate_reference_probes,
+                .functions_examined = context.functions().size(),
+            });
+        }
+        ++instruction_progress_index;
         if (cancellation.is_cancelled()) {
             cancelled = true;
             break;
@@ -186,18 +215,25 @@ void ScalarOperandReferencesAnalyzer::analyze(AnalysisContext& context, std::spa
                 ++function_offcuts;
                 continue;
             }
-            const auto duplicate =
-                std::find_if(context.references().begin(), context.references().end(), [&](const Reference& reference) {
+            const auto duplicate = std::find_if(
+                record.reference_indices.begin(), record.reference_indices.end(),
+                [&](std::size_t reference_index) {
+                    ++duplicate_reference_probes;
+                    if (reference_index >= context.references().size()) {
+                        return false;
+                    }
+                    const auto& reference = context.references()[reference_index];
                     const bool flow_reference = reference.kind == ReferenceKind::conditional_jump ||
                                                 reference.kind == ReferenceKind::unconditional_jump ||
                                                 reference.kind == ReferenceKind::computed_jump ||
                                                 reference.kind == ReferenceKind::conditional_call ||
                                                 reference.kind == ReferenceKind::unconditional_call ||
                                                 reference.kind == ReferenceKind::computed_call;
-                    return reference.source == address && (reference.operand_index == operand_index ||
-                                                           (flow_reference && reference.target == *target));
+                    return reference.source == address &&
+                           (reference.operand_index == operand_index ||
+                            (flow_reference && reference.target == *target));
                 });
-            if (duplicate == context.references().end()) {
+            if (duplicate == record.reference_indices.end()) {
                 ++references_attempted;
                 references_added += context.add_reference(Reference{
                                         address, *target, ReferenceKind::scalar, operand_index, std::nullopt,
@@ -223,6 +259,8 @@ void ScalarOperandReferencesAnalyzer::analyze(AnalysisContext& context, std::spa
     span.attribute("recode.analyzer.instruction_offcuts", static_cast<std::int64_t>(instruction_offcuts));
     span.attribute("recode.analyzer.function_offcuts", static_cast<std::int64_t>(function_offcuts));
     span.attribute("recode.analyzer.duplicate_references", static_cast<std::int64_t>(duplicate_references));
+    span.attribute("recode.analyzer.duplicate_reference_probes",
+                   static_cast<std::int64_t>(duplicate_reference_probes));
     span.attribute("recode.analyzer.references_attempted", static_cast<std::int64_t>(references_attempted));
     span.attribute("recode.analyzer.references_added", static_cast<std::int64_t>(references_added));
     span.attribute("recode.analyzer.cancelled", cancelled);

@@ -107,6 +107,20 @@ public:
     [[nodiscard]] static std::expected<HashQuad, Error>
     hash_sleigh(std::span<const sleigh_runtime::Instruction> instructions, std::span<const Relocation> relocations = {},
                 std::int8_t short_limit = 4) {
+        const RelocationIndex relocation_index{relocations};
+        return hash_sleigh_indexed(instructions, relocation_index, short_limit);
+    }
+
+    /// Adapts Sleigh metadata while reusing a caller-owned relocation index across many function hashes.
+    /// @param instructions Decoded function instructions in body order.
+    /// @param relocation_index Immutable index of host relocation ranges, normally shared for the analysis pass.
+    /// @param short_limit Minimum effective instruction count accepted by the FunctionID hasher.
+    /// @return FunctionID hash or a structured validation error.
+    /// @remarks The span overload remains source-compatible and builds a temporary index; large callers should build
+    /// one `RelocationIndex` and reuse this overload to avoid rescanning or resorting the image relocation table.
+    [[nodiscard]] static std::expected<HashQuad, Error>
+    hash_sleigh_indexed(std::span<const sleigh_runtime::Instruction> instructions,
+                        const RelocationIndex& relocation_index, std::int8_t short_limit = 4) {
         try {
             std::vector<Instruction> converted;
             converted.reserve(instructions.size());
@@ -137,15 +151,9 @@ public:
                         const auto relocated = [&]() {
                             if (mask_begin == decoded_operand.value_mask.size())
                                 return decoded_object.relocated;
-                            for (const auto& relocation : relocations) {
-                                const auto operand_begin = decoded.address + mask_begin;
-                                const auto operand_end = decoded.address + mask_end;
-                                const auto relocation_end = relocation.address + relocation.size;
-                                if (relocation.size != 0 && relocation.address < operand_end &&
-                                    operand_begin < relocation_end)
-                                    return true;
-                            }
-                            return decoded_object.relocated;
+                            const auto operand_begin = decoded.address + mask_begin;
+                            const auto operand_end = decoded.address + mask_end;
+                            return decoded_object.relocated || relocation_index.overlaps(operand_begin, operand_end);
                         }();
                         objects.push_back(OperandObject{
                             decoded_object.kind == sleigh_runtime::Operand::HashObject::Kind::scalar

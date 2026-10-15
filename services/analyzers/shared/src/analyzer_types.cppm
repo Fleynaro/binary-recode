@@ -56,12 +56,32 @@ enum class EventKind : std::uint8_t {
     constant_added,
 };
 
-/// Carries a coalesced program event and the affected addresses.
-struct AnalysisEvent {
+/// Carries one committed mutation to synchronous observers without allocating an address vector.
+struct AnalysisMutation {
+    /// Stable mutation family that changed in the context.
     EventKind kind{};
-    std::vector<Address> addresses;
+    /// Address associated with this one mutation.
+    Address address{};
+    /// Monotonic sequence assigned when this mutation commits.
     std::uint64_t sequence{};
+    /// True when the mutation removes state instead of adding or updating it.
     bool removed{};
+};
+
+/// Carries a coalesced program event and the affected addresses for manager scheduling.
+struct AnalysisEvent {
+    /// Stable mutation family consumed by analyzer subscriptions.
+    EventKind kind{};
+    /// Affected addresses kept in first-seen order for this event family.
+    std::vector<Address> addresses;
+    /// Sequence of the first source mutation represented by this batch.
+    std::uint64_t sequence{};
+    /// True when the source mutation removes state instead of adding or updating it.
+    bool removed{};
+    /// Number of original context mutations represented by this batch, including duplicate addresses.
+    std::uint64_t source_event_count{1U};
+    /// Sequence of the last represented mutation; zero means a coalesced batch's end is unknown.
+    std::uint64_t last_sequence{};
 };
 
 /// Describes the observable kind of a reference in the native listing model.
@@ -147,8 +167,19 @@ struct Reference {
 
 /// Owns one decoded instruction and the references originating from it.
 struct InstructionRecord {
+    /// Decoded instruction whose immutable flow metadata produced the outgoing references below.
     sleigh_runtime::Instruction instruction;
+    /// Indices into the context reference vector for relations emitted by this instruction.
     std::vector<std::size_t> reference_indices;
+    /// Protects completed flow expansion from being repeated for every overlapping seed address.
+    bool flow_expanded{};
+    /// Avoids allocating a per-address tree node every time a flow traversal visits this instruction.
+    std::uint64_t last_flow_visit_generation{};
+    /// Marks membership in the current function-body walk without constructing a temporary hash set per candidate.
+    std::uint64_t last_function_body_visit_generation{};
+    /// Records positive membership in AnalysisContext's append-only Shared Return instruction-iterator cache.
+    /// This avoids repeating a hash-table insertion attempt for the same instruction in overlapping candidate walks.
+    bool shared_return_instruction_iterator_cached{};
 };
 
 /// Represents one non-overlapping CFG block view of a function body.
@@ -600,6 +631,69 @@ struct AnalysisResult {
     std::vector<std::string> errors;
     std::vector<std::string> executed_analyzers;
 };
+
+/// Reports bounded work from one in-progress flow traversal without retaining decoded artifacts.
+struct DisassemblyFlowProgress {
+    /// Number of worklist addresses examined in the current seed traversal.
+    std::uint64_t addresses_examined{};
+    /// Number of new instructions decoded by this seed traversal.
+    std::uint64_t instructions_decoded{};
+    /// Number of pending addresses left on the flow worklist at this update.
+    std::size_t pending_addresses{};
+    /// True when this update is the final checkpoint for the current seed traversal.
+    bool finished{};
+    /// True when cooperative cancellation stopped this seed traversal.
+    bool cancelled{};
+};
+
+/// Receives periodic per-seed traversal checkpoints on the analysis thread.
+using DisassemblyFlowProgressHandler = std::function<void(const DisassemblyFlowProgress&)>;
+
+/// Summarizes the active seed batch for user-facing progress and benchmark reports.
+struct DisassemblyProgressSnapshot {
+    /// Number of seeds whose flow traversal has returned, including the active seed when its callback finished.
+    std::size_t seeds_completed{};
+    /// Number of unique sorted seeds received by the entry-point analyzer.
+    std::size_t seed_count{};
+    /// Number of seeds skipped because an earlier completed traversal already expanded them.
+    std::size_t reused_seed_flows{};
+    /// Number of seeds that decoded at least one new instruction in this analyzer invocation.
+    std::size_t seeds_with_new_instructions{};
+    /// Address currently being traversed or the most recently completed seed.
+    Address current_seed{};
+    /// Cumulative worklist addresses examined across all seed traversals in this analyzer invocation.
+    std::uint64_t addresses_examined{};
+    /// Worklist addresses examined for the current seed only.
+    std::uint64_t current_seed_addresses_examined{};
+    /// New instructions decoded while traversing the current seed.
+    std::uint64_t current_seed_instructions_decoded{};
+    /// Pending worklist addresses for the current seed.
+    std::size_t pending_addresses{};
+};
+
+/// Receives best-effort aggregate disassembly progress from the active analyzer.
+using DisassemblyProgressHandler = std::function<void(const DisassemblyProgressSnapshot&)>;
+
+/// Summarizes bounded work inside a long-running analyzer callback without exposing artifact payloads.
+struct AnalyzerWorkProgressSnapshot {
+    /// Stable analyzer name owning the current work interval.
+    std::string analyzer;
+    /// Short phase such as reference indexing, evidence scanning, or fixed-point propagation.
+    std::string phase;
+    /// Number of items processed in the current phase.
+    std::uint64_t completed{};
+    /// Total items expected in the current phase, or zero when the amount is not known in advance.
+    std::uint64_t total{};
+    /// Number of instruction records inspected by this invocation so far.
+    std::uint64_t instructions_examined{};
+    /// Number of reference records inspected by this invocation so far.
+    std::uint64_t references_examined{};
+    /// Number of function records inspected by this invocation so far.
+    std::uint64_t functions_examined{};
+};
+
+/// Receives best-effort, bounded analyzer-internal work checkpoints on the analysis thread.
+using AnalyzerWorkProgressHandler = std::function<void(const AnalyzerWorkProgressSnapshot&)>;
 
 /// Identifies the coarse native lifecycle stage represented by a progress snapshot.
 enum class AnalysisProgressPhase : std::uint8_t {

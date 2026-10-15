@@ -35,6 +35,45 @@ TEST(FunctionIdAnalyzerTest, AppliesRealDatabaseMatch) {
     }));
 }
 
+/// Verifies metadata-only function events reuse a database result without hashing the unchanged body again.
+/// The test first obtains a genuine match, then promotes the function name to user-defined priority and delivers only
+/// that function's change event. Reapplying the cached answer must preserve the trusted alias and report zero decoded
+/// instructions inspected, which proves the event-scoped path avoided both body assembly and FID database queries.
+TEST(FunctionIdAnalyzerTest, ReusesUnchangedBodyForFunctionChangeEvent) {
+    auto context = load_fixture("function_id");
+    context.options().seed_provider_functions = false;
+    context.options().fid_database_paths = {std::filesystem::path(ANALYZER_FIXTURE_DIR) / "function_id" / "tests" /
+                                            "data" / "test_function_id.fidb"};
+    for (const auto& exported : context.image().exported_symbols()) {
+        if (!exported.forwarded && context.image().is_executable(exported.address_va)) {
+            static_cast<void>(context.disassemble_flow(exported.address_va));
+            static_cast<void>(context.create_function(exported.address_va));
+        }
+    }
+    constexpr Address entry = 0x140001000ULL;
+    context.options().function_id_minimum_instructions = 4;
+    CancellationToken cancellation;
+    FunctionIdAnalyzer analyzer;
+    analyzer.analyze(context, {}, cancellation);
+
+    ASSERT_NE(context.function_at(entry), nullptr);
+    ASSERT_EQ(context.function_at(entry)->name, "known_library_function");
+    ASSERT_TRUE(context.set_function_name(entry, "trusted_user_alias", SymbolSource::user_defined));
+    std::vector<AnalyzerWorkProgressSnapshot> progress;
+    context.set_analyzer_work_progress_handler(
+        [&](const AnalyzerWorkProgressSnapshot& snapshot) { progress.push_back(snapshot); });
+    const std::array changed_function{AnalysisEvent{.kind = EventKind::function_changed, .addresses = {entry}}};
+
+    analyzer.analyze(context, changed_function, cancellation);
+
+    ASSERT_NE(context.function_at(entry), nullptr);
+    EXPECT_EQ(context.function_at(entry)->name, "trusted_user_alias");
+    ASSERT_FALSE(progress.empty());
+    EXPECT_EQ(progress.back().instructions_examined, 0U);
+    EXPECT_EQ(progress.back().functions_examined, 1U);
+    EXPECT_EQ(progress.back().phase, "affected function identification complete");
+}
+
 /// Verifies a valid database match cannot replace an imported function name or primary symbol.
 TEST(FunctionIdAnalyzerTest, PreservesImportedFunctionName) {
     auto context = load_fixture("function_id");

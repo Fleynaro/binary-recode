@@ -110,7 +110,12 @@ void SubroutineReferencesAnalyzer::analyze(AnalysisContext& context, std::span<c
             // FunctionAnalyzer repairs importer-created one-instruction
             // placeholders when a real call reference supplies the target.
             const auto target_instruction = context.instructions().find(target);
-            if (existing->body.size() == 1U && target_instruction != context.instructions().end() &&
+            // Benchmark contexts may omit expanded bytes, so the exact one-byte range is an equivalent placeholder
+            // signal when normalized body ranges are available.
+            const bool has_one_byte_body = existing->body.size() == 1U ||
+                                           (existing->body_ranges.size() == 1U &&
+                                            existing->body_ranges.front().start == existing->body_ranges.front().end);
+            if (has_one_byte_body && target_instruction != context.instructions().end() &&
                 (target_instruction->second.instruction.length > 1U ||
                  !target_instruction->second.instruction.flow.terminal)) {
                 // This is FunctionAnalyzer's precise one-address placeholder

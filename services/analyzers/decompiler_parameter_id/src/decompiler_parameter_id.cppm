@@ -150,10 +150,12 @@ private:
     return recode::decompiler::make_x86_64_architecture();
 }
 
-/// Returns the bounded end required by the native flow engine.
+/// Returns the bounded end from provider metadata, compact ranges, or expanded-byte fallback for the native flow engine.
 [[nodiscard]] std::optional<std::uint64_t> end_of(const Function& function) {
     if (function.provider_end)
         return *function.provider_end + 1U;
+    if (!function.body_ranges.empty())
+        return function.body_ranges.back().end + 1U;
     return function.body.empty() ? std::nullopt : std::optional{*function.body.rbegin() + 1U};
 }
 

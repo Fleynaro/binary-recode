@@ -12,6 +12,8 @@
 
 - Analyzer name, default enablement, priority `905`, minimum length floor `4`, default minimum length `5`, null termination, ASCII character set, start/end alignment validation, initialized-memory scanning, instruction conflict rejection, existing-data rejection when configured, and string data size including the terminator are preserved.
 - String creation uses `AnalysisContext::add_string`, which performs the existing non-overlap and data-event state transition.
+- Instruction conflict checks use the shared `AnalysisContext::instruction_range_overlaps` contract. Its ordered-neighbor fast path preserves normal listing behavior, while permissively overlapping instruction records use exact page-clipped intervals. This replaces the former full-instruction-map scan per string candidate without changing the inclusive byte-overlap decision.
+- The native analyzer reports bounded initialized-byte scan progress through the existing work-progress callback so a long whole-memory pass can be observed and cancelled cooperatively; progress reporting does not affect recognition or listing mutations.
 
 ## Explicit Limitation
 

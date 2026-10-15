@@ -9,6 +9,7 @@ export module non_returning_functions_tests;
 
 import analyzer_disassemble_entry_points;
 import analyzer_call_fixup_installer;
+import analyzer_cancellation_token;
 import analyzer_non_returning_functions;
 import analyzer_subroutine_references;
 import analyzer_test_support;
@@ -99,6 +100,142 @@ TEST(AnalyzerPipelineTest, DiscoversNoReturnFromCallEvidence) {
     EXPECT_TRUE(std::all_of(context.references().begin(), context.references().end(), [](const Reference& reference) {
         return reference.target != 0x140001000 || reference.flow_override == FlowOverride::call_return;
     }));
+}
+
+/// Verifies exact body-range probes reject unrelated functions that merely share the queried address page.
+TEST(AnalyzerPipelineTest, BodyLookupDoesNotTreatSamePageMembershipAsOwnership) {
+    auto context = load_fixture("non_returning_functions_discovered");
+    constexpr Address target = 0x140010000;
+    constexpr Address unrelated_entry = 0x1400102c0;
+    constexpr Address call = 0x140010300;
+    constexpr Address fallthrough = call + 5U;
+
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(target, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+    ASSERT_TRUE(context.create_function(target, "same_page_lookup_target"));
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(unrelated_entry, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+    ASSERT_TRUE(context.create_function(unrelated_entry, "unrelated_same_page_function"));
+    auto call_instruction = synthetic_instruction(call, sleigh_runtime::FlowKind::call, target, true, false);
+    call_instruction.length = 5U;
+    ASSERT_TRUE(context.define_instruction(std::move(call_instruction)));
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(fallthrough, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+    ASSERT_TRUE(context.create_function(call, "same_page_lookup_caller"));
+    ASSERT_TRUE(context.add_reference(Reference{call, target, ReferenceKind::unconditional_call, std::nullopt,
+                                                fallthrough, FlowOverride::none, false}));
+
+    // The context intentionally exposes functions as immutable; this test-only state narrows their exact ranges to
+    // prove page membership is only a broad phase and cannot create a false function boundary.
+    auto* unrelated = const_cast<Function*>(context.function_at(unrelated_entry));
+    auto* caller = const_cast<Function*>(context.function_at(call));
+    ASSERT_NE(unrelated, nullptr);
+    ASSERT_NE(caller, nullptr);
+    unrelated->body_ranges = {AddressRange{unrelated_entry, unrelated_entry}};
+    caller->body_ranges = {AddressRange{call, call}};
+
+    context.options().known_non_returning_functions = false;
+    context.options().discovered_non_returning_functions = true;
+    context.options().non_return_threshold = 1U;
+    NonReturningFunctionsAnalyzer analyzer;
+    CancellationToken cancellation;
+    analyzer.analyze(context, {}, cancellation);
+
+    // The fall-through is decoded and executable but belongs to no function range, so the returning callee stays clear.
+    ASSERT_NE(context.function_at(target), nullptr);
+    EXPECT_FALSE(context.function_at(target)->no_return);
+    EXPECT_EQ(context.references().back().flow_override, FlowOverride::none);
+}
+
+/// Verifies overlapping body ranges keep the lowest-entry function as the owner of a shared address.
+TEST(AnalyzerPipelineTest, BodyLookupKeepsLowestEntryOwnerForOverlappingRanges) {
+    auto context = load_fixture("non_returning_functions_discovered");
+    constexpr Address target = 0x140010000;
+    constexpr Address lower_owner_entry = 0x1400102c0;
+    constexpr Address call = 0x140010300;
+    constexpr Address fallthrough = call + 5U;
+
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(target, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+    ASSERT_TRUE(context.create_function(target, "overlap_lookup_target"));
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(lower_owner_entry, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+    ASSERT_TRUE(context.create_function(lower_owner_entry, "lower_overlap_owner"));
+    auto call_instruction = synthetic_instruction(call, sleigh_runtime::FlowKind::call, target, true, false);
+    call_instruction.length = 5U;
+    ASSERT_TRUE(context.define_instruction(std::move(call_instruction)));
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(fallthrough, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+    ASSERT_TRUE(context.create_function(call, "overlap_lookup_caller"));
+    ASSERT_TRUE(context.add_reference(Reference{call, target, ReferenceKind::unconditional_call, std::nullopt,
+                                                fallthrough, FlowOverride::none, false}));
+
+    // This synthetic overlap is not emitted by the selected-map builder, but it protects the lookup's documented
+    // lowest-entry rule for contexts that temporarily retain shared function bodies.
+    auto* lower_owner = const_cast<Function*>(context.function_at(lower_owner_entry));
+    auto* caller = const_cast<Function*>(context.function_at(call));
+    ASSERT_NE(lower_owner, nullptr);
+    ASSERT_NE(caller, nullptr);
+    lower_owner->body_ranges = {AddressRange{fallthrough, fallthrough}};
+    caller->body_ranges = {AddressRange{call, fallthrough}};
+
+    context.options().known_non_returning_functions = false;
+    context.options().discovered_non_returning_functions = true;
+    context.options().non_return_threshold = 1U;
+    NonReturningFunctionsAnalyzer analyzer;
+    CancellationToken cancellation;
+    analyzer.analyze(context, {}, cancellation);
+
+    // The lower-entry owner wins at the shared fall-through byte, which is a real boundary for this caller.
+    ASSERT_NE(context.function_at(target), nullptr);
+    EXPECT_TRUE(context.function_at(target)->no_return);
+    EXPECT_EQ(context.references().back().flow_override, FlowOverride::call_return);
+}
+
+/// Verifies consumed feedback and operand-only edges do not repeat a global scan, while a new call edge does.
+TEST(AnalyzerPipelineTest, ReusesCompletedNoReturnScanUntilContextChanges) {
+    auto context = load_fixture("non_returning_functions_discovered");
+    context.options().known_non_returning_functions = false;
+    context.options().discovered_non_returning_functions = true;
+    context.options().non_return_threshold = std::numeric_limits<std::uint32_t>::max();
+    ASSERT_TRUE(context.add_reference(Reference{0x140020000, 0x140020010, ReferenceKind::unconditional_call,
+                                                std::nullopt, 0x140020005, FlowOverride::none, false}));
+
+    std::size_t reference_index_checkpoints{};
+    context.set_analyzer_work_progress_handler([&](const AnalyzerWorkProgressSnapshot& progress) {
+        if (progress.analyzer == "Non-Returning Functions - Discovered" &&
+            progress.phase == "scanning accumulated no-return evidence") {
+            ++reference_index_checkpoints;
+        }
+    });
+    NonReturningFunctionsAnalyzer analyzer;
+    CancellationToken cancellation;
+    analyzer.analyze(context, {}, cancellation);
+    const auto first_scan_checkpoints = reference_index_checkpoints;
+    ASSERT_GT(first_scan_checkpoints, 0U);
+
+    // The first pass can emit flow/function notifications that requeue itself even though it already consumed them.
+    const std::array same_state_events{AnalysisEvent{EventKind::flow_changed, {0x140020010},
+                                                    context.latest_mutation_sequence(), false}};
+    analyzer.analyze(context, same_state_events, cancellation);
+    EXPECT_EQ(reference_index_checkpoints, first_scan_checkpoints);
+
+    // Scalar operand facts advance the mutation sequence but cannot alter call evidence or CFG successor traversal.
+    constexpr Address scalar_source = 0x140020020;
+    ASSERT_TRUE(context.add_reference(Reference{scalar_source, 0x140020040, ReferenceKind::scalar, std::nullopt,
+                                                std::nullopt, FlowOverride::none, true}));
+    const std::array irrelevant_reference_events{AnalysisEvent{EventKind::reference_added, {scalar_source},
+                                                               context.latest_mutation_sequence(), false}};
+    analyzer.analyze(context, irrelevant_reference_events, cancellation);
+    EXPECT_EQ(reference_index_checkpoints, first_scan_checkpoints);
+
+    // A new call edge affects the evidence graph and must rebuild the analyzer's current call references.
+    ASSERT_TRUE(context.add_reference(Reference{0x140020020, 0x140020030, ReferenceKind::unconditional_call,
+                                                std::nullopt, 0x140020025, FlowOverride::none, false}));
+    const std::array changed_state_events{AnalysisEvent{EventKind::reference_added, {0x140020020},
+                                                        context.latest_mutation_sequence(), false}};
+    analyzer.analyze(context, changed_state_events, cancellation);
+    EXPECT_GT(reference_index_checkpoints, first_scan_checkpoints);
 }
 
 /// Prevents a temporary decode gap in executable memory from being treated as proof that a call never returns.
@@ -337,6 +474,13 @@ TEST(AnalyzerPipelineTest, RetractsNoReturnWhenLaterTerminalCallsInvalidateEvide
     context.options().known_non_returning_functions = false;
     context.options().discovered_non_returning_functions = true;
     context.options().non_return_threshold = 3U;
+    std::size_t reference_index_checkpoints{};
+    context.set_analyzer_work_progress_handler([&](const AnalyzerWorkProgressSnapshot& progress) {
+        if (progress.analyzer == "Non-Returning Functions - Discovered" &&
+            progress.phase == "scanning accumulated no-return evidence") {
+            ++reference_index_checkpoints;
+        }
+    });
     NonReturningFunctionsAnalyzer analyzer;
     CancellationToken cancellation;
     analyzer.analyze(context, {}, cancellation);
@@ -352,6 +496,7 @@ TEST(AnalyzerPipelineTest, RetractsNoReturnWhenLaterTerminalCallsInvalidateEvide
     // updated flow so the unreachable INT3 bytes no longer justify a flag on the three earlier call sites.
     ASSERT_TRUE(context.set_function_no_return(terminal_target, true));
     ASSERT_TRUE(context.set_flow_override(terminal_call, FlowOverride::call_return, terminal_target));
+    const auto scans_before_retraction = reference_index_checkpoints;
     analyzer.analyze(context, {}, cancellation);
 
     EXPECT_FALSE(context.function_at(target)->no_return);
@@ -359,6 +504,53 @@ TEST(AnalyzerPipelineTest, RetractsNoReturnWhenLaterTerminalCallsInvalidateEvide
                   return reference.target == target && reference.flow_override == FlowOverride::none;
               }),
               3);
+
+    // Restoring caller flow can expose one additional evidence pass, so the self-triggered retry must still run.
+    const auto scans_after_retraction = reference_index_checkpoints;
+    EXPECT_GT(scans_after_retraction, scans_before_retraction);
+    const std::array self_feedback_events{AnalysisEvent{EventKind::flow_changed, {terminal_call},
+                                                       context.latest_mutation_sequence(), false}};
+    analyzer.analyze(context, self_feedback_events, cancellation);
+    const auto scans_after_self_feedback_retry = reference_index_checkpoints;
+    EXPECT_GT(scans_after_self_feedback_retry, scans_after_retraction);
+
+    // A retry that still retracts must be checkpointed; the manager should not re-run the same global scan forever.
+    const std::array repeated_self_feedback_events{AnalysisEvent{EventKind::flow_changed, {terminal_call},
+                                                                 context.latest_mutation_sequence(), false}};
+    analyzer.analyze(context, repeated_self_feedback_events, cancellation);
+    EXPECT_EQ(reference_index_checkpoints, scans_after_self_feedback_retry);
+
+    // A delayed flow event can arrive after an independent function change advances the revision, even though that
+    // particular event was already consumed by the guarded analysis.
+    const auto consumed_mutation_sequence = context.latest_mutation_sequence();
+    ASSERT_NE(context.function_at(terminal_target), nullptr);
+    ASSERT_TRUE(context.set_function_no_return(terminal_target, !context.function_at(terminal_target)->no_return));
+    const std::array delayed_consumed_event{AnalysisEvent{EventKind::flow_changed, {terminal_call},
+                                                          consumed_mutation_sequence, false}};
+    analyzer.analyze(context, delayed_consumed_event, cancellation);
+    EXPECT_EQ(reference_index_checkpoints, scans_after_self_feedback_retry);
+
+    // The stored final sequence proves every source in a delayed coalesced batch predates the completed scan.
+    const std::array consumed_coalesced_events{AnalysisEvent{EventKind::flow_changed, {terminal_call},
+                                                             consumed_mutation_sequence, false, 2U,
+                                                             consumed_mutation_sequence}};
+    analyzer.analyze(context, consumed_coalesced_events, cancellation);
+    EXPECT_EQ(reference_index_checkpoints, scans_after_self_feedback_retry);
+
+    // A legacy coalesced batch with no final sequence cannot prove that all of its source mutations were consumed.
+    const std::array ambiguous_coalesced_events{AnalysisEvent{EventKind::flow_changed, {terminal_call},
+                                                               consumed_mutation_sequence, false, 2U}};
+    analyzer.analyze(context, ambiguous_coalesced_events, cancellation);
+    EXPECT_GT(reference_index_checkpoints, scans_after_self_feedback_retry);
+
+    // A new function change after that scan has a newer sequence and must be analyzed instead of being suppressed.
+    const bool fresh_terminal_state = !context.function_at(terminal_target)->no_return;
+    ASSERT_TRUE(context.set_function_no_return(terminal_target, fresh_terminal_state));
+    const std::array fresh_event{AnalysisEvent{EventKind::function_changed, {terminal_target},
+                                               context.latest_mutation_sequence(), false}};
+    const auto scans_before_fresh_event = reference_index_checkpoints;
+    analyzer.analyze(context, fresh_event, cancellation);
+    EXPECT_GT(reference_index_checkpoints, scans_before_fresh_event);
 }
 
 /// Verifies an incoming data reference to post-call code is Java-compatible evidence when the call has no owner.
@@ -508,11 +700,86 @@ TEST(AnalyzerPipelineTest, TargetOnlyNoReturnUsesReachableSimpleBlocks) {
     candidate.simple_blocks.push_back(BasicBlock{unreachable_return, unreachable_return, {unreachable_return}, {}, {}});
 
     // Ghidra's SimpleBlockModel never reaches the disconnected return block, so the known no-return call is enough.
-    EXPECT_TRUE(NonReturningFunctionsAnalyzer::target_only_calls_no_return(context, candidate));
+    CancellationToken cancellation;
+    const std::unordered_set<Address> no_return_external_targets;
+    EXPECT_TRUE(NonReturningFunctionsAnalyzer::target_only_calls_no_return(
+        context, candidate, no_return_external_targets, cancellation));
 
     // Making the same return block reachable changes the result because one real path now returns.
     candidate.simple_blocks.front().successors.push_back(unreachable_return);
-    EXPECT_FALSE(NonReturningFunctionsAnalyzer::target_only_calls_no_return(context, candidate));
+    EXPECT_FALSE(NonReturningFunctionsAnalyzer::target_only_calls_no_return(
+        context, candidate, no_return_external_targets, cancellation));
+}
+
+/// Verifies compact block lookup still resolves a flow target aimed at an instruction inside another simple block.
+TEST(AnalyzerPipelineTest, TargetOnlyNoReturnResolvesInteriorSimpleBlockTargets) {
+    auto context = load_fixture("non_returning_functions_discovered");
+    constexpr Address candidate_entry = 0x140010200;
+    constexpr Address second_block_start = candidate_entry + 0xffU;
+    constexpr Address interior_target = candidate_entry + 0x100U;
+    constexpr Address no_return_target = candidate_entry + 0x200U;
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(candidate_entry, sleigh_runtime::FlowKind::branch, interior_target, false, true)));
+    ASSERT_TRUE(context.define_instruction(synthetic_instruction(
+        second_block_start, sleigh_runtime::FlowKind::none, std::nullopt, true, false)));
+    ASSERT_TRUE(context.define_instruction(synthetic_instruction(
+        interior_target, sleigh_runtime::FlowKind::call, no_return_target, true, false)));
+    ASSERT_TRUE(context.add_reference(Reference{candidate_entry, interior_target, ReferenceKind::unconditional_jump,
+                                                std::nullopt, std::nullopt, FlowOverride::none, false}));
+    ASSERT_TRUE(context.add_reference(Reference{interior_target, no_return_target, ReferenceKind::unconditional_call,
+                                                std::nullopt, interior_target + 1U, FlowOverride::none, false}));
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(no_return_target, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+    ASSERT_TRUE(context.create_function(no_return_target, "known_no_return_target"));
+    ASSERT_TRUE(context.set_function_no_return(no_return_target, true));
+
+    Function candidate;
+    candidate.entry = candidate_entry;
+    candidate.simple_blocks.push_back(BasicBlock{candidate_entry, candidate_entry, {candidate_entry},
+                                                 {interior_target}, {}});
+    candidate.simple_blocks.push_back(BasicBlock{second_block_start, interior_target,
+                                                 {second_block_start, interior_target}, {}, {}});
+
+    // Interior targets are not common after CFG splitting, but the address-to-block contract must remain exact.
+    CancellationToken cancellation;
+    const std::unordered_set<Address> no_return_external_targets;
+    EXPECT_TRUE(NonReturningFunctionsAnalyzer::target_only_calls_no_return(
+        context, candidate, no_return_external_targets, cancellation));
+}
+
+/// Verifies a long reference-index phase observes cancellation and leaves call-flow state unchanged.
+TEST(AnalyzerPipelineTest, DiscoveredNoReturnIndexingStopsWhenProgressObserverCancels) {
+    auto context = load_fixture("non_returning_functions_discovered");
+    auto& options = context.options();
+    options.known_non_returning_functions = false;
+    options.discovered_non_returning_functions = true;
+    // The raw fixture is intentionally pre-analysis, so seed one edge to exercise its first index checkpoint.
+    ASSERT_TRUE(context.add_reference(Reference{0x140020000, 0x140020010, ReferenceKind::unconditional_call,
+                                                std::nullopt, 0x140020005, FlowOverride::none, false}));
+    CancellationToken cancellation;
+    std::size_t progress_callbacks{};
+    context.set_analyzer_work_progress_handler([&](const AnalyzerWorkProgressSnapshot& progress) {
+        if (progress.analyzer == "Non-Returning Functions - Discovered" &&
+            progress.phase == "indexing reference targets") {
+            ++progress_callbacks;
+            cancellation.cancel();
+        }
+    });
+    const auto call_return_overrides_before = std::count_if(
+        context.references().begin(), context.references().end(), [](const Reference& reference) {
+            return reference.flow_override == FlowOverride::call_return;
+        });
+
+    NonReturningFunctionsAnalyzer analyzer;
+    analyzer.analyze(context, {}, cancellation);
+
+    // The observer stops indexing at its first checkpoint, and no partial target inference may repair call flow.
+    EXPECT_TRUE(cancellation.is_cancelled());
+    EXPECT_EQ(progress_callbacks, 1U);
+    EXPECT_EQ(std::count_if(context.references().begin(), context.references().end(), [](const Reference& reference) {
+                  return reference.flow_override == FlowOverride::call_return;
+              }),
+              call_return_overrides_before);
 }
 
 /// Verifies fall-through call-fixup metadata takes precedence over otherwise sufficient no-return evidence.

@@ -1,3 +1,7 @@
+// Module purpose: Collects delayed byte-pattern candidates and applies Function Start actions when their context
+// constraints become true. The phase analyzers own candidate timing, while AnalysisContext owns function creation,
+// instruction flow, candidate properties, and the progress stream observed by the benchmark CLI.
+
 export module analyzer_function_start_search;
 
 import analyzer;
@@ -454,17 +458,17 @@ struct BytePattern {
     return {};
 }
 
-/// Tests one masked byte pattern against mapped PE bytes.
-[[nodiscard]] bool matches_pattern(const pe::LoadedPeImage& image, Address address, const BytePattern& pattern) {
-    if (pattern.bytes.empty()) {
-        return false;
-    }
-    const auto bytes = image.read_memory(address, pattern.bytes.size());
-    if (!bytes) {
+/// Tests one masked byte pattern against a bounded view of mapped bytes.
+/// @param bytes Mapped byte window beginning at the candidate's first byte.
+/// @param pattern Parsed byte values and masks that define one Ghidra pattern.
+/// @return True when the complete pattern fits in the window and every masked bit matches.
+[[nodiscard]] bool matches_pattern(std::span<const std::uint8_t> bytes, const BytePattern& pattern) {
+    if (pattern.bytes.empty() || pattern.bytes.size() > bytes.size()) {
         return false;
     }
     for (std::size_t index = 0; index < pattern.bytes.size(); ++index) {
-        if (((*bytes)[index] & pattern.bytes[index].mask) != (pattern.bytes[index].value & pattern.bytes[index].mask)) {
+        if ((bytes[index] & pattern.bytes[index].mask) !=
+            (pattern.bytes[index].value & pattern.bytes[index].mask)) {
             return false;
         }
     }
@@ -496,47 +500,148 @@ struct BytePattern {
     return decoded->length != 0 && decoded->length <= 15;
 }
 
-/// Collects the selected pre- or ordinary-pattern corpus without reading raw
-/// data as code. The split corresponds to Ghidra's two constraints files.
+/// Collects the selected pre- or ordinary-pattern corpus without reading raw data as code.
+/// The split corresponds to Ghidra's two constraints files; chunk reads amortize PE mapping copies, while first-byte
+/// buckets avoid testing patterns whose first masked byte cannot match the current executable byte.
+/// @param context Analysis state whose PE regions and candidate maps are queried and updated.
+/// @param events Memory events used to skip executable regions untouched by the current analyzer invocation.
+/// @param cancellation Cooperative stop signal checked at chunk and byte-window boundaries.
+/// @param pre_patterns Selects the pre-pattern corpus when true and the ordinary corpus otherwise.
+/// @return No direct value; matching candidates and their action properties are retained in the context.
 void collect_candidates(AnalysisContext& context, std::span<const AnalysisEvent> events,
                         CancellationToken& cancellation, bool pre_patterns) {
     std::set<Address> candidates;
     static_cast<void>(events);
     const auto patterns = load_patterns(resolve_pattern_root(context), pre_patterns);
     if (!patterns.empty()) {
+        std::array<std::vector<std::size_t>, 256> patterns_by_first_byte;
+        std::size_t maximum_pattern_size{};
+        for (std::size_t index = 0; index < patterns.size(); ++index) {
+            const auto& pattern = patterns[index];
+            if (pattern.bytes.empty()) {
+                continue;
+            }
+            maximum_pattern_size = std::max(maximum_pattern_size, pattern.bytes.size());
+            const auto first = pattern.bytes.front();
+            // Expanding a masked byte once keeps wildcard and nibble patterns exact while reducing the hot scan to
+            // patterns that can actually match this position's first byte.
+            for (std::size_t value = 0; value < patterns_by_first_byte.size(); ++value) {
+                if ((static_cast<std::uint8_t>(value) & first.mask) == (first.value & first.mask)) {
+                    patterns_by_first_byte[value].push_back(index);
+                }
+            }
+        }
+        constexpr std::uint64_t scan_chunk_size = 1U << 20U;
+        std::uint64_t total_scan_bytes{};
         for (const auto& region : context.image().memory_regions()) {
             if (!region.executable) {
                 continue;
             }
-            if (!events.empty() && !std::any_of(events.begin(), events.end(), [&](const AnalysisEvent& event) {
-                    return std::any_of(event.addresses.begin(), event.addresses.end(), [&](Address address) {
-                        return address >= region.start && address < region.start + region.size;
-                    });
-                })) {
+            const bool touched = events.empty() ||
+                                 std::any_of(events.begin(), events.end(), [&](const AnalysisEvent& event) {
+                                     return std::any_of(event.addresses.begin(), event.addresses.end(),
+                                                        [&](Address address) {
+                                                            return address >= region.start &&
+                                                                   address - region.start < region.size;
+                                                        });
+                                 });
+            if (touched && region.size <= std::numeric_limits<std::uint64_t>::max() - total_scan_bytes) {
+                total_scan_bytes += region.size;
+            }
+        }
+        std::uint64_t scanned_bytes{};
+        for (const auto& region : context.image().memory_regions()) {
+            if (!region.executable) {
                 continue;
             }
-            for (std::uint64_t offset = 0; offset < region.size; ++offset) {
+            const bool touched = events.empty() ||
+                                 std::any_of(events.begin(), events.end(), [&](const AnalysisEvent& event) {
+                                     return std::any_of(event.addresses.begin(), event.addresses.end(),
+                                                        [&](Address address) {
+                                                            return address >= region.start &&
+                                                                   address - region.start < region.size;
+                                                        });
+                                 });
+            if (!touched) {
+                continue;
+            }
+            for (std::uint64_t offset = 0; offset < region.size;) {
                 if (cancellation.is_cancelled()) {
                     return;
                 }
-                const Address address = region.start + offset;
-                for (std::size_t index = 0; index < patterns.size(); ++index) {
-                    const auto mark = patterns[index].mark_offset;
-                    if (!matches_pattern(context.image(), address, patterns[index])) {
-                        continue;
+                const std::uint64_t scan_size = std::min(scan_chunk_size, region.size - offset);
+                const std::uint64_t available_size = std::min(
+                    region.size - offset,
+                    scan_size + static_cast<std::uint64_t>(maximum_pattern_size == 0U ? 0U
+                                                                                     : maximum_pattern_size - 1U));
+                const Address chunk_start = region.start + offset;
+                const auto chunk = context.image().read_memory(chunk_start, available_size);
+                if (chunk) {
+                    for (std::uint64_t index_in_chunk = 0; index_in_chunk < scan_size; ++index_in_chunk) {
+                        if ((index_in_chunk & 0xffffU) == 0U && cancellation.is_cancelled()) {
+                            return;
+                        }
+                        const auto address = chunk_start + index_in_chunk;
+                        const auto byte_value = (*chunk)[static_cast<std::size_t>(index_in_chunk)];
+                        for (const auto pattern_index : patterns_by_first_byte[byte_value]) {
+                            const auto& pattern = patterns[pattern_index];
+                            const auto remaining = chunk->size() - static_cast<std::size_t>(index_in_chunk);
+                            if (!matches_pattern(
+                                    std::span<const std::uint8_t>{chunk->data() + index_in_chunk, remaining}, pattern)) {
+                                continue;
+                            }
+                            const Address effective = address + pattern.mark_offset;
+                            if (effective < region.start || effective - region.start >= region.size) {
+                                continue;
+                            }
+                            auto properties = pattern.properties;
+                            properties.pattern_mark_offset = pattern.mark_offset;
+                            if (candidates.insert(effective).second) {
+                                static_cast<void>(context.mark_potential_function_start(
+                                    effective, pattern_index, std::move(properties)));
+                                break;
+                            }
+                        }
                     }
-                    const Address effective = address + mark;
-                    if (effective < region.start || effective >= region.start + region.size) {
-                        continue;
-                    }
-                    auto properties = patterns[index].properties;
-                    properties.pattern_mark_offset = mark;
-                    if (candidates.insert(effective).second) {
-                        static_cast<void>(
-                            context.mark_potential_function_start(effective, index, std::move(properties)));
-                        break;
+                } else {
+                    // A malformed or split mapping should preserve the old per-pattern read behavior for this chunk.
+                    for (std::uint64_t index_in_chunk = 0; index_in_chunk < scan_size; ++index_in_chunk) {
+                        if (cancellation.is_cancelled()) {
+                            return;
+                        }
+                        const Address address = chunk_start + index_in_chunk;
+                        for (const auto pattern_index : patterns_by_first_byte[
+                                 context.image().read_byte(address).value_or(std::uint8_t{})]) {
+                            const auto& pattern = patterns[pattern_index];
+                            const auto bytes = context.image().read_memory(address, pattern.bytes.size());
+                            if (!bytes || !matches_pattern(std::span<const std::uint8_t>{*bytes}, pattern)) {
+                                continue;
+                            }
+                            const Address effective = address + pattern.mark_offset;
+                            if (effective < region.start || effective - region.start >= region.size) {
+                                continue;
+                            }
+                            auto properties = pattern.properties;
+                            properties.pattern_mark_offset = pattern.mark_offset;
+                            if (candidates.insert(effective).second) {
+                                static_cast<void>(context.mark_potential_function_start(
+                                    effective, pattern_index, std::move(properties)));
+                                break;
+                            }
+                        }
                     }
                 }
+                offset += scan_size;
+                scanned_bytes += scan_size;
+                context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
+                    .analyzer = pre_patterns ? "Function Start Pre Search" : "Function Start Search",
+                    .phase = "scanning executable bytes for patterns",
+                    .completed = scanned_bytes,
+                    .total = total_scan_bytes,
+                    .instructions_examined = context.instructions().size(),
+                    .references_examined = context.references().size(),
+                    .functions_examined = context.functions().size(),
+                });
             }
         }
     }
@@ -548,7 +653,38 @@ void collect_candidates(AnalysisContext& context, std::span<const AnalysisEvent>
     }
 }
 
-/// Tests whether a candidate's preceding program state satisfies `after`.
+/// Determines whether any retained instruction covers the requested previous byte without a full-map scan.
+/// @param context Analysis state whose decoded instruction starts and encoded lengths establish byte ownership.
+/// @param address Byte whose containing instruction is queried.
+/// @return True when an instruction starts before `address` and its encoded bytes include it.
+[[nodiscard]] bool instruction_contains_byte(const AnalysisContext& context, Address address) {
+    const auto machine = context.image().coff_header().machine;
+    if (machine == pe::Machine::i386 || machine == pe::Machine::amd64) {
+        // No x86 instruction spans more than 15 bytes, so only nearby ordered-map predecessors can own this byte.
+        constexpr Address maximum_instruction_length = 15U;
+        auto candidate = context.instructions().upper_bound(address);
+        while (candidate != context.instructions().begin()) {
+            --candidate;
+            const Address distance = address - candidate->first;
+            if (distance >= maximum_instruction_length) {
+                break;
+            }
+            if (distance < candidate->second.instruction.length) {
+                return true;
+            }
+        }
+        return false;
+    }
+    return std::any_of(context.instructions().begin(), context.instructions().end(), [&](const auto& item) {
+        return address >= item.first && address - item.first < item.second.instruction.length;
+    });
+}
+
+/// Tests whether a candidate's preceding program state satisfies its Ghidra action constraint.
+/// @param context Analysis state with ordered instruction, function, data, and incoming-reference indexes.
+/// @param address Candidate pattern mark whose preceding byte is validated.
+/// @param after Required predecessor category from the parsed Function Start action.
+/// @return True when the configured predecessor condition is met or no condition was requested.
 [[nodiscard]] bool satisfies_after(const AnalysisContext& context, Address address, FunctionStartAfter after) {
     if (after == FunctionStartAfter::none)
         return true;
@@ -558,29 +694,23 @@ void collect_candidates(AnalysisContext& context, std::span<const AnalysisEvent>
     if (address == 0)
         return false;
     const Address previous = address - 1;
-    const auto ends_at = [&](Address start) {
-        const auto instruction = context.instructions().find(start);
-        if (instruction == context.instructions().end() || instruction->second.instruction.length == 0) {
-            return false;
-        }
-        return previous >= start && previous < start + instruction->second.instruction.length;
-    };
-    const bool instruction = std::any_of(context.instructions().begin(), context.instructions().end(),
-                                         [&](const auto& item) { return ends_at(item.first); });
-    const bool function = std::any_of(context.functions().begin(), context.functions().end(), [&](const auto& item) {
-        return item.second.body.contains(previous) ||
-               std::any_of(item.second.instruction_starts.begin(), item.second.instruction_starts.end(),
-                           [&](Address start) { return ends_at(start); });
-    });
-    const bool data = std::any_of(context.data().begin(), context.data().end(), [&](const auto& item) {
-        return previous >= item.first && previous < item.first + item.second.size;
-    });
-    const auto incoming = std::count_if(context.references().begin(), context.references().end(),
-                                        [&](const Reference& ref) { return ref.target == address; });
-    const bool pointer =
-        incoming != 0 &&
-        std::all_of(context.references().begin(), context.references().end(),
-                    [&](const Reference& ref) { return ref.target != address || ref.kind == ReferenceKind::data; });
+    const bool instruction = instruction_contains_byte(context, previous);
+    // Function body ranges already own the instructions collected for their function; the shared interval lookup
+    // preserves the configured overlap policy while avoiding one complete function-map walk per pattern candidate.
+    const bool function = context.function_containing(previous) != nullptr;
+    const auto data_candidate = context.data().upper_bound(previous);
+    const bool data = data_candidate != context.data().begin() &&
+                      [&] {
+                          const auto& [start, item] = *std::prev(data_candidate);
+                          return previous - start < item.size;
+                      }();
+    // Incoming references are indexed by target, and the old pointer rule requires every relation at this target
+    // to be a data relation rather than merely finding one qualifying reference.
+    const auto* incoming = context.reference_indices_to(address);
+    const bool pointer = incoming && !incoming->empty() &&
+                         std::all_of(incoming->begin(), incoming->end(), [&](std::size_t index) {
+                             return context.references()[index].kind == ReferenceKind::data;
+                         });
     switch (after) {
         case FunctionStartAfter::function:
             return function;
@@ -598,8 +728,46 @@ void collect_candidates(AnalysisContext& context, std::span<const AnalysisEvent>
 }
 
 /// Tests section, alignment, valid-code, and delayed-function constraints.
+/// Rejects pattern marks that fall inside an existing instruction without rescanning the complete instruction map.
+/// @param context Analysis state whose decoded instructions establish byte ownership.
+/// @param address Candidate pattern mark that must align to an instruction boundary.
+/// @return True when an earlier instruction contains the mark in its encoded bytes.
+[[nodiscard]] bool starts_inside_instruction(const AnalysisContext& context, Address address) {
+    const auto machine = context.image().coff_header().machine;
+    if (machine == pe::Machine::i386 || machine == pe::Machine::amd64) {
+        // Intel architecture limits every instruction to 15 bytes, so only the immediately preceding byte window can
+        // overlap this mark; the ordered map skips millions of unrelated instruction records in logarithmic time.
+        constexpr Address maximum_instruction_length = 15U;
+        auto candidate = context.instructions().lower_bound(address);
+        while (candidate != context.instructions().begin()) {
+            --candidate;
+            const Address distance = address - candidate->first;
+            if (distance >= maximum_instruction_length) {
+                break;
+            }
+            if (distance < candidate->second.instruction.length) {
+                return true;
+            }
+        }
+        return false;
+    }
+    for (const auto& [instruction_start, record] : context.instructions()) {
+        if (address > instruction_start && address - instruction_start < record.instruction.length) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Checks the section, alignment, code, and existing-function constraints attached to one pattern candidate.
+/// @param context Analysis state whose memory, instructions, and function map satisfy candidate prerequisites.
+/// @param address Candidate pattern mark whose action properties are being validated.
+/// @param properties Ghidra-compatible delayed action constraints retained with the pattern match.
+/// @param cancellation Cooperative stop signal used during any bounded disassembly or CFG validation.
+/// @return True when every property permits the associated action at this address.
 [[nodiscard]] bool satisfies_properties(AnalysisContext& context, Address address,
-                                        const FunctionStartProperties& properties) {
+                                        const FunctionStartProperties& properties,
+                                        CancellationToken& cancellation) {
     if (!satisfies_after(context, address, properties.after))
         return false;
     if (properties.section) {
@@ -626,11 +794,10 @@ void collect_candidates(AnalysisContext& context, std::span<const AnalysisEvent>
         if (((raw + static_cast<Address>(properties.alignment_mark)) & mask) != 0)
             return false;
     }
-    // Function Start Search uses a pseudo-disassembler and must never turn a
-    // byte-pattern match in the middle of an existing instruction into code.
-    for (const auto& [instruction_start, record] : context.instructions()) {
-        if (address > instruction_start && address - instruction_start < record.instruction.length)
-            return false;
+    // Function Start Search uses a pseudo-disassembler and must never turn a byte-pattern match in the middle of an
+    // existing instruction into code; x86 candidates use the architectural 15-byte bound above.
+    if (starts_inside_instruction(context, address)) {
+        return false;
     }
     if (properties.valid_code.existing_function)
         return context.function_at(address) != nullptr;
@@ -640,7 +807,7 @@ void collect_candidates(AnalysisContext& context, std::span<const AnalysisEvent>
     if (!has_valid_code_constraint)
         return true;
     if (!context.instructions().contains(address)) {
-        static_cast<void>(context.disassemble_flow(address));
+        static_cast<void>(context.disassemble_flow(address, &cancellation));
     }
     if (!context.instructions().contains(address))
         return false;
@@ -651,6 +818,9 @@ void collect_candidates(AnalysisContext& context, std::span<const AnalysisEvent>
     const auto maximum = properties.valid_code.maximum_instructions.value_or(
         properties.valid_code.minimum_instructions == 0 ? 256U : properties.valid_code.minimum_instructions);
     while (!work.empty() && count < maximum) {
+        if (cancellation.is_cancelled()) {
+            return false;
+        }
         const Address cursor = work.front();
         work.pop_front();
         if (!visited.insert(cursor).second)
@@ -684,10 +854,29 @@ void collect_candidates(AnalysisContext& context, std::span<const AnalysisEvent>
     return !properties.valid_code.subroutine || terminal;
 }
 
-/// Creates a validated candidate and its Ghidra-compatible action effects.
-void materialize_candidates(AnalysisContext& context, CancellationToken& cancellation, bool allow_possible = false,
-                            bool only_existing_function = false) {
+/// Creates validated candidates and applies their delayed Function Start actions in address order.
+/// @param context Analysis state whose candidates and resulting functions, instructions, and bookmarks are updated.
+/// @param cancellation Cooperative stop signal checked between candidates and in constrained disassembly.
+/// @param allow_possible Whether candidates that require a later validity phase may be materialized now.
+/// @param only_existing_function Whether only actions explicitly constrained to existing functions are processed.
+/// @return No direct value; accepted actions are applied through context and candidate progress is reported.
+void materialize_candidates(AnalysisContext& context, CancellationToken& cancellation, bool allow_possible,
+                            bool only_existing_function) {
+    std::size_t candidate_index{};
+    const auto candidate_count = context.potential_function_starts().size();
     for (const auto& [address, pattern_index] : context.potential_function_starts()) {
+        if ((candidate_index % 1024U) == 0U) {
+            context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
+                .analyzer = "Function Start Search",
+                .phase = "validating delayed pattern candidates",
+                .completed = candidate_index,
+                .total = candidate_count,
+                .instructions_examined = context.instructions().size(),
+                .references_examined = context.references().size(),
+                .functions_examined = context.functions().size(),
+            });
+        }
+        ++candidate_index;
         if (cancellation.is_cancelled()) {
             return;
         }
@@ -701,7 +890,7 @@ void materialize_candidates(AnalysisContext& context, CancellationToken& cancell
             continue;
         if (context.function_containing(address) && !context.function_at(address))
             continue;
-        if (!satisfies_properties(context, address, properties))
+        if (!satisfies_properties(context, address, properties, cancellation))
             continue;
         if (properties.valid_code.existing_function) {
             if (properties.no_return && context.set_function_no_return(address, true)) {
@@ -712,7 +901,7 @@ void materialize_candidates(AnalysisContext& context, CancellationToken& cancell
                 static_cast<void>(context.set_function_thunk(address, true));
             continue;
         }
-        static_cast<void>(context.disassemble_flow(address));
+        static_cast<void>(context.disassemble_flow(address, &cancellation));
         if (!context.instructions().contains(address)) {
             continue;
         }
@@ -778,7 +967,7 @@ void FunctionStartAnalyzer::analyze(AnalysisContext& context, std::span<const An
     if (context.potential_function_starts().empty()) {
         collect_candidates(context, events, cancellation, false);
     }
-    materialize_candidates(context, cancellation);
+    materialize_candidates(context, cancellation, false, false);
     finish_function_start_phase(span, "memory_search", before, capture_function_start_snapshot(context),
                                 cancellation.is_cancelled());
 }
@@ -823,7 +1012,7 @@ void FunctionStartPostAnalyzer::analyze(AnalysisContext& context, std::span<cons
     const auto before = capture_function_start_snapshot(context);
     span.attribute("recode.analyzer.enabled", context.options().function_start_after_code);
     if (context.options().function_start_after_code) {
-        materialize_candidates(context, cancellation, true);
+        materialize_candidates(context, cancellation, true, false);
     }
     finish_function_start_phase(span, "after_code", before, capture_function_start_snapshot(context),
                                 cancellation.is_cancelled());
@@ -845,7 +1034,7 @@ void FunctionStartDataPostAnalyzer::analyze(AnalysisContext& context, std::span<
     const auto before = capture_function_start_snapshot(context);
     span.attribute("recode.analyzer.enabled", context.options().function_start_after_data);
     if (context.options().function_start_after_data) {
-        materialize_candidates(context, cancellation, true);
+        materialize_candidates(context, cancellation, true, false);
     }
     finish_function_start_phase(span, "after_data", before, capture_function_start_snapshot(context),
                                 cancellation.is_cancelled());

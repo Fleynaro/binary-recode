@@ -16,4 +16,9 @@ cells are used as loader evidence for pointer data; arbitrary section bytes are
 not automatically promoted to data. Values are read from the loader's mapped
 image and accepted only when the complete target is mapped.
 
+Relocation-backed cell locations and their first pointer-to-pointer results are cached for the lifetime of one analysis
+manager because the PE relocation table and mapped image are immutable. Later `data_added` callbacks process only new or
+extended explicit data objects, resuming at the next uninspected pointer-sized offset. This keeps event scheduling
+idempotent without rescanning the relocation table or previously processed data on every callback.
+
 Golden evidence: [`tests/data/`](tests/data/).

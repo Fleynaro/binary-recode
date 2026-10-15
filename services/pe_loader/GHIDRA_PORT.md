@@ -4,6 +4,15 @@ The service preserves behavior from `Ghidra/Features/Base/src/main/java/ghidra/a
 
 This adapter intentionally separates parser facts from original `Program`/`MemoryBlock` side effects. Function and symbol creation is represented by runtime events and projection commands instead of hidden mutation during parsing.
 
+## Native mapped-region lookup index
+
+The native [`LoadedPeImage`](src/pe_loader.cppm) retains memory regions in their original header and section-table order
+and builds a separate address-sorted index after the validated image is mapped. Point lookups, execute checks, and
+bounded byte reads use binary search instead of rescanning every region for each decoded instruction. PE virtual
+overlap validation guarantees one owner for every non-empty mapped range; zero-length boundary queries retain the
+original first-match rule. This is an internal performance mechanism and does not alter Ghidra compatibility behavior.
+Coverage compares indexed results with the ordered region contract in [`pe_loader_tests.cpp`](tests/pe_loader_tests.cpp).
+
 Named imports/exports and base-relocation entries are promoted into canonical `core::Symbol` and `core::Relocation` values in the `PeLoadResult` contract. Parser-specific ordinal/hint and directory diagnostics remain in the native detail model because those fields have no direct domain equivalent yet.
 
 ## Final-section alignment padding and `SizeOfImage`
@@ -25,6 +34,8 @@ partial. The focused regression is
 [`tests/CMakeLists.txt`](tests/CMakeLists.txt) and run through [`build.bat pe`](../../build.bat).
 
 The service now classifies named PE exports by mapped section permissions: executable targets and forwarded exports are functions, while targets in non-executable sections are data symbols. This preserves exported global variables for downstream search. The mapping is intentionally a loader-level heuristic because PE export records do not carry a function-versus-object discriminator; an unusual function exported from a non-executable section can therefore be classified as data. Coverage uses both the parser fixture and the analyzer integration executable in [`tests`](tests/README.md).
+
+The native `LoadedPeImage::read_memory_window` API provides a checked borrowed span for repeated small reads such as the analyzer's 16-byte Sleigh decode window. It uses the same image/region bounds as `read_memory`, can stop at a section boundary, and may enforce execute permission in the same lookup; the caller must keep the image alive and unmoved while using the span. This is a performance API only and does not extend Ghidra's compatibility boundary or expose bytes outside mapped regions.
 
 ## AMD64 chained unwind rows
 

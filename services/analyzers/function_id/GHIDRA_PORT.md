@@ -16,6 +16,23 @@ thunk guard in `ApplyFidEntriesCommand`; tests use the real fixture database to 
 and imported-name/primary-symbol retention. Database paths may be files or directories and are
 processed in deterministic order.
 
+The native analyzer builds one immutable sorted [`RelocationIndex`](../../../services/function_id/src/types.cppm)
+per pass and shares it across function hashes. This replaces repeated full relocation-table scans while retaining
+the original half-open operand-overlap test; focused tests compare indexed queries against the previous linear
+predicate, and the analyzer fixture continues to exercise the real packed database path.
+
+## Native Event-Scoped Reuse
+
+The Java command applies FID entries from the program's current function selection. The native analyzer additionally
+caches each considered function's ordered instruction-start signature and merged database result. Its first callback
+scans the current function map; later callbacks use `function_added` and `function_changed` event addresses when the
+analysis context, options, and database generation remain stable. A matching signature lets the analyzer reapply the
+cached answer through the same symbol/name APIs without rebuilding the instruction vector or querying the database.
+This is a native scheduling optimization, not a new Ghidra-visible matching rule. Context/database/option changes,
+removal events, absent event coverage, or cancellation force a full scan so stale answers cannot survive invalidation.
+The real-database regression test verifies that a metadata-only event inspects zero instruction records and preserves
+a higher-priority user-defined name.
+
 ## Public API Boundaries
 
 `AnalysisOptions` does not currently expose the Java analyzer's `Always Apply FID Labels`,

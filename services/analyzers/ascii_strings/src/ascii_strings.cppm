@@ -1,3 +1,6 @@
+// This module ports Ghidra's ASCII string analyzer into the shared native listing model. It scans eligible initialized
+// memory, applies the recognizer and conflict gates, and records accepted strings through AnalysisContext so memory
+// ownership and downstream events remain consistent with other data analyzers.
 export module analyzer_ascii_strings;
 
 import analyzer;
@@ -16,10 +19,20 @@ namespace telemetry = recode::observability::telemetry;
 class AsciiStringsAnalyzer final : public Analyzer {
 public:
     /// Returns the original analyzer name, late data-type priority, and event contract.
+    /// @return Descriptor consumed by the shared event-driven analyzer scheduler.
     [[nodiscard]] AnalyzerDescriptor descriptor() const override;
 
     /// Scans initialized memory and creates accepted string data objects.
-    void analyze(AnalysisContext&, std::span<const AnalysisEvent>, CancellationToken&) override;
+    /// @param context Shared PE memory and mutable listing state; accepted strings are committed through this context.
+    /// @param events Scheduler event batch; its individual addresses do not narrow this whole-memory scan.
+    /// @param cancellation Cooperative stop token checked while scanning each memory region.
+    /// @sideeffects Adds accepted strings and reports bounded byte progress and aggregate telemetry.
+    void analyze(AnalysisContext& context, std::span<const AnalysisEvent> events,
+                 CancellationToken& cancellation) override;
+
+private:
+    /// Remembers a complete scan because later `data_added` events change listing ownership, not immutable PE bytes.
+    bool completed_initialized_image_scan_{};
 };
 } // namespace recode::analyzer
 
@@ -30,18 +43,6 @@ namespace {
 [[nodiscard]] bool is_ascii_character(std::uint8_t value) noexcept {
     return (value >= static_cast<std::uint8_t>(' ') && value <= static_cast<std::uint8_t>('~')) || value == 0x09U ||
            value == 0x0aU || value == 0x0dU;
-}
-
-/// Returns whether an address range intersects an already decoded instruction.
-[[nodiscard]] bool overlaps_instruction(const AnalysisContext& context, Address start, Address end) {
-    for (const auto& [instruction_start, record] : context.instructions()) {
-        if (record.instruction.length == 0U || instruction_start > end ||
-            instruction_start + record.instruction.length - 1U < start) {
-            continue;
-        }
-        return true;
-    }
-    return false;
 }
 
 /// Returns whether an address range overlaps an already defined data object.
@@ -88,7 +89,11 @@ AnalyzerDescriptor AsciiStringsAnalyzer::descriptor() const {
 }
 
 /// Implements the StringSearcher null, alignment, minimum-length, and conflict gates.
-void AsciiStringsAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEvent>,
+/// @param context Shared PE memory and mutable listing state; accepted strings are committed through this context.
+/// @param events Scheduler event batch; its individual addresses do not narrow this whole-memory scan.
+/// @param cancellation Cooperative stop token checked while scanning each memory region.
+/// @sideeffects Adds accepted strings, emits aggregate telemetry, and publishes bounded byte-scan checkpoints.
+void AsciiStringsAnalyzer::analyze(AnalysisContext& context, [[maybe_unused]] std::span<const AnalysisEvent> events,
                                    CancellationToken& cancellation) {
     // The native repository has no public NGramUtils/StringModel API. The byte recognizer and
     // all listing gates are preserved; the absent statistical score is recorded in GHIDRA_PORT.md.
@@ -107,11 +112,13 @@ void AsciiStringsAnalyzer::analyze(AnalysisContext& context, std::span<const Ana
                    context.options().ascii_require_null_termination);
     std::size_t eligible_regions = 0;
     std::size_t searchable_bytes = 0;
+    std::uint64_t total_searchable_bytes = 0U;
     std::size_t read_failures = 0;
     std::size_t candidate_runs = 0;
     std::size_t too_short = 0;
     std::size_t missing_terminator = 0;
     std::size_t non_text = 0;
+    std::size_t instruction_overlap_checks = 0;
     std::size_t instruction_overlaps = 0;
     std::size_t data_overlaps = 0;
     std::size_t middle_references = 0;
@@ -131,22 +138,76 @@ void AsciiStringsAnalyzer::analyze(AnalysisContext& context, std::span<const Ana
                                    context.options().ascii_alignment == 4U
                                ? context.options().ascii_alignment
                                : 1U;
+    const auto is_searchable_region = [&](const pe::MemoryRegion& region) noexcept {
+        return region.initialized && !region.headers &&
+               (!context.options().ascii_search_accessible_memory || region.readable || region.writable ||
+                region.executable);
+    };
+    const auto saturated_add = [](std::uint64_t left, std::uint64_t right) noexcept {
+        return right > std::numeric_limits<std::uint64_t>::max() - left
+                   ? std::numeric_limits<std::uint64_t>::max()
+                   : left + right;
+    };
+    for (const auto& region : context.image().memory_regions()) {
+        if (is_searchable_region(region)) {
+            total_searchable_bytes = saturated_add(total_searchable_bytes, region.size);
+        }
+    }
+    if (completed_initialized_image_scan_) {
+        // The PE image's initialized regions cannot gain bytes during analysis. A completed full scan already
+        // examined every string candidate; later data events only describe accepted strings or other listing units.
+        context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
+            .analyzer = "ASCII Strings",
+            .phase = "reusing completed initialized string scan",
+            .completed = total_searchable_bytes,
+            .total = total_searchable_bytes,
+        });
+        span.attribute("recode.analyzer.completed_image_scan_reused", true);
+        span.result("reused_completed_scan");
+        telemetry::log(telemetry::Severity::debug, "analyzer", "ASCII string scan reused completed image results",
+                       std::array{telemetry::Field{"recode.analyzer.searchable_bytes",
+                                                   static_cast<std::int64_t>(total_searchable_bytes)}});
+        return;
+    }
+    constexpr std::uint64_t progress_interval = 4U * 1024U * 1024U;
+    std::uint64_t completed_searchable_bytes = 0U;
+    std::uint64_t last_reported_searchable_bytes = 0U;
+    const auto publish_progress = [&](std::uint64_t completed) {
+        const auto bounded_completed = std::min(completed, total_searchable_bytes);
+        context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
+            .analyzer = "ASCII Strings",
+            .phase = "scanning initialized string regions",
+            .completed = bounded_completed,
+            .total = total_searchable_bytes,
+        });
+        last_reported_searchable_bytes = bounded_completed;
+    };
+    const auto publish_progress_if_due = [&](std::uint64_t region_offset) {
+        const auto absolute_completed =
+            std::min(saturated_add(completed_searchable_bytes, region_offset), total_searchable_bytes);
+        if (absolute_completed >= last_reported_searchable_bytes &&
+            absolute_completed - last_reported_searchable_bytes >= progress_interval) {
+            publish_progress(absolute_completed);
+        }
+    };
+    publish_progress(0U);
     for (const auto& region : context.image().memory_regions()) {
         if (cancellation.is_cancelled()) {
             // Leave the scan through the summary path so partial progress is still observable.
             break;
         }
-        if (!region.initialized || region.headers ||
-            (context.options().ascii_search_accessible_memory &&
-             (!region.readable && !region.writable && !region.executable))) {
+        if (!is_searchable_region(region)) {
             continue;
         }
         ++eligible_regions;
         searchable_bytes += static_cast<std::size_t>(std::min<std::uint64_t>(
             region.size, std::numeric_limits<std::size_t>::max() - searchable_bytes));
+        const auto region_progress_base = completed_searchable_bytes;
         const auto bytes = context.image().read_memory(region.start, region.size);
         if (!bytes) {
             ++read_failures;
+            publish_progress_if_due(region.size);
+            completed_searchable_bytes = saturated_add(region_progress_base, region.size);
             continue;
         }
         std::size_t offset = 0;
@@ -158,11 +219,17 @@ void AsciiStringsAnalyzer::analyze(AnalysisContext& context, std::span<const Ana
             if (bytes->at(offset) == 0U || !is_ascii_character(bytes->at(offset)) ||
                 (region.start + offset) % alignment != 0) {
                 ++offset;
+                if ((offset % progress_interval) == 0U) {
+                    publish_progress_if_due(static_cast<std::uint64_t>(offset));
+                }
                 continue;
             }
             const auto candidate_start = offset;
             while (offset < bytes->size() && bytes->at(offset) != 0U && is_ascii_character(bytes->at(offset))) {
                 ++offset;
+                if ((offset % progress_interval) == 0U) {
+                    publish_progress_if_due(static_cast<std::uint64_t>(offset));
+                }
             }
             const auto character_count = offset - candidate_start;
             ++candidate_runs;
@@ -192,7 +259,8 @@ void AsciiStringsAnalyzer::analyze(AnalysisContext& context, std::span<const Ana
                 size += valid_padding;
             }
             const auto end = start + size - 1U;
-            if (overlaps_instruction(context, start, end)) {
+            ++instruction_overlap_checks;
+            if (context.instruction_range_overlaps(start, end)) {
                 ++instruction_overlaps;
                 continue;
             }
@@ -231,7 +299,13 @@ void AsciiStringsAnalyzer::analyze(AnalysisContext& context, std::span<const Ana
                 ++offset;
             }
         }
+        publish_progress_if_due(static_cast<std::uint64_t>(offset));
+        completed_searchable_bytes = saturated_add(region_progress_base, static_cast<std::uint64_t>(offset));
     }
+    publish_progress(completed_searchable_bytes);
+    // Cache only a complete readable pass. If cancellation or a read failure left a region unchecked, a later
+    // scheduler callback must be allowed to retry instead of treating partial results as final.
+    completed_initialized_image_scan_ = !cancellation.is_cancelled() && read_failures == 0U;
     span.attribute("recode.analyzer.eligible_region_count", static_cast<std::int64_t>(eligible_regions));
     span.attribute("recode.analyzer.searchable_bytes", static_cast<std::int64_t>(searchable_bytes));
     span.attribute("recode.analyzer.read_failures", static_cast<std::int64_t>(read_failures));
@@ -239,6 +313,8 @@ void AsciiStringsAnalyzer::analyze(AnalysisContext& context, std::span<const Ana
     span.attribute("recode.analyzer.too_short", static_cast<std::int64_t>(too_short));
     span.attribute("recode.analyzer.missing_terminator", static_cast<std::int64_t>(missing_terminator));
     span.attribute("recode.analyzer.non_text", static_cast<std::int64_t>(non_text));
+    span.attribute("recode.analyzer.instruction_overlap_checks",
+                   static_cast<std::int64_t>(instruction_overlap_checks));
     span.attribute("recode.analyzer.instruction_overlaps", static_cast<std::int64_t>(instruction_overlaps));
     span.attribute("recode.analyzer.data_overlaps", static_cast<std::int64_t>(data_overlaps));
     span.attribute("recode.analyzer.middle_reference_rejections", static_cast<std::int64_t>(middle_references));

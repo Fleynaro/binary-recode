@@ -5,7 +5,11 @@ repeatable correctness checks and timing runs while developing analyzers. Each p
 reports aggregate entity counts, and discards the context when that pass ends.
 
 The tool does not publish analyzer artifacts to the normal runtime storage path. It does not write analyzer results to
-SQLite or events.log; it writes only live progress and compact benchmark summaries.
+SQLite or events.log; it writes only live progress and compact benchmark summaries. Its short-lived context keeps exact
+function body ranges and instruction starts but omits the duplicate expanded byte-address tree and full candidate
+proposal evidence. It retains compact duplicate-aware proposal counts, which reduces memory on large images without
+changing oracle membership checks or selected function bodies. Normal project contexts retain expanded bytes and exact
+proposal evidence.
 
 ## Build and run
 
@@ -51,6 +55,23 @@ Positional invocation is also supported:
 | --summary-json path | Final per-pass and averaged report. Defaults to summary.json in the current directory. |
 | --no-dashboard | Disable terminal progress rendering. JSON progress is still written. |
 | --help, -h | Print command usage. |
+
+Every pass has a fixed 15-minute analysis limit. At expiry the CLI requests cooperative cancellation; it allows at most
+two seconds for cleanup, then writes a failed progress checkpoint and summary before forcefully exiting if an analyzer
+does not return. Long entry-point and no-return scans poll cancellation inside their work loops.
+
+During entry-point disassembly, the dashboard and progress JSON show completed and cached seeds, seeds that decoded new
+instructions, flow addresses examined, the current seed address, pending worklist addresses, and the number of decoded
+instructions and references already in the context. Long analyzer callbacks also publish their phase, item counts,
+instructions examined, references examined, and functions examined. The progress file records the active checkpoint
+under `active_work`; `analysis_time_limit_milliseconds` and `cancellation_grace_milliseconds` record the safety bounds.
+For large Shared Return candidates, checkpoints also report body-walk and ordering time, normalization/fingerprint time,
+proposal bookkeeping time, page-local exact overlap queries, overlap-owner planning, and function/CFG commit time.
+These measurements are limited to bodies with at least 4,096 instruction starts so short candidates do not flood the
+interactive progress history.
+The terminal screen refreshes once per second while progress JSON keeps a finer live cadence.
+The final summary includes the last disassembly checkpoint under each run's `disassembly_work` and marks timed-out runs
+with `timed_out: true`.
 
 The build wrapper supports analyzer_cli --start followed by any CLI arguments. Build configuration flags are not parsed
 in this mode so names such as --config remain CLI arguments.
@@ -224,22 +245,26 @@ elapsed time, stage, analyzer status ledger, invocation counts, analyzer timings
 oracle match totals, including body mismatches under live reconciliation. Redirected output uses concise progress lines.
 
 analyzer_progress.json is rewritten as progress changes and at least once per second during long callbacks, including
-when `--no-dashboard` is set. It contains:
+when `--no-dashboard` is set. Internal work snapshots are coalesced to the dashboard cadence: the latest counters stay
+live while expensive message/history formatting is limited to once per second per active callback. Function mutations
+are still checked synchronously against the oracle before analysis continues. The file contains:
 
 - Current pass, status, target, profile, stage, message, and elapsed time.
 - One row per registered analyzer with state, invocation/event counts, manager callback microseconds, net artifact
   deltas, and bounded details.
 - Aggregate entity counts; artifact payloads and function bodies are not included.
 - Oracle expected/exact/provisional/body-mismatch/missing counts, allowance, and confirmed mismatches.
-- A bounded progress-event history and a function-event audit with event kind, entry address, range count, check
-  status, body-mismatch candidates with expected/actual ranges, and later resolution events.
+- A bounded progress-event history and a function-event audit for newly confirmed mismatches, body-mismatch
+  candidates with expected/actual ranges, and later resolution events. Successful exact/provisional checks remain
+  represented by the aggregate counters instead of one timestamped record per function.
 
 summary.json is written when the session ends. It records the requested and completed pass counts, total duration,
 per-pass status and measurements, per-analyzer elapsed time and invocation counts, analyzer timing averages with each
 pass retained, per-pass entity counts and oracle exact/provisional/body-mismatch/missing totals, and average entity
 counts. Per-analyzer summary time subtracts the measured
 synchronous oracle/progress callback duration from the manager callback duration; both raw and adjusted values are kept
-for review. It does not contain full analyzer result collections.
+for review. If the hard-timeout watchdog must exit a non-cooperative analyzer, it writes a partial failed summary from the
+latest synchronized progress snapshot. It does not contain full analyzer result collections.
 
 Both files can be redirected independently:
 

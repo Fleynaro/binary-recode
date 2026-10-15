@@ -22,8 +22,34 @@ public:
 namespace recode::analyzer {
 namespace {
 
-/// Builds a stable map key for one p-code storage location.
-[[nodiscard]] std::string location_key(const sleigh_runtime::Varnode& location) {
+/// Orders storage locations by their structured identity without formatting temporary string keys.
+struct StorageLocationOrder {
+    /// Compares address space, byte offset, then width to preserve exact varnode identity.
+    /// @param left First storage location in the ordered comparison.
+    /// @param right Second storage location in the ordered comparison.
+    /// @return True when `left` belongs before `right` in the ordered map.
+    [[nodiscard]] bool operator()(const sleigh_runtime::Varnode& left,
+                                  const sleigh_runtime::Varnode& right) const {
+        if (left.space != right.space) {
+            return left.space < right.space;
+        }
+        if (left.offset != right.offset) {
+            return left.offset < right.offset;
+        }
+        return left.size < right.size;
+    }
+};
+
+/// Holds one function's known varnode constants without allocating formatted key strings during p-code evaluation.
+using ValueFacts = std::map<sleigh_runtime::Varnode, std::uint64_t, StorageLocationOrder>;
+
+/// Holds memory constants using the existing serialized address identity to preserve its invalidation behavior.
+using MemoryFacts = std::map<std::string, std::uint64_t>;
+
+/// Formats a varnode identity only for the historical memory-write invalidation path.
+/// @param location Varnode whose prior memory fact is conditionally invalidated.
+/// @return The stable legacy `space:offset:size` key used by that path.
+[[nodiscard]] std::string memory_invalidation_key(const sleigh_runtime::Varnode& location) {
     return location.space.name() + ":" + std::to_string(location.offset) + ":" + std::to_string(location.size);
 }
 
@@ -37,14 +63,14 @@ namespace {
 
 /// Evaluates one arithmetic operation when every input is known.
 [[nodiscard]] std::optional<std::uint64_t> evaluate_operation(const sleigh_runtime::PcodeOp& operation,
-                                                              const std::map<std::string, std::uint64_t>& values,
-                                                              const std::map<std::string, std::uint64_t>& memory,
+                                                              const ValueFacts& values,
+                                                              const MemoryFacts& memory,
                                                               const AnalysisContext& context) {
     const auto value_of = [&](const sleigh_runtime::Varnode& varnode) -> std::optional<std::uint64_t> {
         if (varnode.space.name() == "const") {
             return truncate_value(varnode.offset, varnode.size);
         }
-        const auto value = values.find(location_key(varnode));
+        const auto value = values.find(varnode);
         if (value != values.end()) {
             return value->second;
         }
@@ -291,7 +317,7 @@ namespace {
 
 /// Returns the concrete memory value represented by a STORE operation.
 [[nodiscard]] std::optional<std::pair<std::string, std::uint64_t>>
-store_value(const sleigh_runtime::PcodeOp& operation, const std::map<std::string, std::uint64_t>& values) {
+store_value(const sleigh_runtime::PcodeOp& operation, const ValueFacts& values) {
     if (operation.inputs.size() < 2) {
         return std::nullopt;
     }
@@ -299,12 +325,12 @@ store_value(const sleigh_runtime::PcodeOp& operation, const std::map<std::string
     const auto value = operation.inputs.back();
     const auto address_it = address.space.name() == "const" ? std::optional<std::uint64_t>{address.offset}
                                                             : [&]() -> std::optional<std::uint64_t> {
-        const auto found = values.find(location_key(address));
+        const auto found = values.find(address);
         return found == values.end() ? std::nullopt : std::optional{found->second};
     }();
     const auto value_it = value.space.name() == "const" ? std::optional<std::uint64_t>{value.offset}
                                                         : [&]() -> std::optional<std::uint64_t> {
-        const auto found = values.find(location_key(value));
+        const auto found = values.find(value);
         return found == values.end() ? std::nullopt : std::optional{found->second};
     }();
     if (!address_it || !value_it) {
@@ -352,6 +378,8 @@ void ConstantPropagationAnalyzer::analyze(AnalysisContext& context, std::span<co
     std::size_t unstable_facts = 0;
     std::size_t unresolved_writes = 0;
     std::size_t functions_at_iteration_limit = 0;
+    std::size_t instructions_examined = 0;
+    std::size_t progress_checkpoints = 0;
     bool cancelled = false;
     if (!context.options().constant_propagation) {
         span.result("disabled");
@@ -359,19 +387,46 @@ void ConstantPropagationAnalyzer::analyze(AnalysisContext& context, std::span<co
                        std::array{telemetry::Field{"recode.analyzer.result", std::string{"disabled"}}});
         return;
     }
+    eligible_functions = static_cast<std::size_t>(std::count_if(
+        context.functions().begin(), context.functions().end(),
+        [](const auto& item) { return !item.second.blocks.empty(); }));
+    empty_functions = context.functions().size() - eligible_functions;
+    const auto publish_work_progress = [&](std::string phase) {
+        ++progress_checkpoints;
+        context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
+            .analyzer = "Constant Propagation",
+            .phase = std::move(phase),
+            .completed = processed_functions,
+            .total = eligible_functions,
+            .instructions_examined = instructions_examined,
+            .functions_examined = processed_functions,
+        });
+    };
+    publish_work_progress("preparing constant-propagation function index");
     for (const auto& [entry, function] : context.functions()) {
-        total_blocks += function.blocks.size();
         if (function.blocks.empty()) {
-            ++empty_functions;
             continue;
         }
-        ++eligible_functions;
+        total_blocks += function.blocks.size();
         ++processed_functions;
+        if (processed_functions == 1U || (processed_functions % 128U) == 0U) {
+            publish_work_progress(std::format("propagating constants in function 0x{:X}", entry));
+        }
         struct FlowState {
-            std::map<std::string, std::uint64_t> values;
-            std::map<std::string, std::uint64_t> memory;
+            /// Constant values associated with register, unique, and other p-code storage locations.
+            ValueFacts values;
+            /// Constant values stored at concrete memory-space addresses along this path.
+            MemoryFacts memory;
+            /// Whether all predecessors agree on the facts represented by this state.
             bool path_stable{true};
         };
+        // The worklist repeatedly revisits blocks, so resolve their starts once instead of linearly searching the
+        // function's complete block vector on every dequeue.
+        std::unordered_map<Address, const BasicBlock*> blocks_by_start;
+        blocks_by_start.reserve(function.blocks.size());
+        for (const auto& block : function.blocks) {
+            blocks_by_start.try_emplace(block.start, &block);
+        }
         std::map<Address, FlowState> incoming;
         std::deque<Address> worklist;
         incoming.emplace(function.blocks.front().start, FlowState{});
@@ -383,14 +438,21 @@ void ConstantPropagationAnalyzer::analyze(AnalysisContext& context, std::span<co
                 break;
             }
             ++dequeued_blocks;
+            if ((dequeued_blocks % 4096U) == 0U) {
+                publish_work_progress(std::format("propagating constants in function 0x{:X}", entry));
+            }
             const Address block_start = worklist.front();
             worklist.pop_front();
-            const auto block_it = std::find_if(function.blocks.begin(), function.blocks.end(),
-                                               [&](const BasicBlock& block) { return block.start == block_start; });
-            if (block_it == function.blocks.end())
+            const auto block_it = blocks_by_start.find(block_start);
+            if (block_it == blocks_by_start.end()) {
                 continue;
+            }
             FlowState state = incoming.at(block_start);
-            for (const Address address : block_it->instructions) {
+            for (const Address address : block_it->second->instructions) {
+                ++instructions_examined;
+                if ((instructions_examined % 65536U) == 0U) {
+                    publish_work_progress(std::format("propagating constants in function 0x{:X}", entry));
+                }
                 const auto instruction = context.instructions().find(address);
                 if (instruction == context.instructions().end())
                     continue;
@@ -401,8 +463,7 @@ void ConstantPropagationAnalyzer::analyze(AnalysisContext& context, std::span<co
                         operation.opcode == sleigh_runtime::PcodeOpcode::call_other) {
                         // Without a recovered prototype, a call may clobber any
                         // register but does not invalidate known memory facts.
-                        std::erase_if(state.values,
-                                      [](const auto& item) { return item.first.starts_with("register:"); });
+                        std::erase_if(state.values, [](const auto& item) { return item.first.space == "register"; });
                         ++call_operations;
                         continue;
                     }
@@ -421,14 +482,14 @@ void ConstantPropagationAnalyzer::analyze(AnalysisContext& context, std::span<co
                         // through a divide-by-zero, unresolved load, or other
                         // non-evaluable operation, unlike SymbolicPropogator.
                         if (operation.output->space == "ram")
-                            state.memory.erase(location_key(*operation.output));
+                            state.memory.erase(memory_invalidation_key(*operation.output));
                         else
-                            state.values.erase(location_key(*operation.output));
+                            state.values.erase(*operation.output);
                         ++unresolved_writes;
                         continue;
                     }
                     const auto normalized = truncate_value(*value, operation.output->size);
-                    state.values[location_key(*operation.output)] = normalized;
+                    state.values[*operation.output] = normalized;
                     ++facts_attempted;
                     stable_facts += state.path_stable ? 1U : 0U;
                     unstable_facts += state.path_stable ? 0U : 1U;
@@ -438,7 +499,7 @@ void ConstantPropagationAnalyzer::analyze(AnalysisContext& context, std::span<co
                                        : 0U;
                 }
             }
-            for (const Address successor : block_it->successors) {
+            for (const Address successor : block_it->second->successors) {
                 ++successor_joins;
                 auto target = incoming.find(successor);
                 if (target == incoming.end()) {
@@ -477,6 +538,8 @@ void ConstantPropagationAnalyzer::analyze(AnalysisContext& context, std::span<co
     span.attribute("recode.analyzer.empty_function_count", static_cast<std::int64_t>(empty_functions));
     span.attribute("recode.analyzer.processed_function_count", static_cast<std::int64_t>(processed_functions));
     span.attribute("recode.analyzer.basic_block_count", static_cast<std::int64_t>(total_blocks));
+    span.attribute("recode.analyzer.instructions_examined", static_cast<std::int64_t>(instructions_examined));
+    span.attribute("recode.analyzer.progress_checkpoint_count", static_cast<std::int64_t>(progress_checkpoints));
     span.attribute("recode.analyzer.blocks_dequeued", static_cast<std::int64_t>(dequeued_blocks));
     span.attribute("recode.analyzer.pcode_operations_evaluated", static_cast<std::int64_t>(evaluated_operations));
     span.attribute("recode.analyzer.calls_skipped", static_cast<std::int64_t>(call_operations));

@@ -26,6 +26,24 @@ namespace recode::analyzer {
 namespace telemetry = recode::observability::telemetry;
 namespace {
 
+/// Maps path-stable facts by their owning function and p-code storage, retaining original append positions.
+using ConstantFactLocationIndex = std::unordered_multimap<std::size_t, std::size_t>;
+
+/// Hashes the lookup fields shared by fact indexing and p-code memory resolution.
+/// @param function_entry Entry whose path-local observations are eligible for the lookup.
+/// @param location P-code varnode whose storage space, offset, and width identify the fact group.
+/// @return Stable process-local hash; callers still compare the complete fields to reject hash collisions.
+[[nodiscard]] std::size_t constant_fact_location_hash(Address function_entry,
+                                                      const sleigh_runtime::Varnode& location) noexcept {
+    const auto combine_hash = [](std::size_t seed, std::size_t value) noexcept {
+        return seed ^ (value + static_cast<std::size_t>(0x9e3779b97f4a7c15ULL) + (seed << 6U) + (seed >> 2U));
+    };
+    std::size_t hash = std::hash<Address>{}(function_entry);
+    hash = combine_hash(hash, std::hash<std::string_view>{}(location.space.name()));
+    hash = combine_hash(hash, std::hash<std::uint64_t>{}(location.offset));
+    return combine_hash(hash, std::hash<std::uint32_t>{}(location.size));
+}
+
 /// Accepts provider memory/address kinds and textual x86 memory qualifiers.
 [[nodiscard]] bool is_memory_operand(const sleigh_runtime::Operand& operand) {
     // Sleigh distinguishes an address-producing operand (for example LEA or a
@@ -43,8 +61,14 @@ namespace {
 }
 
 /// Resolves a p-code address operand into a mapped preferred virtual address.
+/// @param context Analysis listing, PE mapping, owning-function membership, and retained fact vector.
+/// @param source Instruction address used to bound path-stable facts to preceding observations.
+/// @param value P-code storage value that may directly encode or receive an address.
+/// @param constant_fact_index Hash buckets containing only path-stable facts, grouped by function and varnode.
+/// @return A mapped VA when direct decoding or the newest usable preceding fact resolves the operand.
 [[nodiscard]] std::optional<Address> resolve_memory_value(const AnalysisContext& context, Address source,
-                                                          const sleigh_runtime::Varnode& value) {
+                                                          const sleigh_runtime::Varnode& value,
+                                                          const ConstantFactLocationIndex& constant_fact_index) {
     if (value.space == "const") {
         const auto translated = context.image().rva_to_va(static_cast<pe::Rva>(value.offset));
         if (translated && context.image().find_memory_region(*translated)) {
@@ -55,31 +79,56 @@ namespace {
         return value.offset;
     }
     const auto function = context.function_containing(source);
-    for (auto fact = context.constant_facts().rbegin(); fact != context.constant_facts().rend(); ++fact) {
-        if (fact->path_stable && function && fact->function_entry == function->entry && fact->instruction <= source &&
-            fact->location == value) {
-            if (context.image().find_memory_region(fact->value)) {
-                return fact->value;
-            }
-            const auto translated = context.image().rva_to_va(static_cast<pe::Rva>(fact->value));
-            if (translated && context.image().find_memory_region(*translated)) {
-                return *translated;
-            }
+    if (function == nullptr) {
+        // No path-local function can own an eligible fact, so avoid scanning the historical global fact vector.
+        return std::nullopt;
+    }
+    const auto fact_range = constant_fact_index.equal_range(constant_fact_location_hash(function->entry, value));
+    std::size_t latest_usable_fact_index{};
+    std::optional<Address> latest_usable_target;
+    for (auto candidate = fact_range.first; candidate != fact_range.second; ++candidate) {
+        const std::size_t fact_index = candidate->second;
+        if (latest_usable_target && fact_index <= latest_usable_fact_index) {
+            continue;
+        }
+        const auto& fact = context.constant_facts()[fact_index];
+        if (!fact.path_stable || fact.function_entry != function->entry || fact.instruction > source ||
+            fact.location != value) {
+            continue;
+        }
+        std::optional<Address> resolved_fact_target;
+        if (context.image().find_memory_region(fact.value)) {
+            resolved_fact_target = fact.value;
+        } else if (const auto translated = context.image().rva_to_va(static_cast<pe::Rva>(fact.value));
+                   translated && context.image().find_memory_region(*translated)) {
+            resolved_fact_target = *translated;
+        }
+        if (resolved_fact_target) {
+            // Reverse insertion order was observable before indexing; selecting the greatest retained position keeps
+            // the same newest-usable-fact rule even though unordered hash buckets have no iteration order contract.
+            latest_usable_fact_index = fact_index;
+            latest_usable_target = resolved_fact_target;
         }
     }
-    return std::nullopt;
+    return latest_usable_target;
 }
 
 /// Returns the address input of a LOAD or STORE p-code operation.
+/// @param context Analysis listing and PE mappings used to resolve direct or propagated addresses.
+/// @param source Instruction whose load/store operation supplied the address operand.
+/// @param operation P-code operation whose LOAD/STORE address input is selected.
+/// @param constant_fact_index Path-stable facts grouped for bounded function-local resolution.
+/// @return Mapped operand target if the selected value resolves; otherwise no address.
 [[nodiscard]] std::optional<Address> memory_operand(const AnalysisContext& context, Address source,
-                                                    const sleigh_runtime::PcodeOp& operation) {
+                                                    const sleigh_runtime::PcodeOp& operation,
+                                                    const ConstantFactLocationIndex& constant_fact_index) {
     if (operation.inputs.empty()) {
         return std::nullopt;
     }
     const auto index = operation.opcode == sleigh_runtime::PcodeOpcode::store && operation.inputs.size() >= 2
                            ? operation.inputs.size() - 2
                            : operation.inputs.size() - 1;
-    return resolve_memory_value(context, source, operation.inputs[index]);
+    return resolve_memory_value(context, source, operation.inputs[index], constant_fact_index);
 }
 
 /// Resolves an explicit instruction operand address as VA or image-relative RVA.
@@ -224,12 +273,49 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
     std::size_t external_call_references{};
     std::size_t references_attempted{};
     std::size_t references_added{};
+    std::size_t indexed_constant_facts{};
+    std::uint64_t constant_fact_index_build_microseconds{};
     bool broad_rescan = events.empty();
     bool cancelled = false;
     if (!context.options().reference) {
         span.result("disabled");
         return;
     }
+    const auto constant_fact_index_started = std::chrono::steady_clock::now();
+    const auto& constant_facts = context.constant_facts();
+    ConstantFactLocationIndex constant_fact_index;
+    constant_fact_index.reserve(constant_facts.size());
+    for (std::size_t fact_index = 0U; fact_index < constant_facts.size(); ++fact_index) {
+        if ((fact_index % 262144U) == 0U) {
+            context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
+                .analyzer = "Reference",
+                .phase = "indexing path-stable constant facts",
+                .completed = fact_index,
+                .total = constant_facts.size(),
+                .functions_examined = context.functions().size(),
+            });
+            if (cancellation.is_cancelled()) {
+                // A timeout must not spend the remainder of its grace period indexing facts the callback will not use.
+                cancelled = true;
+                break;
+            }
+        }
+        if (!constant_facts[fact_index].path_stable) {
+            // Unstable joins were never valid address substitutions in the original resolver.
+            continue;
+        }
+        const auto& fact = constant_facts[fact_index];
+        // Appending the retained position lets resolution preserve the original newest-usable-fact precedence.
+        constant_fact_index.emplace(constant_fact_location_hash(fact.function_entry, fact.location), fact_index);
+        ++indexed_constant_facts;
+    }
+    constant_fact_index_build_microseconds = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
+                                                              constant_fact_index_started)
+            .count());
+    span.attribute("recode.analyzer.constant_facts_indexed", static_cast<std::int64_t>(indexed_constant_facts));
+    span.attribute("recode.analyzer.constant_fact_index_build_us",
+                   static_cast<std::int64_t>(constant_fact_index_build_microseconds));
     const auto is_in_event_scope = [&](Address address) {
         if (events.empty()) {
             return true;
@@ -298,7 +384,7 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
                 continue;
             }
             ++pcode_load_store_inspected;
-            const auto target = memory_operand(context, address, operation);
+            const auto target = memory_operand(context, address, operation, constant_fact_index);
             if (!target || !context.image().find_memory_region(*target)) {
                 ++pcode_resolution_failures;
                 continue;

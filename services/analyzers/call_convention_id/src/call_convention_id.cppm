@@ -165,10 +165,12 @@ private:
     return recode::decompiler::make_x86_64_architecture();
 }
 
-/// Returns the exclusive native function end used by the frontend.
+/// Returns the exclusive native function end from provider bounds, compact ranges, or expanded-byte fallback.
 [[nodiscard]] std::optional<std::uint64_t> function_end(const Function& function) {
     if (function.provider_end)
         return *function.provider_end + 1U;
+    if (!function.body_ranges.empty())
+        return function.body_ranges.back().end + 1U;
     if (function.body.empty())
         return std::nullopt;
     return *function.body.rbegin() + 1U;

@@ -6,6 +6,17 @@ SectionAlignment-rounded extents are used to detect section overlap, while the m
 by the declared `SizeOfImage`. This accepts binaries whose final section content ends exactly at `SizeOfImage` even
 when unused alignment padding would extend beyond it; no bytes outside the declared image become readable.
 
+`LoadedPeImage::read_memory_window` provides a checked, zero-copy `std::span` over up to the requested number of bytes
+in one mapped region. It can return a shorter span at a region boundary and optionally enforces execute permission,
+allowing instruction decoders to avoid both a heap copy and a second region lookup. The span borrows the image storage
+and is invalidated when the image is moved or destroyed; callers needing independent ownership can continue to use
+`read_memory`.
+
+The loaded image retains the public header/section order and builds a separate address-sorted region index. Point
+lookups, executable permission checks, and mapped byte reads use binary search instead of rescanning every section.
+PE validation rejects overlapping virtual regions before this index is built, so the index returns the same owning
+region for every non-empty range while preserving original first-match behavior for zero-length boundary queries.
+
 - [`pe_loader_service.cppm`](pe_loader_service.cppm) exposes `PeLoaderService`, `PeImage`, generic memory regions, architecture facts, and serializable PE details.
 - Named exports are classified as functions when their target is executable, or when they are forwarders; targets in non-executable sections become data symbols so search and project consumers can preserve exported globals.
 - Canonical x86 Sleigh language IDs are selected from the COFF machine enum, while `PeLoadResult.details.machine` remains a human-readable display label; this keeps downstream decoders and ABI profile selection independent of presentation wording.

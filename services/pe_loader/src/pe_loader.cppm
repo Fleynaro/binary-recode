@@ -1049,6 +1049,8 @@ public:
         std::optional<GlobalPointerDirectory> global_pointer_directory;
         /// Header and section regions that define valid virtual reads and effective permissions.
         std::vector<MemoryRegion> memory_regions;
+        /// Indices into `memory_regions`, sorted by preferred virtual address for bounded hot-path lookups.
+        std::vector<std::size_t> memory_region_indices_by_start;
         /// Zero-initialized image-sized buffer with headers and file-backed section bytes copied into their RVAs.
         std::vector<Byte> mapped_image;
         /// Parsed ordinary imports with source lookup slots and destination IAT slots.
@@ -1290,25 +1292,59 @@ public:
     /// @param size Number of bytes that must fit in one region; defaults to a point lookup.
     /// @return A value copy of the owning region, or empty when the range is unmapped or crosses its boundary.
     [[nodiscard]] std::optional<MemoryRegion> find_memory_region(Va address, std::uint64_t size = 1) const noexcept {
-        for (const auto& region : storage_->memory_regions) {
-            if (address < region.start) {
-                continue;
+        if (size == 0U) {
+            // Preserve the original first-match behavior for zero-length queries at touching region boundaries.
+            for (const auto& region : storage_->memory_regions) {
+                if (address < region.start) {
+                    continue;
+                }
+                const auto offset = address - region.start;
+                if (offset <= region.size) {
+                    return region;
+                }
             }
-            const auto offset = address - region.start;
-            if (offset <= region.size && size <= region.size - offset) {
-                return region;
-            }
+            return std::nullopt;
+        }
+        const auto region_index = memory_region_index_at(address);
+        if (!region_index) {
+            return std::nullopt;
+        }
+        const auto& region = storage_->memory_regions[*region_index];
+        const auto offset = address - region.start;
+        if (offset <= region.size && size <= region.size - offset) {
+            return region;
         }
         return std::nullopt;
     }
 
-    /// Reports whether a complete virtual range belongs to executable memory.
+    /// Reports whether an address belongs to any mapped header or section byte without copying region metadata.
+    /// @param address Preferred VA to check.
+    /// @return True when one complete byte at the address belongs to a mapped region.
+    [[nodiscard]] bool is_mapped(Va address) const noexcept {
+        const auto region_index = memory_region_index_at(address);
+        if (!region_index) {
+            return false;
+        }
+        const auto& region = storage_->memory_regions[*region_index];
+        return address - region.start < region.size;
+    }
+
+    /// Reports whether a complete range belongs to an executable mapped region without copying its metadata.
     /// @param address First preferred virtual address to test.
     /// @param size Number of bytes that must fit in one executable region; defaults to a point lookup.
-    /// @return True only when the entire range is mapped by a region with execute permission.
+    /// @return True only when the entire range belongs to one executable region.
     [[nodiscard]] bool is_executable(Va address, std::uint64_t size = 1) const noexcept {
-        const auto region = find_memory_region(address, size);
-        return region.has_value() && region->executable;
+        if (size == 0U) {
+            const auto region = find_memory_region(address, 0U);
+            return region && region->executable;
+        }
+        const auto region_index = memory_region_index_at(address);
+        if (!region_index) {
+            return false;
+        }
+        const auto& region = storage_->memory_regions[*region_index];
+        const auto offset = address - region.start;
+        return region.executable && offset <= region.size && size <= region.size - offset;
     }
 
     /// Converts an RVA backed by file bytes to its raw file offset.
@@ -1390,6 +1426,51 @@ public:
         return static_cast<Rva>(delta);
     }
 
+    /// Borrows a bounded window from one mapped region without copying image-backed storage.
+    /// @param address First preferred VA to read; it must begin inside one mapped region.
+    /// @param maximum_size Upper bound for the returned window; the region tail may make the result shorter.
+    /// @param require_executable True when the owning region must carry execute permission.
+    /// @return A read-only span of at most `maximum_size` bytes, including zero-filled tails, or a checked failure.
+    /// @remarks The span borrows this image's storage and is invalidated when the image is moved or destroyed. Short
+    /// windows allow instruction decoders to read up to a region boundary without a second region lookup or a copy.
+    /// Failure: Returns `overflow`, `outside_image`, or `unmapped` for unrepresentable, out-of-image, gap, or denied
+    /// ranges.
+    [[nodiscard]] std::expected<std::span<const Byte>, MemoryError>
+    read_memory_window(Va address, std::uint64_t maximum_size, bool require_executable = false) const {
+        const auto reject = [&](MemoryErrorCode code, std::string message)
+            -> std::expected<std::span<const Byte>, MemoryError> {
+            MemoryError error{code, address, maximum_size, std::move(message)};
+            log_memory_failure("read_memory_window", error);
+            return std::unexpected(std::move(error));
+        };
+        if (maximum_size > std::numeric_limits<std::size_t>::max()) {
+            return reject(MemoryErrorCode::overflow, "Requested memory range is too large");
+        }
+        const auto rva = va_to_rva(address);
+        if (!rva) {
+            return reject(MemoryErrorCode::outside_image, "Requested address is outside SizeOfImage");
+        }
+        const auto region_index = memory_region_index_at(address);
+        if (region_index) {
+            const auto& region = storage_->memory_regions[*region_index];
+            const auto offset = address - region.start;
+            if (offset < region.size) {
+                if (require_executable && !region.executable) {
+                    return reject(MemoryErrorCode::unmapped, "Requested memory region is not executable");
+                }
+                const auto available_in_image = storage_->optional.size_of_image - *rva;
+                const auto available_in_region = region.size - offset;
+                const auto window_size = static_cast<std::size_t>(std::min<std::uint64_t>(
+                    {maximum_size, available_in_image, available_in_region}));
+                if (window_size == 0U) {
+                    return reject(MemoryErrorCode::unmapped, "Requested memory region has no readable bytes");
+                }
+                return std::span<const Byte>{storage_->mapped_image}.subspan(static_cast<std::size_t>(*rva), window_size);
+            }
+        }
+        return reject(MemoryErrorCode::unmapped, "Requested range crosses an unmapped image gap");
+    }
+
     /// Reads bytes from a mapped region and returns zero-filled virtual tails.
     /// @param address First preferred VA to read; it must begin in the loaded image.
     /// @param size Requested byte count; the entire range must fit one mapped region and one host allocation.
@@ -1411,9 +1492,11 @@ public:
         if (!rva || size > storage_->optional.size_of_image - *rva) {
             return reject(MemoryErrorCode::outside_image, "Requested memory range is outside SizeOfImage");
         }
-        for (const auto& region : storage_->memory_regions) {
-            const auto delta = address >= region.start ? address - region.start : 0;
-            if (address >= region.start && delta <= region.size && size <= region.size - delta) {
+        const auto region_index = memory_region_index_at(address);
+        if (region_index) {
+            const auto& region = storage_->memory_regions[*region_index];
+            const auto delta = address - region.start;
+            if (delta <= region.size && size <= region.size - delta) {
                 const auto image_offset = static_cast<std::size_t>(*rva);
                 return std::vector<Byte>(storage_->mapped_image.begin() + image_offset,
                                          storage_->mapped_image.begin() + image_offset +
@@ -1488,6 +1571,23 @@ public:
     }
 
 private:
+    /// Finds the sorted-index candidate that begins before an address without copying the region's name or flags.
+    /// @param address Preferred VA used for the point lookup.
+    /// @return The unique containing-or-end-boundary region index, or empty when the address is in a gap.
+    [[nodiscard]] std::optional<std::size_t> memory_region_index_at(Va address) const noexcept {
+        const auto& order = storage_->memory_region_indices_by_start;
+        const auto after = std::upper_bound(
+            order.begin(), order.end(), address, [&](Va query, std::size_t index) {
+                return query < storage_->memory_regions[index].start;
+            });
+        if (after == order.begin()) {
+            return std::nullopt;
+        }
+        const auto index = *std::prev(after);
+        const auto& region = storage_->memory_regions[index];
+        return address - region.start <= region.size ? std::optional<std::size_t>{index} : std::nullopt;
+    }
+
     /// Unique owner for all image data; keeping it non-null makes every read-only accessor safe after construction.
     std::unique_ptr<Storage> storage_;
 
@@ -2761,6 +2861,21 @@ private:
                 (section.characteristics & section_characteristics::memory_write) != 0,
                 (section.characteristics & section_characteristics::memory_execute) != 0, true, false, section.index});
         }
+        try {
+            auto& region_order = storage_.memory_region_indices_by_start;
+            region_order.resize(storage_.memory_regions.size());
+            std::iota(region_order.begin(), region_order.end(), std::size_t{});
+        } catch (const std::bad_alloc&) {
+            return parse_failure<void>(ParseErrorCode::limit_exceeded, storage_.memory_regions.size(),
+                                       "Unable to allocate the mapped-region lookup index");
+        }
+        // PE validation rejects virtual overlap before mapping, so one predecessor in this sorted side index is the
+        // complete ownership test while the public region vector remains in header/section-table order.
+        std::ranges::sort(storage_.memory_region_indices_by_start, [this](std::size_t left, std::size_t right) {
+            const auto& left_region = storage_.memory_regions[left];
+            const auto& right_region = storage_.memory_regions[right];
+            return std::tie(left_region.start, left) < std::tie(right_region.start, right);
+        });
         return {};
     }
 

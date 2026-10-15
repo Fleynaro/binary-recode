@@ -322,7 +322,7 @@ TEST(PeLoaderFixture, LoadsHeaders) {
     EXPECT_EQ(image.optional_header().address_of_entry_point, 0x2eebU);
 }
 
-/// Verifies the checked entry-point translation and complete executable-range lookup used by analysis.
+/// Verifies the checked entry-point translation and indexed region ownership used by analysis hot paths.
 TEST(PeLoaderFixture, ResolvesEntryPointAndExecutableRanges) {
     const auto image = load_fixture();
     ASSERT_TRUE(image.entry_point_va().has_value());
@@ -336,6 +336,22 @@ TEST(PeLoaderFixture, ResolvesEntryPointAndExecutableRanges) {
     ASSERT_NE(non_executable, image.memory_regions().end());
     EXPECT_FALSE(image.is_executable(non_executable->start, 16));
     EXPECT_FALSE(image.find_memory_region(0x140000FFF, 2).has_value());
+    // Compare both boundary bytes of every loader region against the original ordered-vector lookup contract.
+    for (const auto& expected_region : image.memory_regions()) {
+        const std::array<pe::Va, 2> points{expected_region.start, expected_region.start + expected_region.size - 1U};
+        for (const pe::Va address : points) {
+            const auto linear = std::find_if(image.memory_regions().begin(), image.memory_regions().end(),
+                                             [&](const pe::MemoryRegion& region) {
+                                                 return address >= region.start &&
+                                                        address - region.start < region.size;
+                                             });
+            const auto indexed = image.find_memory_region(address);
+            ASSERT_NE(linear, image.memory_regions().end());
+            ASSERT_TRUE(indexed.has_value());
+            EXPECT_EQ(indexed->start, linear->start);
+            EXPECT_EQ(indexed->name, linear->name);
+        }
+    }
 }
 
 /// Verifies the XOR-decoded Rich records and every non-empty directory RVA/raw-offset pair.
@@ -702,8 +718,18 @@ TEST(PeLoaderFixture, ReadsMappedMemory) {
     const auto text = image.read_memory(0x140001000ULL, 4);
     ASSERT_TRUE(text.has_value());
     EXPECT_EQ((*text)[0], image.file_bytes()[0x600]);
+    const auto text_window = image.read_memory_window(0x140001000ULL, 16U, true);
+    ASSERT_TRUE(text_window.has_value());
+    ASSERT_EQ(text_window->size(), 16U);
+    EXPECT_TRUE(std::ranges::equal(text_window->first(4U), std::span<const pe::Byte>{*text}));
+    EXPECT_EQ((*text_window)[0], image.file_bytes()[0x600]);
+    const auto boundary_window = image.read_memory_window(0x140084ffeULL, 16U, true);
+    ASSERT_TRUE(boundary_window.has_value());
+    EXPECT_EQ(boundary_window->size(), 2U);
     const auto gap = image.read_byte(0x140000600ULL);
     EXPECT_FALSE(gap.has_value());
+    const auto non_executable_window = image.read_memory_window(0x140085000ULL, 16U, true);
+    EXPECT_FALSE(non_executable_window.has_value());
     const auto invalid = image.read_byte(0x1400b6000ULL);
     EXPECT_FALSE(invalid.has_value());
 }

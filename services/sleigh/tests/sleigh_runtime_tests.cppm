@@ -1,3 +1,6 @@
+// Test module purpose: These cases exercise the public compiled-SLA decoder boundary with real x86-64 instruction
+// bytes, preserving Ghidra-compatible instruction facts and p-code while guarding adapter optimizations such as
+// constructor-mask memoization.
 #include <gtest/gtest.h>
 import std;
 
@@ -125,6 +128,16 @@ TEST(SleighRuntime, DecodesStackAdjustment) {
     EXPECT_EQ(result->pcode[8].opcode, sleigh_runtime::PcodeOpcode::int_equal);
     ASSERT_TRUE(result->pcode[2].output.has_value());
     expect_varnode(*result->pcode[2].output, "register", 0x20U, 8U);
+
+    // The same constructor with a different immediate must reuse the cached decision path without changing masks.
+    const std::array<std::uint8_t, 4> alternate_immediate{0x48, 0x83, 0xec, 0x20};
+    const auto repeated = decoder.decode(0x140000101ULL, alternate_immediate, x86_64_context());
+    ASSERT_TRUE(repeated.has_value()) << repeated.error().message;
+    EXPECT_EQ(repeated->instruction_mask, result->instruction_mask);
+    ASSERT_EQ(repeated->operands.size(), result->operands.size());
+    for (std::size_t index = 0; index < result->operands.size(); ++index) {
+        EXPECT_EQ(repeated->operands[index].value_mask, result->operands[index].value_mask);
+    }
 }
 
 /// Verifies dynamic memory addressing, a register input, and the STORE operation.

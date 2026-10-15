@@ -171,7 +171,7 @@ private:
                               context.constant_facts_.size(), context.bookmarks_.size(), context.address_tables_.size(),
                               context.embedded_media_.size(), context.pdb_symbols_.size(), context.pdb_types_.size(),
                               context.data_archives_.size(), context.external_entries_.size(), context.strings_.size(),
-                              context.potential_function_starts_.size(), context.function_candidate_proposals_.size()};
+                              context.potential_function_starts_.size(), context.function_candidate_proposal_count_};
         for (const auto& [address, function] : context.functions_) {
             static_cast<void>(address);
             counts.named_functions += function.name_source != SymbolSource::default_source ? 1U : 0U;
@@ -208,7 +208,9 @@ private:
         add_progress_duration(analyzer, elapsed);
         analyzer.input_event_count += static_cast<std::uint64_t>(input_event_count);
         analyzer.input_address_count += static_cast<std::uint64_t>(input_address_count);
-        analyzer.emitted_event_count += static_cast<std::uint64_t>(output_events.size());
+        for (const auto& event : output_events) {
+            analyzer.emitted_event_count += event.source_event_count;
+        }
         const auto delta = [&](std::size_t after_count, std::size_t before_count) {
             return static_cast<std::int64_t>(after_count) - static_cast<std::int64_t>(before_count);
         };
@@ -322,11 +324,6 @@ private:
         return changed;
     }
 
-    /// Returns whether an event kind is present in an analyzer trigger set.
-    [[nodiscard]] static bool triggered_by(const AnalyzerDescriptor& descriptor, EventKind kind) {
-        return descriptor.triggers.contains(kind);
-    }
-
 public:
     /// Creates a manager attached to one mutable analysis context.
     explicit AutoAnalysisManager(AnalysisContext& context) : context_(context) {}
@@ -429,7 +426,7 @@ public:
                            std::array{telemetry::Field{"recode.analysis.registered_analyzer_count",
                                                        static_cast<std::int64_t>(registry_.analyzers().size())}});
             analysis_span.result("cancelled");
-            context_.pending_events_.clear();
+            context_.clear_pending_events();
             for (const auto& analyzer : registry_.analyzers()) {
                 try {
                     analyzer->analysis_ended(context_, true);
@@ -454,17 +451,23 @@ public:
             cancellation_.reset();
             return result;
         }
-        std::size_t prerequisite_failure_count = 0;
+        // Descriptors are immutable after registration. Snapshot them once so million-event dispatch does not
+        // repeatedly allocate each analyzer's trigger set and prerequisite strings.
+        std::vector<AnalyzerDescriptor> descriptors;
+        descriptors.reserve(registry_.analyzers().size());
         for (const auto& analyzer : registry_.analyzers()) {
-            const auto descriptor = analyzer->descriptor();
+            descriptors.push_back(analyzer->descriptor());
+        }
+        std::size_t prerequisite_failure_count = 0;
+        for (const auto& descriptor : descriptors) {
             for (const auto& prerequisite : descriptor.prerequisites) {
-                const auto dependency =
-                    std::find_if(registry_.analyzers().begin(), registry_.analyzers().end(),
-                                 [&](const auto& candidate) { return candidate->descriptor().name == prerequisite; });
-                if (dependency == registry_.analyzers().end()) {
+                const auto dependency = std::find_if(
+                    descriptors.begin(), descriptors.end(),
+                    [&](const AnalyzerDescriptor& candidate) { return candidate.name == prerequisite; });
+                if (dependency == descriptors.end()) {
                     result.errors.push_back(descriptor.name + ": missing prerequisite analyzer " + prerequisite);
                     ++prerequisite_failure_count;
-                } else if (dependency->get()->descriptor().priority >= descriptor.priority) {
+                } else if (dependency->priority >= descriptor.priority) {
                     result.errors.push_back(descriptor.name +
                                             ": prerequisite must have a higher priority: " + prerequisite);
                     ++prerequisite_failure_count;
@@ -508,11 +511,18 @@ public:
             cancellation_.reset();
             return result;
         }
+        constexpr std::size_t event_kind_slots = static_cast<std::size_t>(EventKind::constant_added) + 1U;
+        std::array<std::vector<std::size_t>, event_kind_slots> analyzers_by_event_kind;
+        for (std::size_t analyzer_index = 0; analyzer_index < descriptors.size(); ++analyzer_index) {
+            for (const EventKind kind : descriptors[analyzer_index].triggers) {
+                analyzers_by_event_kind[static_cast<std::size_t>(kind)].push_back(analyzer_index);
+            }
+        }
         std::vector<AnalyzerProgressEntry> analyzer_progress;
         analyzer_progress.reserve(registry_.analyzers().size());
         std::size_t enabled_analyzer_count{};
-        for (const auto& analyzer : registry_.analyzers()) {
-            const auto name = analyzer->descriptor().name;
+        for (const auto& descriptor : descriptors) {
+            const auto& name = descriptor.name;
             const bool enabled = analyzer_enabled(context_.options(), name).value_or(true);
             analyzer_progress.push_back(AnalyzerProgressEntry{
                 .id = name,
@@ -566,6 +576,9 @@ public:
         }
         std::priority_queue<PendingTask, std::vector<PendingTask>, TaskOrder> queue;
         std::map<std::size_t, std::vector<AnalysisEvent>> pending;
+        /// Keeps address uniqueness checks near-linear while event batches accumulate for each analyzer.
+        std::map<std::size_t, std::map<std::pair<EventKind, bool>, std::unordered_set<Address>>>
+            pending_address_index;
         std::set<std::size_t> scheduled;
         std::uint64_t schedule_sequence = 1;
         std::size_t processed_events = 0;
@@ -577,32 +590,80 @@ public:
         bool event_limit_reached = false;
         auto dispatch = [&](const std::vector<AnalysisEvent>& events) {
             for (const auto& event : events) {
-                if (++dispatched_events > context_.options().maximum_events) {
+                const std::size_t maximum_events = context_.options().maximum_events;
+                const std::size_t remaining_events = dispatched_events < maximum_events
+                                                         ? maximum_events - dispatched_events
+                                                         : 0U;
+                const std::size_t accepted_source_events = static_cast<std::size_t>(std::min<std::uint64_t>(
+                    event.source_event_count, static_cast<std::uint64_t>(remaining_events)));
+                if (accepted_source_events == 0U) {
                     result.errors.push_back("AutoAnalysisManager: maximum event count exceeded");
                     event_limit_reached = true;
                     return;
                 }
-                for (std::size_t index = 0; index < registry_.analyzers().size(); ++index) {
-                    const auto descriptor = registry_.analyzers()[index]->descriptor();
-                    if (!triggered_by(descriptor, event.kind)) {
-                        continue;
-                    }
-                    ++triggered_dispatches;
+                // A final partial batch exposes only mutations within the budget, matching unbatched dispatch order.
+                AnalysisEvent accepted_event = event;
+                if (accepted_source_events < event.source_event_count) {
+                    accepted_event.addresses.resize(accepted_source_events);
+                    accepted_event.source_event_count = accepted_source_events;
+                    // The coalesced batch does not retain each source sequence, so a partial prefix cannot prove
+                    // which mutation was last accepted for analyzer checkpoint suppression.
+                    accepted_event.last_sequence = 0U;
+                }
+                dispatched_events += accepted_source_events;
+                const bool limit_exceeded_after_batch = accepted_source_events < event.source_event_count;
+                const auto event_kind_index = static_cast<std::size_t>(accepted_event.kind);
+                if (event_kind_index >= analyzers_by_event_kind.size()) {
+                    result.errors.push_back("AutoAnalysisManager: unknown analysis event kind");
+                    event_limit_reached = true;
+                    return;
+                }
+                for (const std::size_t index : analyzers_by_event_kind[event_kind_index]) {
+                    const auto& descriptor = descriptors[index];
+                    triggered_dispatches += accepted_source_events;
                     auto& target = pending[index];
                     auto existing = std::find_if(target.begin(), target.end(), [&](const AnalysisEvent& queued) {
-                        return queued.kind == event.kind && queued.removed == event.removed;
+                        return queued.kind == accepted_event.kind && queued.removed == accepted_event.removed;
                     });
                     if (existing == target.end()) {
-                        target.push_back(event);
+                        if (accepted_event.kind != EventKind::code_added) {
+                            auto& indexed_addresses = pending_address_index[index][{accepted_event.kind,
+                                                                                   accepted_event.removed}];
+                            // The unbatched scheduler discarded repeated addresses after the first source event.
+                            std::size_t unique_address_count{};
+                            for (const Address address : accepted_event.addresses) {
+                                if (!indexed_addresses.insert(address).second) {
+                                    continue;
+                                }
+                                accepted_event.addresses[unique_address_count++] = address;
+                            }
+                            accepted_event.addresses.resize(unique_address_count);
+                        }
+                        target.push_back(accepted_event);
+                        coalesced_events += accepted_source_events - 1U;
                     } else {
-                        ++coalesced_events;
-                        for (const Address address : event.addresses) {
-                            if (std::find(existing->addresses.begin(), existing->addresses.end(), address) ==
-                                existing->addresses.end()) {
+                        coalesced_events += accepted_source_events;
+                        existing->source_event_count += accepted_source_events;
+                        if (accepted_event.kind == EventKind::code_added) {
+                            // Code-unit creation is unique by address; appending keeps the source's discovery order.
+                            existing->addresses.insert(existing->addresses.end(), accepted_event.addresses.begin(),
+                                                       accepted_event.addresses.end());
+                        } else {
+                            auto& indexed_addresses =
+                                pending_address_index[index][{accepted_event.kind, accepted_event.removed}];
+                            for (const Address address : accepted_event.addresses) {
+                                if (!indexed_addresses.insert(address).second) {
+                                    continue;
+                                }
                                 existing->addresses.push_back(address);
                             }
                         }
-                        existing->sequence = std::min(existing->sequence, event.sequence);
+                        existing->sequence = std::min(existing->sequence, accepted_event.sequence);
+                        // A merged scheduler batch is safely stale only when both complete source ranges have known
+                        // endpoints. Keep zero as the conservative unknown marker after any partial/legacy input.
+                        existing->last_sequence = existing->last_sequence == 0U || accepted_event.last_sequence == 0U
+                                                      ? 0U
+                                                      : std::max(existing->last_sequence, accepted_event.last_sequence);
                     }
                     if (scheduled.insert(index).second) {
                         queue.push(PendingTask{index, descriptor.priority, descriptor.name, schedule_sequence++});
@@ -610,12 +671,17 @@ public:
                         maximum_queue_depth = std::max(maximum_queue_depth, queue.size());
                     }
                 }
+                if (limit_exceeded_after_batch) {
+                    result.errors.push_back("AutoAnalysisManager: maximum event count exceeded");
+                    event_limit_reached = true;
+                    return;
+                }
             }
         };
         for (const Address seed : seeds) {
             context_.emit(EventKind::memory_added, seed);
         }
-        dispatch(std::exchange(context_.pending_events_, std::vector<AnalysisEvent>{}));
+        dispatch(context_.take_pending_events());
         while (!queue.empty()) {
             if (++processed_events > context_.options().maximum_events) {
                 result.errors.push_back("AutoAnalysisManager: maximum event count exceeded");
@@ -631,6 +697,7 @@ public:
             scheduled.erase(task.index);
             auto events = std::move(pending[task.index]);
             pending.erase(task.index);
+            pending_address_index.erase(task.index);
             const auto progress_entry = std::ranges::find(analyzer_progress, task.name,
                                                           &AnalyzerProgressEntry::id);
             if (progress_entry != analyzer_progress.end()) {
@@ -644,8 +711,8 @@ public:
             }
             telemetry::Span analyzer_span{"analysis.legacy_analyzer", telemetry::current_operation_id(),
                                           telemetry::SpanKind::internal, "analyzer"};
+            const auto& descriptor = descriptors[task.index];
             analyzer_span.attribute("recode.analysis.analyzer_id", task.name);
-            const auto descriptor = registry_.analyzers()[task.index]->descriptor();
             if (const auto enabled = analyzer_enabled(context_.options(), task.name))
                 analyzer_span.attribute("recode.analysis.enabled", *enabled);
             analyzer_span.attribute("recode.analysis.priority", static_cast<std::int64_t>(descriptor.priority));
@@ -659,7 +726,8 @@ public:
             }
             analyzer_span.attribute("recode.analysis.trigger_kinds", trigger_names);
             analyzer_span.attribute("recode.analysis.input_event_count", static_cast<std::int64_t>(events.size()));
-            std::set<Address> input_addresses;
+            // Only the unique cardinality is reported, so hashing avoids ordered-tree work for large code batches.
+            std::unordered_set<Address> input_addresses;
             std::map<EventKind, std::int64_t> event_counts;
             for (const auto& event : events) {
                 ++event_counts[event.kind];
@@ -673,13 +741,8 @@ public:
             const auto artifacts_before = artifact_counts(context_);
             record_artifact_counts(analyzer_span, artifacts_before, "input");
             const auto mutations_before = context_.mutation_counts_;
-            std::size_t processed_analyzer_count = 0;
-            for (const auto& [address, instruction] : context_.instructions_) {
-                static_cast<void>(address);
-                processed_analyzer_count += instruction.instruction.bytes.size();
-            }
             analyzer_span.attribute("recode.analysis.input.instruction_byte_count",
-                                    static_cast<std::int64_t>(processed_analyzer_count));
+                                    static_cast<std::int64_t>(context_.instruction_byte_count()));
             analyzer_span.attribute("recode.analysis.input.memory_region_count",
                                     static_cast<std::int64_t>(context_.image().memory_regions().size()));
             analyzer_span.attribute("recode.analysis.input.import_descriptor_count",
@@ -776,7 +839,8 @@ public:
                 std::map<EventKind, std::int64_t> output_event_counts;
                 std::map<EventKind, std::int64_t> output_removed_event_counts;
                 for (const auto& event : context_.pending_events_) {
-                    ++(event.removed ? output_removed_event_counts : output_event_counts)[event.kind];
+                    (event.removed ? output_removed_event_counts : output_event_counts)[event.kind] +=
+                        static_cast<std::int64_t>(event.source_event_count);
                 }
                 for (const auto& [kind, count] : output_event_counts) {
                     const std::string key = "recode.analysis.output_event." + std::string{event_kind_name(kind)} + ".count";
@@ -871,18 +935,19 @@ public:
                                  "Failed " + task.name);
             }
             context_.active_analyzer_name_.clear();
-            dispatch(std::exchange(context_.pending_events_, std::vector<AnalysisEvent>{}));
+            dispatch(context_.take_pending_events());
         }
         if (result.cancelled) {
             // Mutations performed before cancellation are retained by the context, but
             // their follow-up work must not leak into a later independent run. The caller
             // can explicitly request re-analysis when it is ready to resume.
             pending.clear();
+            pending_address_index.clear();
             scheduled.clear();
             while (!queue.empty()) {
                 queue.pop();
             }
-            context_.pending_events_.clear();
+            context_.clear_pending_events();
         }
         for (auto& analyzer : analyzer_progress) {
             if (analyzer.state != AnalyzerProgressState::pending)
@@ -1031,9 +1096,11 @@ public:
             }
             return analyze(std::span<const Address>{});
         }
+        std::unordered_set<Address> requeued_code_addresses;
         for (const Address address : restrict_set) {
             context_.emit(EventKind::memory_added, address);
-            if (context_.instructions().contains(address)) {
+            // Keep code-added addresses unique so dispatch can append this event family without a per-address search.
+            if (context_.instructions().contains(address) && requeued_code_addresses.insert(address).second) {
                 context_.emit(EventKind::code_added, address);
             }
             if (context_.data().contains(address)) {

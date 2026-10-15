@@ -14,6 +14,9 @@
  * limitations under the License.
  */
 
+// Module purpose: This partition defines the native Sleigh symbol graph, constructor patterns, and decision trees
+// loaded from compiled SLA files. Subtables own the immutable resolver trees used by instruction decode; their cached
+// path masks preserve Ghidra's constructor-bit semantics while avoiding repeated tree walks for recurring opcodes.
 export module sleigh_runtime:slghsymbol;
 import std;
 
@@ -2642,10 +2645,21 @@ public:
 };
 
 class SubtableSymbol : public TripleSymbol {
+    /// Stores the fixed instruction bits reconstructed for one constructor and nested-parser byte offset.
+    struct CachedConstructorMask {
+        /// Bit mask contributed by the selected decision path at this byte offset.
+        vector<uint1> mask;
+        /// Expected bit values constrained by the same decision path.
+        vector<uint1> value;
+    };
+
     TokenPattern* pattern;
     bool beingbuilt, errors;
     vector<Constructor*> construct; // All the Constructors in this table
     DecisionNode* decisiontree;
+    /// Memoizes immutable decision-tree path results; the shared runtime lock serializes lazy cache population.
+    mutable std::map<const Constructor*, std::map<int4, CachedConstructorMask>, std::less<const Constructor*>>
+        constructor_mask_cache;
 
 public:
     SubtableSymbol(void) {
@@ -2676,10 +2690,17 @@ public:
     void addConstructor(Constructor* ct) {
         ct->setId(construct.size());
         construct.push_back(ct);
+        // A later tree rebuild can introduce this constructor, so never retain memoized paths across membership edits.
+        constructor_mask_cache.clear();
     }
+    /// Builds the immutable resolver tree and invalidates mask results derived from any previous tree shape.
+    /// @param props Collects identical/conflicting constructor-pattern diagnostics for this subtable.
+    /// @return No value; later decode calls use the new tree and populate its path-mask cache lazily.
     void buildDecisionTree(DecisionProperties& props) { // Associate pattern disjoints to constructors
         if (pattern == (TokenPattern*)0)
             return; // Pattern not fully formed
+        // The cached masks encode decision fields, so retaining them across a tree rebuild would return stale bits.
+        constructor_mask_cache.clear();
         Pattern* pat;
         decisiontree = new DecisionNode((DecisionNode*)0);
         for (int4 i = 0; i < construct.size(); ++i) {
@@ -2734,10 +2755,50 @@ public:
     const DisjointPattern* getConstructorPattern(const Constructor* target) const {
         return decisiontree == nullptr ? nullptr : decisiontree->findPattern(target);
     }
-    /// Returns the full instruction mask/value assembled from the decision path.
+    /// Returns the full instruction mask/value assembled from the decision path, reusing immutable results by offset.
+    /// @param target Constructor selected by the decoded instruction and nested operand states.
+    /// @param mask Output bit mask; cached path bits are OR-ed into existing caller contributions.
+    /// @param value Output expected bits; cached path values are OR-ed into existing caller contributions.
+    /// @param base_offset Byte offset of this subtable within its enclosing instruction.
+    /// @return True when this decision tree contains `target`; false when no path identifies it.
+    /// @remarks Lazy memoization is safe because the loaded decision tree is immutable and decoder use is serialized
+    /// by the shared runtime mutex. Cache keys include nested offsets because a constructor can be reused in operands.
     bool getConstructorMask(const Constructor* target, vector<uint1>& mask, vector<uint1>& value,
                             int4 base_offset = 0) const {
-        return decisiontree != nullptr && decisiontree->findPathMask(target, mask, value, base_offset);
+        // A subtable without a built decision tree has no stable path to memoize yet.
+        if (decisiontree == nullptr)
+            return false;
+        if (const auto target_masks = constructor_mask_cache.find(target); target_masks != constructor_mask_cache.end()) {
+            if (const auto cached = target_masks->second.find(base_offset); cached != target_masks->second.end()) {
+                // Most decoded instructions repeat a constructor; apply its immutable delta instead of searching every
+                // decision-tree node again.
+                if (mask.size() < cached->second.mask.size()) {
+                    mask.resize(cached->second.mask.size(), 0);
+                    value.resize(mask.size(), 0);
+                }
+                for (std::size_t index = 0; index < cached->second.mask.size(); ++index) {
+                    mask[index] |= cached->second.mask[index];
+                    value[index] |= cached->second.value[index];
+                }
+                return true;
+            }
+        }
+
+        CachedConstructorMask discovered;
+        // Constructors can be referenced from nested parser states that belong to another subtable.
+        if (!decisiontree->findPathMask(target, discovered.mask, discovered.value, base_offset))
+            return false;
+        const auto [cached, inserted] = constructor_mask_cache[target].try_emplace(base_offset, std::move(discovered));
+        static_cast<void>(inserted);
+        if (mask.size() < cached->second.mask.size()) {
+            mask.resize(cached->second.mask.size(), 0);
+            value.resize(mask.size(), 0);
+        }
+        for (std::size_t index = 0; index < cached->second.mask.size(); ++index) {
+            mask[index] |= cached->second.mask[index];
+            value[index] |= cached->second.value[index];
+        }
+        return true;
     }
     /// Returns the mask collected along the parser-selected decision branch.
     bool getResolvedConstructorMask(ParserWalker& walker, const Constructor* target, vector<uint1>& mask,

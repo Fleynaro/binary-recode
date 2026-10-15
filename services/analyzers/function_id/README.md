@@ -3,6 +3,12 @@
 This analyzer uses the existing [`../../function_id/`](../../function_id/) parser, hasher, and
 scoring implementation. [`src/function_id.cppm`](src/function_id.cppm) only adapts native function
 bodies and PE relocations to that public API; it does not duplicate FID storage or hashing.
+The analyzer indexes PE relocation intervals once per pass and reports periodic function/instruction progress while
+hashing, so operand relocation checks do not scan the full image table for each function.
+After its initial full pass, it uses function lifecycle events to reconsider only affected entries and reuses an exact
+instruction-start signature's database answer for metadata-only changes. Option, database, context, or incomplete-event
+changes invalidate that coverage and force a full pass; cached matches are reapplied through the normal name-priority
+and symbol APIs.
 
 [`tests/function_id_analyzer_tests.cppm`](tests/function_id_analyzer_tests.cppm) queries the genuine
 packed fixture in [`tests/data/`](tests/data/). [`CMakeLists.txt`](CMakeLists.txt) defines the local

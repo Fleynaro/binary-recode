@@ -1,3 +1,6 @@
+// This module verifies the observable Data Reference contract against its real relocation-backed PE fixture. It covers
+// discovered data-origin relations, the prohibition on function creation from data, and reuse of immutable relocation
+// work when later analyzer events add explicit data objects.
 module;
 
 #include <gtest/gtest.h>
@@ -54,6 +57,45 @@ TEST(AnalyzerPipelineTest, FollowsDataSectionPointers) {
     EXPECT_FALSE(context.functions().contains(0x140002040));
     EXPECT_FALSE(context.functions().contains(0x140002048));
     EXPECT_FALSE(context.functions().contains(0x140002050));
+}
+
+/// Verifies later data events reuse immutable relocation work and inspect only the newly defined data object.
+TEST(DataReferenceAnalyzerTest, ReusesRelocationIndexForLaterDataEvents) {
+    auto context = load_fixture("data_reference");
+    DataReferenceAnalyzer analyzer;
+    CancellationToken cancellation;
+    std::vector<AnalyzerWorkProgressSnapshot> progress;
+    context.set_analyzer_work_progress_handler(
+        [&](const AnalyzerWorkProgressSnapshot& snapshot) { progress.push_back(snapshot); });
+
+    // The first invocation must build the relocation index and preserve the fixture's existing pointer facts.
+    analyzer.analyze(context, {}, cancellation);
+    ASSERT_TRUE(std::any_of(progress.begin(), progress.end(), [](const AnalyzerWorkProgressSnapshot& snapshot) {
+        return snapshot.phase == "relocation cell index ready";
+    }));
+    const std::size_t reference_count_before_new_data = context.references().size();
+
+    // These bytes are mapped initialized text, not a pointer to mapped memory; the event exercises incremental input
+    // tracking without changing the expected relation set.
+    constexpr Address explicit_text_address = 0x140002000ULL;
+    ASSERT_TRUE(context.add_data(DataObject{explicit_text_address, 8U, "explicit text bytes"}));
+    AnalysisEvent data_event;
+    data_event.kind = EventKind::data_added;
+    data_event.addresses.push_back(explicit_text_address);
+    progress.clear();
+    analyzer.analyze(context, std::span<const AnalysisEvent>{&data_event, 1U}, cancellation);
+
+    EXPECT_TRUE(std::any_of(progress.begin(), progress.end(), [](const AnalyzerWorkProgressSnapshot& snapshot) {
+        return snapshot.phase == "reusing cached relocation-backed data cells";
+    }));
+    EXPECT_FALSE(std::any_of(progress.begin(), progress.end(), [](const AnalyzerWorkProgressSnapshot& snapshot) {
+        return snapshot.phase == "indexing relocation-backed data cells";
+    }));
+    ASSERT_FALSE(progress.empty());
+    EXPECT_EQ(progress.back().phase, "explicit data cells scanned");
+    EXPECT_EQ(progress.back().completed, 1U);
+    EXPECT_EQ(progress.back().total, 1U);
+    EXPECT_EQ(context.references().size(), reference_count_before_new_data);
 }
 
 } // namespace

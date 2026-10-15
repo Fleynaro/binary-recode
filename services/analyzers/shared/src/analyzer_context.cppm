@@ -1,8 +1,9 @@
 // Module purpose: This module owns PE/Sleigh analysis state and legacy selected-map behavior, while retaining bounded
-// discovery proposals at the boundary before duplicate rejection and overlap carving discard alternatives.
+// discovery proposals when callers need replayable evidence before duplicate rejection and overlap carving.
 export module analyzer_context;
 
 import analyzer_types;
+import analyzer_cancellation_token;
 import std;
 
 // MSVC does not emit inline definitions from independently compiled named
@@ -19,12 +20,17 @@ export namespace recode::analyzer {
 class AutoAnalysisManager;
 class AnalysisContext;
 
-/// Observes one synchronous state event after its context mutation has committed.
+/// Observes one synchronous state mutation after its context change has committed.
 /// @param context Read-only analysis state containing the mutation represented by the event.
-/// @param event Event kind, address, sequence, and removal marker emitted by that mutation.
+/// @param mutation Event kind, one affected address, sequence, and removal marker emitted by that mutation.
 /// @remarks Observers run before the manager dispatches queued work. An exception propagates to the active analyzer
 /// callback so diagnostic tools can stop the current run when an invariant fails.
-using AnalysisEventObserver = std::function<void(const AnalysisContext&, const AnalysisEvent&)>;
+using AnalysisMutationObserver = std::function<void(const AnalysisContext&, const AnalysisMutation&)>;
+
+/// Observes committed function insertion, body-change, and removal events while a body-dependent index is active.
+/// @param context Read-only analysis state after the function mutation has been applied.
+/// @param entry Function entry whose current body range set should be reindexed.
+using FunctionBodyMutationObserver = std::function<void(const AnalysisContext&, Address)>;
 
 /// Owns PE memory, Sleigh decoding, and all mutable analysis artifacts.
 ///
@@ -50,6 +56,65 @@ private:
         std::size_t overlap_rejected{};
         /// Number of calls rejected by validation or missing prerequisites.
         std::size_t rejected{};
+    };
+
+    /// Exact duplicate key matching the relation fields used by add_reference before access refinement.
+    using ReferenceIdentity =
+        std::tuple<Address, Address, ReferenceKind, std::optional<std::size_t>, std::optional<std::int64_t>>;
+    /// Source lookup key for finding the first stronger non-analysis relation at the same destination.
+    using ReferenceSourceKey = std::tuple<Address, Address, std::optional<std::size_t>>;
+    /// Orders stable function-node pointers by their immutable entry so page queries retain deterministic map order.
+    struct FunctionBodyOwnerLess final {
+        /// Compares function owners by entry while the backing std::map node is alive.
+        /// @param left First non-null owner pointer held by a page bucket.
+        /// @param right Second non-null owner pointer held by a page bucket.
+        /// @return True when left has the lower function entry.
+        /// @remarks Function nodes stay stable in functions_; removal erases these pointers before destroying a node.
+        [[nodiscard]] bool operator()(const Function* left, const Function* right) const noexcept {
+            return left->entry < right->entry;
+        }
+    };
+    /// Stable ordered-map iterator retained by the Shared Return hot-path lookup cache.
+    using FunctionBodyInstructionIterator = std::map<Address, InstructionRecord>::iterator;
+    /// Current candidate body as disjoint inclusive ranges keyed by each range's first byte.
+    using MutableBodyRangeIndex = std::map<Address, Address>;
+
+    /// Retains exact owner intersections for one clipped candidate body until that page's owners change.
+    struct FunctionBodyPageOverlapCacheEntry final {
+        /// Exact candidate ranges clipped to this cache entry's 4 KiB page.
+        std::vector<AddressRange> candidate_ranges;
+        /// Stable function nodes whose current bodies intersected those exact clipped ranges.
+        std::vector<Function*> intersecting_owners;
+    };
+
+    /// Bounds the transient iterator cache so a large binary cannot retain one hash node for every decoded target.
+    static constexpr std::size_t maximum_shared_return_instruction_cache_entries = 524288U;
+    /// Bounds retained page-local overlap evidence for the duration of one analysis context.
+    static constexpr std::size_t maximum_function_body_page_overlap_cache_entries = 32768U;
+
+    /// Compact identity used only when a transient caller counts proposals without retaining their body evidence.
+    struct CandidateProposalFingerprint final {
+        /// Exact entry address remains part of proposal identity.
+        Address entry{};
+        /// First independent rolling digest over proposal metadata and stable instruction identities.
+        std::uint64_t first{};
+        /// Second independent rolling digest reduces collisions in benchmark-only de-duplication.
+        std::uint64_t second{};
+
+        /// Compares compact proposal identities without retaining any range or instruction payload.
+        [[nodiscard]] bool operator==(const CandidateProposalFingerprint&) const noexcept = default;
+    };
+
+    /// Hashes a compact proposal fingerprint for membership in the transient accounting set.
+    struct CandidateProposalFingerprintHash final {
+        /// Produces a well-mixed bucket value from both proposal digests and the exact entry.
+        /// @param fingerprint Compact identity created while validating one complete proposal.
+        /// @return Hash-table bucket value; equality still compares all fingerprint fields.
+        [[nodiscard]] std::size_t operator()(const CandidateProposalFingerprint& fingerprint) const noexcept {
+            const std::uint64_t mixed = fingerprint.entry ^ std::rotl(fingerprint.first, 19) ^
+                                        std::rotl(fingerprint.second, 43);
+            return static_cast<std::size_t>(mixed ^ (mixed >> 32U));
+        }
     };
 
     /// Commits exactly one bounded result category when a canonical mutation method exits.
@@ -91,7 +156,12 @@ private:
     /// @param outcome Terminal result category selected by the mutation boundary.
     void record_mutation(std::string_view family, std::string_view outcome) noexcept {
         try {
-            auto& counts = mutation_counts_[std::string{family}];
+            // Heterogeneous lookup avoids constructing a temporary string for every decoded instruction mutation.
+            auto found = mutation_counts_.find(family);
+            if (found == mutation_counts_.end()) {
+                found = mutation_counts_.try_emplace(std::string{family}).first;
+            }
+            auto& counts = found->second;
             ++counts.attempted;
             if (outcome == "applied") {
                 ++counts.applied;
@@ -161,6 +231,122 @@ private:
             return std::nullopt;
         }
         return checked_add(address, static_cast<std::uint64_t>(length - 1));
+    }
+
+    /// Number of low address bits used to group exact instruction intervals into 4 KiB overlap-query pages.
+    static constexpr unsigned int instruction_overlap_page_shift = 12U;
+
+    /// Stores one exact instruction interval clipped to a page in the lazily built data-overlap index. Records are
+    /// ordered by their clipped start within each page bucket so an overlap query can bound candidates by address.
+    struct InstructionPageRange final {
+        /// First byte of the instruction interval within this page.
+        Address start{};
+        /// Last byte of the instruction interval within this page.
+        Address end{};
+    };
+
+    /// Adds one instruction's exact interval to every page it intersects.
+    /// @param start First address of the instruction code unit.
+    /// @param end Inclusive final address of the instruction code unit.
+    /// @remarks The initial map walk visits instructions in address order and appends to sorted page vectors. Once the
+    /// index is published, later insertions use ordered insertion so permissive direct instruction additions remain
+    /// visible to subsequent data-overlap checks.
+    void add_instruction_range_to_overlap_index(Address start, Address end) {
+        if (end < start) {
+            return;
+        }
+        const Address first_page = start >> instruction_overlap_page_shift;
+        const Address last_page = end >> instruction_overlap_page_shift;
+        Address page = first_page;
+        for (;;) {
+            const Address page_start = page << instruction_overlap_page_shift;
+            const Address page_end = page_start | ((Address{1U} << instruction_overlap_page_shift) - 1U);
+            const InstructionPageRange range{std::max(start, page_start), std::min(end, page_end)};
+            auto& page_ranges = instruction_ranges_by_page_[page];
+            if (!instruction_overlap_index_built_) {
+                page_ranges.push_back(range);
+            } else {
+                const auto insertion = std::lower_bound(
+                    page_ranges.begin(), page_ranges.end(), range.start,
+                    [](const InstructionPageRange& existing, Address candidate_start) {
+                        return existing.start < candidate_start;
+                    });
+                page_ranges.insert(insertion, range);
+            }
+            ++instruction_overlap_indexed_interval_count_;
+            if (page == last_page) {
+                return;
+            }
+            ++page;
+        }
+    }
+
+    /// Builds the exact page broad phase once, retaining overlapping code-unit intervals rather than losing old owners.
+    /// @remarks This work is deferred until permissive overlapping code makes the neighbor-only test insufficient.
+    /// Later instruction insertions extend the completed index through `add_instruction_range_to_overlap_index`.
+    void ensure_instruction_overlap_index() {
+        if (instruction_overlap_index_built_) {
+            return;
+        }
+        const auto build_started = std::chrono::steady_clock::now();
+        instruction_ranges_by_page_.clear();
+        instruction_ranges_by_page_.reserve(instructions_.size() / 512U + 1U);
+        std::size_t instructions_indexed{};
+        for (const auto& [address, record] : instructions_) {
+            if ((instructions_indexed % 65536U) == 0U) {
+                report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
+                    .analyzer = active_analyzer_name_.empty() ? "Data Overlap Index" : active_analyzer_name_,
+                    .phase = "indexing instruction ranges for data overlap checks",
+                    .completed = instructions_indexed,
+                    .total = instructions_.size(),
+                    .instructions_examined = instructions_indexed,
+                });
+            }
+            ++instructions_indexed;
+            const auto end = instruction_end(address, record.instruction.length);
+            if (end) {
+                add_instruction_range_to_overlap_index(address, *end);
+            }
+        }
+        instruction_overlap_index_built_ = true;
+        instruction_overlap_index_build_microseconds_ = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - build_started)
+                .count());
+    }
+
+    /// Tests a data range against exact instruction intervals in only the pages it can intersect.
+    /// @param start First byte of the candidate data object.
+    /// @param end Inclusive final byte of the candidate data object.
+    /// @return True when at least one decoded code unit overlaps the data range.
+    /// @remarks Page membership narrows the candidates; the final inclusive interval check preserves behavior for
+    /// overlapping instruction starts and code units that cross page boundaries.
+    [[nodiscard]] bool instruction_ranges_overlap(Address start, Address end) {
+        ensure_instruction_overlap_index();
+        ++instruction_overlap_query_count_;
+        const Address first_page = start >> instruction_overlap_page_shift;
+        const Address last_page = end >> instruction_overlap_page_shift;
+        Address page = first_page;
+        for (;;) {
+            const auto page_ranges = instruction_ranges_by_page_.find(page);
+            if (page_ranges != instruction_ranges_by_page_.end()) {
+                const Address page_start = page << instruction_overlap_page_shift;
+                const Address page_end = page_start | ((Address{1U} << instruction_overlap_page_shift) - 1U);
+                const Address query_start = std::max(start, page_start);
+                const Address query_end = std::min(end, page_end);
+                const auto after = std::upper_bound(
+                    page_ranges->second.begin(), page_ranges->second.end(), query_end,
+                    [](Address query, const InstructionPageRange& range) { return query < range.start; });
+                for (auto candidate = page_ranges->second.begin(); candidate != after; ++candidate) {
+                    if (candidate->end >= query_start) {
+                        return true;
+                    }
+                }
+            }
+            if (page == last_page) {
+                return false;
+            }
+            ++page;
+        }
     }
 
     /// Identifies listing placeholders that AddressTable.makeTable is allowed to replace with pointer units.
@@ -246,6 +432,53 @@ private:
                kind == ReferenceKind::computed_jump;
     }
 
+    /// Resolves a body-flow address through the Shared Return cache before falling back to the ordered instruction map.
+    /// @param address Instruction address whose exact decoded record is requested.
+    /// @param cache_hit Output flag set when the existing transient cache supplied the stable iterator.
+    /// @param shared_return_cache_enabled True only while the Shared Return body-walk optimization is active.
+    /// @return The decoded instruction iterator, or the ordered-map end iterator when the address is undecoded.
+    /// @remarks Only positive entries are cached. Instruction-map insertions preserve existing std::map iterators, and
+    /// a previously missing address is looked up again so later decoding cannot be hidden by a negative cache entry.
+    [[nodiscard]] FunctionBodyInstructionIterator find_function_body_instruction(Address address, bool& cache_hit,
+                                                                                 bool shared_return_cache_enabled) {
+        cache_hit = false;
+        if (shared_return_cache_enabled) {
+            if (const auto cached = shared_return_instruction_iterator_cache_.find(address);
+                cached != shared_return_instruction_iterator_cache_.end()) {
+                cache_hit = true;
+                return cached->second;
+            }
+        }
+        const auto instruction = instructions_.find(address);
+        if (instruction != instructions_.end() && shared_return_cache_enabled &&
+            shared_return_instruction_iterator_cache_.size() < maximum_shared_return_instruction_cache_entries) {
+            shared_return_instruction_iterator_cache_.try_emplace(address, instruction);
+            // The positive cache is append-only, so later body walks can test this flag instead of rehashing the key.
+            instruction->second.shared_return_instruction_iterator_cached = true;
+        }
+        return instruction;
+    }
+
+    /// Remembers a reached instruction iterator so later candidate walks can avoid another tree lookup.
+    /// @param instruction Stable iterator for an instruction already accepted by the current body traversal.
+    /// @remarks Call only while the Shared Return cache is enabled; the marker avoids repeating a negative hash probe.
+    /// @return No value; insertion is skipped after the bounded cache reaches capacity or when this address is known.
+    /// The ordered instruction map is append-only for the lifetime of AnalysisContext, so its node iterators survive
+    /// later disassembly insertions and remain valid while candidate functions are created.
+    void cache_function_body_instruction(FunctionBodyInstructionIterator instruction) {
+        if (shared_return_instruction_cache_has_capacity() &&
+            !instruction->second.shared_return_instruction_iterator_cached) {
+            shared_return_instruction_iterator_cache_.try_emplace(instruction->first, instruction);
+            instruction->second.shared_return_instruction_iterator_cached = true;
+        }
+    }
+
+    /// Reports whether another positive instruction iterator can be retained by the bounded Shared Return cache.
+    /// @return True while the append-only lookup cache remains below its configured entry cap.
+    [[nodiscard]] bool shared_return_instruction_cache_has_capacity() const noexcept {
+        return shared_return_instruction_iterator_cache_.size() < maximum_shared_return_instruction_cache_entries;
+    }
+
     /// Converts a concrete p-code target into a mapped code address.
     [[nodiscard]] static std::optional<Address> concrete_target(const AnalysisContext& context,
                                                                 const std::optional<sleigh_runtime::Varnode>& target) {
@@ -262,76 +495,191 @@ private:
         return std::nullopt;
     }
 
-    /// Follows direct flow and fall-through references to construct a function body.
-    [[nodiscard]] static std::set<Address> follow_function_body(const AnalysisContext& context, Address entry) {
-        std::set<Address> body;
-        std::deque<Address> work;
-        work.push_back(entry);
-        while (!work.empty()) {
-            const Address address = work.front();
-            work.pop_front();
-            const auto function = context.function_at(entry);
-            if (function && function->provider_end && address > *function->provider_end) {
-                continue;
+    /// Follows flow and fall-through references to construct a function body, reporting costly Shared Return scans.
+    /// @param context Mutable analysis context supplying decoded instructions and active analyzer progress callbacks.
+    /// @param entry Function entry whose reachable instruction body is collected.
+    /// @param work_item_index Optional one-based outer candidate position shown in Shared Return progress checkpoints.
+    /// @param work_item_total Optional outer candidate count shown beside the active body traversal.
+    /// @return Sorted stable instruction iterators reachable from entry after provider-bound and function-entry guards.
+    /// @sideeffects Marks decoded instructions with a context-local traversal epoch and emits bounded checkpoints only
+    /// while Shared Return is following a large candidate body. Iterators remain valid because instruction records
+    /// live in an append-only ordered map for the context's lifetime.
+    [[nodiscard]] static std::vector<FunctionBodyInstructionIterator> follow_function_body(
+        AnalysisContext& context, Address entry, std::size_t work_item_index = 0U,
+        std::size_t work_item_total = 0U) {
+        std::vector<FunctionBodyInstructionIterator> body;
+        using InstructionIterator = decltype(context.instructions_.begin());
+        std::vector<InstructionIterator> work;
+        work.reserve(4096U);
+        std::uint64_t visit_generation = ++context.function_body_visit_generation_;
+        if (visit_generation == 0U) {
+            // A full epoch wrap is practically unreachable, but clearing markers keeps the sentinel value unambiguous.
+            for (auto& [unused_address, instruction] : context.instructions_) {
+                static_cast<void>(unused_address);
+                instruction.last_function_body_visit_generation = 0U;
             }
-            const auto instruction = context.instructions().find(address);
-            if (address != entry) {
-                // FollowFlow(..., followIntoFunctions=false) stops at another
-                // function *entry* and at a fall-through symbol, not at every
-                // byte already owned by another function.  Interior shared
-                // code is handled later by CreateFunctionCmd's overlap
-                // reconciliation.
-                if (const auto containing = context.function_at(address);
-                    containing && containing->entry != entry && !context.options().allow_shared_function_body) {
-                    continue;
+            visit_generation = ++context.function_body_visit_generation_;
+        }
+        const auto enqueue_once = [&](InstructionIterator instruction) {
+            // The instruction map is stable during this read-only walk, so its records can own the visited marker and
+            // the queue can retain iterators instead of allocating one hash-table node per reached instruction.
+            if (instruction->second.last_function_body_visit_generation != visit_generation) {
+                instruction->second.last_function_body_visit_generation = visit_generation;
+                work.push_back(instruction);
+            }
+        };
+        if (const auto start = context.instructions_.find(entry); start != context.instructions_.end()) {
+            enqueue_once(start);
+        }
+        // Function ownership is immutable during this flow walk, so looking up the provider bound once avoids one
+        // ordered-map search for every popped instruction in the large contiguous-target pass.
+        const Function* const entry_function = context.function_at(entry);
+        const std::optional<Address> provider_end = entry_function == nullptr ? std::nullopt
+                                                                              : entry_function->provider_end;
+        const bool report_shared_return_progress = context.active_analyzer_name_ == "Shared Return Calls";
+        std::string progress_phase;
+        if (report_shared_return_progress) {
+            progress_phase = work_item_total == 0U
+                                 ? "following candidate body at " + address_name(entry)
+                                 : std::format("following candidate {}/{} body at {}", work_item_index,
+                                               work_item_total, address_name(entry));
+        }
+        std::uint64_t instructions_examined{};
+        std::uint64_t flow_target_cache_hits{};
+        std::uint64_t flow_target_cold_lookups{};
+        const auto body_walk_started = std::chrono::steady_clock::now();
+        for (std::size_t next_work_index = 0U; next_work_index < work.size(); ++next_work_index) {
+            InstructionIterator instruction = work[next_work_index];
+            while (instruction != context.instructions_.end()) {
+                const Address address = instruction->first;
+                if (provider_end && address > *provider_end) {
+                    break;
                 }
-            }
-            if (function && function->provider_end && instruction != context.instructions().end()) {
-                const auto end = instruction_end(address, instruction->second.instruction.length);
-                if (!end || *end > *function->provider_end) {
-                    continue;
+                if (address != entry && !context.options().allow_shared_function_body &&
+                    context.function_entry_index_.contains(address)) {
+                    // FollowFlow(..., followIntoFunctions=false) stops at another function entry, including when it
+                    // is the next fall-through instruction in an otherwise linear run.
+                    break;
                 }
-            }
-            if (instruction == context.instructions().end()) {
-                continue;
-            }
-            if (!body.insert(address).second) {
-                continue;
-            }
-            const auto& decoded = instruction->second.instruction;
-            const auto next = checked_add(address, decoded.length);
-            const bool suppressed_call_return = std::any_of(
-                instruction->second.reference_indices.begin(), instruction->second.reference_indices.end(),
-                [&](auto index) {
-                    const auto& reference = context.references()[index];
-                    return is_call_reference(reference.kind) && reference.flow_override == FlowOverride::call_return;
-                });
-            if (!suppressed_call_return && decoded.flow.has_fallthrough && next &&
-                context.instructions().contains(*next)) {
-                work.push_back(*next);
-            } else if (!suppressed_call_return && decoded.flow.kind == sleigh_runtime::FlowKind::none && next &&
-                       context.instructions().contains(*next)) {
-                work.push_back(*next);
-            }
-            for (const auto reference_index : instruction->second.reference_indices) {
-                const auto& reference = context.references()[reference_index];
-                // CreateFunctionCmd/FollowFlow follows control-flow references only. Data,
-                // scalar, stack, and external operand references must not expand a function
-                // body merely because their target happens to contain an instruction.
-                if (!is_flow_reference(reference.kind)) {
-                    continue;
+                if (provider_end) {
+                    const auto end = instruction_end(address, instruction->second.instruction.length);
+                    if (!end || *end > *provider_end) {
+                        break;
+                    }
                 }
-                if (context.instructions().contains(reference.target)) {
-                    work.push_back(reference.target);
+                if (report_shared_return_progress) {
+                    context.cache_function_body_instruction(instruction);
                 }
+                body.push_back(instruction);
+                ++instructions_examined;
+                if (report_shared_return_progress && (instructions_examined % 4096U) == 0U) {
+                    context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
+                        .analyzer = "Shared Return Calls",
+                        .phase = progress_phase +
+                                 std::format(" | target cache {} hits / {} uncached / {} entries",
+                                             flow_target_cache_hits, flow_target_cold_lookups,
+                                             context.shared_return_instruction_iterator_cache_.size()),
+                        .completed = instructions_examined,
+                        .instructions_examined = instructions_examined,
+                        .functions_examined = context.functions().size(),
+                    });
+                }
+
+                const auto& decoded = instruction->second.instruction;
+                const auto next = checked_add(address, decoded.length);
+                bool suppressed_call_return = false;
+                for (const auto reference_index : instruction->second.reference_indices) {
+                    const auto& reference = context.references()[reference_index];
+                    suppressed_call_return =
+                        suppressed_call_return ||
+                        (is_call_reference(reference.kind) && reference.flow_override == FlowOverride::call_return);
+                    // CreateFunctionCmd/FollowFlow follows control-flow references only. Data, scalar, stack, and
+                    // external operands must not expand a body merely because their target has a decoded instruction.
+                    if (!is_flow_reference(reference.kind)) {
+                        continue;
+                    }
+                    bool cache_hit{};
+                    const auto target = context.find_function_body_instruction(
+                        reference.target, cache_hit, report_shared_return_progress);
+                    flow_target_cache_hits += cache_hit ? 1U : 0U;
+                    flow_target_cold_lookups += cache_hit ? 0U : 1U;
+                    if (target != context.instructions_.end()) {
+                        enqueue_once(target);
+                    }
+                }
+
+                if (suppressed_call_return ||
+                    (!decoded.flow.has_fallthrough && decoded.flow.kind != sleigh_runtime::FlowKind::none) || !next) {
+                    break;
+                }
+                // Consume a fresh contiguous fall-through node directly instead of pushing and later popping it from
+                // the work vector. Branch destinations remain queued, so visited-generation semantics still prevent
+                // duplicates when a branch also targets this node. Direct instruction insertion remains permissive
+                // for overlapping code units, so an overlapping map neighbor can precede the exact fall-through
+                // address; retain the legacy exact-address lookup for that uncommon representation.
+                const auto fallthrough = std::next(instruction);
+                if (fallthrough == context.instructions_.end() || fallthrough->first != *next) {
+                    if (const auto exact_fallthrough = context.instructions_.find(*next);
+                        exact_fallthrough != context.instructions_.end()) {
+                        enqueue_once(exact_fallthrough);
+                    }
+                    break;
+                }
+                if (fallthrough->second.last_function_body_visit_generation == visit_generation) {
+                    break;
+                }
+                fallthrough->second.last_function_body_visit_generation = visit_generation;
+                instruction = fallthrough;
             }
+        }
+        // The former ordered body set exposed ascending addresses. Most large Shared Return bodies are linear and
+        // already arrive in address order, so checking that invariant avoids an unnecessary O(n log n) sort while
+        // retaining the exact ascending result for branching bodies.
+        const auto body_sort_started = std::chrono::steady_clock::now();
+        // Compare map keys while retaining the stable instruction nodes as the body representation.
+        const auto instruction_address = [](FunctionBodyInstructionIterator instruction) {
+            return instruction->first;
+        };
+        const bool body_was_already_sorted = std::ranges::is_sorted(body, {}, instruction_address);
+        if (!body_was_already_sorted) {
+            std::ranges::sort(body, {}, instruction_address);
+        }
+        const auto body_sort_finished = std::chrono::steady_clock::now();
+        if (report_shared_return_progress && instructions_examined >= 4096U) {
+            // Publish traversal and ordering time so a stalled candidate can be separated from a slow body sort.
+            const auto walk_microseconds = std::chrono::duration_cast<std::chrono::microseconds>(
+                                               body_sort_started - body_walk_started)
+                                               .count();
+            const auto order_microseconds = std::chrono::duration_cast<std::chrono::microseconds>(
+                                                body_sort_finished - body_sort_started)
+                                                .count();
+            context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
+                .analyzer = "Shared Return Calls",
+                .phase = std::format("{} | body walk {:.2f} ms; order {} {:.2f} ms; target cache {} hits / {} "
+                                     "uncached / {} entries",
+                                     progress_phase,
+                                     static_cast<double>(walk_microseconds) / 1000.0,
+                                     body_was_already_sorted ? "already sorted" : "sort",
+                                     static_cast<double>(order_microseconds) / 1000.0, flow_target_cache_hits,
+                                     flow_target_cold_lookups,
+                                     context.shared_return_instruction_iterator_cache_.size()),
+                .completed = instructions_examined,
+                .instructions_examined = instructions_examined,
+                .functions_examined = context.functions().size(),
+            });
         }
         return body;
     }
 
     /// Converts instruction starts into the complete byte AddressSet used by Ghidra bodies.
+    /// Coalesces sorted instruction starts into inclusive byte ranges for function ownership and oracle comparison.
+    /// @tparam BodyStarts Ordered range of unique instruction addresses.
+    /// @param context Analysis state supplying the decoded byte length for each instruction start.
+    /// @param body Sorted starts whose complete instruction bytes form the returned ranges.
+    /// @return Normalized, non-overlapping byte ranges in ascending address order.
+    template <std::ranges::input_range BodyStarts>
     [[nodiscard]] static std::vector<AddressRange> build_body_ranges(const AnalysisContext& context,
-                                                                     const std::set<Address>& body) {
+                                                                     const BodyStarts& body) {
         std::vector<AddressRange> ranges;
         for (const Address start : body) {
             const auto instruction = context.instructions().find(start);
@@ -352,6 +700,663 @@ private:
             }
         }
         return ranges;
+    }
+
+    /// Converts legacy byte membership into sorted maximal ranges without retaining a second byte-level set.
+    /// @param body Sorted exact bytes from a function whose normalized ranges are unavailable.
+    /// @return Non-overlapping inclusive ranges that represent exactly the supplied byte set.
+    /// @remarks This fallback is limited to legacy records; normal function bodies already own normalized ranges.
+    [[nodiscard]] static std::vector<AddressRange> body_ranges_from_bytes(const std::set<Address>& body) {
+        std::vector<AddressRange> ranges;
+        for (const Address address : body) {
+            const bool adjacent = !ranges.empty() && ranges.back().end != std::numeric_limits<Address>::max() &&
+                                  address == ranges.back().end + 1U;
+            if (adjacent) {
+                ranges.back().end = address;
+            } else {
+                ranges.push_back(AddressRange{address, address});
+            }
+        }
+        return ranges;
+    }
+
+    /// Tests one address against sorted, non-overlapping inclusive body ranges.
+    /// @param ranges Normalized body ranges in ascending address order.
+    /// @param address Address whose exact body membership is requested.
+    /// @return True only when one range contains the address.
+    [[nodiscard]] static bool body_ranges_contain_address(const std::vector<AddressRange>& ranges, Address address) {
+        const auto after = std::upper_bound(
+            ranges.begin(), ranges.end(), address,
+            [](Address query, const AddressRange& range) { return query < range.start; });
+        return after != ranges.begin() && std::prev(after)->contains(address);
+    }
+
+    /// Checks whether one normalized body intersects a requested inclusive address interval.
+    /// @param ranges Sorted, non-overlapping body ranges to query.
+    /// @param interval_start First address in the inclusive query interval.
+    /// @param interval_end Last address in the inclusive query interval; values below the start yield no match.
+    /// @return True only when at least one body byte lies in the requested interval.
+    /// @remarks The lower-bound probe avoids scanning a large candidate body for each small existing owner.
+    [[nodiscard]] static bool body_ranges_intersect_interval(const std::vector<AddressRange>& ranges,
+                                                             Address interval_start, Address interval_end) {
+        if (ranges.empty() || interval_start > interval_end) {
+            return false;
+        }
+        const auto first = std::lower_bound(
+            ranges.begin(), ranges.end(), interval_start,
+            [](const AddressRange& range, Address query) { return range.end < query; });
+        return first != ranges.end() && first->start <= interval_end;
+    }
+
+    /// Tests whether two normalized bodies intersect outside an inclusive interval that must be preserved.
+    /// @param owner_ranges Existing owner's sorted body ranges before any planned carving.
+    /// @param candidate_ranges New function's sorted candidate ranges after prior owners were processed.
+    /// @param keep_start First address whose overlap must remain available to the new function.
+    /// @param keep_end Last address whose overlap must remain available to the new function.
+    /// @return True only when the bodies share bytes below or above the preserved interval.
+    /// @remarks Iterating the smaller range list bounds each query to binary searches in the larger list; endpoint
+    ///          guards preserve inclusive interval semantics without wrapping the address type.
+    [[nodiscard]] static bool body_intersects_candidate_outside_keep(
+        const std::vector<AddressRange>& owner_ranges, const std::vector<AddressRange>& candidate_ranges,
+        Address keep_start, Address keep_end) {
+        if (owner_ranges.empty() || candidate_ranges.empty() || keep_start > keep_end) {
+            return false;
+        }
+
+        // Clip each probe around the keep interval before using the indexed body for exact membership checks.
+        const auto intersects_outside_keep = [keep_start, keep_end](
+                                                  const AddressRange& probe,
+                                                  const std::vector<AddressRange>& indexed_ranges) {
+            if (keep_start != 0U && probe.start < keep_start) {
+                const Address lower_end = std::min(probe.end, keep_start - 1U);
+                if (probe.start <= lower_end &&
+                    body_ranges_intersect_interval(indexed_ranges, probe.start, lower_end)) {
+                    return true;
+                }
+            }
+            if (keep_end != std::numeric_limits<Address>::max() && probe.end > keep_end) {
+                const Address upper_start = std::max(probe.start, keep_end + 1U);
+                if (upper_start <= probe.end &&
+                    body_ranges_intersect_interval(indexed_ranges, upper_start, probe.end)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        if (owner_ranges.size() <= candidate_ranges.size()) {
+            return std::ranges::any_of(owner_ranges, [&](const AddressRange& owner_range) {
+                return intersects_outside_keep(owner_range, candidate_ranges);
+            });
+        }
+        return std::ranges::any_of(candidate_ranges, [&](const AddressRange& candidate_range) {
+            return intersects_outside_keep(candidate_range, owner_ranges);
+        });
+    }
+
+    /// Checks one inclusive interval against a mutable sorted map of disjoint body ranges.
+    /// @param ranges Candidate body ranges keyed by start address with inclusive end addresses as values.
+    /// @param interval_start First address in the inclusive query interval.
+    /// @param interval_end Last address in the inclusive query interval; values below the start yield no match.
+    /// @return True only when at least one indexed range intersects the requested interval.
+    /// @remarks This keeps high-overlap candidates queryable after local range removals without rebuilding a vector.
+    [[nodiscard]] static bool body_range_index_intersects_interval(const MutableBodyRangeIndex& ranges,
+                                                                   Address interval_start, Address interval_end) {
+        if (ranges.empty() || interval_start > interval_end) {
+            return false;
+        }
+        auto first = ranges.lower_bound(interval_start);
+        if (first != ranges.begin()) {
+            const auto previous = std::prev(first);
+            if (previous->second >= interval_start) {
+                // A range keyed before the query may still extend across its first byte.
+                return true;
+            }
+        }
+        return first != ranges.end() && first->first <= interval_end;
+    }
+
+    /// Checks an existing function body against the mutable candidate interval index.
+    /// @param function Existing owner whose body ranges or legacy exact byte set are queried.
+    /// @param candidate_ranges Current candidate body after earlier owners have carved it.
+    /// @return True only when at least one candidate byte is still shared with the owner.
+    /// @remarks The normal range representation is probed by the smaller range list; legacy bodies use set lookups.
+    [[nodiscard]] static bool body_intersects_candidate(const Function& function,
+                                                        const MutableBodyRangeIndex& candidate_ranges) {
+        if (candidate_ranges.empty() || (function.body_ranges.empty() && function.body.empty())) {
+            return false;
+        }
+        if (function.body_ranges.empty()) {
+            // Preserve legacy byte-set membership without expanding candidate intervals back into individual bytes.
+            for (const auto& [candidate_start, candidate_end] : candidate_ranges) {
+                const auto first = function.body.lower_bound(candidate_start);
+                if (first != function.body.end() && *first <= candidate_end) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (function.body_ranges.size() <= candidate_ranges.size()) {
+            return std::ranges::any_of(function.body_ranges, [&](const AddressRange& owner_range) {
+                return body_range_index_intersects_interval(candidate_ranges, owner_range.start, owner_range.end);
+            });
+        }
+        return std::ranges::any_of(candidate_ranges, [&](const auto& candidate_range) {
+            return body_ranges_intersect_interval(function.body_ranges, candidate_range.first, candidate_range.second);
+        });
+    }
+
+    /// Tests whether an owner still overlaps the candidate outside a preserved carve interval.
+    /// @param owner_ranges Existing owner's sorted body ranges before its planned carve.
+    /// @param candidate_ranges Candidate body index after all preceding owner removals.
+    /// @param keep_start First address whose overlap must remain available to the new function.
+    /// @param keep_end Last address whose overlap must remain available to the new function.
+    /// @return True only when the bodies share bytes below or above the preserved interval.
+    /// @remarks Owner ranges are probed against the mutable index, avoiding a full scan of a broad candidate body.
+    [[nodiscard]] static bool body_intersects_candidate_outside_keep(
+        const std::vector<AddressRange>& owner_ranges, const MutableBodyRangeIndex& candidate_ranges,
+        Address keep_start, Address keep_end) {
+        if (owner_ranges.empty() || candidate_ranges.empty() || keep_start > keep_end) {
+            return false;
+        }
+        for (const auto& owner_range : owner_ranges) {
+            if (keep_start != 0U && owner_range.start < keep_start) {
+                const Address lower_end = std::min(owner_range.end, keep_start - 1U);
+                if (owner_range.start <= lower_end &&
+                    body_range_index_intersects_interval(candidate_ranges, owner_range.start, lower_end)) {
+                    return true;
+                }
+            }
+            if (keep_end != std::numeric_limits<Address>::max() && owner_range.end > keep_end) {
+                const Address upper_start = std::max(owner_range.start, keep_end + 1U);
+                if (upper_start <= owner_range.end &&
+                    body_range_index_intersects_interval(candidate_ranges, upper_start, owner_range.end)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /// Removes one inclusive interval from a mutable candidate range index.
+    /// @param ranges Candidate ranges keyed by start address with inclusive end addresses as values.
+    /// @param remove_start First byte to remove from the candidate body.
+    /// @param remove_end Last byte to remove; reversed intervals have no effect.
+    /// @return No direct value; intersecting ranges are erased or split around the removed interval.
+    /// @remarks Strict endpoint comparisons guarantee address subtraction and addition cannot wrap.
+    static void subtract_interval_from_body_range_index(MutableBodyRangeIndex& ranges, Address remove_start,
+                                                        Address remove_end) {
+        if (ranges.empty() || remove_start > remove_end) {
+            return;
+        }
+        auto current = ranges.lower_bound(remove_start);
+        if (current != ranges.begin()) {
+            const auto previous = std::prev(current);
+            if (previous->second >= remove_start) {
+                // The range containing the interval start sorts just before lower_bound(remove_start).
+                current = previous;
+            }
+        }
+        while (current != ranges.end() && current->first <= remove_end) {
+            if (current->second < remove_start) {
+                // Skip a predecessor that starts before the interval but ends before it as well.
+                ++current;
+                continue;
+            }
+            const Address original_start = current->first;
+            const Address original_end = current->second;
+            current = ranges.erase(current);
+            if (original_start < remove_start) {
+                // Retain bytes before the removed interval as a separate left fragment.
+                ranges.emplace_hint(current, original_start, remove_start - 1U);
+            }
+            if (original_end > remove_end) {
+                // Retain the right fragment; later keys start beyond this original range and cannot overlap.
+                ranges.emplace_hint(current, remove_end + 1U, original_end);
+                break;
+            }
+        }
+    }
+
+    /// Carves an owner's overlapping bytes from the mutable candidate index outside the keep interval.
+    /// @param candidate Current candidate body index updated in place after this owner is applied.
+    /// @param owner Sorted existing body ranges whose overlap may be removed from the candidate.
+    /// @param keep_start First address whose overlap must remain available to the new function.
+    /// @param keep_end Last address whose overlap must remain available to the new function.
+    /// @return No direct value; candidate ranges lose owner overlap outside the inclusive keep interval.
+    /// @remarks Each owner probes and edits only candidate intervals it actually intersects.
+    static void carve_owner_overlap(MutableBodyRangeIndex& candidate, const std::vector<AddressRange>& owner,
+                                    Address keep_start, Address keep_end) {
+        for (const auto& owner_range : owner) {
+            if (keep_start != 0U && owner_range.start < keep_start) {
+                const Address remove_end = std::min(owner_range.end, keep_start - 1U);
+                if (owner_range.start <= remove_end) {
+                    subtract_interval_from_body_range_index(candidate, owner_range.start, remove_end);
+                }
+            }
+            if (keep_end != std::numeric_limits<Address>::max() && owner_range.end > keep_end) {
+                const Address remove_start = std::max(owner_range.start, keep_end + 1U);
+                if (remove_start <= owner_range.end) {
+                    subtract_interval_from_body_range_index(candidate, remove_start, owner_range.end);
+                }
+            }
+        }
+    }
+
+    /// Materializes sorted normalized ranges after mutable-index carving is complete.
+    /// @param ranges Candidate body ranges keyed by start address and storing inclusive ends.
+    /// @return Ascending disjoint inclusive ranges with exactly the bytes retained by the index.
+    /// @remarks Conversion occurs once after the ordered high-overlap owner edits finish.
+    [[nodiscard]] static std::vector<AddressRange> body_range_vector_from_index(const MutableBodyRangeIndex& ranges) {
+        std::vector<AddressRange> result;
+        result.reserve(ranges.size());
+        for (const auto& [start, end] : ranges) {
+            result.push_back(AddressRange{start, end});
+        }
+        return result;
+    }
+
+    /// Tests whether a normalized body retains every byte of one decoded instruction.
+    /// @param context Analysis context supplying the instruction length at the requested start.
+    /// @param ranges Sorted body ranges to inspect after any planned overlap carving.
+    /// @param start Instruction entry whose complete byte range must remain in one body segment.
+    /// @return True only when the instruction is decoded, non-wrapping, and fully contained in one range.
+    [[nodiscard]] static bool body_ranges_contain_instruction(const AnalysisContext& context,
+                                                              const std::vector<AddressRange>& ranges,
+                                                              Address start) {
+        const auto instruction = context.instructions_.find(start);
+        if (instruction == context.instructions_.end()) {
+            return false;
+        }
+        const auto end = instruction_end(start, instruction->second.instruction.length);
+        if (!end) {
+            return false;
+        }
+        const auto after = std::upper_bound(
+            ranges.begin(), ranges.end(), start,
+            [](Address query, const AddressRange& range) { return query < range.start; });
+        return after != ranges.begin() && std::prev(after)->start <= start && std::prev(after)->end >= *end;
+    }
+
+    /// Removes sorted byte intervals from sorted body ranges without expanding either set to individual addresses.
+    /// @param body Sorted, non-overlapping inclusive ranges whose remaining bytes are retained.
+    /// @param removed Sorted, non-overlapping inclusive ranges to carve from the body.
+    /// @return A new normalized range vector containing exactly the bytes in body but not in removed.
+    /// @remarks Address arithmetic is guarded at both endpoints so a body ending at the maximum address cannot wrap.
+    [[nodiscard]] static std::vector<AddressRange> subtract_body_ranges(const std::vector<AddressRange>& body,
+                                                                       const std::vector<AddressRange>& removed) {
+        std::vector<AddressRange> result;
+        std::size_t first_relevant_removal{};
+        for (const auto& body_range : body) {
+            while (first_relevant_removal < removed.size() &&
+                   removed[first_relevant_removal].end < body_range.start) {
+                ++first_relevant_removal;
+            }
+            Address retained_start = body_range.start;
+            bool fully_removed = false;
+            std::size_t removal_index = first_relevant_removal;
+            while (removal_index < removed.size() && removed[removal_index].start <= body_range.end) {
+                const auto& removal = removed[removal_index];
+                if (removal.start > retained_start) {
+                    result.push_back(AddressRange{retained_start, removal.start - 1U});
+                }
+                if (removal.end >= body_range.end) {
+                    fully_removed = true;
+                    break;
+                }
+                if (removal.end >= retained_start) {
+                    // The preceding bound proves removal.end is below body_range.end, so increment cannot wrap.
+                    retained_start = removal.end + 1U;
+                }
+                ++removal_index;
+            }
+            first_relevant_removal = removal_index;
+            if (!fully_removed && retained_start <= body_range.end) {
+                result.push_back(AddressRange{retained_start, body_range.end});
+            }
+        }
+        return result;
+    }
+
+    /// Carves an existing owner's overlapping bytes from a candidate except inside the legacy keep interval.
+    /// @param candidate Sorted candidate ranges updated in place after overlap reconciliation.
+    /// @param owner Sorted existing body ranges whose overlap may be removed from candidate.
+    /// @param keep_start First address whose overlap must remain available to the new function.
+    /// @param keep_end Last address whose overlap must remain available to the new function.
+    /// @return No direct value; candidate contains the same bytes as before minus owner overlap outside keep bounds.
+    /// @remarks This preserves CreateFunctionCmd's directional carve rule while doing work per range, not per byte.
+    static void carve_owner_overlap(std::vector<AddressRange>& candidate, const std::vector<AddressRange>& owner,
+                                    Address keep_start, Address keep_end) {
+        std::vector<AddressRange> removals;
+        std::size_t first_owner_range{};
+        for (const auto& candidate_range : candidate) {
+            while (first_owner_range < owner.size() && owner[first_owner_range].end < candidate_range.start) {
+                ++first_owner_range;
+            }
+            for (std::size_t owner_index = first_owner_range;
+                 owner_index < owner.size() && owner[owner_index].start <= candidate_range.end; ++owner_index) {
+                const auto& owner_range = owner[owner_index];
+                const Address overlap_start = std::max(candidate_range.start, owner_range.start);
+                const Address overlap_end = std::min(candidate_range.end, owner_range.end);
+                if (overlap_start < keep_start) {
+                    const Address remove_end = std::min(overlap_end, keep_start - 1U);
+                    if (overlap_start <= remove_end) {
+                        removals.push_back(AddressRange{overlap_start, remove_end});
+                    }
+                }
+                if (overlap_end > keep_end && keep_end != std::numeric_limits<Address>::max()) {
+                    const Address remove_start = std::max(overlap_start, keep_end + 1U);
+                    if (remove_start <= overlap_end) {
+                        removals.push_back(AddressRange{remove_start, overlap_end});
+                    }
+                }
+            }
+        }
+        candidate = subtract_body_ranges(candidate, removals);
+    }
+
+    /// Checks a compact candidate body against an existing owner's exact byte membership.
+    /// @param function Existing owner whose sorted body ranges or legacy byte set are inspected.
+    /// @param candidate_body Sorted, non-overlapping ranges proposed for the new function before overlap carving.
+    /// @return True only when the candidate and the owner's exact body share at least one byte.
+    /// @remarks A legacy owner without ranges is queried by set lower_bound, avoiding expansion of the candidate.
+    [[nodiscard]] static bool body_intersects_candidate(const Function& function,
+                                                        const std::vector<AddressRange>& candidate_body) {
+        if (candidate_body.empty() || (function.body_ranges.empty() && function.body.empty())) {
+            return false;
+        }
+        if (function.body_ranges.empty()) {
+            // Retain conservative behavior if a malformed legacy function has bytes but no normalized ranges.
+            for (const auto& candidate_range : candidate_body) {
+                const auto first = function.body.lower_bound(candidate_range.start);
+                if (first != function.body.end() && *first <= candidate_range.end) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        const auto& owner_ranges = function.body_ranges;
+        const auto smaller_range_count = std::min(owner_ranges.size(), candidate_body.size());
+        const auto larger_range_count = std::max(owner_ranges.size(), candidate_body.size());
+        const auto binary_search_comparisons =
+            smaller_range_count * static_cast<std::size_t>(std::bit_width(larger_range_count));
+        const auto linear_merge_comparisons = owner_ranges.size() + candidate_body.size();
+        if (binary_search_comparisons < linear_merge_comparisons) {
+            // Large candidates commonly contain tens of thousands of disjoint ranges while a function owner has only
+            // a few. Probe the larger sorted vector for each range in the smaller one instead of rescanning the whole
+            // candidate for every owner in a broad page bucket.
+            const auto& probes = owner_ranges.size() <= candidate_body.size() ? owner_ranges : candidate_body;
+            const auto& indexed = owner_ranges.size() <= candidate_body.size() ? candidate_body : owner_ranges;
+            for (const auto& probe : probes) {
+                const auto overlap = std::lower_bound(
+                    indexed.begin(), indexed.end(), probe.start,
+                    [](const AddressRange& range, Address probe_start) { return range.end < probe_start; });
+                if (overlap != indexed.end() && overlap->start <= probe.end) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // When both sides are similarly fragmented, one ordered merge walk is cheaper than a binary search per range.
+        std::size_t owner_index{};
+        std::size_t candidate_index{};
+        while (owner_index < owner_ranges.size() && candidate_index < candidate_body.size()) {
+            const auto& owner_range = owner_ranges[owner_index];
+            const auto& candidate_range = candidate_body[candidate_index];
+            if (owner_range.end < candidate_range.start) {
+                ++owner_index;
+            } else if (candidate_range.end < owner_range.start) {
+                ++candidate_index;
+            } else {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Returns whether a function has the one-byte placeholder body used by the import/provider repair paths.
+    /// @param function Function whose compact ranges or legacy byte set must be interpreted.
+    /// @return True only when the exact materialized body contains one byte.
+    /// @remarks Compact CLI contexts retain body ranges, so placeholder detection must not depend on expanded bytes.
+    [[nodiscard]] static bool has_single_byte_body(const Function& function) {
+        if (!function.body_ranges.empty()) {
+            return function.body_ranges.size() == 1U &&
+                   function.body_ranges.front().start == function.body_ranges.front().end;
+        }
+        return function.body.size() == 1U;
+    }
+
+    /// Converts body ranges or legacy body bytes into unique coarse pages for indexed owner lookup.
+    /// @param body_ranges Normalized sorted address ranges currently owned by a function.
+    /// @param body Exact bytes used only when a legacy function has no normalized ranges.
+    /// @return Sorted unique page numbers; malformed range-less bodies use their exact bytes as a fallback.
+    /// @remarks Pages only narrow the candidate list. Callers must retain exact range/body membership checks.
+    [[nodiscard]] static std::vector<Address> function_body_index_pages(
+        const std::vector<AddressRange>& body_ranges, const std::set<Address>& body) {
+        constexpr unsigned page_shift = 12U;
+        std::vector<Address> pages;
+        const auto append_range = [&pages](Address start, Address end) {
+            constexpr unsigned local_page_shift = 12U;
+            Address first_page = start >> local_page_shift;
+            const Address last_page = end >> local_page_shift;
+            if (!pages.empty()) {
+                // Normalized ranges are sorted, so skip pages already covered by a prior disjoint range.
+                if (first_page <= pages.back()) {
+                    if (pages.back() == std::numeric_limits<Address>::max()) {
+                        return;
+                    }
+                    first_page = pages.back() + 1U;
+                }
+            }
+            for (Address page = first_page; page <= last_page; ++page) {
+                pages.push_back(page);
+                if (page == last_page) {
+                    break;
+                }
+            }
+        };
+
+        if (!body_ranges.empty()) {
+            for (const auto& range : body_ranges) {
+                append_range(range.start, range.end);
+            }
+        } else {
+            // Keep range-less legacy functions discoverable without changing exact fallback semantics.
+            std::optional<Address> previous_page;
+            for (const Address address : body) {
+                const Address page = address >> page_shift;
+                if (!previous_page || *previous_page != page) {
+                    pages.push_back(page);
+                    previous_page = page;
+                }
+            }
+        }
+        return pages;
+    }
+
+    /// Converts one function's current body into unique coarse pages for indexed owner lookup.
+    /// @param function Function whose sorted ranges and exact byte fallback are inspected.
+    /// @return Sorted unique page numbers occupied by the function's current body.
+    [[nodiscard]] static std::vector<Address> function_body_index_pages(const Function& function) {
+        return function_body_index_pages(function.body_ranges, function.body);
+    }
+
+    /// Tests exact body membership using normalized ranges, falling back to bytes for legacy records.
+    /// @param function Function whose body is being queried.
+    /// @param address Address whose ownership must be confirmed after a page-index hit.
+    /// @return True only when the address is part of the function's exact current body.
+    [[nodiscard]] static bool function_body_contains_address(const Function& function, Address address) {
+        if (function.body_ranges.empty()) {
+            return function.body.contains(address);
+        }
+        const auto after = std::upper_bound(
+            function.body_ranges.begin(), function.body_ranges.end(), address,
+            [](Address query, const AddressRange& range) { return query < range.start; });
+        return after != function.body_ranges.begin() && std::prev(after)->contains(address);
+    }
+
+    /// Applies one function-body mutation to every cached exact result on the affected pages.
+    /// @param owner Stable function node whose exact body was inserted, removed, or rebuilt in place.
+    /// @param pages Sorted unique pages covered by the mutation being published.
+    /// @param present True when the current owner body should be included; false when it has been removed.
+    /// @remarks Incremental maintenance preserves hot candidate-page results while keeping their exact owner vectors
+    /// synchronized with additions, removals, and same-page range edits.
+    void update_function_body_page_overlap_cache(Function* owner, const std::vector<Address>& pages, bool present) {
+        for (const Address page : pages) {
+            const auto cached = function_body_page_overlap_cache_.find(page);
+            if (cached == function_body_page_overlap_cache_.end()) {
+                continue;
+            }
+            auto& intersecting_owners = cached->second.intersecting_owners;
+            std::erase(intersecting_owners, owner);
+            if (present && body_intersects_candidate(*owner, cached->second.candidate_ranges)) {
+                intersecting_owners.push_back(owner);
+            }
+        }
+    }
+
+    /// Adds a stable function node to every coarse page occupied by its body.
+    /// @param entry Stable function entry used to locate the canonical node in functions_.
+    /// @param pages Sorted unique page numbers returned by function_body_index_pages().
+    /// @remarks The page map is only a broad-phase index; storing the stable node pointer avoids one map lookup per
+    /// candidate during overlap verification, and ownership changes remain checked against exact bodies.
+    void add_function_body_index(Address entry, const std::vector<Address>& pages) {
+        const auto function = functions_.find(entry);
+        if (function == functions_.end()) {
+            return;
+        }
+        Function* const owner = std::addressof(function->second);
+        update_function_body_page_overlap_cache(owner, pages, true);
+        for (const Address page : pages) {
+            function_body_page_owners_[page].insert(owner);
+        }
+    }
+
+    /// Removes a stable function node from every coarse page occupied by its previous body.
+    /// @param entry Stable function entry previously present in the page index.
+    /// @param pages Sorted unique page numbers describing that previous body.
+    /// @remarks The canonical function node must still exist because its pointer is the page-bucket key; empty page
+    /// buckets are erased, and callers remove all pointers before deleting a function node.
+    void remove_function_body_index(Address entry, const std::vector<Address>& pages) {
+        const auto function = functions_.find(entry);
+        if (function == functions_.end()) {
+            return;
+        }
+        Function* const owner = std::addressof(function->second);
+        update_function_body_page_overlap_cache(owner, pages, false);
+        for (const Address page : pages) {
+            const auto owners = function_body_page_owners_.find(page);
+            if (owners == function_body_page_owners_.end()) {
+                continue;
+            }
+            owners->second.erase(owner);
+            if (owners->second.empty()) {
+                function_body_page_owners_.erase(owners);
+            }
+        }
+    }
+
+    /// Finds exact function-body intersections using only candidate ranges in each shared 4 KiB page.
+    /// @param candidate_body Sorted normalized candidate ranges whose owners may need transactional carving.
+    /// @param pages_examined Output receiving the number of candidate pages visited by the query.
+    /// @param owner_page_records_examined Output receiving the number of page-owner pairs checked.
+    /// @param cached_pages Output receiving the number of page-local exact results reused without rescanning owners.
+    /// @param uncached_pages Output receiving the number of page-local exact results recomputed from current owners.
+    /// @return Exact intersecting nodes in ascending entry order; range comparison is limited to one page per pair.
+    /// @remarks Candidate ranges are clipped to each page because scanning the whole disjoint body for every owner
+    /// turned the broad page index into a second quadratic pass over very large Shared Return bodies. Cached page
+    /// results are incrementally updated with body mutations, so additions and carves preserve exact query semantics.
+    /// @sideeffects Retains a bounded exact result only while Shared Return Calls is the active analyzer.
+    [[nodiscard]] std::vector<Function*> function_body_page_intersections(
+        const std::vector<AddressRange>& candidate_body, std::size_t& pages_examined,
+        std::size_t& owner_page_records_examined, std::size_t& cached_pages, std::size_t& uncached_pages) {
+        std::vector<Function*> candidates;
+        std::unordered_set<Function*> matched_owners;
+        std::vector<AddressRange> page_candidate_ranges;
+        page_candidate_ranges.reserve(8U);
+        std::size_t candidate_range_index{};
+        const auto candidate_pages = function_body_index_pages(candidate_body, {});
+        pages_examined = candidate_pages.size();
+        owner_page_records_examined = 0U;
+        cached_pages = 0U;
+        uncached_pages = 0U;
+        const bool cache_enabled = active_analyzer_name_ == "Shared Return Calls";
+        // A positive owner match often recurs on hundreds of body pages; hash only those matches rather than paying
+        // for a red-black-tree lookup on every owner-page record, then restore entry order before transactional edits.
+        const std::size_t expected_owner_count =
+            std::min(std::max(candidate_pages.size() / 2U, std::size_t{16U}), std::size_t{4096U});
+        matched_owners.reserve(expected_owner_count);
+        candidates.reserve(expected_owner_count);
+        for (const Address page : candidate_pages) {
+            const Address page_start = page << 12U;
+            const Address page_end = page_start | 0xFFFU;
+            while (candidate_range_index < candidate_body.size() &&
+                   candidate_body[candidate_range_index].end < page_start) {
+                ++candidate_range_index;
+            }
+            page_candidate_ranges.clear();
+            for (std::size_t range_index = candidate_range_index;
+                 range_index < candidate_body.size() && candidate_body[range_index].start <= page_end; ++range_index) {
+                const auto& range = candidate_body[range_index];
+                page_candidate_ranges.push_back(
+                    AddressRange{std::max(range.start, page_start), std::min(range.end, page_end)});
+            }
+            while (candidate_range_index < candidate_body.size() &&
+                   candidate_body[candidate_range_index].end <= page_end) {
+                ++candidate_range_index;
+            }
+            if (page_candidate_ranges.empty()) {
+                continue;
+            }
+
+            auto cached = cache_enabled ? function_body_page_overlap_cache_.find(page)
+                                        : function_body_page_overlap_cache_.end();
+            if (cached != function_body_page_overlap_cache_.end() &&
+                cached->second.candidate_ranges == page_candidate_ranges) {
+                ++cached_pages;
+                for (Function* const owner : cached->second.intersecting_owners) {
+                    if (matched_owners.insert(owner).second) {
+                        candidates.push_back(owner);
+                    }
+                }
+                continue;
+            }
+
+            ++uncached_pages;
+            FunctionBodyPageOverlapCacheEntry refreshed;
+            if (cache_enabled) {
+                refreshed.candidate_ranges = page_candidate_ranges;
+            }
+            const auto owners = function_body_page_owners_.find(page);
+            if (owners != function_body_page_owners_.end()) {
+                for (Function* const owner : owners->second) {
+                    ++owner_page_records_examined;
+                    if (body_intersects_candidate(*owner, page_candidate_ranges)) {
+                        if (cache_enabled) {
+                            refreshed.intersecting_owners.push_back(owner);
+                        }
+                        if (matched_owners.insert(owner).second) {
+                            candidates.push_back(owner);
+                        }
+                    }
+                }
+            }
+
+            // Retain only bounded page evidence. Updating an existing key remains allowed at capacity so hot pages
+            // can refresh after mutations without growing the context's cache beyond its fixed memory budget.
+            if (cache_enabled) {
+                if (cached != function_body_page_overlap_cache_.end()) {
+                    cached->second = std::move(refreshed);
+                } else if (function_body_page_overlap_cache_.size() <
+                           maximum_function_body_page_overlap_cache_entries) {
+                    function_body_page_overlap_cache_.try_emplace(page, std::move(refreshed));
+                }
+            }
+        }
+        std::ranges::sort(candidates, {}, [](const Function* function) { return function->entry; });
+        return candidates;
     }
 
     /// Adds an address to a vector only once while preserving deterministic order.
@@ -452,6 +1457,109 @@ private:
         return blocks;
     }
 
+    /// Rebuilds both CFG views from an already selected exact instruction-start set.
+    /// @param context Analysis state supplying decoded instructions and flow/reference relations.
+    /// @param function Function whose basic and simple blocks are replaced in place.
+    /// @return No direct value; the function's CFG vectors are synchronized with its current body starts.
+    /// @remarks Function creation has already performed its flow walk and overlap carving, so this helper must not
+    /// perform a second discovery walk that could reclaim bytes deliberately assigned to an earlier owner.
+    static void rebuild_function_control_flow_graph(AnalysisContext& context, Function& function) {
+        function.blocks.clear();
+        function.simple_blocks.clear();
+        if (function.instruction_starts.empty()) {
+            return;
+        }
+        std::set<Address> starts{function.entry};
+        for (const Address address : function.instruction_starts) {
+            const auto instruction = context.instructions_.find(address);
+            if (instruction == context.instructions_.end()) {
+                // Stale starts can survive provider updates; omitting them keeps the CFG limited to decoded code.
+                continue;
+            }
+            const auto& decoded = instruction->second.instruction;
+            for (const auto reference_index : instruction->second.reference_indices) {
+                const auto& reference = context.references_[reference_index];
+                if (is_flow_reference(reference.kind) && function.instruction_starts.contains(reference.target)) {
+                    // A flow edge can split this function's CFG only when its target remains in the carved body.
+                    starts.insert(reference.target);
+                }
+            }
+            if (is_basic_block_terminator(instruction->second, context.references_)) {
+                if (const auto next = checked_add(address, decoded.length);
+                    next && function.instruction_starts.contains(*next)) {
+                    // The instruction after a terminator starts a disconnected block if the body retained it.
+                    starts.insert(*next);
+                }
+            }
+        }
+        BasicBlock current;
+        Address previous_end = 0;
+        for (const Address address : function.instruction_starts) {
+            const auto instruction = context.instructions_.find(address);
+            const auto length = instruction == context.instructions_.end() ? 1U : instruction->second.instruction.length;
+            const bool new_block = current.instructions.empty() || starts.contains(address) || address != previous_end;
+            if (new_block && !current.instructions.empty()) {
+                // A gap or an explicit control-flow boundary prevents sequential instructions from sharing a block.
+                function.blocks.push_back(std::move(current));
+                current = BasicBlock{};
+            }
+            if (current.instructions.empty()) {
+                current.start = address;
+            }
+            current.instructions.push_back(address);
+            previous_end = checked_add(address, length).value_or(address + 1);
+            current.end = previous_end - 1;
+        }
+        if (!current.instructions.empty()) {
+            function.blocks.push_back(std::move(current));
+        }
+        std::map<Address, std::size_t> block_by_instruction;
+        for (std::size_t index = 0; index < function.blocks.size(); ++index) {
+            for (const Address address : function.blocks[index].instructions) {
+                block_by_instruction.emplace(address, index);
+            }
+        }
+        for (auto& block : function.blocks) {
+            if (block.instructions.empty()) {
+                continue;
+            }
+            const Address last = block.instructions.back();
+            const auto instruction = context.instructions_.find(last);
+            if (instruction == context.instructions_.end()) {
+                continue;
+            }
+            const auto& decoded = instruction->second.instruction;
+            for (const auto reference_index : instruction->second.reference_indices) {
+                const auto& reference = context.references_[reference_index];
+                if (is_flow_reference(reference.kind) && function.instruction_starts.contains(reference.target)) {
+                    append_unique(block.successors, reference.target);
+                }
+            }
+            const bool suppressed_call_return = std::any_of(
+                instruction->second.reference_indices.begin(), instruction->second.reference_indices.end(),
+                [&](auto index) {
+                    const auto& reference = context.references_[index];
+                    return is_call_reference(reference.kind) && reference.flow_override == FlowOverride::call_return;
+                });
+            if (!suppressed_call_return &&
+                (decoded.flow.has_fallthrough || decoded.flow.kind == sleigh_runtime::FlowKind::none)) {
+                // CALL_RETURN replaces the call's ordinary fall-through edge with a call edge and return site.
+                if (const auto next = checked_add(last, decoded.length);
+                    next && function.instruction_starts.contains(*next)) {
+                    append_unique(block.successors, *next);
+                }
+            }
+            for (const Address successor : block.successors) {
+                const auto block_index = block_by_instruction.find(successor);
+                if (block_index != block_by_instruction.end()) {
+                    // Keep predecessor links within the same exact body so later CFG walks remain symmetric.
+                    append_unique(function.blocks[block_index->second].predecessors, block.start);
+                }
+            }
+        }
+        function.simple_blocks = build_simple_blocks(context, function, context.references_);
+    }
+
     /// Inserts every byte in an address range without wrapping at the address-space boundary.
     template <typename Set> static void insert_address_range(Set& addresses, const AddressRange& range) {
         for (Address address = range.start;;) {
@@ -463,22 +1571,34 @@ private:
         }
     }
 
-    /// Rebuilds the byte body and normalized ranges from instruction starts.
-    /// CreateFunctionCmd stores byte addresses while FollowFlow discovers
-    /// instruction entry points, so both views must remain synchronized.
+    /// Rebuilds normalized ranges and optionally the expanded byte-address set from instruction starts.
+    /// @param context Analysis state selecting compact or expanded body storage for this run.
+    /// @param function Function record whose previous body representation is replaced in place.
+    /// @param starts Sorted instruction starts retained after candidate selection or overlap carving.
+    /// @return No direct value; ranges and starts remain complete, while byte-set storage follows the context policy.
+    /// @remarks Benchmark contexts can keep the exact interval model without allocating one tree node per body byte.
     static void assign_body_from_starts(const AnalysisContext& context, Function& function, std::set<Address> starts) {
         function.instruction_starts = std::move(starts);
         function.body_ranges = build_body_ranges(context, function.instruction_starts);
         function.body.clear();
-        for (const auto& range : function.body_ranges) {
-            insert_address_range(function.body, range);
+        if (context.materialize_function_body_bytes_) {
+            for (const auto& range : function.body_ranges) {
+                insert_address_range(function.body, range);
+            }
         }
     }
 
-    /// Returns whether an instruction is fully retained by a byte body after
-    /// CreateFunctionCmd overlap carving.
-    [[nodiscard]] static bool contains_instruction(const AnalysisContext& context, const std::set<Address>& body,
-                                                   Address start) {
+    /// Returns whether every byte of an instruction remains in a body after one inclusive carve interval is removed.
+    /// @param context Analysis context supplying the decoded instruction length at the candidate start.
+    /// @param body Existing normalized body ranges before carving.
+    /// @param start Instruction start whose complete byte range is tested.
+    /// @param carve_start First address removed by the pending overlap operation.
+    /// @param carve_end Last address removed by the pending overlap operation.
+    /// @return True only when the instruction is decoded, non-wrapping, and every byte survives both checks.
+    /// @remarks This read-only predicate lets function creation plan a transactional edit without copying owner bodies.
+    [[nodiscard]] static bool contains_instruction_after_carving(const AnalysisContext& context,
+                                                                 const std::vector<AddressRange>& body, Address start,
+                                                                 Address carve_start, Address carve_end) {
         const auto instruction = context.instructions_.find(start);
         if (instruction == context.instructions_.end()) {
             return false;
@@ -487,15 +1607,8 @@ private:
         if (!end) {
             return false;
         }
-        for (Address address = start;;) {
-            if (!body.contains(address)) {
-                return false;
-            }
-            if (address == *end) {
-                return true;
-            }
-            ++address;
-        }
+        return body_ranges_contain_instruction(context, body, start) &&
+               (*end < carve_start || start > carve_end);
     }
 
     /// Recognizes the bounded simple thunk flow used by
@@ -536,18 +1649,71 @@ private:
         return std::nullopt;
     }
 
-    /// Appends a state event for the manager and any synchronous observer to consume.
+    /// Records a mutation for the manager while notifying validators about the single original mutation.
     /// @param kind State family that changed and may schedule dependent analyzers.
-    /// @param address Address associated with the mutation; events may later be coalesced by the manager.
+    /// @param address Address associated with this mutation; manager batches preserve first-seen order.
     /// @param removed True when the event records removal of an existing state item.
-    /// @remarks The optional observer runs synchronously after queue insertion so validators see committed context
-    /// state before newly queued analyzer work begins. Observer exceptions deliberately propagate.
+    /// @remarks The pending manager queue stores one address vector per event family to avoid one heap allocation per
+    /// decoded instruction. The optional observer receives a compact scalar mutation synchronously after the context
+    /// change commits, so real-time oracle checks retain their original granularity without a per-event vector.
+    /// Observer exceptions propagate.
     void emit(EventKind kind, Address address, bool removed = false) {
-        const AnalysisEvent event{kind, {address}, next_event_sequence_++, removed};
-        pending_events_.push_back(event);
-        if (event_observer_) {
-            event_observer_(*this, event);
+        const AnalysisMutation mutation{kind, address, next_event_sequence_++, removed};
+        const auto key = std::pair{kind, removed};
+        if (const auto pending = pending_event_index_.find(key); pending != pending_event_index_.end()) {
+            auto& batch = pending_events_[pending->second];
+            batch.addresses.push_back(address);
+            ++batch.source_event_count;
+            batch.last_sequence = mutation.sequence;
+        } else {
+            const auto index = pending_events_.size();
+            AnalysisEvent batch{kind, {address}, mutation.sequence, removed};
+            batch.last_sequence = mutation.sequence;
+            pending_events_.push_back(std::move(batch));
+            pending_event_index_.emplace(key, index);
         }
+        if (function_body_observer_ && (kind == EventKind::function_added || kind == EventKind::function_changed)) {
+            // Body indexes need the committed map before the analyzer can process another candidate; keeping this
+            // observer separate from diagnostic/oracle callbacks avoids replacing their per-mutation contract.
+            function_body_observer_(*this, address);
+        }
+        if (event_observer_) {
+            event_observer_(*this, mutation);
+        }
+    }
+
+    /// Builds the incoming-reference index only when a destination query first needs it.
+    /// @return No direct value; stable vector positions are cached for later lookups and relation insertions.
+    /// @remarks Delaying hash and per-target vector allocations avoids adding work to entry-point disassembly when
+    /// no analyzer queries incoming references until a later stage.
+    void ensure_reference_target_index() const {
+        if (reference_target_index_built_) {
+            return;
+        }
+        std::unordered_map<Address, std::vector<std::size_t>> index;
+        index.reserve(references_.size());
+        for (std::size_t reference_index = 0; reference_index < references_.size(); ++reference_index) {
+            index[references_[reference_index].target].push_back(reference_index);
+        }
+        reference_target_indices_ = std::move(index);
+        reference_target_index_built_ = true;
+    }
+
+    /// Transfers the current scheduler batch and resets its small event-family index.
+    /// @return Ordered event-family batches containing every source address and mutation count.
+    /// @remarks Swapping releases the old vector capacity after dispatch instead of retaining a peak-size event buffer.
+    [[nodiscard]] std::vector<AnalysisEvent> take_pending_events() {
+        std::vector<AnalysisEvent> events;
+        events.swap(pending_events_);
+        pending_event_index_.clear();
+        return events;
+    }
+
+    /// Drops queued manager work and releases buffers after cancellation.
+    /// @remarks Context state and synchronous observer evidence remain intact; only follow-up scheduler work is lost.
+    void clear_pending_events() noexcept {
+        std::vector<AnalysisEvent>{}.swap(pending_events_);
+        pending_event_index_.clear();
     }
 
     /// Seeds provisional functions from PE exception/unwind metadata.
@@ -626,7 +1792,13 @@ private:
                               provider_end};
             function.body_ranges = {AddressRange{runtime.begin_va, runtime.begin_va}};
             function.instruction_starts = {runtime.begin_va};
-            functions_.emplace(runtime.begin_va, std::move(function));
+            const auto [inserted_function, inserted] = functions_.emplace(runtime.begin_va, std::move(function));
+            if (inserted) {
+                // Function-body traversal probes exact entries for every reached instruction; keep this compact hash
+                // index in lockstep with the ordered public map so that hot membership checks avoid logarithmic work.
+                function_entry_index_.emplace(runtime.begin_va, &inserted_function->second);
+                add_function_body_index(runtime.begin_va, function_body_index_pages(inserted_function->second));
+            }
             emit(EventKind::function_added, runtime.begin_va);
         }
     }
@@ -637,15 +1809,64 @@ private:
     std::string decoder_identity_;
     sleigh_runtime::ProcessorContext processor_context_;
     AnalysisOptions options_;
+    /// Whether later function commits also allocate a tree node for every byte in their normalized body ranges.
+    bool materialize_function_body_bytes_{true};
     /// Optional synchronous observer used by diagnostic tools to verify mutations before later dispatch.
-    AnalysisEventObserver event_observer_;
+    AnalysisMutationObserver event_observer_;
+    /// Optional synchronous observer used by temporary indexes that track function-body ownership mutations.
+    FunctionBodyMutationObserver function_body_observer_;
+    /// Optional bounded callback used by CLI and benchmark adapters to expose active flow work.
+    DisassemblyProgressHandler disassembly_progress_handler_;
+    /// Optional bounded callback used by benchmark adapters to expose long analyzer-internal loops.
+    AnalyzerWorkProgressHandler analyzer_work_progress_handler_;
+    /// Monotonic context-local epoch used to mark instructions visited by the current flow traversal.
+    std::uint64_t flow_visit_generation_{};
+    /// Monotonic epoch used by sequential function-body walks to reuse instruction records as allocation-free visit marks.
+    std::uint64_t function_body_visit_generation_{};
     std::map<Address, InstructionRecord> instructions_;
+    /// Enables logarithmic range overlap probes while the listing's instruction code units remain non-overlapping.
+    /// Direct fixture/provider insertion can retain overlapping starts, so that case uses an exact page index rather
+    /// than a neighbor-only probe or a full-listing scan.
+    bool instruction_code_units_non_overlapping_{true};
+    /// Exact inclusive code-unit intervals grouped by every 4 KiB page they intersect after overlap fallback begins.
+    std::unordered_map<Address, std::vector<InstructionPageRange>> instruction_ranges_by_page_;
+    /// Keeps the page index lazy because normal disassembly proves code-unit non-overlap and never needs it.
+    bool instruction_overlap_index_built_{};
+    /// Number of page-clipped instruction intervals retained by the exact overlap index.
+    std::size_t instruction_overlap_indexed_interval_count_{};
+    /// Number of data-range overlap queries served by the page index.
+    std::size_t instruction_overlap_query_count_{};
+    /// Wall-clock time spent building the page index, in microseconds.
+    std::uint64_t instruction_overlap_index_build_microseconds_{};
+    /// Exact sum of retained instruction byte lengths; the listing is append-only during one analysis context.
+    std::size_t instruction_byte_count_{};
+    /// Bounded Shared Return lookup cache whose iterators stay valid as the ordered map receives new instructions.
+    std::unordered_map<Address, FunctionBodyInstructionIterator> shared_return_instruction_iterator_cache_;
     std::vector<Reference> references_;
+    /// Maps the exact duplicate relation identity to its stable position in references_.
+    std::map<ReferenceIdentity, std::size_t> reference_identity_index_;
+    /// Maps each source/target/operand tuple to its first stronger relation for source-priority checks.
+    std::map<ReferenceSourceKey, std::size_t> reference_source_index_;
+    /// Lazily maps destinations to stable relation indices once an analyzer needs incoming-reference queries.
+    mutable std::unordered_map<Address, std::vector<std::size_t>> reference_target_indices_;
+    /// Tracks whether the destination index reflects the current complete reference vector.
+    mutable bool reference_target_index_built_{};
+    /// Keeps references whose source instruction is not decoded yet so they can be attached when it is defined.
+    std::map<Address, std::vector<std::size_t>> pending_reference_indices_by_source_;
     std::map<Address, DataObject> data_;
     std::map<Address, Function> functions_;
+    /// Exact function entries queried from the per-instruction body-walk loop; `functions_` remains canonical/orderable.
+    /// Exact function entries mapped to stable ordered-map nodes for constant-time hot lookups.
+    std::unordered_map<Address, Function*> function_entry_index_;
+    /// Maps 4 KiB pages to stable, entry-sorted function nodes; each node pointer is removed before its map entry dies.
+    std::map<Address, std::set<Function*, FunctionBodyOwnerLess>> function_body_page_owners_;
+    /// Caches exact page-clipped overlap results for Shared Return candidates, bounded by a fixed page count.
+    std::unordered_map<Address, FunctionBodyPageOverlapCacheEntry> function_body_page_overlap_cache_;
     std::set<Address> function_creation_stack_;
     std::vector<Bookmark> bookmarks_;
     std::vector<ConstantFact> constant_facts_;
+    /// Maps complete constant-fact hashes to retained positions while preserving the public vector's insertion order.
+    std::unordered_multimap<std::size_t, std::size_t> constant_fact_identity_index_;
     std::vector<ExternalSymbol> external_symbols_;
     std::vector<StringRecord> strings_;
     std::vector<SymbolRecord> symbols_;
@@ -659,15 +1880,34 @@ private:
     std::map<Address, FunctionStartProperties> potential_function_properties_;
     /// Candidate proposals retained before the legacy function map rejects duplicates or carves overlaps.
     std::vector<FunctionCandidateProposal> function_candidate_proposals_;
+    /// Stores stable append-only proposal positions grouped by entry for exact, bounded duplicate checks.
+    std::unordered_map<Address, std::vector<std::size_t>> function_candidate_proposal_indices_by_entry_;
+    /// Whether complete replay evidence is retained; short-lived benchmark contexts can keep only a compact digest.
+    bool retain_function_candidate_proposals_{true};
+    /// Number of distinct complete proposals, including proposals whose payload a transient caller discards.
+    std::size_t function_candidate_proposal_count_{};
+    /// Compact duplicate identities used only when proposal payloads are intentionally not retained.
+    std::unordered_set<CandidateProposalFingerprint, CandidateProposalFingerprintHash>
+        transient_candidate_proposal_fingerprints_;
     /// Analyzer currently mutating this context; used only to attribute candidate discovery evidence.
     std::string active_analyzer_name_;
     std::vector<AnalysisEvent> pending_events_;
+    /// Maps each event family to its batch while preserving first-seen family order in `pending_events_`.
+    std::map<std::pair<EventKind, bool>, std::size_t> pending_event_index_;
     std::uint64_t next_event_sequence_{1};
     std::size_t total_disassembled_{0};
 
     friend class AutoAnalysisManager;
 
 public:
+    /// Returns the sequence number assigned to the most recently committed context mutation.
+    /// @return A monotonically increasing mutation revision, or zero before the first emitted mutation.
+    /// @remarks Whole-context analyzers use this to recognize scheduler callbacks caused only by events they already
+    /// consumed; it does not expose or reorder the manager's pending event batches.
+    [[nodiscard]] std::uint64_t latest_mutation_sequence() const noexcept {
+        return next_event_sequence_ - 1U;
+    }
+
     /// Creates a context from an already validated PE image and compiled SLA.
     /// Throws `std::runtime_error` when the decoder cannot load the SLA.
     /// @param image Validated executable contents and PE metadata owned for the analysis lifetime.
@@ -729,13 +1969,112 @@ public:
         return options_;
     }
 
-    /// Installs a synchronous observer for committed analysis-context events.
-    /// @param observer Callback receiving read-only context state and each emitted event; an empty callback disables
-    /// observation.
+    /// Installs a synchronous observer for committed analysis-context mutations.
+    /// @param observer Callback receiving read-only context state and each committed mutation; an empty callback
+    /// disables observation.
     /// @remarks The callback runs on the analysis thread before queued work is dispatched. It should inspect state
     /// only; throwing aborts the current analyzer invocation and is reported by AutoAnalysisManager.
-    void set_event_observer(AnalysisEventObserver observer) {
+    void set_event_observer(AnalysisMutationObserver observer) {
         event_observer_ = std::move(observer);
+    }
+
+    /// Temporarily replaces the function-body observer and returns the callback that was previously installed.
+    /// @param observer Callback to receive function entry, body-change, or removal events; empty disables tracking.
+    /// @return Previous observer that the caller can restore when its temporary index is no longer active.
+    [[nodiscard]] FunctionBodyMutationObserver
+    exchange_function_body_observer(FunctionBodyMutationObserver observer) {
+        FunctionBodyMutationObserver previous = std::move(function_body_observer_);
+        function_body_observer_ = std::move(observer);
+        return previous;
+    }
+
+    /// Installs a best-effort observer for coarse entry-point disassembly progress.
+    /// @param handler Callback receiving seed and worklist counts; an empty handler disables progress reporting.
+    void set_disassembly_progress_handler(DisassemblyProgressHandler handler) {
+        disassembly_progress_handler_ = std::move(handler);
+    }
+
+    /// Installs a best-effort observer for long-running analyzer-internal loops.
+    /// @param handler Callback receiving phase and bounded work counts; an empty callback disables reporting.
+    void set_analyzer_work_progress_handler(AnalyzerWorkProgressHandler handler) {
+        analyzer_work_progress_handler_ = std::move(handler);
+    }
+
+    /// Publishes an analyzer-internal work checkpoint without allowing reporting failures to change analysis output.
+    /// @param progress Snapshot containing the active analyzer phase and aggregate work counters.
+    void report_analyzer_work_progress(const AnalyzerWorkProgressSnapshot& progress) noexcept {
+        if (!analyzer_work_progress_handler_) {
+            return;
+        }
+        try {
+            analyzer_work_progress_handler_(progress);
+        } catch (...) {
+            // A diagnostic adapter is optional; once it fails, analysis continues without further callbacks.
+            analyzer_work_progress_handler_ = {};
+        }
+    }
+
+    /// Returns how many address pages are represented by the lazily built instruction-overlap index.
+    /// @return Number of occupied 4 KiB page buckets; zero means no indexed fallback was needed.
+    [[nodiscard]] std::size_t instruction_overlap_index_page_count() const noexcept {
+        return instruction_ranges_by_page_.size();
+    }
+
+    /// Returns how many page-clipped exact instruction intervals are retained by the overlap index.
+    /// @return Interval count, including one entry per page for instructions that cross page boundaries.
+    [[nodiscard]] std::size_t instruction_overlap_indexed_interval_count() const noexcept {
+        return instruction_overlap_indexed_interval_count_;
+    }
+
+    /// Returns how many data overlap queries have used the exact page-index fallback.
+    /// @return Cumulative fallback query count for this analysis context.
+    [[nodiscard]] std::size_t instruction_overlap_query_count() const noexcept {
+        return instruction_overlap_query_count_;
+    }
+
+    /// Returns the time spent constructing the lazy instruction-overlap index.
+    /// @return Index build duration in microseconds, or zero when no index was required.
+    [[nodiscard]] std::uint64_t instruction_overlap_index_build_microseconds() const noexcept {
+        return instruction_overlap_index_build_microseconds_;
+    }
+
+    /// Tests an inclusive byte range against the current decoded instruction listing.
+    /// @param start First byte of the candidate data range.
+    /// @param end Inclusive final byte of the candidate data range; reversed ranges are treated as empty.
+    /// @return True when any decoded instruction occupies at least one byte in the requested range.
+    /// @remarks Ordinary listings use their ordered neighbors. Permissive overlapping listings lazily build the
+    /// exact page index; this may allocate derived lookup state but never changes listing contents.
+    [[nodiscard]] bool instruction_range_overlaps(Address start, Address end) {
+        if (end < start) {
+            return false;
+        }
+        if (!instruction_code_units_non_overlapping_) {
+            return instruction_ranges_overlap(start, end);
+        }
+        const auto next = instructions_.lower_bound(start);
+        if (next != instructions_.end() && next->first <= end) {
+            return true;
+        }
+        if (next != instructions_.begin()) {
+            const auto previous = std::prev(next);
+            const auto previous_end = instruction_end(previous->first, previous->second.instruction.length);
+            return previous_end && *previous_end >= start;
+        }
+        return false;
+    }
+
+    /// Publishes one analyzer-level progress update without allowing reporting failures to change analysis results.
+    /// @param progress Snapshot containing only bounded seed and work counts, never instruction payloads.
+    void report_disassembly_progress(const DisassemblyProgressSnapshot& progress) noexcept {
+        if (!disassembly_progress_handler_) {
+            return;
+        }
+        try {
+            disassembly_progress_handler_(progress);
+        } catch (...) {
+            // A diagnostic adapter is optional; once it fails, analysis continues without further callbacks.
+            disassembly_progress_handler_ = {};
+        }
     }
 
     /// Returns mutable options used before a manager run.
@@ -743,26 +2082,42 @@ public:
         return options_;
     }
 
-    /// Decodes one instruction through the owned Sleigh provider.
+    /// Selects compact range-only storage or the legacy expanded byte-address set for future body commits.
+    /// @param materialize True to retain every exact byte address; false to retain only exact ranges and instruction
+    /// starts for memory-bounded benchmark passes.
+    /// @return No direct value; body membership and range-based queries remain exact in either storage mode.
+    /// @remarks Project contexts keep the default expanded representation; the analyzer CLI opts into compact storage
+    /// because it verifies ranges in real time and discards the context after writing aggregate summaries.
+    void set_materialize_function_body_bytes(bool materialize) noexcept {
+        materialize_function_body_bytes_ = materialize;
+    }
+
+    /// Selects whether complete candidate bodies are retained for a later persistence adapter.
+    /// @param retain True for replayable proposal payloads; false to keep only compact identities and counts.
+    /// @remarks Configure before analyzer execution. The benchmark CLI disables retention because it verifies each
+    /// selected body live and intentionally discards all full results when the pass ends.
+    void set_retain_function_candidate_proposals(bool retain) noexcept {
+        retain_function_candidate_proposals_ = retain;
+    }
+
+    /// Decodes one instruction through the owned Sleigh provider without allocating a temporary byte vector.
+    /// @param address Preferred VA that must belong to a mapped region permitted by the current execute policy.
+    /// @return Portable instruction facts from Sleigh or a checked decode/memory error.
+    /// @remarks The borrowed input window is capped at the current region boundary and cannot outlive this call.
     [[nodiscard]] std::expected<sleigh_runtime::Instruction, sleigh_runtime::DecodeError>
     decode(Address address) const {
-        const auto region = image_.find_memory_region(address);
-        if (!region || (options_.respect_execute_flag && !region->executable)) {
-            return std::unexpected(sleigh_runtime::DecodeError{"Address is not in permitted PE memory"});
-        }
-        const auto offset = address - region->start;
-        const auto available = region->size - offset;
-        const auto bytes = image_.read_memory(address, std::min<std::uint64_t>(16, available));
+        const auto bytes = image_.read_memory_window(address, 16U, options_.respect_execute_flag);
         if (!bytes) {
             return std::unexpected(sleigh_runtime::DecodeError{bytes.error().message});
         }
         return decoder_.decode(address, *bytes, processor_context_);
     }
 
-    /// Reports whether the current options permit decoding at an address.
+    /// Reports whether the current options permit decoding at an address using the PE loader's sorted region index.
+    /// @param address Preferred VA to test without copying memory-region metadata.
+    /// @return True when the address is mapped and, when requested, executable.
     [[nodiscard]] bool can_disassemble(Address address) const noexcept {
-        const auto region = image_.find_memory_region(address);
-        return region && (!options_.respect_execute_flag || region->executable);
+        return options_.respect_execute_flag ? image_.is_executable(address) : image_.is_mapped(address);
     }
 
     /// Decodes and records one instruction if it is valid executable code.
@@ -781,46 +2136,156 @@ public:
         return decoded && define_instruction(*decoded);
     }
 
-    /// Follows direct flow and fall-through edges from a seed instruction.
-    /// Calls are recorded as references but are not included in the traversed
-    /// function-like code stream, matching CreateFunctionCmd's FollowFlow use.
-    [[nodiscard]] std::size_t disassemble_flow(Address seed) {
+    /// Follows direct flow and fall-through edges from a seed, reusing completed expansions in the context.
+    /// Ghidra's entry-point disassembler can reach concrete call destinations; the resulting function bodies still
+    /// apply their own call-boundary rules when ranges are constructed.
+    /// @param seed Address at which the flow worklist begins.
+    /// @param cancellation Optional cooperative stop signal checked at bounded intervals inside large flows.
+    /// @param progress_handler Optional per-seed observer called periodically and once when a traversal stops.
+    /// @return Number of instructions newly decoded by this seed before completion, cancellation, or the work limit.
+    [[nodiscard]] std::size_t disassemble_flow(Address seed, CancellationToken* cancellation = nullptr,
+                                               const DisassemblyFlowProgressHandler& progress_handler = {}) {
+        if (total_disassembled_ >= options_.maximum_disassembly_instructions) {
+            // The shared cap makes further work impossible; avoid allocating a queue for every remaining seed.
+            return 0U;
+        }
+        const auto seed_instruction = instructions_.find(seed);
+        if (seed_instruction != instructions_.end() && seed_instruction->second.flow_expanded) {
+            // A prior completed walk already explored every outgoing edge from this seed and its reachable nodes.
+            return 0U;
+        }
         std::deque<Address> work{seed};
-        std::set<Address> visited;
+        std::unordered_set<Address> rejected_addresses;
+        std::vector<Address> expanded_addresses;
         std::size_t decoded_count = 0;
-        while (!work.empty() && decoded_count < options_.maximum_disassembly_instructions) {
-            const Address address = work.front();
-            work.pop_front();
-            if (!visited.insert(address).second || !can_disassemble(address)) {
-                continue;
+        std::uint64_t addresses_examined = 0U;
+        bool cancellation_requested = false;
+        bool work_limit_reached = false;
+        bool progress_handler_available = static_cast<bool>(progress_handler);
+        auto last_progress_report = std::chrono::steady_clock::now();
+        std::uint64_t visit_generation = ++flow_visit_generation_;
+        if (visit_generation == 0U) {
+            // Epoch wrap is practically unreachable, but clearing marks keeps the visited invariant exact.
+            for (auto& [address, instruction] : instructions_) {
+                static_cast<void>(address);
+                instruction.last_flow_visit_generation = 0U;
             }
-            const bool was_present = instructions_.contains(address);
-            if (total_disassembled_ >= options_.maximum_disassembly_instructions) {
-                break;
+            visit_generation = ++flow_visit_generation_;
+        }
+
+        /// Keeps progress checkpoints coarse and contains adapter exceptions inside the diagnostic boundary.
+        const auto publish_progress = [&](bool finished, bool cancelled) {
+            if (!progress_handler_available) {
+                return;
             }
-            if (!was_present && disassemble(address)) {
-                ++decoded_count;
-                ++total_disassembled_;
+            try {
+                progress_handler(DisassemblyFlowProgress{addresses_examined, decoded_count, work.size(), finished,
+                                                         cancelled});
+                last_progress_report = std::chrono::steady_clock::now();
+            } catch (...) {
+                progress_handler_available = false;
             }
-            const auto instruction = instructions_.find(address);
-            if (instruction == instructions_.end()) {
-                continue;
-            }
-            const auto& flow = instruction->second.instruction.flow;
-            if (const auto target = concrete_target(*this, flow.target); target && can_disassemble(*target)) {
-                work.push_back(*target);
-            }
-            if (flow.has_fallthrough || flow.kind == sleigh_runtime::FlowKind::none) {
-                if (const auto next = checked_add(address, instruction->second.instruction.length);
-                    next && can_disassemble(*next)) {
-                    work.push_back(*next);
+        };
+
+        try {
+            while (!work.empty() && decoded_count < options_.maximum_disassembly_instructions) {
+                if (cancellation != nullptr && (addresses_examined % 256U) == 0U && cancellation->is_cancelled()) {
+                    cancellation_requested = true;
+                    break;
+                }
+                const Address address = work.front();
+                work.pop_front();
+                ++addresses_examined;
+                const auto progress_now = std::chrono::steady_clock::now();
+                if (progress_handler_available &&
+                    ((addresses_examined % 4096U) == 0U ||
+                     progress_now - last_progress_report >= std::chrono::seconds{1})) {
+                    publish_progress(false, false);
+                }
+                auto existing_instruction = instructions_.find(address);
+                if (existing_instruction != instructions_.end()) {
+                    if (existing_instruction->second.last_flow_visit_generation == visit_generation) {
+                        continue;
+                    }
+                    existing_instruction->second.last_flow_visit_generation = visit_generation;
+                    if (existing_instruction->second.flow_expanded) {
+                        continue;
+                    }
+                } else if (rejected_addresses.contains(address)) {
+                    // Invalid or non-executable targets can recur through many branch edges in the same flow.
+                    continue;
+                }
+                const bool was_present = existing_instruction != instructions_.end();
+                if (!can_disassemble(address)) {
+                    // Validate each queued address once here; edge creation omits the duplicate enqueue-time region
+                    // lookup, while decode still reports its own checked memory failure for accepted regions.
+                    rejected_addresses.insert(address);
+                    continue;
+                }
+                if (total_disassembled_ >= options_.maximum_disassembly_instructions) {
+                    work_limit_reached = true;
+                    break;
+                }
+                if (!was_present && disassemble(address)) {
+                    ++decoded_count;
+                    ++total_disassembled_;
+                } else if (!was_present) {
+                    // A failed decode is stable during this flow and should not be retried for duplicate edges.
+                    rejected_addresses.insert(address);
+                    continue;
+                }
+                const auto instruction = instructions_.find(address);
+                if (instruction == instructions_.end()) {
+                    continue;
+                }
+                instruction->second.last_flow_visit_generation = visit_generation;
+                // Record rollback ownership before publishing the marker so allocation failure cannot strand it.
+                expanded_addresses.push_back(address);
+                instruction->second.flow_expanded = true;
+                const auto& flow = instruction->second.instruction.flow;
+                if (const auto target = concrete_target(*this, flow.target); target) {
+                    // The queue visit performs the single permission check needed for an existing record or decode.
+                    work.push_back(*target);
+                }
+                if (flow.has_fallthrough || flow.kind == sleigh_runtime::FlowKind::none) {
+                    if (const auto next = checked_add(address, instruction->second.instruction.length); next) {
+                        // Deferring the region check avoids repeating it both at enqueue and at dequeue for each edge.
+                        work.push_back(*next);
+                    }
                 }
             }
+        } catch (...) {
+            // Allocation failures must not leave partial edge caches that would hide successors on a resumed pass.
+            for (const Address address : expanded_addresses) {
+                if (const auto instruction = instructions_.find(address); instruction != instructions_.end()) {
+                    instruction->second.flow_expanded = false;
+                }
+            }
+            throw;
+        }
+        const bool incomplete = cancellation_requested || work_limit_reached || !work.empty();
+        if (incomplete) {
+            // Roll back only this seed's provisional marks so a later resumed pass can revisit queued successors.
+            for (const Address address : expanded_addresses) {
+                if (const auto instruction = instructions_.find(address); instruction != instructions_.end()) {
+                    instruction->second.flow_expanded = false;
+                }
+            }
+        }
+        if (addresses_examined != 0U || cancellation_requested || work_limit_reached) {
+            publish_progress(true, cancellation_requested);
         }
         return decoded_count;
     }
 
-    /// Adds a decoded instruction supplied by a unit test or an adapter.
+    /// Adds a decoded instruction supplied by flow disassembly, a unit test, or an adapter.
+    /// @param instruction Decoded code unit with a nonzero, non-overflowing length and no collision with stored data.
+    /// @return True when the instruction and any direct flow relations are retained; false for invalid or duplicate
+    /// starts and code/data overlap.
+    /// @sideeffects May add outgoing references, increments retained instruction-byte accounting, and emits
+    /// `code_added` plus direct-flow events after the instruction becomes visible.
+    /// @remarks Normal flow disassembly rejects instruction offcuts. Direct insertion remains permissive for
+    /// overlapping code units, which disables the fast data-overlap path to preserve exact legacy checks.
     [[nodiscard]] bool define_instruction(sleigh_runtime::Instruction instruction) {
         MutationScope mutation{*this, "instruction"};
         if (instruction.length == 0 || !instruction_end(instruction.address, instruction.length)) {
@@ -840,20 +2305,51 @@ public:
         }
         const Address address = instruction.address;
         const auto kind = reference_kind(instruction.flow.kind);
-        instructions_.emplace(address, InstructionRecord{std::move(instruction), {}});
+        auto [inserted_instruction, inserted] =
+            instructions_.emplace(address, InstructionRecord{std::move(instruction), {}});
+        if (!inserted) {
+            mutation.finish("duplicate_noop");
+            return false;
+        }
+        if (instruction_code_units_non_overlapping_) {
+            // The insertion iterator exposes both neighbors without another tree search. Direct insertion remains
+            // permissive, so mark malformed overlaps and let later data checks build the exact page index.
+            const auto next = std::next(inserted_instruction);
+            bool overlaps_existing_code = next != instructions_.end() && next->first <= instruction_end_address;
+            if (!overlaps_existing_code && inserted_instruction != instructions_.begin()) {
+                const auto previous = std::prev(inserted_instruction);
+                const auto previous_end = instruction_end(previous->first, previous->second.instruction.length);
+                overlaps_existing_code = previous_end && *previous_end >= address;
+            }
+            instruction_code_units_non_overlapping_ = !overlaps_existing_code;
+        }
+        // The index is normally absent; if a caller inserts direct code after the first overlap query, keep later
+        // exact checks synchronized with this append-only listing.
+        if (instruction_overlap_index_built_) {
+            add_instruction_range_to_overlap_index(address, instruction_end_address);
+        }
+        // Instructions are never erased from the listing, so this counter remains exact without rescanning the map.
+        instruction_byte_count_ += inserted_instruction->second.instruction.bytes.size();
+        if (const auto pending = pending_reference_indices_by_source_.find(address);
+            pending != pending_reference_indices_by_source_.end()) {
+            // Relations can arrive from provider metadata before code decoding; preserve them in the same outgoing
+            // index used by flow repair so later overrides never need to scan the global reference vector.
+            inserted_instruction->second.reference_indices = std::move(pending->second);
+            pending_reference_indices_by_source_.erase(pending);
+        }
         emit(EventKind::code_added, address);
         if (kind) {
-            const auto target = concrete_target(*this, instructions_.at(address).instruction.flow.target);
+            const auto target = concrete_target(*this, inserted_instruction->second.instruction.flow.target);
             if (target && can_disassemble(*target)) {
                 Reference reference{address, *target, *kind, std::nullopt, std::nullopt, FlowOverride::none, false};
-                const auto next = checked_add(address, instructions_.at(address).instruction.length);
+                const auto next = checked_add(address, inserted_instruction->second.instruction.length);
                 if (is_call_reference(*kind)) {
                     reference.fallthrough = next;
                 }
                 static_cast<void>(add_reference(std::move(reference)));
             }
-            const auto next = checked_add(address, instructions_.at(address).instruction.length);
-            if (instructions_.at(address).instruction.flow.has_fallthrough && next && can_disassemble(*next)) {
+            const auto next = checked_add(address, inserted_instruction->second.instruction.length);
+            if (inserted_instruction->second.instruction.flow.has_fallthrough && next && can_disassemble(*next)) {
                 Reference fallthrough{
                     address, *next, ReferenceKind::fallthrough, std::nullopt, std::nullopt, FlowOverride::none, false};
                 static_cast<void>(add_reference(std::move(fallthrough)));
@@ -867,10 +2363,14 @@ public:
     /// @param entry Entry address being claimed by this function interpretation.
     /// @param name Name observed by the producer; downstream identity treats it as separate from body identity.
     /// @param producer Optional explicit discovery producer; empty uses the active analyzer or direct-call label.
+    /// @param work_item_index Optional one-based outer candidate position propagated into long body checkpoints.
+    /// @param work_item_total Optional outer candidate count propagated into long body checkpoints.
     /// @return True when the legacy selected map accepts a new function; duplicate proposals are retained but return
     /// false.
-    [[nodiscard]] bool create_function(Address entry, std::string name = {}, std::string producer = {}) {
+    [[nodiscard]] bool create_function(Address entry, std::string name = {}, std::string producer = {},
+                                       std::size_t work_item_index = 0U, std::size_t work_item_total = 0U) {
         MutationScope mutation{*this, "function"};
+        const auto candidate_started = std::chrono::steady_clock::now();
         // Ghidra retries thunk/function creation around overlapping-function
         // exceptions.  This guard supplies the equivalent circular-thunk
         // protection for the native recursive target-creation path.
@@ -918,82 +2418,164 @@ public:
             if (!instructions_.contains(*thunk_target)) {
                 return false;
             }
-            if (!functions_.contains(*thunk_target) && !create_function(*thunk_target)) {
+            if (!functions_.contains(*thunk_target) &&
+                !create_function(*thunk_target, {}, {}, work_item_index, work_item_total)) {
                 return false;
             }
         }
 
-        std::set<Address> discovered =
-            thunk_target && *thunk_target != entry ? std::set<Address>{entry} : follow_function_body(*this, entry);
+        std::vector<FunctionBodyInstructionIterator> discovered =
+            thunk_target && *thunk_target != entry
+                ? std::vector<FunctionBodyInstructionIterator>{instructions_.find(entry)}
+                : follow_function_body(*this, entry, work_item_index, work_item_total);
         if (discovered.empty()) {
-            discovered.insert(entry);
+            discovered.push_back(instructions_.find(entry));
         }
-        std::set<Address> new_body;
-        for (const Address start : discovered) {
-            const auto instruction = instructions_.find(start);
-            if (instruction == instructions_.end()) {
-                continue;
+        // Only very large Shared Return bodies emit per-stage timings; this keeps short candidates out of the live
+        // history while still exposing the work that can dominate a GTA5-scale tail.
+        const bool report_candidate_stages =
+            active_analyzer_name_ == "Shared Return Calls" && discovered.size() >= 4096U;
+        const auto report_candidate_stage = [&](std::string_view stage, std::chrono::steady_clock::time_point started,
+                                                std::string details = {}) {
+            if (!report_candidate_stages) {
+                return;
             }
-            const auto end = instruction_end(start, instruction->second.instruction.length);
-            if (!end) {
-                continue;
-            }
-            for (Address address = start;;) {
-                new_body.insert(address);
-                if (address == *end) {
-                    break;
-                }
-                ++address;
-            }
-        }
-        if (new_body.empty() || !new_body.contains(entry)) {
-            mutation.finish("rejected");
-            return false;
-        }
-
-        // Preserve the uncarved discovery claim first; selected-map overlap reconciliation below is intentionally
-        // lossy and cannot be used as a source for candidate-aware migration.
-        std::set<Address> proposed_starts;
-        for (const Address start : discovered) {
-            if (contains_instruction(*this, new_body, start)) {
-                proposed_starts.insert(start);
-            }
-        }
-        if (proposed_starts.empty()) {
-            return false;
-        }
-        const auto proposal_ranges = build_body_ranges(*this, proposed_starts);
+            const auto now = std::chrono::steady_clock::now();
+            const auto stage_microseconds = std::chrono::duration_cast<std::chrono::microseconds>(now - started).count();
+            const auto total_microseconds =
+                std::chrono::duration_cast<std::chrono::microseconds>(now - candidate_started).count();
+            report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
+                .analyzer = "Shared Return Calls",
+                .phase = std::format("candidate {}: {} in {:.2f} ms; total {:.2f} ms{}", address_name(entry), stage,
+                                     static_cast<double>(stage_microseconds) / 1000.0,
+                                     static_cast<double>(total_microseconds) / 1000.0,
+                                     details.empty() ? std::string{} : "; " + details),
+                .completed = discovered.size(),
+                .instructions_examined = discovered.size(),
+                .functions_examined = functions_.size(),
+            });
+        };
+        std::vector<Address> proposed_starts;
+        proposed_starts.reserve(discovered.size());
+        std::vector<FunctionBodyInstructionIterator> proposed_instructions;
+        proposed_instructions.reserve(discovered.size());
+        std::vector<AddressRange> new_body_ranges;
+        new_body_ranges.reserve(discovered.size() / 4U);
         const auto proposal_producer =
             producer.empty() ? (active_analyzer_name_.empty() ? "direct-create-function" : active_analyzer_name_)
                              : std::move(producer);
         const auto proposal_name = name.empty() ? address_name(entry) : name;
-        const std::vector<Address> proposal_instruction_starts(proposed_starts.begin(), proposed_starts.end());
-        std::vector<recode::core::FunctionInstructionEvidence> proposal_instruction_evidence;
-        proposal_instruction_evidence.reserve(proposal_instruction_starts.size());
-        bool complete_instruction_evidence = true;
-        for (const auto start : proposal_instruction_starts) {
-            const auto decoded = instructions_.find(start);
-            if (decoded == instructions_.end() || decoded->second.instruction.length == 0U ||
-                decoded->second.instruction.bytes.size() != decoded->second.instruction.length) {
-                complete_instruction_evidence = false;
-                break;
+        const bool count_only_proposals = !retain_function_candidate_proposals_;
+        CandidateProposalFingerprint proposal_fingerprint{
+            entry, 14695981039346656037ULL, 0x9e3779b97f4a7c15ULL};
+        const auto mix_fingerprint_value = [&proposal_fingerprint](std::uint64_t value) {
+            proposal_fingerprint.first = (proposal_fingerprint.first ^ value) * 1099511628211ULL;
+            proposal_fingerprint.second =
+                std::rotl(proposal_fingerprint.second ^ (value + 0x517cc1b727220a95ULL), 23) * 0x94d049bb133111ebULL;
+        };
+        const auto mix_fingerprint_text = [&mix_fingerprint_value](std::string_view text) {
+            mix_fingerprint_value(text.size());
+            for (const unsigned char character : text) {
+                mix_fingerprint_value(character);
             }
-            proposal_instruction_evidence.push_back(
-                recode::core::FunctionInstructionEvidence{start, decoded->second.instruction.bytes});
+        };
+        const auto normalization_started = std::chrono::steady_clock::now();
+        bool complete_instruction_evidence = true;
+        if (count_only_proposals) {
+            // Count-only mode hashes evidence identity during the same map lookup used to validate each start. The
+            // context never changes decoded bytes, so a start uniquely identifies the bytes compared by production.
+            mix_fingerprint_text(proposal_name);
+            mix_fingerprint_text(proposal_producer);
+            mix_fingerprint_text(decoder_identity_);
         }
-        const auto duplicate_proposal = std::ranges::find_if(function_candidate_proposals_, [&](const auto& proposal) {
-            return proposal.entry == entry && proposal.name == proposal_name &&
-                   proposal.body_ranges == proposal_ranges &&
-                   proposal.instruction_starts == proposal_instruction_starts &&
-                   proposal.producer == proposal_producer && proposal.decoder_identity == decoder_identity_ &&
-                   proposal.instruction_evidence == proposal_instruction_evidence;
-        });
-        if (complete_instruction_evidence && duplicate_proposal == function_candidate_proposals_.end()) {
-            function_candidate_proposals_.push_back(FunctionCandidateProposal{
-                entry, proposal_name, proposal_ranges, proposal_instruction_starts, proposal_producer,
-                decoder_identity_, std::move(proposal_instruction_evidence)});
-            record_mutation("function_candidate_proposal", "applied");
+        // The traversal already owns stable decoded nodes; reuse them instead of hashing or tree-looking up each start.
+        for (const FunctionBodyInstructionIterator instruction : discovered) {
+            const Address start = instruction->first;
+            const auto& decoded = instruction->second.instruction;
+            const auto body_end = instruction_end(start, decoded.length);
+            if (!body_end) {
+                continue;
+            }
+            proposed_starts.push_back(start);
+            proposed_instructions.push_back(instruction);
+
+            // The starts are already ascending from follow_function_body; coalesce their byte ranges here instead of
+            // searching the instruction map a second time in build_body_ranges for every candidate instruction.
+            const auto adjacent = new_body_ranges.empty() ? std::optional<Address>{}
+                                                          : checked_add(new_body_ranges.back().end, 1U);
+            if (!new_body_ranges.empty() && adjacent && start <= *adjacent) {
+                new_body_ranges.back().end = std::max(new_body_ranges.back().end, *body_end);
+            } else {
+                new_body_ranges.push_back(AddressRange{start, *body_end});
+            }
+
+            if (count_only_proposals) {
+                mix_fingerprint_value(start);
+                mix_fingerprint_value(decoded.length);
+                if (decoded.bytes.size() != decoded.length) {
+                    complete_instruction_evidence = false;
+                }
+            }
         }
+        report_candidate_stage("body normalization and fingerprint", normalization_started,
+                               std::format("{} starts, {} ranges", proposed_starts.size(), new_body_ranges.size()));
+        if (new_body_ranges.empty() || !body_ranges_contain_address(new_body_ranges, entry)) {
+            mutation.finish("rejected");
+            return false;
+        }
+        if (count_only_proposals) {
+            mix_fingerprint_value(new_body_ranges.size());
+            for (const auto& range : new_body_ranges) {
+                mix_fingerprint_value(range.start);
+                mix_fingerprint_value(range.end);
+            }
+        }
+        // Preserve the uncarved discovery claim first; selected-map overlap reconciliation below is intentionally
+        // lossy and cannot be used as a source for candidate-aware migration.
+        const auto& proposal_ranges = new_body_ranges;
+        const std::vector<Address>& proposal_instruction_starts = proposed_starts;
+        const auto proposal_started = std::chrono::steady_clock::now();
+        if (retain_function_candidate_proposals_) {
+            std::vector<recode::core::FunctionInstructionEvidence> proposal_instruction_evidence;
+            proposal_instruction_evidence.reserve(proposal_instruction_starts.size());
+            for (const FunctionBodyInstructionIterator instruction : proposed_instructions) {
+                const auto& decoded = instruction->second.instruction;
+                if (decoded.length == 0U || decoded.bytes.size() != decoded.length) {
+                    complete_instruction_evidence = false;
+                    break;
+                }
+                proposal_instruction_evidence.push_back(
+                    recode::core::FunctionInstructionEvidence{instruction->first, decoded.bytes});
+            }
+            const auto same_entry_proposals = function_candidate_proposal_indices_by_entry_.find(entry);
+            const bool duplicate_proposal =
+                same_entry_proposals != function_candidate_proposal_indices_by_entry_.end() &&
+                std::ranges::any_of(same_entry_proposals->second, [&](std::size_t proposal_index) {
+                    const auto& proposal = function_candidate_proposals_[proposal_index];
+                    return proposal.name == proposal_name && proposal.body_ranges == proposal_ranges &&
+                           proposal.instruction_starts == proposal_instruction_starts &&
+                           proposal.producer == proposal_producer && proposal.decoder_identity == decoder_identity_ &&
+                           proposal.instruction_evidence == proposal_instruction_evidence;
+                });
+            if (complete_instruction_evidence && !duplicate_proposal) {
+                // Exact replay evidence remains the production default for the legacy persistence adapter.
+                const std::size_t proposal_index = function_candidate_proposals_.size();
+                function_candidate_proposals_.push_back(FunctionCandidateProposal{
+                    entry, proposal_name, proposal_ranges, proposal_instruction_starts, proposal_producer,
+                    decoder_identity_, std::move(proposal_instruction_evidence)});
+                function_candidate_proposal_indices_by_entry_[entry].push_back(proposal_index);
+                ++function_candidate_proposal_count_;
+                record_mutation("function_candidate_proposal", "applied");
+            }
+        } else {
+            if (complete_instruction_evidence &&
+                transient_candidate_proposal_fingerprints_.insert(proposal_fingerprint).second) {
+                ++function_candidate_proposal_count_;
+                record_mutation("function_candidate_proposal", "applied");
+            }
+        }
+        report_candidate_stage("proposal evidence bookkeeping", proposal_started,
+                               std::format("{} total proposals", function_candidate_proposal_count_));
         // The second proposal at an occupied entry remains evidence, but changing the legacy selected row here would
         // violate existing clients' one-function-per-entry contract.
         if (entry_already_selected) {
@@ -1001,29 +2583,116 @@ public:
             return false;
         }
 
-        // Mirror subtractBodyFromExisting(): preserve the original bodies so
-        // a later failure can restore every changed owner, then carve only the
-        // address interval that belongs to the new entry.
-        std::vector<std::pair<Address, Function>> original_functions;
-        const Address new_end = *new_body.rbegin();
-        for (auto& [existing_entry, existing] : functions_) {
-            if (options_.allow_shared_function_body || existing_entry == entry) {
+        /// Holds only the body fields changed by overlap carving until the new function passes validation.
+        struct PlannedFunctionBodyEdit final {
+            /// Existing function entry whose body will be replaced after the candidate is accepted.
+            Address entry{};
+            /// Retained instruction starts used to rebuild the final body and block ranges.
+            std::set<Address> instruction_starts;
+            /// Coarse pages currently indexed for the original body.
+            std::vector<Address> old_pages;
+            /// Coarse pages that will index the rebuilt body after this edit is committed.
+            std::vector<Address> new_pages;
+        };
+
+        // Ghidra's subtractBodyFromExisting() is transactional here: compute the new candidate body and every owner's
+        // retained starts first, then mutate existing functions only after the candidate itself is accepted. This
+        // preserves rollback semantics without deep-copying each owner's byte sets, instruction sets, and CFG blocks.
+        // The candidate itself stays as normalized ranges so temporary per-byte tree nodes are never allocated.
+        std::vector<PlannedFunctionBodyEdit> planned_body_edits;
+        const Address new_end = new_body_ranges.back().end;
+        const auto overlap_query_started = std::chrono::steady_clock::now();
+        std::size_t overlap_pages_examined{};
+        std::size_t owner_page_records_examined{};
+        std::size_t cached_overlap_pages{};
+        std::size_t uncached_overlap_pages{};
+        // The page-local query returns exact initial overlaps in entry order; later carving still rechecks the
+        // shrinking candidate body before planning each owner edit, preserving the original transactional sequence.
+        const auto overlap_candidates = options_.allow_shared_function_body
+                                            ? std::vector<Function*>{}
+                                            : function_body_page_intersections(new_body_ranges, overlap_pages_examined,
+                                                                                owner_page_records_examined,
+                                                                                cached_overlap_pages,
+                                                                                uncached_overlap_pages);
+        report_candidate_stage("page-local exact overlap query", overlap_query_started,
+                               std::format("{} pages, {} cached, {} recomputed, {} owner-page records, "
+                                           "{} exact candidate overlaps",
+                                           overlap_pages_examined, cached_overlap_pages, uncached_overlap_pages,
+                                           owner_page_records_examined, overlap_candidates.size()));
+        const auto overlap_planning_started = std::chrono::steady_clock::now();
+        // A vector is faster for ordinary one-owner overlaps; broad Shared Return candidates need an editable index
+        // so hundreds of ordered owner carves do not each scan and rebuild the entire candidate range vector.
+        const bool use_mutable_candidate_index =
+            overlap_candidates.size() >= 64U && new_body_ranges.size() >= 64U &&
+            overlap_candidates.size() * new_body_ranges.size() >= 4096U;
+        MutableBodyRangeIndex mutable_candidate_ranges;
+        std::uint64_t mutable_candidate_index_build_microseconds{};
+        if (use_mutable_candidate_index) {
+            const auto index_build_started = std::chrono::steady_clock::now();
+            for (const auto& range : new_body_ranges) {
+                static_cast<void>(mutable_candidate_ranges.emplace_hint(mutable_candidate_ranges.end(), range.start,
+                                                                       range.end));
+            }
+            mutable_candidate_index_build_microseconds = static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
+                                                                      index_build_started)
+                    .count());
+        }
+        std::size_t overlap_owners_examined{};
+        std::size_t intersecting_owners{};
+        std::size_t candidate_carves_skipped{};
+        std::size_t owner_specific_carves_skipped{};
+        std::size_t unchanged_owner_bodies_skipped{};
+        std::uint64_t overlap_recheck_microseconds{};
+        std::uint64_t candidate_carve_microseconds{};
+        std::uint64_t retained_start_filter_microseconds{};
+        std::uint64_t owner_range_rebuild_microseconds{};
+        for (Function* const existing_owner : overlap_candidates) {
+            if (existing_owner == nullptr || existing_owner->entry == entry) {
                 continue;
             }
-            const bool overlaps = std::any_of(new_body.begin(), new_body.end(),
-                                              [&](Address address) { return existing.body.contains(address); });
-            if (!overlaps) {
+            ++overlap_owners_examined;
+            const Address existing_entry = existing_owner->entry;
+            auto& existing = *existing_owner;
+            const auto overlap_recheck_started = std::chrono::steady_clock::now();
+            const bool still_intersects = use_mutable_candidate_index
+                                              ? body_intersects_candidate(existing, mutable_candidate_ranges)
+                                              : body_intersects_candidate(existing, new_body_ranges);
+            overlap_recheck_microseconds += static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
+                                                                      overlap_recheck_started)
+                    .count());
+            if (!still_intersects) {
                 continue;
             }
-            original_functions.emplace_back(existing_entry, existing);
-            if (existing.body.size() == 1U) {
-                const auto placeholder_starts = follow_function_body(*this, existing_entry);
-                if (placeholder_starts.contains(entry)) {
+            ++intersecting_owners;
+
+            // A one-byte provider seed is only a placeholder. Follow it into a temporary exact body before calculating
+            // which candidate bytes and old instruction starts survive, while leaving the selected function untouched.
+            std::vector<Address> placeholder_body_starts;
+            std::set<Address> placeholder_starts;
+            std::vector<AddressRange> placeholder_ranges;
+            std::vector<AddressRange> legacy_body_ranges;
+            const std::vector<AddressRange>* body_before_carving = std::addressof(existing.body_ranges);
+            const bool was_placeholder = has_single_byte_body(existing);
+            if (was_placeholder) {
+                const auto placeholder_body_instructions = follow_function_body(*this, existing_entry);
+                placeholder_body_starts.reserve(placeholder_body_instructions.size());
+                for (const FunctionBodyInstructionIterator instruction : placeholder_body_instructions) {
+                    placeholder_body_starts.push_back(instruction->first);
+                }
+                if (std::ranges::binary_search(placeholder_body_starts, entry)) {
                     // This is the special placeholder case in
                     // CreateFunctionCmd.subtractBodyFromExisting().
                     continue;
                 }
-                assign_body_from_starts(*this, existing, placeholder_starts);
+                placeholder_starts.insert(placeholder_body_starts.begin(), placeholder_body_starts.end());
+                placeholder_ranges = build_body_ranges(*this, placeholder_body_starts);
+                body_before_carving = std::addressof(placeholder_ranges);
+            } else if (existing.body_ranges.empty()) {
+                // Range-less records are rare legacy inputs; normalize only that owner's bytes for exact carving.
+                legacy_body_ranges = body_ranges_from_bytes(existing.body);
+                body_before_carving = std::addressof(legacy_body_ranges);
             }
             const Address carve_start = entry;
             const auto carve_end =
@@ -1031,49 +2700,183 @@ public:
                     ? std::optional<Address>{new_end}
                     : (existing_entry == 0U ? std::nullopt : std::optional<Address>{existing_entry - 1U});
             if (carve_end && carve_start <= *carve_end) {
-                for (auto iterator = existing.body.begin(); iterator != existing.body.end();) {
-                    if (*iterator >= carve_start && *iterator <= *carve_end) {
-                        iterator = existing.body.erase(iterator);
+                // Most large Shared Return candidates lie wholly inside the preserved interval. In that common case,
+                // scanning every candidate range and rebuilding the unchanged vector for each overlapping owner is
+                // unnecessary; the owner-side retention check below still runs in its original order.
+                const bool candidate_body_is_within_keep_interval = use_mutable_candidate_index
+                    ? (mutable_candidate_ranges.empty() ||
+                       (mutable_candidate_ranges.begin()->first >= carve_start &&
+                        mutable_candidate_ranges.rbegin()->second <= *carve_end))
+                    : (new_body_ranges.empty() ||
+                       (new_body_ranges.front().start >= carve_start && new_body_ranges.back().end <= *carve_end));
+                if (candidate_body_is_within_keep_interval) {
+                    ++candidate_carves_skipped;
+                } else {
+                    const auto candidate_carve_started = std::chrono::steady_clock::now();
+                    // Shared Return candidates can overlap hundreds of owners only inside the preserved window. Probe
+                    // each owner's compact body first so those no-op carves do not rescan the large candidate vector.
+                    const bool owner_removes_candidate_bytes = use_mutable_candidate_index
+                        ? body_intersects_candidate_outside_keep(*body_before_carving, mutable_candidate_ranges,
+                                                                 carve_start, *carve_end)
+                        : body_intersects_candidate_outside_keep(*body_before_carving, new_body_ranges, carve_start,
+                                                                 *carve_end);
+                    if (owner_removes_candidate_bytes) {
+                        // Only overlap outside Ghidra's preserved carve interval is removed from the candidate body.
+                        if (use_mutable_candidate_index) {
+                            carve_owner_overlap(mutable_candidate_ranges, *body_before_carving, carve_start,
+                                                *carve_end);
+                        } else {
+                            carve_owner_overlap(new_body_ranges, *body_before_carving, carve_start, *carve_end);
+                        }
                     } else {
-                        ++iterator;
+                        ++candidate_carves_skipped;
+                        ++owner_specific_carves_skipped;
                     }
-                }
-                for (auto iterator = new_body.begin(); iterator != new_body.end();) {
-                    if (existing.body.contains(*iterator)) {
-                        iterator = new_body.erase(iterator);
-                    } else {
-                        ++iterator;
-                    }
+                    candidate_carve_microseconds += static_cast<std::uint64_t>(
+                        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
+                                                                              candidate_carve_started)
+                            .count());
                 }
                 std::set<Address> retained_starts;
-                for (const Address start : original_functions.back().second.instruction_starts) {
-                    if (contains_instruction(*this, existing.body, start)) {
-                        retained_starts.insert(start);
+                const auto retained_start_filter_started = std::chrono::steady_clock::now();
+                if (!was_placeholder && !existing.body_ranges.empty()) {
+                    // Exact function bodies are built from their ordered instruction-start set. Restrict retention
+                    // work to starts outside the inclusive carve window; starts inside it cannot survive even if
+                    // their encoded instruction bytes otherwise fit within the old body.
+                    const auto first_removed_start = existing.instruction_starts.lower_bound(carve_start);
+                    const auto first_suffix_start = existing.instruction_starts.upper_bound(*carve_end);
+                    const bool has_removed_starts = first_removed_start != first_suffix_start;
+                    const bool body_crosses_carve_start =
+                        body_ranges_contain_address(*body_before_carving, carve_start);
+                    if (!has_removed_starts && !body_crosses_carve_start) {
+                        // Without starts in the carve interval or an instruction spanning its first byte, the
+                        // existing exact body is unchanged. Avoid materializing an identical set and normalizing it.
+                        ++unchanged_owner_bodies_skipped;
+                        retained_start_filter_microseconds += static_cast<std::uint64_t>(
+                            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
+                                                                                  retained_start_filter_started)
+                                .count());
+                        continue;
+                    }
+                    const auto append_retained_starts = [&](auto first, auto last) {
+                        for (auto current = first; current != last; ++current) {
+                            const Address start = *current;
+                            if (contains_instruction_after_carving(*this, *body_before_carving, start, carve_start,
+                                                                   *carve_end)) {
+                                // Iterators arrive in address order, so the end hint keeps set construction linear.
+                                static_cast<void>(retained_starts.insert(retained_starts.end(), start));
+                            }
+                        }
+                    };
+                    append_retained_starts(existing.instruction_starts.begin(), first_removed_start);
+                    append_retained_starts(first_suffix_start, existing.instruction_starts.end());
+                } else {
+                    // Placeholder and legacy records may not have a one-to-one start/range invariant, so retain the
+                    // original full predicate for those exceptional representations.
+                    for (const Address start : existing.instruction_starts) {
+                        if (contains_instruction_after_carving(*this, *body_before_carving, start, carve_start,
+                                                               *carve_end)) {
+                            static_cast<void>(retained_starts.insert(retained_starts.end(), start));
+                        }
                     }
                 }
-                assign_body_from_starts(*this, existing, std::move(retained_starts));
+                retained_start_filter_microseconds += static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
+                                                                          retained_start_filter_started)
+                        .count());
+                const auto owner_range_rebuild_started = std::chrono::steady_clock::now();
+                const auto next_ranges = build_body_ranges(*this, retained_starts);
+                owner_range_rebuild_microseconds += static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
+                                                                          owner_range_rebuild_started)
+                        .count());
+                const bool changed = existing.body_ranges != next_ranges ||
+                                     existing.instruction_starts != retained_starts ||
+                                     (next_ranges.empty() &&
+                                      (!existing.body_ranges.empty() || !existing.body.empty()));
+                if (changed) {
+                    planned_body_edits.push_back(PlannedFunctionBodyEdit{
+                        existing_entry, std::move(retained_starts), function_body_index_pages(existing),
+                        function_body_index_pages(next_ranges, {})});
+                }
+            } else if (was_placeholder) {
+                // The original command materializes a placeholder even when there is no valid carve interval.
+                // Preserve that edge case by planning the followed starts as the resulting body.
+                const auto next_ranges = build_body_ranges(*this, placeholder_starts);
+                const bool changed = existing.body_ranges != next_ranges ||
+                                     existing.instruction_starts != placeholder_starts ||
+                                     (next_ranges.empty() &&
+                                      (!existing.body_ranges.empty() || !existing.body.empty()));
+                if (changed) {
+                    planned_body_edits.push_back(PlannedFunctionBodyEdit{
+                        existing_entry, std::move(placeholder_starts), function_body_index_pages(existing),
+                        function_body_index_pages(next_ranges, {})});
+                }
             }
         }
-        if (!new_body.contains(entry)) {
-            for (auto& [original_entry, original] : original_functions) {
-                functions_.at(original_entry) = std::move(original);
-            }
+        if (use_mutable_candidate_index) {
+            new_body_ranges = body_range_vector_from_index(mutable_candidate_ranges);
+        }
+        report_candidate_stage("overlap owner planning", overlap_planning_started,
+                               std::format("{} exact candidates checked, {} still intersecting, {} body edits; "
+                                           "{} no-op candidate carves skipped ({} owner-only), "
+                                           "mutable range index {}, setup {:.2f} ms, "
+                                           "overlap rechecks {:.2f} ms, "
+                                           "candidate carves {:.2f} ms, retained-start filtering {:.2f} ms, "
+                                           "{} unchanged owner bodies skipped, owner range rebuilds {:.2f} ms",
+                                           overlap_owners_examined, intersecting_owners,
+                                           planned_body_edits.size(), candidate_carves_skipped,
+                                           owner_specific_carves_skipped,
+                                           use_mutable_candidate_index ? "enabled" : "disabled",
+                                           static_cast<double>(mutable_candidate_index_build_microseconds) / 1000.0,
+                                           static_cast<double>(overlap_recheck_microseconds) / 1000.0,
+                                           static_cast<double>(candidate_carve_microseconds) / 1000.0,
+                                           static_cast<double>(retained_start_filter_microseconds) / 1000.0,
+                                           unchanged_owner_bodies_skipped,
+                                           static_cast<double>(owner_range_rebuild_microseconds) / 1000.0));
+        if (!body_ranges_contain_address(new_body_ranges, entry)) {
             mutation.finish("overlap_rejected");
             return false;
         }
 
+        const auto commit_started = std::chrono::steady_clock::now();
         std::set<Address> new_starts;
-        for (const Address start : discovered) {
-            if (contains_instruction(*this, new_body, start)) {
-                new_starts.insert(start);
+        std::size_t retained_range_index{};
+        for (const FunctionBodyInstructionIterator instruction : proposed_instructions) {
+            const Address start = instruction->first;
+            const auto end = instruction_end(start, instruction->second.instruction.length);
+            if (!end) {
+                continue;
+            }
+            while (retained_range_index < new_body_ranges.size() &&
+                   new_body_ranges[retained_range_index].end < start) {
+                ++retained_range_index;
+            }
+            if (retained_range_index < new_body_ranges.size() &&
+                new_body_ranges[retained_range_index].start <= start &&
+                new_body_ranges[retained_range_index].end >= *end) {
+                // Starts and ranges are both ordered, so a moving range cursor and end hint preserve exact membership
+                // while avoiding a tree lookup plus binary range search for every accepted candidate instruction.
+                static_cast<void>(new_starts.insert(new_starts.end(), start));
             }
         }
         if (new_starts.empty()) {
-            for (auto& [original_entry, original] : original_functions) {
-                functions_.at(original_entry) = std::move(original);
-            }
             mutation.finish("overlap_rejected");
             return false;
+        }
+
+        // Candidate acceptance is now known, so publish planned owner bodies and their page-index changes together.
+        for (auto& edit : planned_body_edits) {
+            assign_body_from_starts(*this, functions_.at(edit.entry), std::move(edit.instruction_starts));
+            if (edit.old_pages != edit.new_pages) {
+                remove_function_body_index(edit.entry, edit.old_pages);
+                add_function_body_index(edit.entry, edit.new_pages);
+            } else {
+                // The page set stayed broad-phase identical, but exact ranges changed; refresh cached intersections
+                // for the same stable node instead of invalidating otherwise reusable owner results.
+                update_function_body_page_overlap_cache(std::addressof(functions_.at(edit.entry)), edit.new_pages,
+                                                        true);
+            }
         }
 
         Function function{entry, proposal_name, {}, {}, {}, false, false};
@@ -1082,24 +2885,32 @@ public:
             function.thunk = true;
             function.thunk_target = thunk_target;
         }
-        functions_.emplace(entry, std::move(function));
+        // Function creation checks the exact entry before planning owner edits; std::map nodes then remain stable as
+        // more functions are inserted, allowing the side index to return this exact node directly.
+        const auto inserted_function = functions_.emplace(entry, std::move(function)).first;
+        function_entry_index_.emplace(entry, &inserted_function->second);
+        add_function_body_index(entry, function_body_index_pages(functions_.at(entry)));
         emit(EventKind::function_added, entry);
-        for (const auto& [existing_entry, original] : original_functions) {
-            const auto& current = functions_.at(existing_entry);
-            if (current.body != original.body || current.body_ranges != original.body_ranges ||
-                current.instruction_starts != original.instruction_starts) {
-                // CreateFunctionCmd records the already-carved body change;
-                // rebuilding from flow here could reclaim shared interior code
-                // that now belongs to the newly created function.
-                emit(EventKind::function_changed, existing_entry);
-            }
+        for (const auto& edit : planned_body_edits) {
+            // CreateFunctionCmd records the already-carved body change; rebuilding from flow could reclaim shared
+            // interior code that now belongs to the newly created function.
+            emit(EventKind::function_changed, edit.entry);
         }
-        static_cast<void>(rebuild_function_body(entry));
+        // `discovered` already supplied the flow walk, while `new_starts` survived exact overlap carving. Build only
+        // the two CFG views here; following flow again would repeat the expensive scan and could reclaim carved bytes.
+        static_cast<void>(build_function_control_flow_graph_for_new_function(entry));
+        report_candidate_stage("body commit and CFG build", commit_started,
+                               std::format("{} retained instruction starts", functions_.at(entry).instruction_starts.size()));
         mutation.finish("applied");
         return true;
     }
 
-    /// Recomputes body blocks and CFG edges using SimpleBlockModel rules.
+    /// Recomputes an existing function's exact flow body and CFG using SimpleBlockModel rules.
+    /// @param entry Existing function entry whose flow-reachable instruction body is refreshed.
+    /// @return True when exact body membership or either CFG representation changes; false for an unchanged or absent
+    /// function.
+    /// @sideeffects Publishes a function-change event and synchronously notifies active body-owner observers when the
+    /// resulting body changes.
     [[nodiscard]] bool rebuild_function_body(Address entry) {
         MutationScope mutation{*this, "function_body"};
         auto function = functions_.find(entry);
@@ -1108,114 +2919,52 @@ public:
         }
         const auto old_body = function->second.body;
         const auto old_ranges = function->second.body_ranges;
+        const auto old_instruction_starts = function->second.instruction_starts;
         const auto old_blocks = function->second.blocks;
         const auto old_simple_blocks = function->second.simple_blocks;
         const auto body = follow_function_body(*this, entry);
         if (!body.empty()) {
-            function->second.instruction_starts = body;
+            std::set<Address> rebuilt_starts;
+            for (const FunctionBodyInstructionIterator instruction : body) {
+                // Body iterators already arrive in ascending map order, so end insertion preserves linear set build.
+                static_cast<void>(rebuilt_starts.insert(rebuilt_starts.end(), instruction->first));
+            }
+            function->second.instruction_starts = std::move(rebuilt_starts);
         }
         if (function->second.instruction_starts.empty()) {
             return false;
         }
         function->second.body_ranges = build_body_ranges(*this, function->second.instruction_starts);
         function->second.body.clear();
-        for (const auto& range : function->second.body_ranges) {
-            insert_address_range(function->second.body, range);
+        if (materialize_function_body_bytes_) {
+            // Preserve the runtime project's expanded-address representation; range-only benchmark contexts keep the
+            // same exact membership in body_ranges without duplicating every byte as a tree node.
+            for (const auto& range : function->second.body_ranges) {
+                insert_address_range(function->second.body, range);
+            }
         }
-        function->second.blocks.clear();
-        function->second.simple_blocks.clear();
         if (function->second.instruction_starts.empty()) {
             return false;
         }
-        std::set<Address> starts{entry};
-        for (const Address address : function->second.instruction_starts) {
-            const auto instruction = instructions_.find(address);
-            if (instruction == instructions_.end()) {
-                continue;
-            }
-            const auto& decoded = instruction->second.instruction;
-            for (const auto reference_index : instruction->second.reference_indices) {
-                const auto& reference = references_[reference_index];
-                if (is_flow_reference(reference.kind) &&
-                    function->second.instruction_starts.contains(reference.target)) {
-                    starts.insert(reference.target);
-                }
-            }
-            if (is_basic_block_terminator(instruction->second, references_)) {
-                if (const auto next = checked_add(address, decoded.length);
-                    next && function->second.instruction_starts.contains(*next)) {
-                    starts.insert(*next);
-                }
-            }
-        }
-        BasicBlock current;
-        Address previous_end = 0;
-        for (const Address address : function->second.instruction_starts) {
-            const auto instruction = instructions_.find(address);
-            const auto length = instruction == instructions_.end() ? 1U : instruction->second.instruction.length;
-            const bool new_block = current.instructions.empty() || starts.contains(address) || address != previous_end;
-            if (new_block && !current.instructions.empty()) {
-                function->second.blocks.push_back(std::move(current));
-                current = BasicBlock{};
-            }
-            if (current.instructions.empty()) {
-                current.start = address;
-            }
-            current.instructions.push_back(address);
-            previous_end = checked_add(address, length).value_or(address + 1);
-            current.end = previous_end - 1;
-        }
-        if (!current.instructions.empty()) {
-            function->second.blocks.push_back(std::move(current));
-        }
-        std::map<Address, std::size_t> block_by_instruction;
-        for (std::size_t index = 0; index < function->second.blocks.size(); ++index) {
-            for (const Address address : function->second.blocks[index].instructions) {
-                block_by_instruction.emplace(address, index);
-            }
-        }
-        for (auto& block : function->second.blocks) {
-            if (block.instructions.empty()) {
-                continue;
-            }
-            const Address last = block.instructions.back();
-            const auto instruction = instructions_.find(last);
-            if (instruction == instructions_.end()) {
-                continue;
-            }
-            const auto& decoded = instruction->second.instruction;
-            for (const auto reference_index : instruction->second.reference_indices) {
-                const auto& reference = references_[reference_index];
-                if (is_flow_reference(reference.kind) &&
-                    function->second.instruction_starts.contains(reference.target)) {
-                    append_unique(block.successors, reference.target);
-                }
-            }
-            const bool suppressed_call_return = std::any_of(
-                instruction->second.reference_indices.begin(), instruction->second.reference_indices.end(),
-                [&](auto index) {
-                    const auto& reference = references_[index];
-                    return is_call_reference(reference.kind) && reference.flow_override == FlowOverride::call_return;
-                });
-            if (!suppressed_call_return &&
-                (decoded.flow.has_fallthrough || decoded.flow.kind == sleigh_runtime::FlowKind::none)) {
-                if (const auto next = checked_add(last, decoded.length);
-                    next && function->second.instruction_starts.contains(*next)) {
-                    append_unique(block.successors, *next);
-                }
-            }
-            for (const Address successor : block.successors) {
-                const auto block_index = block_by_instruction.find(successor);
-                if (block_index != block_by_instruction.end()) {
-                    append_unique(function->second.blocks[block_index->second].predecessors, block.start);
-                }
-            }
-        }
-        function->second.simple_blocks = build_simple_blocks(*this, function->second, references_);
+        rebuild_function_control_flow_graph(*this, function->second);
         const bool changed = old_body != function->second.body || old_ranges != function->second.body_ranges ||
+                             old_instruction_starts != function->second.instruction_starts ||
                              old_blocks != function->second.blocks ||
                              old_simple_blocks != function->second.simple_blocks;
         if (changed) {
+            if (old_ranges != function->second.body_ranges ||
+                (old_ranges.empty() && old_body != function->second.body)) {
+                const auto old_pages = function_body_index_pages(old_ranges, old_body);
+                const auto new_pages = function_body_index_pages(function->second);
+                if (old_pages != new_pages) {
+                    remove_function_body_index(entry, old_pages);
+                    add_function_body_index(entry, new_pages);
+                } else {
+                    // The exact ranges may move inside existing pages; preserve the coarse index and update retained
+                    // exact-overlap evidence against the new body before the change event is observed.
+                    update_function_body_page_overlap_cache(std::addressof(function->second), new_pages, true);
+                }
+            }
             emit(EventKind::function_changed, entry);
             mutation.finish("applied");
         } else {
@@ -1224,25 +2973,75 @@ public:
         return changed;
     }
 
-    /// Adds one reference unless an identical relation already exists.
+    /// Rebuilds CFG edges for an existing function without following its already-stable instruction body again.
+    /// @param entry Entry address of the function whose flow edges changed but whose body membership is invariant.
+    /// @return True when either CFG view changed and a function-change event was published.
+    /// @remarks Shared Return's unconditional jump-to-call conversion preserves body traversal; conditional jumps use
+    /// rebuild_function_body() because their new fall-through semantics can change the actual body.
+    [[nodiscard]] bool rebuild_function_control_flow_graph_only(Address entry) {
+        MutationScope mutation{*this, "function_body"};
+        auto function = functions_.find(entry);
+        if (function == functions_.end() || function->second.instruction_starts.empty()) {
+            mutation.finish("rejected");
+            return false;
+        }
+        const auto old_blocks = function->second.blocks;
+        const auto old_simple_blocks = function->second.simple_blocks;
+        rebuild_function_control_flow_graph(*this, function->second);
+        const bool changed = old_blocks != function->second.blocks || old_simple_blocks != function->second.simple_blocks;
+        if (changed) {
+            // Body ranges and page ownership are invariant here, so only the CFG observer event is necessary.
+            emit(EventKind::function_changed, entry);
+            mutation.finish("applied");
+        } else {
+            mutation.finish("duplicate_noop");
+        }
+        return changed;
+    }
+
+    /// Builds CFG metadata for a newly inserted function without walking flow or re-materializing its byte body.
+    /// @param entry Entry of the new function whose exact carved instruction starts are already stored in the context.
+    /// @return True when a non-empty graph was created and a function-changed event was published.
+    /// @remarks Creation already did the flow walk and byte-body construction; only CFG splitting and edges remain.
+    [[nodiscard]] bool build_function_control_flow_graph_for_new_function(Address entry) {
+        MutationScope mutation{*this, "function_body"};
+        auto function = functions_.find(entry);
+        if (function == functions_.end() || function->second.instruction_starts.empty()) {
+            return false;
+        }
+        rebuild_function_control_flow_graph(*this, function->second);
+        if (function->second.blocks.empty() && function->second.simple_blocks.empty()) {
+            mutation.finish("duplicate_noop");
+            return false;
+        }
+        // Newly created functions start with empty block vectors, so the first graph publication is a real state change.
+        emit(EventKind::function_changed, entry);
+        mutation.finish("applied");
+        return true;
+    }
+
+    /// Adds one relation, merging access evidence into a stronger or identical existing record when needed.
+    /// @param reference Candidate relation; duplicate identity includes endpoints, kind, operand, and stack offset.
+    /// @return True when a relation is inserted or its access evidence is refined; otherwise false.
+    /// @remarks Address indexes preserve the original first-match and duplicate semantics without scanning the full
+    /// relation vector for every decoded instruction.
     [[nodiscard]] bool add_reference(Reference reference) {
         MutationScope mutation{*this, "reference"};
+        const ReferenceIdentity identity{reference.source, reference.target, reference.kind, reference.operand_index,
+                                         reference.stack_offset};
+        const ReferenceSourceKey source_key{reference.source, reference.target, reference.operand_index};
         // Ghidra's ReferenceManager keeps a stronger code or symbol reference
         // from being shadowed by a speculative operand result for the same source.
         if (reference.analysis_source) {
-            const auto stronger = std::find_if(references_.begin(), references_.end(), [&](const Reference& existing) {
-                return !existing.analysis_source && existing.source == reference.source &&
-                       existing.target == reference.target &&
-                       (existing.operand_index == reference.operand_index ||
-                        (!existing.operand_index && !reference.operand_index));
-            });
-            if (stronger != references_.end()) {
+            if (const auto stronger = reference_source_index_.find(source_key);
+                stronger != reference_source_index_.end()) {
+                auto& existing = references_[stronger->second];
                 // Keep the stronger disassembler/user relation, but retain access-direction evidence that its producer
                 // did not expose.
-                const auto merged_access = merge_reference_access(stronger->access, reference.access);
-                if (merged_access != stronger->access) {
-                    stronger->access = merged_access;
-                    emit(EventKind::reference_added, stronger->source);
+                const auto merged_access = merge_reference_access(existing.access, reference.access);
+                if (merged_access != existing.access) {
+                    existing.access = merged_access;
+                    emit(EventKind::reference_added, existing.source);
                     mutation.finish("merged");
                     return true;
                 }
@@ -1250,17 +3049,14 @@ public:
                 return false;
             }
         }
-        const auto duplicate = std::find_if(references_.begin(), references_.end(), [&](const Reference& existing) {
-            return existing.source == reference.source && existing.target == reference.target &&
-                   existing.kind == reference.kind && existing.operand_index == reference.operand_index &&
-                   existing.stack_offset == reference.stack_offset;
-        });
-        if (duplicate != references_.end()) {
-            const auto merged_access = merge_reference_access(duplicate->access, reference.access);
-            if (merged_access != duplicate->access) {
+        if (const auto duplicate = reference_identity_index_.find(identity);
+            duplicate != reference_identity_index_.end()) {
+            auto& existing = references_[duplicate->second];
+            const auto merged_access = merge_reference_access(existing.access, reference.access);
+            if (merged_access != existing.access) {
                 // A repeated p-code pass can refine the direction of an operand-only reference without duplicating it.
-                duplicate->access = merged_access;
-                emit(EventKind::reference_added, duplicate->source);
+                existing.access = merged_access;
+                emit(EventKind::reference_added, existing.source);
                 mutation.finish("merged");
                 return true;
             }
@@ -1269,16 +3065,35 @@ public:
         }
         const Address source = reference.source;
         const auto index = references_.size();
+        const bool is_stronger_source = !reference.analysis_source;
         references_.push_back(std::move(reference));
+        reference_identity_index_.try_emplace(identity, index);
+        if (reference_target_index_built_) {
+            reference_target_indices_[references_.back().target].push_back(index);
+        }
+        if (is_stronger_source) {
+            // try_emplace preserves the earliest strong relation, matching the old first-match scan.
+            reference_source_index_.try_emplace(source_key, index);
+        }
         if (auto instruction = instructions_.find(source); instruction != instructions_.end()) {
             instruction->second.reference_indices.push_back(index);
+        } else {
+            // A small deferred index preserves references emitted before their source instruction exists.
+            pending_reference_indices_by_source_[source].push_back(index);
         }
         emit(EventKind::reference_added, source);
         mutation.finish("applied");
         return true;
     }
 
-    /// Adds one data object unless its address and size already exist.
+    /// Adds one fully mapped data object unless code or another data range overlaps it.
+    /// @param data Candidate data range and listing metadata; zero-sized and overflowing ranges are rejected.
+    /// @param data Candidate data object whose full byte range must fit mapped memory and avoid code/data conflicts.
+    /// @return True when a new object is stored or an existing object at the same start is enlarged; false for an
+    /// invalid, duplicate, code-overlapping, or data-overlapping range.
+    /// @sideeffects Updates the ordered data map and emits `data_added` only when retained state changes.
+    /// @remarks Normal non-overlapping instruction listings use neighboring map entries for the code guard. Contexts
+    /// containing permissively inserted overlapping instructions build and query exact page-clipped intervals.
     [[nodiscard]] bool add_data(DataObject data) {
         MutationScope mutation{*this, "data"};
         if (data.size == 0) {
@@ -1288,16 +3103,11 @@ public:
         if (!end || !image_.find_memory_region(data.address, data.size)) {
             return false;
         }
-        // CreateDataCmd refuses a range that intersects an instruction code
-        // unit. This shared guard keeps media, strings, alignment, and pointer
-        // analyzers from silently converting code into data.
-        for (const auto& [instruction_address, instruction] : instructions_) {
-            const auto instruction_end_address = instruction_end(instruction_address, instruction.instruction.length);
-            if (instruction_end_address &&
-                !(end.value() < instruction_address || data.address > *instruction_end_address)) {
-                mutation.finish("overlap_rejected");
-                return false;
-            }
+        // All data producers share the same exact code guard so strings and pointer cells cannot disagree about
+        // instruction ownership or fall back to a per-candidate full-listing scan.
+        if (instruction_range_overlaps(data.address, *end)) {
+            mutation.finish("overlap_rejected");
+            return false;
         }
         for (const auto& [address, existing] : data_) {
             if (address == data.address) {
@@ -1833,18 +3643,47 @@ public:
         return true;
     }
 
-    /// Adds or changes a flow override on a reference at an instruction.
+    /// Adds or changes a flow override on matching references and keeps their duplicate-lookup keys synchronized.
+    /// @param source Instruction address whose outgoing flow is being overridden.
+    /// @param override_kind Desired override, or `none` to restore preserved original flow kinds.
+    /// @param target Optional destination that narrows the update to one outgoing reference.
+    /// @return True when at least one matching reference changes; otherwise false.
     [[nodiscard]] bool set_flow_override(Address source, FlowOverride override_kind,
                                          std::optional<Address> target = std::nullopt) {
         MutationScope mutation{*this, "flow_override"};
         bool changed = false;
-        for (auto& reference : references_) {
-            if (reference.source == source && (!target || reference.target == *target) &&
+        /// Reuses the existing map node so kind repair cannot allocate a second index entry for one relation.
+        const auto replace_reference_kind = [&](std::size_t reference_index, ReferenceKind replacement) {
+            auto& reference = references_[reference_index];
+            auto identity = reference_identity_index_.extract(
+                ReferenceIdentity{reference.source, reference.target, reference.kind, reference.operand_index,
+                                  reference.stack_offset});
+            reference.kind = replacement;
+            if (!identity.empty()) {
+                identity.key() = ReferenceIdentity{reference.source, reference.target, reference.kind,
+                                                   reference.operand_index, reference.stack_offset};
+                reference_identity_index_.insert(std::move(identity));
+            }
+        };
+        const std::vector<std::size_t>* source_reference_indices{};
+        if (const auto instruction = instructions_.find(source); instruction != instructions_.end()) {
+            source_reference_indices = &instruction->second.reference_indices;
+        } else if (const auto pending = pending_reference_indices_by_source_.find(source);
+                   pending != pending_reference_indices_by_source_.end()) {
+            source_reference_indices = &pending->second;
+        }
+        if (source_reference_indices == nullptr) {
+            mutation.finish("duplicate_noop");
+            return false;
+        }
+        for (const std::size_t reference_index : *source_reference_indices) {
+            auto& reference = references_[reference_index];
+            if ((!target || reference.target == *target) &&
                 (is_call_reference(reference.kind) || reference.kind == ReferenceKind::unconditional_jump ||
                  reference.kind == ReferenceKind::conditional_jump || reference.flow_original_kind) &&
                 reference.flow_override != override_kind) {
                 if (override_kind == FlowOverride::none && reference.flow_original_kind) {
-                    reference.kind = *reference.flow_original_kind;
+                    replace_reference_kind(reference_index, *reference.flow_original_kind);
                     reference.fallthrough = reference.flow_original_fallthrough;
                     reference.flow_original_kind.reset();
                     reference.flow_original_fallthrough.reset();
@@ -1859,9 +3698,10 @@ public:
                     // edge before ClearFlowAndRepairCmd rebuilds the caller.
                     reference.flow_original_kind = reference.kind;
                     reference.flow_original_fallthrough = reference.fallthrough;
-                    reference.kind = reference.kind == ReferenceKind::conditional_jump
-                                         ? ReferenceKind::conditional_call
-                                         : ReferenceKind::unconditional_call;
+                    replace_reference_kind(reference_index,
+                                           reference.kind == ReferenceKind::conditional_jump
+                                               ? ReferenceKind::conditional_call
+                                               : ReferenceKind::unconditional_call);
                     if (const auto instruction = instructions_.find(source); instruction != instructions_.end()) {
                         reference.fallthrough = checked_add(source, instruction->second.instruction.length);
                     }
@@ -1978,7 +3818,9 @@ public:
         if (function == functions_.end()) {
             return false;
         }
+        remove_function_body_index(entry, function_body_index_pages(function->second));
         functions_.erase(function);
+        function_entry_index_.erase(entry);
         emit(EventKind::function_changed, entry, true);
         mutation.finish("applied");
         return true;
@@ -2000,21 +3842,46 @@ public:
         return true;
     }
 
-    /// Adds one constant fact unless the same fact is already known.
+    /// Adds one constant fact unless an exact duplicate is already retained.
+    /// @param fact Instruction, storage, value, path precision, and owning function that identify the observation.
+    /// @return True when the fact was appended; false when the complete identity already exists.
+    /// @remarks Hash collisions are checked against retained facts, so the index changes lookup cost without weakening
+    /// the previous equality contract or the deterministic insertion order exposed by constant_facts().
     [[nodiscard]] bool add_constant_fact(ConstantFact fact) {
         MutationScope mutation{*this, "constant_fact"};
-        const auto duplicate =
-            std::find_if(constant_facts_.begin(), constant_facts_.end(), [&](const ConstantFact& old) {
-                return old.instruction == fact.instruction && old.location == fact.location &&
-                       old.value == fact.value && old.path_stable == fact.path_stable &&
-                       old.function_entry == fact.function_entry;
-            });
-        if (duplicate != constant_facts_.end()) {
-            mutation.finish("duplicate_noop");
-            return false;
+        const auto combine_hash = [](std::size_t seed, std::size_t value) noexcept {
+            // A mixed hash spreads nearby addresses and offsets across buckets; exact identity remains checked below.
+            return seed ^ (value + static_cast<std::size_t>(0x9e3779b97f4a7c15ULL) + (seed << 6U) + (seed >> 2U));
+        };
+        std::size_t identity_hash = std::hash<Address>{}(fact.instruction);
+        identity_hash = combine_hash(identity_hash, std::hash<std::string_view>{}(fact.location.space.name()));
+        identity_hash = combine_hash(identity_hash, std::hash<std::uint64_t>{}(fact.location.offset));
+        identity_hash = combine_hash(identity_hash, std::hash<std::uint32_t>{}(fact.location.size));
+        identity_hash = combine_hash(identity_hash, std::hash<std::uint64_t>{}(fact.value));
+        identity_hash = combine_hash(identity_hash, std::hash<bool>{}(fact.path_stable));
+        identity_hash = combine_hash(identity_hash, std::hash<Address>{}(fact.function_entry));
+
+        // The multimap stores only indexes for equal hashes, keeping hash-table memory lower than copied string keys.
+        const auto [duplicate_begin, duplicate_end] = constant_fact_identity_index_.equal_range(identity_hash);
+        for (auto candidate = duplicate_begin; candidate != duplicate_end; ++candidate) {
+            const ConstantFact& old = constant_facts_[candidate->second];
+            if (old.instruction == fact.instruction && old.location == fact.location && old.value == fact.value &&
+                old.path_stable == fact.path_stable && old.function_entry == fact.function_entry) {
+                mutation.finish("duplicate_noop");
+                return false;
+            }
         }
+
         const Address address = fact.instruction;
-        constant_facts_.push_back(std::move(fact));
+        const std::size_t fact_index = constant_facts_.size();
+        const auto index_position = constant_fact_identity_index_.emplace(identity_hash, fact_index);
+        try {
+            constant_facts_.push_back(std::move(fact));
+        } catch (...) {
+            // Keep the side index consistent if vector growth fails before the fact becomes observable.
+            constant_fact_identity_index_.erase(index_position);
+            throw;
+        }
         emit(EventKind::constant_added, address);
         mutation.finish("applied");
         return true;
@@ -2039,9 +3906,24 @@ public:
         return instructions_;
     }
 
+    /// Returns the retained byte count for decoded instructions without traversing the ordered listing.
+    /// @return Exact sum of the byte payloads for all instruction records accepted by this context.
+    [[nodiscard]] std::size_t instruction_byte_count() const noexcept {
+        return instruction_byte_count_;
+    }
+
     /// Returns references in insertion order, which is also event order.
     [[nodiscard]] const std::vector<Reference>& references() const noexcept {
         return references_;
+    }
+
+    /// Returns stable relation indices whose destination is one address, building the index on first use.
+    /// @param target Reference destination whose incoming relations are requested.
+    /// @return A pointer to the indexed relation positions, or null when no reference targets this address.
+    [[nodiscard]] const std::vector<std::size_t>* reference_indices_to(Address target) const {
+        ensure_reference_target_index();
+        const auto found = reference_target_indices_.find(target);
+        return found == reference_target_indices_.end() ? nullptr : &found->second;
     }
 
     /// Returns data objects in deterministic address order.
@@ -2054,10 +3936,17 @@ public:
         return functions_;
     }
 
-    /// Returns all discovered function proposals before legacy selected-map normalization.
-    /// @return Stable insertion-order proposals with independent producer attribution.
+    /// Returns retained function proposals before legacy selected-map normalization.
+    /// @return Stable insertion-order proposals with independent producer attribution, or an empty vector when a
+    /// transient caller selected count-only proposal tracking.
     [[nodiscard]] const std::vector<FunctionCandidateProposal>& function_candidate_proposals() const noexcept {
         return function_candidate_proposals_;
+    }
+
+    /// Returns the number of distinct complete function proposals observed by this context.
+    /// @return Exact duplicate-aware count; count-only callers de-duplicate using compact 128-bit proposal fingerprints.
+    [[nodiscard]] std::size_t function_candidate_proposal_count() const noexcept {
+        return function_candidate_proposal_count_;
     }
 
     /// Returns the SLA filename used to produce decoder evidence without retaining its machine-local parent path.
@@ -2137,12 +4026,29 @@ public:
         return potential_function_properties_;
     }
 
-    /// Returns the function whose body contains an address, if any.
+    /// Returns the lowest-entry function whose body contains an address, if any.
+    /// The nearest preceding entry handles the common exclusive-body case; a page bucket handles gaps and shared
+    /// bodies without scanning the complete 85k-function map for each call site.
+    /// @param address Address whose function owner is requested.
+    /// @return The lowest-entry containing function, or null when no function body covers the address.
     [[nodiscard]] const Function* function_containing(Address address) const noexcept {
-        for (const auto& [entry, function] : functions_) {
-            if (std::any_of(function.body_ranges.begin(), function.body_ranges.end(),
-                            [&](const AddressRange& range) { return range.contains(address); })) {
-                return &function;
+        if (!options_.allow_shared_function_body) {
+            auto candidate = functions_.upper_bound(address);
+            if (candidate != functions_.begin()) {
+                --candidate;
+                if (std::any_of(candidate->second.body_ranges.begin(), candidate->second.body_ranges.end(),
+                                [&](const AddressRange& range) { return range.contains(address); })) {
+                    return &candidate->second;
+                }
+            }
+        }
+        const auto page_owners = function_body_page_owners_.find(address >> 12U);
+        if (page_owners != function_body_page_owners_.end()) {
+            // The bucket is entry-sorted, so the first exact owner preserves the map's lowest-entry semantics.
+            for (const Function* function : page_owners->second) {
+                if (function != nullptr && function_body_contains_address(*function, address)) {
+                    return function;
+                }
             }
         }
         return nullptr;
@@ -2150,8 +4056,10 @@ public:
 
     /// Returns the function at an exact entry address, if any.
     [[nodiscard]] const Function* function_at(Address address) const noexcept {
-        const auto function = functions_.find(address);
-        return function == functions_.end() ? nullptr : &function->second;
+        // std::map node addresses survive insertions, so the side index returns the authoritative object without a
+        // second logarithmic lookup. Removal erases this pointer before callers can observe a stale entry.
+        const auto function = function_entry_index_.find(address);
+        return function == function_entry_index_.end() ? nullptr : function->second;
     }
 
     /// Returns a mapped executable region containing an address.

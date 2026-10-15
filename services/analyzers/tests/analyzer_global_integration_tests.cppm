@@ -6,6 +6,7 @@ export module analyzer_global_integration_tests;
 
 import analyzer_test_support;
 import analyzer_non_returning_functions;
+import analyzer_cancellation_token;
 import std;
 
 namespace recode::analyzer::tests {
@@ -554,7 +555,12 @@ TEST(AnalyzerGlobalIntegrationTest, PdbMetadataPreservesCrtReturnAndImportWrappe
     const auto return_instruction = context.instructions().find(0x1400070FAULL);
     ASSERT_NE(return_instruction, context.instructions().end());
     EXPECT_EQ(return_instruction->second.instruction.flow.kind, sleigh_runtime::FlowKind::return_op);
-    EXPECT_FALSE(NonReturningFunctionsAnalyzer::target_only_calls_no_return(context, getptd));
+    // The isolated predicate receives the same explicit inputs as the analyzer phase; this returning function must
+    // remain classified as returning even when no imported external targets are available.
+    const std::unordered_set<Address> no_return_external_targets;
+    CancellationToken cancellation;
+    EXPECT_FALSE(NonReturningFunctionsAnalyzer::target_only_calls_no_return(
+        context, getptd, no_return_external_targets, cancellation));
     EXPECT_FALSE(getptd.no_return);
 
     // The paired PDB marks these six runtime functions as non-returning in their CodeView procedure records; their

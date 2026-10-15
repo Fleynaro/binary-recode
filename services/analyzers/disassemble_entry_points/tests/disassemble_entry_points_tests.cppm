@@ -134,6 +134,37 @@ TEST(AnalyzerPipelineTest, DisassemblesEntryPointsWithoutCreatingFunctions) {
     EXPECT_TRUE(context.functions().empty());
 }
 
+/// Verifies that a completed flow walk is reused when the same entry seed appears again.
+TEST(AnalysisContextTest, ReusesCompletedFlowForRepeatedSeeds) {
+    auto context = load_fixture("disassemble_entry_points");
+    const auto executable =
+        std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                     [](const pe::MemoryRegion& region) { return region.executable; });
+    ASSERT_NE(executable, context.image().memory_regions().end());
+
+    std::size_t first_work_items{};
+    bool first_flow_finished{};
+    const auto first_decoded = context.disassemble_flow(
+        executable->start, nullptr, [&](const DisassemblyFlowProgress& progress) {
+            first_work_items = static_cast<std::size_t>(progress.addresses_examined);
+            first_flow_finished = progress.finished;
+        });
+    ASSERT_GT(first_decoded, 0U);
+    ASSERT_GT(first_work_items, 0U);
+    ASSERT_TRUE(first_flow_finished);
+    const auto instruction_count = context.instructions().size();
+    const auto reference_count = context.references().size();
+
+    bool repeated_flow_reported{};
+    const auto repeated_decoded = context.disassemble_flow(
+        executable->start, nullptr, [&](const DisassemblyFlowProgress&) { repeated_flow_reported = true; });
+
+    EXPECT_EQ(repeated_decoded, 0U);
+    EXPECT_FALSE(repeated_flow_reported);
+    EXPECT_EQ(context.instructions().size(), instruction_count);
+    EXPECT_EQ(context.references().size(), reference_count);
+}
+
 /// Verifies every normal and delay import is represented by the PE-backed external namespace.
 TEST(AnalyzerPipelineTest, PreservesImportedExternalSymbols) {
     auto context = load_fixture("windows_resource_reference");

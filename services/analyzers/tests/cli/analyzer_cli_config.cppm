@@ -12,6 +12,12 @@ import std;
 
 export namespace recode::analyzer::cli {
 
+/// Bounds one fresh CLI analysis pass so a stuck analyzer cannot run indefinitely.
+inline constexpr std::chrono::milliseconds maximum_analysis_pass_duration{std::chrono::minutes{15}};
+
+/// Limits cleanup time after cooperative cancellation before the watchdog forcefully stops the CLI process.
+inline constexpr std::chrono::milliseconds analysis_cancellation_grace_duration{std::chrono::seconds{2}};
+
 /// Holds command-line inputs and the fully resolved settings for one benchmark session.
 struct CliConfiguration final {
     /// True when the user requested help instead of starting an analysis.
@@ -871,6 +877,7 @@ Options:
       --progress-json <path>    Detailed live progress file; default: analyzer_progress.json.
       --summary-json <path>     Final per-run and averaged report; default: summary.json.
       --no-dashboard            Disable the refreshed terminal dashboard.
+  Analysis has a 15-minute limit, a two-second cancellation grace, and a forced timeout exit if work does not stop.
   -h, --help                    Show this help.
 )";
 }

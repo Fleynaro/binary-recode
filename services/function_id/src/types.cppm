@@ -54,6 +54,104 @@ struct Relocation {
     std::size_t size{};
 };
 
+/// Reuses sorted relocation intervals to answer exact operand-overlap queries during FID hashing.
+/// The index is immutable after construction so one analyzer pass can share it across every eligible function.
+class RelocationIndex final {
+private:
+    /// Stores one valid half-open relocation interval, sorted by its first address.
+    struct Range final {
+        /// First byte included in the relocation interval.
+        std::uint64_t begin{};
+        /// First byte after the relocation interval.
+        std::uint64_t end{};
+    };
+
+public:
+    /// Builds an immutable interval index from host relocation records.
+    /// @param relocations Relocation ranges in any order; zero-sized entries are ignored.
+    /// @throws std::bad_alloc if the ranges or prefix maxima cannot be retained.
+    /// @remarks Valid ranges are sorted once and paired with monotone prefix maxima. Ranges whose exclusive end
+    /// overflows the address type are retained separately so their legacy unsigned-overlap behavior remains exact.
+    explicit RelocationIndex(std::span<const Relocation> relocations) {
+        ranges_.reserve(relocations.size());
+        constexpr auto maximum = std::numeric_limits<std::uint64_t>::max();
+        for (const auto& relocation : relocations) {
+            if (relocation.size == 0U) {
+                continue;
+            }
+            const auto size = static_cast<std::uint64_t>(relocation.size);
+            if (size > maximum - relocation.address) {
+                // Preserve the old wrapped-end predicate for malformed host metadata instead of normalizing it.
+                overflowing_ranges_.push_back(relocation);
+                continue;
+            }
+            ranges_.push_back(Range{relocation.address, relocation.address + size});
+        }
+        std::sort(ranges_.begin(), ranges_.end(), [](const Range& left, const Range& right) {
+            return left.begin < right.begin || (left.begin == right.begin && left.end < right.end);
+        });
+        prefix_maximum_ends_.reserve(ranges_.size());
+        std::uint64_t maximum_end{};
+        for (const auto& range : ranges_) {
+            maximum_end = std::max(maximum_end, range.end);
+            prefix_maximum_ends_.push_back(maximum_end);
+        }
+    }
+
+    /// Returns the number of ordinary, non-overflowing relocation intervals indexed for binary-search queries.
+    /// @return Number of exact half-open ranges in the ordered index; malformed overflowing ranges are excluded.
+    [[nodiscard]] std::size_t range_count() const noexcept {
+        return ranges_.size();
+    }
+
+    /// Returns whether any indexed relocation satisfies the legacy operand-mask overlap predicate.
+    /// @param begin First byte that contributes to the operand value mask.
+    /// @param end Exclusive end of the operand mask range; must not precede `begin`.
+    /// @return True exactly when the legacy relocation predicate finds an intersection or strict containment at an
+    /// empty query point.
+    /// @remarks Binary searches restrict ordinary ranges to possible starts and prefix ends; each candidate still
+    /// uses the original half-open overlap rule. Rare wrapped query/range cases use the legacy predicate directly.
+    [[nodiscard]] bool overlaps(std::uint64_t begin, std::uint64_t end) const noexcept {
+        if (begin > end) {
+            // Malformed decoded address metadata can wrap a masked operand interval; keep its legacy behavior exact.
+            for (const auto& range : ranges_) {
+                if (range.begin < end && begin < range.end) {
+                    return true;
+                }
+            }
+            for (const auto& relocation : overflowing_ranges_) {
+                const auto relocation_end = relocation.address + static_cast<std::uint64_t>(relocation.size);
+                if (relocation.address < end && begin < relocation_end) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        for (const auto& relocation : overflowing_ranges_) {
+            const auto relocation_end = relocation.address + static_cast<std::uint64_t>(relocation.size);
+            if (relocation.address < end && begin < relocation_end) {
+                return true;
+            }
+        }
+        const auto after_candidates = std::lower_bound(
+            ranges_.begin(), ranges_.end(), end,
+            [](const Range& range, std::uint64_t query_end) { return range.begin < query_end; });
+        const auto candidate_count = static_cast<std::size_t>(std::distance(ranges_.begin(), after_candidates));
+        const auto first_candidate = std::upper_bound(prefix_maximum_ends_.begin(),
+                                                      prefix_maximum_ends_.begin() + candidate_count, begin);
+        // The first prefix maximum above `begin` proves at least one range before `end` intersects the query.
+        return first_candidate != prefix_maximum_ends_.begin() + candidate_count;
+    }
+
+private:
+    /// Ordinary non-overflowing relocation intervals, ordered by start and end.
+    std::vector<Range> ranges_;
+    /// Prefix maximum exclusive ends used to skip intervals that all end before a query begins.
+    std::vector<std::uint64_t> prefix_maximum_ends_;
+    /// Malformed overflowing intervals kept to preserve their prior unsigned comparison behavior.
+    std::vector<Relocation> overflowing_ranges_;
+};
+
 /// Contains the two FNV-1a digests and the size metadata stored in a FID record.
 struct HashQuad {
     std::int16_t code_unit_size{};

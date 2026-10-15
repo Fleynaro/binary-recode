@@ -537,9 +537,9 @@ TEST(PdbUniversal, RebuildsProviderSeededFunctionBodies) {
     context.options().pdb_path = pdb_path;
     bool provider_placeholder_seen = false;
     context.set_event_observer([&](const recode::analyzer::AnalysisContext& observed_context,
-                                   const recode::analyzer::AnalysisEvent& event) {
+                                   const recode::analyzer::AnalysisMutation& event) {
         if (event.kind != recode::analyzer::EventKind::function_added ||
-            std::ranges::find(event.addresses, *seeded_entry) == event.addresses.end()) {
+            event.address != *seeded_entry) {
             return;
         }
         const auto* seeded = observed_context.function_at(*seeded_entry);

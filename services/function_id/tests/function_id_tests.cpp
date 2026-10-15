@@ -140,6 +140,59 @@ TEST(FunctionIdHash, RelocationOnlyAffectsSpecificDigest) {
     EXPECT_NE(normal_hash->specific_hash, relocated_hash->specific_hash);
 }
 
+/// Verifies relocation-index queries retain half-open boundaries, unsorted input support, and wrapped-range behavior.
+TEST(FunctionIdHash, RelocationIndexPreservesExactOverlapSemantics) {
+    const std::array relocations{
+        fid::Relocation{40U, 4U},
+        fid::Relocation{10U, 2U},
+        fid::Relocation{25U, 0U},
+        fid::Relocation{70U, 10U},
+        fid::Relocation{std::numeric_limits<std::uint64_t>::max() - 1U, 5U},
+    };
+    const fid::RelocationIndex index{relocations};
+
+    EXPECT_EQ(index.range_count(), 3U);
+    EXPECT_TRUE(index.overlaps(11U, 12U));
+    EXPECT_FALSE(index.overlaps(12U, 13U));
+    EXPECT_FALSE(index.overlaps(20U, 30U));
+    EXPECT_TRUE(index.overlaps(68U, 71U));
+    EXPECT_FALSE(index.overlaps(80U, 81U));
+    EXPECT_FALSE(index.overlaps(50U, 40U));
+    EXPECT_FALSE(index.overlaps(std::numeric_limits<std::uint64_t>::max() - 2U,
+                                std::numeric_limits<std::uint64_t>::max()));
+
+    // Compare a grid of ordinary queries with the previous linear predicate as an independent exactness oracle.
+    for (std::uint64_t begin = 0; begin < 96U; ++begin) {
+        for (std::uint64_t width = 0; width < 9U; ++width) {
+            const auto end = begin + width;
+            const bool legacy_overlap = std::any_of(relocations.begin(), relocations.end(), [&](const auto& relocation) {
+                const auto relocation_end = relocation.address + relocation.size;
+                return relocation.size != 0U && relocation.address < end && begin < relocation_end;
+            });
+            EXPECT_EQ(index.overlaps(begin, end), legacy_overlap) << "query [" << begin << ", " << end << ")";
+        }
+    }
+}
+
+/// Verifies the reusable relocation index produces the same FID digest as the source-compatible span overload.
+TEST(FunctionIdHash, IndexedSleighRelocationsMatchSpanHashing) {
+    const auto function = bytes("b8 78 56 34 12 b8 78 56 34 12 b8 78 56 34 12 b8 78 56 34 12");
+    sleigh_runtime::Decoder decoder("x86-64.sla");
+    const auto instructions = decode_function(decoder, function, 0x1000U);
+    const std::array relocations{fid::Relocation{0x1004U, 1U}, fid::Relocation{0x1001U, 3U}};
+    const fid::RelocationIndex relocation_index{relocations};
+
+    const auto plain_hash = fid::Hasher::hash_sleigh(instructions);
+    const auto span_hash = fid::Hasher::hash_sleigh(instructions, relocations);
+    const auto indexed_hash = fid::Hasher::hash_sleigh_indexed(instructions, relocation_index);
+    ASSERT_TRUE(plain_hash.has_value()) << plain_hash.error().message;
+    ASSERT_TRUE(span_hash.has_value()) << span_hash.error().message;
+    ASSERT_TRUE(indexed_hash.has_value()) << indexed_hash.error().message;
+    EXPECT_EQ(*span_hash, *indexed_hash);
+    EXPECT_EQ(span_hash->full_hash, plain_hash->full_hash);
+    EXPECT_NE(span_hash->specific_hash, plain_hash->specific_hash);
+}
+
 /// Verifies the original x86 skipper removes recognized NOP code units from the score and digest.
 TEST(FunctionIdHash, SkipsX86NopInstruction) {
     std::vector<fid::Instruction> instructions(5);

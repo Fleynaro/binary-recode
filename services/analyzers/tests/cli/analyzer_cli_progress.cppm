@@ -30,13 +30,16 @@ public:
     /// @param configuration Effective session configuration containing output paths and dashboard preference.
     explicit ProgressMonitor(const CliConfiguration& configuration)
         : progress_path_(configuration.progress_json_path),
+          summary_path_(configuration.summary_json_path),
           target_path_(configuration.executable_path.string()),
           configuration_path_(configuration.configuration_path.string()),
           profile_name_(configuration.profile_name),
           oracle_path_(configuration.oracle_enabled ? configuration.oracle_path.string() : std::string{}),
+          oracle_allowed_errors_(configuration.allowed_oracle_errors),
+          maximum_disassembly_instructions_(configuration.analysis_options.maximum_disassembly_instructions),
+          maximum_events_(configuration.analysis_options.maximum_events),
           oracle_enabled_(configuration.oracle_enabled),
           oracle_required_(configuration.require_all_functions),
-          oracle_allowed_errors_(configuration.allowed_oracle_errors),
           dashboard_enabled_(configuration.dashboard_enabled),
           interactive_console_(dashboard_enabled_ && detect_interactive_console()) {}
 
@@ -56,11 +59,16 @@ public:
             run_index_ = run_index;
             run_count_ = run_count;
             run_started_ = std::chrono::steady_clock::now();
+            run_started_at_utc_ = timestamp_utc();
             elapsed_milliseconds_ = 0U;
             stage_ = "preparing";
             status_ = "running";
             message_ = "Loading executable and preparing analyzer pipeline";
             analyzer_rows_.clear();
+            active_analyzer_started_at_.clear();
+            analyzer_wall_elapsed_microseconds_.clear();
+            disassembly_progress_.reset();
+            analyzer_work_progress_.reset();
             artifact_counts_.clear();
             progress_history_.clear();
             function_event_history_.clear();
@@ -89,9 +97,14 @@ public:
     void on_progress(const AnalysisProgressSnapshot& progress, const AnalysisContext& context,
                      const OracleIndex* oracle) {
         std::scoped_lock lock{mutex_};
+        analyzer_work_progress_.reset();
+        if (progress.stage != "disassembling_entry_points") {
+            disassembly_progress_.reset();
+        }
         stage_ = progress.stage;
         message_ = progress.message;
         analyzer_rows_ = progress.analyzers;
+        update_active_analyzer_elapsed_locked();
         artifact_counts_ = collect_artifact_counts(context);
         if (oracle != nullptr) {
             update_oracle_counts_locked(*oracle);
@@ -102,41 +115,116 @@ public:
         write_progress_throttled_locked(false);
     }
 
+    /// Updates the visible work ledger while one analyzer is traversing a long entry-point flow.
+    /// @param progress Bounded seed, worklist, and current-address counts from the active analyzer.
+    /// @param context Current state used for O(1) decoded-instruction, function, and reference counts.
+    /// @param oracle Optional live oracle index whose aggregate counters remain visible during the traversal.
+    void on_disassembly_progress(const DisassemblyProgressSnapshot& progress, const AnalysisContext& context,
+                                 const OracleIndex* oracle) {
+        std::scoped_lock lock{mutex_};
+        disassembly_progress_ = progress;
+        stage_ = "disassembling_entry_points";
+        artifact_counts_["instructions"] = context.instructions().size();
+        artifact_counts_["functions"] = context.functions().size();
+        artifact_counts_["references"] = context.references().size();
+        message_ = "Seeds " + std::to_string(progress.seeds_completed) + "/" +
+                   std::to_string(progress.seed_count) + "; flow addresses inspected " +
+                   std::to_string(progress.addresses_examined) + "; instructions " +
+                   std::to_string(context.instructions().size()) + "; current seed " +
+                   address_text(progress.current_seed);
+        if (oracle != nullptr) {
+            update_oracle_counts_locked(*oracle);
+            sync_oracle_errors_locked(*oracle);
+        }
+        append_progress_event_locked(stage_, message_, std::string{"Disassemble Entry Points"});
+        update_elapsed_locked();
+        write_progress_throttled_locked(false);
+    }
+
+    /// Updates the live work ledger while one analyzer scans large accumulated context collections.
+    /// @param progress Bounded counters for the active analyzer phase.
+    /// @param context Current state used only for aggregate artifact counts.
+    /// @param oracle Optional oracle index whose real-time counters remain visible.
+    void on_analyzer_work_progress(const AnalyzerWorkProgressSnapshot& progress, const AnalysisContext& context,
+                                   const OracleIndex* oracle) {
+        const auto observed_at = std::chrono::steady_clock::now();
+        std::scoped_lock lock{mutex_};
+        const bool analyzer_changed = !analyzer_work_progress_ ||
+                                      analyzer_work_progress_->analyzer != progress.analyzer;
+        constexpr auto minimum_publish_interval = std::chrono::seconds{1};
+        if (!analyzer_changed && last_analyzer_work_publish_ != std::chrono::steady_clock::time_point{} &&
+            observed_at - last_analyzer_work_publish_ < minimum_publish_interval) {
+            // Keep the latest counters visible to the periodic renderer, but avoid formatting and history work for
+            // every instruction or candidate in a high-volume analyzer loop.
+            analyzer_work_progress_ = progress;
+            return;
+        }
+        last_analyzer_work_publish_ = observed_at;
+        analyzer_work_progress_ = progress;
+        stage_ = "analyzer_work";
+        message_ = progress.analyzer + " | " + progress.phase + " | " + std::to_string(progress.completed);
+        if (progress.total != 0U) {
+            message_ += "/" + std::to_string(progress.total);
+        }
+        message_ += " | refs " + std::to_string(progress.references_examined) + " | instructions " +
+                    std::to_string(progress.instructions_examined) + " | functions " +
+                    std::to_string(progress.functions_examined);
+        artifact_counts_["instructions"] = context.instructions().size();
+        artifact_counts_["functions"] = context.functions().size();
+        artifact_counts_["references"] = context.references().size();
+        if (oracle != nullptr) {
+            update_oracle_counts_locked(*oracle);
+            sync_oracle_errors_locked(*oracle);
+        }
+        append_progress_event_locked(stage_, message_, progress.analyzer);
+        update_elapsed_locked();
+        write_progress_throttled_locked(false);
+    }
+
     /// Records one function mutation after its real-time oracle comparison.
     /// @param context Current analysis state containing the changed function.
     /// @param oracle Oracle index used to validate the event.
-    /// @param event Function-added or function-changed event observed by the context callback.
+    /// @param mutation Function-added or function-changed mutation observed by the context callback.
     /// @param accepted True when the oracle mismatch budget still permits analysis to continue.
-    void on_oracle_event(const AnalysisContext& context, const OracleIndex& oracle, const AnalysisEvent& event,
+    void on_oracle_event(const AnalysisContext& context, const OracleIndex& oracle, const AnalysisMutation& mutation,
                         bool accepted) {
         std::scoped_lock lock{mutex_};
+        const std::size_t previously_reported_errors = oracle_reported_errors_;
         update_oracle_counts_locked(oracle);
         sync_oracle_errors_locked(oracle);
-        for (const Address address : event.addresses) {
-            const auto* function = context.function_at(address);
-            const auto body_mismatch = oracle.pending_body_mismatches().find(address);
-            // A later exact or provisional body event closes the earlier candidate without adding a confirmed error.
-            const bool resolved_body_mismatch = body_mismatch == oracle.pending_body_mismatches().end() &&
-                                                live_body_candidate_entries_.erase(address) > 0U;
+        const bool new_oracle_error = oracle_reported_errors_ != previously_reported_errors;
+        const Address address = mutation.address;
+        const auto* function = context.function_at(address);
+        const auto body_mismatch = oracle.pending_body_mismatches().find(address);
+        // A later exact or provisional body event closes the earlier candidate without adding a confirmed error.
+        const bool resolved_body_mismatch = body_mismatch == oracle.pending_body_mismatches().end() &&
+                                            live_body_candidate_entries_.erase(address) > 0U;
+        bool new_body_mismatch_candidate = false;
+        if (body_mismatch != oracle.pending_body_mismatches().end()) {
+            // Exact/provisional mutations are represented by aggregate counters; retain only the first drift event.
+            new_body_mismatch_candidate = live_body_candidate_entries_.insert(address).second;
+        }
+        if (new_oracle_error || new_body_mismatch_candidate || resolved_body_mismatch || !accepted) {
+            // The aggregate counters cover every successful check, while the bounded history keeps actionable
+            // diagnostics without constructing a timestamped JSON object for each of hundreds of thousands of hits.
             nlohmann::json record{
                 {"time_utc", timestamp_utc()},
-                {"event", event_kind_name(event.kind)},
+                {"event", event_kind_name(mutation.kind)},
                 {"address", address_text(address)},
                 {"body_range_count", function == nullptr ? 0U : function->body_ranges.size()},
                 {"oracle_check", !accepted ? "error_limit_exceeded"
-                                            : body_mismatch != oracle.pending_body_mismatches().end()
-                                                  ? "body_mismatch_pending_reconciliation"
-                                                  : resolved_body_mismatch ? "body_mismatch_resolved"
-                                                                           : "within_error_budget"},
+                                            : new_oracle_error ? "confirmed_mismatch"
+                                                               : body_mismatch != oracle.pending_body_mismatches().end()
+                                                                     ? "body_mismatch_pending_reconciliation"
+                                                                     : "body_mismatch_resolved"},
                 {"error_count", oracle.error_count()},
             };
-            if (body_mismatch != oracle.pending_body_mismatches().end()) {
-                live_body_candidate_entries_.insert(address);
+            if (new_body_mismatch_candidate) {
                 record["body_mismatch_candidate"] = body_mismatch->second;
             } else if (resolved_body_mismatch) {
                 record["body_mismatch_resolved"] = true;
             }
-            append_history_locked(function_event_history_, record.dump());
+            append_history_locked(function_event_history_, std::move(record));
         }
         if (!accepted) {
             stage_ = "oracle_verification";
@@ -146,8 +234,8 @@ public:
         // This callback runs for every function mutation, so keep its count O(1) and defer full scans to analyzer checkpoints.
         artifact_counts_["functions"] = context.functions().size();
         update_elapsed_locked();
-        // Retain every oracle callback but rate-limit disk and screen refreshes so validation output does not dominate
-        // analyzer time. A failed budget is flushed and drawn immediately.
+        // Oracle membership is checked for every mutation, while only actionable diagnostics enter the audit history.
+        // A failed budget is flushed and drawn immediately.
         write_progress_throttled_locked(!accepted);
         if (!accepted) {
             render_locked();
@@ -185,6 +273,7 @@ public:
                     const OracleIndex* oracle, std::chrono::steady_clock::duration elapsed) {
         stop_renderer();
         std::scoped_lock lock{mutex_};
+        update_active_analyzer_elapsed_locked();
         status_ = std::move(status);
         stage_ = status_ == "failed" ? "failed" : "complete";
         message_ = std::move(message);
@@ -214,6 +303,31 @@ public:
         append_progress_event_locked(stage_, message_, std::nullopt);
         write_progress_locked();
         render_locked();
+    }
+
+    /// Persists a final timeout checkpoint and terminates when an analyzer ignores cooperative cancellation.
+    /// @param message Diagnostic explaining that the bounded cancellation grace expired.
+    /// @remarks This method is called from the watchdog while analyzer code may still be running. It only reads
+    /// monitor-owned snapshots under `mutex_`, flushes both JSON artifacts, then uses `_Exit` to enforce the hard cap.
+    [[noreturn]] void force_timeout_and_exit(std::string message) noexcept {
+        try {
+            std::scoped_lock lock{mutex_};
+            status_ = "failed";
+            stage_ = "failed";
+            message_ = std::move(message);
+            update_elapsed_locked();
+            errors_.emplace_back("timeout", message_);
+            append_progress_event_locked(stage_, message_, std::nullopt);
+            write_progress_locked();
+            write_forced_timeout_summary_locked();
+            render_locked();
+            std::cout.flush();
+            std::cerr.flush();
+        } catch (...) {
+            std::cerr << "FAILED: Analyzer CLI exceeded its 15-minute limit and could not finish cancellation.\n";
+            std::cerr.flush();
+        }
+        std::_Exit(1);
     }
 
 private:
@@ -312,7 +426,7 @@ private:
             {"pdb_symbols", context.pdb_symbols().size()},
             {"pdb_types", context.pdb_types().size()},
             {"external_entries", context.external_entries().size()},
-            {"function_candidate_proposals", context.function_candidate_proposals().size()},
+            {"function_candidate_proposals", context.function_candidate_proposal_count()},
         };
     }
 
@@ -356,6 +470,33 @@ private:
         return rows;
     }
 
+    /// Keeps analyzer wall time visible while manager callbacks are still running.
+    /// @remarks Native elapsed values cover scheduled callback time; this adds the current live interval and retains
+    /// completed live intervals so dashboard and JSON rows never display a misleading zero for active analyzers.
+    void update_active_analyzer_elapsed_locked() {
+        const auto now = std::chrono::steady_clock::now();
+        for (auto& analyzer : analyzer_rows_) {
+            auto active = active_analyzer_started_at_.find(analyzer.id);
+            auto& accumulated = analyzer_wall_elapsed_microseconds_[analyzer.id];
+            if (analyzer.state == AnalyzerProgressState::running) {
+                if (active == active_analyzer_started_at_.end()) {
+                    active = active_analyzer_started_at_.emplace(analyzer.id, now).first;
+                }
+                const auto live_elapsed = std::chrono::duration_cast<std::chrono::microseconds>(now - active->second);
+                const auto wall_elapsed = accumulated + static_cast<std::uint64_t>(live_elapsed.count());
+                analyzer.elapsed_microseconds = std::max(analyzer.elapsed_microseconds, wall_elapsed);
+                continue;
+            }
+            if (active != active_analyzer_started_at_.end()) {
+                const auto completed_interval =
+                    std::chrono::duration_cast<std::chrono::microseconds>(now - active->second);
+                accumulated += static_cast<std::uint64_t>(completed_interval.count());
+                active_analyzer_started_at_.erase(active);
+            }
+            analyzer.elapsed_microseconds = std::max(analyzer.elapsed_microseconds, accumulated);
+        }
+    }
+
     /// Refreshes oracle counters and retains new mismatch diagnostics.
     /// @param context Current analysis context.
     /// @param oracle Active per-pass oracle index.
@@ -393,13 +534,13 @@ private:
             {"message", message},
             {"active_analyzer", analyzer ? nlohmann::json{*analyzer} : nlohmann::json{nullptr}},
         };
-        append_history_locked(progress_history_, event.dump());
+        append_history_locked(progress_history_, std::move(event));
     }
 
-    /// Adds one serialized event to bounded history while counting discarded oldest entries.
-    /// @param history Serialized JSON history collection to update.
-    /// @param item One complete serialized JSON object.
-    void append_history_locked(std::deque<std::string>& history, std::string item) {
+    /// Adds one structured event to bounded history while counting discarded oldest entries.
+    /// @param history JSON history collection to update.
+    /// @param item Complete JSON object retained for the next progress-file serialization.
+    void append_history_locked(std::deque<nlohmann::json>& history, nlohmann::json item) {
         constexpr std::size_t maximum_history_entries = 5000U;
         if (history.size() >= maximum_history_entries) {
             // Drop the oldest bounded-history entry in constant time instead of shifting thousands of strings.
@@ -422,9 +563,143 @@ private:
     /// @param urgent True when an oracle mismatch exceeded its allowance and must be visible immediately.
     void write_progress_throttled_locked(bool urgent) noexcept {
         const auto now = std::chrono::steady_clock::now();
-        constexpr auto minimum_interval = std::chrono::milliseconds{250};
+        // The renderer and periodic JSON refresh both target 1 Hz, so sub-second full-history rewrites only compete
+        // with the analyzer without making the visible progress meaningfully fresher.
+        constexpr auto minimum_interval = std::chrono::seconds{1};
         if (urgent || !has_written_progress_ || now - last_progress_write_ >= minimum_interval) {
             write_progress_locked();
+        }
+    }
+
+    /// Writes a compact failed benchmark summary from the latest synchronized monitor checkpoint.
+    /// @remarks The watchdog calls this only when analysis ignores cancellation. It reads monitor-owned snapshots,
+    /// omits artifact payloads, and marks the pass incomplete before the process is forcefully stopped.
+    void write_forced_timeout_summary_locked() {
+        const auto parent = summary_path_.parent_path();
+        if (!parent.empty()) {
+            std::filesystem::create_directories(parent);
+        }
+        nlohmann::json artifacts = nlohmann::json::object();
+        for (const auto& [name, count] : artifact_counts_) {
+            artifacts[name] = count;
+        }
+        nlohmann::json diagnostics = nlohmann::json::array();
+        for (const auto& [category, message] : errors_) {
+            diagnostics.push_back({{"category", category}, {"message", message}});
+        }
+        nlohmann::json executed_analyzers = nlohmann::json::array();
+        nlohmann::json analyzer_averages = nlohmann::json::array();
+        for (const auto& analyzer : analyzer_rows_) {
+            if (analyzer.invocation_count != 0U) {
+                executed_analyzers.push_back(analyzer.name);
+            }
+            const double average_microseconds = analyzer.invocation_count == 0U
+                                                    ? 0.0
+                                                    : static_cast<double>(analyzer.elapsed_microseconds) /
+                                                          analyzer.invocation_count;
+            analyzer_averages.push_back({
+                {"id", analyzer.id},
+                {"average_microseconds", average_microseconds},
+                {"average_milliseconds", average_microseconds / 1000.0},
+                {"measurement_count", analyzer.invocation_count},
+                {"per_run", nlohmann::json::array({{{"run", run_index_},
+                                                     {"elapsed_microseconds", analyzer.elapsed_microseconds},
+                                                     {"elapsed_milliseconds",
+                                                      static_cast<double>(analyzer.elapsed_microseconds) / 1000.0}}})},
+            });
+        }
+        nlohmann::json analyzer_work = nullptr;
+        if (analyzer_work_progress_) {
+            const auto& work = *analyzer_work_progress_;
+            analyzer_work = {
+                {"analyzer", work.analyzer},
+                {"phase", work.phase},
+                {"completed", work.completed},
+                {"total", work.total},
+                {"instructions_examined", work.instructions_examined},
+                {"references_examined", work.references_examined},
+                {"functions_examined", work.functions_examined},
+            };
+        }
+        nlohmann::json disassembly_work = nullptr;
+        if (disassembly_progress_) {
+            const auto& work = *disassembly_progress_;
+            disassembly_work = {
+                {"seeds_completed", work.seeds_completed},
+                {"seed_count", work.seed_count},
+                {"reused_seed_flows", work.reused_seed_flows},
+                {"seeds_with_new_instructions", work.seeds_with_new_instructions},
+                {"current_seed", address_text(work.current_seed)},
+                {"flow_addresses_examined", work.addresses_examined},
+                {"current_seed_flow_addresses_examined", work.current_seed_addresses_examined},
+                {"current_seed_instructions_decoded", work.current_seed_instructions_decoded},
+                {"pending_worklist_addresses", work.pending_addresses},
+            };
+        }
+        const nlohmann::json oracle_summary{
+            {"enabled", oracle_enabled_},
+            {"expected_functions", oracle_expected_count_},
+            {"allowed_errors", oracle_allowed_errors_},
+            {"errors_detected", oracle_error_count_},
+            {"require_all_functions", oracle_required_},
+            {"exact_functions", oracle_exact_count_},
+            {"provisional_functions", oracle_provisional_count_},
+            {"body_mismatch_functions", oracle_body_mismatch_count_},
+            {"missing_or_pending_functions", oracle_missing_count_},
+        };
+        const nlohmann::json run{
+            {"run", run_index_},
+            {"status", "failed"},
+            {"started_at_utc", run_started_at_utc_},
+            {"elapsed_milliseconds", elapsed_milliseconds_},
+            {"analysis_time_limit_milliseconds", maximum_analysis_pass_duration.count()},
+            {"cancellation_grace_milliseconds", analysis_cancellation_grace_duration.count()},
+            {"timed_out", true},
+            {"analysis_completed", false},
+            {"cancelled", true},
+            {"executed_analyzer_count", executed_analyzers.size()},
+            {"executed_analyzers", executed_analyzers},
+            {"artifacts", artifacts},
+            {"oracle", oracle_summary},
+            {"disassembly_work", std::move(disassembly_work)},
+            {"analyzer_work", std::move(analyzer_work)},
+            {"analyzers", analyzer_rows_json()},
+            {"errors", diagnostics},
+        };
+        const nlohmann::json summary{
+            {"schema_version", 1},
+            {"status", "failed"},
+            {"started_at_utc", run_started_at_utc_},
+            {"finished_at_utc", timestamp_utc()},
+            {"elapsed_milliseconds", elapsed_milliseconds_},
+            {"target_executable", target_path_},
+            {"configuration", configuration_path_},
+            {"profile", profile_name_},
+            {"oracle", {
+                {"enabled", oracle_enabled_},
+                {"path", oracle_path_},
+                {"allowed_errors_per_run", oracle_allowed_errors_},
+                {"require_all_functions", oracle_required_},
+            }},
+            {"repeat_count_requested", run_count_},
+            {"completed_run_count", 1U},
+            {"analysis_limits", {
+                {"maximum_analysis_time_milliseconds", maximum_analysis_pass_duration.count()},
+                {"cancellation_grace_milliseconds", analysis_cancellation_grace_duration.count()},
+                {"maximum_disassembly_instructions", maximum_disassembly_instructions_},
+                {"maximum_events", maximum_events_},
+            }},
+            {"runs", nlohmann::json::array({run})},
+            {"analyzer_averages", std::move(analyzer_averages)},
+            {"average_artifact_counts", std::move(artifacts)},
+        };
+        std::ofstream output(summary_path_, std::ios::binary | std::ios::trunc);
+        if (!output) {
+            throw std::runtime_error("Could not write timeout summary JSON.");
+        }
+        output << summary.dump(2) << '\n';
+        if (!output) {
+            throw std::runtime_error("Timeout summary JSON write was incomplete.");
         }
     }
 
@@ -441,15 +716,48 @@ private:
             }
             nlohmann::json progress_events = nlohmann::json::array();
             for (const auto& event : progress_history_) {
-                progress_events.push_back(nlohmann::json::parse(event));
+                progress_events.push_back(event);
             }
             nlohmann::json function_events = nlohmann::json::array();
             for (const auto& event : function_event_history_) {
-                function_events.push_back(nlohmann::json::parse(event));
+                function_events.push_back(event);
             }
             nlohmann::json errors = nlohmann::json::array();
             for (const auto& [category, message] : errors_) {
                 errors.push_back({{"category", category}, {"message", message}});
+            }
+            nlohmann::json active_work = nullptr;
+            if (analyzer_work_progress_) {
+                const auto& work = *analyzer_work_progress_;
+                active_work = {
+                    {"analyzer", work.analyzer},
+                    {"phase", work.phase},
+                    {"completed", work.completed},
+                    {"total", work.total},
+                    {"instructions_examined", work.instructions_examined},
+                    {"references_examined", work.references_examined},
+                    {"functions_examined", work.functions_examined},
+                };
+            } else if (disassembly_progress_) {
+                const auto& work = *disassembly_progress_;
+                const auto instruction_count = artifact_counts_.find("instructions");
+                active_work = {
+                    {"analyzer", "Disassemble Entry Points"},
+                    {"seed_index", work.seeds_completed},
+                    {"seed_count", work.seed_count},
+                    {"reused_seed_flows", work.reused_seed_flows},
+                    {"seeds_with_new_instructions", work.seeds_with_new_instructions},
+                    {"current_seed", address_text(work.current_seed)},
+                    {"flow_addresses_examined", work.addresses_examined},
+                    {"current_seed_flow_addresses_examined", work.current_seed_addresses_examined},
+                    {"current_seed_instructions_decoded", work.current_seed_instructions_decoded},
+                    {"pending_worklist_addresses", work.pending_addresses},
+                    {"instructions_in_context", instruction_count == artifact_counts_.end()
+                                                        ? 0U
+                                                        : instruction_count->second},
+                    {"time_limit_milliseconds", maximum_analysis_pass_duration.count()},
+                    {"cancellation_grace_milliseconds", analysis_cancellation_grace_duration.count()},
+                };
             }
             const nlohmann::json document{
                 {"schema_version", 1},
@@ -463,6 +771,9 @@ private:
                 {"stage", stage_},
                 {"message", message_},
                 {"elapsed_milliseconds", elapsed_milliseconds_},
+                {"analysis_time_limit_milliseconds", maximum_analysis_pass_duration.count()},
+                {"cancellation_grace_milliseconds", analysis_cancellation_grace_duration.count()},
+                {"active_work", std::move(active_work)},
                 {"artifacts", std::move(artifacts)},
                 {"analyzers", analyzer_rows_json()},
                 {"oracle", {
@@ -482,18 +793,45 @@ private:
                 {"function_event_history", std::move(function_events)},
                 {"dropped_history_event_count", dropped_history_count_},
             };
-            std::ofstream output(progress_path_, std::ios::binary | std::ios::trunc);
+            // Keep the temporary beside the destination so replacement stays on one volume and readers see a whole
+            // previous or next snapshot instead of a truncated file.
+            auto temporary_path = progress_path_;
+            temporary_path += ".tmp";
+            std::ofstream output(temporary_path, std::ios::binary | std::ios::trunc);
             if (!output) {
                 if (!progress_write_failed_) {
-                    std::cerr << "WARNING: Could not write progress JSON to " << progress_path_.string() << ".\n";
+                    std::cerr << "WARNING: Could not write progress JSON to " << temporary_path.string() << ".\n";
                     progress_write_failed_ = true;
                 }
                 return;
             }
             output << document.dump(2) << '\n';
-            if (!output && !progress_write_failed_) {
-                std::cerr << "WARNING: Progress JSON write was incomplete at " << progress_path_.string() << ".\n";
-                progress_write_failed_ = true;
+            output.flush();
+            if (!output) {
+                if (!progress_write_failed_) {
+                    std::cerr << "WARNING: Progress JSON write was incomplete at " << temporary_path.string()
+                              << ".\n";
+                    progress_write_failed_ = true;
+                }
+                return;
+            }
+            output.close();
+            if (!output) {
+                if (!progress_write_failed_) {
+                    std::cerr << "WARNING: Progress JSON could not be closed at " << temporary_path.string() << ".\n";
+                    progress_write_failed_ = true;
+                }
+                return;
+            }
+            std::error_code replace_error;
+            std::filesystem::rename(temporary_path, progress_path_, replace_error);
+            if (replace_error) {
+                if (!progress_write_failed_) {
+                    std::cerr << "WARNING: Could not atomically replace progress JSON at " << progress_path_.string()
+                              << ": " << replace_error.message() << ".\n";
+                    progress_write_failed_ = true;
+                }
+                return;
             }
             if (output) {
                 last_progress_write_ = std::chrono::steady_clock::now();
@@ -523,7 +861,8 @@ private:
         std::cout << "\x1b[2J\x1b[H";
         std::cout << "╭─ RECODE ANALYZER LAB ─────────────────────────────────────────────────────────╮\n";
         std::cout << "│ Pass " << run_index_ << '/' << run_count_ << "   " << std::left << std::setw(12) << status_
-                  << "   elapsed " << format_duration(elapsed_milliseconds_) << '\n';
+                  << "   elapsed " << format_duration(elapsed_milliseconds_) << " / "
+                  << format_duration(static_cast<std::uint64_t>(maximum_analysis_pass_duration.count())) << '\n';
         std::cout << "│ Profile: " << profile_name_ << '\n';
         std::cout << "│ Target:  " << target_path_ << '\n';
         std::cout << "├──────────────────────────────────────────────────────────────────────────────┤\n";
@@ -543,6 +882,23 @@ private:
         std::cout << "├─ ENTITY COUNTS ──────────────────────────────────────────────────────────────┤\n";
         print_artifact_line("instructions", "functions", "references", "data_items");
         print_artifact_line("strings", "symbols", "stack_variables", "function_candidate_proposals");
+        if (disassembly_progress_) {
+            const auto& work = *disassembly_progress_;
+            std::cout << "│ DISASSEMBLY  seeds " << work.seeds_completed << '/' << work.seed_count
+                      << "   cached " << work.reused_seed_flows << "   new-flow seeds "
+                      << work.seeds_with_new_instructions
+                      << "   flow addresses " << work.addresses_examined << "   current seed "
+                      << address_text(work.current_seed) << "   pending " << work.pending_addresses << '\n';
+        }
+        if (analyzer_work_progress_) {
+            const auto& work = *analyzer_work_progress_;
+            std::cout << "│ ANALYZER WORK " << work.analyzer << " | " << work.phase << " | " << work.completed;
+            if (work.total != 0U) {
+                std::cout << '/' << work.total;
+            }
+            std::cout << " | refs " << work.references_examined << " | instructions "
+                      << work.instructions_examined << " | functions " << work.functions_examined << '\n';
+        }
         std::cout << "├─ ANALYZER LEDGER ────────────────────────────────────────────────────────────┤\n";
         std::vector<const AnalyzerProgressEntry*> rows;
         rows.reserve(analyzer_rows_.size());
@@ -584,7 +940,12 @@ private:
             std::cout << "├─ ORACLE ─────────────────────────────────────────────────────────────────────┤\n";
             std::cout << "│ exact " << oracle_exact_count_ << "   provisional " << oracle_provisional_count_
                       << "   body drift " << oracle_body_mismatch_count_ << "   missing " << oracle_missing_count_
-                      << "   errors " << oracle_error_count_ << '/' << oracle_allowed_errors_ << " allowed\n";
+                      << "   errors " << oracle_error_count_ << '/'
+                      // The sentinel means unlimited, so avoid wrapping its raw integer in the dashboard.
+                      << (oracle_allowed_errors_ == std::numeric_limits<std::size_t>::max()
+                              ? "unlimited"
+                              : std::to_string(oracle_allowed_errors_))
+                      << " allowed\n";
         }
         std::cout << "├──────────────────────────────────────────────────────────────────────────────┤\n";
         if (!errors_.empty()) {
@@ -631,13 +992,15 @@ private:
     /// @param stop Token requested by the owning monitor when the pass ends or the object is destroyed.
     void render_loop(std::stop_token stop) {
         while (!stop.stop_requested()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds{350});
+            // A one-second frame keeps a readable live dashboard without making terminal I/O a hot-loop cost.
+            std::this_thread::sleep_for(std::chrono::seconds{1});
             if (stop.stop_requested()) {
                 break;
             }
             std::scoped_lock lock{mutex_};
             if (status_ == "running") {
                 update_elapsed_locked();
+                update_active_analyzer_elapsed_locked();
                 // --no-dashboard suppresses only console output; snapshots still advance during silent callbacks.
                 if (dashboard_enabled_) {
                     render_locked();
@@ -659,6 +1022,8 @@ private:
 
     /// Progress JSON output path supplied by the CLI or selected profile.
     std::filesystem::path progress_path_;
+    /// Summary JSON output path used by normal completion and the hard-timeout watchdog.
+    std::filesystem::path summary_path_;
     /// Target executable path displayed in the dashboard and JSON metadata.
     std::string target_path_;
     /// Resolved profile path shown for reproducing a benchmark run.
@@ -669,12 +1034,20 @@ private:
     std::string oracle_path_;
     /// Latest analyzer rows reported by the manager.
     std::vector<AnalyzerProgressEntry> analyzer_rows_;
+    /// Start time of each analyzer callback batch currently active in the scheduler.
+    std::map<std::string, std::chrono::steady_clock::time_point, std::less<>> active_analyzer_started_at_;
+    /// Completed analyzer wall intervals retained alongside callback-only manager timing.
+    std::map<std::string, std::uint64_t, std::less<>> analyzer_wall_elapsed_microseconds_;
+    /// Latest live flow counts, retained without copying the context's decoded instruction records.
+    std::optional<DisassemblyProgressSnapshot> disassembly_progress_;
+    /// Latest internal work checkpoint supplied by the active analyzer callback.
+    std::optional<AnalyzerWorkProgressSnapshot> analyzer_work_progress_;
     /// Current aggregate artifact counts, without any artifact payloads.
     std::map<std::string, std::size_t, std::less<>> artifact_counts_;
-    /// Serialized stage history, capped to keep frequent runs bounded.
-    std::deque<std::string> progress_history_;
-    /// Serialized function-added/function-changed audit events.
-    std::deque<std::string> function_event_history_;
+    /// Structured stage history, capped so repeated analyzer updates stay bounded without reparsing JSON text.
+    std::deque<nlohmann::json> progress_history_;
+    /// Structured function-added/function-changed audit events retained for the live progress report.
+    std::deque<nlohmann::json> function_event_history_;
     /// Entries with a live body candidate, used to record when later analyzer mutations repair it.
     std::set<Address> live_body_candidate_entries_;
     /// Categorized diagnostics written to the progress JSON and dashboard.
@@ -691,12 +1064,16 @@ private:
     std::jthread renderer_;
     /// Steady-clock starting point for the current analysis pass.
     std::chrono::steady_clock::time_point run_started_{};
+    /// UTC start time stored so an emergency timeout summary remains self-contained.
+    std::string run_started_at_utc_;
     /// One-based current pass number.
     std::size_t run_index_{};
     /// Total sequential pass count.
     std::size_t run_count_{};
     /// Current wall-clock elapsed time in milliseconds.
     std::uint64_t elapsed_milliseconds_{};
+    /// Last high-frequency analyzer checkpoint published to the JSON history and stage message.
+    std::chrono::steady_clock::time_point last_analyzer_work_publish_{};
     /// Expected function count loaded from the oracle.
     std::size_t oracle_expected_count_{};
     /// Exact body matches currently present in the context.
@@ -715,6 +1092,10 @@ private:
     std::size_t dropped_history_count_{};
     /// Per-pass allowed oracle mismatch count.
     std::size_t oracle_allowed_errors_{};
+    /// Instruction cap copied for a self-contained forced-timeout summary.
+    std::uint64_t maximum_disassembly_instructions_{};
+    /// Manager event cap copied for a self-contained forced-timeout summary.
+    std::uint64_t maximum_events_{};
     /// Whether oracle checks are active.
     bool oracle_enabled_{};
     /// Whether final verification requires every oracle function to be found.

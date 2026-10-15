@@ -49,6 +49,49 @@ TEST(AnalyzerPipelineTest, MaterializesMemoryReferences) {
     EXPECT_EQ(actual, expected);
 }
 
+/// Verifies p-code resolution keeps reverse-append precedence and falls back past unmapped or future facts.
+TEST(ReferenceAnalyzerTest, ResolvesOnlyIndexedPrecedingPathStableFacts) {
+    auto context = load_fixture("disassemble_entry_points");
+    context.options() = {};
+    context.options().reference = true;
+    const auto executable =
+        std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                     [](const pe::MemoryRegion& region) { return region.executable && region.size > 0x20U; });
+    const auto data_region =
+        std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                     [](const pe::MemoryRegion& region) { return region.readable && !region.executable; });
+    ASSERT_NE(executable, context.image().memory_regions().end());
+    ASSERT_NE(data_region, context.image().memory_regions().end());
+    const Address source = executable->start + 0x10U;
+    const Address expected_target = data_region->start;
+    const sleigh_runtime::Varnode location{"register", 0x28U, 8U};
+
+    sleigh_runtime::Instruction instruction;
+    instruction.address = source;
+    instruction.length = 1U;
+    instruction.pcode.push_back(sleigh_runtime::PcodeOp{
+        sleigh_runtime::PcodeOpcode::load, std::nullopt, {location}, std::nullopt});
+    ASSERT_TRUE(context.define_instruction(std::move(instruction)));
+    ASSERT_TRUE(context.create_function(source));
+
+    // The newest eligible observation is unmapped, so the older mapped observation remains the usable answer.
+    ASSERT_TRUE(context.add_constant_fact(ConstantFact{source, location, expected_target, true, source}));
+    ASSERT_TRUE(context.add_constant_fact(
+        ConstantFact{source - 1U, location, std::numeric_limits<Address>::max(), true, source}));
+    // Later instructions and unstable path joins cannot override the eligible mapped fact at this source.
+    ASSERT_TRUE(context.add_constant_fact(ConstantFact{source + 1U, location, expected_target + 1U, true, source}));
+    ASSERT_TRUE(context.add_constant_fact(ConstantFact{source - 2U, location, expected_target + 2U, false, source}));
+
+    ReferenceAnalyzer analyzer;
+    CancellationToken cancellation;
+    analyzer.analyze(context, {}, cancellation);
+
+    EXPECT_TRUE(std::any_of(context.references().begin(), context.references().end(), [&](const Reference& reference) {
+        return reference.source == source && reference.target == expected_target &&
+               reference.kind == ReferenceKind::data && reference.access == ReferenceAccess::read;
+    }));
+}
+
 /// Verifies an unrelated code event leaves a changed instruction untouched and its exact event creates the reference.
 TEST(ReferenceAnalyzerTest, HonorsCodeAddedEventScope) {
     auto context = load_fixture("reference");

@@ -30,6 +30,48 @@ TEST(AsciiStringsAnalyzerTest, CreatesExpectedTerminatedStrings) {
                              [](const StringRecord& item) { return item.address == 0x14000202cULL; }));
 }
 
+/// Verifies a whole-memory scan publishes bounded byte progress and terminates at the eligible memory total.
+TEST(AsciiStringsAnalyzerTest, ReportsInitializedMemoryScanProgress) {
+    auto context = load_fixture("ascii_strings");
+    std::vector<AnalyzerWorkProgressSnapshot> progress;
+    context.set_analyzer_work_progress_handler(
+        [&](const AnalyzerWorkProgressSnapshot& snapshot) { progress.push_back(snapshot); });
+    CancellationToken cancellation;
+    AsciiStringsAnalyzer analyzer;
+    analyzer.analyze(context, {}, cancellation);
+
+    ASSERT_GE(progress.size(), 2U);
+    EXPECT_EQ(progress.front().analyzer, "ASCII Strings");
+    EXPECT_EQ(progress.front().phase, "scanning initialized string regions");
+    EXPECT_EQ(progress.front().completed, 0U);
+    EXPECT_GT(progress.front().total, 0U);
+    EXPECT_EQ(progress.back().completed, progress.back().total);
+}
+
+/// Verifies a completed immutable-image scan is reused when later events only add listing data.
+TEST(AsciiStringsAnalyzerTest, ReusesCompletedScanForLaterDataEvents) {
+    auto context = load_fixture("ascii_strings");
+    std::vector<AnalyzerWorkProgressSnapshot> progress;
+    context.set_analyzer_work_progress_handler(
+        [&](const AnalyzerWorkProgressSnapshot& snapshot) { progress.push_back(snapshot); });
+    CancellationToken cancellation;
+    AsciiStringsAnalyzer analyzer;
+    analyzer.analyze(context, {}, cancellation);
+    ASSERT_EQ(context.strings().size(), 2U);
+
+    // A data event changes listing ownership but cannot make the immutable PE byte scan discover another candidate.
+    AnalysisEvent data_event;
+    data_event.kind = EventKind::data_added;
+    data_event.addresses.push_back(context.strings().front().address);
+    progress.clear();
+    analyzer.analyze(context, std::span<const AnalysisEvent>{&data_event, 1U}, cancellation);
+
+    ASSERT_EQ(progress.size(), 1U);
+    EXPECT_EQ(progress.front().phase, "reusing completed initialized string scan");
+    EXPECT_EQ(progress.front().completed, progress.front().total);
+    EXPECT_EQ(context.strings().size(), 2U);
+}
+
 /// Verifies the public contract retains the original option defaults and late priority.
 TEST(AsciiStringsAnalyzerTest, PreservesDefaultOptionsAndPriority) {
     const auto descriptor = AsciiStringsAnalyzer{}.descriptor();

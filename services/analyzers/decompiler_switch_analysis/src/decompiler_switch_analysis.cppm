@@ -85,12 +85,14 @@ private:
     return recode::decompiler::make_x86_64_architecture();
 }
 
-/// Returns the exclusive upper bound for the complete discovered function body.
+/// Returns the exclusive upper bound from provider bounds, compact ranges, or expanded-byte fallback.
 /// @param function Function whose provider or analyzed body supplies the upper bound.
 /// @return One past the inclusive body end, or no value when the function has no usable body.
 [[nodiscard]] std::optional<std::uint64_t> end_of(const Function& function) {
     if (function.provider_end)
         return *function.provider_end + 1U;
+    if (!function.body_ranges.empty())
+        return function.body_ranges.back().end + 1U;
     return function.body.empty() ? std::nullopt : std::optional{*function.body.rbegin() + 1U};
 }
 
@@ -119,6 +121,18 @@ private:
     }
     if (function.provider_end)
         return address >= function.entry && address <= *function.provider_end;
+    return function.body.contains(address);
+}
+
+/// Checks exact byte membership for one instruction under compact or expanded function-body storage.
+/// @param function Function whose normalized ranges or legacy byte set define exact membership.
+/// @param address Instruction address checked before switch analysis consumes it as part of the body.
+/// @return True when the address belongs to the exact body; envelope gaps are not accepted.
+[[nodiscard]] bool contains_body_address(const Function& function, Address address) {
+    if (!function.body_ranges.empty()) {
+        return std::ranges::any_of(function.body_ranges,
+                                   [&](const AddressRange& range) { return range.contains(address); });
+    }
     return function.body.contains(address);
 }
 
@@ -307,7 +321,8 @@ void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::sp
                 break;
             const auto next_branch = std::ranges::find_if(context.instructions(), [&](const auto& instruction) {
                 return instruction.second.instruction.flow.kind == sleigh_runtime::FlowKind::indirect_branch &&
-                       function->body.contains(instruction.first) && !processed_branches.contains(instruction.first);
+                       contains_body_address(*function, instruction.first) &&
+                       !processed_branches.contains(instruction.first);
             });
             if (next_branch == context.instructions().end())
                 break;

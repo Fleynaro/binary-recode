@@ -1,3 +1,6 @@
+// Module purpose: This module materializes data references from x86 LEA instructions after constant propagation.
+// It keeps the legacy operand and address-resolution rules while indexing stable register facts so each LEA lookup
+// does not rescan the complete binary-wide fact history; analyzer work checkpoints make long instruction scans visible.
 export module analyzer_x86_constant_reference;
 
 import analyzer;
@@ -25,6 +28,8 @@ namespace telemetry = recode::observability::telemetry;
 namespace {
 
 /// Parses an absolute hexadecimal address from a printed LEA operand.
+/// @param text Decoder-rendered operand text that may contain an absolute `0x` value.
+/// @return Parsed unsigned value, or no value when the text has no complete hexadecimal address.
 [[nodiscard]] std::optional<std::uint64_t> printed_address(std::string_view text) {
     const auto marker = text.find("0x");
     if (marker == std::string_view::npos) {
@@ -37,23 +42,168 @@ namespace {
     return parsed.ec == std::errc{} ? std::optional{value} : std::nullopt;
 }
 
-/// Returns the latest stable propagated value for a register output at an instruction.
-[[nodiscard]] std::optional<std::uint64_t> propagated_value(const AnalysisContext& context, Address instruction,
-                                                            const sleigh_runtime::Varnode& output) {
-    for (auto iterator = context.constant_facts().rbegin(); iterator != context.constant_facts().rend(); ++iterator) {
-        if (iterator->instruction <= instruction && iterator->location == output && iterator->path_stable) {
-            return iterator->value;
+/// Orders storage locations by their full space, offset, and width identity.
+struct StorageLocationOrder {
+    /// Compares storage identity without allocating formatted keys in the lookup path.
+    /// @param left First location in the ordering comparison.
+    /// @param right Second location in the ordering comparison.
+    /// @return True when `left` precedes `right` by address-space name, offset, then width.
+    [[nodiscard]] bool operator()(const sleigh_runtime::Varnode& left,
+                                  const sleigh_runtime::Varnode& right) const noexcept {
+        if (left.space != right.space) {
+            return left.space < right.space;
+        }
+        if (left.offset != right.offset) {
+            return left.offset < right.offset;
+        }
+        return left.size < right.size;
+    }
+};
+
+/// Stores one stable fact observation for binary search by register and instruction address.
+struct ConstantFactLookupEntry {
+    /// Fact identifying this location and address boundary; its pointer remains valid for the immutable analysis vector.
+    const ConstantFact* fact{};
+    /// Latest append-order value among stable facts at this location and at or before `fact->instruction`.
+    std::uint64_t latest_eligible_value{};
+};
+
+/// Resolves the latest appended eligible register fact without rescanning the complete fact vector per LEA.
+class StableConstantFactIndex final {
+private:
+    /// One temporary fact reference retaining its original vector position for exact reverse-scan semantics.
+    struct SortEntry {
+        /// Stable fact referenced by the temporary ordering record.
+        const ConstantFact* fact{};
+        /// Original vector position, where larger values mean a later append.
+        std::size_t insertion_order{};
+    };
+
+    /// Sorted, compact address boundaries with a prefix-selected fact value for each register location.
+    std::vector<ConstantFactLookupEntry> entries_;
+
+    /// Compares a location with an index entry using the same complete storage identity as the sorted index.
+    /// @param location Query or indexed register location.
+    /// @param entry Indexed observation whose location is compared with the query.
+    /// @return True when `location` sorts before the entry's location.
+    [[nodiscard]] static bool location_precedes(const sleigh_runtime::Varnode& location,
+                                                const ConstantFactLookupEntry& entry) noexcept {
+        return StorageLocationOrder{}(location, entry.fact->location);
+    }
+
+public:
+    /// Builds address-prefix values from the append-only fact snapshot before the instruction scan begins.
+    /// @param facts Constant fact history retained by the current analysis context.
+    /// @param context Context receiving bounded construction progress while the large fact history is indexed.
+    /// @post Every indexed register/address pair returns the same value as the old reverse history scan.
+    explicit StableConstantFactIndex(std::span<const ConstantFact> facts, AnalysisContext& context) {
+        std::vector<SortEntry> ordered;
+        ordered.reserve(facts.size());
+        for (std::size_t index = 0U; index < facts.size(); ++index) {
+            if ((index % 262144U) == 0U) {
+                context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
+                    .analyzer = "X86 Constant Reference Analyzer",
+                    .phase = "indexing stable register constant facts",
+                    .completed = index,
+                    .total = facts.size(),
+                    .functions_examined = context.functions().size(),
+                });
+            }
+            const ConstantFact& fact = facts[index];
+            if (fact.path_stable && fact.location.space == "register") {
+                ordered.push_back(SortEntry{&fact, index});
+            }
+        }
+
+        const StorageLocationOrder location_order;
+        std::sort(ordered.begin(), ordered.end(), [&](const SortEntry& left, const SortEntry& right) {
+            if (location_order(left.fact->location, right.fact->location)) {
+                return true;
+            }
+            if (location_order(right.fact->location, left.fact->location)) {
+                return false;
+            }
+            if (left.fact->instruction != right.fact->instruction) {
+                return left.fact->instruction < right.fact->instruction;
+            }
+            return left.insertion_order < right.insertion_order;
+        });
+
+        entries_.reserve(ordered.size());
+        for (std::size_t group_begin = 0U; group_begin < ordered.size();) {
+            std::size_t group_end = group_begin + 1U;
+            while (group_end < ordered.size() &&
+                   ordered[group_end].fact->location == ordered[group_begin].fact->location) {
+                ++group_end;
+            }
+
+            // Address order controls eligibility; retaining the greatest original position at each prefix reproduces
+            // the previous reverse vector scan even when facts were appended out of instruction-address order.
+            std::optional<std::size_t> latest_insertion;
+            std::uint64_t latest_value{};
+            for (std::size_t address_begin = group_begin; address_begin < group_end;) {
+                std::size_t address_end = address_begin + 1U;
+                while (address_end < group_end && ordered[address_end].fact->instruction ==
+                                                      ordered[address_begin].fact->instruction) {
+                    ++address_end;
+                }
+                for (std::size_t index = address_begin; index < address_end; ++index) {
+                    if (!latest_insertion || ordered[index].insertion_order > *latest_insertion) {
+                        latest_insertion = ordered[index].insertion_order;
+                        latest_value = ordered[index].fact->value;
+                    }
+                }
+                entries_.push_back(ConstantFactLookupEntry{ordered[address_begin].fact, latest_value});
+                address_begin = address_end;
+            }
+            group_begin = group_end;
         }
     }
-    return std::nullopt;
-}
+
+    /// Finds the latest stable register value whose instruction is no later than the LEA being analyzed.
+    /// @param instruction LEA instruction address that bounds eligible fact observations.
+    /// @param location Register output whose full storage identity must match the fact.
+    /// @return The newest appended eligible stable value, or no value when none exists.
+    [[nodiscard]] std::optional<std::uint64_t> find(Address instruction,
+                                                    const sleigh_runtime::Varnode& location) const {
+        const auto first = std::lower_bound(entries_.begin(), entries_.end(), location,
+                                            [](const ConstantFactLookupEntry& entry,
+                                               const sleigh_runtime::Varnode& query) {
+                                                return StorageLocationOrder{}(entry.fact->location, query);
+                                            });
+        if (first == entries_.end() || StorageLocationOrder{}(location, first->fact->location)) {
+            return std::nullopt;
+        }
+        const auto location_end = std::upper_bound(first, entries_.end(), location,
+                                                   [](const sleigh_runtime::Varnode& query,
+                                                      const ConstantFactLookupEntry& entry) {
+                                                       return location_precedes(query, entry);
+                                                   });
+        const auto eligible_end = std::upper_bound(first, location_end, instruction,
+                                                   [](Address query, const ConstantFactLookupEntry& entry) {
+                                                       return query < entry.fact->instruction;
+                                                   });
+        if (eligible_end == first) {
+            return std::nullopt;
+        }
+        return std::prev(eligible_end)->latest_eligible_value;
+    }
+
+    /// Returns the number of distinct stable register/address boundaries retained by the compact index.
+    /// @return Count of address-prefix lookup entries, which may be lower than the raw stable fact count.
+    [[nodiscard]] std::size_t size() const noexcept {
+        return entries_.size();
+    }
+};
 
 /// Returns whether the supplied instruction is an x86 LEA.
+/// @param instruction Decoded instruction whose mnemonic is compared without allocating a normalized copy.
+/// @return True when the three-letter mnemonic matches `lea` case-insensitively.
 [[nodiscard]] bool is_lea(const sleigh_runtime::Instruction& instruction) {
-    std::string mnemonic = instruction.mnemonic;
-    std::transform(mnemonic.begin(), mnemonic.end(), mnemonic.begin(),
-                   [](unsigned char value) { return static_cast<char>(std::tolower(value)); });
-    return mnemonic == "lea";
+    const std::string_view mnemonic = instruction.mnemonic;
+    return mnemonic.size() == 3U && static_cast<char>(std::tolower(static_cast<unsigned char>(mnemonic[0]))) == 'l' &&
+           static_cast<char>(std::tolower(static_cast<unsigned char>(mnemonic[1]))) == 'e' &&
+           static_cast<char>(std::tolower(static_cast<unsigned char>(mnemonic[2]))) == 'a';
 }
 
 } // namespace
@@ -78,6 +228,7 @@ void X86ConstantReferenceAnalyzer::analyze(AnalysisContext& context, std::span<c
     span.attribute("recode.analyzer.machine_supported", supported_machine);
     span.attribute("recode.analyzer.instruction_count", static_cast<std::int64_t>(context.instructions().size()));
     span.attribute("recode.analyzer.constant_fact_count", static_cast<std::int64_t>(context.constant_facts().size()));
+    const auto fact_index_started = std::chrono::steady_clock::now();
     std::size_t instructions_scanned{};
     std::size_t lea_instructions{};
     std::size_t concrete_operands{};
@@ -94,12 +245,31 @@ void X86ConstantReferenceAnalyzer::analyze(AnalysisContext& context, std::span<c
         span.result(!context.options().x86_constant_reference ? "disabled" : "unsupported_machine");
         return;
     }
+    const StableConstantFactIndex constant_fact_index{context.constant_facts(), context};
+    const auto fact_index_duration = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - fact_index_started);
+    span.attribute("recode.analyzer.stable_register_fact_index_size",
+                   static_cast<std::int64_t>(constant_fact_index.size()));
+    span.attribute("recode.analyzer.constant_fact_index_build_ms", fact_index_duration.count());
+
+    // Progress checkpoints are coarse enough to avoid hot-loop callback overhead while making a multi-million
+    // instruction pass visibly advance even when no LEA produces an output reference.
     for (const auto& [address, record] : context.instructions()) {
         if (cancellation.is_cancelled()) {
             cancelled = true;
             break;
         }
         ++instructions_scanned;
+        if ((instructions_scanned % 32768U) == 0U) {
+            context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
+                .analyzer = "X86 Constant Reference Analyzer",
+                .phase = "scanning instructions for LEA references",
+                .completed = instructions_scanned,
+                .total = context.instructions().size(),
+                .instructions_examined = instructions_scanned,
+                .functions_examined = context.functions().size(),
+            });
+        }
         if (!is_lea(record.instruction) || record.instruction.operands.size() < 2U) {
             continue;
         }
@@ -112,7 +282,7 @@ void X86ConstantReferenceAnalyzer::analyze(AnalysisContext& context, std::span<c
         }
         for (const auto& operation : record.instruction.pcode) {
             if (operation.output && operation.output->space == "register") {
-                if (const auto propagated = propagated_value(context, address, *operation.output)) {
+                if (const auto propagated = constant_fact_index.find(address, *operation.output)) {
                     value = propagated;
                     ++propagated_register_facts;
                 }
@@ -146,6 +316,8 @@ void X86ConstantReferenceAnalyzer::analyze(AnalysisContext& context, std::span<c
                                 : 0U;
     }
     span.attribute("recode.analyzer.instructions_scanned", static_cast<std::int64_t>(instructions_scanned));
+    span.attribute("recode.analyzer.instruction_scan_total",
+                   static_cast<std::int64_t>(context.instructions().size()));
     span.attribute("recode.analyzer.lea_instructions", static_cast<std::int64_t>(lea_instructions));
     span.attribute("recode.analyzer.concrete_operands", static_cast<std::int64_t>(concrete_operands));
     span.attribute("recode.analyzer.printed_operand_fallbacks", static_cast<std::int64_t>(printed_operand_fallbacks));

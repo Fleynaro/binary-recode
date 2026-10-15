@@ -60,9 +60,21 @@ TEST(CondenseFillerBytesIntegrationTest, CondensesTheExpectedFixtureBoundary) {
     context.options().filler_auto_detect = true;
     context.options().filler_minimum_length = 1U;
 
+    std::vector<AnalyzerWorkProgressSnapshot> progress;
+    context.set_analyzer_work_progress_handler(
+        [&](const AnalyzerWorkProgressSnapshot& snapshot) { progress.push_back(snapshot); });
     CancellationToken cancellation;
     CondenseFillerBytesAnalyzer analyzer;
     analyzer.analyze(context, {}, cancellation);
+
+    // Sampling covers every current function; materialization tracks only selected boundary candidates and must finish
+    // after the full candidate set has been considered.
+    ASSERT_GE(progress.size(), 4U);
+    EXPECT_EQ(progress.front().phase, "sampling function boundary bytes");
+    EXPECT_EQ(progress.front().completed, 0U);
+    EXPECT_EQ(progress.back().phase, "materializing selected filler runs");
+    EXPECT_EQ(progress.back().completed, progress.back().total);
+    EXPECT_EQ(progress.back().functions_examined, progress.front().total);
 
     const auto alignment = context.data().find(0x1400002B9ULL);
     ASSERT_NE(alignment, context.data().end());
