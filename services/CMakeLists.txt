@@ -28,6 +28,5 @@ add_dependencies(recode_services
     recode_win_dbg_eng
     recode_win_ttd_replay
     recode_ttd_recorder
-    recode_win_ttd_analysis
     recode_test_snapshots
 )

@@ -5,7 +5,6 @@ if(BUILD_TESTING)
         FILE_SET cxx_modules TYPE CXX_MODULES FILES
             domain_tests.cppm
             event_codec_tests.cppm
-            function_test_snapshot_tests.cppm
             abi_calling_convention_tests.cppm
             call_target_tests.cppm
             contract_value_tests.cppm

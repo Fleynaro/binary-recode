@@ -23,5 +23,4 @@ export import recode.core.contracts.debugger;
 export import recode.core.contracts.runtime_library_loader;
 export import recode.core.contracts.trace_recorder;
 export import recode.core.contracts.trace_analysis;
-export import recode.core.contracts.trace_test_snapshot;
 export import recode.core.contracts.test_snapshot_recorder;

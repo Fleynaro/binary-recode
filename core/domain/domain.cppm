@@ -50,6 +50,6 @@ export import recode.core.runtime_library;
 export import recode.core.replay;
 export import recode.core.trace_recording;
 export import recode.core.trace_analysis;
-export import recode.core.function_test_snapshot;
+export import recode.core.snapshot_identity;
 export import recode.core.test_snapshot_schema;
 export import recode.core.schema_function_snapshot;
