@@ -15,7 +15,6 @@ import recode.core.events.event;
 import recode.core.events.hypothesis;
 import recode.core.events.type;
 import recode.core.function_candidates;
-import recode.core.struct_field;
 import recode.runtime.storage.projection;
 import recode.runtime.storage.sqlite_connection;
 
@@ -170,42 +169,13 @@ TEST(RuntimeInfrastructureTest, EventHistoryDescriptionExplainsTypeSnapshotChang
     std::filesystem::remove_all(directory, error);
 }
 
-/// Verifies typed candidate facts remain readable across derivation activation and support withdrawal history.
+/// Verifies retained function-body facts remain readable across derivation activation and support withdrawal history.
 TEST(RuntimeInfrastructureTest, EventHistoryDescriptionExplainsTypedHypothesisSupport) {
     const auto directory = temporary_event_history_path("hypothesis");
     const core::ProjectId project{"event-description-hypothesis-project"};
     const core::CorrelationId correlation{"event-description-hypothesis-correlation"};
     storage::SqliteProjectionStore projection_store{directory / "projection.sqlite"};
     ASSERT_TRUE(projection_store.open(project));
-
-    core::StructFieldHypothesisPayload payload;
-    payload.type_subject = core::SubjectRef{"type:PacketControlFlags"};
-    payload.byte_offset = 8U;
-    payload.storage_width_bytes = 4U;
-    const auto encoded_candidate = core::encode_struct_field_hypothesis_payload(payload);
-    ASSERT_TRUE(encoded_candidate);
-    const auto candidate = core::HypothesisRecord::create(core::HypothesisIdentity{
-        std::string{core::struct_field_hypothesis_kind}, payload.type_subject, *encoded_candidate,
-        core::ScopeRef{"project"}, {}});
-    const auto candidate_draft = core::events::hypothesis_recorded(project, candidate, correlation);
-    ASSERT_TRUE(candidate_draft);
-    ASSERT_TRUE(projection_store.persist(
-        make_event_history_envelope(*candidate_draft, 1U, "field-candidate-recorded")));
-
-    const auto derivation = core::DerivationRecord::create(candidate.id, "field-access-evidence", {});
-    const auto derivation_draft = core::events::derivation_recorded(project, derivation, correlation);
-    ASSERT_TRUE(derivation_draft);
-    ASSERT_TRUE(projection_store.persist(
-        make_event_history_envelope(*derivation_draft, 2U, "field-candidate-derivation")));
-    const core::SupportActivationId activation{"field-access-support"};
-    const auto activation_draft = core::events::support_activated(project, derivation.id, activation, correlation);
-    ASSERT_TRUE(activation_draft);
-    ASSERT_TRUE(projection_store.persist(
-        make_event_history_envelope(*activation_draft, 3U, "field-candidate-activation")));
-    const auto withdrawal_draft = core::events::support_withdrawn(project, activation, correlation);
-    ASSERT_TRUE(withdrawal_draft);
-    ASSERT_TRUE(projection_store.persist(
-        make_event_history_envelope(*withdrawal_draft, 4U, "field-candidate-withdrawal")));
 
     core::FunctionBodyHypothesisPayload body_payload;
     body_payload.entry = core::Address{core::AddressSpaceId{"ram"}, 0x401000U};
@@ -222,19 +192,34 @@ TEST(RuntimeInfrastructureTest, EventHistoryDescriptionExplainsTypedHypothesisSu
     const auto body_draft = core::events::hypothesis_recorded(project, body_candidate, correlation);
     ASSERT_TRUE(body_draft);
     ASSERT_TRUE(projection_store.persist(
-        make_event_history_envelope(*body_draft, 5U, "function-body-candidate-recorded")));
+        make_event_history_envelope(*body_draft, 1U, "function-body-candidate-recorded")));
+
+    const auto derivation = core::DerivationRecord::create(body_candidate.id, "function-analysis-evidence", {});
+    const auto derivation_draft = core::events::derivation_recorded(project, derivation, correlation);
+    ASSERT_TRUE(derivation_draft);
+    ASSERT_TRUE(projection_store.persist(
+        make_event_history_envelope(*derivation_draft, 2U, "function-body-candidate-derivation")));
+    const core::SupportActivationId activation{"function-analysis-support"};
+    const auto activation_draft = core::events::support_activated(project, derivation.id, activation, correlation);
+    ASSERT_TRUE(activation_draft);
+    ASSERT_TRUE(projection_store.persist(
+        make_event_history_envelope(*activation_draft, 3U, "function-body-candidate-activation")));
+    const auto withdrawal_draft = core::events::support_withdrawn(project, activation, correlation);
+    ASSERT_TRUE(withdrawal_draft);
+    ASSERT_TRUE(projection_store.persist(
+        make_event_history_envelope(*withdrawal_draft, 4U, "function-body-candidate-withdrawal")));
 
     auto activated_page = projection_store.event_history_page(core::events::EventHistoryFilter{
         .kind = std::string{core::events::support_activated_event_type}, .page_size = 10U});
     ASSERT_TRUE(activated_page);
     ASSERT_EQ(activated_page->items.size(), 1U);
-    EXPECT_NE(activated_page->items.front().description.find("structure-field candidate at byte offset 8"),
+    EXPECT_NE(activated_page->items.front().description.find("function-body candidate spanning 1 body range"),
               std::string::npos);
     auto withdrawn_page = projection_store.event_history_page(core::events::EventHistoryFilter{
         .kind = std::string{core::events::support_withdrawn_event_type}, .page_size = 10U});
     ASSERT_TRUE(withdrawn_page);
     ASSERT_EQ(withdrawn_page->items.size(), 1U);
-    EXPECT_NE(withdrawn_page->items.front().description.find("structure-field candidate at byte offset 8"),
+    EXPECT_NE(withdrawn_page->items.front().description.find("function-body candidate spanning 1 body range"),
               std::string::npos);
     EXPECT_NE(withdrawn_page->items.front().description.find("other active support"), std::string::npos);
     auto body_page = projection_store.event_history_page(core::events::EventHistoryFilter{

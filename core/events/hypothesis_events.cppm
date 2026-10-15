@@ -239,6 +239,8 @@ private:
         canonical_hypothesis_key(record.identity) != record.canonical_key)
         return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
                                            "A hypothesis event ID does not match its canonical identity fields"));
+    // Retired kinds are bound to their stored payload bytes by the canonical ID above; interpreting their obsolete
+    // feature-specific schemas here would prevent otherwise intact project histories from being reopened.
     if (record.identity.kind == "FunctionBodyHypothesis.v1") {
         const auto subject = decode_function_body_subject(record.identity.subject);
         if (!subject)
@@ -267,15 +269,6 @@ private:
             return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
                                                "A function-selection event requires a canonical entry, one "
                                                "candidate ID, and the same required owner"));
-    }
-    if (record.identity.kind == type_aggregate_hypothesis_kind) {
-        // Event replay validates the typed group encoding and exact owner IDs here; the project preflight resolves
-        // StructField records and checks that every overlap is covered by one same-slot explicit member group.
-        const auto payload = decode_type_aggregate_hypothesis_payload(record.identity.payload_key);
-        if (!payload || record.identity.required_references != payload->field_hypothesis_ids)
-            return std::unexpected(Error::make(
-                DiagnosticCode::event_corrupt,
-                "A type aggregate event must contain a supported typed payload and exactly its named field owners"));
     }
     return record;
 }

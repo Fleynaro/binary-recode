@@ -19,6 +19,10 @@ export namespace recode::core {
 inline constexpr std::string_view retired_high_control_flow_graph_kind{"HighControlFlowGraphHypothesis.v1"};
 /// Durable DFG kind spelling needed to validate ownership links in retained historical call-target rows.
 inline constexpr std::string_view retired_function_data_flow_graph_kind{"FunctionDataFlowGraphHypothesis.v1"};
+/// Durable structure-field kind kept only so old project events can preserve their immutable identities.
+inline constexpr std::string_view retired_struct_field_kind{"StructFieldHypothesis.v1"};
+/// Durable aggregate kind kept only because old aggregate rows can reference retired structure-field identities.
+inline constexpr std::string_view retired_type_aggregate_kind{"TypeAggregateHypothesis.v1"};
 
 /// Identifies serialized hypothesis kinds whose implementation has been removed while old event logs remain readable.
 /// @param kind Versioned kind spelling read from an event or registry row.
@@ -27,7 +31,8 @@ inline constexpr std::string_view retired_function_data_flow_graph_kind{"Functio
     return kind == retired_high_control_flow_graph_kind || kind == retired_function_data_flow_graph_kind ||
            kind == "ConditionExpressionHypothesis.v1" || kind == "ConditionEdgeGuardHypothesis.v1" ||
            kind == "AbiCallEndpointBindingHypothesis.v1" || kind == "AbiCallReturnEndpointBindingHypothesis.v1" ||
-           kind == "SameTypeHypothesis.v1" || kind == "ArrayFieldHypothesis.v1";
+           kind == "SameTypeHypothesis.v1" || kind == "ArrayFieldHypothesis.v1" ||
+           kind == retired_struct_field_kind || kind == retired_type_aggregate_kind;
 }
 
 /// Identifies rows that can be decoded from history but whose removed graph producers cannot write new records.

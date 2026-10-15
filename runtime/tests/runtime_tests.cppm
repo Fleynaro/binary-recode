@@ -993,53 +993,46 @@ TEST(HypothesisIdentity, RestoreRejectsCorruptIdsAndDetectedCollisions) {
 
 
 
-/// Verifies partial aggregates are exact field-set propositions and lose support when a mandatory member loses its
-/// evidence, preventing an aggregate from outliving one of its constituent fields.
-TEST(HypothesisStore, PartialTypeAggregateRequiresExactSupportedFieldSet) {
-    const core::SubjectRef root{"type-root:runtime-aggregate"};
-    const core::ScopeRef scope{"resource:runtime-aggregate"};
-    const auto first = core::create_struct_field_hypothesis_record(
-        core::StructFieldHypothesisPayload{root, 0x10U, 4U, std::nullopt}, scope);
-    const auto second = core::create_struct_field_hypothesis_record(
-        core::StructFieldHypothesisPayload{root, 0x18U, 8U, std::nullopt}, scope);
-    ASSERT_TRUE(first);
-    ASSERT_TRUE(second);
-
+/// Verifies legacy field and aggregate events retain canonical identity for history while staying hidden and inactive.
+TEST(HypothesisStore, RetiredFieldAndAggregateRowsReplayAsOpaqueHistory) {
     hypotheses::HypothesisStore store;
-    const auto first_support =
-        add_root_support(store, *first, "aggregate-field-source.v1:first", "aggregate-field:first", scope.value());
-    const auto second_support =
-        add_root_support(store, *second, "aggregate-field-source.v1:second", "aggregate-field:second", scope.value());
-    ASSERT_TRUE(first_support);
-    ASSERT_TRUE(second_support);
-    const std::array fields{*first, *second};
-    const auto aggregate = core::create_partial_type_aggregate_hypothesis_record({root, fields, scope});
-    ASSERT_TRUE(aggregate);
-    const auto aggregate_handle = store.add_hypothesis(*aggregate);
-    ASSERT_TRUE(aggregate_handle) << (aggregate_handle ? "" : aggregate_handle.error().message);
-    const auto forged_recipe =
-        core::DerivationRecord::create(aggregate->id, "aggregate-fields-forged.v1", {first->id}, scope);
-    EXPECT_FALSE(store.add_derivation(forged_recipe));
-    const auto aggregate_derivation = core::create_type_aggregate_support_derivation({*aggregate, fields});
-    ASSERT_TRUE(aggregate_derivation);
-    const auto registered_recipe = store.add_derivation(*aggregate_derivation);
-    ASSERT_TRUE(registered_recipe);
-    ASSERT_TRUE(store.activate(*registered_recipe, core::SupportActivationId{"aggregate-fields-active"}));
-    const auto initially_eligible = store.eligible_hypotheses();
-    EXPECT_NE(std::ranges::find(initially_eligible, aggregate->id), initially_eligible.end());
+    const core::SubjectRef root{"type:legacy-aggregate"};
+    const core::ScopeRef scope{"resource:legacy-aggregate"};
+    // This is the earlier eight-key field schema; replay must not invoke today's narrower field decoder.
+    const auto field = core::HypothesisRecord::create(core::HypothesisIdentity{
+        std::string{core::retired_struct_field_kind}, root,
+        R"({"byteOffset":"16","conditionContext":"","fieldType":null,"guardExpression":null,"guardPrecision":"exact","storageWidthBytes":8,"typeSubject":"type:legacy-aggregate","version":1})",
+        scope, {}});
 
-    // Each field is a mandatory member owner, so dropping one source proof invalidates the combined candidate.
-    ASSERT_TRUE(store.withdraw(core::SupportActivationId{"aggregate-field:first"}));
-    const auto eligible_after_loss = store.eligible_hypotheses();
-    EXPECT_EQ(std::ranges::find(eligible_after_loss, aggregate->id), eligible_after_loss.end());
+    const auto rejected_field_write = store.add_hypothesis(field);
+    ASSERT_FALSE(rejected_field_write);
+    EXPECT_EQ(rejected_field_write.error().code, core::DiagnosticCode::unsupported);
+    const auto restored_field = store.replay_hypothesis(field);
+    ASSERT_TRUE(restored_field);
 
-    // Reasserting the same field proposition restores its exact aggregate without changing the candidate identity.
-    const auto restored_support = store.add_derivation(
-        core::DerivationRecord::create(first->id, "aggregate-field-source.v1:first-restored", {}, scope));
-    ASSERT_TRUE(restored_support);
-    ASSERT_TRUE(store.activate(*restored_support, core::SupportActivationId{"aggregate-field:first-restored"}));
-    const auto eligible_after_restore = store.eligible_hypotheses();
-    EXPECT_NE(std::ranges::find(eligible_after_restore, aggregate->id), eligible_after_restore.end());
+    core::TypeAggregateHypothesisPayload aggregate_payload;
+    aggregate_payload.field_hypothesis_ids = {field.id};
+    const auto encoded_aggregate = core::encode_type_aggregate_hypothesis_payload(aggregate_payload);
+    ASSERT_TRUE(encoded_aggregate);
+    const auto aggregate = core::HypothesisRecord::create(core::HypothesisIdentity{
+        std::string{core::retired_type_aggregate_kind}, root, *encoded_aggregate, scope, {field.id}});
+    const auto rejected_aggregate_write = store.add_hypothesis(aggregate);
+    ASSERT_FALSE(rejected_aggregate_write);
+    EXPECT_EQ(rejected_aggregate_write.error().code, core::DiagnosticCode::unsupported);
+    const auto restored_aggregate = store.replay_hypothesis(aggregate);
+    ASSERT_TRUE(restored_aggregate);
+
+    // Historical recipes still resolve retired IDs so subsequent event rows can replay without reviving the feature.
+    const auto recipe = store.add_derivation(
+        core::DerivationRecord::create(aggregate.id, "legacy-type-aggregate", {field.id}, scope));
+    ASSERT_TRUE(recipe);
+    ASSERT_TRUE(store.activate(*recipe, core::SupportActivationId{"legacy-type-aggregate-active"}));
+    EXPECT_FALSE(store.get(field.id));
+    EXPECT_FALSE(store.get(aggregate.id));
+    EXPECT_TRUE(store.of_kind(core::retired_struct_field_kind).empty());
+    EXPECT_TRUE(store.of_kind(core::retired_type_aggregate_kind).empty());
+    EXPECT_TRUE(store.eligible_hypotheses().empty());
+    EXPECT_FALSE(store.get_derivation(*recipe));
 }
 
 

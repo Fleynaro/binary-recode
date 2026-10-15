@@ -65,6 +65,38 @@ TEST(CoreEventTest, RemovedHypothesisWorkflowsAreReadOnlyHistoricalData) {
     EXPECT_EQ(restored->canonical_key, retired.canonical_key);
     EXPECT_EQ(restored->identity, retired.identity);
 
+    const auto retired_field = HypothesisRecord::create(HypothesisIdentity{
+        std::string{retired_struct_field_kind}, SubjectRef{"legacy:type"},
+        R"({"byteOffset":"16","conditionContext":"","fieldType":null,"guardExpression":null,"guardPrecision":"exact","storageWidthBytes":8,"typeSubject":"legacy:type","version":1})",
+        ScopeRef{"resource:legacy"}, {}});
+    const auto rejected_field_write = events::hypothesis_recorded(
+        ProjectId{"codec-project"}, retired_field, CorrelationId{"codec-correlation"});
+    ASSERT_FALSE(rejected_field_write);
+    EXPECT_EQ(rejected_field_write.error().code, DiagnosticCode::unsupported);
+    const auto replayed_field = events::decode_hypothesis_event_payload(
+        events::hypothesis_recorded_event_type, events::hypothesis_event_schema_version,
+        encode_historical_hypothesis_event(retired_field));
+    ASSERT_TRUE(replayed_field);
+    const auto* restored_field = std::get_if<HypothesisRecord>(&*replayed_field);
+    ASSERT_NE(restored_field, nullptr);
+    EXPECT_EQ(restored_field->canonical_key, retired_field.canonical_key);
+
+    // The aggregate workflow depends on the retired field kind, so its old rows also remain opaque history only.
+    const auto retired_aggregate = HypothesisRecord::create(HypothesisIdentity{
+        std::string{retired_type_aggregate_kind}, SubjectRef{"legacy:type"}, "legacy aggregate payload",
+        ScopeRef{"resource:legacy"}, {retired_field.id}});
+    const auto rejected_aggregate_write = events::hypothesis_recorded(
+        ProjectId{"codec-project"}, retired_aggregate, CorrelationId{"codec-correlation"});
+    ASSERT_FALSE(rejected_aggregate_write);
+    EXPECT_EQ(rejected_aggregate_write.error().code, DiagnosticCode::unsupported);
+    const auto replayed_aggregate = events::decode_hypothesis_event_payload(
+        events::hypothesis_recorded_event_type, events::hypothesis_event_schema_version,
+        encode_historical_hypothesis_event(retired_aggregate));
+    ASSERT_TRUE(replayed_aggregate);
+    const auto* restored_aggregate = std::get_if<HypothesisRecord>(&*replayed_aggregate);
+    ASSERT_NE(restored_aggregate, nullptr);
+    EXPECT_EQ(restored_aggregate->canonical_key, retired_aggregate.canonical_key);
+
     const auto graph_backed_target = HypothesisRecord::create(
         HypothesisIdentity{"CallTargetHypothesis.v1", SubjectRef{"legacy:call"}, "legacy-call-target", {}, {}});
     const auto rejected_target_write = events::hypothesis_recorded(
@@ -96,7 +128,7 @@ TEST(CoreEventTest, SemanticAuthorityEventUsesStableKindAndResourceFields) {
 TEST(CoreEventTest, HypothesisEventsRoundTripRecordsAndSupportLifecycle) {
     const auto owner = HypothesisRecord::create(
         HypothesisIdentity{"FunctionHypothesis:v1", SubjectRef{"function:owner"}, "body", ScopeRef{"main"}, {}});
-    const auto proposition = HypothesisRecord::create(HypothesisIdentity{"StructFieldHypothesis:v1",
+    const auto proposition = HypothesisRecord::create(HypothesisIdentity{"ObservationHypothesis.v1",
                                                                          SubjectRef{"type:Player/field:+0x20"},
                                                                          std::string{"a\0;b=\n", 6},
                                                                          ScopeRef{"main"},
@@ -196,8 +228,8 @@ TEST(CoreEventTest, ProducerPublicationSetRoundTripsCanonicalOutputAndRejectsDup
                                                            CorrelationId{"producer-run"}));
 }
 
-/// Verifies aggregate events require a typed payload and exact owners, rejecting complete claims without a token.
-TEST(CoreEventTest, AggregateEventRequiresTypedPartialPayloadAndExactFieldOwners) {
+/// Verifies the retired aggregate workflow rejects new event writes while old canonical records remain replayable.
+TEST(CoreEventTest, RetiredTypeAggregateRecordsRemainReadableHistoricalData) {
     const SubjectRef root{"type-root:event-layout"};
     const ScopeRef scope{"resource:event-layout"};
     const auto field = create_struct_field_hypothesis_record(
@@ -209,23 +241,16 @@ TEST(CoreEventTest, AggregateEventRequiresTypedPartialPayloadAndExactFieldOwners
 
     const auto event =
         events::hypothesis_recorded(ProjectId{"aggregate-project"}, *aggregate, CorrelationId{"aggregate-correlation"});
-    ASSERT_TRUE(event) << (event ? "" : event.error().message);
-    const auto decoded =
-        events::decode_hypothesis_event_payload(event->event_type, event->schema_version, event->payload);
+    ASSERT_FALSE(event);
+    EXPECT_EQ(event.error().code, DiagnosticCode::unsupported);
+    const auto decoded = events::decode_hypothesis_event_payload(
+        events::hypothesis_recorded_event_type, events::hypothesis_event_schema_version,
+        encode_historical_hypothesis_event(*aggregate));
     ASSERT_TRUE(decoded);
     const auto* restored = std::get_if<HypothesisRecord>(&*decoded);
     ASSERT_NE(restored, nullptr);
     EXPECT_EQ(restored->id, aggregate->id);
     EXPECT_TRUE(std::ranges::equal(restored->identity.required_references, std::array{field->id}));
-
-    auto incomplete = aggregate->identity;
-    incomplete.payload_key =
-        R"({"version":1,"layoutKind":"structure","completeness":"completeEnumeration","fieldHypothesisIds":["hyp-sha256-v1-field"]})";
-    incomplete.required_references = {HypothesisId{"hyp-sha256-v1-field"}};
-    const auto forged = HypothesisRecord::create(std::move(incomplete));
-    const auto rejected_event =
-        events::hypothesis_recorded(ProjectId{"aggregate-project"}, forged, CorrelationId{"aggregate-correlation"});
-    EXPECT_FALSE(rejected_event.has_value());
 }
 
 /// Verifies invalid typed body candidates are rejected while still in the draft factory, before an event can be

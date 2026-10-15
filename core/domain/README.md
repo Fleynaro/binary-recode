@@ -14,11 +14,12 @@ UI state.
   candidate lifecycle operations.
 - [`call_target.cppm`](call_target.cppm) defines the retained direct and indirect call-target record codec. A producer
   needs exact native graph evidence, so current writers reject new rows while old records remain replayable.
-- [`struct_field.cppm`](struct_field.cppm) defines a scalar field proposal with a stable subject, byte offset, storage
-  width, and optional type interpretation. Its payload contains no path guard or caller context.
+- [`struct_field.cppm`](struct_field.cppm) retains the historical scalar field payload codec and validation helpers.
+  `StructFieldHypothesis.v1` is retired for durable writes; old rows replay opaquely so their identities remain
+  available to event history.
 - [`type_aggregate.cppm`](type_aggregate.cppm) and [`type_aggregate_materializer.cppm`](type_aggregate_materializer.cppm)
-  validate exact member sets and explicitly selected type snapshots. Aggregates require fields on one exact subject and
-  scope; overlapping ranges need an explicit union group.
+  retain domain-level layout validation helpers. `TypeAggregateHypothesis.v1` is retired with its field dependency;
+  historical records replay opaquely and remain hidden from current queries.
 
 ## Native Results and Memory Values
 

@@ -178,6 +178,8 @@ private:
             return std::unexpected(error);
         }
 
+        // Retired kinds intentionally bypass removed feature-specific payload decoders; their canonical identities
+        // and ownership links are still checked below so later history rows can resolve them safely.
         std::optional<core::FunctionBodySubject> body_subject;
         std::optional<core::FunctionBodyHypothesisPayload> body_payload;
         std::optional<core::CallTargetHypothesisPayload> call_target_payload;
@@ -195,13 +197,6 @@ private:
             }
             body_subject = *decoded_subject;
             body_payload = *decoded_payload;
-        } else if (record.identity.kind == core::struct_field_hypothesis_kind) {
-            // Retained field propositions stay typed at the registry boundary after graph-derived field producers
-            // are removed, so malformed payloads cannot enter the generic list as valid fields.
-            if (const auto valid = core::validate_struct_field_hypothesis_record(record); !valid) {
-                span.fail("Structure-field proposition failed typed validation");
-                return std::unexpected(valid.error());
-            }
         } else if (record.identity.kind == core::call_target_hypothesis_kind) {
             const auto decoded = core::decode_call_target_hypothesis_payload(record.identity.payload_key);
             if (!decoded || record.identity.required_references != core::call_target_required_references(*decoded) ||
@@ -313,35 +308,6 @@ private:
                     "Use the canonical entry subject and reference the body hypothesis for that same resource.");
                 span.fail("Function candidate owner did not match its entry or scope");
                 return std::unexpected(error);
-            }
-        }
-
-        if (record.identity.kind == core::type_aggregate_hypothesis_kind) {
-            const auto payload = core::decode_type_aggregate_hypothesis_payload(record.identity.payload_key);
-            if (!payload || record.identity.required_references != payload->field_hypothesis_ids) {
-                const auto error = payload ? core::Error::make(
-                                                core::DiagnosticCode::event_corrupt,
-                                                "A type aggregate must own exactly its listed field propositions")
-                                           : payload.error();
-                span.fail("TypeAggregate payload or owners failed validation");
-                return std::unexpected(error);
-            }
-            std::vector<core::HypothesisRecord> field_records;
-            field_records.reserve(payload->field_hypothesis_ids.size());
-            for (const auto& field_id : payload->field_hypothesis_ids) {
-                const auto& field = hypotheses_[slots_by_id_.at(field_id)];
-                if (field.identity.kind != core::struct_field_hypothesis_kind) {
-                    const auto error = core::Error::make(
-                        core::DiagnosticCode::resource_mismatch,
-                        "A type aggregate can own only structure-field propositions");
-                    span.fail("TypeAggregate field owner has an unsupported kind");
-                    return std::unexpected(error);
-                }
-                field_records.push_back(field);
-            }
-            if (const auto valid = core::validate_type_aggregate_hypothesis_record({record, field_records}); !valid) {
-                span.fail("TypeAggregate members failed typed validation");
-                return std::unexpected(valid.error());
             }
         }
 
@@ -486,30 +452,7 @@ public:
         }
 
         const auto& conclusion_record = hypotheses_[slots_by_id_.at(record.conclusion)];
-        // Aggregate recipes encode one exact conjunction over the fields named by their immutable payload; accepting
-        // arbitrary recipes here would let partial membership survive without every required member.
-        if (conclusion_record.identity.kind == core::type_aggregate_hypothesis_kind) {
-            const auto payload = core::decode_type_aggregate_hypothesis_payload(conclusion_record.identity.payload_key);
-            if (!payload) {
-                span.fail("TypeAggregate payload failed typed decoding during recipe validation");
-                return std::unexpected(payload.error());
-            }
-            std::vector<core::HypothesisRecord> field_records;
-            field_records.reserve(payload->field_hypothesis_ids.size());
-            for (const auto& field_id : payload->field_hypothesis_ids)
-                field_records.push_back(hypotheses_[slots_by_id_.at(field_id)]);
-            const auto expected = core::create_type_aggregate_support_derivation({conclusion_record, field_records});
-            if (!expected || *expected != record) {
-                const auto error = expected
-                                       ? core::Error::make(
-                                             core::DiagnosticCode::resource_mismatch,
-                                             "A TypeAggregate recipe must require its exact field set")
-                                       : expected.error();
-                span.fail("TypeAggregate derivation does not reproduce its exact field membership");
-                return std::unexpected(error);
-            }
-        }
-
+        // Retired aggregate recipes keep their stable IDs and premise links, but no removed field rule is re-run.
         const auto dependencies = dependencies_for_locked(record);
         for (const auto& dependency : dependencies) {
             if (dependency == record.conclusion || reaches_locked(dependency, record.conclusion)) {
