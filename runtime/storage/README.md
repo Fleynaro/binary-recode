@@ -1,5 +1,7 @@
 # Runtime Storage
 
+See [Project events and SQLite projection](EVENTS_AND_SQLITE_PROJECTION.md) for the event registry, generator paths, reducer mapping, SQLite tables, replay flow, and schema limits.
+
 Storage is an implementation detail behind [`../../core/contracts/projection.cppm`](../../core/contracts/projection.cppm).
 
 - [`sqlite_connection.cppm`](sqlite_connection.cppm) owns RAII SQLite connections and error conversion. Every `execute`, `scalar_u64`, and `query_text_rows` call creates a child `CLIENT` span with OpenTelemetry database attributes (`db.system.name`, operation/summary, and sanitized `db.query.text`); returned row counts and bounded failure stages/codes are recorded where they apply. Query literals and comments are redacted, the text is capped at 4 KiB, and bound values and database paths are never attached. SQLite diagnostics can echo malformed SQL tokens, so failure spans use a generic status message. Multi-statement `sqlite3_exec` calls are identified as `BATCH` operations.
