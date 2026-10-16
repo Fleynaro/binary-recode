@@ -19,20 +19,19 @@ keeping the event-backed rows and synchronization owned by the parent
   4,096 rows, rows over 256 KiB, or collections over 16 MiB fail closed without
   first copying an entire collection.
 - The same provider and fingerprint module support normalized inclusive
-  instruction ranges and exact `references_from` source addresses. Reference
-  reads use the parent [`../reference_index.cppm`](../reference_index.cppm),
-  which indexes both source and target addresses and returns bounded pages in
-  replay insertion order. `IProjectQuery` exposes full and paged reads in both
-  directions so consumers can avoid copying high-fan-in destinations.
-  Fingerprints use the source index instead of scanning unrelated rows. They use
-  stable 64-row pages, cap each logical read at 4,096 rows and 16 MiB, validate
-  every returned row's scope and ordering/identity, and include the exact query
-  key in the token. Instruction-range membership/content and unrelated-address
-  isolation have end-to-end projection tests. Listing events now materialize
-  direct call/jump reference rows deterministically while leaving ordinary
-  sequential flow implicit in instruction order. Edits change populated source
-  fingerprints and replay reconstructs the same token; independently owned
-  references at the same source remain intact.
+  instruction ranges and exact `references_from` source addresses. The query
+  context retains no reference rows. [`../../storage/sqlite_reference_query.cppm`](../../storage/sqlite_reference_query.cppm)
+  uses composite SQLite indexes in both address directions and provides bounded
+  pages; Listing ranges fetch up to 512 target pages with one windowed query.
+  `IProjectQuery` exposes checked full and paged reads, plus a target batch
+  operation, so storage errors do not silently become empty XREFs. Reference
+  fingerprints use stable 64-row pages, cap each logical read at 4,096 rows and
+  16 MiB, validate every returned row's scope and ordering/identity, and include
+  the exact query key in the token. Listing events materialize direct call/jump
+  references into the same table as analyzer data/scalar references, while
+  ordinary sequential flow stays implicit unless a user explicitly records a
+  fallthrough relation. Pinned project snapshots hold an SQLite read transaction
+  whose checkpoint matches the captured software-model revision.
   Complete promoted legacy profiles also commit one scoped replacement event
   for analyzer-discovered data/scalar/stack/external references. Its producer
   fingerprint binds the loaded PE/Sleigh inputs and effective complete profile;
@@ -58,14 +57,12 @@ keeping the event-backed rows and synchronization owned by the parent
 
 ## Ownership and dependencies
 
-`QueryContext` borrows a shared mutex, the current revision, reducer-owned maps,
-and the current `ReferenceIndex`. The caller must keep the projection alive for
-the full query call. `SoftwareModelProjection` continues to own event ordering,
-batch rollback, replay, and every mutation; the query module only returns
-immutable copies. The parent projection's `pinned_snapshot()` copies all
-query-visible rows and an independent analysis revision under one
-shared lock. The returned interface therefore stays at one revision across
-multiple reads even while the live projection accepts later commits. Both
+`QueryContext` borrows a shared mutex, the current revision, and reducer-owned
+non-reference maps. The caller must keep the projection alive for the full
+query call. `SoftwareModelProjection` continues to own event ordering, batch
+rollback, replay, and non-reference mutations; its reference methods delegate
+to SQLite. The parent projection's `pinned_snapshot()` copies entity rows under
+the shared lock, then pins a read transaction at the same checkpoint. Both
 source modules use the project's `ReCode::Core` API and the C++ standard
 library; the package adds no external dependency.
 

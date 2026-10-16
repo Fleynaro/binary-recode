@@ -979,7 +979,7 @@ The current `AnalysisContext` collections map as follows:
 | Current collection/state | MVP event or status |
 | --- | --- |
 | `image_`, memory regions, relocations, imports/exports | `ProjectInputsChanged`, `MemoryStateChanged` |
-| `instructions_`, `data_`, `references_` | `ListingStateChanged` |
+| `instructions_`, `data_` | `ListingStateChanged`; direct call/jump references are materialized in SQLite `references_projection` |
 | `functions_`, function signatures, stack variables, flags, body/CFG | `FunctionStateChanged` |
 | `symbols_`, external entries, PDB symbols | `SymbolStateChanged` |
 | `data_archives_`, parsed PDB types when a future importer publishes them, data assignments | `TypeStateChanged` |

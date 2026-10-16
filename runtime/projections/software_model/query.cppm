@@ -4,17 +4,16 @@ export module recode.runtime.projections.software_model.query;
 
 import recode.core;
 import recode.core.contracts.project_query;
-import recode.runtime.projections.reference_index;
 import std;
 
 export namespace recode::runtime::projections::software_model::query {
 
 namespace core = recode::core;
 
-/// Borrows the canonical software-model rows while preserving the projection's shared read lock.
-/// Every reference remains valid for the complete query call; mutations stay owned by the projection reducer.
+/// Borrows canonical non-reference software-model rows while preserving the projection's shared read lock.
+/// Reference reads use the SQLite projection so this context never retains reference payloads or address indexes.
 struct QueryContext final {
-    /// Lock protecting the associated revision, maps, and reference sequence.
+    /// Lock protecting the associated revision and in-memory model maps.
     std::shared_mutex& mutex;
     /// Current applied-event revision, read only while `mutex` is shared-locked.
     const core::Revision& revision;
@@ -28,8 +27,6 @@ struct QueryContext final {
     const std::map<core::EntityId, core::MemoryRegion>& regions;
     /// Symbols indexed by stable entity identity.
     const std::map<core::EntityId, core::Symbol>& symbols;
-    /// Current reference collection and its bidirectional address indexes.
-    const ReferenceIndex& references;
     /// Data types indexed by stable type identity.
     const std::map<std::string, core::DataTypeDescriptor>& types;
     /// Data-type file bindings indexed by stable binding identity.
@@ -134,73 +131,9 @@ public:
         return {};
     }
 
-    /// Returns copies of references originating at one address in deterministic insertion order.
-    /// @param context Read-only project query context for the requested software-model lookup.
-    /// @param address Source address whose outgoing references are requested.
-    /// @return Owned source-indexed rows in projection insertion order.
-    [[nodiscard]] static std::vector<core::Reference> references_from(const QueryContext& context,
-                                                                      core::Address address) {
-        const std::shared_lock lock(context.mutex);
-        return context.references.references_from(address);
-    }
-
-    /// Returns copies of references targeting one address in deterministic insertion order.
-    /// @param context Read-only project query context for the requested software-model lookup.
-    /// @param address Destination address whose incoming references are requested.
-    /// @return Owned target-indexed rows in projection insertion order.
-    [[nodiscard]] static std::vector<core::Reference> references_to(const QueryContext& context,
-                                                                     core::Address address) {
-        const std::shared_lock lock(context.mutex);
-        return context.references.references_to(address);
-    }
-
-    /// Returns the number of outgoing references without copying their payloads.
-    /// @param context Read-only project query context for the requested software-model lookup.
-    /// @param address Source address whose outgoing reference count is requested.
-    /// @return Number of rows indexed for the source address.
-    [[nodiscard]] static std::size_t reference_count_from(const QueryContext& context, core::Address address) {
-        const std::shared_lock lock(context.mutex);
-        return context.references.reference_count_from(address);
-    }
-
-    /// Returns the number of incoming references without copying their payloads.
-    /// @param context Read-only project query context for the requested software-model lookup.
-    /// @param address Destination address whose incoming reference count is requested.
-    /// @return Number of rows indexed for the target address.
-    [[nodiscard]] static std::size_t reference_count_to(const QueryContext& context, core::Address address) {
-        const std::shared_lock lock(context.mutex);
-        return context.references.reference_count_to(address);
-    }
-
-    /// Returns one bounded page of outgoing references from the source index.
-    /// @param context Read-only project query context for the requested software-model lookup.
-    /// @param address Source address whose outgoing references are requested.
-    /// @param offset Zero-based insertion-order page offset.
-    /// @param limit Maximum number of rows copied into the page.
-    /// @return Stable total row count and a bounded page of source-indexed copies.
-    [[nodiscard]] static core::ReferencePage references_from_page(const QueryContext& context,
-                                                                  core::Address address, std::size_t offset,
-                                                                  std::size_t limit) {
-        const std::shared_lock lock(context.mutex);
-        return context.references.page_from(address, offset, limit);
-    }
-
-    /// Returns one bounded page of incoming references from the target index.
-    /// @param context Read-only project query context for the requested software-model lookup.
-    /// @param address Destination address whose incoming references are requested.
-    /// @param offset Zero-based insertion-order page offset.
-    /// @param limit Maximum number of rows copied into the page.
-    /// @return Stable total row count and a bounded page of target-indexed copies.
-    [[nodiscard]] static core::ReferencePage references_to_page(const QueryContext& context,
-                                                                 core::Address address, std::size_t offset,
-                                                                 std::size_t limit) {
-        const std::shared_lock lock(context.mutex);
-        return context.references.page_to(address, offset, limit);
-    }
-
-    /// Returns a bounded page in the same order as the corresponding public range/source query.
+    /// Returns a bounded page in the same order as the corresponding public instruction-range query.
     /// @param context Read-only project query context held under the projection's shared lock.
-    /// @param partition Exact normalized instruction range or reference source selected by the analyzer.
+    /// @param partition Exact normalized instruction range selected by the analyzer.
     /// @param offset Zero-based result position requested from the provider.
     /// @param limit Maximum number of rows to copy, from one through the shared page-size cap.
     /// @return Stable total and one exact page, or a diagnostic for invalid or over-budget scope.
@@ -253,26 +186,8 @@ public:
             }
             return page;
         }
-        if (partition.kind == Kind::references_from) {
-            const auto indexed = context.references.page_from(partition.address, 0U,
-                                                              maximum_project_model_partition_rows + 1U);
-            const auto total = indexed.total_count;
-            if (total > maximum_project_model_partition_rows)
-                return std::unexpected(core::Error::make(
-                    core::DiagnosticCode::resource_unavailable,
-                    "Reference-source currentness exceeds its 4,096-row limit"));
-            if (offset > total)
-                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                         "Reference-source page offset exceeds its stable total"));
-            Page page{Kind::references_from, offset, total, std::vector<core::Reference>{}};
-            auto& rows = std::get<std::vector<core::Reference>>(page.rows);
-            rows.reserve(std::min(limit, total - offset));
-            auto indexed_page = context.references.page_from(partition.address, offset, limit);
-            rows = std::move(indexed_page.references);
-            return page;
-        }
         return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
-                                                 "Scoped pages support instruction ranges and reference sources only"));
+                                                 "In-memory scoped pages support instruction ranges only"));
     }
 
     /// Returns symbols in stable entity identity order.

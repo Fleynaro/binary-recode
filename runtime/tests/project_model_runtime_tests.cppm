@@ -15,7 +15,6 @@ import recode.runtime.analysis.registry;
 import recode.runtime.analysis.scheduler;
 import recode.runtime.analysis.read_set_currentness;
 import recode.runtime.projections.coordinator;
-import recode.runtime.projections.reference_index;
 import recode.runtime.projections.software_model;
 import recode.runtime.projections.software_model.query;
 import recode.runtime.storage.sqlite_connection;
@@ -339,8 +338,8 @@ TEST(RuntimeInfrastructureTest, ProjectModelInstructionRangePagesAreBoundedAndVa
     EXPECT_TRUE(token) << (token ? "" : token.error().message);
 }
 
-/// Verifies range and source-address providers reject oversized scopes before copying a partial page.
-TEST(RuntimeInfrastructureTest, ProjectModelScopedPartitionPagesRejectOversizedQueries) {
+/// Verifies instruction-range providers reject oversized scopes before copying a partial page.
+TEST(RuntimeInfrastructureTest, ProjectModelInstructionPartitionPagesRejectOversizedQueries) {
     constexpr std::size_t oversized_count{core::contracts::maximum_project_model_partition_rows + 1U};
     std::shared_mutex mutex;
     core::Revision revision{};
@@ -349,7 +348,6 @@ TEST(RuntimeInfrastructureTest, ProjectModelScopedPartitionPagesRejectOversizedQ
     std::map<core::Address, core::FunctionSnapshot> functions;
     std::map<core::EntityId, core::MemoryRegion> regions;
     std::map<core::EntityId, core::Symbol> symbols;
-    projections::ReferenceIndex references;
     const core::Address source{core::AddressSpaceId{"ram"}, 0xA000U};
     for (std::size_t index = 0U; index < oversized_count; ++index) {
         const auto address = core::Address{source.space, source.offset + index};
@@ -357,15 +355,11 @@ TEST(RuntimeInfrastructureTest, ProjectModelScopedPartitionPagesRejectOversizedQ
         instruction.key =
             core::InstructionKey{core::EntityId{"over-limit-instruction-" + std::to_string(index)}, address};
         instructions.emplace(address, std::move(instruction));
-        core::Reference reference;
-        reference.id = core::EntityId{"over-limit-reference-" + std::to_string(index)};
-        reference.source = source;
-        references.add(std::move(reference));
     }
     std::map<std::string, core::DataTypeDescriptor> types;
     std::map<std::string, core::DataTypeFileBinding> type_files;
     const projections::software_model::query::QueryContext context{
-        mutex, revision, modified_at, instructions, functions, regions, symbols, references, types, type_files};
+        mutex, revision, modified_at, instructions, functions, regions, symbols, types, type_files};
     const core::contracts::ProjectModelPartition instruction_scope{
         core::contracts::ProjectModelPartitionKind::instruction_range,
         core::Address{},
@@ -375,18 +369,15 @@ TEST(RuntimeInfrastructureTest, ProjectModelScopedPartitionPagesRejectOversizedQ
     ASSERT_FALSE(instruction_page);
     EXPECT_EQ(instruction_page.error().code, core::DiagnosticCode::resource_unavailable);
 
-    const core::contracts::ProjectModelPartition reference_scope{
-        core::contracts::ProjectModelPartitionKind::references_from, source};
-    const auto reference_page = projections::software_model::query::SoftwareModelQuery::partition_page(
-        context, reference_scope, 0U, core::contracts::maximum_project_model_enumeration_page_size);
-    ASSERT_FALSE(reference_page);
-    EXPECT_EQ(reference_page.error().code, core::DiagnosticCode::resource_unavailable);
 }
 
 /// Verifies references-from keys and empty negative reads are isolated to the exact source address.
 TEST(RuntimeInfrastructureTest, ProjectModelReferencesFromCurrentnessIsAddressScoped) {
     const core::ProjectId project_id{"references-from-currentness"};
-    auto projection = std::make_shared<projections::SoftwareModelProjection>(project_id);
+    const auto directory = temporary_project_path("references-from-currentness");
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(directory / "projection.sqlite");
+    ASSERT_TRUE(projection_store->open(project_id));
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project_id, projection_store);
     const core::Address source{core::AddressSpaceId{"ram"}, 0x9100U};
     const core::contracts::ProjectModelPartition scope{core::contracts::ProjectModelPartitionKind::references_from,
                                                        source};
@@ -411,56 +402,17 @@ TEST(RuntimeInfrastructureTest, ProjectModelReferencesFromCurrentnessIsAddressSc
     unrelated.bytes = core::Bytes{std::vector<std::uint8_t>{0x90U}};
     unrelated.mnemonic = "nop";
     unrelated.assembly = "nop";
-    ASSERT_TRUE(projection->apply(make_projection_test_envelope(
+    const auto unrelated_event = make_projection_test_envelope(
         core::events::listing_state_changed(project_id, unrelated, core::CorrelationId{"reference-source"}), 1U,
-        "references-unrelated-event")));
+        "references-unrelated-event");
+    ASSERT_TRUE(projection_store->persist(unrelated_event));
+    ASSERT_TRUE(projection->apply(unrelated_event));
     EXPECT_TRUE(analysis::validate_analyzer_read_set_currentness(read_set, *projection->pinned_snapshot()));
     const auto other_source_key = core::contracts::encode_project_model_partition_key(
         core::contracts::ProjectModelPartition{core::contracts::ProjectModelPartitionKind::references_from,
                                                core::Address{source.space, source.offset + 1U}});
     ASSERT_TRUE(other_source_key);
     EXPECT_NE(*encoded_scope, *other_source_key);
-
-    // A synthetic context isolates page boundaries from event setup while using the same indexed row owner as replay.
-    std::shared_mutex mutex;
-    core::Revision revision{};
-    std::map<std::string, std::uint64_t> modified_at;
-    std::map<core::Address, core::Instruction> instructions;
-    std::map<core::Address, core::FunctionSnapshot> functions;
-    std::map<core::EntityId, core::MemoryRegion> regions;
-    std::map<core::EntityId, core::Symbol> symbols;
-    projections::ReferenceIndex references;
-    core::Reference first;
-    first.id = core::EntityId{"source-reference-one"};
-    first.source = source;
-    first.target = core::Address{source.space, source.offset + 0x20U};
-    first.provenance = "operand 0";
-    references.add(first);
-    core::Reference second = first;
-    second.id = core::EntityId{"source-reference-two"};
-    second.target = core::Address{source.space, source.offset + 0x40U};
-    references.add(second);
-    core::Reference other_source = first;
-    other_source.id = core::EntityId{"other-source-reference"};
-    other_source.source = core::Address{source.space, source.offset + 1U};
-    references.add(other_source);
-    std::map<std::string, core::DataTypeDescriptor> types;
-    std::map<std::string, core::DataTypeFileBinding> type_files;
-    const projections::software_model::query::QueryContext context{
-        mutex, revision, modified_at, instructions, functions, regions, symbols, references, types, type_files};
-    const auto first_reference_page =
-        projections::software_model::query::SoftwareModelQuery::partition_page(context, scope, 0U, 1U);
-    ASSERT_TRUE(first_reference_page) << (first_reference_page ? "" : first_reference_page.error().message);
-    EXPECT_EQ(first_reference_page->total_count, 2U);
-    const auto first_reference_rows = std::get<std::vector<core::Reference>>(first_reference_page->rows);
-    ASSERT_EQ(first_reference_rows.size(), 1U);
-    EXPECT_EQ(first_reference_rows.front().id, first.id);
-    const auto second_reference_page =
-        projections::software_model::query::SoftwareModelQuery::partition_page(context, scope, 1U, 1U);
-    ASSERT_TRUE(second_reference_page) << (second_reference_page ? "" : second_reference_page.error().message);
-    const auto second_reference_rows = std::get<std::vector<core::Reference>>(second_reference_page->rows);
-    ASSERT_EQ(second_reference_rows.size(), 1U);
-    EXPECT_EQ(second_reference_rows.front().id, second.id);
 
     core::contracts::ProjectModelPartitionPage wrong_family{core::contracts::ProjectModelPartitionKind::references_from,
                                                             0U, 1U, std::vector<core::Instruction>{}};

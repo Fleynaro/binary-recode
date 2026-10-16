@@ -198,7 +198,7 @@ applied_events records application, not payload. projection_events is a local pa
 | analysis_runs | run_id, current status, latest sequence | AnalysisRunStateChanged upsert |
 | data_types | entity_id, name/kind/size, full payload, sequence revision | TypeStateChanged upsert; TypeRemoved delete |
 | data_type_files | entity_id, relative_path, full payload, sequence revision | TypeFileStateChanged upsert; TypeFileRemoved delete |
-| references_projection | entity_id, producer/scope, fingerprint, typed source/target facts, provenance | AnalyzerReferenceSetStateChanged scoped replacement |
+| references_projection | entity_id, producer/scope, typed source/target facts, provenance, event ordering | AnalyzerReferenceSetStateChanged scoped replacement; ListingStateChanged direct call/jump materialization |
 | data_objects | entity_id, address, type, value | Table exists, but current sqlite_projection_store.cppm has no INSERT/UPDATE/DELETE reducer |
 
 data_objects should be distinguished from instructions. The domain and in-memory query model know DataObject, but the current SQLite event reducer has no registered DataObjectStateChanged (or equivalent) event. The table declaration alone does not show that the current pipeline writes rows there.
@@ -241,14 +241,14 @@ This diagram shows logical flow, not physical SQL foreign keys. Current CREATE T
 
 ### 6.4. Full reference row shape
 
-The logical references_projection columns are entity_id, producer_id, resource_scope, producer_version, read_set_fingerprint, source_space, source_address, target_space, target_address, target_entity, operand_index, kind, origin, location_kind, offset_present, reference_offset, shift_present, reference_shift, location_name, primary_reference, source_reference, flow_override_present, flow_override_space, flow_override_address, flow_override_kind, flow_override_target_present, flow_override_target_space, flow_override_target_address, stack_offset, external, entry_point, access, and provenance. Optional target/operand/offset/shift/override facts use presence flags where defined and empty text for absent values where the schema has no separate presence column. The table has source-address and target-address indexes in addition to its entity primary key and producer/scope replacement index; it does not declare a foreign key to event_history.
+The logical references_projection columns are entity_id, producer_id, resource_scope, producer_version, read_set_fingerprint, source_space, source_address, source_address_key, target_space, target_address, target_address_key, target_entity, operand_index, kind, origin, location_kind, offset_present, reference_offset, shift_present, reference_shift, location_name, primary_reference, source_reference, flow_override_present, flow_override_space, flow_override_address, flow_override_kind, flow_override_target_present, flow_override_target_space, flow_override_target_address, stack_offset, external, entry_point, access, provenance, order_sequence, and order_index. Exact decimal address keys preserve unsigned offsets independently of SQLite's signed integer affinity; optional target/operand/offset/shift/override facts use presence flags where defined and empty text for absent values where the schema has no separate presence column. Composite source and target indexes include event ordering, in addition to the entity primary key and producer/scope replacement index. The table does not declare a foreign key to event_history.
 
 ## 7. Limits that matter when reading the projection
 
 1. projection_events keeps the complete payload while subject tables often keep only a summary. functions lacks full body ranges/CFG/signature columns; symbols lacks several classification fields; instructions does not normalize operands.
 2. ProjectCreated and ProjectInputsChanged appear in event history but have no subject reducer. Unknown kinds behave similarly until a reducer is added.
 3. data_objects exists in schema without a current event reducer. A domain/query type does not by itself prove a durable SQLite path.
-4. references_projection contains analyzer-owned complete sets. Do not assume every flow/reference inferred from ListingStateChanged is stored in this SQLite table.
+4. references_projection contains analyzer-owned complete sets and direct call/jump references derived from ListingStateChanged. Ordinary fallthrough is implicit and omitted unless its origin is explicitly user-defined.
 5. Type deletion removes current state but keeps applied_events, projection_events, and event_history.
 6. project_metadata.state=ready is SQLite bootstrap state, not the ProjectCreated reducer result.
 7. Type fields, enum members, signature parameters, and file membership remain packed in payloads rather than normalized child tables.

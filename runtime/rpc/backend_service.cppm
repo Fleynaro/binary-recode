@@ -1965,14 +1965,28 @@ private:
                 return instruction_value(instruction, owner);
             },
             [this](core::Address address, std::size_t offset, std::size_t limit) {
-                return query_state_.project_query
-                           ? query_state_.project_query->references_from_page(address, offset, limit)
-                           : core::ReferencePage{offset, 0U, {}};
+                if (!query_state_.project_query)
+                    return core::Result<core::ReferencePage>{std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure, "Project reference query is unavailable"))};
+                return query_state_.project_query->references_from_page_checked(address, offset, limit);
             },
             [this](core::Address address, std::size_t offset, std::size_t limit) {
-                return query_state_.project_query
-                           ? query_state_.project_query->references_to_page(address, offset, limit)
-                           : core::ReferencePage{offset, 0U, {}};
+                if (!query_state_.project_query)
+                    return core::Result<core::ReferencePage>{std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure, "Project reference query is unavailable"))};
+                return query_state_.project_query->references_to_page_checked(address, offset, limit);
+            },
+            [this](std::span<const core::Address> addresses, std::size_t offset, std::size_t limit) {
+                if (!query_state_.project_query)
+                    return core::Result<std::vector<core::ReferencePage>>{std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure, "Project reference query is unavailable"))};
+                return query_state_.project_query->references_to_pages(addresses, offset, limit);
+            },
+            [this](std::span<const core::Address> addresses, std::size_t offset, std::size_t limit) {
+                if (!query_state_.project_query)
+                    return core::Result<std::vector<core::ReferencePage>>{std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure, "Project reference query is unavailable"))};
+                return query_state_.project_query->references_from_pages(addresses, offset, limit);
             },
             [this](std::string_view address, bool enabled, std::optional<std::string_view> session, bool one_shot) {
                 synchronize_listing_address(address, enabled, session, one_shot);

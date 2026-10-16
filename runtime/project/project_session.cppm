@@ -107,7 +107,7 @@ public:
             return fail_open("sqlite_open", opened.error());
         }
         sqlite_span.result("opened");
-        auto projection = std::make_shared<projections::SoftwareModelProjection>(config.id);
+        auto projection = std::make_shared<projections::SoftwareModelProjection>(config.id, projection_store);
         auto session = std::shared_ptr<ProjectSession>(
             new ProjectSession(std::move(config), std::move(workers), std::move(bus), std::move(*log),
                                std::move(projection_store), std::move(projection)));

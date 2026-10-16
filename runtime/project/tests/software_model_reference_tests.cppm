@@ -10,10 +10,39 @@ import recode.core;
 import recode.core.events.code;
 import recode.core.events.function;
 import recode.runtime.projections.software_model;
+import recode.runtime.storage.projection;
 import std;
 
 namespace recode::runtime::project::tests {
 namespace {
+
+namespace core = recode::core;
+namespace projections = recode::runtime::projections;
+namespace storage = recode::runtime::storage;
+
+/// Creates a clean temporary directory for one SQLite-backed reference projection fixture.
+/// @param suffix Stable short suffix separating independent reference scenarios.
+/// @return Temporary directory path prepared for a projection database and its WAL files.
+[[nodiscard]] std::filesystem::path reference_test_directory(std::string_view suffix) {
+    const auto path = std::filesystem::temp_directory_path() / ("recode-project-reference-" + std::string{suffix});
+    std::error_code error;
+    std::filesystem::remove_all(path, error);
+    std::filesystem::create_directories(path, error);
+    return path;
+}
+
+/// Persists one event before reducing it so the model revision and its SQLite reference rows advance together.
+/// @param store Open SQLite projection store that owns durable reference materialization.
+/// @param projection In-memory entity projection advanced to the same committed event sequence.
+/// @param event Durable event envelope being committed and reduced.
+/// @return The first persistence or reducer error, or success after both state holders accept the event.
+[[nodiscard]] core::Result<void> persist_and_apply(storage::SqliteProjectionStore& store,
+                                                   projections::SoftwareModelProjection& projection,
+                                                   const core::events::EventEnvelope& event) {
+    if (const auto persisted = store.persist(event); !persisted)
+        return std::unexpected(persisted.error());
+    return projection.apply(event);
+}
 
 /// Builds a direct flow instruction for a reducer and replay test.
 /// @param address Source address owning the instruction and its outgoing edges.
@@ -108,8 +137,11 @@ TEST(SoftwareModelReferenceProjection, ListingFlowReferencesUpdateAndReplayDeter
                                           project, replacement_listing, core::CorrelationId{"reference-test-update"}),
                                       3U));
 
-    recode::runtime::projections::SoftwareModelProjection projection{project};
-    ASSERT_TRUE(projection.apply(history[0]));
+    const auto directory = reference_test_directory("listing-flow");
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(directory / "projection.sqlite");
+    ASSERT_TRUE(projection_store->open(project));
+    projections::SoftwareModelProjection projection{project, projection_store};
+    ASSERT_TRUE(persist_and_apply(*projection_store, projection, history[0]));
     auto branch_references = projection.references_from(branch_source);
     ASSERT_EQ(branch_references.size(), 1U);
     EXPECT_EQ(branch_references[0].kind, core::ReferenceKind::conditional_jump);
@@ -135,13 +167,13 @@ TEST(SoftwareModelReferenceProjection, ListingFlowReferencesUpdateAndReplayDeter
     const auto initial_reference_fingerprint = projection.project_model_partition_fingerprint(branch_partition);
     ASSERT_TRUE(initial_reference_fingerprint);
 
-    ASSERT_TRUE(projection.apply(history[1]));
+    ASSERT_TRUE(persist_and_apply(*projection_store, projection, history[1]));
     const auto call_references = projection.references_from(call_source);
     ASSERT_EQ(call_references.size(), 1U);
     EXPECT_EQ(call_references[0].kind, core::ReferenceKind::unconditional_call);
     EXPECT_EQ(call_references[0].target, (core::Address{ram, 0x3000U}));
 
-    ASSERT_TRUE(projection.apply(history[2]));
+    ASSERT_TRUE(persist_and_apply(*projection_store, projection, history[2]));
     branch_references = projection.references_from(branch_source);
     ASSERT_EQ(branch_references.size(), 1U);
     EXPECT_EQ(branch_references.front().kind, core::ReferenceKind::unconditional_jump);
@@ -155,7 +187,7 @@ TEST(SoftwareModelReferenceProjection, ListingFlowReferencesUpdateAndReplayDeter
     ASSERT_EQ(retained_call_references.size(), call_references.size());
     EXPECT_EQ(retained_call_references[0].id, call_references[0].id);
 
-    ASSERT_TRUE(projection.apply(history[2]));
+    ASSERT_TRUE(persist_and_apply(*projection_store, projection, history[2]));
     EXPECT_EQ(projection.references_from(branch_source).size(), 1U);
     ASSERT_TRUE(projection.rebuild(history));
     const auto replayed_branch_references = projection.references_from(branch_source);
@@ -340,9 +372,12 @@ TEST(SoftwareModelReferenceProjection, AnalyzerReferenceSetsReplaceReplayAndFing
     ASSERT_TRUE(second_scope_draft) << (second_scope_draft ? "" : second_scope_draft.error().message);
     history.push_back(commit_envelope(std::move(*second_scope_draft), 3U));
 
-    recode::runtime::projections::SoftwareModelProjection projection{project};
+    const auto directory = reference_test_directory("analyzer-reference-sets");
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(directory / "projection.sqlite");
+    ASSERT_TRUE(projection_store->open(project));
+    projections::SoftwareModelProjection projection{project, projection_store};
     for (const auto& event : history)
-        ASSERT_TRUE(projection.apply(event));
+        ASSERT_TRUE(persist_and_apply(*projection_store, projection, event));
     const auto source_partition = core::contracts::ProjectModelPartition{
         core::contracts::ProjectModelPartitionKind::references_from, source, {}};
     const auto initial_fingerprint = projection.project_model_partition_fingerprint(source_partition);
@@ -369,7 +404,7 @@ TEST(SoftwareModelReferenceProjection, AnalyzerReferenceSetsReplaceReplayAndFing
         replacement_set, core::CorrelationId{"reference-set-replacement"});
     ASSERT_TRUE(replacement_draft) << (replacement_draft ? "" : replacement_draft.error().message);
     history.push_back(commit_envelope(std::move(*replacement_draft), 4U));
-    ASSERT_TRUE(projection.apply(history.back()));
+    ASSERT_TRUE(persist_and_apply(*projection_store, projection, history.back()));
     const auto replaced_rows = projection.references_from(source);
     ASSERT_EQ(replaced_rows.size(), 3U);
     EXPECT_EQ(replaced_rows[0].kind, core::ReferenceKind::unconditional_jump);
@@ -387,7 +422,7 @@ TEST(SoftwareModelReferenceProjection, AnalyzerReferenceSetsReplaceReplayAndFing
     EXPECT_NE(*initial_fingerprint, *replacement_fingerprint);
 
     // Applying an already committed replacement cannot duplicate rows, and replay must preserve its exact order and ID.
-    ASSERT_TRUE(projection.apply(history.back()));
+    ASSERT_TRUE(persist_and_apply(*projection_store, projection, history.back()));
     EXPECT_EQ(projection.references_from(source).size(), replaced_rows.size());
     ASSERT_TRUE(projection.rebuild(history));
     const auto replayed_rows = projection.references_from(source);
@@ -409,7 +444,7 @@ TEST(SoftwareModelReferenceProjection, AnalyzerReferenceSetsReplaceReplayAndFing
         core::CorrelationId{"reference-set-empty"});
     ASSERT_TRUE(empty_draft) << (empty_draft ? "" : empty_draft.error().message);
     history.push_back(commit_envelope(std::move(*empty_draft), 5U));
-    ASSERT_TRUE(projection.apply(history.back()));
+    ASSERT_TRUE(persist_and_apply(*projection_store, projection, history.back()));
     const auto empty_rows = projection.references_from(source);
     ASSERT_EQ(empty_rows.size(), 2U);
     EXPECT_EQ(empty_rows[0].kind, core::ReferenceKind::unconditional_jump);

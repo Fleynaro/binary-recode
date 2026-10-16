@@ -608,6 +608,53 @@ public:
     [[nodiscard]] virtual ReferencePage references_to_page(Address address, std::size_t offset,
                                                             std::size_t limit) const = 0;
 
+    /// Reads a checked source-indexed reference page without hiding SQLite or projection failures.
+    /// @param address Exact source address whose outgoing references are requested.
+    /// @param offset Zero-based page offset in deterministic event order.
+    /// @param limit Maximum number of references copied into the page.
+    /// @return Stable total and bounded page, or the underlying storage or validation error.
+    [[nodiscard]] virtual Result<ReferencePage> references_from_page_checked(Address address, std::size_t offset,
+                                                                             std::size_t limit) const = 0;
+
+    /// Reads a checked destination-indexed reference page without hiding SQLite or projection failures.
+    /// @param address Exact target address whose incoming references are requested.
+    /// @param offset Zero-based page offset in deterministic event order.
+    /// @param limit Maximum number of references copied into the page.
+    /// @return Stable total and bounded page, or the underlying storage or validation error.
+    [[nodiscard]] virtual Result<ReferencePage> references_to_page_checked(Address address, std::size_t offset,
+                                                                           std::size_t limit) const = 0;
+
+    /// Reads one incoming-reference page for each target through a single indexed batch query.
+    /// @param addresses Target addresses in the exact output order; duplicate addresses are permitted.
+    /// @param offset Zero-based page offset shared by every target.
+    /// @param limit Maximum number of references copied for each target, capped at 64.
+    /// @return Aligned pages with stable totals, or the storage, argument, or decoding error.
+    [[nodiscard]] virtual Result<std::vector<ReferencePage>>
+    references_to_pages(std::span<const Address> addresses, std::size_t offset, std::size_t limit) const = 0;
+
+    /// Reads one outgoing-reference page for each source through a single indexed batch query.
+    /// @param addresses Source addresses in the exact output order; duplicate addresses are permitted.
+    /// @param offset Zero-based page offset shared by every source.
+    /// @param limit Maximum number of references copied for each source, capped at 64.
+    /// @return Aligned pages with stable totals, or the storage, argument, or decoding error.
+    [[nodiscard]] virtual Result<std::vector<ReferencePage>>
+    references_from_pages(std::span<const Address> addresses, std::size_t offset, std::size_t limit) const = 0;
+
+    /// Reads every source reference with storage failures exposed to the caller.
+    /// @param address Exact source address whose complete outgoing set is requested.
+    /// @return Owned rows in deterministic event order, or the underlying storage or row-decoding error.
+    [[nodiscard]] virtual Result<std::vector<Reference>> references_from_checked(Address address) const = 0;
+
+    /// Counts outgoing references through SQLite without copying their payloads.
+    /// @param address Exact source address whose outgoing row count is requested.
+    /// @return Number of active references, or the underlying storage error.
+    [[nodiscard]] virtual Result<std::size_t> reference_count_from_checked(Address address) const = 0;
+
+    /// Counts incoming references through SQLite without copying their payloads.
+    /// @param address Exact destination address whose incoming row count is requested.
+    /// @return Number of active references, or the underlying storage error.
+    [[nodiscard]] virtual Result<std::size_t> reference_count_to_checked(Address address) const = 0;
+
     /// Returns current symbols.
     [[nodiscard]] virtual std::vector<Symbol> symbols() const = 0;
 

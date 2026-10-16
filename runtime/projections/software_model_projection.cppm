@@ -1,6 +1,6 @@
-// Module purpose: This module projects committed project events into queryable memory, instruction, function, symbol,
-// reference, and data-type state. It provides immutable query snapshots and deterministic bounded pages over the direct
-// entities represented by the project event history.
+// Module purpose: This module projects committed project events into queryable instruction, function, symbol, and
+// data-type state. Reference facts live only in the shared SQLite materialized view, while immutable snapshots pin a
+// read transaction to the same revision as the in-memory entities.
 export module recode.runtime.projections.software_model;
 
 import std;
@@ -10,9 +10,10 @@ import recode.core.contracts.projection;
 import recode.core.contracts.project_query;
 import recode.core.events.event;
 import recode.core.events.symbol;
+import recode.runtime.storage.projection;
+import recode.runtime.storage.sqlite_reference_query;
 import recode.runtime.projections.software_model.query;
 import recode.runtime.projections.software_model.model_fingerprint;
-import recode.runtime.projections.reference_index;
 import recode.observability.telemetry;
 /// Binds the former runtime telemetry shorthand directly to the shared observability facade.
 namespace telemetry = recode::observability::telemetry;
@@ -131,12 +132,16 @@ namespace model_fingerprint = recode::runtime::projections::software_model;
     return result;
 }
 
-/// Materializes the current software model as immutable-copy query values.
+/// Materializes non-reference software-model values as immutable copies and delegates all reference reads to SQLite.
+/// The reducer owns event order and rollback; the SQLite store owns the only persistent reference representation.
 class SoftwareModelProjection final : public core::contracts::IProjection, public core::contracts::IProjectQuery {
 public:
-    /// Constructs an empty projection for one project identity.
+    /// Constructs an empty projection for one project and binds its reference store when project persistence exists.
     /// @param project Project identity that scopes this operation.
-    explicit SoftwareModelProjection(core::ProjectId project) : project_(std::move(project)) {}
+    /// @param reference_store Open SQLite projection store used for all reference reads; empty only for detached models.
+    explicit SoftwareModelProjection(core::ProjectId project,
+                                     std::shared_ptr<storage::SqliteProjectionStore> reference_store = {})
+        : project_(std::move(project)), reference_store_(std::move(reference_store)) {}
 
     /// Applies one event idempotently and advances the current revision.
     /// @param event Committed event envelope to encode, apply, or inspect.
@@ -156,7 +161,6 @@ public:
         const auto functions = functions_;
         const auto regions = regions_;
         const auto symbols = symbols_;
-        const auto references = references_;
         const auto types = types_;
         const auto type_files = type_files_;
         const auto last_modified_at = last_modified_at_;
@@ -176,7 +180,6 @@ public:
                 functions_ = functions;
                 regions_ = regions;
                 symbols_ = symbols;
-                references_ = references;
                 types_ = types;
                 type_files_ = type_files;
                 last_modified_at_ = last_modified_at;
@@ -211,7 +214,6 @@ public:
         functions_.clear();
         regions_.clear();
         symbols_.clear();
-        references_.clear();
         types_.clear();
         type_files_.clear();
         last_modified_at_.clear();
@@ -242,21 +244,56 @@ public:
     [[nodiscard]] std::shared_ptr<const core::contracts::IProjectQuery> pinned_snapshot() const override {
         telemetry::Span span{"projection.query_snapshot", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "analysis"};
-        std::shared_lock lock(mutex_);
-        auto snapshot = std::make_shared<SoftwareModelProjection>(project_);
-        snapshot->revision_ = revision_;
-        snapshot->applied_events_ = applied_events_;
-        snapshot->instructions_ = instructions_;
-        snapshot->functions_ = functions_;
-        snapshot->regions_ = regions_;
-        snapshot->symbols_ = symbols_;
-        snapshot->references_ = references_;
-        snapshot->types_ = types_;
-        snapshot->type_files_ = type_files_;
-        snapshot->last_modified_at_ = last_modified_at_;
-        span.attribute("recode.projection.snapshot_status", "captured");
-        span.result("captured");
-        return std::shared_ptr<const core::contracts::IProjectQuery>{std::move(snapshot)};
+        constexpr std::size_t maximum_revision_retries{3U};
+        for (std::size_t attempt = 0U; attempt < maximum_revision_retries; ++attempt) {
+            auto snapshot = std::make_shared<SoftwareModelProjection>(project_, reference_store_);
+            {
+                std::shared_lock lock(mutex_);
+                snapshot->revision_ = revision_;
+                snapshot->applied_events_ = applied_events_;
+                snapshot->instructions_ = instructions_;
+                snapshot->functions_ = functions_;
+                snapshot->regions_ = regions_;
+                snapshot->symbols_ = symbols_;
+                snapshot->types_ = types_;
+                snapshot->type_files_ = type_files_;
+                snapshot->last_modified_at_ = last_modified_at_;
+            }
+            // SQLite commits before the reducer advances its revision. If a commit crossed the copy window, release
+            // the reducer lock and recapture after it advances instead of pinning mismatched reference rows.
+            if (reference_store_) {
+                auto reference_snapshot = reference_store_->reference_snapshot(snapshot->revision_);
+                if (reference_snapshot) {
+                    snapshot->pinned_reference_query_ = std::move(*reference_snapshot);
+                    span.attribute("recode.projection.snapshot_retry_count", static_cast<std::int64_t>(attempt));
+                    span.attribute("recode.projection.snapshot_status", "captured");
+                    span.result("captured");
+                    return std::shared_ptr<const core::contracts::IProjectQuery>{std::move(snapshot)};
+                }
+                snapshot->reference_query_error_ = reference_snapshot.error();
+                const bool revision_mismatch = reference_snapshot.error().message.find("different revisions") !=
+                                              std::string::npos;
+                if (revision_mismatch && attempt + 1U < maximum_revision_retries) {
+                    std::this_thread::yield();
+                    continue;
+                }
+            } else {
+                snapshot->reference_query_error_ = core::Error::make(
+                    core::DiagnosticCode::projection_failure, "Project query has no SQLite reference projection");
+            }
+            span.attribute("recode.projection.snapshot_retry_count", static_cast<std::int64_t>(attempt));
+            span.attribute("recode.projection.snapshot_status", "references_unavailable");
+            span.result("snapshot_captured_with_reference_error");
+            return std::shared_ptr<const core::contracts::IProjectQuery>{std::move(snapshot)};
+        }
+        // The bounded retry loop always returns above; this defensive return preserves the virtual contract if its
+        // bound changes alongside the loop logic later.
+        auto unavailable = std::make_shared<SoftwareModelProjection>(project_, reference_store_);
+        unavailable->reference_query_error_ = core::Error::make(
+            core::DiagnosticCode::projection_failure, "Unable to capture a revision-consistent SQLite reference view");
+        span.attribute("recode.projection.snapshot_status", "references_unavailable");
+        span.result("snapshot_captured_with_reference_error");
+        return std::shared_ptr<const core::contracts::IProjectQuery>{std::move(unavailable)};
     }
 
     /// Recomputes an exact row token from this projection view for analyzer publication currentness.
@@ -293,7 +330,32 @@ public:
     [[nodiscard]] core::Result<core::contracts::ProjectModelPartitionPage>
     project_model_partition_page(const core::contracts::ProjectModelPartition& partition, std::size_t offset,
                                  std::size_t limit) const override {
-        return model_query::SoftwareModelQuery::partition_page(query_context(), partition, offset, limit);
+        using Kind = core::contracts::ProjectModelPartitionKind;
+        using Page = core::contracts::ProjectModelPartitionPage;
+        using core::contracts::maximum_project_model_enumeration_page_size;
+        using core::contracts::maximum_project_model_partition_rows;
+        if (partition.kind != Kind::references_from)
+            return model_query::SoftwareModelQuery::partition_page(query_context(), partition, offset, limit);
+        if (limit == 0U || limit > maximum_project_model_enumeration_page_size ||
+            offset > maximum_project_model_partition_rows)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Scoped project-model page is outside its supported bounds"));
+        if (const auto key = core::contracts::encode_project_model_partition_key(partition); !key)
+            return std::unexpected(key.error());
+        const auto total = reference_count_from_checked(partition.address);
+        if (!total)
+            return std::unexpected(total.error());
+        if (*total > maximum_project_model_partition_rows)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Reference-source currentness exceeds its 4,096-row limit"));
+        if (offset > *total)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Reference-source page offset exceeds its stable total"));
+        auto indexed_page = references_from_page_checked(partition.address, offset, limit);
+        if (!indexed_page)
+            return std::unexpected(indexed_page.error());
+        Page page{Kind::references_from, offset, *total, std::move(indexed_page->references)};
+        return page;
     }
 
     /// Recomputes a bounded whole-collection token from this immutable project query.
@@ -423,29 +485,57 @@ public:
     /// Returns copies of references from one address.
     /// @param address Source address whose outgoing references are requested.
     /// @return Owned rows in deterministic projection insertion order.
+    /// @note On storage failure this compatibility method logs the failure and returns an empty vector; prefer the
+    /// checked counterpart when the caller must distinguish a database failure from an empty reference set.
     [[nodiscard]] std::vector<core::Reference> references_from(core::Address address) const override {
-        return model_query::SoftwareModelQuery::references_from(query_context(), address);
+        auto result = references_from_checked(address);
+        if (!result) {
+            log_reference_query_failure("references_from", result.error());
+            return {};
+        }
+        return std::move(*result);
     }
 
     /// Returns references targeting one exact address through the reverse address index.
     /// @param address Destination address whose incoming references are requested.
     /// @return Owned rows in deterministic projection insertion order.
+    /// @note On storage failure this compatibility method logs the failure and returns an empty vector; prefer a checked
+    /// page query when the caller must distinguish a database failure from an empty reference set.
     [[nodiscard]] std::vector<core::Reference> references_to(core::Address address) const override {
-        return model_query::SoftwareModelQuery::references_to(query_context(), address);
+        auto result = read_all_references(address, false);
+        if (!result) {
+            log_reference_query_failure("references_to", result.error());
+            return {};
+        }
+        return std::move(*result);
     }
 
     /// Counts outgoing references without copying rows for high-fan-out Listing queries.
     /// @param address Source address whose outgoing reference count is requested.
     /// @return Number of active source-indexed rows.
+    /// @note On storage failure this compatibility method logs the failure and returns zero; use the checked
+    /// counterpart when zero must be distinguished from an unavailable database.
     [[nodiscard]] std::size_t reference_count_from(core::Address address) const override {
-        return model_query::SoftwareModelQuery::reference_count_from(query_context(), address);
+        auto result = reference_count_from_checked(address);
+        if (!result) {
+            log_reference_query_failure("reference_count_from", result.error());
+            return 0U;
+        }
+        return *result;
     }
 
     /// Counts incoming references without copying rows for high-fan-in Listing XREF queries.
     /// @param address Destination address whose incoming reference count is requested.
     /// @return Number of active target-indexed rows.
+    /// @note On storage failure this compatibility method logs the failure and returns zero; use the checked
+    /// counterpart when zero must be distinguished from an unavailable database.
     [[nodiscard]] std::size_t reference_count_to(core::Address address) const override {
-        return model_query::SoftwareModelQuery::reference_count_to(query_context(), address);
+        auto result = reference_count_to_checked(address);
+        if (!result) {
+            log_reference_query_failure("reference_count_to", result.error());
+            return 0U;
+        }
+        return *result;
     }
 
     /// Returns a bounded page of source-indexed reference rows.
@@ -453,9 +543,16 @@ public:
     /// @param offset Zero-based insertion-order page offset.
     /// @param limit Maximum number of references copied into the page.
     /// @return Stable total row count and bounded source-indexed copies.
+    /// @note On storage failure this compatibility method logs the failure and returns an empty page; use the checked
+    /// counterpart when the caller must distinguish a query error.
     [[nodiscard]] core::ReferencePage references_from_page(core::Address address, std::size_t offset,
                                                            std::size_t limit) const override {
-        return model_query::SoftwareModelQuery::references_from_page(query_context(), address, offset, limit);
+        auto result = references_from_page_checked(address, offset, limit);
+        if (!result) {
+            log_reference_query_failure("references_from_page", result.error());
+            return core::ReferencePage{offset, 0U, {}};
+        }
+        return std::move(*result);
     }
 
     /// Returns a bounded page of destination-indexed reference rows.
@@ -463,9 +560,97 @@ public:
     /// @param offset Zero-based insertion-order page offset.
     /// @param limit Maximum number of references copied into the page.
     /// @return Stable total row count and bounded target-indexed copies.
+    /// @note On storage failure this compatibility method logs the failure and returns an empty page; use the checked
+    /// counterpart when the caller must distinguish a query error.
     [[nodiscard]] core::ReferencePage references_to_page(core::Address address, std::size_t offset,
                                                          std::size_t limit) const override {
-        return model_query::SoftwareModelQuery::references_to_page(query_context(), address, offset, limit);
+        auto result = references_to_page_checked(address, offset, limit);
+        if (!result) {
+            log_reference_query_failure("references_to_page", result.error());
+            return core::ReferencePage{offset, 0U, {}};
+        }
+        return std::move(*result);
+    }
+
+    /// Returns a bounded source page while preserving SQLite errors for analysis and RPC callers.
+    /// @param address Exact source address whose outgoing references are requested.
+    /// @param offset Zero-based event-order page offset.
+    /// @param limit Maximum number of rows copied into the page.
+    /// @return Stable total and bounded rows, or the underlying SQLite query error.
+    [[nodiscard]] core::Result<core::ReferencePage>
+    references_from_page_checked(core::Address address, std::size_t offset, std::size_t limit) const override {
+        const auto query = reference_query_handle();
+        if (!query)
+            return std::unexpected(query.error());
+        return (*query)->page_from(address, offset, limit);
+    }
+
+    /// Returns a bounded target page while preserving SQLite errors for RPC callers.
+    /// @param address Exact target address whose incoming references are requested.
+    /// @param offset Zero-based event-order page offset.
+    /// @param limit Maximum number of rows copied into the page.
+    /// @return Stable total and bounded rows, or the underlying SQLite query error.
+    [[nodiscard]] core::Result<core::ReferencePage>
+    references_to_page_checked(core::Address address, std::size_t offset, std::size_t limit) const override {
+        const auto query = reference_query_handle();
+        if (!query)
+            return std::unexpected(query.error());
+        return (*query)->page_to(address, offset, limit);
+    }
+
+    /// Returns aligned target pages using one SQLite window query for the complete address batch.
+    /// @param addresses Target addresses whose incoming references are requested in input order.
+    /// @param offset Zero-based event-order page offset shared by each target.
+    /// @param limit Maximum references copied for each target, capped at 64.
+    /// @return Aligned bounded pages, or the storage or argument error.
+    [[nodiscard]] core::Result<std::vector<core::ReferencePage>>
+    references_to_pages(std::span<const core::Address> addresses, std::size_t offset,
+                        std::size_t limit) const override {
+        const auto query = reference_query_handle();
+        if (!query)
+            return std::unexpected(query.error());
+        return (*query)->pages_to(addresses, offset, limit);
+    }
+
+    /// Returns aligned source pages using one SQLite window query for the complete address batch.
+    /// @param addresses Source addresses whose outgoing references are requested in input order.
+    /// @param offset Zero-based event-order page offset shared by each source.
+    /// @param limit Maximum references copied for each source, capped at 64.
+    /// @return Aligned bounded pages, or the storage or argument error.
+    [[nodiscard]] core::Result<std::vector<core::ReferencePage>>
+    references_from_pages(std::span<const core::Address> addresses, std::size_t offset,
+                          std::size_t limit) const override {
+        const auto query = reference_query_handle();
+        if (!query)
+            return std::unexpected(query.error());
+        return (*query)->pages_from(addresses, offset, limit);
+    }
+
+    /// Copies every outgoing reference in bounded SQL pages for consumers that need a complete source set.
+    /// @param address Exact source address whose complete reference set is requested.
+    /// @return All rows in deterministic event order, or the first SQLite or row-decoding error.
+    [[nodiscard]] core::Result<std::vector<core::Reference>> references_from_checked(core::Address address) const override {
+        return read_all_references(address, true);
+    }
+
+    /// Counts source references through the indexed SQLite projection.
+    /// @param address Exact source address whose row count is requested.
+    /// @return Active row count, or a database query error.
+    [[nodiscard]] core::Result<std::size_t> reference_count_from_checked(core::Address address) const override {
+        const auto query = reference_query_handle();
+        if (!query)
+            return std::unexpected(query.error());
+        return (*query)->count_from(address);
+    }
+
+    /// Counts destination references through the reverse SQLite index.
+    /// @param address Exact target address whose row count is requested.
+    /// @return Active row count, or a database query error.
+    [[nodiscard]] core::Result<std::size_t> reference_count_to_checked(core::Address address) const override {
+        const auto query = reference_query_handle();
+        if (!query)
+            return std::unexpected(query.error());
+        return (*query)->count_to(address);
     }
 
     /// Returns all symbols in stable entity order.
@@ -495,72 +680,63 @@ public:
     }
 
 private:
-    /// Returns the stable reference class for a flow with an explicit address target.
-    /// Indirect flow is omitted because its storage-location target is not an address-level cross-reference.
-    /// @param kind Decoded instruction flow discriminator.
-    /// @return Direct call/jump category, or no value for non-transfer and indirect operations.
-    [[nodiscard]] static std::optional<core::ReferenceKind> direct_flow_reference_kind(core::FlowKind kind) noexcept {
-        switch (kind) {
-            case core::FlowKind::branch:
-                return core::ReferenceKind::unconditional_jump;
-            case core::FlowKind::conditional_branch:
-                return core::ReferenceKind::conditional_jump;
-            case core::FlowKind::conditional_call:
-                return core::ReferenceKind::conditional_call;
-            case core::FlowKind::call:
-                return core::ReferenceKind::unconditional_call;
-            case core::FlowKind::none:
-            case core::FlowKind::indirect_branch:
-            case core::FlowKind::indirect_call:
-            case core::FlowKind::return_op:
-                return std::nullopt;
-        }
-        return std::nullopt;
+    /// Reports failures from compatibility lookups that cannot return a `Result` under the legacy query contract.
+    /// @param operation Stable lookup name used for bounded telemetry grouping.
+    /// @param error Storage or decoding diagnostic returned by the checked query path.
+    static void log_reference_query_failure(std::string_view operation, const core::Error& error) {
+        telemetry::log(telemetry::Severity::error, "analysis", "SQLite reference query failed",
+                       std::array{telemetry::Field{"recode.reference.query.operation", std::string{operation}},
+                                  telemetry::Field{"recode.error.code",
+                                                   std::string{core::diagnostic_code_name(error.code)}}});
     }
 
-    /// Replaces only listing-derived control-flow references for one instruction while preserving other producers.
-    /// This deterministic materialization makes direct edges available to queries after replay without running an
-    /// analyzer or inventing durable events; future data-reference producers can own separate reference identities.
-    /// @param references Bidirectionally indexed projection rows whose listing-derived subset is replaced.
-    /// @param instruction Complete decoded listing row whose direct flow facts define the replacement.
-    static void replace_listing_flow_references(ReferenceIndex& references,
-                                                const core::Instruction& instruction) {
-        const auto source = instruction.key.address;
-        constexpr std::string_view generated_id_prefix{"listing-flow-reference.v1:"};
-        references.remove_source_id_prefix(source, generated_id_prefix);
+    /// Returns the pinned SQLite reader or the live store reader used by this projection view.
+    /// @return Reader whose lifetime is bounded by this query call or snapshot, or a storage configuration error.
+    [[nodiscard]] core::Result<std::shared_ptr<storage::SqliteReferenceQuery>> reference_query_handle() const {
+        if (reference_query_error_)
+            return std::unexpected(*reference_query_error_);
+        if (pinned_reference_query_)
+            return pinned_reference_query_;
+        if (!reference_store_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "Project query has no SQLite reference projection"));
+        auto query = reference_store_->reference_query();
+        if (!query)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "SQLite reference projection is not open"));
+        return query;
+    }
 
-        const auto append_component = [](std::string& destination, std::string_view value) {
-            destination += std::to_string(value.size());
-            destination.push_back(':');
-            destination.append(value);
-        };
-        const auto append_reference = [&](core::ReferenceKind kind, const core::Address& target, bool primary) {
-            std::string identity{generated_id_prefix};
-            auto kind_key = std::string{core::reference_kind_name(kind)};
-            std::ranges::replace(kind_key, '_', '-');
-            append_component(identity, source.space.name());
-            append_component(identity, std::to_string(source.offset));
-            append_component(identity, kind_key);
-            append_component(identity, target.space.name());
-            append_component(identity, std::to_string(target.offset));
-
-            core::Reference reference;
-            reference.id = core::EntityId{std::move(identity)};
-            reference.source = source;
-            reference.target = target;
-            reference.kind = kind;
-            reference.origin = core::ReferenceOrigin::default_origin;
-            reference.primary = primary;
-            reference.provenance = instruction.provenance;
-            references.add(std::move(reference));
-        };
-
-        if (const auto kind = direct_flow_reference_kind(instruction.flow.kind);
-            kind && instruction.flow.target)
-            append_reference(*kind, *instruction.flow.target, true);
-
-        // Sequential flow is implicit in adjacent listing rows, so storing it would flood the reverse XREF index.
-        // Independently owned references keep their own IDs and are not removed by this listing-owned replacement.
+    /// Copies one complete address bucket through bounded pages so callers do not retain a project-wide index.
+    /// @param address Exact source or target address whose rows are requested.
+    /// @param source True to query the source index; false to query the target index.
+    /// @return All rows in deterministic event order, or the first SQLite or row-decoding error.
+    [[nodiscard]] core::Result<std::vector<core::Reference>> read_all_references(const core::Address& address,
+                                                                                 bool source) const {
+        const auto query = reference_query_handle();
+        if (!query)
+            return std::unexpected(query.error());
+        constexpr std::size_t page_size{256U};
+        std::vector<core::Reference> references;
+        std::size_t offset{};
+        std::optional<std::size_t> expected_total;
+        while (!expected_total || offset < *expected_total) {
+            auto page = source ? (*query)->page_from(address, offset, page_size)
+                               : (*query)->page_to(address, offset, page_size);
+            if (!page)
+                return std::unexpected(page.error());
+            if (expected_total && page->total_count != *expected_total)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::projection_failure,
+                    "Reference bucket changed while a complete result was being paged"));
+            expected_total = page->total_count;
+            references.insert(references.end(), std::make_move_iterator(page->references.begin()),
+                              std::make_move_iterator(page->references.end()));
+            offset += page->references.size();
+            if (page->references.empty() || offset >= *expected_total)
+                break;
+        }
+        return references;
     }
 
     /// Copies a bounded page from an identity-ordered map without materializing unrelated rows.
@@ -582,10 +758,10 @@ private:
         return result;
     }
 
-    /// Creates a borrowed read view whose references remain protected by the projection lock during each query.
+    /// Creates a borrowed read view for non-reference project rows protected by the projection lock.
     [[nodiscard]] model_query::QueryContext query_context() const {
-        return {mutex_,   revision_, last_modified_at_, instructions_, functions_,
-                regions_, symbols_,  references_,       types_,        type_files_};
+        return {mutex_, revision_, last_modified_at_, instructions_, functions_, regions_, symbols_, types_,
+                type_files_};
     }
 
     /// Applies one event while the projection mutex is held.
@@ -635,13 +811,8 @@ private:
                 event.event_type, event.schema_version, event.payload);
             if (!replacement)
                 return std::unexpected(replacement.error());
-            const auto owned_provenance = core::events::analyzer_reference_provenance(
-                replacement->scope, replacement->producer_id);
-            // A complete set replaces only the exact resource and producer rows; listing flow and other producers
-            // remain independent facts even when they share a source address.
-            references_.remove_provenance(owned_provenance);
-            for (const auto& reference : replacement->references)
-                references_.add(reference);
+            // SQLite has already replaced this exact owner in the event transaction; the reducer only advances its
+            // entity revision and deliberately retains no reference payloads or lookup buckets in RAM.
         } else if (event.event_type == "TypeRemoved") {
             auto id = require("id");
             if (!id)
@@ -906,7 +1077,6 @@ private:
             instruction.assembly = std::move(*assembly);
             instruction.pcode.instruction = instruction.key.address;
             instruction.provenance = event.source_service;
-            replace_listing_flow_references(references_, instruction);
             instructions_[instruction.key.address] = std::move(instruction);
         } else if (event.event_type == "FunctionStateChanged") {
             auto id = require("id");
@@ -1209,8 +1379,12 @@ private:
     std::map<core::EntityId, core::MemoryRegion> regions_;
     /// Current symbol snapshots indexed by their stable project entity identities.
     std::map<core::EntityId, core::Symbol> symbols_;
-    /// Current cross-reference rows and both address indexes projected from committed events.
-    ReferenceIndex references_;
+    /// SQLite store that owns all current reference rows; immutable snapshots pin their own read transaction.
+    std::shared_ptr<storage::SqliteProjectionStore> reference_store_;
+    /// Read transaction pinned to this snapshot's exact project revision, when this query is immutable.
+    std::shared_ptr<storage::SqliteReferenceQuery> pinned_reference_query_;
+    /// Snapshot creation failure retained so reference reads report a revision mismatch instead of returning mixed data.
+    std::optional<core::Error> reference_query_error_;
     /// Current data-type descriptors indexed by stable type identity.
     std::map<std::string, core::DataTypeDescriptor> types_;
     /// Generated data-type file bindings indexed by file identity.

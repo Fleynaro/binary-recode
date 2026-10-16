@@ -8,6 +8,7 @@ import recode.core.contracts.projection;
 import recode.core.events.event;
 import recode.runtime.storage.sqlite_connection;
 import recode.runtime.storage.reference_projection;
+import recode.runtime.storage.sqlite_reference_query;
 import recode.observability.telemetry;
 
 export namespace recode::runtime::storage {
@@ -243,6 +244,70 @@ public:
         return {};
     }
 
+    /// Creates a lightweight reader that queries the current materialized reference rows on the store connection.
+    /// @return Shared query facade, or an empty pointer while the project store is closed.
+    [[nodiscard]] std::shared_ptr<SqliteReferenceQuery> reference_query() const {
+        if (!connection_)
+            return {};
+        return std::make_shared<SqliteReferenceQuery>(connection_);
+    }
+
+    /// Opens an immutable read transaction whose reference rows match one exact project revision.
+    /// @param revision Revision captured by the software-model snapshot being constructed.
+    /// @return Reader pinned to the matching SQLite checkpoint, or a projection diagnostic when revisions differ.
+    [[nodiscard]] core::Result<std::shared_ptr<SqliteReferenceQuery>>
+    reference_snapshot(core::Revision revision) const {
+        telemetry::Span span{"storage.sqlite_reference.snapshot", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_ ? project_->value() : std::string{});
+        span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision.value));
+        if (!project_) {
+            const auto error = core::Error::make(core::DiagnosticCode::projection_failure,
+                                                 "SQLite reference snapshot requires an open project store");
+            span.fail(error, "validate_store");
+            return std::unexpected(error);
+        }
+        auto connection = SqliteConnection::open_readonly(path_);
+        if (!connection) {
+            span.fail(connection.error(), "open_reader");
+            return std::unexpected(connection.error());
+        }
+        if (const auto begun = (*connection)->execute("BEGIN;"); !begun) {
+            span.fail(begun.error(), "begin_read_transaction");
+            return std::unexpected(begun.error());
+        }
+        const std::vector<std::string> values{project_->value()};
+        const auto rows = (*connection)->query_text_rows(
+            "SELECT sequence FROM projection_checkpoint WHERE project_id=?;", values);
+        if (!rows) {
+            span.fail(rows.error(), "read_checkpoint");
+            return std::unexpected(rows.error());
+        }
+        std::uint64_t checkpoint{};
+        if (!rows->empty()) {
+            const auto& text = rows->front().front();
+            const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), checkpoint);
+            if (error != std::errc{} || end != text.data() + text.size()) {
+                const auto diagnostic = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                          "SQLite reference snapshot has an invalid checkpoint");
+                span.fail(diagnostic, "decode_checkpoint");
+                return std::unexpected(diagnostic);
+            }
+        }
+        if (checkpoint != revision.value) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::projection_failure,
+                "SQLite reference projection and software-model snapshot have different revisions",
+                "Retry the query after the active project commit has finished.");
+            span.attribute("recode.storage.sqlite.reference_snapshot_checkpoint",
+                           static_cast<std::int64_t>(checkpoint));
+            span.fail(error, "revision_mismatch");
+            return std::unexpected(error);
+        }
+        span.result("pinned");
+        return std::make_shared<SqliteReferenceQuery>(std::move(*connection));
+    }
+
 private:
     /// Writes one event's projection rows while the caller owns the enclosing SQLite transaction.
     /// @param event Committed event envelope whose history, entity state, and checkpoint rows are written.
@@ -394,6 +459,10 @@ private:
                 "flow_target=excluded.flow_target,pcode_count=excluded.pcode_count,source_service=excluded.source_"
                 "service;",
                 values);
+            if (entity_result)
+                entity_result = persist_listing_flow_reference(*connection_, field("space"), *address,
+                                                               field("flow_kind"), field("flow_target"),
+                                                               event.source_service, event.global_sequence);
         } else if (event.event_type == "FunctionStateChanged") {
             auto entry = number("entry");
             auto end = number("end");

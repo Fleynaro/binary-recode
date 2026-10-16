@@ -936,12 +936,15 @@ identify_imported_indirect_call(const core::DecodedInstruction& instruction,
 /// @param function_no_return Whether the owning function has an authoritative no-return fact.
 /// @param terminal_instruction Optional final instruction address in the owning function body.
 /// @return True for an exact `call_return` reference or a terminal import call in a no-return function.
+/// @throws std::runtime_error If the SQLite-backed reference query fails, allowing request setup to report failure.
 [[nodiscard]] bool imported_call_is_non_returning(const core::contracts::IProjectQuery& query,
                                                   std::uint64_t call_address, std::uint64_t imported_slot,
                                                   const core::AddressSpaceId& code_space, bool function_no_return,
                                                   std::optional<std::uint64_t> terminal_instruction) {
-    const auto references = query.references_from(core::Address{code_space, call_address});
-    return imported_call_is_non_returning(references, call_address, imported_slot, code_space, function_no_return,
+    const auto references = query.references_from_checked(core::Address{code_space, call_address});
+    if (!references)
+        throw std::runtime_error("Unable to query imported call references: " + references.error().message);
+    return imported_call_is_non_returning(*references, call_address, imported_slot, code_space, function_no_return,
                                           terminal_instruction);
 }
 

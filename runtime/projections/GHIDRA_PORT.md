@@ -32,22 +32,22 @@ projection instead of adding a mutable manager beside that projection.
 - [`../../core/domain/reference.cppm`](../../core/domain/reference.cppm) contains `Reference`, `ReferenceKind`, origin,
   location subtype, access direction, bounded page results, and shared kind classification helpers. Existing enum values
   remain in their original order; newly mapped kinds are appended so SQLite's numeric `kind` values remain stable.
-- [`reference_index.cppm`](reference_index.cppm) owns current rows by stable insertion ordinal and indexes source address,
-  target address, entity ID, and analyzer provenance. Address reads are proportional to the matching bucket and preserve
-  deterministic replay order.
+- [`../storage/sqlite_reference_query.cppm`](../storage/sqlite_reference_query.cppm) reads rows from one SQLite table
+  through composite source and target address indexes. It returns bounded pages and batch target pages without keeping
+  reference payloads or address buckets in process memory.
 - [`software_model_projection.cppm`](software_model_projection.cppm) applies listing-derived direct control-flow rows
-  and complete analyzer-set replacements as reducer changes. Ordinary sequential fallthrough is retained as an
-  instruction flow fact but is not materialized as a reference row. Rebuild clears and reconstructs every reference
-  index from durable event history.
-- [`software_model/query.cppm`](software_model/query.cppm) and
-  [`../../core/contracts/project_query.cppm`](../../core/contracts/project_query.cppm) expose copied source/target
-  lookups, counts, and bounded pages while the projection's read lock is held.
+  to the SQLite projection transaction and advances only non-reference in-memory state. Ordinary sequential
+  fallthrough is not materialized unless a user-defined reference explicitly overrides it. Replay reconstructs all
+  current rows in SQLite from durable events.
+- [`software_model/query.cppm`](software_model/query.cppm) owns non-reference copies, while
+  [`../../core/contracts/project_query.cppm`](../../core/contracts/project_query.cppm) exposes checked source/target
+  reads, counts, bounded pages, and one-query target batches.
 - [`../../core/events/reference_events_impl.cpp`](../../core/events/reference_events_impl.cpp) writes analyzer reference
   set schema 2 with typed origin/location/offset/shift metadata and reads schema 1 with its original row IDs for replay
   compatibility.
-- [`../storage/reference_projection.cppm`](../storage/reference_projection.cppm) materializes analyzer-owned rows in
-  SQLite and creates source and target address indexes. This table is a rebuildable persistence view, not the canonical
-  query index; listing-derived flow rows live only in the software-model projection.
+- [`../storage/reference_projection.cppm`](../storage/reference_projection.cppm) materializes analyzer-owned and
+  listing-derived call/jump rows in one SQLite table. The append-only event stream remains authoritative, and indexed
+  address keys support both directions without a parallel RAM index.
 - [`../rpc/service/listing.cppm`](../rpc/service/listing.cppm) reads incoming references for instruction, data, and
   function-header XREFs, and obtains call/jump edges through indexed source and target pages. Listing ranges include at
   most eight XREF preview rows per entry; `listing/xrefs` pages the complete incoming set in batches of at most 64.
@@ -83,9 +83,9 @@ projection instead of adding a mutable manager beside that projection.
 
 - ReCode mutations are committed as project events and reduced into a revisioned projection. There is no independent
   mutable per-program manager; this protects replay, transactional publication, and analyzer read-set currentness.
-- The SQLite `references_projection` table currently persists analyzer complete-set events only. Listing-derived flow
-  references are rebuilt from `ListingStateChanged` events into the in-memory software-model index, avoiding a second
-  independently authoritative flow table.
+- The SQLite `references_projection` table stores analyzer complete-set events and direct flow references derived from
+  `ListingStateChanged` events. Both are rebuildable projections of authoritative events, so no second reference store
+  or in-memory index needs to be reconciled.
 - ReCode uses one `Reference` value instead of Ghidra's specialized Java implementations and address object hierarchy.
   Stack, shifted, offset, register, and external locations are represented by typed location fields and optional address
   or entity targets. ReCode does not yet create a separate register-location index.
@@ -102,16 +102,17 @@ projection instead of adding a mutable manager beside that projection.
 
 ## Preserved Invariants, Limits, and Risks
 
-- Event payloads remain authoritative. SQLite rows and in-memory reference indexes are derived views and can be
-  rebuilt from committed history.
+- Event payloads remain authoritative. SQLite reference rows are a derived view and can be rebuilt from committed
+  history; query snapshots hold a read transaction only for the snapshot lifetime.
 - Stable row identity includes reference semantics. Schema-1 IDs are decoded with the legacy identity recipe; new
   schema-2 identities include origin and location metadata so semantically distinct references cannot collide.
-- Address query pages preserve projection application order. Source and destination indexes are updated together on
-  insertion, ID replacement, analyzer-scope deletion, listing-source replacement, rollback, and replay.
+- Address query pages preserve event sequence and payload order. SQLite source and destination indexes are updated in
+  the same event transaction on analyzer-scope replacement, listing-source replacement, rollback, and replay.
 - Listing RPC output remains bounded: eight XREF previews per range entry, 64 rows per `listing/xrefs` page, 512 flow
   edges, and an 8,192-row reference scan budget per edge request. `xrefCount` exposes omitted inbound rows so the compact
   popup can fetch the rest on demand.
-- The current reverse index is keyed by `Address`, matching Ghidra's address-based destination queries. Target-entity-only
+- The SQLite reverse index is keyed by named address and exact decimal offset, matching Ghidra's address-based
+  destination queries. Target-entity-only
   links and external relationships without a concrete ReCode address need a follow-up entity index and DTO contract.
 - `origin` defaults to analysis for existing analyzer events. User/import/AI precedence semantics and mutation conflict
   resolution remain unspecified until those producer paths exist.

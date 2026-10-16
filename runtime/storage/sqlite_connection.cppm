@@ -340,6 +340,28 @@ public:
         return connection;
     }
 
+    /// Opens an existing database without write access so a pinned query cannot mutate project state.
+    /// @param path Filesystem path of the selected artifact or resource.
+    /// @return Owned read-only SQLite connection, or an actionable open diagnostic.
+    static core::Result<std::shared_ptr<SqliteConnection>> open_readonly(const std::filesystem::path& path) {
+        sqlite3* handle{};
+        const auto result = sqlite3_open_v2(path.string().c_str(), &handle,
+                                            SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nullptr);
+        if (result != SQLITE_OK) {
+            const std::string message = handle ? sqlite3_errmsg(handle) : "SQLite could not allocate a connection";
+            if (handle)
+                sqlite3_close(handle);
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure, message,
+                                                     "Check that the project projection exists and is readable."));
+        }
+        auto connection = std::shared_ptr<SqliteConnection>(new SqliteConnection(handle));
+        // A pinned reference reader serves bounded pages from the disk-backed projection; cap its private cache so
+        // concurrent snapshots cannot each retain SQLite's multi-megabyte default page budget.
+        if (const auto cache_limit = connection->execute("PRAGMA cache_size=-512;"); !cache_limit)
+            return std::unexpected(cache_limit.error());
+        return connection;
+    }
+
     /// Closes the owned SQLite connection, deferring finalization when active statements still borrow it.
     ~SqliteConnection() {
         if (handle_ == nullptr)

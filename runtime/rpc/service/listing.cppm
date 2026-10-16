@@ -56,10 +56,18 @@ struct ListingRpcContext final {
     std::function<JsonValue(const core::FunctionSnapshot&)> listing_function;
     /// Callback that builds the listing JSON value for an instruction.
     std::function<JsonValue(const core::Instruction&, const core::FunctionSnapshot*)> instruction_value;
-    /// Callback that copies a bounded page from the project's source-to-target reference index.
-    std::function<core::ReferencePage(core::Address, std::size_t, std::size_t)> reference_page_from;
-    /// Callback that copies a bounded page from the project's target-to-source reference index.
-    std::function<core::ReferencePage(core::Address, std::size_t, std::size_t)> reference_page_to;
+    /// Callback that copies a bounded source-indexed page from the SQLite reference projection.
+    std::function<core::Result<core::ReferencePage>(core::Address, std::size_t, std::size_t)> reference_page_from;
+    /// Callback that copies a bounded destination-indexed page from the SQLite reference projection.
+    std::function<core::Result<core::ReferencePage>(core::Address, std::size_t, std::size_t)> reference_page_to;
+    /// Callback that reads one destination-indexed XREF page per address with a single SQLite query.
+    std::function<core::Result<std::vector<core::ReferencePage>>(std::span<const core::Address>, std::size_t,
+                                                                 std::size_t)>
+        reference_pages_to;
+    /// Callback that reads one source-indexed reference page per address with a single SQLite query.
+    std::function<core::Result<std::vector<core::ReferencePage>>(std::span<const core::Address>, std::size_t,
+                                                                 std::size_t)>
+        reference_pages_from;
     /// Callback that synchronizes a static address with the debugger listing.
     std::function<void(std::string_view, bool, std::optional<std::string_view>, bool)> synchronize_listing_address;
 
@@ -82,8 +90,10 @@ struct ListingRpcContext final {
     /// @param address_formatter Callback that formats an address for the RPC response.
     /// @param function_formatter Callback that converts a function snapshot to its RPC DTO.
     /// @param instruction_formatter Callback that converts an instruction to its RPC DTO.
-    /// @param source_reference_page Callback that reads a bounded source-indexed reference page.
-    /// @param target_reference_page Callback that reads a bounded destination-indexed reference page.
+    /// @param source_reference_page Callback that reads a bounded source-indexed SQLite page.
+    /// @param target_reference_page Callback that reads a bounded destination-indexed SQLite page.
+    /// @param target_reference_pages Callback that reads destination pages for a complete address batch.
+    /// @param source_reference_pages Callback that reads source pages for a complete address batch.
     /// @param breakpoint_synchronizer Callback that keeps backend breakpoints synchronized with the listing.
     ListingRpcContext(
         const std::vector<core::FunctionSnapshot>& active_functions,
@@ -98,8 +108,14 @@ struct ListingRpcContext final {
         std::function<std::string(const core::Address&)> address_formatter,
         std::function<JsonValue(const core::FunctionSnapshot&)> function_formatter,
         std::function<JsonValue(const core::Instruction&, const core::FunctionSnapshot*)> instruction_formatter,
-        std::function<core::ReferencePage(core::Address, std::size_t, std::size_t)> source_reference_page,
-        std::function<core::ReferencePage(core::Address, std::size_t, std::size_t)> target_reference_page,
+        std::function<core::Result<core::ReferencePage>(core::Address, std::size_t, std::size_t)> source_reference_page,
+        std::function<core::Result<core::ReferencePage>(core::Address, std::size_t, std::size_t)> target_reference_page,
+        std::function<core::Result<std::vector<core::ReferencePage>>(std::span<const core::Address>, std::size_t,
+                                                                     std::size_t)>
+            target_reference_pages,
+        std::function<core::Result<std::vector<core::ReferencePage>>(std::span<const core::Address>, std::size_t,
+                                                                     std::size_t)>
+            source_reference_pages,
         std::function<void(std::string_view, bool, std::optional<std::string_view>, bool)> breakpoint_synchronizer)
         : functions(active_functions), instructions(active_instructions), symbols(active_symbols),
           listing_rows(active_rows), instruction_positions(active_instruction_positions),
@@ -110,6 +126,8 @@ struct ListingRpcContext final {
           parse_address(std::move(address_parser)), address_string(std::move(address_formatter)),
           listing_function(std::move(function_formatter)), instruction_value(std::move(instruction_formatter)),
           reference_page_from(std::move(source_reference_page)), reference_page_to(std::move(target_reference_page)),
+          reference_pages_to(std::move(target_reference_pages)),
+          reference_pages_from(std::move(source_reference_pages)),
           synchronize_listing_address(std::move(breakpoint_synchronizer)) {}
 };
 
@@ -293,34 +311,55 @@ public:
         return JsonValue{std::move(fields)};
     }
 
-    /// Builds a bounded incoming XREF list from the canonical destination index.
+    /// Builds a bounded incoming XREF list from a preloaded range page or one indexed SQLite lookup.
     /// @param target Exact address rendered by the current Listing row.
     /// @param target_id Stable identity of the destination Listing entry.
+    /// @param prefetched Address-to-page map prepared once for the complete Listing range, if available.
     /// @return At most eight typed XREF DTOs and the total matching reference count.
-    /// @throws RpcError If an indexed target-address row violates the required destination invariant.
+    /// @throws RpcError If the reference query fails or an indexed row violates the destination invariant.
     [[nodiscard]] std::pair<JsonValue::Array, std::size_t> incoming_xrefs(const core::Address& target,
-                                                                          std::string_view target_id) const {
+                                                                          std::string_view target_id,
+                                                                          const std::map<core::Address,
+                                                                                         core::ReferencePage>* prefetched =
+                                                                              nullptr) const {
         constexpr std::size_t visible_reference_limit{8U};
-        const auto page = context_.reference_page_to(target, 0U, visible_reference_limit);
+        std::optional<core::ReferencePage> queried_page;
+        const core::ReferencePage* page{};
+        if (prefetched != nullptr) {
+            const auto found = prefetched->find(target);
+            if (found != prefetched->end())
+                page = &found->second;
+        }
+        if (page == nullptr) {
+            auto result = context_.reference_page_to(target, 0U, visible_reference_limit);
+            if (!result)
+                throw RpcError{-32001, "Unable to read Listing XREFs: " + result.error().message};
+            queried_page = std::move(*result);
+            page = &*queried_page;
+        }
         JsonValue::Array xrefs;
-        xrefs.reserve(page.references.size());
-        for (const auto& reference : page.references)
+        xrefs.reserve(page->references.size());
+        for (const auto& reference : page->references)
             xrefs.push_back(xref_value(reference, target_id));
-        return {std::move(xrefs), page.total_count};
+        return {std::move(xrefs), page->total_count};
     }
 
     /// Converts one indexed listing row into the complete frontend entry DTO.
     /// @param row Database row or projected listing row to decode.
     /// @param position Replay or source position at which the operation begins.
+    /// @param prefetched Address-to-reference pages prepared once for the complete Listing range, when available.
     /// @return Complete JSON DTO with bounded destination-side references for navigable rows.
     /// @throws RpcError If an indexed row points outside its captured listing snapshots.
-    [[nodiscard]] JsonValue listing_row_value(const ListingRow& row, std::size_t position) const {
+    [[nodiscard]] JsonValue listing_row_value(const ListingRow& row, std::size_t position,
+                                             const std::map<core::Address, core::ReferencePage>* prefetched =
+                                                 nullptr) const {
         if (row.function_header) {
             if (row.function_index >= context_.functions.size())
                 throw RpcError{-32001, "Listing function header is out of range"};
             const auto& function = context_.functions[row.function_index];
             auto function_value = context_.listing_function(function).object();
-            auto [xrefs, xref_count] = incoming_xrefs(function.key.entry, "header." + function.key.entity.value());
+            auto [xrefs, xref_count] =
+                incoming_xrefs(function.key.entry, "header." + function.key.entity.value(), prefetched);
             function_value["xrefs"] = std::move(xrefs);
             function_value["xrefCount"] = static_cast<std::int64_t>(xref_count);
             return object({{"id", "header." + function.key.entity.value()},
@@ -339,7 +378,7 @@ public:
                 throw RpcError{-32001, "Listing data row is out of range"};
             const auto& symbol = context_.symbols[row.symbol_index];
             const auto entry_id = "data." + symbol.id.value();
-            auto [xrefs, xref_count] = incoming_xrefs(*symbol.address, entry_id);
+            auto [xrefs, xref_count] = incoming_xrefs(*symbol.address, entry_id, prefetched);
             return object({{"id", "data." + symbol.id.value()},
                            {"position", static_cast<std::int64_t>(position)},
                            {"address", context_.address_string(*symbol.address)},
@@ -372,7 +411,7 @@ public:
         result.emplace("byteLength", static_cast<std::int64_t>(instruction.length));
         result.emplace("region", "CODE");
         const auto entry_id = "entry." + context_.address_string(instruction.key.address);
-        auto [xrefs, xref_count] = incoming_xrefs(instruction.key.address, entry_id);
+        auto [xrefs, xref_count] = incoming_xrefs(instruction.key.address, entry_id, prefetched);
         result.emplace("xrefs", std::move(xrefs));
         result.emplace("xrefCount", static_cast<std::int64_t>(xref_count));
         result.emplace("xrefsTruncated", xref_count > 8U);
@@ -433,9 +472,31 @@ public:
         span.attribute("recode.listing.total_row_count", static_cast<std::int64_t>(context_.listing_rows.size()));
         span.attribute("recode.listing.returned_row_count", static_cast<std::int64_t>(end - begin));
         span.attribute("recode.listing.page_limit_applied", count->integer() > 512);
+        std::set<core::Address> unique_targets;
+        for (std::size_t position = begin; position < end; ++position) {
+            const auto& row = context_.listing_rows[position];
+            if (row.function_header && row.function_index < context_.functions.size()) {
+                unique_targets.insert(context_.functions[row.function_index].key.entry);
+            } else if (row.data_row && row.symbol_index < context_.symbols.size() &&
+                       context_.symbols[row.symbol_index].address) {
+                unique_targets.insert(*context_.symbols[row.symbol_index].address);
+            } else if (!row.function_header && !row.data_row && row.instruction_index < context_.instructions.size()) {
+                unique_targets.insert(context_.instructions[row.instruction_index].key.address);
+            }
+        }
+        const std::vector<core::Address> target_addresses(unique_targets.begin(), unique_targets.end());
+        auto reference_pages = context_.reference_pages_to(target_addresses, 0U, 8U);
+        if (!reference_pages)
+            throw RpcError{-32001, "Unable to batch-read Listing XREFs: " + reference_pages.error().message};
+        if (reference_pages->size() != target_addresses.size())
+            throw RpcError{-32001, "SQLite reference batch returned an inconsistent number of address pages"};
+        std::map<core::Address, core::ReferencePage> prefetched;
+        for (std::size_t index = 0U; index < target_addresses.size(); ++index)
+            prefetched.emplace(target_addresses[index], std::move((*reference_pages)[index]));
+        span.attribute("recode.listing.xref.batch_address_count", static_cast<std::int64_t>(target_addresses.size()));
         JsonValue::Array entries;
         for (std::size_t position = begin; position < end; ++position) {
-            entries.push_back(listing_row_value(context_.listing_rows[position], position));
+            entries.push_back(listing_row_value(context_.listing_rows[position], position, &prefetched));
         }
         span.result(end < context_.listing_rows.size() ? "page_returned_more_rows" : "page_reached_end");
         return object({{"imageId", context_.image_id},
@@ -467,7 +528,10 @@ public:
         const auto target_position = listing_position(target);
         const auto target_id = target_position ? listing_entry_id(context_.listing_rows[*target_position])
                                                : "entry." + context_.address_string(target);
-        const auto page = context_.reference_page_to(target, offset, limit);
+        const auto page_result = context_.reference_page_to(target, offset, limit);
+        if (!page_result)
+            throw RpcError{-32001, "Unable to read Listing XREF page: " + page_result.error().message};
+        const auto& page = *page_result;
         JsonValue::Array references;
         references.reserve(page.references.size());
         for (const auto& reference : page.references)
@@ -602,33 +666,43 @@ public:
         constexpr std::size_t reference_scan_budget{8192U};
         constexpr std::size_t candidate_limit{513U};
         std::size_t scanned_reference_count{};
-        // Page address buckets so high fan-out code cannot expand an edge request without the explicit scan budget.
-        const auto collect_indexed = [&](const auto& addresses, const auto& query_page) {
-            for (const auto& address : addresses) {
-                std::size_t offset{};
-                const auto first = query_page(address, offset, page_size);
-                const auto total = first.total_count;
-                auto page = first;
-                while (true) {
-                    if (page.references.empty())
-                        break;
+        // Page every visible address bucket together so moving reference reads to SQLite does not recreate the old
+        // per-row query pattern for flow edges.
+        const auto collect_indexed = [&](const auto& addresses, const auto& query_batch) {
+            std::vector<core::Address> active_addresses(addresses.begin(), addresses.end());
+            std::size_t offset{};
+            while (!active_addresses.empty() && scanned_reference_count < reference_scan_budget &&
+                   edges.size() < candidate_limit) {
+                const auto page_limit =
+                    std::min(page_size, reference_scan_budget - scanned_reference_count);
+                auto result = query_batch(active_addresses, offset, page_limit);
+                if (!result)
+                    throw RpcError{-32001, "Unable to batch-read Listing flow references: " + result.error().message};
+                if (result->size() != active_addresses.size())
+                    throw RpcError{-32001, "SQLite flow-reference batch returned an inconsistent address count"};
+                std::vector<core::Address> next_addresses;
+                for (std::size_t index = 0U; index < active_addresses.size(); ++index) {
+                    const auto& page = (*result)[index];
+                    if (page.offset != offset || (page.total_count > offset && page.references.empty()))
+                        throw RpcError{-32001, "SQLite flow-reference batch returned an incomplete page"};
                     for (const auto& reference : page.references) {
                         if (scanned_reference_count >= reference_scan_budget || edges.size() >= candidate_limit)
                             return;
                         ++scanned_reference_count;
                         append_edge(reference);
                     }
-                    offset += page.references.size();
-                    if (offset >= total || scanned_reference_count >= reference_scan_budget ||
-                        edges.size() >= candidate_limit)
-                        break;
-                    page = query_page(address, offset, std::min(page_size, reference_scan_budget - scanned_reference_count));
+                    if (page.total_count - std::min(page.total_count, offset) > page.references.size())
+                        next_addresses.push_back(active_addresses[index]);
                 }
+                if (next_addresses.empty())
+                    break;
+                offset += page_limit;
+                active_addresses = std::move(next_addresses);
             }
         };
-        collect_indexed(source_addresses, context_.reference_page_from);
+        collect_indexed(source_addresses, context_.reference_pages_from);
         if (scanned_reference_count < reference_scan_budget && edges.size() < candidate_limit)
-            collect_indexed(target_addresses, context_.reference_page_to);
+            collect_indexed(target_addresses, context_.reference_pages_to);
         span.attribute("recode.listing.edge.reference_scan_count", static_cast<std::int64_t>(scanned_reference_count));
         const auto candidate_edge_count = edges.size();
         if (edges.size() > 512U)
