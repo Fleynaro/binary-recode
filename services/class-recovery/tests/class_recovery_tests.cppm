@@ -254,6 +254,10 @@ export struct SemanticReportFunction final {
     std::shared_ptr<const GlobalDfgLocalGraph> graph;
     /// Fixture explanation shown in a fenced block and never parsed by the analyzer.
     std::string source_oracle;
+    /// Exact static image regions installed while constructing this report fixture.
+    std::vector<GlobalDfgMachineDataRegion> machine_data_regions;
+    /// Relocation formulas installed alongside the image regions, when present.
+    std::vector<GlobalDfgMachineDataRelocation> machine_data_relocations;
 };
 
 /// Formats one model occurrence with both its report-local handle and its stable local graph node identity.
@@ -430,6 +434,60 @@ export [[nodiscard]] std::string render_semantic_model_report(
               "records supply machine evidence. Stable node IDs are function-content-qualified in the model even "
               "though the report shortens them for readability.\n\n";
 
+    const bool has_machine_image_fixture = std::ranges::any_of(functions, [](const auto& function) {
+        return !function.machine_data_regions.empty() || !function.machine_data_relocations.empty();
+    });
+    if (has_machine_image_fixture) {
+        output << "## Machine-image fixture inputs\n\n"
+                  "These bytes and relocation formulas were installed in the shared Global DFG image snapshot. "
+                  "They are machine evidence used by checked LOAD evaluation; the source sketch does not provide "
+                  "their values.\n\n| Fixture owner | Start | Size | Bytes | Permissions | Byte order |\n"
+                  "|---|---|---:|---|---|---|\n";
+        for (const auto& function : functions) {
+            for (const auto& region : function.machine_data_regions) {
+                std::string bytes;
+                bytes.reserve(region.bytes.size() * 2U);
+                for (const auto byte : region.bytes)
+                    bytes += std::format("{:02x}", byte);
+                const auto byte_order = !region.memory_big_endian ? "unspecified"
+                    : (*region.memory_big_endian ? "big-endian" : "little-endian");
+                output << "| " << function.input.function.name << " | `"
+                       << recode::core::format_address(region.start) << "` | " << region.bytes.size() << " | `"
+                       << bytes << "` | " << (region.read_only ? "read-only" : "writable") << ", "
+                       << (region.executable ? "executable" : "non-executable") << " | " << byte_order << " |\n";
+            }
+        }
+        bool has_relocations = std::ranges::any_of(functions, [](const auto& function) {
+            return !function.machine_data_relocations.empty();
+        });
+        if (has_relocations) {
+            output << "\n| Fixture owner | Relocation place | Width | Formula | Target | Addend |\n"
+                      "|---|---|---:|---|---|---:|\n";
+            for (const auto& function : functions) {
+                for (const auto& relocation : function.machine_data_relocations) {
+                    std::string_view formula{"invalid"};
+                    switch (relocation.kind) {
+                        case GlobalDfgRelocationKind::absolute: formula = "absolute"; break;
+                        case GlobalDfgRelocationKind::relative_to_place:
+                            formula = "relative-to-place";
+                            break;
+                        case GlobalDfgRelocationKind::image_relative: formula = "image-relative"; break;
+                        case GlobalDfgRelocationKind::unknown: formula = "unknown"; break;
+                    }
+                    output << "| " << function.input.function.name << " | `"
+                           << recode::core::format_address(relocation.place) << "` | "
+                           << static_cast<unsigned>(relocation.width_bytes) << " bytes | " << formula << " | ";
+                    if (relocation.target)
+                        output << "`" << recode::core::format_address(*relocation.target) << "`";
+                    else
+                        output << "unresolved";
+                    output << " | " << relocation.addend << " |\n";
+                }
+            }
+        }
+        output << "\n";
+    }
+
     if (!model.machine_data_reads.empty() || !model.indirect_call_targets.empty()) {
         const auto resolution_name = [](SemanticMachineDataReadResolution resolution) {
             switch (resolution) {
@@ -441,14 +499,21 @@ export [[nodiscard]] std::string render_semantic_model_report(
             }
             return "unknown";
         };
-        output << "## Indirect-call target discovery and value route\n\n"
-                  "This section records bounded local reaching-store and image evidence used to evaluate indirect "
-                  "call targets. Read-only "
-                  "permissions and relocation formulas are evidence about the captured image, not proof that the "
-                  "runtime memory can never change. Every candidate keeps a residual unknown alternative unless "
-                  "the analyzer can prove a closed target set.\n\n"
-                  "| CALLIND | Candidate function bodies | Candidate entries | Local flow edges | Residual unknown | Expression complete |\n"
-                  "|---|---|---|---:|---|---|\n";
+        if (model.indirect_call_targets.empty()) {
+            // Address and data evaluation also reads image bytes; do not label those routes as CALLIND analysis.
+            output << "## Static image reads for address and value resolution\n\n"
+                      "These rows show exact machine-image bytes consumed by bounded address/value evaluation. "
+                      "Read-only permissions and relocation formulas describe the captured image and do not prove "
+                      "runtime immutability.\n\n";
+        } else {
+            output << "## Indirect-call target discovery and value route\n\n"
+                      "This section records bounded local reaching-store and image evidence used to evaluate indirect "
+                      "call targets. Read-only permissions and relocation formulas are evidence about the captured "
+                      "image, not proof that the runtime memory can never change. Every candidate keeps a residual "
+                      "unknown alternative unless the analyzer can prove a closed target set.\n\n"
+                      "| CALLIND | Candidate function bodies | Candidate entries | Local flow edges | Residual unknown | "
+                      "Expression complete |\n|---|---|---|---:|---|---|\n";
+        }
         for (const auto& target : model.indirect_call_targets) {
             if (target.call_occurrence >= model.occurrences.size())
                 continue;
@@ -487,8 +552,11 @@ export [[nodiscard]] std::string render_semantic_model_report(
                    << (target.residual_unknown ? "yes" : "no") << " | "
                    << (target.expression_resolution_complete ? "yes" : "no") << " |\n";
         }
-        output << "\n| Read | CALLIND expression | Address | Width | Mapped | Permissions | Relocation | Resolution |\n"
-                  "|---|---|---|---:|---:|---|---|---|\n";
+        output << (model.indirect_call_targets.empty()
+                       ? "\n| Read | Value expression | Address | Width | Mapped | Permissions | Relocation | Resolution |\n"
+                         "|---|---|---|---:|---:|---|---|---|\n"
+                       : "\n| Read | CALLIND expression | Address | Width | Mapped | Permissions | Relocation | Resolution |\n"
+                         "|---|---|---|---:|---:|---|---|---|\n");
         for (const auto& read : model.machine_data_reads) {
             if (read.load_occurrence >= model.occurrences.size())
                 continue;
@@ -509,7 +577,7 @@ export [[nodiscard]] std::string render_semantic_model_report(
                 has_call = true;
             }
             if (!has_call)
-                output << "-";
+                output << (model.indirect_call_targets.empty() ? "bounded local expression" : "-");
             output << " | `" << recode::core::format_address(read.address) << "` | " << read.width_bytes
                    << " bytes | " << read.mapped_byte_count << " / " << read.width_bytes << " bytes | "
                    << (read.read_only ? "read-only" : "not read-only") << ", "
@@ -526,7 +594,8 @@ export [[nodiscard]] std::string render_semantic_model_report(
             }
             output << " | " << resolution_name(read.resolution) << " |\n";
         }
-        output << "\n```mermaid\nflowchart LR\n";
+        if (!model.indirect_call_targets.empty())
+            output << "\n```mermaid\nflowchart LR\n";
         for (std::size_t call_index = 0; call_index < model.indirect_call_targets.size(); ++call_index) {
             const auto& target = model.indirect_call_targets[call_index];
             const auto call_id = "STATIC_CALL_" + std::to_string(call_index);
@@ -618,7 +687,8 @@ export [[nodiscard]] std::string render_semantic_model_report(
                        << " -.-> " << unknown_id << "\n";
             }
         }
-        output << "```\n\n";
+        if (!model.indirect_call_targets.empty())
+            output << "```\n\n";
     }
 
     for (std::size_t function_index = 0; function_index < functions.size(); ++function_index) {
@@ -1289,7 +1359,8 @@ export void verify_semantic_reports(
     analysis_target_overlay->source_target_snapshot_version = model.target_snapshot_version;
     analysis_target_overlay->epoch = 1U;
     for (const auto& function : functions) {
-        dfg_functions.push_back({function.input, function.graph, known_register_names, function.source_oracle});
+        dfg_functions.push_back({function.input, function.graph, known_register_names, function.source_oracle,
+                                 function.machine_data_regions, function.machine_data_relocations});
     }
     // Reconstruct the report's immutable session view from the persisted target facts so its call graph and
     // traversal diagrams explain the same candidate edges that the semantic model records.

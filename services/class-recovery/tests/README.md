@@ -46,7 +46,12 @@ documentation-only oracles and are never passed to the analyzer.
 - [class_recovery_dispatch_integration_tests.cppm](class_recovery_dispatch_integration_tests.cppm) verifies a
   covariant pointer return through a secondary-base thunk. The non-null path receives the `+0x10` view adjustment,
   the null path reaches the merge unchanged, and the caller's `+0x08` field read is traced from the thunk result.
-  Both the semantic-model and raw Global DFG report snapshots retain this route.
+  It also installs two independent vbptr relocations and signed i32 vbtable entries whose `+0x38` and `-0x18`
+  adjustments resolve to one virtual-base address, then changes only one table entry to prove the new model splits the
+  views while the prior immutable model stays intact. A missing external table entry retains the exact local field
+  `+0x08` while leaving its pointer origin and relation to the complete object unresolved. These cases assert image
+  read provenance, field ownership, same-object and subobject relations, frontiers, and build telemetry; each emits a
+  semantic-model report and a paired raw Global DFG report with backward and forward traversals.
 - [class_recovery_stress_tests.cppm](class_recovery_stress_tests.cppm) verifies that edge-specific PHI alternatives
   retain two distinct object sources and two distinct contexts when both alternatives reach the same field offset.
   It rejects unsupported same-object and same-type conclusions, checks a loop-carried object pointer with a bounded

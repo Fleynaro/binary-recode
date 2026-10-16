@@ -29,6 +29,10 @@ struct GlobalDfgReportFunction final {
     std::map<std::string, std::string> register_names;
     /// Explanatory C-like source hard-coded by the integration fixture; it is never parsed into the graph.
     std::string c_source;
+    /// Exact image bytes installed for the report's static machine-data queries.
+    std::vector<recode::core::contracts::GlobalDfgMachineDataRegion> machine_data_regions;
+    /// Loader formulas that replace placeholder bytes at relocated image sites.
+    std::vector<recode::core::contracts::GlobalDfgMachineDataRelocation> machine_data_relocations;
 };
 
 /// Couples a named integration query to the typed context-search envelope that the service actually returned.
@@ -820,6 +824,54 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
                    << " | "
                    << markdown_cell(inputs) << " |\n";
         }
+    }
+    if (!record.machine_data_regions.empty() || !record.machine_data_relocations.empty()) {
+        output << "\n### Installed machine-image inputs\n\n"
+                  "These exact bytes and relocation formulas were installed in the shared Global DFG image "
+                  "snapshot. They are machine evidence consumed by bounded LOAD evaluation; the source sketch "
+                  "does not supply their values.\n\n"
+                  "| Start | Size | Bytes | Permissions | Byte order |\n"
+                  "|---|---:|---|---|---|\n";
+        for (const auto& region : record.machine_data_regions) {
+            std::string bytes;
+            bytes.reserve(region.bytes.size() * 2U);
+            for (const auto byte : region.bytes)
+                bytes += std::format("{:02x}", byte);
+            const auto byte_order = !region.memory_big_endian ? "unspecified"
+                : (*region.memory_big_endian ? "big-endian" : "little-endian");
+            output << "| `" << address_text(region.start) << "` | " << region.bytes.size() << " | `"
+                   << bytes << "` | " << (region.read_only ? "read-only" : "writable") << ", "
+                   << (region.executable ? "executable" : "non-executable") << " | " << byte_order << " |\n";
+        }
+        if (!record.machine_data_relocations.empty()) {
+            output << "\n| Relocation place | Width | Formula | Target | Addend |\n"
+                      "|---|---:|---|---|---:|\n";
+            for (const auto& relocation : record.machine_data_relocations) {
+                std::string_view formula{"invalid"};
+                switch (relocation.kind) {
+                    case recode::core::contracts::GlobalDfgRelocationKind::absolute:
+                        formula = "absolute";
+                        break;
+                    case recode::core::contracts::GlobalDfgRelocationKind::relative_to_place:
+                        formula = "relative-to-place";
+                        break;
+                    case recode::core::contracts::GlobalDfgRelocationKind::image_relative:
+                        formula = "image-relative";
+                        break;
+                    case recode::core::contracts::GlobalDfgRelocationKind::unknown:
+                        formula = "unknown";
+                        break;
+                }
+                output << "| `" << address_text(relocation.place) << "` | "
+                       << static_cast<unsigned>(relocation.width_bytes) << " bytes | " << formula << " | ";
+                if (relocation.target)
+                    output << "`" << address_text(*relocation.target) << "`";
+                else
+                    output << "unresolved";
+                output << " | " << relocation.addend << " |\n";
+            }
+        }
+        output << "\n";
     }
     output << "\n### CFG and exact incoming-edge slots\n\n";
     output << std::string(3, static_cast<char>(96)) << "mermaid\nflowchart TD\n";

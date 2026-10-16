@@ -1322,6 +1322,29 @@ struct StaticDispatchEvaluation final {
     return base - magnitude;
 }
 
+/// Computes an exact signed byte delta between two unsigned machine addresses without wrapping arithmetic.
+/// @param destination Address reached by a proven pointer expression.
+/// @param source Address of the candidate containing-object view.
+/// @return Signed destination-minus-source displacement when it fits in int64_t.
+/// @pre Both addresses belong to one already-validated address space.
+/// @post No modular wrap is interpreted as a small subobject displacement.
+[[nodiscard]] std::optional<std::int64_t> checked_address_delta(
+    std::uint64_t destination, std::uint64_t source) {
+    if (destination >= source) {
+        const auto distance = destination - source;
+        if (distance > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+            return std::nullopt;
+        return static_cast<std::int64_t>(distance);
+    }
+    const auto distance = source - destination;
+    const auto negative_limit = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) + 1U;
+    if (distance > negative_limit)
+        return std::nullopt;
+    if (distance == negative_limit)
+        return std::numeric_limits<std::int64_t>::min();
+    return -static_cast<std::int64_t>(distance);
+}
+
 /// Returns the exact low-bit mask for an SSA scalar storage width no larger than 64 bits.
 /// @param size_bytes Defining value width in bytes.
 /// @return Mask for the machine scalar, or no value when its width is unsupported.
@@ -3149,12 +3172,41 @@ public:
 
         std::map<std::pair<std::uint32_t, GlobalDfgId>, std::uint32_t> object_groups_by_root;
         std::map<std::pair<std::string, std::uint64_t>, std::uint32_t> absolute_storage_groups_by_root;
+        // Computed roots that resolve to one exact address are unified only inside the current function
+        // activation. This is sufficient to recognize two paths to one virtual base without making an address
+        // reused by another function or lifetime a program-wide object identity.
+        std::map<std::tuple<std::uint32_t, std::string, std::uint64_t>, std::uint32_t>
+            resolved_runtime_address_groups;
+        std::map<std::pair<std::uint32_t, std::uint32_t>, std::vector<std::uint32_t>>
+            resolved_runtime_address_supports_by_root;
         std::set<std::pair<std::uint32_t, std::uint32_t>> emitted_static_object_relations;
+        std::set<std::pair<std::uint32_t, std::uint32_t>> emitted_resolved_address_relations;
+        std::vector<SemanticRelationFact> pending_resolved_subobject_relations;
+        std::set<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t, std::int64_t>>
+            pending_resolved_subobject_keys;
+        std::uint64_t resolved_table_subobject_relation_count{};
+        std::map<std::tuple<std::uint32_t, Address, std::uint32_t>, std::uint32_t> read_fact_indexes;
         std::map<std::string, std::uint32_t, std::less<>> context_ids;
         std::map<ValueKey, std::uint32_t> field_for_memory_access;
         std::uint64_t address_adjustment_relation_count{};
         std::set<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::int64_t>>
             emitted_address_adjustments;
+        const auto retain_static_image_reads = [&](const FunctionWork& owner,
+                                                   const StaticDispatchEvaluation& evaluation) {
+            for (const auto& read : evaluation.reads) {
+                const auto load_occurrence = owner.operation_occurrences.find(read.operation);
+                if (load_occurrence == owner.operation_occurrences.end())
+                    continue;
+                const auto key = std::tuple{load_occurrence->second, read.address, read.width_bytes};
+                if (read_fact_indexes.contains(key))
+                    continue;
+                const auto index = static_cast<std::uint32_t>(model->machine_data_reads.size());
+                model->machine_data_reads.push_back(SemanticMachineDataReadFact{
+                    load_occurrence->second, read.address, read.width_bytes, read.mapped_byte_count,
+                    read.read_only, read.executable, read.relocation_kind, read.resolution});
+                read_fact_indexes.emplace(key, index);
+            }
+        };
         const auto intern_context = [&](std::string key, std::string predicate,
                                         std::optional<std::uint32_t> subject,
                                         SemanticEvidenceStrength strength, std::uint32_t function_index,
@@ -3378,6 +3430,32 @@ public:
                 values.emplace(value.id, &value);
             for (const auto& operation : graph.operations)
                 operations.emplace(operation.id, &operation);
+            // Mark values downstream of a memory LOAD once per function. Runtime-adjusted subobject pointers
+            // sometimes get their displacement from a read-only ABI table; limiting static evaluation to these
+            // address cones avoids repeatedly interpreting ordinary register and constant roots.
+            std::unordered_map<GlobalDfgId, std::vector<GlobalDfgId>> value_consumers;
+            std::deque<GlobalDfgId> load_dependent_pending;
+            std::set<GlobalDfgId> load_dependent_values;
+            for (const auto& operation : graph.operations) {
+                if (!operation.output)
+                    continue;
+                if (operation.low_pcode.opcode == PcodeOpcode::load &&
+                    load_dependent_values.insert(*operation.output).second)
+                    load_dependent_pending.push_back(*operation.output);
+                for (const auto input_id : operation.inputs)
+                    value_consumers[input_id].push_back(*operation.output);
+            }
+            while (!load_dependent_pending.empty()) {
+                const auto source = load_dependent_pending.front();
+                load_dependent_pending.pop_front();
+                if (const auto consumers = value_consumers.find(source); consumers != value_consumers.end()) {
+                    for (const auto destination : consumers->second) {
+                        if (load_dependent_values.insert(destination).second)
+                            load_dependent_pending.push_back(destination);
+                    }
+                }
+            }
+            std::unordered_map<GlobalDfgId, StaticDispatchEvaluation> runtime_address_evaluations;
             const auto entry_stack_pointer = graph.effect_profile && graph.effect_profile->stack_pointer
                 ? std::ranges::find_if(graph.values, [&](const GlobalDfgValue& value) {
                       return value.kind == GlobalDfgValueKind::local_entry &&
@@ -3402,6 +3480,35 @@ public:
                         address.root_value = base->id;
                         address.constant_offset = *access.normalized_offset;
                         address.complete = true;
+                    }
+                }
+                std::optional<Address> resolved_runtime_root_address;
+                const StaticDispatchEvaluation* runtime_address_evaluation{};
+                if (address.opaque_root && load_dependent_values.contains(address.root_value)) {
+                    auto evaluation = runtime_address_evaluations.find(address.root_value);
+                    if (evaluation == runtime_address_evaluations.end()) {
+                        evaluation = runtime_address_evaluations.emplace(
+                            address.root_value,
+                            evaluate_static_dispatch_target(
+                                graph, address.root_value, global_dfg,
+                                inventory.machine_data_snapshot_version,
+                                inventory.target_snapshot_version,
+                                policy.maximum_address_expression_depth,
+                                policy.maximum_work_items)).first;
+                    }
+                    retain_static_image_reads(item, evaluation->second);
+                    runtime_address_evaluation = &evaluation->second;
+                    if (runtime_address_evaluation->complete &&
+                        runtime_address_evaluation->values.size() == 1U) {
+                        const auto& scalar = *runtime_address_evaluation->values.begin();
+                        if (scalar.address_space) {
+                            // The exact scalar result gives this computed pointer a concrete root. Parent-layout
+                            // inference remains a separate relation and is added only when its address-forming
+                            // LOAD and machine-table path identify a supporting containing-object view.
+                            resolved_runtime_root_address = Address{*scalar.address_space, scalar.bits};
+                            address.opaque_root = false;
+                            address.complete = true;
+                        }
                     }
                 }
                 if (graph.effect_profile && graph.effect_profile->stack_pointer &&
@@ -3443,7 +3550,219 @@ public:
                         ? std::optional<std::pair<std::string, std::uint64_t>>{
                               std::pair{access.memory_space->name(), *root_value->second->constant_value}}
                         : std::nullopt;
-                    if (static_root_key) {
+                    if (resolved_runtime_root_address) {
+                        // Keep the machine operations that justified this concrete pointer with its root occurrence;
+                        // equal-address relations later combine both sides' support instead of citing endpoints only.
+                        std::vector<std::uint32_t> resolved_address_supports{root_occurrence->second};
+                        if (const auto root_value_record = values.find(address.root_value);
+                            root_value_record != values.end() && root_value_record->second->defining_operation) {
+                            if (const auto root_operation_occurrence = item.operation_occurrences.find(
+                                    *root_value_record->second->defining_operation);
+                                root_operation_occurrence != item.operation_occurrences.end())
+                                resolved_address_supports.push_back(root_operation_occurrence->second);
+                        }
+                        if (runtime_address_evaluation) {
+                            for (const auto& [source_operation, destination_operation, kind, strength] :
+                                 runtime_address_evaluation->value_flow_edges) {
+                                static_cast<void>(kind);
+                                static_cast<void>(strength);
+                                for (const auto operation_id : {source_operation, destination_operation}) {
+                                    if (const auto occurrence = item.operation_occurrences.find(operation_id);
+                                        occurrence != item.operation_occurrences.end())
+                                        resolved_address_supports.push_back(occurrence->second);
+                                }
+                            }
+                            for (const auto& read : runtime_address_evaluation->reads) {
+                                if (const auto occurrence = item.operation_occurrences.find(read.operation);
+                                    occurrence != item.operation_occurrences.end())
+                                    resolved_address_supports.push_back(occurrence->second);
+                            }
+                        }
+                        std::ranges::sort(resolved_address_supports);
+                        resolved_address_supports.erase(
+                            std::unique(resolved_address_supports.begin(), resolved_address_supports.end()),
+                            resolved_address_supports.end());
+                        auto& retained_root_supports = resolved_runtime_address_supports_by_root[
+                            {item.function_index, root_occurrence->second}];
+                        retained_root_supports.insert(retained_root_supports.end(),
+                                                     resolved_address_supports.begin(),
+                                                     resolved_address_supports.end());
+                        std::ranges::sort(retained_root_supports);
+                        retained_root_supports.erase(
+                            std::unique(retained_root_supports.begin(), retained_root_supports.end()),
+                            retained_root_supports.end());
+                        const auto resolved_key = std::tuple{
+                            item.function_index, resolved_runtime_root_address->space.name(),
+                            resolved_runtime_root_address->offset};
+                        const auto prior_group = resolved_runtime_address_groups.find(resolved_key);
+                        if (prior_group != resolved_runtime_address_groups.end()) {
+                            const auto object_id = prior_group->second;
+                            object = object_groups_by_root.emplace(root_key, object_id).first;
+                            auto& group = model->object_groups[object_id];
+                            for (const auto prior_root : group.root_occurrences) {
+                                if (prior_root == root_occurrence->second)
+                                    continue;
+                                const auto endpoints = std::minmax(prior_root, root_occurrence->second);
+                                if (emitted_resolved_address_relations.insert(endpoints).second) {
+                                    auto relation_supports = resolved_address_supports;
+                                    if (const auto prior_supports = resolved_runtime_address_supports_by_root.find(
+                                            {item.function_index, prior_root});
+                                        prior_supports != resolved_runtime_address_supports_by_root.end())
+                                        relation_supports.insert(relation_supports.end(),
+                                                                 prior_supports->second.begin(),
+                                                                 prior_supports->second.end());
+                                    std::ranges::sort(relation_supports);
+                                    relation_supports.erase(
+                                        std::unique(relation_supports.begin(), relation_supports.end()),
+                                        relation_supports.end());
+                                    model->relations.push_back(SemanticRelationFact{
+                                        SemanticRelationKind::same_object, endpoints.first, endpoints.second,
+                                        std::nullopt, std::nullopt, std::nullopt,
+                                        std::numeric_limits<std::uint32_t>::max(),
+                                        std::move(relation_supports), SemanticEvidenceStrength::must,
+                                        "true", SemanticTransformationKind::unspecified});
+                                }
+                            }
+                            if (std::ranges::find(group.root_occurrences, root_occurrence->second) ==
+                                group.root_occurrences.end())
+                                group.root_occurrences.push_back(root_occurrence->second);
+                        } else {
+                            const auto object_id = static_cast<std::uint32_t>(model->object_groups.size());
+                            model->object_groups.push_back(
+                                SemanticObjectGroup{object_id, {root_occurrence->second}});
+                            resolved_runtime_address_groups.emplace(resolved_key, object_id);
+                            object = object_groups_by_root.emplace(root_key, object_id).first;
+                        }
+
+                        // Virtual-base adjustments consume table-loaded displacements, so their final pointer ADD
+                        // usually has no LOAD address as a direct input. Search the evaluator's bounded dependency
+                        // route for a LOAD whose address still roots in a non-LOAD-dependent object pointer; this
+                        // distinguishes the vbptr slot from the later vbtable-entry LOAD.
+                        const auto retain_resolved_subobject_relation = [&]() {
+                            const auto root_value_record = values.find(address.root_value);
+                            if (runtime_address_evaluation && !runtime_address_evaluation->reads.empty() &&
+                                root_value_record != values.end() && root_value_record->second->defining_operation) {
+                                const auto root_definition = operations.find(
+                                    *root_value_record->second->defining_operation);
+                                if (root_definition != operations.end() &&
+                                    (root_definition->second->low_pcode.opcode == PcodeOpcode::int_add ||
+                                     root_definition->second->low_pcode.opcode == PcodeOpcode::ptrsub) &&
+                                    root_definition->second->inputs.size() == 2U) {
+                                    std::set<GlobalDfgId> evaluated_operations;
+                                    for (const auto& [source_operation, destination_operation, kind, strength] :
+                                         runtime_address_evaluation->value_flow_edges) {
+                                        static_cast<void>(kind);
+                                        static_cast<void>(strength);
+                                        evaluated_operations.insert(source_operation);
+                                        evaluated_operations.insert(destination_operation);
+                                    }
+                                    std::map<GlobalDfgId, AddressExpression> candidate_parent_roots;
+                                    std::map<GlobalDfgId, GlobalDfgId> candidate_load_operations;
+                                    for (const auto& candidate : graph.memory_accesses) {
+                                        if (candidate.is_write || !candidate.memory_space || !candidate.address_value ||
+                                            !evaluated_operations.contains(candidate.operation))
+                                            continue;
+                                        const auto candidate_operation = operations.find(candidate.operation);
+                                        if (candidate_operation == operations.end() ||
+                                            candidate_operation->second->low_pcode.opcode != PcodeOpcode::load)
+                                            continue;
+                                        std::set<GlobalDfgId> parent_active;
+                                        const auto parent_expression = resolve_address_expression(
+                                            graph, *candidate.address_value, values, operations,
+                                            policy.maximum_address_expression_depth, parent_active,
+                                            &item.preserved_call_effect_inputs);
+                                        if (!parent_expression.complete || parent_expression.opaque_root ||
+                                            load_dependent_values.contains(parent_expression.root_value))
+                                            continue;
+                                        candidate_parent_roots.try_emplace(
+                                            parent_expression.root_value, parent_expression);
+                                        candidate_load_operations.try_emplace(
+                                            parent_expression.root_value, candidate.operation);
+                                    }
+                                    // Several vbptr slots may belong to one complete object. Distinct unresolved roots
+                                    // remain ambiguous and must not create a synthetic subobject edge.
+                                    if (candidate_parent_roots.size() != 1U)
+                                        return;
+                                    const auto parent_value = candidate_parent_roots.begin()->first;
+                                    const auto base_load = std::ranges::find_if(
+                                        graph.memory_accesses, [&](const GlobalDfgMemoryAccess& candidate) {
+                                            return candidate.operation ==
+                                                       candidate_load_operations.at(parent_value) &&
+                                                   candidate.memory_space.has_value();
+                                        });
+                                    if (base_load == graph.memory_accesses.end())
+                                        return;
+                                    const auto parent_evaluation = evaluate_static_dispatch_target(
+                                        graph, parent_value, global_dfg,
+                                        inventory.machine_data_snapshot_version,
+                                        inventory.target_snapshot_version,
+                                        policy.maximum_address_expression_depth,
+                                        policy.maximum_work_items);
+                                    retain_static_image_reads(item, parent_evaluation);
+                                    if (!parent_evaluation.complete || parent_evaluation.values.size() != 1U)
+                                        return;
+                                    const auto& parent_scalar = *parent_evaluation.values.begin();
+                                    const auto parent_space = parent_scalar.address_space.value_or(
+                                        *base_load->memory_space);
+                                    if (parent_space != resolved_runtime_root_address->space)
+                                        return;
+                                    const auto displacement = checked_address_delta(
+                                        resolved_runtime_root_address->offset, parent_scalar.bits);
+                                    const auto parent_occurrence = item.value_occurrences.find(parent_value);
+                                    const auto root_definition_occurrence = item.operation_occurrences.find(
+                                        root_definition->second->id);
+                                    if (!displacement || parent_occurrence == item.value_occurrences.end() ||
+                                        root_definition_occurrence == item.operation_occurrences.end())
+                                        return;
+                                    std::vector<std::uint32_t> supports;
+                                    for (const auto& [source_operation, destination_operation, kind, strength] :
+                                         runtime_address_evaluation->value_flow_edges) {
+                                        static_cast<void>(kind);
+                                        static_cast<void>(strength);
+                                        for (const auto operation_id : {source_operation, destination_operation}) {
+                                            if (const auto occurrence = item.operation_occurrences.find(operation_id);
+                                                occurrence != item.operation_occurrences.end())
+                                                supports.push_back(occurrence->second);
+                                        }
+                                    }
+                                    for (const auto& read : runtime_address_evaluation->reads) {
+                                        if (const auto occurrence = item.operation_occurrences.find(read.operation);
+                                            occurrence != item.operation_occurrences.end())
+                                            supports.push_back(occurrence->second);
+                                    }
+                                    supports.push_back(root_definition_occurrence->second);
+                                    if (const auto load_occurrence = item.operation_occurrences.find(
+                                            base_load->operation);
+                                        load_occurrence != item.operation_occurrences.end())
+                                        supports.push_back(load_occurrence->second);
+                                    std::ranges::sort(supports);
+                                    supports.erase(std::unique(supports.begin(), supports.end()), supports.end());
+                                    auto source_occurrence = parent_occurrence->second;
+                                    auto destination_occurrence = root_occurrence->second;
+                                    auto canonical_displacement = *displacement;
+                                    if (canonical_displacement < 0) {
+                                        if (canonical_displacement == std::numeric_limits<std::int64_t>::min())
+                                            return;
+                                        std::swap(source_occurrence, destination_occurrence);
+                                        canonical_displacement = -canonical_displacement;
+                                    }
+                                    const auto relation_key = std::tuple{
+                                        source_occurrence, destination_occurrence,
+                                        root_definition_occurrence->second, canonical_displacement};
+                                    if (pending_resolved_subobject_keys.insert(relation_key).second)
+                                        pending_resolved_subobject_relations.push_back(SemanticRelationFact{
+                                            SemanticRelationKind::subobject, source_occurrence,
+                                            destination_occurrence, std::nullopt, std::nullopt,
+                                            root_definition_occurrence->second,
+                                            std::numeric_limits<std::uint32_t>::max(), std::move(supports),
+                                            SemanticEvidenceStrength::must, "true",
+                                            SemanticTransformationKind::address_calculation, {},
+                                            canonical_displacement});
+                                }
+                            }
+                        };
+                        retain_resolved_subobject_relation();
+                    } else if (static_root_key) {
                         const auto shared = absolute_storage_groups_by_root.find(*static_root_key);
                         if (shared != absolute_storage_groups_by_root.end()) {
                             const auto object_id = shared->second;
@@ -3623,6 +3942,33 @@ public:
                     }
                 }
                 static_cast<void>(operation);
+            }
+        }
+
+        // Exact table-backed pointer adjustments can name a shared virtual-base address even though they do not
+        // reduce to one compile-time ADD constant. Resolve group links after every observed memory root has an
+        // object group, then retain the proof for subsequent pointer propagation and layout aggregation.
+        if (!pending_resolved_subobject_relations.empty()) {
+            std::map<std::uint32_t, std::uint32_t> resolved_group_by_root;
+            for (const auto& group : model->object_groups) {
+                for (const auto root : group.root_occurrences)
+                    resolved_group_by_root.try_emplace(root, group.id);
+            }
+            for (auto& relation : pending_resolved_subobject_relations) {
+                ++resolved_table_subobject_relation_count;
+                const auto source = resolved_group_by_root.find(relation.source_occurrence);
+                const auto destination = resolved_group_by_root.find(relation.destination_occurrence);
+                if (source != resolved_group_by_root.end() && destination != resolved_group_by_root.end() &&
+                    source->second != destination->second) {
+                    const auto add_related = [&](std::uint32_t owner, std::uint32_t related) {
+                        auto& related_groups = model->object_groups[owner].related_object_groups;
+                        if (std::ranges::find(related_groups, related) == related_groups.end())
+                            related_groups.push_back(related);
+                    };
+                    add_related(source->second, destination->second);
+                    add_related(destination->second, source->second);
+                }
+                model->relations.push_back(std::move(relation));
             }
         }
 
@@ -4306,7 +4652,6 @@ public:
             for (std::uint32_t function_index = 0; function_index < model->functions.size(); ++function_index)
                 function_indexes_by_entry[model->functions[function_index].function.entry].push_back(function_index);
 
-            std::map<std::tuple<std::uint32_t, Address, std::uint32_t>, std::uint32_t> read_fact_indexes;
             for (auto& caller : work) {
                 for (const auto& call : caller.graph->call_boundaries) {
                     if (call.kind != GlobalDfgCallKind::indirect || !call.target_value)
@@ -5595,11 +5940,13 @@ public:
                        static_cast<std::int64_t>(preserved_call_effect_rebase_count));
         span.attribute("class_recovery.interprocedural_field_projection_count",
                        static_cast<std::int64_t>(interprocedural_field_projection_count));
+        span.attribute("class_recovery.table_backed_subobject_relation_count",
+                       static_cast<std::int64_t>(resolved_table_subobject_relation_count));
         span.result(model->complete ? "complete" : "partial");
         telemetry::log_required(
             model->complete ? telemetry::Severity::info : telemetry::Severity::warning, "class_recovery",
             model->complete ? "Program Semantic Model build completed" : "Program Semantic Model build has frontiers",
-            std::array<telemetry::Field, 19>{
+            std::array<telemetry::Field, 20>{
                 telemetry::Field{"function_count", static_cast<std::int64_t>(model->statistics.functions_scanned)},
                 telemetry::Field{"field_count", static_cast<std::int64_t>(model->fields.size())},
                 telemetry::Field{"object_group_count", static_cast<std::int64_t>(model->object_groups.size())},
@@ -5633,7 +5980,9 @@ public:
                 telemetry::Field{"static_dispatch_candidate_count",
                                  static_cast<std::int64_t>(static_dispatch_candidate_count)},
                 telemetry::Field{"machine_data_read_count",
-                                 static_cast<std::int64_t>(model->machine_data_reads.size())}});
+                                 static_cast<std::int64_t>(model->machine_data_reads.size())},
+                telemetry::Field{"table_backed_subobject_relation_count",
+                                 static_cast<std::int64_t>(resolved_table_subobject_relation_count)}});
         return std::shared_ptr<const ProgramSemanticModel>{std::move(model)};
     }
 

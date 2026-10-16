@@ -337,4 +337,750 @@ TEST(ClassRecoveryDispatchIntegration, PreservesNullOnCovariantSecondaryBaseRetu
     }));
 }
 
+/// Verifies two vbptr/vbtable routes resolve to one shared virtual-base address without equating the intermediate
+/// left and right base views, then dispatches through the shared base's image-backed vptr to a method that reads its
+/// field. Exact signed displacements and function pointers come from installed image facts, not source declarations.
+TEST(ClassRecoveryDispatchIntegration, ResolvesTwoVbtableRoutesToOneVirtualBaseView) {
+    recode::runtime::telemetry::SpanCaptureScope spans;
+    recode::runtime::telemetry::DiagnosticCaptureScope logs;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    constexpr std::uint64_t entry = 0xd30000U;
+    constexpr std::uint64_t object_address = 0x820000U;
+    constexpr std::uint64_t left_vbtable = 0x860000U;
+    constexpr std::uint64_t right_vbtable = 0x860100U;
+    constexpr std::uint64_t virtual_base_vtable = 0x860200U;
+    constexpr std::uint64_t virtual_base_method_entry = 0xd31000U;
+    constexpr std::int32_t left_vbase_delta = 0x38;
+    constexpr std::int32_t right_vbase_delta = -0x18;
+    constexpr std::uint64_t right_base_offset = 0x50U;
+    const std::string function_name{"vbtable_diamond_shared_virtual_base"};
+
+    const auto complete_pointer = storage("unique", entry + 0x100U, 8U);
+    const auto parent_marker = storage("unique", entry + 0x108U, 4U);
+    const auto left_vbptr_slot = storage("unique", entry + 0x110U, 8U);
+    const auto left_vbptr = storage("unique", entry + 0x118U, 8U);
+    const auto left_entry_address = storage("unique", entry + 0x120U, 8U);
+    const auto left_delta32 = storage("unique", entry + 0x128U, 4U);
+    const auto left_delta64 = storage("unique", entry + 0x130U, 8U);
+    const auto left_vbase = storage("unique", entry + 0x138U, 8U);
+    const auto left_field_address = storage("unique", entry + 0x140U, 8U);
+    const auto left_field_value = storage("unique", entry + 0x148U, 4U);
+    const auto right_base = storage("unique", entry + 0x150U, 8U);
+    const auto right_marker = storage("unique", entry + 0x158U, 4U);
+    const auto right_vbptr_slot = storage("unique", entry + 0x160U, 8U);
+    const auto right_vbptr = storage("unique", entry + 0x168U, 8U);
+    const auto right_entry_address = storage("unique", entry + 0x170U, 8U);
+    const auto right_delta32 = storage("unique", entry + 0x178U, 4U);
+    const auto right_delta64 = storage("unique", entry + 0x180U, 8U);
+    const auto right_vbase = storage("unique", entry + 0x188U, 8U);
+    const auto right_field_address = storage("unique", entry + 0x190U, 8U);
+    const auto virtual_base_vptr = storage("unique", entry + 0x198U, 8U);
+    const auto virtual_base_slot_address = storage("unique", entry + 0x1a0U, 8U);
+    const auto virtual_base_method = storage("unique", entry + 0x1a8U, 8U);
+    const auto virtual_base_method_receiver = storage("register", 0x08U, 8U);
+    const auto written_value = storage("const", 0x777U, 4U);
+    auto input = function_input(function_name, "ram", entry, {
+        instruction(function_name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::copy, complete_pointer, {storage("const", object_address, 8U)}),
+            operation(PcodeOpcode::load, parent_marker, {storage("const", 1U, 8U), complete_pointer},
+                      memory_space("ram")),
+            operation(PcodeOpcode::int_add, left_vbptr_slot,
+                      {complete_pointer, storage("const", 0x08U, 8U)}),
+            operation(PcodeOpcode::load, left_vbptr,
+                      {storage("const", 1U, 8U), left_vbptr_slot}, memory_space("ram")),
+            operation(PcodeOpcode::int_add, left_entry_address,
+                      {left_vbptr, storage("const", 4U, 8U)}),
+            operation(PcodeOpcode::load, left_delta32,
+                      {storage("const", 1U, 8U), left_entry_address}, memory_space("ram")),
+            operation(PcodeOpcode::int_sext, left_delta64, {left_delta32}),
+            operation(PcodeOpcode::int_add, left_vbase, {left_vbptr_slot, left_delta64}),
+            operation(PcodeOpcode::int_add, left_field_address,
+                      {left_vbase, storage("const", 0x08U, 8U)}),
+            operation(PcodeOpcode::load, left_field_value,
+                      {storage("const", 1U, 8U), left_field_address}, memory_space("ram")),
+            operation(PcodeOpcode::int_add, right_base,
+                      {complete_pointer, storage("const", right_base_offset, 8U)}),
+            operation(PcodeOpcode::load, right_marker, {storage("const", 1U, 8U), right_base},
+                      memory_space("ram")),
+            operation(PcodeOpcode::int_add, right_vbptr_slot,
+                      {right_base, storage("const", 0x08U, 8U)}),
+            operation(PcodeOpcode::load, right_vbptr,
+                      {storage("const", 1U, 8U), right_vbptr_slot}, memory_space("ram")),
+            operation(PcodeOpcode::int_add, right_entry_address,
+                      {right_vbptr, storage("const", 4U, 8U)}),
+            operation(PcodeOpcode::load, right_delta32,
+                      {storage("const", 1U, 8U), right_entry_address}, memory_space("ram")),
+            operation(PcodeOpcode::int_sext, right_delta64, {right_delta32}),
+            operation(PcodeOpcode::int_add, right_vbase, {right_vbptr_slot, right_delta64}),
+            operation(PcodeOpcode::int_add, right_field_address,
+                      {right_vbase, storage("const", 0x08U, 8U)}),
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), right_field_address, written_value}, memory_space("ram")),
+            operation(PcodeOpcode::int_add, virtual_base_slot_address,
+                      {left_vbase, storage("const", 0U, 8U)}),
+            operation(PcodeOpcode::load, virtual_base_vptr,
+                      {storage("const", 1U, 8U), virtual_base_slot_address}, memory_space("ram")),
+            operation(PcodeOpcode::int_add, virtual_base_slot_address,
+                      {virtual_base_vptr, storage("const", 0U, 8U)}),
+            operation(PcodeOpcode::load, virtual_base_method,
+                      {storage("const", 1U, 8U), virtual_base_slot_address}, memory_space("ram")),
+            // CALLIND carries its target explicitly; the receiver follows the ABI in RCX at the call boundary.
+            operation(PcodeOpcode::copy, virtual_base_method_receiver, {left_vbase}),
+            operation(PcodeOpcode::call_ind, std::nullopt, {virtual_base_method}),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+    const auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    const auto profile = **profile_result;
+    input.calling_convention_profile = profile;
+
+    // The indirect target is installed separately as a real method body so receiver binding is checked by Global DFG.
+    const std::string method_name{"virtual_base_shared_value"};
+    const auto method_field_address = storage("unique", virtual_base_method_entry + 0x100U, 8U);
+    const auto method_field_value = storage("unique", virtual_base_method_entry + 0x108U, 4U);
+    auto virtual_base_method_input = function_input(method_name, "ram", virtual_base_method_entry, {
+        instruction(method_name, Address{AddressSpaceId{"ram"}, virtual_base_method_entry}, {
+            operation(PcodeOpcode::int_add, method_field_address,
+                      {storage("register", 0x08U, 8U), storage("const", 0x08U, 8U)}),
+            operation(PcodeOpcode::load, method_field_value,
+                      {storage("const", 1U, 8U), method_field_address}, memory_space("ram")),
+            operation(PcodeOpcode::copy, storage("register", 0U, 4U), {method_field_value}),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+    virtual_base_method_input.calling_convention_profile = profile;
+    const auto graph = global_dfg->build_function(input);
+    ASSERT_TRUE(graph) << graph.error().message;
+    const auto virtual_base_method_graph = global_dfg->build_function(virtual_base_method_input);
+    ASSERT_TRUE(virtual_base_method_graph) << virtual_base_method_graph.error().message;
+
+    // The byte table carries signed i32 offsets at each ABI vbptr index; no source-layout metadata is installed.
+    std::vector<std::uint8_t> table_bytes(0x108U, 0U);
+    table_bytes[4U] = static_cast<std::uint8_t>(left_vbase_delta);
+    const auto encoded_right_vbase_delta = static_cast<std::uint32_t>(right_vbase_delta);
+    for (std::uint32_t byte_index = 0; byte_index < sizeof(right_vbase_delta); ++byte_index)
+        table_bytes[0x104U + byte_index] = static_cast<std::uint8_t>(encoded_right_vbase_delta >> (byte_index * 8U));
+    // Keep the data-only mutated +0x80 route inside the same installed object-image extent.
+    std::vector<std::uint8_t> object_bytes(0x90U, 0U);
+    const std::vector<GlobalDfgMachineDataRegion> machine_data_regions{
+        GlobalDfgMachineDataRegion{Address{AddressSpaceId{"ram"}, object_address}, object_bytes,
+                                   true, false, false},
+        GlobalDfgMachineDataRegion{Address{AddressSpaceId{"ram"}, left_vbtable}, table_bytes,
+                                   true, false, false},
+        GlobalDfgMachineDataRegion{Address{AddressSpaceId{"ram"}, virtual_base_vtable},
+                                   std::vector<std::uint8_t>(8U, 0U), true, false, false}};
+    const std::vector<GlobalDfgMachineDataRelocation> machine_data_relocations{
+        {Address{AddressSpaceId{"ram"}, object_address + 0x08U}, 8U,
+         Address{AddressSpaceId{"ram"}, left_vbtable}, 0,
+         GlobalDfgRelocationKind::absolute},
+        {Address{AddressSpaceId{"ram"}, object_address + right_base_offset + 0x08U}, 8U,
+         Address{AddressSpaceId{"ram"}, right_vbtable}, 0,
+         GlobalDfgRelocationKind::absolute},
+        {Address{AddressSpaceId{"ram"}, object_address + 0x40U}, 8U,
+         Address{AddressSpaceId{"ram"}, virtual_base_vtable}, 0,
+         GlobalDfgRelocationKind::absolute},
+        {Address{AddressSpaceId{"ram"}, virtual_base_vtable}, 8U,
+         Address{AddressSpaceId{"ram"}, virtual_base_method_entry}, 0,
+         GlobalDfgRelocationKind::absolute},
+    };
+    const auto image_revision = global_dfg->replace_machine_data(machine_data_regions, machine_data_relocations);
+    ASSERT_TRUE(image_revision) << image_revision.error().message;
+
+    // Find the SSA definition for one fixture location so assertions address the canonical DFG value, not a label.
+    const auto find_output = [&](const StorageLocation& selected) -> const GlobalDfgValue* {
+        const auto value = std::ranges::find_if((*graph)->values, [&](const GlobalDfgValue& candidate) {
+            return candidate.storage == selected && candidate.defining_operation.has_value();
+        });
+        return value == (*graph)->values.end() ? nullptr : &*value;
+    };
+    const auto* left_vbase_value = find_output(left_vbase);
+    const auto* right_vbase_value = find_output(right_vbase);
+    ASSERT_NE(left_vbase_value, nullptr);
+    ASSERT_NE(right_vbase_value, nullptr);
+    const auto receiver_actual_value = std::ranges::find_if(
+        (*graph)->values, [&](const GlobalDfgValue& value) {
+            return value.storage == virtual_base_method_receiver && value.defining_operation.has_value();
+        });
+    ASSERT_NE(receiver_actual_value, (*graph)->values.end());
+    const auto method_field_output = std::ranges::find_if(
+        (**virtual_base_method_graph).values, [&](const GlobalDfgValue& value) {
+            return value.storage == method_field_value && value.defining_operation.has_value();
+        });
+    ASSERT_NE(method_field_output, (**virtual_base_method_graph).values.end());
+    const auto* method_field = &*method_field_output;
+    const auto model_result = service->build(*global_dfg, "vbtable-diamond-shared-virtual-base-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    EXPECT_EQ(model.machine_data_snapshot_version, *image_revision);
+
+    const auto left_vbase_occurrence = dispatch_model_occurrence(
+        model, input.function.key, SemanticNodeKind::value, left_vbase_value->id);
+    const auto right_vbase_occurrence = dispatch_model_occurrence(
+        model, input.function.key, SemanticNodeKind::value, right_vbase_value->id);
+    const auto receiver_actual_occurrence = dispatch_model_occurrence(
+        model, input.function.key, SemanticNodeKind::value, receiver_actual_value->id);
+    const auto method_field_occurrence = dispatch_model_occurrence(
+        model, virtual_base_method_input.function.key, SemanticNodeKind::value, method_field->id);
+    ASSERT_TRUE(left_vbase_occurrence);
+    ASSERT_TRUE(right_vbase_occurrence);
+    ASSERT_TRUE(receiver_actual_occurrence);
+    ASSERT_TRUE(method_field_occurrence);
+    const auto indirect_call_operation = std::ranges::find_if(
+        (*graph)->operations, [](const GlobalDfgOperation& candidate) {
+            return candidate.low_pcode.opcode == PcodeOpcode::call_ind;
+        });
+    ASSERT_NE(indirect_call_operation, (*graph)->operations.end());
+    const auto indirect_call_occurrence = dispatch_model_occurrence(
+        model, input.function.key, SemanticNodeKind::operation, indirect_call_operation->id);
+    ASSERT_TRUE(indirect_call_occurrence);
+    const auto indirect_target = std::ranges::find_if(
+        model.indirect_call_targets, [&](const SemanticIndirectCallTargetFact& candidate) {
+            return candidate.call_occurrence == *indirect_call_occurrence;
+        });
+    ASSERT_NE(indirect_target, model.indirect_call_targets.end());
+    EXPECT_TRUE(indirect_target->expression_resolution_complete);
+    EXPECT_TRUE(indirect_target->residual_unknown)
+        << "The read-only slot supplies a concrete candidate, while runtime mutation and unmodeled alternatives stay open.";
+    EXPECT_TRUE(std::ranges::find(indirect_target->candidate_entries,
+                                  Address{AddressSpaceId{"ram"}, virtual_base_method_entry}) !=
+                indirect_target->candidate_entries.end())
+        << "The virtual-base receiver must resolve through its vbtable-adjusted address, vptr, and table slot.";
+    const auto method_receiver = std::ranges::find_if(
+        (**virtual_base_method_graph).values, [](const GlobalDfgValue& value) {
+            return value.kind == GlobalDfgValueKind::local_entry &&
+                   value.storage == StorageLocation{"register", 0x08U, 8U};
+        });
+    ASSERT_NE(method_receiver, (**virtual_base_method_graph).values.end());
+    const auto method_receiver_occurrence = dispatch_model_occurrence(
+        model, virtual_base_method_input.function.key, SemanticNodeKind::value, method_receiver->id);
+    ASSERT_TRUE(method_receiver_occurrence);
+    EXPECT_TRUE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::call_argument &&
+               relation.source_occurrence == *receiver_actual_occurrence &&
+               relation.destination_occurrence == *method_receiver_occurrence &&
+               relation.boundary_occurrence == indirect_call_occurrence;
+    })) << "The indirect call must bind the RCX SSA value to the method receiver entry.";
+    EXPECT_TRUE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::exact_bits &&
+               relation.source_occurrence == *left_vbase_occurrence &&
+               relation.destination_occurrence == *receiver_actual_occurrence;
+    })) << "The RCX call argument must be copied from the exact table-resolved virtual-base pointer.";
+    const auto method_load_occurrence = dispatch_model_occurrence(
+        model, virtual_base_method_input.function.key, SemanticNodeKind::operation,
+        *method_field->defining_operation);
+    ASSERT_TRUE(method_load_occurrence);
+    EXPECT_TRUE(std::ranges::any_of(model.fields, [&](const SemanticFieldObservation& field) {
+        return field.operation_occurrence == *method_load_occurrence && field.byte_offset == 0x08 &&
+               field.access_width_bytes == 4U && !field.is_write;
+    })) << "The method's virtual-base field read stays relative to the matched receiver entry.";
+    // Resolve an occurrence to its object interpretation while keeping missing group membership observable.
+    const auto object_group_for = [&](std::uint32_t occurrence) {
+        return std::ranges::find_if(model.object_groups, [&](const SemanticObjectGroup& group) {
+            return std::ranges::find(group.root_occurrences, occurrence) != group.root_occurrences.end();
+        });
+    };
+    const auto left_group = object_group_for(*left_vbase_occurrence);
+    const auto right_group = object_group_for(*right_vbase_occurrence);
+    ASSERT_NE(left_group, model.object_groups.end());
+    ASSERT_NE(right_group, model.object_groups.end());
+    EXPECT_EQ(left_group->id, right_group->id)
+        << "Both independently computed pointers must designate the one table-resolved virtual-base address.";
+    const auto complete_address_root = std::ranges::find_if((*graph)->values, [&](const GlobalDfgValue& value) {
+        return value.kind == GlobalDfgValueKind::constant && value.constant_value == object_address;
+    });
+    ASSERT_NE(complete_address_root, (*graph)->values.end());
+    const auto complete_address_root_occurrence = dispatch_model_occurrence(
+        model, input.function.key, SemanticNodeKind::value, complete_address_root->id);
+    ASSERT_TRUE(complete_address_root_occurrence);
+    EXPECT_TRUE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::subobject &&
+               relation.source_occurrence == *complete_address_root_occurrence &&
+               relation.destination_occurrence == *left_vbase_occurrence &&
+               relation.byte_displacement == std::optional<std::int64_t>{0x40};
+    })) << "The left vbptr slot at +0x08 plus signed table delta +0x38 resolves to complete +0x40.";
+    EXPECT_TRUE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::same_object &&
+               ((relation.source_occurrence == *left_vbase_occurrence &&
+                 relation.destination_occurrence == *right_vbase_occurrence) ||
+                (relation.source_occurrence == *right_vbase_occurrence &&
+                 relation.destination_occurrence == *left_vbase_occurrence));
+    })) << "The exact equal-address proof must be visible as a same-object relation.";
+    // SameObject must cite the table-entry LOADs that produced both signed adjustments, not only the pointer endpoints.
+    const auto* left_table_delta_value = find_output(left_delta32);
+    const auto* right_table_delta_value = find_output(right_delta32);
+    ASSERT_NE(left_table_delta_value, nullptr);
+    ASSERT_NE(right_table_delta_value, nullptr);
+    ASSERT_TRUE(left_table_delta_value->defining_operation);
+    ASSERT_TRUE(right_table_delta_value->defining_operation);
+    const auto left_table_load_occurrence = dispatch_model_occurrence(
+        model, input.function.key, SemanticNodeKind::operation, *left_table_delta_value->defining_operation);
+    const auto right_table_load_occurrence = dispatch_model_occurrence(
+        model, input.function.key, SemanticNodeKind::operation, *right_table_delta_value->defining_operation);
+    ASSERT_TRUE(left_table_load_occurrence);
+    ASSERT_TRUE(right_table_load_occurrence);
+    const auto shared_virtual_base_relation = std::ranges::find_if(
+        model.relations, [&](const SemanticRelationFact& relation) {
+            return relation.kind == SemanticRelationKind::same_object &&
+                   ((relation.source_occurrence == *left_vbase_occurrence &&
+                     relation.destination_occurrence == *right_vbase_occurrence) ||
+                    (relation.source_occurrence == *right_vbase_occurrence &&
+                     relation.destination_occurrence == *left_vbase_occurrence));
+        });
+    ASSERT_NE(shared_virtual_base_relation, model.relations.end());
+    EXPECT_NE(std::ranges::find(shared_virtual_base_relation->support_occurrences, *left_table_load_occurrence),
+              shared_virtual_base_relation->support_occurrences.end());
+    EXPECT_NE(std::ranges::find(shared_virtual_base_relation->support_occurrences, *right_table_load_occurrence),
+              shared_virtual_base_relation->support_occurrences.end());
+    const auto* complete_pointer_value = find_output(complete_pointer);
+    const auto* right_base_value = find_output(right_base);
+    ASSERT_NE(complete_pointer_value, nullptr);
+    ASSERT_NE(right_base_value, nullptr);
+    const auto complete_pointer_occurrence = dispatch_model_occurrence(
+        model, input.function.key, SemanticNodeKind::value, complete_pointer_value->id);
+    const auto right_base_occurrence = dispatch_model_occurrence(
+        model, input.function.key, SemanticNodeKind::value, right_base_value->id);
+    ASSERT_TRUE(complete_pointer_occurrence);
+    ASSERT_TRUE(complete_address_root_occurrence);
+    ASSERT_TRUE(right_base_occurrence);
+    const auto complete_group = object_group_for(*complete_pointer_occurrence);
+    const auto right_base_group = object_group_for(*right_base_occurrence);
+    ASSERT_NE(complete_group, model.object_groups.end());
+    ASSERT_NE(right_base_group, model.object_groups.end());
+    EXPECT_NE(complete_group->id, right_base_group->id)
+        << "The secondary right-base view must remain a distinct pointer view from the complete object.";
+    EXPECT_NE(right_base_group->id, left_group->id)
+        << "Neither intermediate base view is the shared virtual-base subobject.";
+    EXPECT_TRUE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::subobject && relation.byte_displacement == right_base_offset &&
+               relation.source_occurrence == *complete_pointer_occurrence &&
+               relation.destination_occurrence == *right_base_occurrence;
+    })) << "The right base must keep its independent +0x50 complete-object displacement.";
+    const auto right_virtual_base_relation = std::ranges::find_if(
+        model.relations, [&](const SemanticRelationFact& relation) {
+            return relation.kind == SemanticRelationKind::subobject &&
+                   relation.source_occurrence == *complete_address_root_occurrence &&
+                   relation.destination_occurrence == *right_vbase_occurrence;
+        });
+    ASSERT_NE(right_virtual_base_relation, model.relations.end())
+        << "The table-derived right route must resolve from complete object address occurrence "
+        << *complete_address_root_occurrence << " to virtual-base occurrence " << *right_vbase_occurrence << '.';
+    EXPECT_EQ(right_virtual_base_relation->byte_displacement, std::optional<std::int64_t>{0x40});
+    EXPECT_EQ(right_virtual_base_relation->transformation, SemanticTransformationKind::address_calculation);
+    EXPECT_EQ(right_virtual_base_relation->strength, SemanticEvidenceStrength::must);
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::same_object &&
+               ((relation.source_occurrence == *right_base_occurrence &&
+                 relation.destination_occurrence == *right_vbase_occurrence) ||
+                (relation.source_occurrence == *right_vbase_occurrence &&
+                 relation.destination_occurrence == *right_base_occurrence));
+    })) << "The secondary-base pointer and virtual-base pointer remain distinct views despite the address route.";
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::same_object &&
+               ((relation.source_occurrence == *complete_pointer_occurrence &&
+                 relation.destination_occurrence == *right_base_occurrence) ||
+                (relation.source_occurrence == *right_base_occurrence &&
+                 relation.destination_occurrence == *complete_pointer_occurrence) ||
+                (relation.source_occurrence == *right_base_occurrence &&
+                 relation.destination_occurrence == *left_vbase_occurrence) ||
+                (relation.source_occurrence == *left_vbase_occurrence &&
+                 relation.destination_occurrence == *right_base_occurrence));
+    })) << "Byte-relative base and virtual-base views are not bit-identical objects.";
+
+    // Map an output definition back to its memory observation for exact owner/offset/width assertions.
+    const auto find_field = [&](const StorageLocation& output) -> const SemanticFieldObservation* {
+        const auto* value = find_output(output);
+        if (!value)
+            return nullptr;
+        const auto operation_occurrence = dispatch_model_occurrence(
+            model, input.function.key, SemanticNodeKind::operation, *value->defining_operation);
+        if (!operation_occurrence)
+            return nullptr;
+        const auto field = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& candidate) {
+            return candidate.operation_occurrence == *operation_occurrence;
+        });
+        return field == model.fields.end() ? nullptr : &*field;
+    };
+    const auto* left_field = find_field(left_field_value);
+    ASSERT_NE(left_field, nullptr);
+    EXPECT_EQ(left_field->byte_offset, 0x08);
+    EXPECT_EQ(left_field->access_width_bytes, 4U);
+    EXPECT_FALSE(left_field->is_write);
+    const auto written_constant = std::ranges::find_if((*graph)->values, [](const auto& value) {
+        return value.kind == GlobalDfgValueKind::constant && value.constant_value == 0x777U;
+    });
+    ASSERT_NE(written_constant, (*graph)->values.end());
+    const auto right_store = std::ranges::find_if((*graph)->memory_accesses, [&](const auto& access) {
+        return access.is_write && access.size_bytes == 4U &&
+               access.content_value == std::optional<GlobalDfgId>{written_constant->id};
+    });
+    ASSERT_NE(right_store, (*graph)->memory_accesses.end());
+    const auto right_store_occurrence = dispatch_model_occurrence(
+        model, input.function.key, SemanticNodeKind::operation, right_store->operation);
+    ASSERT_TRUE(right_store_occurrence);
+    const auto right_field = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& candidate) {
+        return candidate.operation_occurrence == *right_store_occurrence;
+    });
+    ASSERT_NE(right_field, model.fields.end());
+    EXPECT_EQ(right_field->byte_offset, 0x08);
+    EXPECT_EQ(right_field->access_width_bytes, 4U);
+    EXPECT_TRUE(right_field->is_write);
+    EXPECT_EQ(left_field->owner_group, right_field->owner_group)
+        << "The left-side read and right-side write must aggregate on the shared virtual-base view.";
+
+    EXPECT_GE(model.machine_data_reads.size(), 6U)
+        << "The vbase vptr and virtual-slot relocations add two exact reads to the four vbptr/vbtable reads.";
+    EXPECT_TRUE(std::ranges::any_of(model.machine_data_reads, [&](const auto& read) {
+        return read.address.offset == object_address + 0x08U && read.width_bytes == 8U && read.read_only &&
+               read.relocation_kind == GlobalDfgRelocationKind::absolute &&
+               read.resolution == SemanticMachineDataReadResolution::absolute_relocation;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(model.machine_data_reads, [&](const auto& read) {
+        return read.address.offset == object_address + right_base_offset + 0x08U &&
+               read.width_bytes == 8U && read.read_only &&
+               read.relocation_kind == GlobalDfgRelocationKind::absolute &&
+               read.resolution == SemanticMachineDataReadResolution::absolute_relocation;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(model.machine_data_reads, [&](const auto& read) {
+        return read.address.offset == object_address + 0x40U && read.width_bytes == 8U && read.read_only &&
+               read.relocation_kind == GlobalDfgRelocationKind::absolute &&
+               read.resolution == SemanticMachineDataReadResolution::absolute_relocation;
+    })) << "The virtual method's receiver vptr is read at the shared virtual-base address.";
+    EXPECT_TRUE(std::ranges::any_of(model.machine_data_reads, [&](const auto& read) {
+        return read.address.offset == virtual_base_vtable && read.width_bytes == 8U && read.read_only &&
+               read.relocation_kind == GlobalDfgRelocationKind::absolute &&
+               read.resolution == SemanticMachineDataReadResolution::absolute_relocation;
+    })) << "The function target is loaded from the virtual-base vtable slot, not from an object field.";
+    for (const auto expected_table_read : {left_vbtable + 4U, right_vbtable + 4U}) {
+        EXPECT_TRUE(std::ranges::any_of(model.machine_data_reads, [&](const auto& read) {
+            return read.address.offset == expected_table_read && read.width_bytes == 4U &&
+                   read.mapped_byte_count == 4U && read.read_only &&
+                   read.resolution == SemanticMachineDataReadResolution::read_only_bytes;
+        }));
+    }
+    EXPECT_FALSE(std::ranges::any_of(model.frontiers, [](const SemanticFrontier& frontier) {
+        return frontier.reason == "opaque_address_root";
+    })) << "Successful vbtable evaluation must remove the opaque-root frontier for both field accesses.";
+
+    std::vector<GlobalDfgSliceOrigin> traversal_origins{
+        {input.function.key, left_vbase_value->id, false, (*graph)->graph_version},
+        {input.function.key, right_vbase_value->id, false, (*graph)->graph_version},
+        {virtual_base_method_input.function.key, method_field->id, false,
+         (**virtual_base_method_graph).graph_version},
+    };
+    const std::vector<SemanticReportFunction> report_functions{
+        {input, *graph,
+         "struct fx_VirtualBase { virtual unsigned int get_shared_value(void); unsigned int shared_value; };\n"
+         "struct fx_Left : virtual fx_VirtualBase { unsigned long long left_value; };\n"
+         "struct fx_Right : virtual fx_VirtualBase { unsigned long long right_value; };\n"
+         "struct fx_Diamond : fx_Left, fx_Right { unsigned int tail; };\n"
+         "void inspect_diamond(void) {\n"
+         "    fx_Diamond *complete = (fx_Diamond *)0x820000;\n"
+         "    // The left and right signed vbtable routes converge on one virtual base at complete+0x40.\n"
+         "    fx_VirtualBase *from_left = (fx_VirtualBase *)((char *)complete + 0x08 + 0x38);\n"
+         "    fx_VirtualBase *from_right = (fx_VirtualBase *)((char *)complete + 0x50 + 0x08 - 0x18);\n"
+         "    unsigned int read_value = from_left->get_shared_value();\n"
+         "    from_right->shared_value = 0x777;\n"
+         "}\n",
+         machine_data_regions, machine_data_relocations},
+        {virtual_base_method_input, *virtual_base_method_graph,
+         "unsigned int fx_VirtualBase::get_shared_value(void) {\n"
+         "    return ((fx_VirtualBase *)this)->shared_value;\n"
+         "}\n",
+         machine_data_regions, machine_data_relocations},
+    };
+    verify_semantic_reports(
+        *global_dfg, "VbtableRoutesResolveOneSharedVirtualBase",
+        "A virtual-inheritance diamond has two distinct base views whose vbptr/vbtable routes resolve to one shared "
+         "virtual-base address. A virtual call then follows that resolved object's vptr and read-only table slot to a "
+         "method that reads the shared field; source sketches are explanatory oracles only.",
+        report_functions, model,
+        {"The left route reads signed displacement +0x38 from its vbptr slot at complete+0x08, reaching complete+0x40.",
+         "The right route sign-extends signed displacement -0x18 from its vbptr slot at complete+0x58, also reaching "
+         "complete+0x40, then writes the same four-byte virtual-base field at +0x08.",
+         "Both computed virtual-base roots resolve to one object group and retain exact table-byte provenance.",
+         "A CALLIND through the shared base's vptr resolves the method slot, binds that exact receiver, and records the "
+         "method's four-byte field read at virtual-base-relative +0x08."},
+        {"Each object vbptr resolves through its exact absolute relocation; each displacement comes from the "
+         "corresponding read-only vbtable bytes, including the right table's little-endian E8 FF FF FF entry."},
+         {"The left and right intermediate base views are not asserted to be the same object.",
+          "The table-loaded address calculation is not ExactBits identity.",
+          "The vtable slot and receiver field remain separate memory objects even though the vptr routes to code."},
+        {}, traversal_origins,
+        {"The canonical Low P-code includes two LOADs per route before the field access: one for the vbptr-backed "
+         "table pointer and one for the signed vbtable entry.",
+         "The image report shows both absolute vbptr relocations and exact little-endian bytes at vbtable offsets "
+          "+0x04 and +0x104; the latter encodes -0x18."});
+
+    // Replacing only one signed table entry changes the data-derived virtual-base identity without rebuilding code.
+    auto mutated_table_bytes = table_bytes;
+    constexpr std::int32_t mutated_right_vbase_delta = 0x28;
+    const auto encoded_mutated_right_vbase_delta = static_cast<std::uint32_t>(mutated_right_vbase_delta);
+    for (std::uint32_t byte_index = 0; byte_index < sizeof(mutated_right_vbase_delta); ++byte_index)
+        mutated_table_bytes[0x104U + byte_index] =
+            static_cast<std::uint8_t>(encoded_mutated_right_vbase_delta >> (byte_index * 8U));
+    const std::vector<GlobalDfgMachineDataRegion> mutated_machine_data_regions{
+        machine_data_regions.front(),
+        GlobalDfgMachineDataRegion{Address{AddressSpaceId{"ram"}, left_vbtable}, mutated_table_bytes,
+                                   true, false, false},
+        machine_data_regions.back()};
+    const auto mutated_image_revision = global_dfg->replace_machine_data(
+        mutated_machine_data_regions, machine_data_relocations);
+    ASSERT_TRUE(mutated_image_revision) << mutated_image_revision.error().message;
+    const auto mutated_model_result = service->build(*global_dfg, "vbtable-diamond-table-mutated-v1");
+    ASSERT_TRUE(mutated_model_result) << mutated_model_result.error().message;
+    const auto& mutated_model = **mutated_model_result;
+    EXPECT_EQ(mutated_model.machine_data_snapshot_version, *mutated_image_revision);
+    const auto mutated_left_occurrence = dispatch_model_occurrence(
+        mutated_model, input.function.key, SemanticNodeKind::value, left_vbase_value->id);
+    const auto mutated_right_occurrence = dispatch_model_occurrence(
+        mutated_model, input.function.key, SemanticNodeKind::value, right_vbase_value->id);
+    ASSERT_TRUE(mutated_left_occurrence);
+    ASSERT_TRUE(mutated_right_occurrence);
+    // Resolve roots against the new generation, not the still-live original object-group indexes.
+    const auto mutated_object_group_for = [&](std::uint32_t occurrence) {
+        return std::ranges::find_if(mutated_model.object_groups, [&](const SemanticObjectGroup& group) {
+            return std::ranges::find(group.root_occurrences, occurrence) != group.root_occurrences.end();
+        });
+    };
+    const auto mutated_left_group = mutated_object_group_for(*mutated_left_occurrence);
+    const auto mutated_right_group = mutated_object_group_for(*mutated_right_occurrence);
+    ASSERT_NE(mutated_left_group, mutated_model.object_groups.end());
+    ASSERT_NE(mutated_right_group, mutated_model.object_groups.end());
+    EXPECT_NE(mutated_left_group->id, mutated_right_group->id)
+        << "The unchanged Low P-code must stop proving one shared virtual-base address after a table-only edit.";
+    const auto mutated_left_field = std::ranges::find_if(
+        mutated_model.fields, [&](const SemanticFieldObservation& candidate) {
+            return candidate.operation_occurrence == left_field->operation_occurrence;
+        });
+    const auto mutated_right_field = std::ranges::find_if(
+        mutated_model.fields, [&](const SemanticFieldObservation& candidate) {
+            return candidate.operation_occurrence == right_field->operation_occurrence;
+        });
+    ASSERT_NE(mutated_left_field, mutated_model.fields.end());
+    ASSERT_NE(mutated_right_field, mutated_model.fields.end());
+    EXPECT_NE(mutated_left_field->owner_group, mutated_right_field->owner_group)
+        << "Field observations must follow the table-derived addresses instead of stale shared-base evidence.";
+    EXPECT_FALSE(std::ranges::any_of(mutated_model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::same_object &&
+               ((relation.source_occurrence == *mutated_left_occurrence &&
+                 relation.destination_occurrence == *mutated_right_occurrence) ||
+                (relation.source_occurrence == *mutated_right_occurrence &&
+                 relation.destination_occurrence == *mutated_left_occurrence));
+    })) << "The new generation must retract the old equal-address proof.";
+    EXPECT_EQ(left_group->id, right_group->id)
+        << "The previously published model remains immutable after the underlying image revision changes.";
+
+    const std::vector<SemanticReportFunction> mutated_report_functions{
+        {input, *graph,
+         "struct fx_VirtualBase { virtual unsigned int get_shared_value(void); unsigned int shared_value; };\n"
+         "struct fx_Left : virtual fx_VirtualBase { unsigned long long left_value; };\n"
+         "struct fx_Right : virtual fx_VirtualBase { unsigned long long right_value; };\n"
+         "struct fx_Diamond : fx_Left, fx_Right { unsigned int tail; };\n"
+         "void inspect_diamond_after_table_edit(void) {\n"
+         "    fx_Diamond *complete = (fx_Diamond *)0x820000;\n"
+         "    fx_VirtualBase *from_left = (fx_VirtualBase *)((char *)complete + 0x08 + 0x38);\n"
+         "    fx_VirtualBase *from_right = (fx_VirtualBase *)((char *)complete + 0x58 + 0x28);\n"
+         "    unsigned int read_value = from_left->get_shared_value();\n"
+         "    from_right->shared_value = 0x777;\n"
+         "}\n",
+         mutated_machine_data_regions, machine_data_relocations},
+        {virtual_base_method_input, *virtual_base_method_graph,
+         "unsigned int fx_VirtualBase::get_shared_value(void) {\n"
+         "    return ((fx_VirtualBase *)this)->shared_value;\n"
+         "}\n",
+         machine_data_regions, machine_data_relocations},
+    };
+    verify_semantic_reports(
+        *global_dfg, "VbtableDataMutationRetractsSharedVirtualBase",
+        "The same function body and vbptr relocations are analyzed after only the right signed vbtable entry changes. "
+        "The left route remains at complete+0x40, while the right route now resolves to complete+0x80.",
+        mutated_report_functions, mutated_model,
+        {"The left virtual-base pointer still resolves through signed table value +0x38 to complete+0x40.",
+         "The right virtual-base pointer now resolves through signed table value +0x28 from its slot at +0x58 to "
+         "complete+0x80.",
+         "The read and write fields now belong to different object groups, with no SameObject relation between "
+         "the virtual-base roots."},
+        {"The only image-content mutation is the four-byte right table entry at vbtable+0x104."},
+        {"The previous table generation's equal-address proof is not reused in the rebuilt model."},
+        {}, traversal_origins,
+        {"Both reports retain identical canonical Low P-code and CFG operation sequences; only the installed "
+         "read-only image bytes differ."});
+
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const auto& span) {
+        return span.name == "class_recovery.build";
+    }));
+    const auto build_span = std::ranges::find(
+        spans.spans(), "class_recovery.build", &recode::runtime::telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(build_span, spans.spans().end());
+    const auto relation_count = std::ranges::find(
+        build_span->attributes, "class_recovery.table_backed_subobject_relation_count",
+        &recode::runtime::telemetry::Field::key);
+    ASSERT_NE(relation_count, build_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(relation_count->value));
+    EXPECT_EQ(std::get<std::int64_t>(relation_count->value), 2);
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const auto& record) {
+        return record.component == "class_recovery" &&
+               std::ranges::any_of(record.fields, [](const recode::runtime::telemetry::Field& field) {
+                   return field.key == "table_backed_subobject_relation_count" &&
+                          std::holds_alternative<std::int64_t>(field.value) &&
+                          std::get<std::int64_t>(field.value) == 2;
+               });
+    })) << "The build log should count accepted virtual-base relations without recording image bytes.";
+}
+
+/// Verifies an exact vbptr relocation cannot make an absent vbtable entry appear to be a known virtual-base offset.
+/// The field access remains visible for analysis, but no equal-address or subobject proof is allowed without bytes.
+TEST(ClassRecoveryDispatchIntegration, KeepsUnmappedVirtualBaseTableEntryUnresolved) {
+    recode::runtime::telemetry::SpanCaptureScope spans;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    constexpr std::uint64_t entry = 0xd40000U;
+    constexpr std::uint64_t object_address = 0x830000U;
+    constexpr std::uint64_t external_vbtable = 0x870000U;
+    const std::string function_name{"unmapped_vbtable_entry_stays_symbolic"};
+    const auto complete_pointer = storage("unique", entry + 0x100U, 8U);
+    const auto vbptr_slot = storage("unique", entry + 0x108U, 8U);
+    const auto vbptr = storage("unique", entry + 0x110U, 8U);
+    const auto entry_address = storage("unique", entry + 0x118U, 8U);
+    const auto delta32 = storage("unique", entry + 0x120U, 4U);
+    const auto delta64 = storage("unique", entry + 0x128U, 8U);
+    const auto virtual_base = storage("unique", entry + 0x130U, 8U);
+    const auto field_address = storage("unique", entry + 0x138U, 8U);
+    const auto field_value = storage("unique", entry + 0x140U, 4U);
+    const auto input = function_input(function_name, "ram", entry, {
+        instruction(function_name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::copy, complete_pointer, {storage("const", object_address, 8U)}),
+            operation(PcodeOpcode::int_add, vbptr_slot,
+                      {complete_pointer, storage("const", 0x08U, 8U)}),
+            operation(PcodeOpcode::load, vbptr,
+                      {storage("const", 1U, 8U), vbptr_slot}, memory_space("ram")),
+            operation(PcodeOpcode::int_add, entry_address,
+                      {vbptr, storage("const", 4U, 8U)}),
+            operation(PcodeOpcode::load, delta32,
+                      {storage("const", 1U, 8U), entry_address}, memory_space("ram")),
+            operation(PcodeOpcode::int_sext, delta64, {delta32}),
+            operation(PcodeOpcode::int_add, virtual_base, {vbptr_slot, delta64}),
+            operation(PcodeOpcode::int_add, field_address,
+                      {virtual_base, storage("const", 0x08U, 8U)}),
+            operation(PcodeOpcode::load, field_value,
+                      {storage("const", 1U, 8U), field_address}, memory_space("ram")),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+    const auto graph = global_dfg->build_function(input);
+    ASSERT_TRUE(graph) << graph.error().message;
+
+    // The object pointer is known, but its vbptr resolves outside the installed image and the table bytes are absent.
+    const std::vector<std::uint8_t> object_bytes(0x10U, 0U);
+    const std::vector<GlobalDfgMachineDataRegion> machine_data_regions{{
+        Address{AddressSpaceId{"ram"}, object_address}, object_bytes, true, false, false}};
+    const std::vector<GlobalDfgMachineDataRelocation> machine_data_relocations{{
+        Address{AddressSpaceId{"ram"}, object_address + 0x08U}, 8U,
+        Address{AddressSpaceId{"ram"}, external_vbtable}, 0, GlobalDfgRelocationKind::absolute}};
+    const auto image_revision = global_dfg->replace_machine_data(machine_data_regions, machine_data_relocations);
+    ASSERT_TRUE(image_revision) << image_revision.error().message;
+
+    // Select the computed pointer SSA version as the stable traversal origin for the partial resolution report.
+    const auto* virtual_base_value = [&]() -> const GlobalDfgValue* {
+        const auto found = std::ranges::find_if((*graph)->values, [&](const GlobalDfgValue& value) {
+            return value.storage == virtual_base && value.defining_operation.has_value();
+        });
+        return found == (*graph)->values.end() ? nullptr : &*found;
+    }();
+    ASSERT_NE(virtual_base_value, nullptr);
+    const auto model_result = service->build(*global_dfg, "unmapped-vbtable-entry-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    EXPECT_EQ(model.machine_data_snapshot_version, *image_revision);
+    const auto virtual_base_occurrence = dispatch_model_occurrence(
+        model, input.function.key, SemanticNodeKind::value, virtual_base_value->id);
+    ASSERT_TRUE(virtual_base_occurrence);
+
+    // Keep the source object occurrence separate from the unresolved virtual-base pointer for the negative proof.
+    const auto* complete_pointer_value = [&]() -> const GlobalDfgValue* {
+        const auto found = std::ranges::find_if((*graph)->values, [&](const GlobalDfgValue& value) {
+            return value.storage == complete_pointer && value.defining_operation.has_value();
+        });
+        return found == (*graph)->values.end() ? nullptr : &*found;
+    }();
+    ASSERT_NE(complete_pointer_value, nullptr);
+    const auto complete_pointer_occurrence = dispatch_model_occurrence(
+        model, input.function.key, SemanticNodeKind::value, complete_pointer_value->id);
+    ASSERT_TRUE(complete_pointer_occurrence);
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        const bool endpoints_match =
+            (relation.source_occurrence == *complete_pointer_occurrence &&
+             relation.destination_occurrence == *virtual_base_occurrence) ||
+            (relation.source_occurrence == *virtual_base_occurrence &&
+             relation.destination_occurrence == *complete_pointer_occurrence);
+        return endpoints_match && (relation.kind == SemanticRelationKind::same_object ||
+                                   relation.kind == SemanticRelationKind::subobject);
+    })) << "The unresolved table load cannot prove the computed pointer equals or adjusts the complete object.";
+    EXPECT_FALSE(model.frontiers.empty())
+        << "The missing table bytes must remain an explicit analysis frontier instead of a fabricated offset.";
+    EXPECT_TRUE(std::ranges::any_of(model.machine_data_reads, [&](const SemanticMachineDataReadFact& read) {
+        return read.address.offset == object_address + 0x08U && read.width_bytes == 8U && read.read_only &&
+               read.resolution == SemanticMachineDataReadResolution::absolute_relocation;
+    })) << "The known vbptr relocation remains available even though its target table is absent.";
+    EXPECT_FALSE(std::ranges::any_of(model.machine_data_reads, [&](const SemanticMachineDataReadFact& read) {
+        return read.address.offset == external_vbtable + 4U &&
+               read.resolution == SemanticMachineDataReadResolution::read_only_bytes;
+    })) << "No read-only-byte fact may be invented for the unmapped signed table entry.";
+    const auto field_value_record = std::ranges::find_if((*graph)->values, [&](const GlobalDfgValue& value) {
+        return value.storage == field_value && value.defining_operation.has_value();
+    });
+    ASSERT_NE(field_value_record, (*graph)->values.end());
+    const auto field_operation = dispatch_model_occurrence(
+        model, input.function.key, SemanticNodeKind::operation, *field_value_record->defining_operation);
+    ASSERT_TRUE(field_operation);
+    const auto unresolved_field = std::ranges::find_if(
+        model.fields, [&](const SemanticFieldObservation& candidate) {
+            return candidate.operation_occurrence == *field_operation;
+        });
+    ASSERT_NE(unresolved_field, model.fields.end());
+    EXPECT_EQ(unresolved_field->byte_offset, 0x08)
+        << "The +0x08 access is exact relative to its computed pointer even while that pointer's owner is unknown.";
+    EXPECT_EQ(unresolved_field->access_width_bytes, 4U);
+    ASSERT_LT(unresolved_field->owner_group, model.object_groups.size());
+    EXPECT_TRUE(model.object_groups[unresolved_field->owner_group].incomplete);
+    EXPECT_TRUE(!model.object_groups[unresolved_field->owner_group].origin ||
+                model.object_groups[unresolved_field->owner_group].origin->kind == SemanticObjectOriginKind::unknown)
+        << "The relative field row must not silently acquire the complete object's absolute origin.";
+
+    const std::vector<GlobalDfgSliceOrigin> traversal_origins{{
+        input.function.key, virtual_base_value->id, false, (*graph)->graph_version}};
+    const std::vector<SemanticReportFunction> report_functions{{
+        input, *graph,
+        "struct fx_VirtualBase { unsigned long long identity; unsigned int shared_value; };\n"
+        "struct fx_Derived : virtual fx_VirtualBase { unsigned int own_value; };\n"
+        "void inspect_unknown_table(void) {\n"
+        "    fx_Derived *object = (fx_Derived *)0x830000;\n"
+        "    void **vbtable = *(void ***)((char *)object + 0x08);\n"
+        "    int signed_delta = *(int *)((char *)vbtable + 0x04); // The table is outside the captured image.\n"
+        "    fx_VirtualBase *base = (fx_VirtualBase *)((char *)object + 0x08 + signed_delta);\n"
+        "    unsigned int value = base->shared_value;\n"
+        "}\n",
+        machine_data_regions, machine_data_relocations}};
+    verify_semantic_reports(
+        *global_dfg, "UnmappedVbtableEntryRemainsUnresolved",
+        "An exact vbptr relocation points to an external address, but no bytes for its signed vbtable entry are "
+        "installed. The service must preserve the address dependency and mark the derived field owner unresolved.",
+        report_functions, model,
+        {"The object vbptr slot resolves to ram:0x870000 through an exact absolute relocation.",
+         "The table-entry LOAD at ram:0x870004 has no captured bytes, so no exact virtual-base address is known."},
+        {"A virtual-base displacement may exist at runtime, but its value and resulting object identity are unknown."},
+        {"No fixed virtual-base offset or must-strength SameObject relation is inferred from the missing table entry; "
+         "the exact field +0x08 remains relative only to the unresolved computed pointer view."},
+        {}, traversal_origins,
+        {"The image section lists the known object relocation and leaves the external table unmapped; traversal "
+         "ends at the table-entry dependency frontier rather than a guessed constant."});
+
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const auto& span) {
+        return span.name == "class_recovery.build";
+    }));
+}
+
 } // namespace recode::services::class_recovery::dispatch_tests

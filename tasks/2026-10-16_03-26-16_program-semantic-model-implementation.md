@@ -1939,3 +1939,76 @@ Global DFG and Class Recovery focused suites are green after the reviewed proven
 ### Final Outcome
 
 The requested checkpoint contains the current Program Semantic Model service foundation, contracts, Global DFG changes, tests, documentation, and reviewed reports. This commit is a save point, not completion of the overall implementation gates.
+## 2026-10-16 21:25 UTC - Signed Virtual-Base Table Routes
+
+### Execution Timeline
+
+- 21:04-21:25 UTC: Continued from checkpoint commit `c9c332fd`, adding and reviewing the S2.8 virtual-base address path and paired report output.
+- The first exact-name filtered wrapper invocation returned exit code zero but ran **0 GoogleTests**. `LastTest.log` exposed the non-matching filter; this run is excluded from passing-test evidence.
+- A full rewrite run executed all 62 tests and parsed 1,863 Mermaid diagrams. A later full run correctly caught an over-specific relation expectation; inspection showed address normalization anchored the proven result at the constant complete-object root, not at the copied temporary. The fixture and assertion were corrected to use the machine-backed root and the fixture was aligned with the plan's vbptr-relative signed offsets.
+
+### Implementation Details
+
+- [class_recovery_service.cppm](../services/class-recovery/src/class_recovery_service.cppm) evaluates address roots that depend on bounded image LOADs, retains exact machine-image read provenance, and only joins computed object views after the evaluator proves one concrete address. It records a must-strength byte-relative relation with the address-calculation and LOAD supports, and counts accepted table-backed subobject relations in the build span and structured completion log.
+- [class_recovery_dispatch_integration_tests.cppm](../services/class-recovery/tests/class_recovery_dispatch_integration_tests.cppm) now covers two vbptr routes to one address: left slot `+0x08` plus signed table value `+0x38`, and right slot `+0x58` plus sign-extended `-0x18`; both reach complete-object `+0x40`. It asserts shared virtual-base grouping and field ownership, while keeping the intermediate right-base view separate.
+- The same fixture changes only the right table entry to `+0x28`, rebuilds the semantic model against the new image revision, and proves the virtual-base roots and their field owners split while the earlier model remains immutable.
+- A second case relocates a vbptr to an unmapped external table. The model keeps the exact field `+0x08` relative to an incomplete computed pointer view, retains the relocation read, and reports an `opaque_address_root` frontier without a must SameObject/Subobject claim.
+- [class_recovery_tests.cppm](../services/class-recovery/tests/class_recovery_tests.cppm) and [global_dfg_report_generator.cppm](../services/global_dfg/tests/global_dfg_report_generator.cppm) expose installed image regions/bytes and relocation formulas in the paired reports. The test guide now describes these S2.8 scenarios in [README.md](../services/class-recovery/tests/README.md).
+- Added paired raw Global DFG and semantic-model snapshots for the resolved diamond, data-only table mutation, and unmapped table entry.
+
+### Problems and Resolutions
+
+- The initial report filter used the test's exact name but the target executable contained no matching registered case at that point; CTest treated zero selected tests as success. A wildcard dispatch-suite filter was used thereafter, and `LastTest.log` confirmed all three dispatch tests ran.
+- An initial assertion expected a relation directly from the copied complete-pointer value. The generated model correctly retained the constant pointer source as the normalized address root and separately preserved the copy's exact-bit fact. The test now resolves and asserts that root rather than assuming an intermediate value survives normalization.
+- The table entry is relative to the vbptr slot in the supplied fixture plan. The fixture now uses `slot + signed_i32`, including a negative right-side entry, rather than adding the table value to an unrelated base register.
+
+### Validation
+
+- `.\build.bat class_recovery --test --gtest_filter=* --snapshot-mode=rewrite`: one full run passed all 62 GoogleTests and the Mermaid validator (CTest 23.28 s); this was before the final unknown-table and data-only mutation assertions were added.
+- `.\build.bat class_recovery --test --gtest_filter=*Vbtable* --snapshot-mode=rewrite`: the resolved-route case passed; the exact prior filter had run zero tests and was not counted.
+- `.\build.bat class_recovery --test --gtest_filter=*UnmappedVirtualBase* --snapshot-mode=rewrite`: the unknown-table case passed; the test executable took 0.25 s and Mermaid validation took 41.20 s while the report corpus cache was cold.
+- `.\build.bat class_recovery --test --gtest_filter=ClassRecoveryDispatchIntegration.* --snapshot-mode=rewrite`: all 3 dispatch integration tests passed; CTest took 14.85 s, including 14.68 s Mermaid validation. The final report corpus validator accepted all diagrams.
+- Two intermediate full rewrite attempts failed one new assertion each while the fixture origin and relation expectation were being corrected (8.01 s and 7.94 s GoogleTest runs); all other tests passed on those attempts. These failures were assertion mistakes in the new test, not hidden or counted as green.
+- The full Class Recovery VERIFY suite and affected Global DFG suite have not yet been run after the final fixture/report changes. No full-project suite, formatter, or static analysis was run.
+
+### Performance and Process Reflection
+
+This continuation used about 21 minutes wall-clock. Approximately 7 minutes were spent changing the address-resolution path and authoring the three report scenarios; about 5 minutes were spent inspecting the plan and validating the model/report semantics; build and Mermaid waits consumed about 6 minutes across the focused and full runs, with the remainder spent diagnosing the relation-root mismatch and the non-matching test filter. Repeated snapshot rewrite/validation was necessary because the emitted image evidence and route assertions changed. A full dispatch wildcard was used once the exact filter returned zero tests. No parallel agents, extra worktrees, package downloads, or merge conflicts occurred. Future iterations can save time by checking `LastTest.log` for a nonzero case count immediately after any focused GoogleTest filter and by grouping related report snapshots into one final rewrite/verify cycle.
+
+### Final Outcome
+
+The S2.8 slice now demonstrates signed vbptr-relative table evaluation, convergence to one shared virtual-base address, data-only invalidation, unresolved external table behavior, exact local field offsets, telemetry, and paired reports. Its focused dispatch suite is green. S2.8 still lacks the planned constructor-phase and virtual-call receiver variants, and the broader P0-P12, remaining S1/S2/S3/M/L fixtures, durable-residency and 200k-function release gates remain open; the overall implementation goal is active.
+## 2026-10-16 21:50 UTC - Virtual-Base Virtual Dispatch and Checkpoint Preparation
+
+### Execution Timeline
+
+- 21:43-21:50 UTC: Completed the S2.8 virtual-base dispatch slice after the two signed vbtable routes and unmapped-table case. Reviewed the final test fixture, generated raw/semantic reports, working-tree scope, and the most recent CTest log before preparing the requested save-point commit.
+- Confirmed the earlier attempted S2.9 construction/destruction-phase test was not applied; no unvalidated partial test is part of this checkpoint.
+
+### Implementation Details
+
+- [class_recovery_dispatch_integration_tests.cppm](../services/class-recovery/tests/class_recovery_dispatch_integration_tests.cppm) now sends the shared virtual-base pointer through an image-backed vptr and function slot to an actual `CALLIND` method body. Assertions check the concrete method candidate with residual unknown alternatives, the RCX call-argument binding to the callee entry, and the method's field read at virtual-base offset `+0x08`.
+- The resolved virtual-base route, table-data-only mutation, and unmapped external table cases each have paired semantic-model and raw Global DFG report snapshots under their categorized `reports/semantic_model/` and `reports/global_dfg/control_flow/` folders. The reports include the exact installed image bytes and relocation formulas that justify the target and signed table offsets.
+- [class_recovery_service.cppm](../services/class-recovery/src/class_recovery_service.cppm) retains bounded machine-read provenance, joins computed roots only when they resolve to one exact address within a function activation, and derives table-backed subobject relations from the supporting LOAD route. The build span and completion log expose the count of accepted table-backed relations.
+- The task report has been updated to distinguish this fully tested S2.8 increment from the still-pending constructor/destructor chronology and the broader design gates.
+
+### Problems and Resolutions
+
+- The initial S2.8 report did not show why the virtual method candidate was resolvable. Paired reports now render the installed image regions and relocations, so the vptr and function-slot evidence can be checked directly against the target candidate.
+- An earlier filtered test invocation had selected zero GoogleTests. The filter issue was caught in `LastTest.log`; only nonzero runs are counted below.
+
+### Validation
+
+- `.\build.bat class_recovery --test --gtest_filter=ClassRecoveryDispatchIntegration.* --snapshot-mode=rewrite`: all 3 dispatch integration tests passed, and Mermaid validation accepted the report corpus.
+- `.\build.bat class_recovery --test --gtest_filter=* --snapshot-mode=rewrite`: all 63 GoogleTests passed; Mermaid validation passed. CTest took approximately 18.28 s.
+- `.\build.bat class_recovery --test --gtest_filter=* --snapshot-mode=verify`: all 63 GoogleTests passed; Mermaid validation parsed 1,919 diagrams across 301 Markdown reports. CTest took approximately 20.44 s; wrapper wall time was about 84 s due to snapshot-mode reconfiguration and module rebuild.
+- The latest `build/Testing/Temporary/LastTest.log` confirms the 63-test executable and Mermaid validator both passed. `git diff --check` found no whitespace errors; only expected LF-to-CRLF working-copy notices were printed.
+- No full-project test suite, formatter, or static-analysis command was run.
+
+### Performance and Process Reflection
+
+This slice took about seven minutes wall-clock from final S2.8 review to checkpoint preparation. Roughly two minutes went to code/report review and execution-report updates; focused and full validation consumed most of the remaining time, with the VERIFY mode transition/rebuild accounting for about 84 seconds. The focused dispatch suite ran once, and the complete suite ran once each in REWRITE and VERIFY because report output changed and needed both regeneration and stable-baseline proof. The earlier zero-test filter wasted one short wrapper invocation; subsequent validation confirmed test counts in `LastTest.log`. No agents, worktree conflicts, or duplicate implementation occurred.
+
+### Final Outcome
+
+The S2.8 virtual-base slice now includes signed positive/negative vbtable offsets, convergence of two routes to one base, an actual virtual call through that base, mutation-driven invalidation, unresolved external-table behavior, paired visual reports, and telemetry counters. The checkpoint is ready for the user-requested commit. S2.9 construction/destruction chronology and the remaining P0-P12 design acceptance gates are still open; the overall implementation goal remains active.
