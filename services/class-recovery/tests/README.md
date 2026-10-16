@@ -68,6 +68,10 @@ documentation-only oracles and are never passed to the analyzer.
   or permit lifetime termination, verifies the resulting shared versus split field views and boundary frontier,
   round-trips the contract through schema-v15 persistence, checks span attributes, and emits paired semantic/raw
   reports for both interpretations. Duplicate target summaries are rejected before analysis.
+  `VtableDiscoveryUnlocksMoreDiscovery` first resolves an image-relocated CALLIND to a writer callee, then uses the
+  callee's interprocedural global STORE to discover a second CALLIND target in a later immutable overlay epoch. It
+  verifies that the second callee's +0x20 field is included, that residual unknown remains open, and that no derived
+  target is published to shared Global DFG state; it emits paired semantic-model and raw graph reports.
 - [class_recovery_stress_tests.cppm](class_recovery_stress_tests.cppm) verifies that edge-specific PHI alternatives
   retain two distinct object sources and two distinct contexts when both alternatives reach the same field offset.
   It rejects unsupported same-object and same-type conclusions, checks a loop-carried object pointer with a bounded

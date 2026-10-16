@@ -2037,4 +2037,265 @@ TEST(ClassRecoveryDispatchIntegration, AppliesExternalLifetimeEffectContracts) {
         {"The external lifetime summary is preserved in the durable model manifest and changes its content identity."});
 }
 
+/// Verifies that a callee reached through an image-backed CALLIND can expose a second CALLIND target.
+/// The driver first loads the address of A from an exact relocation; A writes B's address into a mutable global
+/// slot; the driver then loads that slot and calls B, whose body reads an object field through the original receiver.
+/// This scenario requires more than one immutable query-overlay epoch and forbids manual target publication.
+TEST(ClassRecoveryDispatchIntegration, VtableDiscoveryUnlocksMoreDiscovery) {
+    recode::runtime::telemetry::SpanCaptureScope spans;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    const auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    const auto profile = **profile_result;
+
+    constexpr std::uint64_t driver_entry = 0xd62000U;
+    constexpr std::uint64_t writer_entry = 0xd62100U;
+    constexpr std::uint64_t reader_entry = 0xd62200U;
+    constexpr std::uint64_t image_target_slot = 0x8a0000U;
+    constexpr std::uint64_t shared_target_slot = 0x8a0100U;
+    const std::string driver_name{"feedback_dispatch_driver"};
+    const std::string writer_name{"feedback_target_writer_A"};
+    const std::string reader_name{"feedback_field_reader_B"};
+    const auto saved_receiver = storage("register", 0x18U, 8U);
+    const auto first_target = storage("unique", driver_entry + 0x100U, 8U);
+    const auto second_target = storage("unique", driver_entry + 0x108U, 8U);
+    const auto second_receiver = storage("register", 0x08U, 8U);
+    auto driver = function_input(driver_name, "ram", driver_entry, {
+        instruction(driver_name, Address{AddressSpaceId{"ram"}, driver_entry}, {
+            operation(PcodeOpcode::copy, saved_receiver, {storage("register", 0x08U, 8U)}),
+            operation(PcodeOpcode::load, first_target,
+                      {storage("const", 1U, 8U), storage("const", image_target_slot, 8U)},
+                      memory_space("ram")),
+        }),
+        one_operation_instruction(
+            driver_name, "ram", driver_entry + 1U,
+            operation(PcodeOpcode::call_ind, std::nullopt, {first_target}),
+            recode::core::FlowInfo{recode::core::FlowKind::indirect_call, std::nullopt,
+                                   first_target, true, false}),
+        instruction(driver_name, Address{AddressSpaceId{"ram"}, driver_entry + 2U}, {
+            operation(PcodeOpcode::copy, second_receiver, {saved_receiver}),
+            operation(PcodeOpcode::load, second_target,
+                      {storage("const", 1U, 8U), storage("const", shared_target_slot, 8U)},
+                      memory_space("ram")),
+        }),
+        one_operation_instruction(
+            driver_name, "ram", driver_entry + 3U,
+            operation(PcodeOpcode::call_ind, std::nullopt, {second_target}),
+            recode::core::FlowInfo{recode::core::FlowKind::indirect_call, std::nullopt,
+                                   second_target, true, false}),
+        one_operation_instruction(
+            driver_name, "ram", driver_entry + 4U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+    driver.calling_convention_profile = profile;
+
+    auto writer = function_input(writer_name, "ram", writer_entry, {
+        instruction(writer_name, Address{AddressSpaceId{"ram"}, writer_entry}, {
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), storage("const", shared_target_slot, 8U),
+                       storage("const", reader_entry, 8U)}, memory_space("ram")),
+        }),
+        one_operation_instruction(
+            writer_name, "ram", writer_entry + 1U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+    writer.calling_convention_profile = profile;
+
+    const auto receiver = storage("register", 0x08U, 8U);
+    const auto field_address = storage("unique", reader_entry + 0x100U, 8U);
+    const auto field_value = storage("unique", reader_entry + 0x108U, 4U);
+    const auto returned_field_copy = storage("unique", reader_entry + 0x110U, 4U);
+    auto reader = function_input(reader_name, "ram", reader_entry, {
+        one_operation_instruction(
+            reader_name, "ram", reader_entry,
+            operation(PcodeOpcode::int_add, field_address,
+                      {receiver, storage("const", 0x20U, 8U)})),
+        one_operation_instruction(
+            reader_name, "ram", reader_entry + 1U,
+            operation(PcodeOpcode::load, field_value,
+                      {storage("const", 1U, 8U), field_address}, memory_space("ram"))),
+        one_operation_instruction(
+            reader_name, "ram", reader_entry + 2U,
+            operation(PcodeOpcode::copy, returned_field_copy, {field_value})),
+        one_operation_instruction(
+            reader_name, "ram", reader_entry + 3U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+    reader.calling_convention_profile = profile;
+
+    const auto driver_graph = global_dfg->build_function(driver);
+    const auto writer_graph = global_dfg->build_function(writer);
+    const auto reader_graph = global_dfg->build_function(reader);
+    ASSERT_TRUE(driver_graph) << driver_graph.error().message;
+    ASSERT_TRUE(writer_graph) << writer_graph.error().message;
+    ASSERT_TRUE(reader_graph) << reader_graph.error().message;
+    ASSERT_EQ((*driver_graph)->call_boundaries.size(), 2U);
+
+    const auto image_revision = global_dfg->replace_machine_data(
+        {GlobalDfgMachineDataRegion{Address{AddressSpaceId{"ram"}, image_target_slot},
+                                    std::vector<std::uint8_t>(8U, 0U), true, false, false},
+         GlobalDfgMachineDataRegion{Address{AddressSpaceId{"ram"}, shared_target_slot},
+                                    std::vector<std::uint8_t>(8U, 0U), false, false, false}},
+        {{Address{AddressSpaceId{"ram"}, image_target_slot}, 8U,
+          Address{AddressSpaceId{"ram"}, writer_entry}, 0, GlobalDfgRelocationKind::absolute}});
+    ASSERT_TRUE(image_revision) << image_revision.error().message;
+
+    const auto model_result = service->build(*global_dfg, "vtable-feedback-two-step-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    ASSERT_EQ(model.indirect_call_targets.size(), 2U);
+
+    /// Locates the target fact by its source CALLIND operation's stable model occurrence.
+    /// @param call Low-P-code call boundary whose target is being verified.
+    /// @return Target fact created by automatic discovery for call, or the end iterator if it was omitted.
+    /// @pre call belongs to the driver's pinned local graph and model was built from that graph generation.
+    const auto target_fact_for = [&](const GlobalDfgCallBoundary& call) {
+        const auto operation_occurrence = dispatch_model_occurrence(
+            model, driver.function.key, SemanticNodeKind::operation, call.operation);
+        if (!operation_occurrence)
+            return model.indirect_call_targets.end();
+        return std::ranges::find(model.indirect_call_targets, *operation_occurrence,
+                                 &SemanticIndirectCallTargetFact::call_occurrence);
+    };
+    const auto first_target_fact = target_fact_for((*driver_graph)->call_boundaries[0]);
+    const auto second_target_fact = target_fact_for((*driver_graph)->call_boundaries[1]);
+    ASSERT_NE(first_target_fact, model.indirect_call_targets.end());
+    ASSERT_NE(second_target_fact, model.indirect_call_targets.end());
+    ASSERT_EQ(first_target_fact->candidate_entries.size(), 1U);
+    EXPECT_EQ(first_target_fact->candidate_entries.front(), (Address{AddressSpaceId{"ram"}, writer_entry}));
+    ASSERT_EQ(second_target_fact->candidate_entries.size(), 1U);
+    EXPECT_EQ(second_target_fact->candidate_entries.front(), (Address{AddressSpaceId{"ram"}, reader_entry}))
+        << "The second target must come from A's interprocedural global STORE, not a manual target row.";
+    ASSERT_EQ(first_target_fact->candidate_function_indexes.size(), 1U);
+    ASSERT_EQ(second_target_fact->candidate_function_indexes.size(), 1U);
+    EXPECT_EQ(model.functions[first_target_fact->candidate_function_indexes.front()].function, writer.function.key);
+    EXPECT_EQ(model.functions[second_target_fact->candidate_function_indexes.front()].function, reader.function.key);
+    const auto second_call_occurrence = dispatch_model_occurrence(
+        model, driver.function.key, SemanticNodeKind::operation,
+        (*driver_graph)->call_boundaries[1].operation);
+    ASSERT_TRUE(second_call_occurrence);
+    const auto reader_receiver_entry = std::ranges::find_if((*reader_graph)->values, [&](const GlobalDfgValue& value) {
+        return value.kind == GlobalDfgValueKind::local_entry && value.storage == receiver;
+    });
+    ASSERT_NE(reader_receiver_entry, (*reader_graph)->values.end());
+    const auto reader_receiver_occurrence = dispatch_model_occurrence(
+        model, reader.function.key, SemanticNodeKind::value, reader_receiver_entry->id);
+    ASSERT_TRUE(reader_receiver_occurrence);
+    EXPECT_TRUE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::call_argument &&
+               relation.destination_occurrence == *reader_receiver_occurrence &&
+               relation.boundary_occurrence == *second_call_occurrence;
+    })) << "The discovered B target must participate in receiver binding at the second callsite.";
+    EXPECT_FALSE(model.complete) << "The two candidates are known, while both CALLIND residuals remain conservative.";
+
+    const auto reader_load = std::ranges::find_if((*reader_graph)->values, [&](const GlobalDfgValue& value) {
+        return value.storage == field_value && value.defining_operation.has_value();
+    });
+    ASSERT_NE(reader_load, (*reader_graph)->values.end());
+    const auto reader_load_occurrence = dispatch_model_occurrence(
+        model, reader.function.key, SemanticNodeKind::operation, *reader_load->defining_operation);
+    ASSERT_TRUE(reader_load_occurrence);
+    EXPECT_TRUE(std::ranges::any_of(model.fields, [&](const SemanticFieldObservation& field) {
+        return field.operation_occurrence == *reader_load_occurrence && field.byte_offset == 0x20 &&
+               field.access_width_bytes == 4U;
+    })) << "The newly exposed B body must contribute its exact +0x20/4 field observation.";
+
+    const auto first_shared_snapshot = global_dfg->get_call_site_snapshot(
+        (*driver_graph)->call_boundaries[0].id);
+    const auto second_shared_snapshot = global_dfg->get_call_site_snapshot(
+        (*driver_graph)->call_boundaries[1].id);
+    ASSERT_TRUE(first_shared_snapshot) << first_shared_snapshot.error().message;
+    ASSERT_TRUE(second_shared_snapshot) << second_shared_snapshot.error().message;
+    EXPECT_TRUE(first_shared_snapshot->targets.functions.empty());
+    EXPECT_TRUE(second_shared_snapshot->targets.functions.empty())
+        << "Feedback targets belong to this build's immutable overlay and must not leak into shared Global DFG state.";
+
+    const auto build_span = std::ranges::find(spans.spans(), "class_recovery.build",
+                                               &recode::runtime::telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(build_span, spans.spans().end());
+    /// Looks up one named attribute on the captured semantic-build span.
+    /// @param name Bounded OpenTelemetry attribute key emitted by the Class Recovery build stage.
+    /// @return Matching captured attribute, or the end iterator if instrumentation omitted it.
+    const auto span_attribute = [&](std::string_view name) {
+        return std::ranges::find(build_span->attributes, name, &recode::runtime::telemetry::Field::key);
+    };
+    const auto productive_rounds = span_attribute(
+        "class_recovery.static_dispatch_feedback_productive_round_count");
+    const auto total_rounds = span_attribute("class_recovery.static_dispatch_feedback_round_count");
+    const auto round_budget = span_attribute("class_recovery.static_dispatch_feedback_round_budget_exhausted");
+    const auto evaluation_budget = span_attribute(
+        "class_recovery.static_dispatch_feedback_evaluation_budget_exhausted");
+    ASSERT_NE(productive_rounds, build_span->attributes.end());
+    ASSERT_NE(total_rounds, build_span->attributes.end());
+    ASSERT_NE(round_budget, build_span->attributes.end());
+    ASSERT_NE(evaluation_budget, build_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(productive_rounds->value));
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(total_rounds->value));
+    ASSERT_TRUE(std::holds_alternative<bool>(round_budget->value));
+    ASSERT_TRUE(std::holds_alternative<bool>(evaluation_budget->value));
+    EXPECT_GE(std::get<std::int64_t>(productive_rounds->value), 2);
+    EXPECT_GE(std::get<std::int64_t>(total_rounds->value), 3);
+    EXPECT_FALSE(std::get<bool>(round_budget->value));
+    EXPECT_FALSE(std::get<bool>(evaluation_budget->value));
+    EXPECT_FALSE(std::ranges::any_of(model.frontiers, [](const SemanticFrontier& frontier) {
+        return frontier.reason == "static_dispatch_feedback_round_budget";
+    }));
+
+    const std::vector<SemanticReportFunction> report_functions{
+        {driver, *driver_graph,
+         "unsigned run_dispatches(Object *object) {\n"
+         "    void (*first)(Object *) = *(void (**)(Object *))0x8a0000;\n"
+         "    first(object); // The exact read-only image relocation selects A.\n"
+         "    void (*second)(Object *) = *(void (**)(Object *))0x8a0100;\n"
+         "    second(object); // A stores this slot's target during the first call.\n"
+         "    return 0;\n"
+         "}"},
+        {writer, *writer_graph,
+         "void feedback_target_writer_A(void) {\n"
+         "    *(void **)0x8a0100 = feedback_field_reader_B;\n"
+         "}"},
+        {reader, *reader_graph,
+         "unsigned feedback_field_reader_B(Object *object) {\n"
+         "    return object->field_0x20;\n"
+         "}"}};
+    const auto reader_value = std::ranges::find_if((*reader_graph)->values, [&](const GlobalDfgValue& value) {
+        return value.storage == field_value;
+    });
+    ASSERT_NE(reader_value, (*reader_graph)->values.end());
+    const std::vector<GlobalDfgSliceOrigin> traversal_origins{{
+        reader.function.key, reader_value->id, false, (*reader_graph)->graph_version}};
+    verify_semantic_reports(
+        *global_dfg, "VtableDiscoveryUnlocksMoreDiscovery",
+        "An image-backed first CALLIND resolves to A. A writes B's entry address to a global target slot; a later "
+        "LOAD and CALLIND in the original driver can resolve only after Global DFG evaluates that call under the "
+        "current immutable target overlay. B then contributes an exact object field observation.",
+        report_functions, model,
+        {"The first target is A from a read-only absolute relocation.",
+         "A's STORE to ram:0x8a0100 supplies the second CALLIND target B in a later productive overlay round.",
+         "B's body is included in the model and its receiver-relative +0x20/4 read is retained."},
+        {"Both candidate target rows remain MAY with residual unknown because dispatch exhaustiveness is not proven."},
+        {"B is not installed by an explicit analysis target update or a source-level function-pointer declaration.",
+         "The discovered targets do not mutate the shared Global DFG target registry."},
+        {}, traversal_origins,
+        {"The report presents all three Low P-code bodies, the image relocation, the two CALLIND target facts, "
+         "and the receiver field route from B."});
+}
+
+/// Ensures the dedicated feedback-round budget cannot be disabled or exceed its hard safety ceiling.
+/// The service rejects malformed policy before taking a Global DFG inventory, so the empty service is sufficient to
+/// verify both boundary failures without introducing irrelevant graph facts.
+TEST(ClassRecoveryDispatchIntegration, RejectsInvalidStaticDispatchFeedbackBudgets) {
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    const std::array invalid_limits{0U, semantic_static_dispatch_feedback_round_limit + 1U};
+    for (const auto limit : invalid_limits) {
+        ClassRecoveryBuildPolicy policy;
+        policy.maximum_static_dispatch_feedback_rounds = limit;
+        const auto model = service->build(*global_dfg, "invalid-static-dispatch-feedback-budget-v1", policy);
+        EXPECT_FALSE(model) << "The invalid round limit " << limit << " must fail closed.";
+    }
+}
+
 } // namespace recode::services::class_recovery::dispatch_tests

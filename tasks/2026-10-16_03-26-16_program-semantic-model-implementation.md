@@ -2227,3 +2227,72 @@ This milestone took about nine minutes wall-clock. Roughly four minutes went to 
 #### Final Outcome
 
 Exact-address external lifetime summaries are now accepted, validated, included in model identity, persisted in schema 15, reflected in span/log telemetry, and used by lifetime-history partitioning. Both positive and negative behavior have semantic and raw DFG report snapshots, and the complete focused service suite passes. This is one completed lifetime-effect input capability, not completion of PSM: argument-scoped effects, allocator/return semantics, G06/G07/G10, durable graph-body eviction, the broader S1-S3 and M0-M21 matrix, composed stress gates, and release-scale auditing remain open.- Final post-review ` .\\build.bat class_recovery --test --gtest_filter=ClassRecoveryDispatchIntegration.AppliesExternalLifetimeEffectContracts --snapshot-mode=verify`: passed; the fixture ran in 0.11 seconds, Mermaid parsed the report set in 10.59 seconds, and CTest took 10.74 seconds. Wrapper wall time was 88.5 seconds because CMake reconfiguration rebuilt dependent module test units. This rerun includes the final service-source cleanup and explanatory comments.
+### 2026-10-16 23:01 UTC - Automatic Iterative Indirect-Target Discovery (in progress)
+
+#### Execution Timeline
+
+- 23:01 UTC: Confirmed the external lifetime-contract checkpoint is committed as `f8413f92` and the worktree is clean. Reviewed the P7 requirement `VtableDiscoveryUnlocksMoreDiscovery` and traced the one-pass overlay target discovery path.
+- 23:01 UTC: Began adding a separate bounded feedback-round policy; next steps are to feed the current immutable overlay into Global DFG memory queries, discover targets to a stable epoch, add a two-step integration fixture with paired reports, then run focused and complete Class Recovery VERIFY.
+
+#### Implementation Details
+
+- [class_recovery.cppm](../core/contracts/class_recovery.cppm) now declares the configurable maximum number of static-dispatch feedback rounds and the hard accepted limit. The service algorithm and fixture are still in progress.
+
+#### Problems and Resolutions
+
+- Inspection confirmed that static target discovery currently evaluates indirect calls once and the evaluator's memory queries omit the analysis-local target overlay. Therefore, callee memory effects cannot expose a second indirect target during the same build. No runtime/test failure has been observed in this in-progress milestone.
+
+#### Validation
+
+- `git status --short` was clean before edits; latest checkpoint is `f8413f92`.
+- No build or test has been run for the in-progress feedback-round policy yet.
+
+#### Performance and Process Reflection
+
+- Current milestone duration is under two minutes at the time of this update. Investigation has taken about one minute; editing is just starting. Build/test wait and retries are not yet applicable. No parallel worktrees or agents are involved.
+
+#### Final Outcome
+
+- Pending. This report section will be completed after iterative target discovery, its integration report snapshots, and focused validation are finished.
+### 2026-10-16 23:01-23:16 UTC - Automatic Iterative Indirect-Target Discovery (completed milestone)
+
+#### Execution Timeline
+
+- 23:01-23:04 UTC: Confirmed that the prior checkpoint `f8413f92` was clean and traced the one-pass target resolver. The static target evaluator did not pass the current query overlay to Global DFG memory reads, so a resolved callee could not expose a second indirect target.
+- 23:04-23:10 UTC: Added a configurable bounded feedback-round limit, immutable overlay epochs, per-round target-expression evaluation, monotone candidate union, cancellation checks, budget frontiers, and aggregate span/log fields. Added an image-relocated A -> global STORE -> B integration fixture and an invalid-policy test.
+- 23:10 UTC: The first compile exposed test use of non-existent occurrence members and a missing telemetry namespace qualifier. Reworked the fixture to use the test module's stable-occurrence helper.
+- 23:11 UTC: The second compile exposed comma-containing macro arguments and an assertion against a service-local counter. Wrapped address expressions for GoogleTest and asserted the captured span instead.
+- 23:12 UTC: The first compiled fixture run reached report generation but the selected B LOAD had no forward consumer. Added a real Low P-code COPY consumer so the route report contains a meaningful forward traversal.
+- 23:12-23:14 UTC: Re-ran paired report REWRITE, the focused dispatch/static-dispatch VERIFY set, and the complete Class Recovery VERIFY suite. Reviewed the candidate facts, receiver binding, residual unknowns, field offset, and generated Mermaid reports.
+- 23:15 UTC: Final full VERIFY after adding budget-exhaustion telemetry flags passed; `git diff --check` passed with only expected line-ending notices.
+
+#### Implementation Details
+
+- [class_recovery.cppm](../core/contracts/class_recovery.cppm) adds `maximum_static_dispatch_feedback_rounds` (default 8) and a hard upper bound of 64. Invalid zero or above-bound values fail request validation.
+- [class_recovery_service.cppm](../services/class-recovery/src/class_recovery_service.cppm) gives the static target evaluator the current immutable Global DFG overlay for memory queries. Each discovery pass reads one pinned epoch, unions newly found candidate addresses into a fresh overlay, advances the epoch and deterministic session identity only after a productive full pass, and repeats until stable or bounded. Candidate rows preserve the existing residual-unknown alternative; this milestone does not claim target-set exhaustiveness. Partial inventory skips discovery with an explicit frontier. Cancellation is checked between rounds, and round/evaluation exhaustion produces explicit model frontiers and bounded span/log fields.
+- [class_recovery_dispatch_integration_tests.cppm](../services/class-recovery/tests/class_recovery_dispatch_integration_tests.cppm) adds `VtableDiscoveryUnlocksMoreDiscovery`: a read-only relocation resolves driver CALLIND A, A writes B to a writable global slot, and a later driver CALLIND resolves B in the next overlay epoch. The test verifies at least two productive rounds plus a stabilization round, the exact B candidate, the second call's RCX argument binding, B's `+0x20/4` field, open residual unknowns, no shared-registry mutation, captured telemetry, and invalid feedback-budget rejection.
+- Generated paired snapshots are [semantic model](../services/class-recovery/tests/reports/semantic_model/VtableDiscoveryUnlocksMoreDiscovery.md) and [raw Global DFG](../services/class-recovery/tests/reports/global_dfg/control_flow/VtableDiscoveryUnlocksMoreDiscovery.md). The semantic report records the writable-slot image read as unresolved while retaining B from A's interprocedural STORE; the call remains MAY with a residual unknown target.
+- [Service README](../services/class-recovery/README.md), [implementation README](../services/class-recovery/src/README.md), and [test README](../services/class-recovery/tests/README.md) now explain the bounded iterative overlay behavior and its test.
+
+#### Problems and Resolutions
+
+- Initial test code assumed occurrence rows exposed `node` and `id` fields. The public model actually stores `function_index`, `kind`, and `local_id`; the existing `dispatch_model_occurrence` helper now performs that lookup.
+- GoogleTest macro parsing treated commas inside `Address{...}` as extra macro arguments. Parenthesized the expected address values.
+- Report validation correctly rejected a forward traversal that ended at an unconsumed LOAD. Added a Low P-code COPY consumer while keeping the field observation anchored to the original LOAD.
+- The mutable shared target registry remains unchanged. Overlay candidates remain MAY/unknown until a separate target-completeness proof exists; this is an intentional conservative limitation of the current target model.
+
+#### Validation
+
+- ` .\build.bat class_recovery --test --gtest_filter=ClassRecoveryDispatchIntegration.VtableDiscoveryUnlocksMoreDiscovery --snapshot-mode=rewrite`: the first invocation failed at compile after 74.8 seconds due to occurrence/namespace API mistakes; a second compile attempt failed after 14.8 seconds due to GoogleTest macro parsing and a bad counter reference; a third invocation compiled but failed report traversal validation after 57.0 seconds because the selected LOAD had no consumer. These were fixture/compiler issues, not service runtime failures.
+- Corrected focused REWRITE passed after 21.1 seconds total. The updated focused REWRITE with receiver-binding, telemetry, policy-bound checks passed after 63.2 seconds total; its GoogleTest and Mermaid CTest entries passed in 12.49 seconds combined.
+- ` .\build.bat class_recovery --test --gtest_filter=ClassRecoveryStaticDispatchIntegration.*:ClassRecoveryDispatchIntegration.* --snapshot-mode=verify`: all selected cases passed; CTest took 8.48 seconds and the wrapper took about 60 seconds including reconfiguration and dependent module rebuild.
+- ` .\build.bat class_recovery --test --gtest_filter=* --snapshot-mode=verify`: final build and full Class Recovery suite passed; the final wrapper run took 77.7 seconds, CTest 15.04 seconds, 70 GoogleTests across 16 suites took 7.01 seconds, and Mermaid validation parsed 2,097 diagrams across 325 Markdown reports in 8.00 seconds.
+- `git diff --check`: passed; Git printed expected LF-to-CRLF working-copy notices only. No formatter, static-analysis tool, Global DFG source change, or full-project test suite was run.
+
+#### Performance and Process Reflection
+
+This milestone took about 15 minutes wall-clock (23:01-23:16 UTC). Source, fixture, documentation, and report review took an estimated 5 minutes; code and dependency investigation about 3.5 minutes; build/test waits about 6.5 minutes across eight wrapper invocations, including three failed iterations. The repeated CMake reconfiguration and MSVC module dependency rebuilds dominated wait time; later final VERIFY reused the already-built tree. The first fixture iteration should have inspected the report generator's non-empty forward-traversal precondition before running REWRITE. No parallel-agent, rebase, or worktree conflicts occurred.
+
+#### Final Outcome
+
+Automatic static-dispatch discovery now iterates across bounded immutable overlay epochs so an earlier callee's memory effects can reveal later CALLIND targets. The new A-to-B scenario verifies target discovery, call input binding, a receiver-relative field, provenance reports, telemetry, and registry isolation. The complete Class Recovery test and Mermaid snapshot suite passes. The overall Program Semantic Model implementation goal remains active; target completeness proofs, broader P7 hierarchy/lifecycle cases, recursive solver gates, durable body eviction, the full mandatory fixture matrix, and scale/release auditing remain outstanding.- Staging review note: `git diff --cached --check` reports the raw Global DFG generated baseline's extra blank line at EOF. The baseline is left byte-identical to the report generator because snapshot VERIFY passed; no source-code whitespace errors were reported.

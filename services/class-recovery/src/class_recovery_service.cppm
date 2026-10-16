@@ -1378,11 +1378,13 @@ struct StaticDispatchEvaluation final {
 /// @param target_revision Coherent target-overlay revision required by the local reaching-memory query.
 /// @param maximum_depth Maximum nested SSA definitions followed before the result becomes unresolved.
 /// @param maximum_states Maximum unique values evaluated across this call-target expression.
+/// @param target_overlay Immutable candidate targets consulted by interprocedural memory queries, when available.
 /// @return Exact candidate scalar alternatives, image-read provenance, and an explicit resolution status.
 [[nodiscard]] StaticDispatchEvaluation evaluate_static_dispatch_target(
     const GlobalDfgLocalGraph& graph, GlobalDfgId root_value,
     IGlobalDataFlowService& global_dfg, std::uint64_t image_revision, std::uint64_t target_revision,
-    std::uint32_t maximum_depth, std::uint64_t maximum_states) {
+    std::uint32_t maximum_depth, std::uint64_t maximum_states,
+    std::shared_ptr<const GlobalDfgQueryAnalysisTargetOverlay> target_overlay = {}) {
     constexpr std::size_t maximum_alternatives = 64U;
     std::unordered_map<GlobalDfgId, const GlobalDfgValue*> values;
     std::unordered_map<GlobalDfgId, const GlobalDfgOperation*> operations;
@@ -1583,6 +1585,7 @@ struct StaticDispatchEvaluation final {
             memory_policy.maximum_pointer_dereference_depth = maximum_depth;
             memory_policy.expected_graph_version = graph.graph_version;
             memory_policy.expected_target_snapshot_version = target_revision;
+            memory_policy.analysis_target_overlay = target_overlay;
             const GlobalDfgProgramPoint memory_point{operation.id, GlobalDfgPointPosition::before,
                                                      graph.graph_version};
             if (access.normalized_base && access.normalized_offset) {
@@ -2537,11 +2540,15 @@ public:
                              telemetry::SpanKind::internal, "class_recovery"};
         span.attribute("class_recovery.program_identity_present", !program_identity.empty());
         span.attribute("class_recovery.maximum_functions", static_cast<std::int64_t>(policy.maximum_functions));
+        span.attribute("class_recovery.maximum_static_dispatch_feedback_rounds",
+                       static_cast<std::int64_t>(policy.maximum_static_dispatch_feedback_rounds));
         span.attribute("class_recovery.external_lifetime_contract_count",
                        static_cast<std::int64_t>(policy.external_lifetime_effect_contracts.size()));
         if (program_identity.empty() || policy.maximum_functions == 0U || policy.maximum_occurrences == 0U ||
             policy.maximum_field_observations == 0U || policy.maximum_value_flow_queries == 0U ||
             policy.maximum_work_items == 0U || policy.maximum_pointer_depth == 0U ||
+            policy.maximum_static_dispatch_feedback_rounds == 0U ||
+            policy.maximum_static_dispatch_feedback_rounds > semantic_static_dispatch_feedback_round_limit ||
             policy.maximum_pointer_transfer_depth == 0U ||
             policy.maximum_address_expression_depth == 0U ||
             policy.query.maximum_visited_states == 0U || policy.query.maximum_call_depth == 0U) {
@@ -5104,18 +5111,139 @@ public:
             }
         }
 
-        // Discover constant indirect targets from exact read-only image mappings before call binding. Publishing a
-        // query-local target view lets Global DFG open new call edges without mutating canonical graphs or the
-        // service-wide derived-target registry used by independent analyses.
+        // Discover indirect targets from image facts and callee-produced memory effects before call binding.
+        // Productive rounds publish a fresh query-local view so Global DFG can open additional call edges without
+        // mutating canonical graphs or the service-wide derived-target registry used by independent analyses.
         std::uint64_t static_dispatch_queries{};
         std::uint64_t static_dispatch_candidate_count{};
         auto analysis_target_overlay = std::make_shared<GlobalDfgQueryAnalysisTargetOverlay>();
         analysis_target_overlay->source_target_snapshot_version = inventory.target_snapshot_version;
         analysis_target_overlay->epoch = 1U;
+        std::uint64_t static_dispatch_feedback_round_count{};
+        std::uint64_t static_dispatch_feedback_productive_round_count{};
+        std::uint64_t static_dispatch_feedback_evaluation_count{};
+        bool static_dispatch_feedback_round_budget_exhausted{};
+        bool static_dispatch_feedback_evaluation_budget_exhausted{};
+
+        // Overlay identity scopes Global DFG's query cache even when inventory truncation prevents target discovery.
+        /// Recomputes the deterministic cache/session key for one complete immutable overlay epoch.
+        /// @param overlay Target rows and epoch that must be uniquely identified for query-cache isolation.
+        /// @return None; updates only the session identity derived from bounded canonical overlay facts.
+        const auto refresh_overlay_identity = [&](GlobalDfgQueryAnalysisTargetOverlay& overlay) {
+            std::string overlay_identity{"recode.class_recovery.query_target_overlay.v2"};
+            append_component(overlay_identity, program_identity);
+            append_integer(overlay_identity, overlay.epoch);
+            append_integer(overlay_identity, overlay.facts_by_call_site.size());
+            for (const auto& [call_site, fact] : overlay.facts_by_call_site) {
+                append_component(overlay_identity, call_site);
+                append_integer(overlay_identity, fact.residual_unknown ? 1U : 0U);
+                append_integer(overlay_identity, fact.candidate_entries.size());
+                for (const auto& entry : fact.candidate_entries) {
+                    append_component(overlay_identity, entry.space.name());
+                    append_integer(overlay_identity, entry.offset);
+                }
+            }
+            overlay.session_identity =
+                "psm-target-view-sha256-v2-" + recode::core::hypothesis_digest_hex(overlay_identity);
+        };
+        refresh_overlay_identity(*analysis_target_overlay);
         if (model->functions.size() == inventory.total_function_count) {
             std::map<Address, std::vector<std::uint32_t>> function_indexes_by_entry;
             for (std::uint32_t function_index = 0; function_index < model->functions.size(); ++function_index)
                 function_indexes_by_entry[model->functions[function_index].function.entry].push_back(function_index);
+
+            // Every round is an immutable query epoch. A newly recovered target can expose interprocedural stores
+            // that make another CALLIND expression concrete, while the open residual keeps unrelated effects safe.
+            for (std::uint32_t round = 0U;
+                 round < policy.maximum_static_dispatch_feedback_rounds;
+                 ++round) {
+                if (policy.is_cancelled && policy.is_cancelled()) {
+                    const auto error = Error::make(DiagnosticCode::cancelled,
+                                                   "Semantic model construction was cancelled during dispatch feedback");
+                    span.fail(error, "static_dispatch_feedback_cancelled");
+                    return std::unexpected(error);
+                }
+                ++static_dispatch_feedback_round_count;
+                // The current epoch remains pinned until every CALLIND has been evaluated. If the work budget is
+                // reached mid-round, discard the candidate epoch instead of publishing an order-biased partial pass.
+                auto next_overlay = std::make_shared<GlobalDfgQueryAnalysisTargetOverlay>(*analysis_target_overlay);
+                next_overlay->epoch = analysis_target_overlay->epoch + 1U;
+                bool productive_round{};
+                for (const auto& caller : work) {
+                    for (const auto& call : caller.graph->call_boundaries) {
+                        if (call.kind != GlobalDfgCallKind::indirect || !call.target_value)
+                            continue;
+                        if (static_dispatch_feedback_evaluation_count >= policy.maximum_work_items) {
+                            static_dispatch_feedback_evaluation_budget_exhausted = true;
+                            break;
+                        }
+                        ++static_dispatch_feedback_evaluation_count;
+                        const auto evaluated = evaluate_static_dispatch_target(
+                            *caller.graph, *call.target_value, global_dfg,
+                            inventory.machine_data_snapshot_version, inventory.target_snapshot_version,
+                            policy.maximum_pointer_depth, policy.maximum_work_items, analysis_target_overlay);
+                        // An expression with no concrete scalar contributes no candidate, but its unresolved state
+                        // is revisited in the next productive round after other callsites may add useful effects.
+                        if (evaluated.values.empty())
+                            continue;
+
+                        std::vector<Address> discovered_entries;
+                        discovered_entries.reserve(evaluated.values.size());
+                        for (const auto& scalar : evaluated.values)
+                            discovered_entries.emplace_back(
+                                scalar.address_space.value_or(caller.graph->function.entry.space), scalar.bits);
+                        std::ranges::sort(discovered_entries);
+                        discovered_entries.erase(
+                            std::unique(discovered_entries.begin(), discovered_entries.end()),
+                            discovered_entries.end());
+
+                        auto row = next_overlay->facts_by_call_site.find(call.id);
+                        if (row == next_overlay->facts_by_call_site.end()) {
+                            // Candidate targets remain may facts until a separate proof establishes exhaustiveness.
+                            next_overlay->facts_by_call_site.emplace(
+                                call.id, GlobalDfgAnalysisCallTargetFact{call.id, {},
+                                    std::move(discovered_entries), true});
+                            productive_round = true;
+                            continue;
+                        }
+                        auto merged_entries = row->second.candidate_entries;
+                        merged_entries.insert(merged_entries.end(), discovered_entries.begin(),
+                                              discovered_entries.end());
+                        std::ranges::sort(merged_entries);
+                        merged_entries.erase(std::unique(merged_entries.begin(), merged_entries.end()),
+                                             merged_entries.end());
+                        if (merged_entries != row->second.candidate_entries) {
+                            row->second.candidate_entries = std::move(merged_entries);
+                            productive_round = true;
+                        }
+                    }
+                    if (static_dispatch_feedback_evaluation_budget_exhausted)
+                        break;
+                }
+                if (static_dispatch_feedback_evaluation_budget_exhausted)
+                    break;
+                if (!productive_round)
+                    break;
+
+                ++static_dispatch_feedback_productive_round_count;
+                analysis_target_overlay = std::move(next_overlay);
+                refresh_overlay_identity(*analysis_target_overlay);
+                if (round + 1U == policy.maximum_static_dispatch_feedback_rounds)
+                    static_dispatch_feedback_round_budget_exhausted = true;
+            }
+
+            if (static_dispatch_feedback_round_budget_exhausted) {
+                model->complete = false;
+                model->frontiers.push_back(SemanticFrontier{
+                    "static_dispatch_feedback_round_budget", std::nullopt, std::nullopt,
+                    "Indirect-target discovery found new candidates in every permitted round; later callee effects may expose more targets."});
+            }
+            if (static_dispatch_feedback_evaluation_budget_exhausted) {
+                model->complete = false;
+                model->frontiers.push_back(SemanticFrontier{
+                    "static_dispatch_feedback_work_budget", std::nullopt, std::nullopt,
+                    "The bounded number of indirect-target feedback evaluations was exhausted before a full round completed."});
+            }
 
             for (auto& caller : work) {
                 for (const auto& call : caller.graph->call_boundaries) {
@@ -5126,7 +5254,7 @@ public:
                         *caller.graph, *call.target_value, global_dfg,
                         inventory.machine_data_snapshot_version, inventory.target_snapshot_version,
                         policy.maximum_pointer_depth,
-                        policy.maximum_work_items);
+                        policy.maximum_work_items, analysis_target_overlay);
                     const auto call_operation = caller.operation_occurrences.find(call.operation);
                     if (call_operation == caller.operation_occurrences.end()) {
                         model->complete = false;
@@ -5228,9 +5356,6 @@ public:
                             call_operation->second, std::nullopt,
                             "Static image traversal retained its known candidates but could not resolve every target-expression path."});
                     }
-                    if (!target_fact.candidate_entries.empty())
-                        analysis_target_overlay->facts_by_call_site.insert_or_assign(
-                            call.id, GlobalDfgAnalysisCallTargetFact{call.id, {}, target_fact.candidate_entries, true});
                     model->indirect_call_targets.push_back(std::move(target_fact));
                 }
             }
@@ -5240,20 +5365,6 @@ public:
                 "static_dispatch_inventory_partial", std::nullopt, std::nullopt,
                 "Automatic target feedback was skipped because the model did not include every installed function body."});
         }
-        std::string overlay_identity{"recode.class_recovery.query_target_overlay.v1"};
-        append_component(overlay_identity, program_identity);
-        append_integer(overlay_identity, analysis_target_overlay->facts_by_call_site.size());
-        for (const auto& [call_site, fact] : analysis_target_overlay->facts_by_call_site) {
-            append_component(overlay_identity, call_site);
-            append_integer(overlay_identity, fact.residual_unknown ? 1U : 0U);
-            append_integer(overlay_identity, fact.candidate_entries.size());
-            for (const auto& entry : fact.candidate_entries) {
-                append_component(overlay_identity, entry.space.name());
-                append_integer(overlay_identity, entry.offset);
-            }
-        }
-        analysis_target_overlay->session_identity =
-            "psm-target-view-sha256-v1-" + recode::core::hypothesis_digest_hex(overlay_identity);
         span.attribute("class_recovery.static_dispatch_queries",
                        static_cast<std::int64_t>(static_dispatch_queries));
         span.attribute("class_recovery.static_dispatch_candidate_count",
@@ -5264,6 +5375,16 @@ public:
                        static_cast<std::int64_t>(model->indirect_call_targets.size()));
         span.attribute("class_recovery.target_query_overlay_epoch",
                        static_cast<std::int64_t>(analysis_target_overlay->epoch));
+        span.attribute("class_recovery.static_dispatch_feedback_round_count",
+                       static_cast<std::int64_t>(static_dispatch_feedback_round_count));
+        span.attribute("class_recovery.static_dispatch_feedback_productive_round_count",
+                       static_cast<std::int64_t>(static_dispatch_feedback_productive_round_count));
+        span.attribute("class_recovery.static_dispatch_feedback_evaluation_count",
+                       static_cast<std::int64_t>(static_dispatch_feedback_evaluation_count));
+        span.attribute("class_recovery.static_dispatch_feedback_round_budget_exhausted",
+                       static_dispatch_feedback_round_budget_exhausted);
+        span.attribute("class_recovery.static_dispatch_feedback_evaluation_budget_exhausted",
+                       static_dispatch_feedback_evaluation_budget_exhausted);
 
         // Resolve call bindings against one pinned target epoch. The relation row includes the static callsite and
         // a per-guard context, so two calls to the same callee never become one unconditional formal-value union.
@@ -6425,7 +6546,7 @@ public:
         telemetry::log_required(
             model->complete ? telemetry::Severity::info : telemetry::Severity::warning, "class_recovery",
             model->complete ? "Program Semantic Model build completed" : "Program Semantic Model build has frontiers",
-            std::array<telemetry::Field, 22>{
+            std::array<telemetry::Field, 27>{
                 telemetry::Field{"function_count", static_cast<std::int64_t>(model->statistics.functions_scanned)},
                 telemetry::Field{"field_count", static_cast<std::int64_t>(model->fields.size())},
                 telemetry::Field{"object_group_count", static_cast<std::int64_t>(model->object_groups.size())},
@@ -6458,6 +6579,16 @@ public:
                                  static_cast<std::int64_t>(model->indirect_call_targets.size())},
                 telemetry::Field{"static_dispatch_candidate_count",
                                  static_cast<std::int64_t>(static_dispatch_candidate_count)},
+                telemetry::Field{"static_dispatch_feedback_round_count",
+                                 static_cast<std::int64_t>(static_dispatch_feedback_round_count)},
+                telemetry::Field{"static_dispatch_feedback_productive_round_count",
+                                 static_cast<std::int64_t>(static_dispatch_feedback_productive_round_count)},
+                telemetry::Field{"static_dispatch_feedback_evaluation_count",
+                                 static_cast<std::int64_t>(static_dispatch_feedback_evaluation_count)},
+                telemetry::Field{"static_dispatch_feedback_round_budget_exhausted",
+                                 static_dispatch_feedback_round_budget_exhausted},
+                telemetry::Field{"static_dispatch_feedback_evaluation_budget_exhausted",
+                                 static_dispatch_feedback_evaluation_budget_exhausted},
                 telemetry::Field{"machine_data_read_count",
                                  static_cast<std::int64_t>(model->machine_data_reads.size())},
                 telemetry::Field{"table_backed_subobject_relation_count",

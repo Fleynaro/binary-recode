@@ -893,6 +893,8 @@ struct ClassRecoveryBuildPolicy final {
     std::uint64_t maximum_value_flow_queries{1000000U};
     /// Maximum number of semantic worklist steps before the result is marked partial.
     std::uint64_t maximum_work_items{100000000U};
+    /// Maximum productive overlay epochs used to discover indirect targets exposed by earlier callees.
+    std::uint32_t maximum_static_dispatch_feedback_rounds{8U};
     /// Maximum number of logical fields followed through nested pointer loads.
     std::uint32_t maximum_pointer_depth{32U};
     /// Maximum transfer-graph hops for propagating a pointer interpretation across exact value/call relations.
@@ -909,6 +911,9 @@ struct ClassRecoveryBuildPolicy final {
     /// Optional cancellation check invoked between graph and fixed-point stages.
     std::function<bool()> is_cancelled;
 };
+
+/// Caps iterative static target discovery independently from the general semantic work-item budget.
+inline constexpr std::uint32_t semantic_static_dispatch_feedback_round_limit{64U};
 
 /// Returns every contextual interpretation associated with one stable source node.
 struct SemanticNodeViews final {

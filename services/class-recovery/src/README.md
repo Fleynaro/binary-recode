@@ -15,7 +15,9 @@ semantic model.
   process-local snapshot counters. Published models pin machine-data image revisions alongside
   graph and call-target revisions. A bounded static-image evaluator follows supported CALLIND target expressions
   through local reaching stores, exact read-only non-executable image loads, and absolute or place-relative
-  relocations, then publishes producer-owned candidate overlays while preserving a residual unknown alternative.
+  relocations, then iterates immutable producer-owned candidate overlays while preserving residual unknown
+  alternatives. A resolved callee's interprocedural memory effects can therefore expose another target in a later
+  bounded feedback round without changing shared Global DFG target state.
   CALLIND facts retain bounded value and memory operation edges with their must/may strength for offline explanation.
   Scalar type-use rules classify operation operands and outputs independently, including Boolean comparison results,
   Boolean operators, integer/float conversions, and the condition operand of CBRANCH.
@@ -41,7 +43,8 @@ semantic model.
   transient query postings after reload.
 - The build span and required lifecycle log include aggregate typed-guard route, atom, incomplete-route, masked-
   operand, exact address-adjustment, pointer-call prepass, and rebased field-view counts. These stage metrics make path widening, receiver
-  rebasing, and mask projection visible without per-operation logs.
+  rebasing, and mask projection visible without per-operation logs. Static-dispatch feedback rounds, productive rounds,
+  and target-expression evaluations are also bounded aggregate telemetry fields.
 - Build policy may include exact-address external lifetime-effect contracts. These contracts are content-qualified in
   schema-v15 snapshots and can state that an external target does or does not end existing object lifetimes; memory,
   allocation, exception, and return effects remain outside this narrow capability.
