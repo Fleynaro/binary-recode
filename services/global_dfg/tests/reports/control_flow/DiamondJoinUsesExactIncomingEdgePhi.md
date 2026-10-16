@@ -89,6 +89,8 @@ F0_B1 -->|e2 taken / in-slot 0| F0_B3
 F0_B1 -->|e3 fallthrough / in-slot 0| F0_B2
 F0_B2 -->|e4 unconditional / in-slot 0| F0_B4
 F0_B3 -->|e5 unconditional / in-slot 1| F0_B4
+class F0_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -109,11 +111,17 @@ F0_B3 -->|e5 unconditional / in-slot 1| F0_B4
 flowchart LR
 F0_V4["V4 SSA output\nreturn_value"]
 F0_V5["V5 local entry\nselector"]
+class F0_V5 entryPoint;
 F0_V6["V6 constant\n0x0:8\n0x0"]
+class F0_V6 constantValue;
 F0_V7["V7 constant\n0xc004:8\n0xc004"]
+class F0_V7 constantValue;
 F0_V8["V8 constant\n0x22:8\n0x22"]
+class F0_V8 constantValue;
 F0_V9["V9 constant\n0xc005:8\n0xc005"]
+class F0_V9 constantValue;
 F0_V10["V10 constant\n0x11:8\n0x11"]
+class F0_V10 constantValue;
 F0_V11["V11 PHI\nu_20:8"]
 F0_O1["O1 INT_EQUAL\nB1"]
 F0_O2["O2 CBRANCH\nB1"]
@@ -134,6 +142,8 @@ F0_O6 -->|writes return_value| F0_V4
 F0_V6 -->|input 0| F0_O7
 F0_O3 -->|writes u_20:8 / phi e4 slot 0| F0_V11
 F0_O5 -->|writes u_20:8 / phi e5 slot 1| F0_V11
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -216,8 +226,11 @@ graph LR
 F0_V2(["diamond_phi / V2 SSA output<br/>u_20:8<br/>def O3"])
 F0_V3(["diamond_phi / V3 SSA output<br/>u_20:8<br/>def O5"])
 F0_V8(["diamond_phi / V8 constant<br/>0x22:8<br/>0x22"])
+class F0_V8 constantValue;
 F0_V10(["diamond_phi / V10 constant<br/>0x11:8<br/>0x11"])
+class F0_V10 constantValue;
 F0_V11(("diamond_phi / V11 PHI<br/>u_20:8<br/>2 incoming alternatives<br/>[TRAVERSAL ORIGIN]"))
+class F0_V11 traversalOrigin;
 F0_O3["diamond_phi / O3 COPY<br/>ram:0xc002<br/>writes u_20:8<br/>inputs 0x22:8"]
 F0_O5["diamond_phi / O5 COPY<br/>ram:0xc004<br/>writes u_20:8<br/>inputs 0x11:8"]
 F0_V11 -.->|PHI alternative / may| F0_V2
@@ -226,7 +239,7 @@ F0_O3 -->|value / def-use / must| F0_V8
 F0_O5 -->|value / def-use / must| F0_V10
 F0_V2 -->|value / def-use / must| F0_O3
 F0_V3 -->|value / def-use / must| F0_O5
-class F0_V11 traversalOrigin;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
 
@@ -238,10 +251,10 @@ Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3*
 graph LR
 F0_V4(["diamond_phi / V4 SSA output<br/>return_value<br/>def O6"])
 F0_V11(("diamond_phi / V11 PHI<br/>u_20:8<br/>2 incoming alternatives<br/>[TRAVERSAL ORIGIN]"))
+class F0_V11 traversalOrigin;
 F0_O6["diamond_phi / O6 COPY<br/>ram:0xc005<br/>writes return_value<br/>inputs u_20:8"]
 F0_V11 -->|value / def-use / must| F0_O6
 F0_O6 -->|value / def-use / must| F0_V4
-class F0_V11 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
 

@@ -74,6 +74,8 @@ flowchart TD
 F0_ENTRY([function entry])
 F0_B1["B1\nram:0x1e000 … ram:0x1e003\nops=4"]
 F0_ENTRY -->|entry e1| F0_B1
+class F0_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -90,9 +92,13 @@ F0_ENTRY -->|entry e1| F0_B1
 flowchart LR
 F0_V3["V3 SSA output\nRAX"]
 F0_V4["V4 local entry\nRCX"]
+class F0_V4 entryPoint;
 F0_V5["V5 constant\n0x7f:8\n0x7f"]
+class F0_V5 constantValue;
 F0_V6["V6 constant\n0x3:8\n0x3"]
+class F0_V6 constantValue;
 F0_V7["V7 constant\n0x0:8\n0x0"]
+class F0_V7 constantValue;
 F0_O1["O1 INT_AND\nB1"]
 F0_O2["O2 INT_LEFT\nB1"]
 F0_O3["O3 COPY\nB1"]
@@ -104,6 +110,8 @@ F0_V6 -->|input 1| F0_O2
 F0_O2 -->|writes u_508:8 / input 0| F0_O3
 F0_O3 -->|writes RAX| F0_V3
 F0_V7 -->|input 0| F0_O4
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -198,6 +206,8 @@ F1_B1["B1\nram:0x1d000 … ram:0x1d001\nops=2"]
 F1_B2["B2\nram:0x1d002 … ram:0x1d003\nops=2"]
 F1_ENTRY -->|entry e1| F1_B1
 F1_B1 -->|e2 unconditional / in-slot 0| F1_B2
+class F1_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -217,8 +227,11 @@ F1_V1["V1 call effect\nRAX"]
 F1_V2["V2 SSA output\nRCX"]
 F1_V3["V3 SSA output\nu_510:8"]
 F1_V4["V4 local entry\nRDI"]
+class F1_V4 entryPoint;
 F1_V5["V5 constant\n0x1e000:8\n0x1e000"]
+class F1_V5 constantValue;
 F1_V6["V6 constant\n0x0:8\n0x0"]
+class F1_V6 constantValue;
 F1_O1["O1 COPY\nB1"]
 F1_O2["O2 CALL\nB1"]
 F1_O3["O3 COPY\nB2"]
@@ -229,6 +242,8 @@ F1_V5 -->|input 0| F1_O2
 F1_V1 -->|input 0| F1_O3
 F1_O3 -->|writes u_510:8| F1_V3
 F1_V6 -->|input 0| F1_O4
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -303,13 +318,15 @@ Completeness: **partial**; reason: `no_caller_for_implicit_entry`; traversed sta
 graph LR
 F1_V2(["bitfield_return_A / V2 SSA output<br/>RCX<br/>def O1"])
 F1_V4(["bitfield_return_A / V4 local entry<br/>RDI"])
+class F1_V4 entryPoint;
 F1_O1["bitfield_return_A / O1 COPY<br/>ram:0x1d000<br/>writes RCX<br/>inputs RDI"]
 F0_V4(("bitfield_return_B / V4 local entry<br/>RCX<br/>[TRAVERSAL ORIGIN]"))
+class F0_V4 entryPointOrigin;
 F0_V4 -.->|call input / may| F1_V2
 F1_O1 -->|value / def-use / must| F1_V4
 F1_V2 -->|value / def-use / must| F1_O1
-class F0_V4 traversalOrigin;
-classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
+classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
 F0_V4_BACKWARD_NOTE{{"Unresolved remainder: no_caller_for_implicit_entry"}}
 F0_V4 -.->|incomplete frontier| F0_V4_BACKWARD_NOTE
 ```
@@ -327,6 +344,7 @@ F0_V1(["bitfield_return_B / V1 SSA output<br/>u_500:8<br/>def O1"])
 F0_V2(["bitfield_return_B / V2 SSA output<br/>u_508:8<br/>def O2"])
 F0_V3(["bitfield_return_B / V3 SSA output<br/>RAX<br/>def O3"])
 F0_V4(("bitfield_return_B / V4 local entry<br/>RCX<br/>[TRAVERSAL ORIGIN]"))
+class F0_V4 entryPointOrigin;
 F0_O1["bitfield_return_B / O1 INT_AND<br/>ram:0x1e000<br/>writes u_500:8<br/>inputs RCX, 0x7f:8"]
 F0_O2["bitfield_return_B / O2 INT_LEFT<br/>ram:0x1e001<br/>writes u_508:8<br/>inputs u_500:8, 0x3:8"]
 F0_O3["bitfield_return_B / O3 COPY<br/>ram:0x1e002<br/>writes RAX<br/>inputs u_508:8"]
@@ -339,8 +357,7 @@ F0_V4 -->|value / def-use / must| F0_O1
 F0_O1 -->|value / def-use / must| F0_V1
 F0_O2 -->|value / def-use / must| F0_V2
 F0_O3 -->|value / def-use / must| F0_V3
-class F0_V4 traversalOrigin;
-classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
 
 ### Transparent bit-range value flow
@@ -361,6 +378,8 @@ VF0_FRONTIER1(["External or unresolved source frontier"])
 VF0_N0 -->|exact identity / source bits &#91;0,7&#41; to destination bits &#91;0,7&#41; / COPY / role payload / COPY / witnessed by bitfield_return_A / O1 COPY<br/>ram:0x1d000<br/>writes RCX<br/>inputs RDI| VF0_N1
 VF0_N1 -.->|unresolved dependency / source bits none to destination bits &#91;0,7&#41; / role payload / Function-entry value has no matched caller binding in the installed graph set / mapping unresolved / unknown| VF0_FRONTIER1
 class VF0_N0 valueFlowOrigin;
+class VF0_N1 entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class VF0_FRONTIER1 flowFrontier;
@@ -385,7 +404,9 @@ VF0_N5 -.->|extract/compose / source bits &#91;0,7&#41; to destination bits &#91
 VF0_N4 -.->|exact identity / source bits &#91;3,10&#41; to destination bits &#91;3,10&#41; / COPY / role payload / COPY / may / calls bitfield_return_A@ram:118784/g:2/call:118785:0 / witnessed by bitfield_return_B / O3 COPY<br/>ram:0x1e002<br/>writes RAX<br/>inputs u_508:8| VF0_N6
 VF0_N6 -.->|exact identity / source bits &#91;3,10&#41; to destination bits &#91;3,10&#41; / role payload / Resolved interprocedural path carries selected value bits unchanged / may / calls bitfield_return_A@ram:118784/g:2/call:118785:0 / witnessed by bitfield_return_A / O2 CALL<br/>ram:0x1d001<br/>inputs 0x1e000:8| VF0_N1
 VF0_N2 -.->|exact identity / source bits &#91;0,7&#41; to destination bits &#91;0,7&#41; / INT_AND / role payload / INT_AND constant-bit mapping / may / calls bitfield_return_A@ram:118784/g:2/call:118785:0 / witnessed by bitfield_return_B / O1 INT_AND<br/>ram:0x1e000<br/>writes u_500:8<br/>inputs RCX, 0x7f:8| VF0_N5
+class VF0_N2 entryPoint;
 class VF0_N3 valueFlowOrigin;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
@@ -413,7 +434,10 @@ VF1_N5 -.->|exact identity / source bits &#91;3,10&#41; to destination bits &#91
 VF1_N6 -.->|exact identity / source bits &#91;3,10&#41; to destination bits &#91;3,10&#41; / role payload / Resolved interprocedural path carries selected value bits unchanged / may / guard target&#40;bitfield_return_B@ram:122880&#41; / calls bitfield_return_A@ram:118784/g:2/call:118785:0 / witnessed by bitfield_return_A / O2 CALL<br/>ram:0x1d001<br/>inputs 0x1e000:8| VF1_N5
 VF1_N4 -.->|exact identity / source bits &#91;0,7&#41; to destination bits &#91;0,7&#41; / INT_AND / role payload / INT_AND constant-bit mapping / may / guard target&#40;bitfield_return_B@ram:122880&#41; / calls bitfield_return_A@ram:118784/g:2/call:118785:0 / witnessed by bitfield_return_B / O1 INT_AND<br/>ram:0x1e000<br/>writes u_500:8<br/>inputs RCX, 0x7f:8| VF1_N0
 VF1_N2 -.->|unresolved dependency / source bits none to destination bits &#91;0,7&#41; / role payload / Function-entry value has no matched caller binding in the installed graph set / mapping unresolved / unknown / guard target&#40;bitfield_return_B@ram:122880&#41; / calls bitfield_return_A@ram:118784/g:2/call:118785:0| VF1_FRONTIER6
+class VF1_N0 entryPoint;
+class VF1_N2 entryPoint;
 class VF1_N6 valueFlowOrigin;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class VF1_FRONTIER6 flowFrontier;

@@ -88,6 +88,8 @@ F0_B3["B3\nram:0x1e004 … ram:0x1e006\nops=3"]
 F0_ENTRY -->|entry e1| F0_B1
 F0_B1 -->|e2 unconditional / in-slot 0| F0_B2
 F0_B2 -->|e3 unconditional / in-slot 0| F0_B3
+class F0_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -109,9 +111,13 @@ F0_V2["V2 call effect\nRAX"]
 F0_V3["V3 SSA output\nRAX"]
 F0_V6["V6 SSA output\nRAX"]
 F0_V7["V7 constant\n0x1122334455667788:8\n0x1122334455667788"]
+class F0_V7 constantValue;
 F0_V8["V8 constant\n0x1e100:8\n0x1e100"]
+class F0_V8 constantValue;
 F0_V9["V9 constant\n0x1e200:8\n0x1e200"]
+class F0_V9 constantValue;
 F0_V10["V10 constant\n0x0:8\n0x0"]
+class F0_V10 constantValue;
 F0_O1["O1 COPY\nB1"]
 F0_O2["O2 CALL\nB1"]
 F0_O3["O3 COPY\nB2"]
@@ -129,6 +135,7 @@ F0_V2 -->|input 1| F0_O5
 F0_O5 -->|writes u_28:8 / input 0| F0_O6
 F0_O6 -->|writes RAX| F0_V6
 F0_V10 -->|input 0| F0_O7
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -219,6 +226,8 @@ flowchart TD
 F1_ENTRY([function entry])
 F1_B1["B1\nram:0x1e100 … ram:0x1e101\nops=2"]
 F1_ENTRY -->|entry e1| F1_B1
+class F1_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -234,15 +243,20 @@ F1_ENTRY -->|entry e1| F1_B1
 ```mermaid
 flowchart LR
 F1_V2["V2 constant\n0xaa:1\n0xaa"]
+class F1_V2 constantValue;
 F1_V3["V3 constant\n0x0:8\n0x0"]
+class F1_V3 constantValue;
 F1_V4["V4 register composition\nRAX"]
 F1_V5["V5 local entry\nRAX"]
+class F1_V5 entryPoint;
 F1_O1["O1 COPY\nB1"]
 F1_O2["O2 RETURN\nB1"]
 F1_V2 -->|input 0| F1_O1
 F1_V3 -->|input 0| F1_O2
 F1_V5 -->|preserved prior bits| F1_V4
 F1_O1 -->|writes AL / newly written bits| F1_V4
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -321,6 +335,8 @@ flowchart TD
 F2_ENTRY([function entry])
 F2_B1["B1\nram:0x1e200 … ram:0x1e201\nops=2"]
 F2_ENTRY -->|entry e1| F2_B1
+class F2_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -337,12 +353,15 @@ F2_ENTRY -->|entry e1| F2_B1
 flowchart LR
 F2_V1["V1 SSA output\nAL"]
 F2_V2["V2 constant\n0xaa:1\n0xaa"]
+class F2_V2 constantValue;
 F2_V3["V3 constant\n0x0:8\n0x0"]
+class F2_V3 constantValue;
 F2_O1["O1 COPY\nB1"]
 F2_O2["O2 RETURN\nB1"]
 F2_V2 -->|input 0| F2_O1
 F2_O1 -->|writes AL| F2_V1
 F2_V3 -->|input 0| F2_O2
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -409,13 +428,17 @@ graph LR
 F0_V1(["al_call_output_caller / V1 call effect<br/>RAX<br/>def O2"])
 F0_V3(["al_call_output_caller / V3 SSA output<br/>RAX<br/>def O1"])
 F0_V4(("al_call_output_caller / V4 SSA output<br/>u_20:8<br/>def O3<br/>[TRAVERSAL ORIGIN]"))
+class F0_V4 traversalOrigin;
 F0_V7(["al_call_output_caller / V7 constant<br/>0x1122334455667788:8<br/>0x1122334455667788"])
+class F0_V7 constantValue;
 F0_O1["al_call_output_caller / O1 COPY<br/>ram:0x1e000<br/>writes RAX<br/>inputs 0x1122334455667788:8"]
 F0_O3["al_call_output_caller / O3 COPY<br/>ram:0x1e002<br/>writes u_20:8<br/>inputs RAX"]
 F1_V1(["al_preserving_callee / V1 SSA output<br/>AL<br/>def O1"])
 F1_V2(["al_preserving_callee / V2 constant<br/>0xaa:1<br/>0xaa"])
+class F1_V2 constantValue;
 F1_V4(["al_preserving_callee / V4 register composition<br/>RAX<br/>def O1"])
 F1_V5(["al_preserving_callee / V5 local entry<br/>RAX"])
+class F1_V5 entryPoint;
 F1_O1["al_preserving_callee / O1 COPY<br/>ram:0x1e100<br/>writes AL<br/>inputs 0xaa:1"]
 F0_O3 -->|value / def-use / must| F0_V1
 F1_V5 -.->|call input / may / target&#40;al_preserving_callee@ram:123136&#41;| F0_V3
@@ -427,7 +450,8 @@ F1_O1 -->|value / def-use / must / target&#40;al_preserving_callee@ram:123136&#4
 F0_V1 -.->|call effect / return state / may / target&#40;al_preserving_callee@ram:123136&#41; / call chain al_call_output_caller@ram:122880/g:3/call:122881:0| F1_V4
 F1_V4 -->|value / def-use / must / target&#40;al_preserving_callee@ram:123136&#41; / call chain al_call_output_caller@ram:122880/g:3/call:122881:0| F1_V5
 F1_V1 -->|value / def-use / must / target&#40;al_preserving_callee@ram:123136&#41; / call chain al_call_output_caller@ram:122880/g:3/call:122881:0| F1_O1
-class F0_V4 traversalOrigin;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
 
@@ -438,6 +462,7 @@ Completeness: **complete**; reason: `none`; traversed states: **5**; nodes: **5*
 ```mermaid
 graph LR
 F0_V4(("al_call_output_caller / V4 SSA output<br/>u_20:8<br/>def O3<br/>[TRAVERSAL ORIGIN]"))
+class F0_V4 traversalOrigin;
 F0_V5(["al_call_output_caller / V5 SSA output<br/>u_28:8<br/>def O5"])
 F0_V6(["al_call_output_caller / V6 SSA output<br/>RAX<br/>def O6"])
 F0_O5["al_call_output_caller / O5 INT_ADD<br/>ram:0x1e004<br/>writes u_28:8<br/>inputs u_20:8, RAX"]
@@ -446,7 +471,6 @@ F0_V4 -->|value / def-use / must| F0_O5
 F0_V5 -->|value / def-use / must| F0_O6
 F0_O5 -->|value / def-use / must| F0_V5
 F0_O6 -->|value / def-use / must| F0_V6
-class F0_V4 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
 

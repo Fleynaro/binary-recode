@@ -74,6 +74,8 @@ flowchart TD
 F0_ENTRY([function entry])
 F0_B1["B1\nram:0x17000 … ram:0x17007\nops=8"]
 F0_ENTRY -->|entry e1| F0_B1
+class F0_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -90,21 +92,34 @@ F0_ENTRY -->|entry e1| F0_B1
 flowchart LR
 F0_V5["V5 SSA output\nu_38:4"]
 F0_V6["V6 constant\n0x4000:8\n0x4000"]
+class F0_V6 constantValue;
 F0_V7["V7 constant\n0x1:8\n0x1"]
+class F0_V7 constantValue;
 F0_V8["V8 constant\n0x4020:8\n0x4020"]
+class F0_V8 constantValue;
 F0_V9["V9 constant\n0x5000:8\n0x5000"]
+class F0_V9 constantValue;
 F0_V10["V10 constant\n0x5008:8\n0x5008"]
+class F0_V10 constantValue;
 F0_V11["V11 constant\n0x66:4\n0x66"]
+class F0_V11 constantValue;
 F0_V12["V12 constant\n0x20:8\n0x20"]
+class F0_V12 constantValue;
 F0_V13["V13 constant\n0x8:8\n0x8"]
+class F0_V13 constantValue;
 F0_V14["V14 constant\n0x0:8\n0x0"]
+class F0_V14 constantValue;
 F0_O1["O1 COPY\nB1"]
 F0_O2["O2 STORE\nB1"]
+class F0_O2 loadStoreOperation;
 F0_O3["O3 STORE\nB1"]
+class F0_O3 loadStoreOperation;
 F0_O4["O4 INT_ADD\nB1"]
 F0_O5["O5 LOAD\nB1"]
+class F0_O5 loadStoreOperation;
 F0_O6["O6 INT_ADD\nB1"]
 F0_O7["O7 LOAD\nB1"]
+class F0_O7 loadStoreOperation;
 F0_O8["O8 RETURN\nB1"]
 F0_V6 -->|input 0| F0_O1
 F0_V7 -->|input 0| F0_O2
@@ -129,7 +144,9 @@ F0_O2 -->|STORE writes ram:0x4020 &#40;8 bytes&#41;| F0_GM_ram_16416_8
 F0_GM_ram_20488_4{{"GLOBAL ram [0x5008, 0x500c&#41;"}}
 class F0_GM_ram_20488_4 globalMemory;
 F0_O3 -->|STORE writes ram:0x5008 &#40;4 bytes&#41;| F0_GM_ram_20488_4
-classDef globalMemory fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef globalMemory fill:#cfe2f3,stroke:#3d85c6,stroke-width:2px,color:#222;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -217,15 +234,23 @@ graph LR
 F0_V1(["pointer_chase_budget / V1 SSA output<br/>object_pointer<br/>def O1"])
 F0_V2(["pointer_chase_budget / V2 SSA output<br/>u_20:8<br/>def O4"])
 F0_V3(("pointer_chase_budget / V3 SSA output<br/>u_28:8<br/>def O5<br/>[TRAVERSAL ORIGIN]"))
+class F0_V3 traversalOrigin;
 F0_V6(["pointer_chase_budget / V6 constant<br/>0x4000:8<br/>0x4000"])
+class F0_V6 constantValue;
 F0_V7(["pointer_chase_budget / V7 constant<br/>0x1:8<br/>0x1"])
+class F0_V7 constantValue;
 F0_V8(["pointer_chase_budget / V8 constant<br/>0x4020:8<br/>0x4020"])
+class F0_V8 constantValue;
 F0_V9(["pointer_chase_budget / V9 constant<br/>0x5000:8<br/>0x5000"])
+class F0_V9 constantValue;
 F0_V12(["pointer_chase_budget / V12 constant<br/>0x20:8<br/>0x20"])
+class F0_V12 constantValue;
 F0_O1["pointer_chase_budget / O1 COPY<br/>ram:0x17000<br/>writes object_pointer<br/>inputs 0x4000:8"]
 F0_O2["pointer_chase_budget / O2 STORE<br/>ram:0x17001<br/>inputs 0x1:8, 0x4020:8, 0x5000:8"]
+class F0_O2 loadStoreOperation;
 F0_O4["pointer_chase_budget / O4 INT_ADD<br/>ram:0x17003<br/>writes u_20:8<br/>inputs object_pointer, 0x20:8"]
 F0_O5["pointer_chase_budget / O5 LOAD<br/>ram:0x17004<br/>writes u_28:8<br/>inputs 0x1:8, u_20:8"]
+class F0_O5 loadStoreOperation;
 F0_O4 -->|value / def-use / must| F0_V1
 F0_O5 -->|address / must| F0_V2
 F0_O1 -->|value / def-use / must| F0_V6
@@ -239,7 +264,8 @@ F0_O5 -.->|memory contents / may| F0_O1
 F0_O5 -.->|memory contents / may| F0_O2
 F0_V2 -->|value / def-use / must| F0_O4
 F0_V3 -->|value / def-use / must| F0_O5
-class F0_V3 traversalOrigin;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
 
@@ -250,15 +276,17 @@ Completeness: **complete**; reason: `none`; traversed states: **5**; nodes: **5*
 ```mermaid
 graph LR
 F0_V3(("pointer_chase_budget / V3 SSA output<br/>u_28:8<br/>def O5<br/>[TRAVERSAL ORIGIN]"))
+class F0_V3 traversalOrigin;
 F0_V4(["pointer_chase_budget / V4 SSA output<br/>u_30:8<br/>def O6"])
 F0_V5(["pointer_chase_budget / V5 SSA output<br/>u_38:4<br/>def O7"])
 F0_O6["pointer_chase_budget / O6 INT_ADD<br/>ram:0x17005<br/>writes u_30:8<br/>inputs u_28:8, 0x8:8"]
 F0_O7["pointer_chase_budget / O7 LOAD<br/>ram:0x17006<br/>writes u_38:4<br/>inputs 0x1:8, u_30:8"]
+class F0_O7 loadStoreOperation;
 F0_V3 -->|value / def-use / must| F0_O6
 F0_V4 -->|address / must| F0_O7
 F0_O6 -->|value / def-use / must| F0_V4
 F0_O7 -->|value / def-use / must| F0_V5
-class F0_V3 traversalOrigin;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
 

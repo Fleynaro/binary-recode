@@ -81,6 +81,8 @@ flowchart TD
 F0_ENTRY([function entry])
 F0_B1["B1\nram:0x1c100 … ram:0x1c102\nops=3"]
 F0_ENTRY -->|entry e1| F0_B1
+class F0_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -96,12 +98,18 @@ F0_ENTRY -->|entry e1| F0_B1
 ```mermaid
 flowchart LR
 F0_V2["V2 local entry\nRCX_receiver"]
+class F0_V2 entryPoint;
 F0_V3["V3 constant\n0x20:8\n0x20"]
+class F0_V3 constantValue;
 F0_V4["V4 constant\n0x1:8\n0x1"]
+class F0_V4 constantValue;
 F0_V5["V5 constant\n0x2a:4\n0x2a"]
+class F0_V5 constantValue;
 F0_V6["V6 constant\n0x0:8\n0x0"]
+class F0_V6 constantValue;
 F0_O1["O1 INT_ADD\nB1"]
 F0_O2["O2 STORE\nB1"]
+class F0_O2 loadStoreOperation;
 F0_O3["O3 RETURN\nB1"]
 F0_V2 -->|input 0| F0_O1
 F0_V3 -->|input 1| F0_O1
@@ -109,6 +117,9 @@ F0_V4 -->|input 0| F0_O2
 F0_O1 -->|writes u_100:8 / input 1| F0_O2
 F0_V5 -->|input 2| F0_O2
 F0_V6 -->|input 0| F0_O3
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -199,6 +210,8 @@ F1_B1["B1\nram:0x1c200 … ram:0x1c202\nops=3"]
 F1_B2["B2\nram:0x1c203 … ram:0x1c206\nops=4"]
 F1_ENTRY -->|entry e1| F1_B1
 F1_B1 -->|e2 unconditional / in-slot 0| F1_B2
+class F1_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -217,16 +230,25 @@ flowchart LR
 F1_V1["V1 SSA output\nRCX_pointer"]
 F1_V4["V4 SSA output\nregister:0x0:8"]
 F1_V5["V5 constant\n0x1:8\n0x1"]
+class F1_V5 constantValue;
 F1_V6["V6 constant\n0xa020:8\n0xa020"]
+class F1_V6 constantValue;
 F1_V7["V7 constant\n0xa:4\n0xa"]
+class F1_V7 constantValue;
 F1_V8["V8 constant\n0xa000:8\n0xa000"]
+class F1_V8 constantValue;
 F1_V9["V9 constant\n0x1c100:8\n0x1c100"]
+class F1_V9 constantValue;
 F1_V10["V10 constant\n0x1:4\n0x1"]
+class F1_V10 constantValue;
 F1_V11["V11 constant\n0x0:8\n0x0"]
+class F1_V11 constantValue;
 F1_O1["O1 STORE\nB1"]
+class F1_O1 loadStoreOperation;
 F1_O2["O2 COPY\nB1"]
 F1_O3["O3 CALL\nB1"]
 F1_O4["O4 LOAD\nB2"]
+class F1_O4 loadStoreOperation;
 F1_O5["O5 INT_ADD\nB2"]
 F1_O6["O6 COPY\nB2"]
 F1_O7["O7 RETURN\nB2"]
@@ -247,7 +269,9 @@ F1_GM_ram_40992_4{{"GLOBAL ram [0xa020, 0xa024&#41;"}}
 class F1_GM_ram_40992_4 globalMemory;
 F1_O1 -->|STORE writes ram:0xa020 &#40;4 bytes&#41;| F1_GM_ram_40992_4
 F1_GM_ram_40992_4 -->|LOAD reads ram:0xa020 &#40;4 bytes&#41;| F1_O4
-classDef globalMemory fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef globalMemory fill:#cfe2f3,stroke:#3d85c6,stroke-width:2px,color:#222;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -348,6 +372,8 @@ F2_B1["B1\nram:0x1c300 … ram:0x1c302\nops=3"]
 F2_B2["B2\nram:0x1c303 … ram:0x1c306\nops=4"]
 F2_ENTRY -->|entry e1| F2_B1
 F2_B1 -->|e2 unconditional / in-slot 0| F2_B2
+class F2_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -366,16 +392,25 @@ flowchart LR
 F2_V1["V1 SSA output\nRCX_pointer"]
 F2_V4["V4 SSA output\nregister:0x0:8"]
 F2_V5["V5 constant\n0x1:8\n0x1"]
+class F2_V5 constantValue;
 F2_V6["V6 constant\n0xa120:8\n0xa120"]
+class F2_V6 constantValue;
 F2_V7["V7 constant\n0xa:4\n0xa"]
+class F2_V7 constantValue;
 F2_V8["V8 constant\n0xb000:8\n0xb000"]
+class F2_V8 constantValue;
 F2_V9["V9 constant\n0x1c100:8\n0x1c100"]
+class F2_V9 constantValue;
 F2_V10["V10 constant\n0x1:4\n0x1"]
+class F2_V10 constantValue;
 F2_V11["V11 constant\n0x0:8\n0x0"]
+class F2_V11 constantValue;
 F2_O1["O1 STORE\nB1"]
+class F2_O1 loadStoreOperation;
 F2_O2["O2 COPY\nB1"]
 F2_O3["O3 CALL\nB1"]
 F2_O4["O4 LOAD\nB2"]
+class F2_O4 loadStoreOperation;
 F2_O5["O5 INT_ADD\nB2"]
 F2_O6["O6 COPY\nB2"]
 F2_O7["O7 RETURN\nB2"]
@@ -396,7 +431,9 @@ F2_GM_ram_41248_4{{"GLOBAL ram [0xa120, 0xa124&#41;"}}
 class F2_GM_ram_41248_4 globalMemory;
 F2_O1 -->|STORE writes ram:0xa120 &#40;4 bytes&#41;| F2_GM_ram_41248_4
 F2_GM_ram_41248_4 -->|LOAD reads ram:0xa120 &#40;4 bytes&#41;| F2_O4
-classDef globalMemory fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef globalMemory fill:#cfe2f3,stroke:#3d85c6,stroke-width:2px,color:#222;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -496,6 +533,8 @@ F3_B1["B1\nram:0x1c400 … ram:0x1c401\nops=2"]
 F3_B2["B2\nram:0x1c402 … ram:0x1c405\nops=4"]
 F3_ENTRY -->|entry e1| F3_B1
 F3_B1 -->|e2 unconditional / in-slot 0| F3_B2
+class F3_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -513,14 +552,22 @@ F3_B1 -->|e2 unconditional / in-slot 0| F3_B2
 flowchart LR
 F3_V3["V3 SSA output\nregister:0x0:8"]
 F3_V4["V4 constant\n0x1:8\n0x1"]
+class F3_V4 constantValue;
 F3_V5["V5 constant\n0xa220:8\n0xa220"]
+class F3_V5 constantValue;
 F3_V6["V6 constant\n0xa:4\n0xa"]
+class F3_V6 constantValue;
 F3_V7["V7 constant\n0x1c100:8\n0x1c100"]
+class F3_V7 constantValue;
 F3_V8["V8 constant\n0x1:4\n0x1"]
+class F3_V8 constantValue;
 F3_V9["V9 constant\n0x0:8\n0x0"]
+class F3_V9 constantValue;
 F3_O1["O1 STORE\nB1"]
+class F3_O1 loadStoreOperation;
 F3_O2["O2 CALL\nB1"]
 F3_O3["O3 LOAD\nB2"]
+class F3_O3 loadStoreOperation;
 F3_O4["O4 INT_ADD\nB2"]
 F3_O5["O5 COPY\nB2"]
 F3_O6["O6 RETURN\nB2"]
@@ -539,7 +586,9 @@ F3_GM_ram_41504_4{{"GLOBAL ram [0xa220, 0xa224&#41;"}}
 class F3_GM_ram_41504_4 globalMemory;
 F3_O1 -->|STORE writes ram:0xa220 &#40;4 bytes&#41;| F3_GM_ram_41504_4
 F3_GM_ram_41504_4 -->|LOAD reads ram:0xa220 &#40;4 bytes&#41;| F3_O3
-classDef globalMemory fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef globalMemory fill:#cfe2f3,stroke:#3d85c6,stroke-width:2px,color:#222;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -618,12 +667,18 @@ Completeness: **partial**; reason: `unknown_memory_effect`; traversed states: **
 graph LR
 F1_V2(["out_parameter_alias / V2 SSA output<br/>u_20:4<br/>def O4"])
 F1_V3(("out_parameter_alias / V3 SSA output<br/>u_28:4<br/>def O5<br/>[TRAVERSAL ORIGIN]"))
+class F1_V3 traversalOrigin;
 F1_V5(["out_parameter_alias / V5 constant<br/>0x1:8<br/>0x1"])
+class F1_V5 constantValue;
 F1_V6(["out_parameter_alias / V6 constant<br/>0xa020:8<br/>0xa020"])
+class F1_V6 constantValue;
 F1_V9(["out_parameter_alias / V9 constant<br/>0x1c100:8<br/>0x1c100"])
+class F1_V9 constantValue;
 F1_V10(["out_parameter_alias / V10 constant<br/>0x1:4<br/>0x1"])
+class F1_V10 constantValue;
 F1_O3["out_parameter_alias / O3 CALL<br/>ram:0x1c202<br/>inputs 0x1c100:8"]
 F1_O4["out_parameter_alias / O4 LOAD<br/>ram:0x1c203<br/>writes u_20:4<br/>inputs 0x1:8, 0xa020:8"]
+class F1_O4 loadStoreOperation;
 F1_O5["out_parameter_alias / O5 INT_ADD<br/>ram:0x1c204<br/>writes u_28:4<br/>inputs u_20:4, 0x1:4"]
 F1_O5 -->|value / def-use / must| F1_V2
 F1_O4 -->|value / def-use / must| F1_V5
@@ -633,7 +688,8 @@ F1_O5 -->|value / def-use / must| F1_V10
 F1_O4 -.->|memory contents / may| F1_O3
 F1_V2 -->|value / def-use / must| F1_O4
 F1_V3 -->|value / def-use / must| F1_O5
-class F1_V3 traversalOrigin;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 F1_V3_BACKWARD_NOTE{{"Unresolved remainder: unknown_memory_effect"}}
 F1_V3 -.->|incomplete frontier| F1_V3_BACKWARD_NOTE
@@ -646,11 +702,11 @@ Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3*
 ```mermaid
 graph LR
 F1_V3(("out_parameter_alias / V3 SSA output<br/>u_28:4<br/>def O5<br/>[TRAVERSAL ORIGIN]"))
+class F1_V3 traversalOrigin;
 F1_V4(["out_parameter_alias / V4 SSA output<br/>register:0x0:8<br/>def O6"])
 F1_O6["out_parameter_alias / O6 COPY<br/>ram:0x1c205<br/>writes register:0x0:8<br/>inputs u_28:4"]
 F1_V3 -->|value / def-use / must| F1_O6
 F1_O6 -->|value / def-use / must| F1_V4
-class F1_V3 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
 
@@ -664,14 +720,22 @@ Completeness: **partial**; reason: `unknown_memory_effect`; traversed states: **
 graph LR
 F2_V2(["out_parameter_disjoint / V2 SSA output<br/>u_20:4<br/>def O4"])
 F2_V3(("out_parameter_disjoint / V3 SSA output<br/>u_28:4<br/>def O5<br/>[TRAVERSAL ORIGIN]"))
+class F2_V3 traversalOrigin;
 F2_V5(["out_parameter_disjoint / V5 constant<br/>0x1:8<br/>0x1"])
+class F2_V5 constantValue;
 F2_V6(["out_parameter_disjoint / V6 constant<br/>0xa120:8<br/>0xa120"])
+class F2_V6 constantValue;
 F2_V7(["out_parameter_disjoint / V7 constant<br/>0xa:4<br/>0xa"])
+class F2_V7 constantValue;
 F2_V9(["out_parameter_disjoint / V9 constant<br/>0x1c100:8<br/>0x1c100"])
+class F2_V9 constantValue;
 F2_V10(["out_parameter_disjoint / V10 constant<br/>0x1:4<br/>0x1"])
+class F2_V10 constantValue;
 F2_O1["out_parameter_disjoint / O1 STORE<br/>ram:0x1c300<br/>inputs 0x1:8, 0xa120:8, 0xa:4"]
+class F2_O1 loadStoreOperation;
 F2_O3["out_parameter_disjoint / O3 CALL<br/>ram:0x1c302<br/>inputs 0x1c100:8"]
 F2_O4["out_parameter_disjoint / O4 LOAD<br/>ram:0x1c303<br/>writes u_20:4<br/>inputs 0x1:8, 0xa120:8"]
+class F2_O4 loadStoreOperation;
 F2_O5["out_parameter_disjoint / O5 INT_ADD<br/>ram:0x1c304<br/>writes u_28:4<br/>inputs u_20:4, 0x1:4"]
 F2_O5 -->|value / def-use / must| F2_V2
 F2_O1 -->|value / def-use / must| F2_V5
@@ -685,7 +749,8 @@ F2_O4 -.->|memory contents / may| F2_O1
 F2_O4 -.->|memory contents / may| F2_O3
 F2_V2 -->|value / def-use / must| F2_O4
 F2_V3 -->|value / def-use / must| F2_O5
-class F2_V3 traversalOrigin;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 F2_V3_BACKWARD_NOTE{{"Unresolved remainder: unknown_memory_effect"}}
 F2_V3 -.->|incomplete frontier| F2_V3_BACKWARD_NOTE
@@ -698,11 +763,11 @@ Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3*
 ```mermaid
 graph LR
 F2_V3(("out_parameter_disjoint / V3 SSA output<br/>u_28:4<br/>def O5<br/>[TRAVERSAL ORIGIN]"))
+class F2_V3 traversalOrigin;
 F2_V4(["out_parameter_disjoint / V4 SSA output<br/>register:0x0:8<br/>def O6"])
 F2_O6["out_parameter_disjoint / O6 COPY<br/>ram:0x1c305<br/>writes register:0x0:8<br/>inputs u_28:4"]
 F2_V3 -->|value / def-use / must| F2_O6
 F2_O6 -->|value / def-use / must| F2_V4
-class F2_V3 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
 

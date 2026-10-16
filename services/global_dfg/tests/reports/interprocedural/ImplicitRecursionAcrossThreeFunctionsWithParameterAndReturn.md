@@ -103,6 +103,8 @@ F0_B1 -->|e3 fallthrough / in-slot 0| F0_B2
 F0_B2 -->|e4 unconditional / in-slot 0| F0_B3
 F0_B3 -->|e5 unconditional / in-slot 0| F0_B5
 F0_B4 -->|e6 unconditional / in-slot 1| F0_B5
+class F0_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -127,12 +129,19 @@ F0_V4["V4 SSA output\nRCX"]
 F0_V5["V5 SSA output\nu_40:8"]
 F0_V6["V6 SSA output\nRAX"]
 F0_V7["V7 local entry\nRCX"]
+class F0_V7 entryPoint;
 F0_V8["V8 constant\n0x0:8\n0x0"]
+class F0_V8 constantValue;
 F0_V9["V9 constant\n0x13007:8\n0x13007"]
+class F0_V9 constantValue;
 F0_V10["V10 constant\n0x1:8\n0x1"]
+class F0_V10 constantValue;
 F0_V11["V11 constant\n0x13100:8\n0x13100"]
+class F0_V11 constantValue;
 F0_V12["V12 constant\n0x13008:8\n0x13008"]
+class F0_V12 constantValue;
 F0_V13["V13 constant\n0x42:8\n0x42"]
+class F0_V13 constantValue;
 F0_O1["O1 INT_EQUAL\nB1"]
 F0_O2["O2 CBRANCH\nB1"]
 F0_O3["O3 INT_SUB\nB2"]
@@ -157,6 +166,8 @@ F0_V12 -->|input 0| F0_O7
 F0_V13 -->|input 0| F0_O8
 F0_O8 -->|writes RAX| F0_V6
 F0_V8 -->|input 0| F0_O9
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -263,6 +274,8 @@ F1_B1["B1\nram:0x13100 … ram:0x13100\nops=1"]
 F1_B2["B2\nram:0x13101 … ram:0x13101\nops=1"]
 F1_ENTRY -->|entry e1| F1_B1
 F1_B1 -->|e2 unconditional / in-slot 0| F1_B2
+class F1_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -279,11 +292,14 @@ F1_B1 -->|e2 unconditional / in-slot 0| F1_B2
 ```mermaid
 flowchart LR
 F1_V1["V1 constant\n0x13200:8\n0x13200"]
+class F1_V1 constantValue;
 F1_V2["V2 constant\n0x0:8\n0x0"]
+class F1_V2 constantValue;
 F1_O1["O1 CALL\nB1"]
 F1_O2["O2 RETURN\nB2"]
 F1_V1 -->|input 0| F1_O1
 F1_V2 -->|input 0| F1_O2
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -366,6 +382,8 @@ F2_B1["B1\nram:0x13200 … ram:0x13200\nops=1"]
 F2_B2["B2\nram:0x13201 … ram:0x13201\nops=1"]
 F2_ENTRY -->|entry e1| F2_B1
 F2_B1 -->|e2 unconditional / in-slot 0| F2_B2
+class F2_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -382,11 +400,14 @@ F2_B1 -->|e2 unconditional / in-slot 0| F2_B2
 ```mermaid
 flowchart LR
 F2_V1["V1 constant\n0x13000:8\n0x13000"]
+class F2_V1 constantValue;
 F2_V2["V2 constant\n0x0:8\n0x0"]
+class F2_V2 constantValue;
 F2_O1["O1 CALL\nB1"]
 F2_O2["O2 RETURN\nB2"]
 F2_V1 -->|input 0| F2_O1
 F2_V2 -->|input 0| F2_O2
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -451,8 +472,11 @@ Completeness: **partial**; reason: `call_depth_budget`; traversed states: **27**
 graph LR
 F0_V3(["recursive_A / V3 SSA output<br/>u_38:8<br/>def O3"])
 F0_V4(("recursive_A / V4 SSA output<br/>RCX<br/>def O4<br/>[TRAVERSAL ORIGIN]"))
+class F0_V4 traversalOrigin;
 F0_V7(["recursive_A / V7 local entry<br/>RCX"])
+class F0_V7 entryPoint;
 F0_V10(["recursive_A / V10 constant<br/>0x1:8<br/>0x1"])
+class F0_V10 constantValue;
 F0_O3["recursive_A / O3 INT_SUB<br/>ram:0x13002<br/>writes u_38:8<br/>inputs RCX, 0x1:8"]
 F0_O4["recursive_A / O4 COPY<br/>ram:0x13003<br/>writes RCX<br/>inputs u_38:8"]
 F1_O1["recursive_B / O1 CALL<br/>ram:0x13100<br/>inputs 0x13200:8"]
@@ -472,7 +496,8 @@ F2_O1 -.->|call input / may / &#40;true &amp;&amp; register:8:8 != 0x0:8&#41;| F
 F2_O1 -.->|call input / may| F1_O1
 F0_V7 -.->|call input / may / &#40;true &amp;&amp; register:8:8 != 0x0:8&#41;| F2_O1
 F0_V7 -.->|call input / may| F2_O1
-class F0_V4 traversalOrigin;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 F0_V4_BACKWARD_NOTE{{"Unresolved remainder: call_depth_budget"}}
 F0_V4 -.->|incomplete frontier| F0_V4_BACKWARD_NOTE
@@ -487,7 +512,9 @@ graph LR
 F0_V2(["recursive_A / V2 SSA output<br/>u_30:1<br/>def O1"])
 F0_V3(["recursive_A / V3 SSA output<br/>u_38:8<br/>def O3"])
 F0_V4(("recursive_A / V4 SSA output<br/>RCX<br/>def O4<br/>[TRAVERSAL ORIGIN]"))
+class F0_V4 traversalOrigin;
 F0_V7(["recursive_A / V7 local entry<br/>RCX"])
+class F0_V7 entryPoint;
 F0_O1["recursive_A / O1 INT_EQUAL<br/>ram:0x13000<br/>writes u_30:1<br/>inputs RCX, 0x0:8"]
 F0_O2["recursive_A / O2 CBRANCH<br/>ram:0x13001<br/>inputs 0x13007:8, u_30:1"]
 F0_O3["recursive_A / O3 INT_SUB<br/>ram:0x13002<br/>writes u_38:8<br/>inputs RCX, 0x1:8"]
@@ -515,7 +542,7 @@ F1_O1 -.->|call input / may / &#40;true &amp;&amp; register:8:8 != 0x0:8&#41; / 
 F1_O1 -.->|call input / may / &#40;true &amp;&amp; register:8:8 != 0x0:8&#41; / call chain recursive_A@ram:77824/g:3/call:77828:0 -&gt; recursive_B@ram:78080/g:2/call:78080:0 -&gt; recursive_C@ram:78336/g:1/call:78336:0 -&gt; recursive_A@ram:77824/g:3/call:77828:0 -&gt; recursive_B@ram:78080/g:2/call:78080:0| F2_O1
 F2_O1 -.->|call input / may / &#40;true &amp;&amp; register:8:8 != 0x0:8&#41; / call chain recursive_A@ram:77824/g:3/call:77828:0 -&gt; recursive_B@ram:78080/g:2/call:78080:0 -&gt; recursive_C@ram:78336/g:1/call:78336:0| F0_V7
 F2_O1 -.->|call input / may / &#40;true &amp;&amp; register:8:8 != 0x0:8&#41; / call chain recursive_A@ram:77824/g:3/call:77828:0 -&gt; recursive_B@ram:78080/g:2/call:78080:0 -&gt; recursive_C@ram:78336/g:1/call:78336:0 -&gt; recursive_A@ram:77824/g:3/call:77828:0 -&gt; recursive_B@ram:78080/g:2/call:78080:0 -&gt; recursive_C@ram:78336/g:1/call:78336:0| F0_V7
-class F0_V4 traversalOrigin;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 F0_V4_FORWARD_NOTE{{"Unresolved remainder: call_depth_budget"}}
 F0_V4 -.->|incomplete frontier| F0_V4_FORWARD_NOTE
@@ -530,8 +557,10 @@ Completeness: **partial**; reason: `unmodeled_dependency_relation`; traversed st
 ```mermaid
 graph LR
 F0_V1(("recursive_A / V1 call effect<br/>RAX<br/>def O5<br/>[TRAVERSAL ORIGIN]"))
+class F0_V1 traversalOrigin;
 F0_V6(["recursive_A / V6 SSA output<br/>RAX<br/>def O8"])
 F0_V13(["recursive_A / V13 constant<br/>0x42:8<br/>0x42"])
+class F0_V13 constantValue;
 F0_O5["recursive_A / O5 CALL<br/>ram:0x13004<br/>inputs 0x13100:8"]
 F0_O8["recursive_A / O8 COPY<br/>ram:0x13007<br/>writes RAX<br/>inputs 0x42:8"]
 F1_O1["recursive_B / O1 CALL<br/>ram:0x13100<br/>inputs 0x13200:8"]
@@ -542,7 +571,7 @@ F0_V1 -.->|call effect / return state / may / &#40;target&#40;recursive_B@ram:78
 F0_V6 -->|value / def-use / must / &#40;target&#40;recursive_B@ram:78080&#41; &amp;&amp; &#40;target&#40;recursive_C@ram:78336&#41; &amp;&amp; &#40;target&#40;recursive_A@ram:77824&#41; &amp;&amp; &#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &#124;&#124; &#40;true &amp;&amp; register:8:8 == 0x0:8&#41;&#41;&#41;&#41;&#41; / call chain recursive_A@ram:77824/g:3/call:77828:0 -&gt; recursive_B@ram:78080/g:2/call:78080:0 -&gt; recursive_C@ram:78336/g:1/call:78336:0| F0_O8
 F0_O5 -.->|call effect / return state / may / &#40;target&#40;recursive_B@ram:78080&#41; &amp;&amp; &#40;target&#40;recursive_C@ram:78336&#41; &amp;&amp; &#40;target&#40;recursive_A@ram:77824&#41; &amp;&amp; &#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &#124;&#124; &#40;true &amp;&amp; register:8:8 == 0x0:8&#41;&#41;&#41;&#41;&#41;| F1_O1
 F1_O1 -.->|call effect / return state / may / &#40;target&#40;recursive_B@ram:78080&#41; &amp;&amp; &#40;target&#40;recursive_C@ram:78336&#41; &amp;&amp; &#40;target&#40;recursive_A@ram:77824&#41; &amp;&amp; &#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &#124;&#124; &#40;true &amp;&amp; register:8:8 == 0x0:8&#41;&#41;&#41;&#41;&#41;| F2_O1
-class F0_V1 traversalOrigin;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 F0_V1_BACKWARD_NOTE{{"Unresolved remainder: unmodeled_dependency_relation"}}
 F0_V1 -.->|incomplete frontier| F0_V1_BACKWARD_NOTE
@@ -555,11 +584,11 @@ Completeness: **partial**; reason: `call_depth_or_cycle`; traversed states: **3*
 ```mermaid
 graph LR
 F0_V1(("recursive_A / V1 call effect<br/>RAX<br/>def O5<br/>[TRAVERSAL ORIGIN]"))
+class F0_V1 traversalOrigin;
 F0_V5(["recursive_A / V5 SSA output<br/>u_40:8<br/>def O6"])
 F0_O6["recursive_A / O6 COPY<br/>ram:0x13005<br/>writes u_40:8<br/>inputs RAX"]
 F0_V1 -->|value / def-use / must| F0_O6
 F0_O6 -->|value / def-use / must| F0_V5
-class F0_V1 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 F0_V1_FORWARD_NOTE{{"Unresolved remainder: call_depth_or_cycle"}}
 F0_V1 -.->|incomplete frontier| F0_V1_FORWARD_NOTE

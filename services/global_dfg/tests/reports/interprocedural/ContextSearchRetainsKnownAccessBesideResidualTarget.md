@@ -84,6 +84,8 @@ flowchart TD
 F0_ENTRY([function entry])
 F0_B1["B1\nram:0x19000 … ram:0x19002\nops=3"]
 F0_ENTRY -->|entry e1| F0_B1
+class F0_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -100,11 +102,16 @@ F0_ENTRY -->|entry e1| F0_B1
 flowchart LR
 F0_V2["V2 SSA output\nu_30:4"]
 F0_V3["V3 local entry\nobject_pointer"]
+class F0_V3 entryPoint;
 F0_V4["V4 constant\n0x30:8\n0x30"]
+class F0_V4 constantValue;
 F0_V5["V5 constant\n0x1:4\n0x1"]
+class F0_V5 constantValue;
 F0_V6["V6 constant\n0x0:8\n0x0"]
+class F0_V6 constantValue;
 F0_O1["O1 INT_ADD\nB1"]
 F0_O2["O2 LOAD\nB1"]
+class F0_O2 loadStoreOperation;
 F0_O3["O3 RETURN\nB1"]
 F0_V3 -->|input 0| F0_O1
 F0_V4 -->|input 1| F0_O1
@@ -112,6 +119,9 @@ F0_V5 -->|input 0| F0_O2
 F0_O1 -->|writes u_28:8 / input 1| F0_O2
 F0_O2 -->|writes u_30:4| F0_V2
 F0_V6 -->|input 0| F0_O3
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -203,6 +213,8 @@ F1_B1["B1\nram:0x19100 … ram:0x19102\nops=3"]
 F1_B2["B2\nram:0x19103 … ram:0x19103\nops=1"]
 F1_ENTRY -->|entry e1| F1_B1
 F1_B1 -->|e2 unconditional / in-slot 0| F1_B2
+class F1_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -220,8 +232,11 @@ F1_B1 -->|e2 unconditional / in-slot 0| F1_B2
 flowchart LR
 F1_V1["V1 SSA output\nobject_pointer"]
 F1_V3["V3 constant\n0x7000:8\n0x7000"]
+class F1_V3 constantValue;
 F1_V4["V4 constant\n0x19000:8\n0x19000"]
+class F1_V4 constantValue;
 F1_V5["V5 constant\n0x0:8\n0x0"]
+class F1_V5 constantValue;
 F1_O1["O1 COPY\nB1"]
 F1_O2["O2 COPY\nB1"]
 F1_O3["O3 CALLIND\nB1"]
@@ -231,6 +246,7 @@ F1_O1 -->|writes object_pointer| F1_V1
 F1_V4 -->|input 0| F1_O2
 F1_O2 -->|writes u_20:8 / input 0| F1_O3
 F1_V5 -->|input 0| F1_O4
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -300,11 +316,13 @@ Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3*
 ```mermaid
 graph LR
 F1_V2(("residual_context_caller / V2 SSA output<br/>u_20:8<br/>def O2<br/>[TRAVERSAL ORIGIN]"))
+class F1_V2 traversalOrigin;
 F1_V4(["residual_context_caller / V4 constant<br/>0x19000:8<br/>0x19000"])
+class F1_V4 constantValue;
 F1_O2["residual_context_caller / O2 COPY<br/>ram:0x19101<br/>writes u_20:8<br/>inputs 0x19000:8"]
 F1_O2 -->|value / def-use / must| F1_V4
 F1_V2 -->|value / def-use / must| F1_O2
-class F1_V2 traversalOrigin;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
 
@@ -315,19 +333,23 @@ Completeness: **partial**; reason: `residual_return_target`; traversed states: *
 ```mermaid
 graph LR
 F1_V2(("residual_context_caller / V2 SSA output<br/>u_20:8<br/>def O2<br/>[TRAVERSAL ORIGIN]"))
+class F1_V2 traversalOrigin;
 F1_O3["residual_context_caller / O3 CALLIND<br/>ram:0x19102<br/>inputs u_20:8"]
 F0_V1(["residual_context_target / V1 SSA output<br/>u_28:8<br/>def O1"])
 F0_V2(["residual_context_target / V2 SSA output<br/>u_30:4<br/>def O2"])
 F0_V3(["residual_context_target / V3 local entry<br/>object_pointer"])
+class F0_V3 entryPoint;
 F0_O1["residual_context_target / O1 INT_ADD<br/>ram:0x19000<br/>writes u_28:8<br/>inputs object_pointer, 0x30:8"]
 F0_O2["residual_context_target / O2 LOAD<br/>ram:0x19001<br/>writes u_30:4<br/>inputs 0x1:4, u_28:8"]
+class F0_O2 loadStoreOperation;
 F1_V2 -->|value / def-use / must| F1_O3
 F1_O3 -.->|call input / may / call chain residual_context_caller@ram:102656/g:2/call:102658:0| F0_V3
 F0_V1 -->|address / must / call chain residual_context_caller@ram:102656/g:2/call:102658:0| F0_O2
 F0_V3 -->|value / def-use / must / call chain residual_context_caller@ram:102656/g:2/call:102658:0| F0_O1
 F0_O1 -->|value / def-use / must / call chain residual_context_caller@ram:102656/g:2/call:102658:0| F0_V1
 F0_O2 -->|value / def-use / must / call chain residual_context_caller@ram:102656/g:2/call:102658:0| F0_V2
-class F1_V2 traversalOrigin;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 F1_V2_FORWARD_NOTE{{"Unresolved remainder: residual_return_target"}}
 F1_V2 -.->|incomplete frontier| F1_V2_FORWARD_NOTE

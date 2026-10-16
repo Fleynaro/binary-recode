@@ -91,6 +91,8 @@ F0_B1["B1\nram:0x20000 … ram:0x20003\nops=4"]
 F0_B2["B2\nram:0x20004 … ram:0x20005\nops=2"]
 F0_ENTRY -->|entry e1| F0_B1
 F0_B1 -->|e2 unconditional / in-slot 0| F0_B2
+class F0_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -110,15 +112,23 @@ F0_V1["V1 call effect\nregister:0x0:8"]
 F0_V2["V2 SSA output\nRCX"]
 F0_V4["V4 SSA output\nu_80:8"]
 F0_V5["V5 constant\n0xe010:8\n0xe010"]
+class F0_V5 constantValue;
 F0_V6["V6 local entry\nRSP"]
+class F0_V6 entryPoint;
 F0_V7["V7 constant\n0x20:8\n0x20"]
+class F0_V7 constantValue;
 F0_V8["V8 constant\n0x1:8\n0x1"]
+class F0_V8 constantValue;
 F0_V9["V9 constant\n0xf000:8\n0xf000"]
+class F0_V9 constantValue;
 F0_V10["V10 constant\n0x20100:8\n0x20100"]
+class F0_V10 constantValue;
 F0_V11["V11 constant\n0x0:8\n0x0"]
+class F0_V11 constantValue;
 F0_O1["O1 COPY\nB1"]
 F0_O2["O2 INT_ADD\nB1"]
 F0_O3["O3 STORE\nB1"]
+class F0_O3 loadStoreOperation;
 F0_O4["O4 CALL\nB1"]
 F0_O5["O5 COPY\nB2"]
 F0_O6["O6 RETURN\nB2"]
@@ -133,6 +143,9 @@ F0_V10 -->|input 0| F0_O4
 F0_V1 -->|input 0| F0_O5
 F0_O5 -->|writes u_80:8| F0_V4
 F0_V11 -->|input 0| F0_O6
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -231,6 +244,8 @@ F1_B1["B1\nram:0x20100 … ram:0x20101\nops=2"]
 F1_ENTRY -->|entry e1| F1_B1
 F1_EXT2["external ram:0x20200"]
 F1_B1 -->|e2 unconditional| F1_EXT2
+class F1_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -248,14 +263,19 @@ F1_B1 -->|e2 unconditional| F1_EXT2
 flowchart LR
 F1_V1["V1 SSA output\nRCX"]
 F1_V2["V2 local entry\nRCX"]
+class F1_V2 entryPoint;
 F1_V3["V3 constant\n0x10:8\n0x10"]
+class F1_V3 constantValue;
 F1_V4["V4 constant\n0x20200:8\n0x20200"]
+class F1_V4 constantValue;
 F1_O1["O1 INT_SUB\nB1"]
 F1_O2["O2 BRANCH\nB1"]
 F1_V2 -->|input 0| F1_O1
 F1_V3 -->|input 1| F1_O1
 F1_O1 -->|writes RCX| F1_V1
 F1_V4 -->|input 0| F1_O2
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -344,6 +364,8 @@ flowchart TD
 F2_ENTRY([function entry])
 F2_B1["B1\nram:0x20200 … ram:0x20208\nops=9"]
 F2_ENTRY -->|entry e1| F2_B1
+class F2_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -360,18 +382,28 @@ F2_ENTRY -->|entry e1| F2_B1
 flowchart LR
 F2_V8["V8 SSA output\nregister:0x0:8"]
 F2_V9["V9 local entry\nRSP"]
+class F2_V9 entryPoint;
 F2_V10["V10 constant\n0x28:8\n0x28"]
+class F2_V10 constantValue;
 F2_V11["V11 constant\n0x1:8\n0x1"]
+class F2_V11 constantValue;
 F2_V12["V12 local entry\nRCX"]
+class F2_V12 entryPoint;
 F2_V13["V13 constant\n0x20:8\n0x20"]
+class F2_V13 constantValue;
 F2_V14["V14 constant\n0x40:8\n0x40"]
+class F2_V14 constantValue;
 F2_V15["V15 constant\n0x0:8\n0x0"]
+class F2_V15 constantValue;
 F2_O1["O1 INT_ADD\nB1"]
 F2_O2["O2 LOAD\nB1"]
+class F2_O2 loadStoreOperation;
 F2_O3["O3 INT_ADD\nB1"]
 F2_O4["O4 LOAD\nB1"]
+class F2_O4 loadStoreOperation;
 F2_O5["O5 INT_ADD\nB1"]
 F2_O6["O6 LOAD\nB1"]
+class F2_O6 loadStoreOperation;
 F2_O7["O7 INT_ADD\nB1"]
 F2_O8["O8 COPY\nB1"]
 F2_O9["O9 RETURN\nB1"]
@@ -392,6 +424,9 @@ F2_O6 -->|writes u_70:8 / input 1| F2_O7
 F2_O7 -->|writes u_78:8 / input 0| F2_O8
 F2_O8 -->|writes register:0x0:8| F2_V8
 F2_V15 -->|input 0| F2_O9
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -496,33 +531,51 @@ F2_V4(["adjusted_target_method / V4 SSA output<br/>u_60:8<br/>def O4"])
 F2_V5(["adjusted_target_method / V5 SSA output<br/>u_68:8<br/>def O5"])
 F2_V6(["adjusted_target_method / V6 SSA output<br/>u_70:8<br/>def O6"])
 F2_V7(("adjusted_target_method / V7 SSA output<br/>u_78:8<br/>def O7<br/>[TRAVERSAL ORIGIN]"))
+class F2_V7 traversalOrigin;
 F2_V9(["adjusted_target_method / V9 local entry<br/>RSP"])
+class F2_V9 entryPoint;
 F2_V10(["adjusted_target_method / V10 constant<br/>0x28:8<br/>0x28"])
+class F2_V10 constantValue;
 F2_V11(["adjusted_target_method / V11 constant<br/>0x1:8<br/>0x1"])
+class F2_V11 constantValue;
 F2_V12(["adjusted_target_method / V12 local entry<br/>RCX"])
+class F2_V12 entryPoint;
 F2_V13(["adjusted_target_method / V13 constant<br/>0x20:8<br/>0x20"])
+class F2_V13 constantValue;
 F2_V14(["adjusted_target_method / V14 constant<br/>0x40:8<br/>0x40"])
+class F2_V14 constantValue;
 F2_O1["adjusted_target_method / O1 INT_ADD<br/>ram:0x20200<br/>writes u_48:8<br/>inputs RSP, 0x28:8"]
 F2_O2["adjusted_target_method / O2 LOAD<br/>ram:0x20201<br/>writes u_50:8<br/>inputs 0x1:8, u_48:8"]
+class F2_O2 loadStoreOperation;
 F2_O3["adjusted_target_method / O3 INT_ADD<br/>ram:0x20202<br/>writes u_58:8<br/>inputs RCX, 0x20:8"]
 F2_O4["adjusted_target_method / O4 LOAD<br/>ram:0x20203<br/>writes u_60:8<br/>inputs 0x1:8, u_58:8"]
+class F2_O4 loadStoreOperation;
 F2_O5["adjusted_target_method / O5 INT_ADD<br/>ram:0x20204<br/>writes u_68:8<br/>inputs u_50:8, 0x40:8"]
 F2_O6["adjusted_target_method / O6 LOAD<br/>ram:0x20205<br/>writes u_70:8<br/>inputs 0x1:8, u_68:8"]
+class F2_O6 loadStoreOperation;
 F2_O7["adjusted_target_method / O7 INT_ADD<br/>ram:0x20206<br/>writes u_78:8<br/>inputs u_60:8, u_70:8"]
 F0_V2(["adjustor_tail_caller / V2 SSA output<br/>RCX<br/>def O1"])
 F0_V3(["adjustor_tail_caller / V3 SSA output<br/>u_40:8<br/>def O2"])
 F0_V5(["adjustor_tail_caller / V5 constant<br/>0xe010:8<br/>0xe010"])
+class F0_V5 constantValue;
 F0_V6(["adjustor_tail_caller / V6 local entry<br/>RSP"])
+class F0_V6 entryPoint;
 F0_V7(["adjustor_tail_caller / V7 constant<br/>0x20:8<br/>0x20"])
+class F0_V7 constantValue;
 F0_V8(["adjustor_tail_caller / V8 constant<br/>0x1:8<br/>0x1"])
+class F0_V8 constantValue;
 F0_V9(["adjustor_tail_caller / V9 constant<br/>0xf000:8<br/>0xf000"])
+class F0_V9 constantValue;
 F0_O1["adjustor_tail_caller / O1 COPY<br/>ram:0x20000<br/>writes RCX<br/>inputs 0xe010:8"]
 F0_O2["adjustor_tail_caller / O2 INT_ADD<br/>ram:0x20001<br/>writes u_40:8<br/>inputs RSP, 0x20:8"]
 F0_O3["adjustor_tail_caller / O3 STORE<br/>ram:0x20002<br/>inputs 0x1:8, u_40:8, 0xf000:8"]
+class F0_O3 loadStoreOperation;
 F0_O4["adjustor_tail_caller / O4 CALL<br/>ram:0x20003<br/>inputs 0x20100:8"]
 F1_V1(["adjustor_tail_thunk / V1 SSA output<br/>RCX<br/>def O1"])
 F1_V2(["adjustor_tail_thunk / V2 local entry<br/>RCX"])
+class F1_V2 entryPoint;
 F1_V3(["adjustor_tail_thunk / V3 constant<br/>0x10:8<br/>0x10"])
+class F1_V3 constantValue;
 F1_O1["adjustor_tail_thunk / O1 INT_SUB<br/>ram:0x20100<br/>writes RCX<br/>inputs RCX, 0x10:8"]
 F1_O2["adjustor_tail_thunk / O2 BRANCH<br/>ram:0x20101<br/>inputs 0x20200:8"]
 F2_O2 -->|address / must| F2_V1
@@ -565,7 +618,9 @@ F1_O1 -->|value / def-use / must| F1_V3
 F1_V1 -->|value / def-use / must| F1_O1
 F2_V9 -.->|call input / may| F1_O2
 F2_O2 -.->|call input / may / target&#40;adjustor_tail_thunk@ram:131328&#41; / call chain adjustor_tail_caller@ram:131072/g:3/call:131075:0 -&gt; adjustor_tail_thunk@ram:131328/g:2/call:131329:0| F1_O2
-class F2_V7 traversalOrigin;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 F2_V7_BACKWARD_NOTE{{"Unresolved remainder: no_caller_for_implicit_entry"}}
 F2_V7 -.->|incomplete frontier| F2_V7_BACKWARD_NOTE
@@ -578,6 +633,7 @@ Completeness: **complete**; reason: `none`; traversed states: **9**; nodes: **8*
 ```mermaid
 graph LR
 F2_V7(("adjusted_target_method / V7 SSA output<br/>u_78:8<br/>def O7<br/>[TRAVERSAL ORIGIN]"))
+class F2_V7 traversalOrigin;
 F2_V8(["adjusted_target_method / V8 SSA output<br/>register:0x0:8<br/>def O8"])
 F2_O8["adjusted_target_method / O8 COPY<br/>ram:0x20207<br/>writes register:0x0:8<br/>inputs u_78:8"]
 F0_V1(["adjustor_tail_caller / V1 call effect<br/>register:0x0:8<br/>def O4"])
@@ -592,7 +648,6 @@ F0_V1 -->|value / def-use / must / &#40;target&#40;adjusted_target_method@ram:13
 F0_O4 -.->|call effect / return state / may / &#40;target&#40;adjusted_target_method@ram:131584&#41; &amp;&amp; target&#40;adjustor_tail_thunk@ram:131328&#41;&#41;| F0_V1
 F0_O5 -->|value / def-use / must / &#40;target&#40;adjusted_target_method@ram:131584&#41; &amp;&amp; target&#40;adjustor_tail_thunk@ram:131328&#41;&#41;| F0_V4
 F1_O2 -.->|call effect / return state / may / &#40;target&#40;adjusted_target_method@ram:131584&#41; &amp;&amp; target&#40;adjustor_tail_thunk@ram:131328&#41;&#41;| F0_O4
-class F2_V7 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
 

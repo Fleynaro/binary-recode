@@ -742,6 +742,33 @@ void write_input_summary_table(
                << proof_state_text(summary.state) << " | " << markdown_cell(evidence) << " |\n";
 }
 
+/// Writes the visual palette for semantic DFG node classes used by one Mermaid diagram.
+/// @param output Destination stream containing the current Mermaid diagram.
+/// @param classes Category classes actually assigned in that diagram.
+/// @return No value; unrecognized classes are ignored so unrelated diagram node styles stay untouched.
+void write_mermaid_dfg_node_styles(std::ostream& output, const std::set<std::string>& classes) {
+    for (const auto& style : classes) {
+        if (style == "constantValue")
+            output << "classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;\n";
+        else if (style == "constantValueOrigin")
+            output << "classDef constantValueOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;\n";
+        else if (style == "entryPoint")
+            output << "classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;\n";
+        else if (style == "entryPointOrigin")
+            output << "classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;\n";
+        else if (style == "globalMemory")
+            output << "classDef globalMemory fill:#cfe2f3,stroke:#3d85c6,stroke-width:2px,color:#222;\n";
+        else if (style == "globalMemoryOrigin")
+            output << "classDef globalMemoryOrigin fill:#cfe2f3,stroke:#d98200,stroke-width:3px,color:#222;\n";
+        else if (style == "loadStoreOperation")
+            output << "classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;\n";
+        else if (style == "loadStoreOperationOrigin")
+            output << "classDef loadStoreOperationOrigin fill:#d9ead3,stroke:#d98200,stroke-width:3px,color:#222;\n";
+        else if (style == "traversalOrigin" || style == "valueFlowOrigin")
+            output << "classDef " << style << " fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;\n";
+    }
+}
+
 /// Writes one complete function section with input facts, graph tables, and Mermaid DFG/CFG views.
 /// @param output Markdown stream receiving this function's deterministic report section.
 /// @param record Exact input and local graph pair under test.
@@ -818,6 +845,9 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
                    << " unresolved target| F" << function_index << "_UNKNOWN([unknown successor])\n";
         }
     }
+    const std::set<std::string> cfg_node_styles{"entryPoint"};
+    output << "class F" << function_index << "_ENTRY entryPoint;\n";
+    write_mermaid_dfg_node_styles(output, cfg_node_styles);
     output << std::string(3, static_cast<char>(96)) << "\n\n";
     output << "<details>\n<summary>CFG edge table</summary>\n\n";
     output << "| Edge | Source | Out slot | Destination | In slot | Predicate | Guard | Back edge |\n"
@@ -863,6 +893,7 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
                              "writes " + storage_text(*value.storage, register_names)};
         return std::pair{"F" + std::to_string(function_index) + "_V" + std::to_string(value.id), std::string{}};
     };
+    std::set<std::string> local_dfg_node_styles;
     for (const auto& value : graph.values) {
         if (is_collapsed_storage_value(value))
             continue;
@@ -871,14 +902,27 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
             label += "\\n" + storage_text(*value.storage, register_names);
         if (value.constant_value)
             label += "\\n0x" + std::format("{:x}", *value.constant_value);
-        output << "F" << function_index << "_V" << value.id << "[\"" << mermaid_label(label) << "\"]\n";
+        const auto value_id = "F" + std::to_string(function_index) + "_V" + std::to_string(value.id);
+        output << value_id << "[\"" << mermaid_label(label) << "\"]\n";
+        if (value.kind == GlobalDfgValueKind::constant) {
+            output << "class " << value_id << " constantValue;\n";
+            local_dfg_node_styles.insert("constantValue");
+        } else if (value.kind == GlobalDfgValueKind::local_entry) {
+            output << "class " << value_id << " entryPoint;\n";
+            local_dfg_node_styles.insert("entryPoint");
+        }
     }
     for (const auto& operation : graph.operations) {
         const auto operation_label = "O" + std::to_string(operation.id) + " " +
                                      std::string{recode::core::pcode_opcode_name(operation.low_pcode.opcode)} +
                                      "\\nB" + std::to_string(operation.parent_block);
-        output << "F" << function_index << "_O" << operation.id << "[\"" << mermaid_label(operation_label)
-               << "\"]\n";
+        const auto operation_id = "F" + std::to_string(function_index) + "_O" + std::to_string(operation.id);
+        output << operation_id << "[\"" << mermaid_label(operation_label) << "\"]\n";
+        if (operation.low_pcode.opcode == recode::core::PcodeOpcode::load ||
+            operation.low_pcode.opcode == recode::core::PcodeOpcode::store) {
+            output << "class " << operation_id << " loadStoreOperation;\n";
+            local_dfg_node_styles.insert("loadStoreOperation");
+        }
     }
     for (const auto& operation : graph.operations) {
         for (std::size_t input_index = 0; input_index < operation.inputs.size(); ++input_index) {
@@ -944,6 +988,7 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
                                       std::format("{:x}", start) + ", 0x" + std::format("{:x}", end) + ")";
             output << memory_id << "{{\"" << mermaid_label(memory_label) << "\"}}\n";
             output << "class " << memory_id << " globalMemory;\n";
+            local_dfg_node_styles.insert("globalMemory");
         }
         const auto operation_id = "F" + std::to_string(function_index) + "_O" + std::to_string(access.operation);
         const auto edge_label = (access.is_write ? "STORE writes " : "LOAD reads ") +
@@ -954,8 +999,7 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
         else
             output << memory_id << " -->|" << mermaid_label(edge_label, true) << "| " << operation_id << "\n";
     }
-    if (!emitted_global_memory_nodes.empty())
-        output << "classDef globalMemory fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;\n";
+    write_mermaid_dfg_node_styles(output, local_dfg_node_styles);
     output << std::string(3, static_cast<char>(96)) << "\n\n";
     output << "<details>\n<summary>Local DFG operation table</summary>\n\n";
     output << "| Op | Block | Address + ordinal | Low P-code | SSA inputs | SSA output | Local guard | Guard precision |\n"
@@ -1214,6 +1258,40 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
     return label;
 }
 
+/// Selects a semantic Mermaid class from the persisted category of a traversed graph node.
+/// @param node Function-qualified SSA value, operation, or shared global-memory reference.
+/// @param functions Report-owned immutable graph snapshots used to resolve local node categories.
+/// @return Stable category class name, or an empty string for node kinds whose default styling must remain unchanged.
+[[nodiscard]] std::string traversal_node_style_class(
+    const recode::core::contracts::GlobalDfgNodeRef& node,
+    std::span<const GlobalDfgReportFunction> functions) {
+    using recode::core::contracts::GlobalDfgOperation;
+    using recode::core::contracts::GlobalDfgValue;
+    using recode::core::contracts::GlobalDfgValueKind;
+    if (node.global_memory_location)
+        return "globalMemory";
+    const auto* owner = find_report_function(functions, node.function, node.graph_version);
+    if (!owner)
+        return {};
+    if (node.is_operation) {
+        const auto operation = std::ranges::find(owner->graph->operations, node.id, &GlobalDfgOperation::id);
+        if (operation == owner->graph->operations.end())
+            return {};
+        return operation->low_pcode.opcode == recode::core::PcodeOpcode::load ||
+                       operation->low_pcode.opcode == recode::core::PcodeOpcode::store
+                   ? "loadStoreOperation"
+                   : "";
+    }
+    const auto value = std::ranges::find(owner->graph->values, node.id, &GlobalDfgValue::id);
+    if (value == owner->graph->values.end())
+        return {};
+    if (value->kind == GlobalDfgValueKind::constant)
+        return "constantValue";
+    if (value->kind == GlobalDfgValueKind::local_entry)
+        return "entryPoint";
+    return {};
+}
+
 /// Names the typed semantic relationship and proof state shown on a traversal edge.
 /// @param kind Relation recorded by the slice engine.
 /// @return Stable concise relationship label for a Mermaid edge.
@@ -1294,9 +1372,12 @@ void write_traversal_diagram(std::ostringstream& output, std::string_view headin
         if (std::ranges::find(nodes, edge.dependent) == nodes.end())
             nodes.push_back(edge.dependent);
     }
+    std::set<std::string> node_styles;
+    std::set<std::string> styled_node_ids;
     for (const auto& node : nodes) {
         const auto id = traversal_node_id(node, functions);
         const auto raw_label = traversal_node_label(node, functions);
+        const auto category_style = traversal_node_style_class(node, functions);
         const bool is_origin = origin.global_memory_location
                                    ? node.global_memory_location == origin.global_memory_location
                                    : node.function == origin.function &&
@@ -1306,11 +1387,17 @@ void write_traversal_diagram(std::ostringstream& output, std::string_view headin
             output << id << "((\"" << mermaid_label(raw_label + "\n[TRAVERSAL ORIGIN]") << "\"))\n";
         else if (node.global_memory_location) {
             output << id << "{{\"" << mermaid_label(raw_label) << "\"}}\n";
-            output << "class " << id << " globalMemory;\n";
         } else if (node.is_operation)
             output << id << "[\"" << mermaid_label(raw_label) << "\"]\n";
         else
             output << id << "([\"" << mermaid_label(raw_label) << "\"])\n";
+        const auto style = is_origin ? (category_style.empty() ? "traversalOrigin" : category_style + "Origin")
+                                     : category_style;
+        if (!style.empty()) {
+            output << "class " << id << " " << style << ";\n";
+            node_styles.insert(style);
+            styled_node_ids.insert(id);
+        }
     }
     for (const auto& edge : result.edges) {
         const auto& source = forward ? edge.dependency : edge.dependent;
@@ -1345,12 +1432,12 @@ void write_traversal_diagram(std::ostringstream& output, std::string_view headin
         origin.function, origin.graph_version.value_or(0U), origin.node, origin.is_operation};
     origin_reference.global_memory_location = origin.global_memory_location;
     const auto origin_id = traversal_node_id(origin_reference, functions);
-    output << "class " << origin_id << " traversalOrigin;\n"
-              "classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;\n";
-    if (std::ranges::any_of(nodes, [](const GlobalDfgNodeRef& node) {
-            return node.global_memory_location.has_value();
-        }))
-        output << "classDef globalMemory fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;\n";
+    const auto origin_category_style = traversal_node_style_class(origin_reference, functions);
+    const auto origin_style = origin_category_style.empty() ? "traversalOrigin" : origin_category_style + "Origin";
+    if (!styled_node_ids.contains(origin_id))
+        output << "class " << origin_id << " " << origin_style << ";\n";
+    node_styles.insert(origin_style);
+    write_mermaid_dfg_node_styles(output, node_styles);
     if (result.incomplete) {
         const auto note_id = origin_id + (forward ? "_FORWARD_NOTE" : "_BACKWARD_NOTE");
         output << note_id << "{{\"Unresolved remainder: " << mermaid_label(result.incomplete_reason)
@@ -1446,6 +1533,7 @@ void write_value_flow_diagram(std::ostringstream& output, std::string_view headi
               "computed, conservative, may, or unresolved relations.\n\n";
     output << std::string(3, static_cast<char>(96)) << "mermaid\ngraph LR\n";
     std::map<std::string, std::pair<std::string, std::string>> nodes;
+    std::map<std::string, std::string> node_styles_by_id;
     struct RenderedEdge final {
         std::string source;
         std::string destination;
@@ -1488,6 +1576,12 @@ void write_value_flow_diagram(std::ostringstream& output, std::string_view headi
                              ? "\n[TRAVERSAL ORIGIN]"
                              : "\n[TRAVERSAL ORIGIN RANGE]";
             nodes.emplace(key, std::pair{id, std::move(label)});
+            const auto category_style = traversal_node_style_class(reference, functions);
+            if (selected_origin_bits)
+                node_styles_by_id.emplace(
+                    id, category_style.empty() ? "valueFlowOrigin" : category_style + "Origin");
+            else if (!category_style.empty())
+                node_styles_by_id.emplace(id, category_style);
         }
         if (selected_origin_bits) {
             origin_endpoint_seen = true;
@@ -1574,10 +1668,13 @@ void write_value_flow_diagram(std::ostringstream& output, std::string_view headi
     for (const auto& edge : edges)
         output << edge.source << (edge.exact ? " -->|" : " -.->|") << mermaid_label(edge.label, true) << "| "
                << edge.destination << "\n";
-    for (const auto& origin_id : origin_ids)
-        output << "class " << origin_id << " valueFlowOrigin;\n";
-    output << "classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;\n"
-              "classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;\n";
+    std::set<std::string> value_flow_node_styles;
+    for (const auto& [node_id, style] : node_styles_by_id) {
+        output << "class " << node_id << " " << style << ";\n";
+        value_flow_node_styles.insert(style);
+    }
+    write_mermaid_dfg_node_styles(output, value_flow_node_styles);
+    output << "classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;\n";
     for (const auto& frontier_id : frontier_ids)
         output << "class " << frontier_id << " flowFrontier;\n";
     if (result.incomplete && frontier_ids.empty()) {

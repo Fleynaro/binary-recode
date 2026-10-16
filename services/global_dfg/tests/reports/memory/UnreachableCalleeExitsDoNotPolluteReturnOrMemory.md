@@ -77,6 +77,8 @@ F0_B1["B1\nram:0x1b000 … ram:0x1b000\nops=1"]
 F0_B2["B2\nram:0x1b001 … ram:0x1b004\nops=4"]
 F0_ENTRY -->|entry e1| F0_B1
 F0_B1 -->|e2 unconditional / in-slot 0| F0_B2
+class F0_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -96,12 +98,17 @@ F0_V1["V1 call effect\nRAX"]
 F0_V2["V2 SSA output\nu_20:8"]
 F0_V4["V4 SSA output\nRAX"]
 F0_V5["V5 constant\n0x1b100:8\n0x1b100"]
+class F0_V5 constantValue;
 F0_V6["V6 constant\n0x1:8\n0x1"]
+class F0_V6 constantValue;
 F0_V7["V7 constant\n0x9000:8\n0x9000"]
+class F0_V7 constantValue;
 F0_V8["V8 constant\n0x0:8\n0x0"]
+class F0_V8 constantValue;
 F0_O1["O1 CALL\nB1"]
 F0_O2["O2 COPY\nB2"]
 F0_O3["O3 LOAD\nB2"]
+class F0_O3 loadStoreOperation;
 F0_O4["O4 COPY\nB2"]
 F0_O5["O5 RETURN\nB2"]
 F0_V5 -->|input 0| F0_O1
@@ -115,7 +122,9 @@ F0_V8 -->|input 0| F0_O5
 F0_GM_ram_36864_4{{"GLOBAL ram [0x9000, 0x9004&#41;"}}
 class F0_GM_ram_36864_4 globalMemory;
 F0_GM_ram_36864_4 -->|LOAD reads ram:0x9000 &#40;4 bytes&#41;| F0_O3
-classDef globalMemory fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef globalMemory fill:#cfe2f3,stroke:#3d85c6,stroke-width:2px,color:#222;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -218,6 +227,8 @@ F1_B2["B2\nram:0x1b101 … ram:0x1b103\nops=3"]
 F1_B3["B3\nram:0x1b110 … ram:0x1b112\nops=3"]
 F1_ENTRY -->|entry e1| F1_B1
 F1_B1 -->|e2 unconditional / in-slot 0| F1_B3
+class F1_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -236,19 +247,29 @@ flowchart LR
 F1_V1["V1 SSA output\nRAX"]
 F1_V2["V2 SSA output\nRAX"]
 F1_V3["V3 constant\n0x1b110:8\n0x1b110"]
+class F1_V3 constantValue;
 F1_V4["V4 constant\n0xdead:8\n0xdead"]
+class F1_V4 constantValue;
 F1_V5["V5 constant\n0x1:8\n0x1"]
+class F1_V5 constantValue;
 F1_V6["V6 constant\n0x9000:8\n0x9000"]
+class F1_V6 constantValue;
 F1_V7["V7 constant\n0xdead:4\n0xdead"]
+class F1_V7 constantValue;
 F1_V8["V8 constant\n0x0:8\n0x0"]
+class F1_V8 constantValue;
 F1_V9["V9 constant\n0x11:8\n0x11"]
+class F1_V9 constantValue;
 F1_V10["V10 constant\n0x11:4\n0x11"]
+class F1_V10 constantValue;
 F1_O1["O1 BRANCH\nB1"]
 F1_O2["O2 COPY\nB2"]
 F1_O3["O3 STORE\nB2"]
+class F1_O3 loadStoreOperation;
 F1_O4["O4 RETURN\nB2"]
 F1_O5["O5 COPY\nB3"]
 F1_O6["O6 STORE\nB3"]
+class F1_O6 loadStoreOperation;
 F1_O7["O7 RETURN\nB3"]
 F1_V3 -->|input 0| F1_O1
 F1_V4 -->|input 0| F1_O2
@@ -267,7 +288,9 @@ F1_GM_ram_36864_4{{"GLOBAL ram [0x9000, 0x9004&#41;"}}
 class F1_GM_ram_36864_4 globalMemory;
 F1_O3 -->|STORE writes ram:0x9000 &#40;4 bytes&#41;| F1_GM_ram_36864_4
 F1_O6 -->|STORE writes ram:0x9000 &#40;4 bytes&#41;| F1_GM_ram_36864_4
-classDef globalMemory fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef globalMemory fill:#cfe2f3,stroke:#3d85c6,stroke-width:2px,color:#222;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -347,12 +370,14 @@ Completeness: **complete**; reason: `none`; traversed states: **4**; nodes: **4*
 graph LR
 F1_V2(["reachable_exit_callee / V2 SSA output<br/>RAX<br/>def O5"])
 F1_V9(["reachable_exit_callee / V9 constant<br/>0x11:8<br/>0x11"])
+class F1_V9 constantValue;
 F1_O5["reachable_exit_callee / O5 COPY<br/>ram:0x1b110<br/>writes RAX<br/>inputs 0x11:8"]
 F0_V1(("reachable_exit_caller / V1 call effect<br/>RAX<br/>def O1<br/>[TRAVERSAL ORIGIN]"))
+class F0_V1 traversalOrigin;
 F0_V1 -.->|call effect / return state / may / target&#40;reachable_exit_callee@ram:110848&#41; / call chain reachable_exit_caller@ram:110592/g:2/call:110592:0| F1_V2
 F1_O5 -->|value / def-use / must / target&#40;reachable_exit_callee@ram:110848&#41; / call chain reachable_exit_caller@ram:110592/g:2/call:110592:0| F1_V9
 F1_V2 -->|value / def-use / must / target&#40;reachable_exit_callee@ram:110848&#41; / call chain reachable_exit_caller@ram:110592/g:2/call:110592:0| F1_O5
-class F0_V1 traversalOrigin;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
 
@@ -363,11 +388,11 @@ Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3*
 ```mermaid
 graph LR
 F0_V1(("reachable_exit_caller / V1 call effect<br/>RAX<br/>def O1<br/>[TRAVERSAL ORIGIN]"))
+class F0_V1 traversalOrigin;
 F0_V2(["reachable_exit_caller / V2 SSA output<br/>u_20:8<br/>def O2"])
 F0_O2["reachable_exit_caller / O2 COPY<br/>ram:0x1b001<br/>writes u_20:8<br/>inputs RAX"]
 F0_V1 -->|value / def-use / must| F0_O2
 F0_O2 -->|value / def-use / must| F0_V2
-class F0_V1 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
 
@@ -380,17 +405,23 @@ Completeness: **partial**; reason: `unknown_memory_effect`; traversed states: **
 ```mermaid
 graph LR
 F0_V3(("reachable_exit_caller / V3 SSA output<br/>u_28:4<br/>def O3<br/>[TRAVERSAL ORIGIN]"))
+class F0_V3 traversalOrigin;
 F0_V5(["reachable_exit_caller / V5 constant<br/>0x1b100:8<br/>0x1b100"])
+class F0_V5 constantValue;
 F0_V6(["reachable_exit_caller / V6 constant<br/>0x1:8<br/>0x1"])
+class F0_V6 constantValue;
 F0_V7(["reachable_exit_caller / V7 constant<br/>0x9000:8<br/>0x9000"])
+class F0_V7 constantValue;
 F0_O1["reachable_exit_caller / O1 CALL<br/>ram:0x1b000<br/>inputs 0x1b100:8"]
 F0_O3["reachable_exit_caller / O3 LOAD<br/>ram:0x1b002<br/>writes u_28:4<br/>inputs 0x1:8, 0x9000:8"]
+class F0_O3 loadStoreOperation;
 F0_O1 -->|value / def-use / must| F0_V5
 F0_O3 -->|value / def-use / must| F0_V6
 F0_O3 -->|address / must| F0_V7
 F0_O3 -.->|memory contents / may| F0_O1
 F0_V3 -->|value / def-use / must| F0_O3
-class F0_V3 traversalOrigin;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 F0_V3_BACKWARD_NOTE{{"Unresolved remainder: unknown_memory_effect"}}
 F0_V3 -.->|incomplete frontier| F0_V3_BACKWARD_NOTE
@@ -403,11 +434,11 @@ Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3*
 ```mermaid
 graph LR
 F0_V3(("reachable_exit_caller / V3 SSA output<br/>u_28:4<br/>def O3<br/>[TRAVERSAL ORIGIN]"))
+class F0_V3 traversalOrigin;
 F0_V4(["reachable_exit_caller / V4 SSA output<br/>RAX<br/>def O4"])
 F0_O4["reachable_exit_caller / O4 COPY<br/>ram:0x1b003<br/>writes RAX<br/>inputs u_28:4"]
 F0_V3 -->|value / def-use / must| F0_O4
 F0_O4 -->|value / def-use / must| F0_V4
-class F0_V3 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
 

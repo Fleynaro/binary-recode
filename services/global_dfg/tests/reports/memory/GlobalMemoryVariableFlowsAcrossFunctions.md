@@ -90,6 +90,8 @@ flowchart TD
 F0_ENTRY([function entry])
 F0_B1["B1\nram:0x18000 … ram:0x18002\nops=3"]
 F0_ENTRY -->|entry e1| F0_B1
+class F0_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -106,9 +108,13 @@ F0_ENTRY -->|entry e1| F0_B1
 flowchart LR
 F0_V2["V2 SSA output\nRAX"]
 F0_V3["V3 constant\n0x1:8\n0x1"]
+class F0_V3 constantValue;
 F0_V4["V4 constant\n0x600000:8\n0x600000"]
+class F0_V4 constantValue;
 F0_V5["V5 constant\n0x0:8\n0x0"]
+class F0_V5 constantValue;
 F0_O1["O1 LOAD\nB1"]
+class F0_O1 loadStoreOperation;
 F0_O2["O2 COPY\nB1"]
 F0_O3["O3 RETURN\nB1"]
 F0_V3 -->|input 0| F0_O1
@@ -119,7 +125,9 @@ F0_V5 -->|input 0| F0_O3
 F0_GM_ram_6291456_8{{"GLOBAL ram [0x600000, 0x600008&#41;"}}
 class F0_GM_ram_6291456_8 globalMemory;
 F0_GM_ram_6291456_8 -->|LOAD reads ram:0x600000 &#40;8 bytes&#41;| F0_O1
-classDef globalMemory fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef globalMemory fill:#cfe2f3,stroke:#3d85c6,stroke-width:2px,color:#222;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -205,6 +213,8 @@ flowchart TD
 F1_ENTRY([function entry])
 F1_B1["B1\nram:0x18100 … ram:0x18102\nops=3"]
 F1_ENTRY -->|entry e1| F1_B1
+class F1_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -220,11 +230,16 @@ F1_ENTRY -->|entry e1| F1_B1
 ```mermaid
 flowchart LR
 F1_V2["V2 constant\n0x1122334455667788:8\n0x1122334455667788"]
+class F1_V2 constantValue;
 F1_V3["V3 constant\n0x1:8\n0x1"]
+class F1_V3 constantValue;
 F1_V4["V4 constant\n0x600000:8\n0x600000"]
+class F1_V4 constantValue;
 F1_V5["V5 constant\n0x0:8\n0x0"]
+class F1_V5 constantValue;
 F1_O1["O1 COPY\nB1"]
 F1_O2["O2 STORE\nB1"]
+class F1_O2 loadStoreOperation;
 F1_O3["O3 RETURN\nB1"]
 F1_V2 -->|input 0| F1_O1
 F1_V3 -->|input 0| F1_O2
@@ -234,7 +249,9 @@ F1_V5 -->|input 0| F1_O3
 F1_GM_ram_6291456_8{{"GLOBAL ram [0x600000, 0x600008&#41;"}}
 class F1_GM_ram_6291456_8 globalMemory;
 F1_O2 -->|STORE writes ram:0x600000 &#40;8 bytes&#41;| F1_GM_ram_6291456_8
-classDef globalMemory fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef globalMemory fill:#cfe2f3,stroke:#3d85c6,stroke-width:2px,color:#222;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -319,6 +336,8 @@ flowchart TD
 F2_ENTRY([function entry])
 F2_B1["B1\nram:0x18200 … ram:0x18202\nops=3"]
 F2_ENTRY -->|entry e1| F2_B1
+class F2_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -334,11 +353,16 @@ F2_ENTRY -->|entry e1| F2_B1
 ```mermaid
 flowchart LR
 F2_V2["V2 constant\n0xaabbccdd:4\n0xaabbccdd"]
+class F2_V2 constantValue;
 F2_V3["V3 constant\n0x1:8\n0x1"]
+class F2_V3 constantValue;
 F2_V4["V4 constant\n0x600004:8\n0x600004"]
+class F2_V4 constantValue;
 F2_V5["V5 constant\n0x0:8\n0x0"]
+class F2_V5 constantValue;
 F2_O1["O1 COPY\nB1"]
 F2_O2["O2 STORE\nB1"]
+class F2_O2 loadStoreOperation;
 F2_O3["O3 RETURN\nB1"]
 F2_V2 -->|input 0| F2_O1
 F2_V3 -->|input 0| F2_O2
@@ -348,7 +372,9 @@ F2_V5 -->|input 0| F2_O3
 F2_GM_ram_6291460_4{{"GLOBAL ram [0x600004, 0x600008&#41;"}}
 class F2_GM_ram_6291460_4 globalMemory;
 F2_O2 -->|STORE writes ram:0x600004 &#40;4 bytes&#41;| F2_GM_ram_6291460_4
-classDef globalMemory fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef globalMemory fill:#cfe2f3,stroke:#3d85c6,stroke-width:2px,color:#222;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -433,6 +459,8 @@ flowchart TD
 F3_ENTRY([function entry])
 F3_B1["B1\nram:0x18300 … ram:0x18302\nops=3"]
 F3_ENTRY -->|entry e1| F3_B1
+class F3_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -448,11 +476,16 @@ F3_ENTRY -->|entry e1| F3_B1
 ```mermaid
 flowchart LR
 F3_V2["V2 constant\n0x8877665544332211:8\n0x8877665544332211"]
+class F3_V2 constantValue;
 F3_V3["V3 constant\n0x1:8\n0x1"]
+class F3_V3 constantValue;
 F3_V4["V4 constant\n0x600040:8\n0x600040"]
+class F3_V4 constantValue;
 F3_V5["V5 constant\n0x0:8\n0x0"]
+class F3_V5 constantValue;
 F3_O1["O1 COPY\nB1"]
 F3_O2["O2 STORE\nB1"]
+class F3_O2 loadStoreOperation;
 F3_O3["O3 RETURN\nB1"]
 F3_V2 -->|input 0| F3_O1
 F3_V3 -->|input 0| F3_O2
@@ -462,7 +495,9 @@ F3_V5 -->|input 0| F3_O3
 F3_GM_ram_6291520_8{{"GLOBAL ram [0x600040, 0x600048&#41;"}}
 class F3_GM_ram_6291520_8 globalMemory;
 F3_O2 -->|STORE writes ram:0x600040 &#40;8 bytes&#41;| F3_GM_ram_6291520_8
-classDef globalMemory fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef globalMemory fill:#cfe2f3,stroke:#3d85c6,stroke-width:2px,color:#222;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -555,6 +590,8 @@ F4_B2["B2\nram:0x18401 … ram:0x18402\nops=2"]
 F4_B3["B3\nram:0x18403 … ram:0x18403\nops=1"]
 F4_ENTRY -->|entry e1| F4_B1
 F4_B1 -->|e2 unconditional / in-slot 0| F4_B3
+class F4_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -571,12 +608,18 @@ F4_B1 -->|e2 unconditional / in-slot 0| F4_B3
 ```mermaid
 flowchart LR
 F4_V1["V1 constant\n0x18403:8\n0x18403"]
+class F4_V1 constantValue;
 F4_V2["V2 constant\n0x1:8\n0x1"]
+class F4_V2 constantValue;
 F4_V3["V3 constant\n0x600000:8\n0x600000"]
+class F4_V3 constantValue;
 F4_V4["V4 constant\n0xdead:8\n0xdead"]
+class F4_V4 constantValue;
 F4_V5["V5 constant\n0x0:8\n0x0"]
+class F4_V5 constantValue;
 F4_O1["O1 BRANCH\nB1"]
 F4_O2["O2 STORE\nB2"]
+class F4_O2 loadStoreOperation;
 F4_O3["O3 RETURN\nB2"]
 F4_O4["O4 RETURN\nB3"]
 F4_V1 -->|input 0| F4_O1
@@ -588,7 +631,9 @@ F4_V5 -->|input 0| F4_O4
 F4_GM_ram_6291456_8{{"GLOBAL ram [0x600000, 0x600008&#41;"}}
 class F4_GM_ram_6291456_8 globalMemory;
 F4_O2 -->|STORE writes ram:0x600000 &#40;8 bytes&#41;| F4_GM_ram_6291456_8
-classDef globalMemory fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef globalMemory fill:#cfe2f3,stroke:#3d85c6,stroke-width:2px,color:#222;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -659,21 +704,33 @@ graph LR
 GlobalMemory_ram_6291456_8{{"GLOBAL MEMORY / ram [0x600000, 0x600008&#41; / 8 bytes"}}
 class GlobalMemory_ram_6291456_8 globalMemory;
 F0_V1(("global_reader / V1 SSA output<br/>u_18020:8<br/>def O1<br/>[TRAVERSAL ORIGIN]"))
+class F0_V1 traversalOrigin;
 F0_V3(["global_reader / V3 constant<br/>0x1:8<br/>0x1"])
+class F0_V3 constantValue;
 F0_V4(["global_reader / V4 constant<br/>0x600000:8<br/>0x600000"])
+class F0_V4 constantValue;
 F0_O1["global_reader / O1 LOAD<br/>ram:0x18000<br/>writes u_18020:8<br/>inputs 0x1:8, 0x600000:8"]
+class F0_O1 loadStoreOperation;
 F1_V1(["global_writer_A / V1 SSA output<br/>u_18120:8<br/>def O1"])
 F1_V2(["global_writer_A / V2 constant<br/>0x1122334455667788:8<br/>0x1122334455667788"])
+class F1_V2 constantValue;
 F1_V3(["global_writer_A / V3 constant<br/>0x1:8<br/>0x1"])
+class F1_V3 constantValue;
 F1_V4(["global_writer_A / V4 constant<br/>0x600000:8<br/>0x600000"])
+class F1_V4 constantValue;
 F1_O1["global_writer_A / O1 COPY<br/>ram:0x18100<br/>writes u_18120:8<br/>inputs 0x1122334455667788:8"]
 F1_O2["global_writer_A / O2 STORE<br/>ram:0x18101<br/>inputs 0x1:8, 0x600000:8, u_18120:8"]
+class F1_O2 loadStoreOperation;
 F2_V1(["global_writer_B / V1 SSA output<br/>u_18220:4<br/>def O1"])
 F2_V2(["global_writer_B / V2 constant<br/>0xaabbccdd:4<br/>0xaabbccdd"])
+class F2_V2 constantValue;
 F2_V3(["global_writer_B / V3 constant<br/>0x1:8<br/>0x1"])
+class F2_V3 constantValue;
 F2_V4(["global_writer_B / V4 constant<br/>0x600004:8<br/>0x600004"])
+class F2_V4 constantValue;
 F2_O1["global_writer_B / O1 COPY<br/>ram:0x18200<br/>writes u_18220:4<br/>inputs 0xaabbccdd:4"]
 F2_O2["global_writer_B / O2 STORE<br/>ram:0x18201<br/>inputs 0x1:8, 0x600004:8, u_18220:4"]
+class F2_O2 loadStoreOperation;
 F0_O1 -.->|global memory contents / may / unknown&#40;global_memory_execution_context&#41; / ram:0x600000 &#40;8 bytes&#41;| GlobalMemory_ram_6291456_8
 F0_O1 -->|value / def-use / must| F0_V3
 F0_O1 -->|address / must| F0_V4
@@ -690,9 +747,10 @@ F2_O2 -->|value / def-use / must / unknown&#40;global_memory_execution_context&#
 F2_O2 -->|address / must / unknown&#40;global_memory_execution_context&#41;| F2_V4
 F2_V1 -->|value / def-use / must / unknown&#40;global_memory_execution_context&#41;| F2_O1
 GlobalMemory_ram_6291456_8 -.->|global memory contents / may / unknown&#40;global_memory_execution_context&#41; / ram:0x600004 &#40;4 bytes&#41;| F2_O2
-class F0_V1 traversalOrigin;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef globalMemory fill:#cfe2f3,stroke:#3d85c6,stroke-width:2px,color:#222;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-classDef globalMemory fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 F0_V1_BACKWARD_NOTE{{"Unresolved remainder: global_memory_order_unknown"}}
 F0_V1 -.->|incomplete frontier| F0_V1_BACKWARD_NOTE
 ```
@@ -704,11 +762,11 @@ Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3*
 ```mermaid
 graph LR
 F0_V1(("global_reader / V1 SSA output<br/>u_18020:8<br/>def O1<br/>[TRAVERSAL ORIGIN]"))
+class F0_V1 traversalOrigin;
 F0_V2(["global_reader / V2 SSA output<br/>RAX<br/>def O2"])
 F0_O2["global_reader / O2 COPY<br/>ram:0x18001<br/>writes RAX<br/>inputs u_18020:8"]
 F0_V1 -->|value / def-use / must| F0_O2
 F0_O2 -->|value / def-use / must| F0_V2
-class F0_V1 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
 
@@ -721,11 +779,13 @@ Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3*
 ```mermaid
 graph LR
 F1_V1(("global_writer_A / V1 SSA output<br/>u_18120:8<br/>def O1<br/>[TRAVERSAL ORIGIN]"))
+class F1_V1 traversalOrigin;
 F1_V2(["global_writer_A / V2 constant<br/>0x1122334455667788:8<br/>0x1122334455667788"])
+class F1_V2 constantValue;
 F1_O1["global_writer_A / O1 COPY<br/>ram:0x18100<br/>writes u_18120:8<br/>inputs 0x1122334455667788:8"]
 F1_O1 -->|value / def-use / must| F1_V2
 F1_V1 -->|value / def-use / must| F1_O1
-class F1_V1 traversalOrigin;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
 
@@ -740,18 +800,21 @@ class GlobalMemory_ram_6291456_8 globalMemory;
 F0_V1(["global_reader / V1 SSA output<br/>u_18020:8<br/>def O1"])
 F0_V2(["global_reader / V2 SSA output<br/>RAX<br/>def O2"])
 F0_O1["global_reader / O1 LOAD<br/>ram:0x18000<br/>writes u_18020:8<br/>inputs 0x1:8, 0x600000:8"]
+class F0_O1 loadStoreOperation;
 F0_O2["global_reader / O2 COPY<br/>ram:0x18001<br/>writes RAX<br/>inputs u_18020:8"]
 F1_V1(("global_writer_A / V1 SSA output<br/>u_18120:8<br/>def O1<br/>[TRAVERSAL ORIGIN]"))
+class F1_V1 traversalOrigin;
 F1_O2["global_writer_A / O2 STORE<br/>ram:0x18101<br/>inputs 0x1:8, 0x600000:8, u_18120:8"]
+class F1_O2 loadStoreOperation;
 GlobalMemory_ram_6291456_8 -.->|global memory contents / may / unknown&#40;global_memory_execution_context&#41; / ram:0x600000 &#40;8 bytes&#41;| F0_O1
 F0_V1 -->|value / def-use / must / unknown&#40;global_memory_execution_context&#41;| F0_O2
 F0_O1 -->|value / def-use / must / unknown&#40;global_memory_execution_context&#41;| F0_V1
 F0_O2 -->|value / def-use / must / unknown&#40;global_memory_execution_context&#41;| F0_V2
 F1_V1 -->|value / def-use / must| F1_O2
 F1_O2 -.->|global memory contents / may / unknown&#40;global_memory_execution_context&#41; / ram:0x600000 &#40;8 bytes&#41;| GlobalMemory_ram_6291456_8
-class F1_V1 traversalOrigin;
+classDef globalMemory fill:#cfe2f3,stroke:#3d85c6,stroke-width:2px,color:#222;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-classDef globalMemory fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 F1_V1_FORWARD_NOTE{{"Unresolved remainder: global_memory_order_unknown"}}
 F1_V1 -.->|incomplete frontier| F1_V1_FORWARD_NOTE
 ```
@@ -765,11 +828,13 @@ Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3*
 ```mermaid
 graph LR
 F2_V1(("global_writer_B / V1 SSA output<br/>u_18220:4<br/>def O1<br/>[TRAVERSAL ORIGIN]"))
+class F2_V1 traversalOrigin;
 F2_V2(["global_writer_B / V2 constant<br/>0xaabbccdd:4<br/>0xaabbccdd"])
+class F2_V2 constantValue;
 F2_O1["global_writer_B / O1 COPY<br/>ram:0x18200<br/>writes u_18220:4<br/>inputs 0xaabbccdd:4"]
 F2_O1 -->|value / def-use / must| F2_V2
 F2_V1 -->|value / def-use / must| F2_O1
-class F2_V1 traversalOrigin;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
 
@@ -784,18 +849,21 @@ class GlobalMemory_ram_6291456_8 globalMemory;
 F0_V1(["global_reader / V1 SSA output<br/>u_18020:8<br/>def O1"])
 F0_V2(["global_reader / V2 SSA output<br/>RAX<br/>def O2"])
 F0_O1["global_reader / O1 LOAD<br/>ram:0x18000<br/>writes u_18020:8<br/>inputs 0x1:8, 0x600000:8"]
+class F0_O1 loadStoreOperation;
 F0_O2["global_reader / O2 COPY<br/>ram:0x18001<br/>writes RAX<br/>inputs u_18020:8"]
 F2_V1(("global_writer_B / V1 SSA output<br/>u_18220:4<br/>def O1<br/>[TRAVERSAL ORIGIN]"))
+class F2_V1 traversalOrigin;
 F2_O2["global_writer_B / O2 STORE<br/>ram:0x18201<br/>inputs 0x1:8, 0x600004:8, u_18220:4"]
+class F2_O2 loadStoreOperation;
 GlobalMemory_ram_6291456_8 -.->|global memory contents / may / unknown&#40;global_memory_execution_context&#41; / ram:0x600000 &#40;8 bytes&#41;| F0_O1
 F0_V1 -->|value / def-use / must / unknown&#40;global_memory_execution_context&#41;| F0_O2
 F0_O1 -->|value / def-use / must / unknown&#40;global_memory_execution_context&#41;| F0_V1
 F0_O2 -->|value / def-use / must / unknown&#40;global_memory_execution_context&#41;| F0_V2
 F2_V1 -->|value / def-use / must| F2_O2
 F2_O2 -.->|global memory contents / may / unknown&#40;global_memory_execution_context&#41; / ram:0x600004 &#40;4 bytes&#41;| GlobalMemory_ram_6291456_8
-class F2_V1 traversalOrigin;
+classDef globalMemory fill:#cfe2f3,stroke:#3d85c6,stroke-width:2px,color:#222;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-classDef globalMemory fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 F2_V1_FORWARD_NOTE{{"Unresolved remainder: global_memory_order_unknown"}}
 F2_V1 -.->|incomplete frontier| F2_V1_FORWARD_NOTE
 ```
@@ -809,18 +877,27 @@ Completeness: **partial**; reason: `global_memory_order_unknown`; traversed stat
 ```mermaid
 graph LR
 GlobalMemory_ram_6291456_8(("GLOBAL MEMORY / ram [0x600000, 0x600008&#41; / 8 bytes<br/>[TRAVERSAL ORIGIN]"))
+class GlobalMemory_ram_6291456_8 globalMemoryOrigin;
 F1_V1(["global_writer_A / V1 SSA output<br/>u_18120:8<br/>def O1"])
 F1_V2(["global_writer_A / V2 constant<br/>0x1122334455667788:8<br/>0x1122334455667788"])
+class F1_V2 constantValue;
 F1_V3(["global_writer_A / V3 constant<br/>0x1:8<br/>0x1"])
+class F1_V3 constantValue;
 F1_V4(["global_writer_A / V4 constant<br/>0x600000:8<br/>0x600000"])
+class F1_V4 constantValue;
 F1_O1["global_writer_A / O1 COPY<br/>ram:0x18100<br/>writes u_18120:8<br/>inputs 0x1122334455667788:8"]
 F1_O2["global_writer_A / O2 STORE<br/>ram:0x18101<br/>inputs 0x1:8, 0x600000:8, u_18120:8"]
+class F1_O2 loadStoreOperation;
 F2_V1(["global_writer_B / V1 SSA output<br/>u_18220:4<br/>def O1"])
 F2_V2(["global_writer_B / V2 constant<br/>0xaabbccdd:4<br/>0xaabbccdd"])
+class F2_V2 constantValue;
 F2_V3(["global_writer_B / V3 constant<br/>0x1:8<br/>0x1"])
+class F2_V3 constantValue;
 F2_V4(["global_writer_B / V4 constant<br/>0x600004:8<br/>0x600004"])
+class F2_V4 constantValue;
 F2_O1["global_writer_B / O1 COPY<br/>ram:0x18200<br/>writes u_18220:4<br/>inputs 0xaabbccdd:4"]
 F2_O2["global_writer_B / O2 STORE<br/>ram:0x18201<br/>inputs 0x1:8, 0x600004:8, u_18220:4"]
+class F2_O2 loadStoreOperation;
 F1_O2 -->|value / def-use / must / unknown&#40;global_memory_execution_context&#41;| F1_V1
 F1_O1 -->|value / def-use / must / unknown&#40;global_memory_execution_context&#41;| F1_V2
 F1_O2 -->|value / def-use / must / unknown&#40;global_memory_execution_context&#41;| F1_V3
@@ -833,9 +910,9 @@ F2_O2 -->|value / def-use / must / unknown&#40;global_memory_execution_context&#
 F2_O2 -->|address / must / unknown&#40;global_memory_execution_context&#41;| F2_V4
 F2_V1 -->|value / def-use / must / unknown&#40;global_memory_execution_context&#41;| F2_O1
 GlobalMemory_ram_6291456_8 -.->|global memory contents / may / unknown&#40;global_memory_execution_context&#41; / ram:0x600004 &#40;4 bytes&#41;| F2_O2
-class GlobalMemory_ram_6291456_8 traversalOrigin;
-classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-classDef globalMemory fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef globalMemoryOrigin fill:#cfe2f3,stroke:#d98200,stroke-width:3px,color:#222;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 GlobalMemory_ram_6291456_8_BACKWARD_NOTE{{"Unresolved remainder: global_memory_order_unknown"}}
 GlobalMemory_ram_6291456_8 -.->|incomplete frontier| GlobalMemory_ram_6291456_8_BACKWARD_NOTE
 ```
@@ -847,17 +924,18 @@ Completeness: **partial**; reason: `global_memory_order_unknown`; traversed stat
 ```mermaid
 graph LR
 GlobalMemory_ram_6291456_8(("GLOBAL MEMORY / ram [0x600000, 0x600008&#41; / 8 bytes<br/>[TRAVERSAL ORIGIN]"))
+class GlobalMemory_ram_6291456_8 globalMemoryOrigin;
 F0_V1(["global_reader / V1 SSA output<br/>u_18020:8<br/>def O1"])
 F0_V2(["global_reader / V2 SSA output<br/>RAX<br/>def O2"])
 F0_O1["global_reader / O1 LOAD<br/>ram:0x18000<br/>writes u_18020:8<br/>inputs 0x1:8, 0x600000:8"]
+class F0_O1 loadStoreOperation;
 F0_O2["global_reader / O2 COPY<br/>ram:0x18001<br/>writes RAX<br/>inputs u_18020:8"]
 GlobalMemory_ram_6291456_8 -.->|global memory contents / may / unknown&#40;global_memory_execution_context&#41; / ram:0x600000 &#40;8 bytes&#41;| F0_O1
 F0_V1 -->|value / def-use / must / unknown&#40;global_memory_execution_context&#41;| F0_O2
 F0_O1 -->|value / def-use / must / unknown&#40;global_memory_execution_context&#41;| F0_V1
 F0_O2 -->|value / def-use / must / unknown&#40;global_memory_execution_context&#41;| F0_V2
-class GlobalMemory_ram_6291456_8 traversalOrigin;
-classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-classDef globalMemory fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
+classDef globalMemoryOrigin fill:#cfe2f3,stroke:#d98200,stroke-width:3px,color:#222;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 GlobalMemory_ram_6291456_8_FORWARD_NOTE{{"Unresolved remainder: global_memory_order_unknown"}}
 GlobalMemory_ram_6291456_8 -.->|incomplete frontier| GlobalMemory_ram_6291456_8_FORWARD_NOTE
 ```

@@ -79,6 +79,8 @@ flowchart TD
 F0_ENTRY([function entry])
 F0_B1["B1\nram:0x1c000 … ram:0x1c006\nops=7"]
 F0_ENTRY -->|entry e1| F0_B1
+class F0_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -94,18 +96,27 @@ F0_ENTRY -->|entry e1| F0_B1
 ```mermaid
 flowchart LR
 F0_V5["V5 local entry\nRAX_source"]
+class F0_V5 entryPoint;
 F0_V6["V6 constant\n0x0:4\n0x0"]
+class F0_V6 constantValue;
 F0_V7["V7 constant\n0x4:4\n0x4"]
+class F0_V7 constantValue;
 F0_V8["V8 constant\n0x1:8\n0x1"]
+class F0_V8 constantValue;
 F0_V9["V9 constant\n0x9000:8\n0x9000"]
+class F0_V9 constantValue;
 F0_V10["V10 constant\n0x9010:8\n0x9010"]
+class F0_V10 constantValue;
 F0_V11["V11 constant\n0x0:8\n0x0"]
+class F0_V11 constantValue;
 F0_O1["O1 SUBPIECE\nB1"]
 F0_O2["O2 SUBPIECE\nB1"]
 F0_O3["O3 PIECE\nB1"]
 F0_O4["O4 INT_ZEXT\nB1"]
 F0_O5["O5 STORE\nB1"]
+class F0_O5 loadStoreOperation;
 F0_O6["O6 STORE\nB1"]
+class F0_O6 loadStoreOperation;
 F0_O7["O7 RETURN\nB1"]
 F0_V5 -->|input 0| F0_O1
 F0_V6 -->|input 1| F0_O1
@@ -127,7 +138,10 @@ F0_O5 -->|STORE writes ram:0x9000 &#40;8 bytes&#41;| F0_GM_ram_36864_8
 F0_GM_ram_36880_8{{"GLOBAL ram [0x9010, 0x9018&#41;"}}
 class F0_GM_ram_36880_8 globalMemory;
 F0_O6 -->|STORE writes ram:0x9010 &#40;8 bytes&#41;| F0_GM_ram_36880_8
-classDef globalMemory fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
+classDef globalMemory fill:#cfe2f3,stroke:#3d85c6,stroke-width:2px,color:#222;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -214,8 +228,8 @@ Completeness: **partial**; reason: `no_caller_for_implicit_entry`; traversed sta
 ```mermaid
 graph LR
 F0_V5(("subpiece_piece_zext / V5 local entry<br/>RAX_source<br/>[TRAVERSAL ORIGIN]"))
-class F0_V5 traversalOrigin;
-classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+class F0_V5 entryPointOrigin;
+classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
 F0_V5_BACKWARD_NOTE{{"Unresolved remainder: no_caller_for_implicit_entry"}}
 F0_V5 -.->|incomplete frontier| F0_V5_BACKWARD_NOTE
 ```
@@ -231,12 +245,15 @@ F0_V2(["subpiece_piece_zext / V2 SSA output<br/>u_404:4<br/>def O2"])
 F0_V3(["subpiece_piece_zext / V3 SSA output<br/>u_408:8<br/>def O3"])
 F0_V4(["subpiece_piece_zext / V4 SSA output<br/>u_410:8<br/>def O4"])
 F0_V5(("subpiece_piece_zext / V5 local entry<br/>RAX_source<br/>[TRAVERSAL ORIGIN]"))
+class F0_V5 entryPointOrigin;
 F0_O1["subpiece_piece_zext / O1 SUBPIECE<br/>ram:0x1c000<br/>writes u_400:4<br/>inputs RAX_source, 0x0:4"]
 F0_O2["subpiece_piece_zext / O2 SUBPIECE<br/>ram:0x1c001<br/>writes u_404:4<br/>inputs RAX_source, 0x4:4"]
 F0_O3["subpiece_piece_zext / O3 PIECE<br/>ram:0x1c002<br/>writes u_408:8<br/>inputs u_404:4, u_400:4"]
 F0_O4["subpiece_piece_zext / O4 INT_ZEXT<br/>ram:0x1c003<br/>writes u_410:8<br/>inputs u_400:4"]
 F0_O5["subpiece_piece_zext / O5 STORE<br/>ram:0x1c004<br/>inputs 0x1:8, 0x9000:8, u_408:8"]
+class F0_O5 loadStoreOperation;
 F0_O6["subpiece_piece_zext / O6 STORE<br/>ram:0x1c005<br/>inputs 0x1:8, 0x9010:8, u_410:8"]
+class F0_O6 loadStoreOperation;
 F0_V1 -->|value / def-use / must| F0_O3
 F0_V1 -->|value / def-use / must| F0_O4
 F0_V2 -->|value / def-use / must| F0_O3
@@ -248,8 +265,8 @@ F0_O1 -->|value / def-use / must| F0_V1
 F0_O2 -->|value / def-use / must| F0_V2
 F0_O3 -->|value / def-use / must| F0_V3
 F0_O4 -->|value / def-use / must| F0_V4
-class F0_V5 traversalOrigin;
-classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 ```
 
 ### Transparent bit-range value flow
@@ -267,8 +284,8 @@ graph LR
 VF0_N0(["subpiece_piece_zext / V5 local entry<br/>RAX_source<br/>selected bits [0,64&#41;<br/>[TRAVERSAL ORIGIN]"])
 VF0_FRONTIER0(["External or unresolved source frontier"])
 VF0_N0 -.->|unresolved dependency / source bits none to destination bits &#91;0,64&#41; / role payload / Function-entry value has no matched caller binding in the installed graph set / mapping unresolved / unknown| VF0_FRONTIER0
-class VF0_N0 valueFlowOrigin;
-classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+class VF0_N0 entryPointOrigin;
+classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class VF0_FRONTIER0 flowFrontier;
 ```
@@ -297,9 +314,13 @@ VF0_N3 -->|exact identity / source bits &#91;32,64&#41; to destination bits &#91
 VF0_N2 -->|exact identity / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by subpiece_piece_zext / O6 STORE<br/>ram:0x1c005<br/>inputs 0x1:8, 0x9010:8, u_410:8| VF0_N7
 VF0_N8 -->|extract/compose / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / SUBPIECE / role payload / SUBPIECE selects byte offset 0x0 / witnessed by subpiece_piece_zext / O1 SUBPIECE<br/>ram:0x1c000<br/>writes u_400:4<br/>inputs RAX_source, 0x0:4| VF0_N1
 VF0_N9 -->|extract/compose / source bits &#91;32,64&#41; to destination bits &#91;0,32&#41; / SUBPIECE / role payload / SUBPIECE selects byte offset 0x4 / witnessed by subpiece_piece_zext / O2 SUBPIECE<br/>ram:0x1c001<br/>writes u_404:4<br/>inputs RAX_source, 0x4:4| VF0_N4
-class VF0_N8 valueFlowOrigin;
-class VF0_N9 valueFlowOrigin;
-classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+class VF0_N5 loadStoreOperation;
+class VF0_N6 loadStoreOperation;
+class VF0_N7 loadStoreOperation;
+class VF0_N8 entryPointOrigin;
+class VF0_N9 entryPointOrigin;
+classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
 
@@ -327,6 +348,9 @@ VF1_N4 -.->|unresolved dependency / source bits none to destination bits &#91;0,
 VF1_N5 -.->|unresolved dependency / source bits none to destination bits &#91;32,64&#41; / role payload / Function-entry value has no matched caller binding in the installed graph set / mapping unresolved / unknown| VF1_FRONTIER5
 class VF1_N0 valueFlowOrigin;
 class VF1_N2 valueFlowOrigin;
+class VF1_N4 entryPoint;
+class VF1_N5 entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class VF1_FRONTIER4 flowFrontier;
@@ -342,7 +366,9 @@ graph LR
 VF1_N0(["subpiece_piece_zext / O5 STORE<br/>ram:0x1c004<br/>inputs 0x1:8, 0x9000:8, u_408:8<br/>selected bits [0,64&#41;"])
 VF1_N1(["subpiece_piece_zext / V3 SSA output<br/>u_408:8<br/>def O3<br/>selected bits [0,64&#41;<br/>[TRAVERSAL ORIGIN]"])
 VF1_N1 -->|exact identity / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by subpiece_piece_zext / O5 STORE<br/>ram:0x1c004<br/>inputs 0x1:8, 0x9000:8, u_408:8| VF1_N0
+class VF1_N0 loadStoreOperation;
 class VF1_N1 valueFlowOrigin;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
@@ -373,7 +399,9 @@ graph LR
 VF2_N0(["subpiece_piece_zext / O6 STORE<br/>ram:0x1c005<br/>inputs 0x1:8, 0x9010:8, u_410:8<br/>selected bits [32,64&#41;"])
 VF2_N1(["subpiece_piece_zext / V4 SSA output<br/>u_410:8<br/>def O4<br/>selected bits [32,64&#41;<br/>[TRAVERSAL ORIGIN]"])
 VF2_N1 -->|exact identity / source bits &#91;32,64&#41; to destination bits &#91;32,64&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by subpiece_piece_zext / O6 STORE<br/>ram:0x1c005<br/>inputs 0x1:8, 0x9010:8, u_410:8| VF2_N0
+class VF2_N0 loadStoreOperation;
 class VF2_N1 valueFlowOrigin;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```

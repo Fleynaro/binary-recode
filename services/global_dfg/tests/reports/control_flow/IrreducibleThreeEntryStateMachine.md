@@ -171,6 +171,8 @@ F0_B10 -->|e18 fallthrough / in-slot 0| F0_B11
 F0_B11 -->|e19 taken / in-slot 2| F0_B4
 F0_B11 -->|e20 fallthrough / in-slot 0| F0_B12
 F0_B12 -->|e21 unconditional / in-slot 2| F0_B7
+class F0_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -207,26 +209,40 @@ F0_B12 -->|e21 unconditional / in-slot 2| F0_B7
 flowchart LR
 F0_V22["V22 SSA output\nreturn_value"]
 F0_V23["V23 local entry\nseed"]
+class F0_V23 entryPoint;
 F0_V24["V24 local entry\nleft_input"]
+class F0_V24 entryPoint;
 F0_V25["V25 local entry\nselector_input"]
+class F0_V25 entryPoint;
 F0_V26["V26 constant\n0x3:4\n0x3"]
+class F0_V26 constantValue;
 F0_V27["V27 constant\n0x0:4\n0x0"]
+class F0_V27 constantValue;
 F0_V28["V28 constant\n0x8008:8\n0x8008"]
+class F0_V28 constantValue;
 F0_V29["V29 constant\n0x1:4\n0x1"]
+class F0_V29 constantValue;
 F0_V30["V30 constant\n0x8010:8\n0x8010"]
+class F0_V30 constantValue;
 F0_V31["V31 constant\n0x8018:8\n0x8018"]
+class F0_V31 constantValue;
 F0_V32["V32 PHI\nleft"]
 F0_V33["V33 constant\n0x8021:8\n0x8021"]
+class F0_V33 constantValue;
 F0_V34["V34 PHI\nstate"]
 F0_V35["V35 PHI\nleft"]
 F0_V36["V36 PHI\nstate"]
 F0_V37["V37 PHI\nleft"]
 F0_V38["V38 PHI\nstate"]
 F0_V39["V39 constant\n0x5:4\n0x5"]
+class F0_V39 constantValue;
 F0_V40["V40 constant\n0x7:4\n0x7"]
+class F0_V40 constantValue;
 F0_V41["V41 constant\n0x80000000:4\n0x80000000"]
+class F0_V41 constantValue;
 F0_V42["V42 PHI\nstate"]
 F0_V43["V43 constant\n0x0:8\n0x0"]
+class F0_V43 constantValue;
 F0_O1["O1 COPY\nB1"]
 F0_O2["O2 COPY\nB1"]
 F0_O3["O3 INT_AND\nB1"]
@@ -346,6 +362,8 @@ F0_O20 -->|writes state / phi e14 slot 2| F0_V38
 F0_V34 -->|phi e7 slot 0| F0_V42
 F0_V36 -->|phi e12 slot 1| F0_V42
 F0_V38 -->|phi e17 slot 2| F0_V42
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -525,8 +543,11 @@ F0_V7(["irreducible_state_machine / V7 SSA output<br/>left<br/>def O11"])
 F0_V12(["irreducible_state_machine / V12 SSA output<br/>left<br/>def O19"])
 F0_V17(["irreducible_state_machine / V17 SSA output<br/>left<br/>def O27"])
 F0_V24(["irreducible_state_machine / V24 local entry<br/>left_input"])
+class F0_V24 entryPoint;
 F0_V29(["irreducible_state_machine / V29 constant<br/>0x1:4<br/>0x1"])
+class F0_V29 constantValue;
 F0_V32(("irreducible_state_machine / V32 PHI<br/>left<br/>3 incoming alternatives<br/>[TRAVERSAL ORIGIN]"))
+class F0_V32 traversalOrigin;
 F0_V35(["irreducible_state_machine / V35 PHI<br/>left<br/>3 incoming alternatives"])
 F0_V37(["irreducible_state_machine / V37 PHI<br/>left<br/>3 incoming alternatives"])
 F0_O2["irreducible_state_machine / O2 COPY<br/>ram:0x8001<br/>writes left<br/>inputs left_input"]
@@ -556,7 +577,8 @@ F0_V2 -->|value / def-use / must / value:v3&#91;register:144:4&#93; == 0x0:4| F0
 F0_V7 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_O11
 F0_V12 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_O19
 F0_V17 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_O27
-class F0_V32 traversalOrigin;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 F0_V32_BACKWARD_NOTE{{"Unresolved remainder: no_caller_for_implicit_entry"}}
 F0_V32 -.->|incomplete frontier| F0_V32_BACKWARD_NOTE
@@ -575,6 +597,7 @@ F0_V12(["irreducible_state_machine / V12 SSA output<br/>left<br/>def O19"])
 F0_V16(["irreducible_state_machine / V16 SSA output<br/>condition<br/>def O25"])
 F0_V17(["irreducible_state_machine / V17 SSA output<br/>left<br/>def O27"])
 F0_V32(("irreducible_state_machine / V32 PHI<br/>left<br/>3 incoming alternatives<br/>[TRAVERSAL ORIGIN]"))
+class F0_V32 traversalOrigin;
 F0_V35(["irreducible_state_machine / V35 PHI<br/>left<br/>3 incoming alternatives"])
 F0_V37(["irreducible_state_machine / V37 PHI<br/>left<br/>3 incoming alternatives"])
 F0_O9["irreducible_state_machine / O9 INT_EQUAL<br/>ram:0x8008<br/>writes condition<br/>inputs left, 0x0:4"]
@@ -630,7 +653,6 @@ F0_O25 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_V16
 F0_O27 -->|value / def-use / must / &#40;value:v9&#91;register:152:4&#93; != 0x0:4 &amp;&amp; value:v14&#91;register:152:4&#93; == 0x0:4&#41;| F0_V17
 F0_O27 -->|value / def-use / must| F0_V17
 F0_O27 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_V17
-class F0_V32 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 F0_V32_FORWARD_NOTE{{"Unresolved remainder: loop_reaching_definition_cycle"}}
 F0_V32 -.->|incomplete frontier| F0_V32_FORWARD_NOTE

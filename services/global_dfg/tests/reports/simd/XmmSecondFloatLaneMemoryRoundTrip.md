@@ -85,6 +85,8 @@ flowchart TD
 F0_ENTRY([function entry])
 F0_B1["B1\nram:0x11000 … ram:0x11005\nops=6"]
 F0_ENTRY -->|entry e1| F0_B1
+class F0_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -100,18 +102,26 @@ F0_ENTRY -->|entry e1| F0_B1
 ```mermaid
 flowchart LR
 F0_V5["V5 constant\n0x1:8\n0x1"]
+class F0_V5 constantValue;
 F0_V6["V6 constant\n0x2000:8\n0x2000"]
+class F0_V6 constantValue;
 F0_V7["V7 constant\n0x4:4\n0x4"]
+class F0_V7 constantValue;
 F0_V8["V8 constant\n0x40000000:4\n0x40000000"]
+class F0_V8 constantValue;
 F0_V9["V9 constant\n0x3000:8\n0x3000"]
+class F0_V9 constantValue;
 F0_V10["V10 register composition\nXMM0"]
 F0_V11["V11 register composition\nXMM0"]
 F0_V12["V12 constant\n0x0:8\n0x0"]
+class F0_V12 constantValue;
 F0_O1["O1 LOAD\nB1"]
+class F0_O1 loadStoreOperation;
 F0_O2["O2 COPY\nB1"]
 F0_O3["O3 SUBPIECE\nB1"]
 F0_O4["O4 FLOAT_MULT\nB1"]
 F0_O5["O5 STORE\nB1"]
+class F0_O5 loadStoreOperation;
 F0_O6["O6 RETURN\nB1"]
 F0_V5 -->|input 0| F0_O1
 F0_V6 -->|input 1| F0_O1
@@ -134,7 +144,9 @@ F0_GM_ram_8192_16 -->|LOAD reads ram:0x2000 &#40;16 bytes&#41;| F0_O1
 F0_GM_ram_12288_16{{"GLOBAL ram [0x3000, 0x3010&#41;"}}
 class F0_GM_ram_12288_16 globalMemory;
 F0_O5 -->|STORE writes ram:0x3000 &#40;16 bytes&#41;| F0_GM_ram_12288_16
-classDef globalMemory fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef globalMemory fill:#cfe2f3,stroke:#3d85c6,stroke-width:2px,color:#222;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -217,13 +229,18 @@ Completeness: **partial**; reason: `unmodeled_dependency_relation`; traversed st
 ```mermaid
 graph LR
 F0_V1(("xmm_second_lane_memory / V1 SSA output<br/>loaded 16-byte XMM vector<br/>def O1<br/>[TRAVERSAL ORIGIN]"))
+class F0_V1 traversalOrigin;
 F0_V5(["xmm_second_lane_memory / V5 constant<br/>0x1:8<br/>0x1"])
+class F0_V5 constantValue;
 F0_V6(["xmm_second_lane_memory / V6 constant<br/>0x2000:8<br/>0x2000"])
+class F0_V6 constantValue;
 F0_O1["xmm_second_lane_memory / O1 LOAD<br/>ram:0x11000<br/>writes loaded 16-byte XMM vector<br/>inputs 0x1:8, 0x2000:8"]
+class F0_O1 loadStoreOperation;
 F0_O1 -->|value / def-use / must| F0_V5
 F0_O1 -->|address / must| F0_V6
 F0_V1 -->|value / def-use / must| F0_O1
-class F0_V1 traversalOrigin;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 F0_V1_BACKWARD_NOTE{{"Unresolved remainder: unmodeled_dependency_relation"}}
 F0_V1 -.->|incomplete frontier| F0_V1_BACKWARD_NOTE
@@ -236,6 +253,7 @@ Completeness: **complete**; reason: `none`; traversed states: **10**; nodes: **1
 ```mermaid
 graph LR
 F0_V1(("xmm_second_lane_memory / V1 SSA output<br/>loaded 16-byte XMM vector<br/>def O1<br/>[TRAVERSAL ORIGIN]"))
+class F0_V1 traversalOrigin;
 F0_V2(["xmm_second_lane_memory / V2 SSA output<br/>XMM0<br/>def O2"])
 F0_V3(["xmm_second_lane_memory / V3 SSA output<br/>XMM0_Db<br/>def O3"])
 F0_V4(["xmm_second_lane_memory / V4 SSA output<br/>XMM0_Db<br/>def O4"])
@@ -245,6 +263,7 @@ F0_O2["xmm_second_lane_memory / O2 COPY<br/>ram:0x11001<br/>writes XMM0<br/>inpu
 F0_O3["xmm_second_lane_memory / O3 SUBPIECE<br/>ram:0x11002<br/>writes XMM0_Db<br/>inputs XMM0, 0x4:4"]
 F0_O4["xmm_second_lane_memory / O4 FLOAT_MULT<br/>ram:0x11003<br/>writes XMM0_Db<br/>inputs XMM0_Db, 0x40000000:4"]
 F0_O5["xmm_second_lane_memory / O5 STORE<br/>ram:0x11004<br/>inputs 0x1:8, 0x3000:8, XMM0"]
+class F0_O5 loadStoreOperation;
 F0_V1 -->|value / def-use / must| F0_O2
 F0_V2 -->|value / def-use / must| F0_V11
 F0_V2 -->|value / def-use / must| F0_O3
@@ -256,7 +275,7 @@ F0_V11 -->|value / def-use / must| F0_V10
 F0_O2 -->|value / def-use / must| F0_V2
 F0_O3 -->|value / def-use / must| F0_V3
 F0_O4 -->|value / def-use / must| F0_V4
-class F0_V1 traversalOrigin;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
 
@@ -272,11 +291,17 @@ F0_V1(["xmm_second_lane_memory / V1 SSA output<br/>loaded 16-byte XMM vector<br/
 F0_V2(["xmm_second_lane_memory / V2 SSA output<br/>XMM0<br/>def O2"])
 F0_V3(["xmm_second_lane_memory / V3 SSA output<br/>XMM0_Db<br/>def O3"])
 F0_V4(("xmm_second_lane_memory / V4 SSA output<br/>XMM0_Db<br/>def O4<br/>[TRAVERSAL ORIGIN]"))
+class F0_V4 traversalOrigin;
 F0_V5(["xmm_second_lane_memory / V5 constant<br/>0x1:8<br/>0x1"])
+class F0_V5 constantValue;
 F0_V6(["xmm_second_lane_memory / V6 constant<br/>0x2000:8<br/>0x2000"])
+class F0_V6 constantValue;
 F0_V7(["xmm_second_lane_memory / V7 constant<br/>0x4:4<br/>0x4"])
+class F0_V7 constantValue;
 F0_V8(["xmm_second_lane_memory / V8 constant<br/>0x40000000:4<br/>0x40000000"])
+class F0_V8 constantValue;
 F0_O1["xmm_second_lane_memory / O1 LOAD<br/>ram:0x11000<br/>writes loaded 16-byte XMM vector<br/>inputs 0x1:8, 0x2000:8"]
+class F0_O1 loadStoreOperation;
 F0_O2["xmm_second_lane_memory / O2 COPY<br/>ram:0x11001<br/>writes XMM0<br/>inputs loaded 16-byte XMM vector"]
 F0_O3["xmm_second_lane_memory / O3 SUBPIECE<br/>ram:0x11002<br/>writes XMM0_Db<br/>inputs XMM0, 0x4:4"]
 F0_O4["xmm_second_lane_memory / O4 FLOAT_MULT<br/>ram:0x11003<br/>writes XMM0_Db<br/>inputs XMM0_Db, 0x40000000:4"]
@@ -291,7 +316,8 @@ F0_V1 -->|value / def-use / must| F0_O1
 F0_V2 -->|value / def-use / must| F0_O2
 F0_V3 -->|value / def-use / must| F0_O3
 F0_V4 -->|value / def-use / must| F0_O4
-class F0_V4 traversalOrigin;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 F0_V4_BACKWARD_NOTE{{"Unresolved remainder: unmodeled_dependency_relation"}}
 F0_V4 -.->|incomplete frontier| F0_V4_BACKWARD_NOTE
@@ -304,11 +330,13 @@ Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3*
 ```mermaid
 graph LR
 F0_V4(("xmm_second_lane_memory / V4 SSA output<br/>XMM0_Db<br/>def O4<br/>[TRAVERSAL ORIGIN]"))
+class F0_V4 traversalOrigin;
 F0_V10(["xmm_second_lane_memory / V10 register composition<br/>XMM0<br/>def O4"])
 F0_O5["xmm_second_lane_memory / O5 STORE<br/>ram:0x11004<br/>inputs 0x1:8, 0x3000:8, XMM0"]
+class F0_O5 loadStoreOperation;
 F0_V4 -->|value / def-use / must| F0_V10
 F0_V10 -->|value / def-use / must| F0_O5
-class F0_V4 traversalOrigin;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
 
@@ -325,12 +353,18 @@ F0_V2(["xmm_second_lane_memory / V2 SSA output<br/>XMM0<br/>def O2"])
 F0_V3(["xmm_second_lane_memory / V3 SSA output<br/>XMM0_Db<br/>def O3"])
 F0_V4(["xmm_second_lane_memory / V4 SSA output<br/>XMM0_Db<br/>def O4"])
 F0_V5(["xmm_second_lane_memory / V5 constant<br/>0x1:8<br/>0x1"])
+class F0_V5 constantValue;
 F0_V6(["xmm_second_lane_memory / V6 constant<br/>0x2000:8<br/>0x2000"])
+class F0_V6 constantValue;
 F0_V7(["xmm_second_lane_memory / V7 constant<br/>0x4:4<br/>0x4"])
+class F0_V7 constantValue;
 F0_V8(["xmm_second_lane_memory / V8 constant<br/>0x40000000:4<br/>0x40000000"])
+class F0_V8 constantValue;
 F0_V10(("xmm_second_lane_memory / V10 register composition<br/>XMM0<br/>def O4<br/>[TRAVERSAL ORIGIN]"))
+class F0_V10 traversalOrigin;
 F0_V11(["xmm_second_lane_memory / V11 register composition<br/>XMM0<br/>def O3"])
 F0_O1["xmm_second_lane_memory / O1 LOAD<br/>ram:0x11000<br/>writes loaded 16-byte XMM vector<br/>inputs 0x1:8, 0x2000:8"]
+class F0_O1 loadStoreOperation;
 F0_O2["xmm_second_lane_memory / O2 COPY<br/>ram:0x11001<br/>writes XMM0<br/>inputs loaded 16-byte XMM vector"]
 F0_O3["xmm_second_lane_memory / O3 SUBPIECE<br/>ram:0x11002<br/>writes XMM0_Db<br/>inputs XMM0, 0x4:4"]
 F0_O4["xmm_second_lane_memory / O4 FLOAT_MULT<br/>ram:0x11003<br/>writes XMM0_Db<br/>inputs XMM0_Db, 0x40000000:4"]
@@ -349,7 +383,8 @@ F0_V1 -->|value / def-use / must| F0_O1
 F0_V2 -->|value / def-use / must| F0_O2
 F0_V3 -->|value / def-use / must| F0_O3
 F0_V4 -->|value / def-use / must| F0_O4
-class F0_V10 traversalOrigin;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 F0_V10_BACKWARD_NOTE{{"Unresolved remainder: unmodeled_dependency_relation"}}
 F0_V10 -.->|incomplete frontier| F0_V10_BACKWARD_NOTE
@@ -362,9 +397,11 @@ Completeness: **complete**; reason: `none`; traversed states: **2**; nodes: **2*
 ```mermaid
 graph LR
 F0_V10(("xmm_second_lane_memory / V10 register composition<br/>XMM0<br/>def O4<br/>[TRAVERSAL ORIGIN]"))
-F0_O5["xmm_second_lane_memory / O5 STORE<br/>ram:0x11004<br/>inputs 0x1:8, 0x3000:8, XMM0"]
-F0_V10 -->|value / def-use / must| F0_O5
 class F0_V10 traversalOrigin;
+F0_O5["xmm_second_lane_memory / O5 STORE<br/>ram:0x11004<br/>inputs 0x1:8, 0x3000:8, XMM0"]
+class F0_O5 loadStoreOperation;
+F0_V10 -->|value / def-use / must| F0_O5
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
 

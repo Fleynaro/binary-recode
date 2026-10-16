@@ -74,6 +74,8 @@ flowchart TD
 F0_ENTRY([function entry])
 F0_B1["B1\nram:0x1a000 … ram:0x1a005\nops=6"]
 F0_ENTRY -->|entry e1| F0_B1
+class F0_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -89,17 +91,28 @@ F0_ENTRY -->|entry e1| F0_B1
 ```mermaid
 flowchart LR
 F0_V4["V4 constant\n0x1:8\n0x1"]
+class F0_V4 constantValue;
 F0_V5["V5 constant\n0x5000:8\n0x5000"]
+class F0_V5 constantValue;
 F0_V6["V6 constant\n0x6000:8\n0x6000"]
+class F0_V6 constantValue;
 F0_V7["V7 constant\n0x6004:8\n0x6004"]
+class F0_V7 constantValue;
 F0_V8["V8 constant\n0x40000000:4\n0x40000000"]
+class F0_V8 constantValue;
 F0_V9["V9 constant\n0x7000:8\n0x7000"]
+class F0_V9 constantValue;
 F0_V10["V10 constant\n0x0:8\n0x0"]
+class F0_V10 constantValue;
 F0_O1["O1 LOAD\nB1"]
+class F0_O1 loadStoreOperation;
 F0_O2["O2 STORE\nB1"]
+class F0_O2 loadStoreOperation;
 F0_O3["O3 LOAD\nB1"]
+class F0_O3 loadStoreOperation;
 F0_O4["O4 FLOAT_MULT\nB1"]
 F0_O5["O5 STORE\nB1"]
+class F0_O5 loadStoreOperation;
 F0_O6["O6 RETURN\nB1"]
 F0_V4 -->|input 0| F0_O1
 F0_V5 -->|input 1| F0_O1
@@ -126,7 +139,9 @@ F0_GM_ram_24580_4 -->|LOAD reads ram:0x6004 &#40;4 bytes&#41;| F0_O3
 F0_GM_ram_28672_4{{"GLOBAL ram [0x7000, 0x7004&#41;"}}
 class F0_GM_ram_28672_4 globalMemory;
 F0_O5 -->|STORE writes ram:0x7000 &#40;4 bytes&#41;| F0_GM_ram_28672_4
-classDef globalMemory fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef globalMemory fill:#cfe2f3,stroke:#3d85c6,stroke-width:2px,color:#222;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -208,13 +223,18 @@ Completeness: **partial**; reason: `unmodeled_dependency_relation`; traversed st
 ```mermaid
 graph LR
 F0_V1(("simd_wide_store_narrow_load / V1 SSA output<br/>XMM0_vector<br/>def O1<br/>[TRAVERSAL ORIGIN]"))
+class F0_V1 traversalOrigin;
 F0_V4(["simd_wide_store_narrow_load / V4 constant<br/>0x1:8<br/>0x1"])
+class F0_V4 constantValue;
 F0_V5(["simd_wide_store_narrow_load / V5 constant<br/>0x5000:8<br/>0x5000"])
+class F0_V5 constantValue;
 F0_O1["simd_wide_store_narrow_load / O1 LOAD<br/>ram:0x1a000<br/>writes XMM0_vector<br/>inputs 0x1:8, 0x5000:8"]
+class F0_O1 loadStoreOperation;
 F0_O1 -->|value / def-use / must| F0_V4
 F0_O1 -->|address / must| F0_V5
 F0_V1 -->|value / def-use / must| F0_O1
-class F0_V1 traversalOrigin;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 F0_V1_BACKWARD_NOTE{{"Unresolved remainder: unmodeled_dependency_relation"}}
 F0_V1 -.->|incomplete frontier| F0_V1_BACKWARD_NOTE
@@ -227,19 +247,23 @@ Completeness: **complete**; reason: `none`; traversed states: **7**; nodes: **7*
 ```mermaid
 graph LR
 F0_V1(("simd_wide_store_narrow_load / V1 SSA output<br/>XMM0_vector<br/>def O1<br/>[TRAVERSAL ORIGIN]"))
+class F0_V1 traversalOrigin;
 F0_V2(["simd_wide_store_narrow_load / V2 SSA output<br/>XMM1_Db<br/>def O3"])
 F0_V3(["simd_wide_store_narrow_load / V3 SSA output<br/>XMM1_Db<br/>def O4"])
 F0_O2["simd_wide_store_narrow_load / O2 STORE<br/>ram:0x1a001<br/>inputs 0x1:8, 0x6000:8, XMM0_vector"]
+class F0_O2 loadStoreOperation;
 F0_O3["simd_wide_store_narrow_load / O3 LOAD<br/>ram:0x1a002<br/>writes XMM1_Db<br/>inputs 0x1:8, 0x6004:8"]
+class F0_O3 loadStoreOperation;
 F0_O4["simd_wide_store_narrow_load / O4 FLOAT_MULT<br/>ram:0x1a003<br/>writes XMM1_Db<br/>inputs XMM1_Db, 0x40000000:4"]
 F0_O5["simd_wide_store_narrow_load / O5 STORE<br/>ram:0x1a004<br/>inputs 0x1:8, 0x7000:8, XMM1_Db"]
+class F0_O5 loadStoreOperation;
 F0_V1 -->|value / def-use / must| F0_O2
 F0_V2 -->|value / def-use / must| F0_O4
 F0_V3 -->|value / def-use / must| F0_O5
 F0_O2 -.->|memory contents / may| F0_O3
 F0_O3 -->|value / def-use / must| F0_V2
 F0_O4 -->|value / def-use / must| F0_V3
-class F0_V1 traversalOrigin;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
 
@@ -280,6 +304,9 @@ VF0_N1 -->|exact identity / source bits &#91;64,96&#41; to destination bits &#91
 VF0_N0 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / FLOAT_MULT / role payload / FLOAT_MULT computes result bits from the selected input / conservative support / witnessed by simd_wide_store_narrow_load / O4 FLOAT_MULT<br/>ram:0x1a003<br/>writes XMM1_Db<br/>inputs XMM1_Db, 0x40000000:4| VF0_N3
 VF0_N3 -->|exact identity / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by simd_wide_store_narrow_load / O5 STORE<br/>ram:0x1a004<br/>inputs 0x1:8, 0x7000:8, XMM1_Db| VF0_N4
 class VF0_N1 valueFlowOrigin;
+class VF0_N2 loadStoreOperation;
+class VF0_N4 loadStoreOperation;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
@@ -315,6 +342,8 @@ VF1_N0(["simd_wide_store_narrow_load / V3 SSA output<br/>XMM1_Db<br/>def O4<br/>
 VF1_N1 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / FLOAT_MULT / role payload / FLOAT_MULT computes result bits from the selected input / conservative support / witnessed by simd_wide_store_narrow_load / O4 FLOAT_MULT<br/>ram:0x1a003<br/>writes XMM1_Db<br/>inputs XMM1_Db, 0x40000000:4| VF1_N0
 VF1_N0 -->|exact identity / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by simd_wide_store_narrow_load / O5 STORE<br/>ram:0x1a004<br/>inputs 0x1:8, 0x7000:8, XMM1_Db| VF1_N2
 class VF1_N1 valueFlowOrigin;
+class VF1_N2 loadStoreOperation;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```

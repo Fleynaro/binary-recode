@@ -92,6 +92,8 @@ flowchart TD
 F0_ENTRY([function entry])
 F0_B1["B1\nram:0x13500 … ram:0x13501\nops=2"]
 F0_ENTRY -->|entry e1| F0_B1
+class F0_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -108,14 +110,19 @@ F0_ENTRY -->|entry e1| F0_B1
 flowchart LR
 F0_V1["V1 SSA output\nRAX"]
 F0_V2["V2 local entry\nRCX"]
+class F0_V2 entryPoint;
 F0_V3["V3 constant\n0x2:8\n0x2"]
+class F0_V3 constantValue;
 F0_V4["V4 constant\n0x0:8\n0x0"]
+class F0_V4 constantValue;
 F0_O1["O1 INT_MULT\nB1"]
 F0_O2["O2 RETURN\nB1"]
 F0_V2 -->|input 0| F0_O1
 F0_V3 -->|input 1| F0_O1
 F0_O1 -->|writes RAX| F0_V1
 F0_V4 -->|input 0| F0_O2
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -198,6 +205,8 @@ flowchart TD
 F1_ENTRY([function entry])
 F1_B1["B1\nram:0x13600 … ram:0x13601\nops=2"]
 F1_ENTRY -->|entry e1| F1_B1
+class F1_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -214,14 +223,19 @@ F1_ENTRY -->|entry e1| F1_B1
 flowchart LR
 F1_V1["V1 SSA output\nRAX"]
 F1_V2["V2 local entry\nRCX"]
+class F1_V2 entryPoint;
 F1_V3["V3 constant\n0x1:8\n0x1"]
+class F1_V3 constantValue;
 F1_V4["V4 constant\n0x0:8\n0x0"]
+class F1_V4 constantValue;
 F1_O1["O1 INT_ADD\nB1"]
 F1_O2["O2 RETURN\nB1"]
 F1_V2 -->|input 0| F1_O1
 F1_V3 -->|input 1| F1_O1
 F1_O1 -->|writes RAX| F1_V1
 F1_V4 -->|input 0| F1_O2
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -312,6 +326,8 @@ F2_B1["B1\nram:0x13400 … ram:0x13402\nops=3"]
 F2_B2["B2\nram:0x13403 … ram:0x13404\nops=2"]
 F2_ENTRY -->|entry e1| F2_B1
 F2_B1 -->|e2 unconditional / in-slot 0| F2_B2
+class F2_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -331,8 +347,11 @@ F2_V1["V1 call effect\nRAX"]
 F2_V2["V2 SSA output\nRCX"]
 F2_V4["V4 SSA output\nobserved result"]
 F2_V5["V5 constant\n0x27:8\n0x27"]
+class F2_V5 constantValue;
 F2_V6["V6 constant\n0x7000:8\n0x7000"]
+class F2_V6 constantValue;
 F2_V7["V7 constant\n0x0:8\n0x0"]
+class F2_V7 constantValue;
 F2_O1["O1 COPY\nB1"]
 F2_O2["O2 COPY\nB1"]
 F2_O3["O3 CALLIND\nB1"]
@@ -345,6 +364,7 @@ F2_O2 -->|writes u_50:8 / input 0| F2_O3
 F2_V1 -->|input 0| F2_O4
 F2_O4 -->|writes observed result| F2_V4
 F2_V7 -->|input 0| F2_O5
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -418,11 +438,13 @@ Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3*
 ```mermaid
 graph LR
 F2_V2(("external_dispatch / V2 SSA output<br/>RCX<br/>def O1<br/>[TRAVERSAL ORIGIN]"))
+class F2_V2 traversalOrigin;
 F2_V5(["external_dispatch / V5 constant<br/>0x27:8<br/>0x27"])
+class F2_V5 constantValue;
 F2_O1["external_dispatch / O1 COPY<br/>ram:0x13400<br/>writes RCX<br/>inputs 0x27:8"]
 F2_O1 -->|value / def-use / must| F2_V5
 F2_V2 -->|value / def-use / must| F2_O1
-class F2_V2 traversalOrigin;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
 
@@ -434,13 +456,16 @@ Completeness: **complete**; reason: `none`; traversed states: **24**; nodes: **1
 graph LR
 F2_V1(["external_dispatch / V1 call effect<br/>RAX<br/>def O3"])
 F2_V2(("external_dispatch / V2 SSA output<br/>RCX<br/>def O1<br/>[TRAVERSAL ORIGIN]"))
+class F2_V2 traversalOrigin;
 F2_V4(["external_dispatch / V4 SSA output<br/>observed result<br/>def O4"])
 F2_O4["external_dispatch / O4 COPY<br/>ram:0x13403<br/>writes observed result<br/>inputs RAX"]
 F1_V1(["increment_by_one / V1 SSA output<br/>RAX<br/>def O1"])
 F1_V2(["increment_by_one / V2 local entry<br/>RCX"])
+class F1_V2 entryPoint;
 F1_O1["increment_by_one / O1 INT_ADD<br/>ram:0x13600<br/>writes RAX<br/>inputs RCX, 0x1:8"]
 F0_V1(["multiply_by_two / V1 SSA output<br/>RAX<br/>def O1"])
 F0_V2(["multiply_by_two / V2 local entry<br/>RCX"])
+class F0_V2 entryPoint;
 F0_O1["multiply_by_two / O1 INT_MULT<br/>ram:0x13500<br/>writes RAX<br/>inputs RCX, 0x2:8"]
 F2_V1 -->|value / def-use / must| F2_O4
 F2_V2 -.->|call input / may / call chain external_dispatch@ram:78848/g:1/call:78850:0| F1_V2
@@ -452,7 +477,7 @@ F1_O1 -->|value / def-use / must / call chain external_dispatch@ram:78848/g:1/ca
 F0_V1 -.->|call effect / return state / may / call chain external_dispatch@ram:78848/g:1/call:78850:0| F2_V1
 F0_V2 -->|value / def-use / must / call chain external_dispatch@ram:78848/g:1/call:78850:0| F0_O1
 F0_O1 -->|value / def-use / must / call chain external_dispatch@ram:78848/g:1/call:78850:0| F0_V1
-class F2_V2 traversalOrigin;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
 
@@ -465,16 +490,22 @@ Completeness: **complete**; reason: `none`; traversed states: **17**; nodes: **1
 ```mermaid
 graph LR
 F2_V1(("external_dispatch / V1 call effect<br/>RAX<br/>def O3<br/>[TRAVERSAL ORIGIN]"))
+class F2_V1 traversalOrigin;
 F2_V2(["external_dispatch / V2 SSA output<br/>RCX<br/>def O1"])
 F2_V5(["external_dispatch / V5 constant<br/>0x27:8<br/>0x27"])
+class F2_V5 constantValue;
 F2_O1["external_dispatch / O1 COPY<br/>ram:0x13400<br/>writes RCX<br/>inputs 0x27:8"]
 F1_V1(["increment_by_one / V1 SSA output<br/>RAX<br/>def O1"])
 F1_V2(["increment_by_one / V2 local entry<br/>RCX"])
+class F1_V2 entryPoint;
 F1_V3(["increment_by_one / V3 constant<br/>0x1:8<br/>0x1"])
+class F1_V3 constantValue;
 F1_O1["increment_by_one / O1 INT_ADD<br/>ram:0x13600<br/>writes RAX<br/>inputs RCX, 0x1:8"]
 F0_V1(["multiply_by_two / V1 SSA output<br/>RAX<br/>def O1"])
 F0_V2(["multiply_by_two / V2 local entry<br/>RCX"])
+class F0_V2 entryPoint;
 F0_V3(["multiply_by_two / V3 constant<br/>0x2:8<br/>0x2"])
+class F0_V3 constantValue;
 F0_O1["multiply_by_two / O1 INT_MULT<br/>ram:0x13500<br/>writes RAX<br/>inputs RCX, 0x2:8"]
 F1_V2 -.->|call input / may / target&#40;increment_by_one@ram:79360&#41;| F2_V2
 F0_V2 -.->|call input / may / target&#40;multiply_by_two@ram:79104&#41;| F2_V2
@@ -490,7 +521,8 @@ F2_V1 -.->|call effect / return state / may / target&#40;multiply_by_two@ram:791
 F0_O1 -->|value / def-use / must / target&#40;multiply_by_two@ram:79104&#41; / call chain external_dispatch@ram:78848/g:1/call:78850:0| F0_V2
 F0_O1 -->|value / def-use / must / target&#40;multiply_by_two@ram:79104&#41; / call chain external_dispatch@ram:78848/g:1/call:78850:0| F0_V3
 F0_V1 -->|value / def-use / must / target&#40;multiply_by_two@ram:79104&#41; / call chain external_dispatch@ram:78848/g:1/call:78850:0| F0_O1
-class F2_V1 traversalOrigin;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
 
@@ -501,11 +533,11 @@ Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3*
 ```mermaid
 graph LR
 F2_V1(("external_dispatch / V1 call effect<br/>RAX<br/>def O3<br/>[TRAVERSAL ORIGIN]"))
+class F2_V1 traversalOrigin;
 F2_V4(["external_dispatch / V4 SSA output<br/>observed result<br/>def O4"])
 F2_O4["external_dispatch / O4 COPY<br/>ram:0x13403<br/>writes observed result<br/>inputs RAX"]
 F2_V1 -->|value / def-use / must| F2_O4
 F2_O4 -->|value / def-use / must| F2_V4
-class F2_V1 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
 

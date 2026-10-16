@@ -83,6 +83,8 @@ F0_B1["B1\nram:0xd000 … ram:0xd006\nops=7"]
 F0_B2["B2\nram:0xd007 … ram:0xd007\nops=1"]
 F0_ENTRY -->|entry e1| F0_B1
 F0_B1 -->|e2 unconditional / in-slot 0| F0_B2
+class F0_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -134,6 +136,15 @@ F0_V12 -->|input 0| F0_O6
 F0_O6 -->|writes stack:0x28:8| F0_V6
 F0_V13 -->|input 0| F0_O7
 F0_V14 -->|input 0| F0_O8
+class F0_V7 constantValue;
+class F0_V8 constantValue;
+class F0_V9 constantValue;
+class F0_V10 constantValue;
+class F0_V11 constantValue;
+class F0_V12 constantValue;
+class F0_V13 constantValue;
+class F0_V14 constantValue;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -241,6 +252,8 @@ flowchart TD
 F1_ENTRY([function entry])
 F1_B1["B1\nram:0xe000 … ram:0xe00c\nops=13"]
 F1_ENTRY -->|entry e1| F1_B1
+class F1_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -296,6 +309,15 @@ F1_O6 -->|writes u_30:8 / input 1| F1_O11
 F1_O11 -->|writes u_60:8 / input 0| F1_O12
 F1_O12 -->|writes XMM0| F1_V12
 F1_V15 -->|input 0| F1_O13
+class F1_V15 constantValue;
+class F1_V13 entryPoint;
+class F1_V14 entryPoint;
+class F1_V16 entryPoint;
+class F1_V17 entryPoint;
+class F1_V18 entryPoint;
+class F1_V19 entryPoint;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>

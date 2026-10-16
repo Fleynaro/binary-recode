@@ -121,6 +121,8 @@ F0_B3 -->|e6 fallthrough / in-slot 0| F0_B4
 F0_B4 -->|e7 unconditional / in-slot 0| F0_B6
 F0_B5 -->|e8 unconditional / in-slot 1| F0_B6
 F0_B6 -->|e9 unconditional / in-slot 1| F0_B2
+class F0_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -145,22 +147,32 @@ F0_B6 -->|e9 unconditional / in-slot 1| F0_B2
 flowchart LR
 F0_V13["V13 SSA output\nreturn_value"]
 F0_V14["V14 local entry\ninitial_accumulator"]
+class F0_V14 entryPoint;
 F0_V15["V15 local entry\ninitial_count"]
+class F0_V15 entryPoint;
 F0_V16["V16 constant\n0x8403:8\n0x8403"]
+class F0_V16 constantValue;
 F0_V17["V17 PHI\ncount"]
 F0_V18["V18 constant\n0x0:4\n0x0"]
+class F0_V18 constantValue;
 F0_V19["V19 constant\n0x8410:8\n0x8410"]
+class F0_V19 constantValue;
 F0_V20["V20 PHI\naccumulator"]
 F0_V21["V21 constant\n0x1:4\n0x1"]
+class F0_V21 constantValue;
 F0_V22["V22 constant\n0x840b:8\n0x840b"]
+class F0_V22 constantValue;
 F0_V23["V23 PHI\nwide_replacement"]
 F0_V24["V24 local entry\nwide_replacement"]
+class F0_V24 entryPoint;
 F0_V25["V25 PHI\nwide_replacement"]
 F0_V26["V26 PHI\nwide_replacement"]
 F0_V27["V27 PHI\nwide_replacement"]
 F0_V28["V28 constant\n0x840c:8\n0x840c"]
+class F0_V28 constantValue;
 F0_V29["V29 PHI\nnarrow_replacement"]
 F0_V30["V30 local entry\nnarrow_replacement"]
+class F0_V30 entryPoint;
 F0_V31["V31 PHI\nnarrow_replacement"]
 F0_V32["V32 PHI\nnarrow_replacement"]
 F0_V33["V33 PHI\nnarrow_replacement"]
@@ -170,6 +182,7 @@ F0_V36["V36 register composition\naccumulator"]
 F0_V37["V37 PHI\nsnapshot"]
 F0_V38["V38 PHI\ncount"]
 F0_V39["V39 constant\n0x0:8\n0x0"]
+class F0_V39 constantValue;
 F0_O1["O1 COPY\nB1"]
 F0_O2["O2 COPY\nB1"]
 F0_O3["O3 BRANCH\nB1"]
@@ -244,6 +257,8 @@ F0_O6 -->|writes snapshot / phi e7 slot 0| F0_V37
 F0_O6 -->|writes snapshot / phi e8 slot 1| F0_V37
 F0_V17 -->|phi e7 slot 0| F0_V38
 F0_V17 -->|phi e8 slot 1| F0_V38
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -405,8 +420,11 @@ graph LR
 F0_V2(["partial_register_feedback / V2 SSA output<br/>count<br/>def O2"])
 F0_V11(["partial_register_feedback / V11 SSA output<br/>count<br/>def O15"])
 F0_V15(["partial_register_feedback / V15 local entry<br/>initial_count"])
+class F0_V15 entryPoint;
 F0_V17(("partial_register_feedback / V17 PHI<br/>count<br/>2 incoming alternatives<br/>[TRAVERSAL ORIGIN]"))
+class F0_V17 traversalOrigin;
 F0_V21(["partial_register_feedback / V21 constant<br/>0x1:4<br/>0x1"])
+class F0_V21 constantValue;
 F0_V38(["partial_register_feedback / V38 PHI<br/>count<br/>2 incoming alternatives"])
 F0_O2["partial_register_feedback / O2 COPY<br/>ram:0x8401<br/>writes count<br/>inputs initial_count"]
 F0_O15["partial_register_feedback / O15 INT_SUB<br/>ram:0x840e<br/>writes count<br/>inputs count, 0x1:4"]
@@ -421,7 +439,8 @@ F0_O15 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_V38
 F0_V2 -->|value / def-use / must| F0_O2
 F0_V2 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_O2
 F0_V11 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_O15
-class F0_V17 traversalOrigin;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 F0_V17_BACKWARD_NOTE{{"Unresolved remainder: no_caller_for_implicit_entry"}}
 F0_V17 -.->|incomplete frontier| F0_V17_BACKWARD_NOTE
@@ -438,6 +457,7 @@ F0_V5(["partial_register_feedback / V5 SSA output<br/>mask<br/>def O7"])
 F0_V6(["partial_register_feedback / V6 SSA output<br/>condition<br/>def O8"])
 F0_V11(["partial_register_feedback / V11 SSA output<br/>count<br/>def O15"])
 F0_V17(("partial_register_feedback / V17 PHI<br/>count<br/>2 incoming alternatives<br/>[TRAVERSAL ORIGIN]"))
+class F0_V17 traversalOrigin;
 F0_V38(["partial_register_feedback / V38 PHI<br/>count<br/>2 incoming alternatives"])
 F0_O4["partial_register_feedback / O4 INT_EQUAL<br/>ram:0x8403<br/>writes condition<br/>inputs count, 0x0:4"]
 F0_O5["partial_register_feedback / O5 CBRANCH<br/>ram:0x8404<br/>inputs 0x8410:8, condition"]
@@ -468,7 +488,6 @@ F0_O8 -->|value / def-use / must| F0_V6
 F0_O8 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_V6
 F0_O15 -->|value / def-use / must| F0_V11
 F0_O15 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_V11
-class F0_V17 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 F0_V17_FORWARD_NOTE{{"Unresolved remainder: unmodeled_dependency_relation"}}
 F0_V17 -.->|incomplete frontier| F0_V17_FORWARD_NOTE

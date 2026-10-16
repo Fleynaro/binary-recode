@@ -78,6 +78,8 @@ flowchart TD
 F0_ENTRY([function entry])
 F0_B1["B1\nram:0x16000 … ram:0x16002\nops=3"]
 F0_ENTRY -->|entry e1| F0_B1
+class F0_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -94,8 +96,10 @@ F0_ENTRY -->|entry e1| F0_B1
 flowchart LR
 F0_V2["V2 SSA output\nu_40:8"]
 F0_V3["V3 constant\n0xa1b2c3d4:4\n0xa1b2c3d4"]
+class F0_V3 constantValue;
 F0_V4["V4 register composition\nRAX"]
 F0_V5["V5 constant\n0x0:8\n0x0"]
+class F0_V5 constantValue;
 F0_O1["O1 COPY\nB1"]
 F0_O2["O2 COPY\nB1"]
 F0_O3["O3 RETURN\nB1"]
@@ -104,6 +108,7 @@ F0_V4 -->|input 0| F0_O2
 F0_O2 -->|writes u_40:8| F0_V2
 F0_V5 -->|input 0| F0_O3
 F0_O1 -->|writes EAX / newly written bits| F0_V4
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -189,6 +194,8 @@ flowchart TD
 F1_ENTRY([function entry])
 F1_B1["B1\nram:0x16100 … ram:0x16102\nops=3"]
 F1_ENTRY -->|entry e1| F1_B1
+class F1_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -206,8 +213,10 @@ flowchart LR
 F1_V1["V1 SSA output\nEAX"]
 F1_V2["V2 SSA output\nu_48:8"]
 F1_V3["V3 constant\n0xa1b2c3d4:4\n0xa1b2c3d4"]
+class F1_V3 constantValue;
 F1_V4["V4 unknown\nRAX"]
 F1_V5["V5 constant\n0x0:8\n0x0"]
+class F1_V5 constantValue;
 F1_O1["O1 COPY\nB1"]
 F1_O2["O2 COPY\nB1"]
 F1_O3["O3 RETURN\nB1"]
@@ -216,6 +225,7 @@ F1_O1 -->|writes EAX| F1_V1
 F1_V4 -->|input 0| F1_O2
 F1_O2 -->|writes u_48:8| F1_V2
 F1_V5 -->|input 0| F1_O3
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -309,6 +319,8 @@ F2_B3["B3\nram:0x16204 … ram:0x16204\nops=1"]
 F2_ENTRY -->|entry e1| F2_B1
 F2_B1 -->|e2 unconditional / in-slot 0| F2_B2
 F2_B2 -->|e3 unconditional / in-slot 0| F2_B3
+class F2_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -328,9 +340,13 @@ flowchart LR
 F2_V1["V1 SSA output\nRAX"]
 F2_V2["V2 SSA output\nRAX"]
 F2_V3["V3 constant\n0x1122334455667788:8\n0x1122334455667788"]
+class F2_V3 constantValue;
 F2_V4["V4 constant\n0x16000:8\n0x16000"]
+class F2_V4 constantValue;
 F2_V5["V5 constant\n0x16100:8\n0x16100"]
+class F2_V5 constantValue;
 F2_V6["V6 constant\n0x0:8\n0x0"]
+class F2_V6 constantValue;
 F2_O1["O1 COPY\nB1"]
 F2_O2["O2 CALL\nB1"]
 F2_O3["O3 COPY\nB2"]
@@ -343,6 +359,7 @@ F2_V3 -->|input 0| F2_O3
 F2_O3 -->|writes RAX| F2_V2
 F2_V5 -->|input 0| F2_O4
 F2_V6 -->|input 0| F2_O5
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -418,12 +435,14 @@ Completeness: **complete**; reason: `none`; traversed states: **4**; nodes: **4*
 graph LR
 F0_V1(["eax_zero_extend_callee / V1 SSA output<br/>EAX<br/>def O1"])
 F0_V3(["eax_zero_extend_callee / V3 constant<br/>0xa1b2c3d4:4<br/>0xa1b2c3d4"])
+class F0_V3 constantValue;
 F0_V4(("eax_zero_extend_callee / V4 register composition<br/>RAX<br/>def O1<br/>[TRAVERSAL ORIGIN]"))
+class F0_V4 traversalOrigin;
 F0_O1["eax_zero_extend_callee / O1 COPY<br/>ram:0x16000<br/>writes EAX<br/>inputs 0xa1b2c3d4:4"]
 F0_V4 -->|value / def-use / must| F0_V1
 F0_O1 -->|value / def-use / must| F0_V3
 F0_V1 -->|value / def-use / must| F0_O1
-class F0_V4 traversalOrigin;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
 
@@ -435,10 +454,10 @@ Completeness: **partial**; reason: `candidate_may_modify_storage`; traversed sta
 graph LR
 F0_V2(["eax_zero_extend_callee / V2 SSA output<br/>u_40:8<br/>def O2"])
 F0_V4(("eax_zero_extend_callee / V4 register composition<br/>RAX<br/>def O1<br/>[TRAVERSAL ORIGIN]"))
+class F0_V4 traversalOrigin;
 F0_O2["eax_zero_extend_callee / O2 COPY<br/>ram:0x16001<br/>writes u_40:8<br/>inputs RAX"]
 F0_V4 -->|value / def-use / must| F0_O2
 F0_O2 -->|value / def-use / must| F0_V2
-class F0_V4 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 F0_V4_FORWARD_NOTE{{"Unresolved remainder: candidate_may_modify_storage"}}
 F0_V4 -.->|incomplete frontier| F0_V4_FORWARD_NOTE

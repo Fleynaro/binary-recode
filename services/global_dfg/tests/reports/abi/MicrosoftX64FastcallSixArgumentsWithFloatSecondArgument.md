@@ -137,6 +137,8 @@ F0_B1["B1\nram:0xd000 … ram:0xd00a\nops=11"]
 F0_B2["B2\nram:0xd00b … ram:0xd00e\nops=4"]
 F0_ENTRY -->|entry e1| F0_B1
 F0_B1 -->|e2 unconditional / in-slot 0| F0_B2
+class F0_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -165,19 +167,33 @@ F0_V12["V12 SSA output\nu_b0:4"]
 F0_V13["V13 SSA output\nu_c0:8"]
 F0_V14["V14 SSA output\nu_c8:16"]
 F0_V15["V15 constant\n0x11:8\n0x11"]
+class F0_V15 constantValue;
 F0_V16["V16 constant\n0x40200000:4\n0x40200000"]
+class F0_V16 constantValue;
 F0_V17["V17 constant\n0x33:8\n0x33"]
+class F0_V17 constantValue;
 F0_V18["V18 constant\n0x44:8\n0x44"]
+class F0_V18 constantValue;
 F0_V19["V19 constant\n0xb0:8\n0xb0"]
+class F0_V19 constantValue;
 F0_V20["V20 constant\n0x1234:16\n0x1234"]
+class F0_V20 constantValue;
 F0_V21["V21 local entry\nRSP"]
+class F0_V21 entryPoint;
 F0_V22["V22 constant\n0x20:8\n0x20"]
+class F0_V22 constantValue;
 F0_V23["V23 constant\n0x1:8\n0x1"]
+class F0_V23 constantValue;
 F0_V24["V24 constant\n0x55:8\n0x55"]
+class F0_V24 constantValue;
 F0_V25["V25 constant\n0x28:8\n0x28"]
+class F0_V25 constantValue;
 F0_V26["V26 constant\n0x66:8\n0x66"]
+class F0_V26 constantValue;
 F0_V27["V27 constant\n0xe000:8\n0xe000"]
+class F0_V27 constantValue;
 F0_V28["V28 constant\n0x0:8\n0x0"]
+class F0_V28 constantValue;
 F0_O1["O1 COPY\nB1"]
 F0_O2["O2 COPY\nB1"]
 F0_O3["O3 COPY\nB1"]
@@ -186,8 +202,10 @@ F0_O5["O5 COPY\nB1"]
 F0_O6["O6 COPY\nB1"]
 F0_O7["O7 INT_ADD\nB1"]
 F0_O8["O8 STORE\nB1"]
+class F0_O8 loadStoreOperation;
 F0_O9["O9 INT_ADD\nB1"]
 F0_O10["O10 STORE\nB1"]
+class F0_O10 loadStoreOperation;
 F0_O11["O11 CALL\nB1"]
 F0_O12["O12 COPY\nB2"]
 F0_O13["O13 COPY\nB2"]
@@ -223,6 +241,9 @@ F0_O13 -->|writes u_c0:8| F0_V13
 F0_V3 -->|input 0| F0_O14
 F0_O14 -->|writes u_c8:16| F0_V14
 F0_V28 -->|input 0| F0_O15
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -383,6 +404,8 @@ flowchart TD
 F1_ENTRY([function entry])
 F1_B1["B1\nram:0xe000 … ram:0xe013\nops=20"]
 F1_ENTRY -->|entry e1| F1_B1
+class F1_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -402,18 +425,31 @@ F1_V17["V17 SSA output\nXMM0"]
 F1_V18["V18 SSA output\nRDX"]
 F1_V19["V19 SSA output\nXMM6"]
 F1_V20["V20 local entry\nRCX"]
+class F1_V20 entryPoint;
 F1_V21["V21 local entry\nXMM1"]
+class F1_V21 entryPoint;
 F1_V22["V22 constant\n0x0:4\n0x0"]
+class F1_V22 constantValue;
 F1_V23["V23 local entry\nR8"]
+class F1_V23 entryPoint;
 F1_V24["V24 local entry\nR9"]
+class F1_V24 entryPoint;
 F1_V25["V25 local entry\nRBX"]
+class F1_V25 entryPoint;
 F1_V26["V26 local entry\nRSP"]
+class F1_V26 entryPoint;
 F1_V27["V27 constant\n0x28:8\n0x28"]
+class F1_V27 constantValue;
 F1_V28["V28 constant\n0x1:8\n0x1"]
+class F1_V28 constantValue;
 F1_V29["V29 constant\n0x30:8\n0x30"]
+class F1_V29 constantValue;
 F1_V30["V30 constant\n0xdead:8\n0xdead"]
+class F1_V30 constantValue;
 F1_V31["V31 constant\n0xdeadbeef:16\n0xdeadbeef"]
+class F1_V31 constantValue;
 F1_V32["V32 constant\n0x0:8\n0x0"]
+class F1_V32 constantValue;
 F1_O1["O1 INT2FLOAT\nB1"]
 F1_O2["O2 FLOAT_ADD\nB1"]
 F1_O3["O3 INT2FLOAT\nB1"]
@@ -421,9 +457,11 @@ F1_O4["O4 INT2FLOAT\nB1"]
 F1_O5["O5 COPY\nB1"]
 F1_O6["O6 INT_ADD\nB1"]
 F1_O7["O7 LOAD\nB1"]
+class F1_O7 loadStoreOperation;
 F1_O8["O8 INT2FLOAT\nB1"]
 F1_O9["O9 INT_ADD\nB1"]
 F1_O10["O10 LOAD\nB1"]
+class F1_O10 loadStoreOperation;
 F1_O11["O11 INT2FLOAT\nB1"]
 F1_O12["O12 FLOAT_ADD\nB1"]
 F1_O13["O13 FLOAT_ADD\nB1"]
@@ -468,6 +506,9 @@ F1_O18 -->|writes RDX| F1_V18
 F1_V31 -->|input 0| F1_O19
 F1_O19 -->|writes XMM6| F1_V19
 F1_V32 -->|input 0| F1_O20
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -627,8 +668,8 @@ Completeness: **partial**; reason: `unmodeled_dependency_relation`; traversed st
 ```mermaid
 graph LR
 F1_V26(("fastcall_B / V26 local entry<br/>RSP<br/>[TRAVERSAL ORIGIN]"))
-class F1_V26 traversalOrigin;
-classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+class F1_V26 entryPointOrigin;
+classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
 F1_V26_BACKWARD_NOTE{{"Unresolved remainder: unmodeled_dependency_relation"}}
 F1_V26 -.->|incomplete frontier| F1_V26_BACKWARD_NOTE
 ```
@@ -652,11 +693,14 @@ F1_V15(["fastcall_B / V15 SSA output<br/>u_58:4<br/>def O15"])
 F1_V16(["fastcall_B / V16 SSA output<br/>u_60:4<br/>def O16"])
 F1_V17(["fastcall_B / V17 SSA output<br/>XMM0<br/>def O17"])
 F1_V26(("fastcall_B / V26 local entry<br/>RSP<br/>[TRAVERSAL ORIGIN]"))
+class F1_V26 entryPointOrigin;
 F1_O6["fastcall_B / O6 INT_ADD<br/>ram:0xe005<br/>writes u_90:8<br/>inputs RSP, 0x28:8"]
 F1_O7["fastcall_B / O7 LOAD<br/>ram:0xe006<br/>writes u_a0:8<br/>inputs 0x1:8, u_90:8"]
+class F1_O7 loadStoreOperation;
 F1_O8["fastcall_B / O8 INT2FLOAT<br/>ram:0xe007<br/>writes u_28:4<br/>inputs u_a0:8"]
 F1_O9["fastcall_B / O9 INT_ADD<br/>ram:0xe008<br/>writes u_98:8<br/>inputs RSP, 0x30:8"]
 F1_O10["fastcall_B / O10 LOAD<br/>ram:0xe009<br/>writes u_a8:8<br/>inputs 0x1:8, u_98:8"]
+class F1_O10 loadStoreOperation;
 F1_O11["fastcall_B / O11 INT2FLOAT<br/>ram:0xe00a<br/>writes u_30:4<br/>inputs u_a8:8"]
 F1_O15["fastcall_B / O15 FLOAT_ADD<br/>ram:0xe00e<br/>writes u_58:4<br/>inputs u_50:4, u_28:4"]
 F1_O16["fastcall_B / O16 FLOAT_ADD<br/>ram:0xe00f<br/>writes u_60:4<br/>inputs u_58:4, u_30:4"]
@@ -683,8 +727,8 @@ F1_O11 -->|value / def-use / must| F1_V11
 F1_O15 -->|value / def-use / must| F1_V15
 F1_O16 -->|value / def-use / must| F1_V16
 F1_O17 -->|value / def-use / must| F1_V17
-class F1_V26 traversalOrigin;
-classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 ```
 
 ### Traversal 2: fastcall_B / V21 local entry / XMM1
@@ -697,13 +741,15 @@ Completeness: **complete**; reason: `none`; traversed states: **5**; nodes: **4*
 graph LR
 F0_V5(["fastcall_A / V5 SSA output<br/>XMM1<br/>def O2"])
 F0_V16(["fastcall_A / V16 constant<br/>0x40200000:4<br/>0x40200000"])
+class F0_V16 constantValue;
 F0_O2["fastcall_A / O2 COPY<br/>ram:0xd001<br/>writes XMM1<br/>inputs 0x40200000:4"]
 F1_V21(("fastcall_B / V21 local entry<br/>XMM1<br/>[TRAVERSAL ORIGIN]"))
+class F1_V21 entryPointOrigin;
 F1_V21 -.->|call input / may| F0_V5
 F0_O2 -->|value / def-use / must| F0_V16
 F0_V5 -->|value / def-use / must| F0_O2
-class F1_V21 traversalOrigin;
-classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
 
 #### Forward traversal
@@ -723,6 +769,7 @@ F1_V15(["fastcall_B / V15 SSA output<br/>u_58:4<br/>def O15"])
 F1_V16(["fastcall_B / V16 SSA output<br/>u_60:4<br/>def O16"])
 F1_V17(["fastcall_B / V17 SSA output<br/>XMM0<br/>def O17"])
 F1_V21(("fastcall_B / V21 local entry<br/>XMM1<br/>[TRAVERSAL ORIGIN]"))
+class F1_V21 entryPointOrigin;
 F1_O2["fastcall_B / O2 FLOAT_ADD<br/>ram:0xe001<br/>writes u_38:4<br/>inputs XMM1, 0x0:4"]
 F1_O12["fastcall_B / O12 FLOAT_ADD<br/>ram:0xe00b<br/>writes u_40:4<br/>inputs u_38:4, u_10:4"]
 F1_O13["fastcall_B / O13 FLOAT_ADD<br/>ram:0xe00c<br/>writes u_48:4<br/>inputs u_40:4, u_18:4"]
@@ -747,8 +794,7 @@ F1_O14 -->|value / def-use / must| F1_V14
 F1_O15 -->|value / def-use / must| F1_V15
 F1_O16 -->|value / def-use / must| F1_V16
 F1_O17 -->|value / def-use / must| F1_V17
-class F1_V21 traversalOrigin;
-classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
 
 ### Traversal 3: fastcall_B / V25 local entry / RBX
@@ -760,8 +806,8 @@ Completeness: **partial**; reason: `unmodeled_dependency_relation`; traversed st
 ```mermaid
 graph LR
 F1_V25(("fastcall_B / V25 local entry<br/>RBX<br/>[TRAVERSAL ORIGIN]"))
-class F1_V25 traversalOrigin;
-classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+class F1_V25 entryPointOrigin;
+classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
 F1_V25_BACKWARD_NOTE{{"Unresolved remainder: unmodeled_dependency_relation"}}
 F1_V25 -.->|incomplete frontier| F1_V25_BACKWARD_NOTE
 ```
@@ -774,11 +820,11 @@ Completeness: **complete**; reason: `none`; traversed states: **7**; nodes: **3*
 graph LR
 F1_V5(["fastcall_B / V5 SSA output<br/>u_b8:8<br/>def O5"])
 F1_V25(("fastcall_B / V25 local entry<br/>RBX<br/>[TRAVERSAL ORIGIN]"))
+class F1_V25 entryPointOrigin;
 F1_O5["fastcall_B / O5 COPY<br/>ram:0xe004<br/>writes u_b8:8<br/>inputs RBX"]
 F1_V25 -->|value / def-use / must| F1_O5
 F1_O5 -->|value / def-use / must| F1_V5
-class F1_V25 traversalOrigin;
-classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
 
 ### Traversal 4: fastcall_A / V1 call effect / RDX
@@ -803,11 +849,11 @@ Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3*
 ```mermaid
 graph LR
 F0_V1(("fastcall_A / V1 call effect<br/>RDX<br/>def O11<br/>[TRAVERSAL ORIGIN]"))
+class F0_V1 traversalOrigin;
 F0_V13(["fastcall_A / V13 SSA output<br/>u_c0:8<br/>def O13"])
 F0_O13["fastcall_A / O13 COPY<br/>ram:0xd00c<br/>writes u_c0:8<br/>inputs RDX"]
 F0_V1 -->|value / def-use / must| F0_O13
 F0_O13 -->|value / def-use / must| F0_V13
-class F0_V1 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
 

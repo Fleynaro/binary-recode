@@ -88,6 +88,8 @@ flowchart TD
 F0_ENTRY([function entry])
 F0_B1["B1\nram:0x12300 … ram:0x12301\nops=2"]
 F0_ENTRY -->|entry e1| F0_B1
+class F0_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -104,12 +106,15 @@ F0_ENTRY -->|entry e1| F0_B1
 flowchart LR
 F0_V1["V1 SSA output\nRAX"]
 F0_V2["V2 constant\n0x41:8\n0x41"]
+class F0_V2 constantValue;
 F0_V3["V3 constant\n0x0:8\n0x0"]
+class F0_V3 constantValue;
 F0_O1["O1 COPY\nB1"]
 F0_O2["O2 RETURN\nB1"]
 F0_V2 -->|input 0| F0_O1
 F0_O1 -->|writes RAX| F0_V1
 F0_V3 -->|input 0| F0_O2
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -190,6 +195,8 @@ flowchart TD
 F1_ENTRY([function entry])
 F1_B1["B1\nram:0x12400 … ram:0x12401\nops=2"]
 F1_ENTRY -->|entry e1| F1_B1
+class F1_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -206,14 +213,19 @@ F1_ENTRY -->|entry e1| F1_B1
 flowchart LR
 F1_V1["V1 SSA output\nRAX"]
 F1_V2["V2 local entry\nRAX"]
+class F1_V2 entryPoint;
 F1_V3["V3 constant\n0x1:8\n0x1"]
+class F1_V3 constantValue;
 F1_V4["V4 constant\n0x0:8\n0x0"]
+class F1_V4 constantValue;
 F1_O1["O1 INT_ADD\nB1"]
 F1_O2["O2 RETURN\nB1"]
 F1_V2 -->|input 0| F1_O1
 F1_V3 -->|input 1| F1_O1
 F1_O1 -->|writes RAX| F1_V1
 F1_V4 -->|input 0| F1_O2
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -309,6 +321,8 @@ F2_B3["B3\nram:0x12502 … ram:0x12503\nops=2"]
 F2_ENTRY -->|entry e1| F2_B1
 F2_B1 -->|e2 unconditional / in-slot 0| F2_B2
 F2_B2 -->|e3 unconditional / in-slot 0| F2_B3
+class F2_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -328,8 +342,11 @@ flowchart LR
 F2_V1["V1 call effect\nRAX"]
 F2_V2["V2 SSA output\nu_20:8"]
 F2_V3["V3 constant\n0x12300:8\n0x12300"]
+class F2_V3 constantValue;
 F2_V4["V4 constant\n0x12400:8\n0x12400"]
+class F2_V4 constantValue;
 F2_V5["V5 constant\n0x0:8\n0x0"]
+class F2_V5 constantValue;
 F2_O1["O1 CALL\nB1"]
 F2_O2["O2 CALL\nB2"]
 F2_O3["O3 COPY\nB3"]
@@ -339,6 +356,7 @@ F2_V4 -->|input 0| F2_O2
 F2_V1 -->|input 0| F2_O3
 F2_O3 -->|writes u_20:8| F2_V2
 F2_V5 -->|input 0| F2_O4
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -410,13 +428,15 @@ Completeness: **complete**; reason: `none`; traversed states: **5**; nodes: **4*
 graph LR
 F0_V1(["constant_X / V1 SSA output<br/>RAX<br/>def O1"])
 F0_V2(["constant_X / V2 constant<br/>0x41:8<br/>0x41"])
+class F0_V2 constantValue;
 F0_O1["constant_X / O1 COPY<br/>ram:0x12300<br/>writes RAX<br/>inputs 0x41:8"]
 F1_V2(("increment_Y / V2 local entry<br/>RAX<br/>[TRAVERSAL ORIGIN]"))
+class F1_V2 entryPointOrigin;
 F1_V2 -.->|call input / may / target&#40;constant_X@ram:74496&#41;| F0_V1
 F0_O1 -->|value / def-use / must / target&#40;constant_X@ram:74496&#41;| F0_V2
 F0_V1 -->|value / def-use / must / target&#40;constant_X@ram:74496&#41;| F0_O1
-class F1_V2 traversalOrigin;
-classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
 
 #### Forward traversal
@@ -427,6 +447,7 @@ Completeness: **complete**; reason: `none`; traversed states: **6**; nodes: **6*
 graph LR
 F1_V1(["increment_Y / V1 SSA output<br/>RAX<br/>def O1"])
 F1_V2(("increment_Y / V2 local entry<br/>RAX<br/>[TRAVERSAL ORIGIN]"))
+class F1_V2 entryPointOrigin;
 F1_O1["increment_Y / O1 INT_ADD<br/>ram:0x12400<br/>writes RAX<br/>inputs RAX, 0x1:8"]
 F2_V1(["sequence_caller / V1 call effect<br/>RAX<br/>def O2"])
 F2_V2(["sequence_caller / V2 SSA output<br/>u_20:8<br/>def O3"])
@@ -436,7 +457,6 @@ F1_V2 -->|value / def-use / must| F1_O1
 F1_O1 -->|value / def-use / must| F1_V1
 F2_V1 -->|value / def-use / must| F2_O3
 F2_O3 -->|value / def-use / must| F2_V2
-class F1_V2 traversalOrigin;
-classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
 

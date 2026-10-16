@@ -94,6 +94,8 @@ F0_B3["B3\nram:0x1a005 … ram:0x1a008\nops=4"]
 F0_ENTRY -->|entry e1| F0_B1
 F0_B1 -->|e2 unconditional / in-slot 0| F0_B2
 F0_B2 -->|e3 unconditional / in-slot 0| F0_B3
+class F0_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -116,9 +118,13 @@ F0_V3["V3 SSA output\nRCX"]
 F0_V5["V5 SSA output\nRCX"]
 F0_V8["V8 SSA output\nregister:0x0:8"]
 F0_V9["V9 constant\n0x111:8\n0x111"]
+class F0_V9 constantValue;
 F0_V10["V10 constant\n0x1a100:8\n0x1a100"]
+class F0_V10 constantValue;
 F0_V11["V11 constant\n0x222:8\n0x222"]
+class F0_V11 constantValue;
 F0_V12["V12 constant\n0x0:8\n0x0"]
+class F0_V12 constantValue;
 F0_O1["O1 COPY\nB1"]
 F0_O2["O2 CALL\nB1"]
 F0_O3["O3 COPY\nB2"]
@@ -141,6 +147,7 @@ F0_O6 -->|writes u_28:8 / input 1| F0_O7
 F0_O7 -->|writes u_30:8 / input 0| F0_O8
 F0_O8 -->|writes register:0x0:8| F0_V8
 F0_V12 -->|input 0| F0_O9
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -239,6 +246,8 @@ flowchart TD
 F1_ENTRY([function entry])
 F1_B1["B1\nram:0x1a100 … ram:0x1a102\nops=3"]
 F1_ENTRY -->|entry e1| F1_B1
+class F1_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -255,8 +264,11 @@ F1_ENTRY -->|entry e1| F1_B1
 flowchart LR
 F1_V2["V2 SSA output\nRAX"]
 F1_V3["V3 local entry\nRCX"]
+class F1_V3 entryPoint;
 F1_V4["V4 constant\n0x1:8\n0x1"]
+class F1_V4 constantValue;
 F1_V5["V5 constant\n0x0:8\n0x0"]
+class F1_V5 constantValue;
 F1_O1["O1 INT_ADD\nB1"]
 F1_O2["O2 COPY\nB1"]
 F1_O3["O3 RETURN\nB1"]
@@ -265,6 +277,8 @@ F1_V4 -->|input 1| F1_O1
 F1_O1 -->|writes u_40:8 / input 0| F1_O2
 F1_O2 -->|writes RAX| F1_V2
 F1_V5 -->|input 0| F1_O3
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -337,13 +351,17 @@ graph LR
 F0_V1(["repeated_callsite_caller / V1 call effect<br/>register:0x0:8<br/>def O2"])
 F0_V3(["repeated_callsite_caller / V3 SSA output<br/>RCX<br/>def O1"])
 F0_V4(("repeated_callsite_caller / V4 SSA output<br/>u_20:8<br/>def O3<br/>[TRAVERSAL ORIGIN]"))
+class F0_V4 traversalOrigin;
 F0_V9(["repeated_callsite_caller / V9 constant<br/>0x111:8<br/>0x111"])
+class F0_V9 constantValue;
 F0_O1["repeated_callsite_caller / O1 COPY<br/>ram:0x1a000<br/>writes RCX<br/>inputs 0x111:8"]
 F0_O3["repeated_callsite_caller / O3 COPY<br/>ram:0x1a002<br/>writes u_20:8<br/>inputs register:0x0:8"]
 F1_V1(["repeated_callsite_helper / V1 SSA output<br/>u_40:8<br/>def O1"])
 F1_V2(["repeated_callsite_helper / V2 SSA output<br/>RAX<br/>def O2"])
 F1_V3(["repeated_callsite_helper / V3 local entry<br/>RCX"])
+class F1_V3 entryPoint;
 F1_V4(["repeated_callsite_helper / V4 constant<br/>0x1:8<br/>0x1"])
+class F1_V4 constantValue;
 F1_O1["repeated_callsite_helper / O1 INT_ADD<br/>ram:0x1a100<br/>writes u_40:8<br/>inputs RCX, 0x1:8"]
 F1_O2["repeated_callsite_helper / O2 COPY<br/>ram:0x1a101<br/>writes RAX<br/>inputs u_40:8"]
 F0_O3 -->|value / def-use / must| F0_V1
@@ -357,7 +375,8 @@ F1_O1 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:10675
 F1_O1 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41; / call chain repeated_callsite_caller@ram:106496/g:2/call:106497:0| F1_V4
 F1_V1 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41; / call chain repeated_callsite_caller@ram:106496/g:2/call:106497:0| F1_O1
 F1_V2 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41; / call chain repeated_callsite_caller@ram:106496/g:2/call:106497:0| F1_O2
-class F0_V4 traversalOrigin;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
 
@@ -368,6 +387,7 @@ Completeness: **complete**; reason: `none`; traversed states: **5**; nodes: **5*
 ```mermaid
 graph LR
 F0_V4(("repeated_callsite_caller / V4 SSA output<br/>u_20:8<br/>def O3<br/>[TRAVERSAL ORIGIN]"))
+class F0_V4 traversalOrigin;
 F0_V7(["repeated_callsite_caller / V7 SSA output<br/>u_30:8<br/>def O7"])
 F0_V8(["repeated_callsite_caller / V8 SSA output<br/>register:0x0:8<br/>def O8"])
 F0_O7["repeated_callsite_caller / O7 INT_ADD<br/>ram:0x1a006<br/>writes u_30:8<br/>inputs u_20:8, u_28:8"]
@@ -376,7 +396,6 @@ F0_V4 -->|value / def-use / must| F0_O7
 F0_V7 -->|value / def-use / must| F0_O8
 F0_O7 -->|value / def-use / must| F0_V7
 F0_O8 -->|value / def-use / must| F0_V8
-class F0_V4 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
 
@@ -391,13 +410,17 @@ graph LR
 F0_V2(["repeated_callsite_caller / V2 call effect<br/>register:0x0:8<br/>def O5"])
 F0_V5(["repeated_callsite_caller / V5 SSA output<br/>RCX<br/>def O4"])
 F0_V6(("repeated_callsite_caller / V6 SSA output<br/>u_28:8<br/>def O6<br/>[TRAVERSAL ORIGIN]"))
+class F0_V6 traversalOrigin;
 F0_V11(["repeated_callsite_caller / V11 constant<br/>0x222:8<br/>0x222"])
+class F0_V11 constantValue;
 F0_O4["repeated_callsite_caller / O4 COPY<br/>ram:0x1a003<br/>writes RCX<br/>inputs 0x222:8"]
 F0_O6["repeated_callsite_caller / O6 COPY<br/>ram:0x1a005<br/>writes u_28:8<br/>inputs register:0x0:8"]
 F1_V1(["repeated_callsite_helper / V1 SSA output<br/>u_40:8<br/>def O1"])
 F1_V2(["repeated_callsite_helper / V2 SSA output<br/>RAX<br/>def O2"])
 F1_V3(["repeated_callsite_helper / V3 local entry<br/>RCX"])
+class F1_V3 entryPoint;
 F1_V4(["repeated_callsite_helper / V4 constant<br/>0x1:8<br/>0x1"])
+class F1_V4 constantValue;
 F1_O1["repeated_callsite_helper / O1 INT_ADD<br/>ram:0x1a100<br/>writes u_40:8<br/>inputs RCX, 0x1:8"]
 F1_O2["repeated_callsite_helper / O2 COPY<br/>ram:0x1a101<br/>writes RAX<br/>inputs u_40:8"]
 F0_O6 -->|value / def-use / must| F0_V2
@@ -411,7 +434,8 @@ F1_O1 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:10675
 F1_O1 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41; / call chain repeated_callsite_caller@ram:106496/g:2/call:106500:0| F1_V4
 F1_V1 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41; / call chain repeated_callsite_caller@ram:106496/g:2/call:106500:0| F1_O1
 F1_V2 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41; / call chain repeated_callsite_caller@ram:106496/g:2/call:106500:0| F1_O2
-class F0_V6 traversalOrigin;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
 
@@ -422,6 +446,7 @@ Completeness: **complete**; reason: `none`; traversed states: **5**; nodes: **5*
 ```mermaid
 graph LR
 F0_V6(("repeated_callsite_caller / V6 SSA output<br/>u_28:8<br/>def O6<br/>[TRAVERSAL ORIGIN]"))
+class F0_V6 traversalOrigin;
 F0_V7(["repeated_callsite_caller / V7 SSA output<br/>u_30:8<br/>def O7"])
 F0_V8(["repeated_callsite_caller / V8 SSA output<br/>register:0x0:8<br/>def O8"])
 F0_O7["repeated_callsite_caller / O7 INT_ADD<br/>ram:0x1a006<br/>writes u_30:8<br/>inputs u_20:8, u_28:8"]
@@ -430,7 +455,6 @@ F0_V6 -->|value / def-use / must| F0_O7
 F0_V7 -->|value / def-use / must| F0_O8
 F0_O7 -->|value / def-use / must| F0_V7
 F0_O8 -->|value / def-use / must| F0_V8
-class F0_V6 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
 
@@ -449,8 +473,11 @@ F0_V4(["repeated_callsite_caller / V4 SSA output<br/>u_20:8<br/>def O3"])
 F0_V5(["repeated_callsite_caller / V5 SSA output<br/>RCX<br/>def O4"])
 F0_V6(["repeated_callsite_caller / V6 SSA output<br/>u_28:8<br/>def O6"])
 F0_V7(("repeated_callsite_caller / V7 SSA output<br/>u_30:8<br/>def O7<br/>[TRAVERSAL ORIGIN]"))
+class F0_V7 traversalOrigin;
 F0_V9(["repeated_callsite_caller / V9 constant<br/>0x111:8<br/>0x111"])
+class F0_V9 constantValue;
 F0_V11(["repeated_callsite_caller / V11 constant<br/>0x222:8<br/>0x222"])
+class F0_V11 constantValue;
 F0_O1["repeated_callsite_caller / O1 COPY<br/>ram:0x1a000<br/>writes RCX<br/>inputs 0x111:8"]
 F0_O3["repeated_callsite_caller / O3 COPY<br/>ram:0x1a002<br/>writes u_20:8<br/>inputs register:0x0:8"]
 F0_O4["repeated_callsite_caller / O4 COPY<br/>ram:0x1a003<br/>writes RCX<br/>inputs 0x222:8"]
@@ -459,7 +486,9 @@ F0_O7["repeated_callsite_caller / O7 INT_ADD<br/>ram:0x1a006<br/>writes u_30:8<b
 F1_V1(["repeated_callsite_helper / V1 SSA output<br/>u_40:8<br/>def O1"])
 F1_V2(["repeated_callsite_helper / V2 SSA output<br/>RAX<br/>def O2"])
 F1_V3(["repeated_callsite_helper / V3 local entry<br/>RCX"])
+class F1_V3 entryPoint;
 F1_V4(["repeated_callsite_helper / V4 constant<br/>0x1:8<br/>0x1"])
+class F1_V4 constantValue;
 F1_O1["repeated_callsite_helper / O1 INT_ADD<br/>ram:0x1a100<br/>writes u_40:8<br/>inputs RCX, 0x1:8"]
 F1_O2["repeated_callsite_helper / O2 COPY<br/>ram:0x1a101<br/>writes RAX<br/>inputs u_40:8"]
 F0_O3 -->|value / def-use / must| F0_V1
@@ -487,7 +516,8 @@ F1_V1 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:10675
 F1_V1 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41; / call chain repeated_callsite_caller@ram:106496/g:2/call:106500:0| F1_O1
 F1_V2 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41; / call chain repeated_callsite_caller@ram:106496/g:2/call:106497:0| F1_O2
 F1_V2 -->|value / def-use / must / target&#40;repeated_callsite_helper@ram:106752&#41; / call chain repeated_callsite_caller@ram:106496/g:2/call:106500:0| F1_O2
-class F0_V7 traversalOrigin;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
 
@@ -498,11 +528,11 @@ Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3*
 ```mermaid
 graph LR
 F0_V7(("repeated_callsite_caller / V7 SSA output<br/>u_30:8<br/>def O7<br/>[TRAVERSAL ORIGIN]"))
+class F0_V7 traversalOrigin;
 F0_V8(["repeated_callsite_caller / V8 SSA output<br/>register:0x0:8<br/>def O8"])
 F0_O8["repeated_callsite_caller / O8 COPY<br/>ram:0x1a007<br/>writes register:0x0:8<br/>inputs u_30:8"]
 F0_V7 -->|value / def-use / must| F0_O8
 F0_O8 -->|value / def-use / must| F0_V8
-class F0_V7 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
 

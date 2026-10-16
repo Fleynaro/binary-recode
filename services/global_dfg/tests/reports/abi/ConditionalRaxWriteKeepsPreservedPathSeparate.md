@@ -77,6 +77,8 @@ F0_B1["B1\nram:0x1d000 … ram:0x1d002\nops=3"]
 F0_B2["B2\nram:0x1d003 … ram:0x1d004\nops=2"]
 F0_ENTRY -->|entry e1| F0_B1
 F0_B1 -->|e2 unconditional / in-slot 0| F0_B2
+class F0_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -97,9 +99,13 @@ F0_V2["V2 SSA output\nRAX"]
 F0_V3["V3 SSA output\nRCX"]
 F0_V4["V4 SSA output\nu_20:8"]
 F0_V5["V5 constant\n0x1111:8\n0x1111"]
+class F0_V5 constantValue;
 F0_V6["V6 constant\n0x1:8\n0x1"]
+class F0_V6 constantValue;
 F0_V7["V7 constant\n0x1d100:8\n0x1d100"]
+class F0_V7 constantValue;
 F0_V8["V8 constant\n0x0:8\n0x0"]
+class F0_V8 constantValue;
 F0_O1["O1 COPY\nB1"]
 F0_O2["O2 COPY\nB1"]
 F0_O3["O3 CALL\nB1"]
@@ -113,6 +119,7 @@ F0_V7 -->|input 0| F0_O3
 F0_V1 -->|input 0| F0_O4
 F0_O4 -->|writes u_20:8| F0_V4
 F0_V8 -->|input 0| F0_O5
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -208,6 +215,8 @@ F1_B3["B3\nram:0x1d102 … ram:0x1d103\nops=2"]
 F1_ENTRY -->|entry e1| F1_B1
 F1_B1 -->|e2 taken / in-slot 0| F1_B3
 F1_B1 -->|e3 fallthrough / in-slot 0| F1_B2
+class F1_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -226,9 +235,13 @@ F1_B1 -->|e3 fallthrough / in-slot 0| F1_B2
 flowchart LR
 F1_V1["V1 SSA output\nRAX"]
 F1_V2["V2 constant\n0x1d102:8\n0x1d102"]
+class F1_V2 constantValue;
 F1_V3["V3 local entry\nwrite_condition"]
+class F1_V3 entryPoint;
 F1_V4["V4 constant\n0x0:8\n0x0"]
+class F1_V4 constantValue;
 F1_V5["V5 constant\n0x2222:8\n0x2222"]
+class F1_V5 constantValue;
 F1_O1["O1 CBRANCH\nB1"]
 F1_O2["O2 RETURN\nB2"]
 F1_O3["O3 COPY\nB3"]
@@ -239,6 +252,8 @@ F1_V4 -->|input 0| F1_O2
 F1_V5 -->|input 0| F1_O3
 F1_O3 -->|writes RAX| F1_V1
 F1_V4 -->|input 0| F1_O4
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -310,10 +325,13 @@ Completeness: **complete**; reason: `none`; traversed states: **8**; nodes: **8*
 graph LR
 F1_V1(["conditional_rax_callee / V1 SSA output<br/>RAX<br/>def O3"])
 F1_V5(["conditional_rax_callee / V5 constant<br/>0x2222:8<br/>0x2222"])
+class F1_V5 constantValue;
 F1_O3["conditional_rax_callee / O3 COPY<br/>ram:0x1d102<br/>writes RAX<br/>inputs 0x2222:8"]
 F0_V1(("conditional_rax_caller / V1 call effect<br/>RAX<br/>def O3<br/>[TRAVERSAL ORIGIN]"))
+class F0_V1 traversalOrigin;
 F0_V2(["conditional_rax_caller / V2 SSA output<br/>RAX<br/>def O1"])
 F0_V5(["conditional_rax_caller / V5 constant<br/>0x1111:8<br/>0x1111"])
+class F0_V5 constantValue;
 F0_O1["conditional_rax_caller / O1 COPY<br/>ram:0x1d000<br/>writes RAX<br/>inputs 0x1111:8"]
 F0_O3["conditional_rax_caller / O3 CALL<br/>ram:0x1d002<br/>inputs 0x1d100:8"]
 F0_V1 -.->|call effect / return state / may / &#40;target&#40;conditional_rax_callee@ram:119040&#41; &amp;&amp; &#40;true &amp;&amp; register:144:1 != 0&#41;&#41; / call chain conditional_rax_caller@ram:118784/g:2/call:118786:0| F1_V1
@@ -323,7 +341,7 @@ F0_O3 -.->|call input / may / &#40;target&#40;conditional_rax_callee@ram:119040&
 F0_O1 -->|value / def-use / must / &#40;target&#40;conditional_rax_callee@ram:119040&#41; &amp;&amp; &#40;&#40;true &amp;&amp; register:144:1 == 0&#41; &amp;&amp; register:144:1 == 0&#41;&#41;| F0_V5
 F0_V2 -->|value / def-use / must / &#40;target&#40;conditional_rax_callee@ram:119040&#41; &amp;&amp; &#40;&#40;true &amp;&amp; register:144:1 == 0&#41; &amp;&amp; register:144:1 == 0&#41;&#41;| F0_O1
 F0_V1 -.->|call effect / return state / may / &#40;target&#40;conditional_rax_callee@ram:119040&#41; &amp;&amp; &#40;&#40;true &amp;&amp; register:144:1 == 0&#41; &amp;&amp; register:144:1 == 0&#41;&#41; / call chain conditional_rax_caller@ram:118784/g:2/call:118786:0| F0_O3
-class F0_V1 traversalOrigin;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
 
@@ -334,11 +352,11 @@ Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3*
 ```mermaid
 graph LR
 F0_V1(("conditional_rax_caller / V1 call effect<br/>RAX<br/>def O3<br/>[TRAVERSAL ORIGIN]"))
+class F0_V1 traversalOrigin;
 F0_V4(["conditional_rax_caller / V4 SSA output<br/>u_20:8<br/>def O4"])
 F0_O4["conditional_rax_caller / O4 COPY<br/>ram:0x1d003<br/>writes u_20:8<br/>inputs RAX"]
 F0_V1 -->|value / def-use / must| F0_O4
 F0_O4 -->|value / def-use / must| F0_V4
-class F0_V1 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
 

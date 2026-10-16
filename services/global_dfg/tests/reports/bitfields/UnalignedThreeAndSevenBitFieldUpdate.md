@@ -85,6 +85,8 @@ flowchart TD
 F0_ENTRY([function entry])
 F0_B1["B1\nram:0x1b000 … ram:0x1b00e\nops=15"]
 F0_ENTRY -->|entry e1| F0_B1
+class F0_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -100,17 +102,29 @@ F0_ENTRY -->|entry e1| F0_B1
 ```mermaid
 flowchart LR
 F0_V14["V14 local entry\nregister:0x200:2"]
+class F0_V14 entryPoint;
 F0_V15["V15 constant\n0x7:2\n0x7"]
+class F0_V15 constantValue;
 F0_V16["V16 local entry\nregister:0x202:2"]
+class F0_V16 entryPoint;
 F0_V17["V17 constant\n0x7f:2\n0x7f"]
+class F0_V17 constantValue;
 F0_V18["V18 constant\n0x3:2\n0x3"]
+class F0_V18 constantValue;
 F0_V19["V19 local entry\nregister:0x204:2"]
+class F0_V19 entryPoint;
 F0_V20["V20 constant\n0xfc00:2\n0xfc00"]
+class F0_V20 constantValue;
 F0_V21["V21 constant\n0x1:2\n0x1"]
+class F0_V21 constantValue;
 F0_V22["V22 constant\n0xfc07:2\n0xfc07"]
+class F0_V22 constantValue;
 F0_V23["V23 constant\n0x1:8\n0x1"]
+class F0_V23 constantValue;
 F0_V24["V24 constant\n0x8000:8\n0x8000"]
+class F0_V24 constantValue;
 F0_V25["V25 constant\n0x0:8\n0x0"]
+class F0_V25 constantValue;
 F0_O1["O1 INT_AND\nB1"]
 F0_O2["O2 INT_AND\nB1"]
 F0_O3["O3 INT_LEFT\nB1"]
@@ -125,6 +139,7 @@ F0_O11["O11 INT_LEFT\nB1"]
 F0_O12["O12 INT_AND\nB1"]
 F0_O13["O13 INT_OR\nB1"]
 F0_O14["O14 STORE\nB1"]
+class F0_O14 loadStoreOperation;
 F0_O15["O15 RETURN\nB1"]
 F0_V14 -->|input 0| F0_O1
 F0_V15 -->|input 1| F0_O1
@@ -159,7 +174,10 @@ F0_V25 -->|input 0| F0_O15
 F0_GM_ram_32768_2{{"GLOBAL ram [0x8000, 0x8002&#41;"}}
 class F0_GM_ram_32768_2 globalMemory;
 F0_O14 -->|STORE writes ram:0x8000 &#40;2 bytes&#41;| F0_GM_ram_32768_2
-classDef globalMemory fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
+classDef globalMemory fill:#cfe2f3,stroke:#3d85c6,stroke-width:2px,color:#222;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -311,15 +329,25 @@ F0_V10(["packed_three_and_seven_bit_fields / V10 SSA output<br/>u_312:2<br/>def 
 F0_V11(["packed_three_and_seven_bit_fields / V11 SSA output<br/>u_314:2<br/>def O11"])
 F0_V12(["packed_three_and_seven_bit_fields / V12 SSA output<br/>u_316:2<br/>def O12"])
 F0_V13(("packed_three_and_seven_bit_fields / V13 SSA output<br/>u_318:2<br/>def O13<br/>[TRAVERSAL ORIGIN]"))
+class F0_V13 traversalOrigin;
 F0_V14(["packed_three_and_seven_bit_fields / V14 local entry<br/>register:0x200:2"])
+class F0_V14 entryPoint;
 F0_V15(["packed_three_and_seven_bit_fields / V15 constant<br/>0x7:2<br/>0x7"])
+class F0_V15 constantValue;
 F0_V16(["packed_three_and_seven_bit_fields / V16 local entry<br/>register:0x202:2"])
+class F0_V16 entryPoint;
 F0_V17(["packed_three_and_seven_bit_fields / V17 constant<br/>0x7f:2<br/>0x7f"])
+class F0_V17 constantValue;
 F0_V18(["packed_three_and_seven_bit_fields / V18 constant<br/>0x3:2<br/>0x3"])
+class F0_V18 constantValue;
 F0_V19(["packed_three_and_seven_bit_fields / V19 local entry<br/>register:0x204:2"])
+class F0_V19 entryPoint;
 F0_V20(["packed_three_and_seven_bit_fields / V20 constant<br/>0xfc00:2<br/>0xfc00"])
+class F0_V20 constantValue;
 F0_V21(["packed_three_and_seven_bit_fields / V21 constant<br/>0x1:2<br/>0x1"])
+class F0_V21 constantValue;
 F0_V22(["packed_three_and_seven_bit_fields / V22 constant<br/>0xfc07:2<br/>0xfc07"])
+class F0_V22 constantValue;
 F0_O1["packed_three_and_seven_bit_fields / O1 INT_AND<br/>ram:0x1b000<br/>writes u_300:2<br/>inputs register:0x200:2, 0x7:2"]
 F0_O2["packed_three_and_seven_bit_fields / O2 INT_AND<br/>ram:0x1b001<br/>writes u_302:2<br/>inputs register:0x202:2, 0x7f:2"]
 F0_O3["packed_three_and_seven_bit_fields / O3 INT_LEFT<br/>ram:0x1b002<br/>writes u_304:2<br/>inputs u_302:2, 0x3:2"]
@@ -372,7 +400,8 @@ F0_V10 -->|value / def-use / must| F0_O10
 F0_V11 -->|value / def-use / must| F0_O11
 F0_V12 -->|value / def-use / must| F0_O12
 F0_V13 -->|value / def-use / must| F0_O13
-class F0_V13 traversalOrigin;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 F0_V13_BACKWARD_NOTE{{"Unresolved remainder: no_caller_for_implicit_entry"}}
 F0_V13 -.->|incomplete frontier| F0_V13_BACKWARD_NOTE
@@ -385,9 +414,11 @@ Completeness: **complete**; reason: `none`; traversed states: **2**; nodes: **2*
 ```mermaid
 graph LR
 F0_V13(("packed_three_and_seven_bit_fields / V13 SSA output<br/>u_318:2<br/>def O13<br/>[TRAVERSAL ORIGIN]"))
-F0_O14["packed_three_and_seven_bit_fields / O14 STORE<br/>ram:0x1b00d<br/>inputs 0x1:8, 0x8000:8, u_318:2"]
-F0_V13 -->|value / def-use / must| F0_O14
 class F0_V13 traversalOrigin;
+F0_O14["packed_three_and_seven_bit_fields / O14 STORE<br/>ram:0x1b00d<br/>inputs 0x1:8, 0x8000:8, u_318:2"]
+class F0_O14 loadStoreOperation;
+F0_V13 -->|value / def-use / must| F0_O14
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
 
@@ -406,8 +437,8 @@ graph LR
 VF0_N0(["packed_three_and_seven_bit_fields / V16 local entry<br/>register:0x202:2<br/>selected bits [0,7&#41;<br/>[TRAVERSAL ORIGIN]"])
 VF0_FRONTIER0(["External or unresolved source frontier"])
 VF0_N0 -.->|unresolved dependency / source bits none to destination bits &#91;0,7&#41; / role payload / Function-entry value has no matched caller binding in the installed graph set / mapping unresolved / unknown| VF0_FRONTIER0
-class VF0_N0 valueFlowOrigin;
-classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+class VF0_N0 entryPointOrigin;
+classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class VF0_FRONTIER0 flowFrontier;
 ```
@@ -442,8 +473,10 @@ VF0_N7 -->|extract/compose / source bits &#91;0,7&#41; to destination bits &#91;
 VF0_N9 -->|exact identity / source bits &#91;3,10&#41; to destination bits &#91;3,10&#41; / INT_OR / role payload / INT_OR constant-bit mapping / witnessed by packed_three_and_seven_bit_fields / O13 INT_OR<br/>ram:0x1b00c<br/>writes u_318:2<br/>inputs u_316:2, u_314:2| VF0_N10
 VF0_N10 -->|exact identity / source bits &#91;3,10&#41; to destination bits &#91;3,10&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by packed_three_and_seven_bit_fields / O14 STORE<br/>ram:0x1b00d<br/>inputs 0x1:8, 0x8000:8, u_318:2| VF0_N11
 VF0_N12 -->|exact identity / source bits &#91;0,7&#41; to destination bits &#91;0,7&#41; / INT_AND / role payload / INT_AND constant-bit mapping / witnessed by packed_three_and_seven_bit_fields / O2 INT_AND<br/>ram:0x1b001<br/>writes u_302:2<br/>inputs register:0x202:2, 0x7f:2| VF0_N1
-class VF0_N12 valueFlowOrigin;
-classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+class VF0_N11 loadStoreOperation;
+class VF0_N12 entryPointOrigin;
+classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
 
@@ -480,7 +513,11 @@ VF1_N9 -->|exact identity / source bits &#91;3,10&#41; to destination bits &#91;
 VF1_N1 -->|exact identity / source bits &#91;0,7&#41; to destination bits &#91;0,7&#41; / INT_AND / role payload / INT_AND constant-bit mapping / witnessed by packed_three_and_seven_bit_fields / O2 INT_AND<br/>ram:0x1b001<br/>writes u_302:2<br/>inputs register:0x202:2, 0x7f:2| VF1_N10
 VF1_N6 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,7&#41; to destination bits &#91;0,7&#41; / INT_ADD / role payload / INT_ADD output may depend on all lower input bits / conservative support / witnessed by packed_three_and_seven_bit_fields / O9 INT_ADD<br/>ram:0x1b008<br/>writes u_310:2<br/>inputs u_30e:2, 0x1:2| VF1_N11
 VF1_N10 -.->|unresolved dependency / source bits none to destination bits &#91;0,7&#41; / role payload / Function-entry value has no matched caller binding in the installed graph set / mapping unresolved / unknown| VF1_FRONTIER11
+class VF1_N10 entryPoint;
+class VF1_N11 constantValue;
 class VF1_N9 valueFlowOrigin;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class VF1_FRONTIER11 flowFrontier;
@@ -495,7 +532,9 @@ graph LR
 VF1_N0(["packed_three_and_seven_bit_fields / O14 STORE<br/>ram:0x1b00d<br/>inputs 0x1:8, 0x8000:8, u_318:2<br/>selected bits [3,10&#41;"])
 VF1_N1(["packed_three_and_seven_bit_fields / V13 SSA output<br/>u_318:2<br/>def O13<br/>selected bits [3,10&#41;<br/>[TRAVERSAL ORIGIN]"])
 VF1_N1 -->|exact identity / source bits &#91;3,10&#41; to destination bits &#91;3,10&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by packed_three_and_seven_bit_fields / O14 STORE<br/>ram:0x1b00d<br/>inputs 0x1:8, 0x8000:8, u_318:2| VF1_N0
+class VF1_N0 loadStoreOperation;
 class VF1_N1 valueFlowOrigin;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```

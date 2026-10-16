@@ -107,6 +107,8 @@ F0_B3["B3\nram:0x1f00b … ram:0x1f00c\nops=2"]
 F0_ENTRY -->|entry e1| F0_B1
 F0_B1 -->|e2 unconditional / in-slot 0| F0_B2
 F0_B2 -->|e3 unconditional / in-slot 0| F0_B3
+class F0_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -129,23 +131,33 @@ F0_V4["V4 SSA output\nRSP"]
 F0_V8["V8 SSA output\nRSP"]
 F0_V10["V10 SSA output\nRSP"]
 F0_V11["V11 local entry\nRSP"]
+class F0_V11 entryPoint;
 F0_V12["V12 constant\n0x40:8\n0x40"]
+class F0_V12 constantValue;
 F0_V13["V13 constant\n0xffffffffffffffe0:8\n0xffffffffffffffe0"]
+class F0_V13 constantValue;
 F0_V14["V14 constant\n0xc000:8\n0xc000"]
+class F0_V14 constantValue;
 F0_V15["V15 constant\n0x1:8\n0x1"]
+class F0_V15 constantValue;
 F0_V16["V16 constant\n0x1f100:8\n0x1f100"]
+class F0_V16 constantValue;
 F0_V17["V17 constant\n0xd000:8\n0xd000"]
+class F0_V17 constantValue;
 F0_V18["V18 constant\n0x0:8\n0x0"]
+class F0_V18 constantValue;
 F0_O1["O1 COPY\nB1"]
 F0_O2["O2 INT_SUB\nB1"]
 F0_O3["O3 INT_ADD\nB1"]
 F0_O4["O4 COPY\nB1"]
 F0_O5["O5 STORE\nB1"]
+class F0_O5 loadStoreOperation;
 F0_O6["O6 CALL\nB1"]
 F0_O7["O7 COPY\nB2"]
 F0_O8["O8 INT_SUB\nB2"]
 F0_O9["O9 COPY\nB2"]
 F0_O10["O10 STORE\nB2"]
+class F0_O10 loadStoreOperation;
 F0_O11["O11 CALL\nB2"]
 F0_O12["O12 COPY\nB3"]
 F0_O13["O13 RETURN\nB3"]
@@ -172,6 +184,9 @@ F0_V16 -->|input 0| F0_O11
 F0_V2 -->|input 0| F0_O12
 F0_O12 -->|writes RSP| F0_V10
 F0_V18 -->|input 0| F0_O13
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -293,6 +308,8 @@ flowchart TD
 F1_ENTRY([function entry])
 F1_B1["B1\nram:0x1f100 … ram:0x1f106\nops=7"]
 F1_ENTRY -->|entry e1| F1_B1
+class F1_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -309,16 +326,24 @@ F1_ENTRY -->|entry e1| F1_B1
 flowchart LR
 F1_V6["V6 SSA output\nregister:0x0:8"]
 F1_V7["V7 local entry\nRSP"]
+class F1_V7 entryPoint;
 F1_V8["V8 constant\n0x30:8\n0x30"]
+class F1_V8 constantValue;
 F1_V9["V9 constant\n0x58:8\n0x58"]
+class F1_V9 constantValue;
 F1_V10["V10 constant\n0x1:8\n0x1"]
+class F1_V10 constantValue;
 F1_V11["V11 constant\n0x20:8\n0x20"]
+class F1_V11 constantValue;
 F1_V12["V12 constant\n0x0:8\n0x0"]
+class F1_V12 constantValue;
 F1_O1["O1 INT_SUB\nB1"]
 F1_O2["O2 INT_ADD\nB1"]
 F1_O3["O3 LOAD\nB1"]
+class F1_O3 loadStoreOperation;
 F1_O4["O4 INT_ADD\nB1"]
 F1_O5["O5 LOAD\nB1"]
+class F1_O5 loadStoreOperation;
 F1_O6["O6 COPY\nB1"]
 F1_O7["O7 RETURN\nB1"]
 F1_V7 -->|input 0| F1_O1
@@ -334,6 +359,9 @@ F1_O4 -->|writes u_58:8 / input 1| F1_O5
 F1_O5 -->|writes u_60:4 / input 0| F1_O6
 F1_O6 -->|writes register:0x0:8| F1_V6
 F1_V12 -->|input 0| F1_O7
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -421,11 +449,13 @@ Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3*
 ```mermaid
 graph LR
 F0_V6(("rbp_fifth_slot_caller / V6 SSA output<br/>u_70:8<br/>def O4<br/>[TRAVERSAL ORIGIN]"))
+class F0_V6 traversalOrigin;
 F0_V14(["rbp_fifth_slot_caller / V14 constant<br/>0xc000:8<br/>0xc000"])
+class F0_V14 constantValue;
 F0_O4["rbp_fifth_slot_caller / O4 COPY<br/>ram:0x1f003<br/>writes u_70:8<br/>inputs 0xc000:8"]
 F0_O4 -->|value / def-use / must| F0_V14
 F0_V6 -->|value / def-use / must| F0_O4
-class F0_V6 traversalOrigin;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
 
@@ -436,15 +466,19 @@ Completeness: **complete**; reason: `none`; traversed states: **15**; nodes: **1
 ```mermaid
 graph LR
 F0_V6(("rbp_fifth_slot_caller / V6 SSA output<br/>u_70:8<br/>def O4<br/>[TRAVERSAL ORIGIN]"))
+class F0_V6 traversalOrigin;
 F0_O5["rbp_fifth_slot_caller / O5 STORE<br/>ram:0x1f004<br/>inputs 0x1:8, u_40:8, u_70:8"]
+class F0_O5 loadStoreOperation;
 F0_O6["rbp_fifth_slot_caller / O6 CALL<br/>ram:0x1f005<br/>inputs 0x1f100:8"]
 F1_V3(["rbp_fifth_slot_reader / V3 SSA output<br/>u_50:8<br/>def O3"])
 F1_V4(["rbp_fifth_slot_reader / V4 SSA output<br/>u_58:8<br/>def O4"])
 F1_V5(["rbp_fifth_slot_reader / V5 SSA output<br/>u_60:4<br/>def O5"])
 F1_V6(["rbp_fifth_slot_reader / V6 SSA output<br/>register:0x0:8<br/>def O6"])
 F1_O3["rbp_fifth_slot_reader / O3 LOAD<br/>ram:0x1f102<br/>writes u_50:8<br/>inputs 0x1:8, u_48:8"]
+class F1_O3 loadStoreOperation;
 F1_O4["rbp_fifth_slot_reader / O4 INT_ADD<br/>ram:0x1f103<br/>writes u_58:8<br/>inputs u_50:8, 0x20:8"]
 F1_O5["rbp_fifth_slot_reader / O5 LOAD<br/>ram:0x1f104<br/>writes u_60:4<br/>inputs 0x1:8, u_58:8"]
+class F1_O5 loadStoreOperation;
 F1_O6["rbp_fifth_slot_reader / O6 COPY<br/>ram:0x1f105<br/>writes register:0x0:8<br/>inputs u_60:4"]
 F0_V6 -->|value / def-use / must| F0_O5
 F0_O5 -.->|call input / may / call chain rbp_fifth_slot_caller@ram:126976/g:2/call:126981:0| F0_O6
@@ -456,7 +490,7 @@ F1_O3 -->|value / def-use / must / call chain rbp_fifth_slot_caller@ram:126976/g
 F1_O4 -->|value / def-use / must / call chain rbp_fifth_slot_caller@ram:126976/g:2/call:126981:0| F1_V4
 F1_O5 -->|value / def-use / must / call chain rbp_fifth_slot_caller@ram:126976/g:2/call:126981:0| F1_V5
 F1_O6 -->|value / def-use / must / call chain rbp_fifth_slot_caller@ram:126976/g:2/call:126981:0| F1_V6
-class F0_V6 traversalOrigin;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
 
@@ -469,11 +503,13 @@ Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3*
 ```mermaid
 graph LR
 F0_V9(("rbp_fifth_slot_caller / V9 SSA output<br/>u_78:8<br/>def O9<br/>[TRAVERSAL ORIGIN]"))
+class F0_V9 traversalOrigin;
 F0_V17(["rbp_fifth_slot_caller / V17 constant<br/>0xd000:8<br/>0xd000"])
+class F0_V17 constantValue;
 F0_O9["rbp_fifth_slot_caller / O9 COPY<br/>ram:0x1f008<br/>writes u_78:8<br/>inputs 0xd000:8"]
 F0_O9 -->|value / def-use / must| F0_V17
 F0_V9 -->|value / def-use / must| F0_O9
-class F0_V9 traversalOrigin;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
 
@@ -484,15 +520,19 @@ Completeness: **partial**; reason: `unknown_store_aliases`; traversed states: **
 ```mermaid
 graph LR
 F0_V9(("rbp_fifth_slot_caller / V9 SSA output<br/>u_78:8<br/>def O9<br/>[TRAVERSAL ORIGIN]"))
+class F0_V9 traversalOrigin;
 F0_O10["rbp_fifth_slot_caller / O10 STORE<br/>ram:0x1f009<br/>inputs 0x1:8, u_40:8, u_78:8"]
+class F0_O10 loadStoreOperation;
 F0_O11["rbp_fifth_slot_caller / O11 CALL<br/>ram:0x1f00a<br/>inputs 0x1f100:8"]
 F1_V3(["rbp_fifth_slot_reader / V3 SSA output<br/>u_50:8<br/>def O3"])
 F1_V4(["rbp_fifth_slot_reader / V4 SSA output<br/>u_58:8<br/>def O4"])
 F1_V5(["rbp_fifth_slot_reader / V5 SSA output<br/>u_60:4<br/>def O5"])
 F1_V6(["rbp_fifth_slot_reader / V6 SSA output<br/>register:0x0:8<br/>def O6"])
 F1_O3["rbp_fifth_slot_reader / O3 LOAD<br/>ram:0x1f102<br/>writes u_50:8<br/>inputs 0x1:8, u_48:8"]
+class F1_O3 loadStoreOperation;
 F1_O4["rbp_fifth_slot_reader / O4 INT_ADD<br/>ram:0x1f103<br/>writes u_58:8<br/>inputs u_50:8, 0x20:8"]
 F1_O5["rbp_fifth_slot_reader / O5 LOAD<br/>ram:0x1f104<br/>writes u_60:4<br/>inputs 0x1:8, u_58:8"]
+class F1_O5 loadStoreOperation;
 F1_O6["rbp_fifth_slot_reader / O6 COPY<br/>ram:0x1f105<br/>writes register:0x0:8<br/>inputs u_60:4"]
 F0_V9 -->|value / def-use / must| F0_O10
 F0_O10 -.->|call input / may / call chain rbp_fifth_slot_caller@ram:126976/g:2/call:126986:0| F0_O11
@@ -504,7 +544,7 @@ F1_O3 -->|value / def-use / must / call chain rbp_fifth_slot_caller@ram:126976/g
 F1_O4 -->|value / def-use / must / call chain rbp_fifth_slot_caller@ram:126976/g:2/call:126986:0| F1_V4
 F1_O5 -->|value / def-use / must / call chain rbp_fifth_slot_caller@ram:126976/g:2/call:126986:0| F1_V5
 F1_O6 -->|value / def-use / must / call chain rbp_fifth_slot_caller@ram:126976/g:2/call:126986:0| F1_V6
-class F0_V9 traversalOrigin;
+classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 F0_V9_FORWARD_NOTE{{"Unresolved remainder: unknown_store_aliases"}}
 F0_V9 -.->|incomplete frontier| F0_V9_FORWARD_NOTE

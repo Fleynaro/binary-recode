@@ -93,6 +93,8 @@ F0_B1 -->|e3 fallthrough / in-slot 0| F0_B2
 F0_B2 -->|e4 unconditional / in-slot 0| F0_B4
 F0_B3 -->|e5 unconditional / in-slot 1| F0_B4
 F0_B4 -->|e6 unconditional / in-slot 0| F0_B5
+class F0_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -115,12 +117,19 @@ flowchart LR
 F0_V1["V1 SSA output\nRCX_input"]
 F0_V2["V2 SSA output\nRCX_input"]
 F0_V3["V3 constant\n0x15003:8\n0x15003"]
+class F0_V3 constantValue;
 F0_V4["V4 local entry\nalternate_condition"]
+class F0_V4 entryPoint;
 F0_V5["V5 constant\n0x111100:8\n0x111100"]
+class F0_V5 constantValue;
 F0_V6["V6 constant\n0x15004:8\n0x15004"]
+class F0_V6 constantValue;
 F0_V7["V7 constant\n0x222200:8\n0x222200"]
+class F0_V7 constantValue;
 F0_V8["V8 constant\n0x15100:8\n0x15100"]
+class F0_V8 constantValue;
 F0_V9["V9 constant\n0x0:8\n0x0"]
+class F0_V9 constantValue;
 F0_O1["O1 CBRANCH\nB1"]
 F0_O2["O2 COPY\nB2"]
 F0_O3["O3 BRANCH\nB2"]
@@ -136,6 +145,8 @@ F0_V7 -->|input 0| F0_O4
 F0_O4 -->|writes RCX_input| F0_V2
 F0_V8 -->|input 0| F0_O5
 F0_V9 -->|input 0| F0_O6
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -227,6 +238,8 @@ flowchart TD
 F1_ENTRY([function entry])
 F1_B1["B1\nram:0x15100 … ram:0x15101\nops=2"]
 F1_ENTRY -->|entry e1| F1_B1
+class F1_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -243,12 +256,16 @@ F1_ENTRY -->|entry e1| F1_B1
 flowchart LR
 F1_V1["V1 SSA output\nRAX_return"]
 F1_V2["V2 local entry\nRCX_input"]
+class F1_V2 entryPoint;
 F1_V3["V3 constant\n0x0:8\n0x0"]
+class F1_V3 constantValue;
 F1_O1["O1 COPY\nB1"]
 F1_O2["O2 RETURN\nB1"]
 F1_V2 -->|input 0| F1_O1
 F1_O1 -->|writes RAX_return| F1_V1
 F1_V3 -->|input 0| F1_O2
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -315,11 +332,13 @@ Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3*
 ```mermaid
 graph LR
 F0_V1(("guarded_shared_callsite / V1 SSA output<br/>RCX_input<br/>def O2<br/>[TRAVERSAL ORIGIN]"))
+class F0_V1 traversalOrigin;
 F0_V5(["guarded_shared_callsite / V5 constant<br/>0x111100:8<br/>0x111100"])
+class F0_V5 constantValue;
 F0_O2["guarded_shared_callsite / O2 COPY<br/>ram:0x15001<br/>writes RCX_input<br/>inputs 0x111100:8"]
 F0_O2 -->|value / def-use / must| F0_V5
 F0_V1 -->|value / def-use / must| F0_O2
-class F0_V1 traversalOrigin;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
 
@@ -331,12 +350,14 @@ Completeness: **complete**; reason: `none`; traversed states: **16**; nodes: **4
 graph LR
 F1_V1(["guarded_shared_callee / V1 SSA output<br/>RAX_return<br/>def O1"])
 F1_V2(["guarded_shared_callee / V2 local entry<br/>RCX_input"])
+class F1_V2 entryPoint;
 F1_O1["guarded_shared_callee / O1 COPY<br/>ram:0x15100<br/>writes RAX_return<br/>inputs RCX_input"]
 F0_V1(("guarded_shared_callsite / V1 SSA output<br/>RCX_input<br/>def O2<br/>[TRAVERSAL ORIGIN]"))
+class F0_V1 traversalOrigin;
 F1_V2 -->|value / def-use / must / &#40;&#40;true &amp;&amp; register:128:1 != 0&#41; &#124;&#124; &#40;true &amp;&amp; register:128:1 == 0&#41;&#41; / call chain guarded_shared_callsite@ram:86016/g:2/call:86020:0| F1_O1
 F1_O1 -->|value / def-use / must / &#40;&#40;true &amp;&amp; register:128:1 != 0&#41; &#124;&#124; &#40;true &amp;&amp; register:128:1 == 0&#41;&#41; / call chain guarded_shared_callsite@ram:86016/g:2/call:86020:0| F1_V1
 F0_V1 -.->|call input / may / &#40;&#40;true &amp;&amp; register:128:1 != 0&#41; &#124;&#124; &#40;true &amp;&amp; register:128:1 == 0&#41;&#41; / call chain guarded_shared_callsite@ram:86016/g:2/call:86020:0| F1_V2
-class F0_V1 traversalOrigin;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 ```
 
