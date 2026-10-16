@@ -15,6 +15,13 @@ target_compile_definitions(recode_storage_scale_benchmark PRIVATE
     RECODE_STORAGE_SCALE_BUILD_CONFIG="$<CONFIG>"
 )
 
+add_executable(recode_event_dedup_benchmark event_dedup_benchmark.cpp)
+target_link_libraries(recode_event_dedup_benchmark PRIVATE ReCode::Runtime recode_storage_scale_fixture Psapi)
+target_compile_features(recode_event_dedup_benchmark PRIVATE cxx_std_23)
+target_compile_definitions(recode_event_dedup_benchmark PRIVATE
+    RECODE_STORAGE_SCALE_OUTPUT_DIR="${CMAKE_BINARY_DIR}/test-reports/storage-scaling"
+)
+
 if(BUILD_TESTING)
     find_package(GTest CONFIG REQUIRED)
     add_executable(storage_scale_fixture_tests)

@@ -735,6 +735,158 @@ TEST(RuntimeInfrastructureTest, EventLogRetryPreservesTheCurrentCommitRevision) 
     std::filesystem::remove_all(directory, cleanup_error);
 }
 
+/// Verifies exact duplicates in one batch and later commits keep the first event despite source-service variation.
+TEST(RuntimeInfrastructureTest, EventLogIndexedDedupPreservesProjectAndSourceIdentitySemantics) {
+    const auto directory = temporary_project_path("indexed-dedup-semantics");
+    const auto path = directory / "events.log";
+    const core::ProjectId project{"indexed-dedup-project"};
+    const core::ProjectId other_project{"indexed-dedup-other-project"};
+    const core::CorrelationId correlation{"indexed-dedup-correlation"};
+    auto store = event_store::AppendOnlyLog::open(path);
+    ASSERT_TRUE(store);
+
+    core::events::EventDraft first{project, "test", "same-aggregate", "TestStateChanged", 1, correlation,
+                                   std::nullopt, "service-one", "shared-key", "value=same;"};
+    auto source_variant = first;
+    source_variant.source_service = "service-two";
+    const std::array duplicate_batch{first, source_variant};
+    const auto duplicate_commit = (*store)->append(project, duplicate_batch);
+    ASSERT_TRUE(duplicate_commit);
+    ASSERT_EQ(duplicate_commit->batch.events.size(), 2U);
+    EXPECT_EQ(duplicate_commit->batch.events[0].event_id, duplicate_commit->batch.events[1].event_id);
+    EXPECT_EQ(duplicate_commit->batch.events[0].source_service, "service-one");
+    EXPECT_EQ(duplicate_commit->batch.events[1].source_service, "service-one");
+    EXPECT_EQ(duplicate_commit->committed_revision.value, 1U);
+    const auto committed_size = std::filesystem::file_size(path);
+
+    const auto retry = (*store)->append(project, std::span{&source_variant, 1U});
+    ASSERT_TRUE(retry);
+    ASSERT_EQ(retry->batch.events.size(), 1U);
+    EXPECT_EQ(retry->batch.events.front().event_id, duplicate_commit->batch.events.front().event_id);
+    EXPECT_EQ(std::filesystem::file_size(path), committed_size);
+
+    // A project is part of key scope, so a second project may use the same producer key for distinct content.
+    auto other_project_event = first;
+    other_project_event.project = other_project;
+    other_project_event.aggregate_id = "other-project-aggregate";
+    other_project_event.payload = "value=other-project;";
+    const auto separate_project_commit = (*store)->append(other_project, std::span{&other_project_event, 1U});
+    ASSERT_TRUE(separate_project_commit);
+    ASSERT_EQ(separate_project_commit->batch.events.size(), 1U);
+    EXPECT_NE(separate_project_commit->batch.events.front().event_id, duplicate_commit->batch.events.front().event_id);
+    EXPECT_EQ(separate_project_commit->committed_revision.value, 2U);
+
+    auto changed_payload = first;
+    changed_payload.payload = "value=changed;";
+    const auto conflict = (*store)->append(project, std::span{&changed_payload, 1U});
+    ASSERT_FALSE(conflict);
+    EXPECT_EQ(conflict.error().code, core::DiagnosticCode::conflict);
+
+    const auto size_before_conflicting_batch = std::filesystem::file_size(path);
+    auto first_staged = first;
+    first_staged.idempotency_key = "batch-conflict-key";
+    auto second_staged = first_staged;
+    second_staged.payload = "value=conflicting-batch;";
+    const std::array conflicting_batch{first_staged, second_staged};
+    const auto batch_conflict = (*store)->append(project, conflicting_batch);
+    ASSERT_FALSE(batch_conflict);
+    EXPECT_EQ(batch_conflict.error().code, core::DiagnosticCode::conflict);
+    EXPECT_EQ(std::filesystem::file_size(path), size_before_conflicting_batch);
+
+    (*store)->close();
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(directory, cleanup_error);
+    EXPECT_FALSE(cleanup_error);
+}
+
+/// Verifies hash collisions never alias full keys before or after authoritative log recovery.
+TEST(RuntimeInfrastructureTest, EventLogIndexedDedupChecksFullKeysAfterHashCollision) {
+    const auto directory = temporary_project_path("indexed-dedup-hash-collision");
+    const auto path = directory / "events.log";
+    const core::ProjectId project{"indexed-collision-project"};
+    const core::CorrelationId correlation{"indexed-collision-correlation"};
+    event_store::AppendOnlyLogOptions options;
+    options.idempotency_hash_override_for_testing = [](std::string_view, std::string_view) { return 17U; };
+    auto store = event_store::AppendOnlyLog::open(path, std::move(options));
+    ASSERT_TRUE(store);
+
+    const std::array distinct_events{
+        core::events::EventDraft{project, "test", "first", "TestStateChanged", 1, correlation, std::nullopt,
+                                 "test", "collision-key-one", "value=first;"},
+        core::events::EventDraft{project, "test", "second", "TestStateChanged", 1, correlation, std::nullopt,
+                                 "test", "collision-key-two", "value=second;"},
+    };
+    const auto committed = (*store)->append(project, distinct_events);
+    ASSERT_TRUE(committed);
+    ASSERT_EQ(committed->batch.events.size(), 2U);
+    EXPECT_NE(committed->batch.events[0].event_id, committed->batch.events[1].event_id);
+    const auto committed_size = std::filesystem::file_size(path);
+    (*store)->close();
+
+    event_store::AppendOnlyLogOptions recovery_options;
+    recovery_options.idempotency_hash_override_for_testing =
+        [](std::string_view, std::string_view) { return 17U; };
+    auto recovered = event_store::AppendOnlyLog::open(path, std::move(recovery_options));
+    ASSERT_TRUE(recovered);
+    const auto duplicate = (*recovered)->append(project, std::span{&distinct_events[0], 1U});
+    ASSERT_TRUE(duplicate);
+    EXPECT_EQ(duplicate->batch.events.front().event_id, committed->batch.events.front().event_id);
+    EXPECT_EQ(std::filesystem::file_size(path), committed_size);
+
+    auto changed_payload = distinct_events[1];
+    changed_payload.payload = "value=changed;";
+    const auto conflict = (*recovered)->append(project, std::span{&changed_payload, 1U});
+    ASSERT_FALSE(conflict);
+    EXPECT_EQ(conflict.error().code, core::DiagnosticCode::conflict);
+    (*recovered)->close();
+
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(directory, cleanup_error);
+    EXPECT_FALSE(cleanup_error);
+}
+
+/// Verifies simultaneous same-command commits serialize to one durable event and return its identical event ID.
+TEST(RuntimeInfrastructureTest, EventLogConcurrentSameKeyCommitsShareOneEvent) {
+    const auto directory = temporary_project_path("indexed-dedup-concurrent");
+    const auto path = directory / "events.log";
+    const core::ProjectId project{"indexed-concurrent-project"};
+    const core::CorrelationId correlation{"indexed-concurrent-correlation"};
+    auto store = event_store::AppendOnlyLog::open(path);
+    ASSERT_TRUE(store);
+    const core::events::EventDraft draft{project, "test", "concurrent", "TestStateChanged", 1, correlation,
+                                         std::nullopt, "test", "concurrent-key", "value=stable;"};
+    std::array<std::optional<core::Result<core::contracts::AppendResult>>, 2> results;
+    std::barrier start{3};
+    // Release both writers together so the event-store mutex, rather than test ordering, chooses the winner.
+    const auto append_from_thread = [&](std::size_t index) {
+        start.arrive_and_wait();
+        results[index].emplace((*store)->append(project, std::span{&draft, 1U}));
+    };
+    std::thread first{append_from_thread, 0U};
+    std::thread second{append_from_thread, 1U};
+    start.arrive_and_wait();
+    first.join();
+    second.join();
+
+    ASSERT_TRUE(results[0]);
+    ASSERT_TRUE(results[1]);
+    ASSERT_TRUE(*results[0]);
+    ASSERT_TRUE(*results[1]);
+    ASSERT_EQ((**results[0]).batch.events.size(), 1U);
+    ASSERT_EQ((**results[1]).batch.events.size(), 1U);
+    EXPECT_EQ((**results[0]).batch.events.front().event_id, (**results[1]).batch.events.front().event_id);
+    EXPECT_EQ((**results[0]).committed_revision.value, 1U);
+    EXPECT_EQ((**results[1]).committed_revision.value, 1U);
+    const auto history = (*store)->read(project, core::Revision{1U});
+    ASSERT_TRUE(history);
+    EXPECT_EQ(history->events.size(), 1U);
+    (*store)->close();
+
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(directory, cleanup_error);
+    EXPECT_FALSE(cleanup_error);
+}
+
 /// Verifies the version-two batch reader remains compatible with the original version-one single-event frame format.
 TEST(RuntimeInfrastructureTest, EventLogReadsLegacySingleEventFrames) {
     const auto directory = temporary_project_path("legacy-event-frame");

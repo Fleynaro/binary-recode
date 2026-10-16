@@ -17,6 +17,11 @@ runner builds bounded batches instead of retaining a full generated workload in 
   replay, validates projected row/reference totals, samples exact-address queries, and writes JSON measurements under
   the build tree. SQLite `dbstat` provides per-table/index page bytes. The runner exits non-zero when any integrity or
   count check fails.
+- [`event_dedup_benchmark.cpp`](event_dedup_benchmark.cpp) measures the production event log at explicit 100K/1M
+  sizes, including recovery and exact duplicate retries. Its comparison mode benchmarks an all-RAM hash-to-ordinal
+  index against a SQLite composite primary-key index with a 4,096-key recent cache. It reports lower-bound RAM object
+  bytes and SQLite file bytes, and writes a separate JSON report under the build tree. The comparison database is an
+  isolated prototype; it is not used as append authority.
 - [`CMakeLists.txt`](CMakeLists.txt) builds the fixture library, standalone benchmark, and CTest fixture suite.
 
 ## Build, dependencies, and tests
@@ -45,6 +50,21 @@ are intentionally opt-in and should use a timeout sized for the current implemen
 correctness-test duration. Each completed run retains its generated project and `metrics.json` under
 `build/test-reports/storage-scaling/` for inspection. Measurements describe the current source revision and hardware;
 they do not claim any roadmap target has been met.
+
+The dedicated event-deduplication measurement is also intentionally outside CTest. Run the production append and
+recovery workload at 100K and 1M events, then compare the two index layouts at 100K:
+
+```powershell
+..\..\build.bat storage_scaling
+..\..\build\tests\storage_scaling\recode_event_dedup_benchmark.exe --mode=append --events=100000
+..\..\build\tests\storage_scaling\recode_event_dedup_benchmark.exe --mode=append --events=1000000
+..\..\build\tests\storage_scaling\recode_event_dedup_benchmark.exe --mode=compare --events=100000
+```
+
+Use `--mode=all` to run both measurements for one size. The SQLite comparison rebuilds a fresh table from generated
+keys and samples both recent-cache hits and older indexed lookups; it does not prove the recovery, repair, or
+transaction protocol needed for a production durable index. The RAM byte estimate is a lower bound that excludes
+allocator node overhead, while the SQLite measurement is the actual database file size after close.
 
 ## Navigation
 

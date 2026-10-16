@@ -40,7 +40,18 @@ goal was created for this work.
 - 2026-10-16 22:50:59 UTC — Retained T00 `metrics.json` was validated; all 44 `dbstat` entries summed to the reported
   SQLite page allocation.
 - Approximately 22:52 UTC — Reviewed the T00 report, final diff, CTest inventory, and storage module-local wrapper.
-  T00 is ready for its required scoped commit; T01 has not started.
+- 2026-10-16 22:53 UTC — Committed T00 as `9bc8de9b` (`test(storage): establish baseline and scalability fixtures`)
+  and verified its worktree was clean before starting T01.
+- 2026-10-16 22:54:42 UTC — Started T01 and created its separate execution report before investigating the append path.
+- 2026-10-16 23:04–23:15 UTC — Implemented and measured indexed idempotency lookup, collision and concurrency tests,
+  and an opt-in SQLite-versus-RAM comparison benchmark. Focused runtime validation passed twice; T01's mandatory full
+  backend gate is now in progress.
+- 2026-10-16 23:15–23:33 UTC — The first T01 full build stopped late with a truncated diagnostic. Two log-captured
+  reruns completed the build and ran 62 CTest entries; each passed 61/62 because the redirected log itself was under
+  `build/test-reports`, which `architecture_end_to_end_tests` clears before generating its report.
+- Approximately 23:33–23:39 UTC — Moved the captured log to `build/` and reran the full suite with
+  `CTEST_PARALLEL_LEVEL=1`; all 62 CTest entries passed in 334.79 seconds. `ctest --test-dir build -N` listed all 62
+  tests. T01 is ready for its scoped commit before T02 begins.
 
 ## Implementation Details
 
@@ -56,6 +67,14 @@ goal was created for this work.
 - The captured T00 10K run had seed `20261016`, 10,001 total events, 2,207,671 payload bytes, 10,000 instruction
   rows, 313 hot-target references, 9.41 seconds ingestion, 3.82 seconds replay, 1.9 µs query P95, and 82,407,424
   bytes peak process working set. It is a baseline measurement only; it makes no 10M/200K performance claim.
+- T00's scoped commit is `9bc8de9b`. T01 currently replaces both committed and in-batch linear idempotency scans with
+  full-key-checked hash indexes, rebuilds the committed index during authoritative recovery, and instruments bounded
+  candidate/collision counts. Its focused runtime tests cover source-service compatibility, project scoping, staged
+  and committed conflicts, forced hash collisions, and concurrent same-key commits.
+- T01's standalone measurements show 100K/1M unique event ingestion at 824 ms/9.11 s and recovery at 416 ms/5.25 s.
+  The measured 1M all-RAM index lower bound was 24,388,608 bytes; the isolated SQLite key table was 64,741,376 bytes
+  plus a 327,680-byte lower bound for the 4,096-entry recent cache. Details and limitations are in the
+  [T01 execution report](2026-10-16_22-54-42_t01-index-event-dedup.md).
 
 ## Problems and Resolutions
 
@@ -86,6 +105,14 @@ goal was created for this work.
   seconds total test time; the complete command took an estimated 9 minutes 4 seconds including the full build.
 - `ctest --test-dir build -N` — after the full build, listed 62 registered tests with no missing-executable warnings.
 - `git diff --check` — passed during final review; the check will be repeated after the task reports are staged.
+- `cmd /c build.bat runtime --test` — T01 focused runtime gate passed twice, with `recode_runtime_tests` 1/1 each
+  time. The latest run took 36.9 seconds including build/reconfiguration, and CTest reported 5.85 seconds.
+- T01's 100K and 1M event-log and RAM-versus-SQLite benchmark runs passed their integrity checks; their JSON reports
+  are under the ignored build output directory. The first full T01 build failed late with a truncated diagnostic; a
+  log-captured rerun built successfully but CTest passed 61/62 because the stdout log was under the report directory
+  that `architecture_end_to_end_tests` resets. The final sequential full gate, with its log outside that directory,
+  passed all 62 entries; CTest reported 334.79 seconds. Its log is at
+  [`build/t01-full-backend-serial.log`](../build/t01-full-backend-serial.log).
 
 ## Performance and Process Reflection
 
@@ -103,10 +130,18 @@ goal was created for this work.
   separate idle time. No agent, worktree, rebase, or duplicate-work conflicts occurred.
 - A similar task would be faster by checking supported vcpkg SQLite features before implementing a `dbstat` consumer
   and preserving the baseline summary before running the suite that shares the build-report directory.
+- T01 ran about 45 minutes from 22:54:42 to 23:39:39 UTC: roughly 5 minutes source investigation, 10 minutes
+  implementation/review, 3 minutes benchmark execution, 4 minutes focused build/test time, 18 minutes full-gate
+  execution, and 5 minutes report/final-diff review. These are rounded estimates and some command waits overlap.
+  Four full command attempts were needed: one late build failure with a truncated diagnostic, two CTest runs that
+  passed 61/62 because the captured log was inside the directory a test resets, and the final 62/62 pass. Moving the
+  log outside `build/test-reports` resolved the harness issue. No parallel agents, worktree conflicts, rebases, or
+  duplicated edits occurred.
 
 ## Final Outcome
 
 T00's correctness matrix, deterministic fixture, standalone baseline runner, old-history semantic test, PE oracle
-reference, measured baseline, and full-suite validation are complete. Its scoped commit is created after the final task
-report update as `test(storage): establish baseline and scalability fixtures`. The next task is T01; no subsequent
-roadmap task may begin until the T00 commit is verified and the worktree is clean. T01–T26 remain outstanding.
+reference, measured baseline, and full-suite validation are complete in commit `9bc8de9b`. T01 implementation,
+focused checks, 100K/1M measurements, SQLite alternative evaluation, and the final 62/62 backend test gate are
+complete and committed as `perf(events): index idempotency checks`. Its report is finalized, and the worktree was
+verified clean after the commit. T02 may now begin; T02–T26 remain outstanding.

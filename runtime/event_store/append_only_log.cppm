@@ -32,12 +32,18 @@ enum class EventLogAppendFaultPoint : std::uint8_t {
 /// Optional test hook that returns true to inject a pre-commit I/O failure or a post-flush lost acknowledgement.
 using EventLogAppendFaultInjector = std::function<bool(EventLogAppendFaultPoint)>;
 
+/// Optional deterministic hasher override used to force bucket collisions in idempotency correctness tests.
+using EventLogIdempotencyHashOverrideForTesting =
+    std::function<std::size_t(std::string_view, std::string_view)>;
+
 /// Collects optional persistence fault seams and the maximum event payload kept inline in events.log.
 struct AppendOnlyLogOptions final {
     /// Optional deterministic event-frame failure hook; empty in normal project opens.
     EventLogAppendFaultInjector append_fault_injector;
     /// Optional deterministic retained-payload failure hook used by storage tests.
     storage::RetainedBlobFaultInjector retained_blob_fault_injector;
+    /// Optional test-only hash override; an empty function selects the production full-width string hasher.
+    EventLogIdempotencyHashOverrideForTesting idempotency_hash_override_for_testing;
     /// Payloads larger than this byte count are retained by digest beside the event log.
     std::size_t inline_payload_limit_bytes{1024U * 1024U};
 };
@@ -94,7 +100,8 @@ public:
         blob_span.result("opened");
         auto result =
             std::shared_ptr<AppendOnlyLog>(new AppendOnlyLog(std::move(path), std::move(options.append_fault_injector),
-                                                             std::move(*blobs), options.inline_payload_limit_bytes));
+                                                             std::move(*blobs), options.inline_payload_limit_bytes,
+                                                             std::move(options.idempotency_hash_override_for_testing)));
         if (const auto recovered = result->recover(); !recovered) {
             span.attribute("recode.event_store.open.failure_stage", "recovery");
             span.fail("Event log recovery did not complete");
@@ -122,6 +129,8 @@ public:
                        static_cast<std::int64_t>(writer_lock_wait.count()));
         std::size_t existing_duplicate_count{};
         std::size_t in_batch_duplicate_count{};
+        std::size_t idempotency_index_candidates_examined{};
+        std::size_t idempotency_hash_collisions{};
         std::size_t retained_payload_count{};
         std::uint64_t retained_payload_bytes{};
         std::map<std::string, std::size_t> event_type_counts;
@@ -152,6 +161,12 @@ public:
                            static_cast<std::int64_t>(existing_duplicate_count));
             span.attribute("recode.event_store.append.in_batch_duplicate_count",
                            static_cast<std::int64_t>(in_batch_duplicate_count));
+            span.attribute("recode.event_store.append.idempotency_index_candidates_examined",
+                           static_cast<std::int64_t>(idempotency_index_candidates_examined));
+            span.attribute("recode.event_store.append.idempotency_hash_collisions",
+                           static_cast<std::int64_t>(idempotency_hash_collisions));
+            span.attribute("recode.event_store.append.idempotency_index_entry_count",
+                           static_cast<std::int64_t>(idempotency_index_.size()));
             span.attribute("recode.event_store.append.event_type_counts", event_type_summary());
             if (!sequence_samples.empty())
                 span.attribute("recode.event_store.append.sequence_samples", sequence_samples);
@@ -170,6 +185,10 @@ public:
                                                        std::string{core::diagnostic_code_name(diagnostic.code)}},
                                       telemetry::Field{"recode.error.message", diagnostic.message},
                                       telemetry::Field{"recode.error.remediation", diagnostic.remediation},
+                                      telemetry::Field{"recode.event_store.append.idempotency_index_candidates_examined",
+                                                       static_cast<std::int64_t>(idempotency_index_candidates_examined)},
+                                      telemetry::Field{"recode.event_store.append.idempotency_hash_collisions",
+                                                       static_cast<std::int64_t>(idempotency_hash_collisions)},
                                       telemetry::Field{"recode.event_store.append.event_type_counts",
                                                        event_type_summary()}});
             return std::unexpected(diagnostic);
@@ -181,6 +200,11 @@ public:
         span.attribute("recode.project.revision.before", static_cast<std::int64_t>(previous));
         core::contracts::AppendResult result{core::Revision{previous}, core::Revision{previous}, {}};
         std::vector<core::events::EventEnvelope> staged_events;
+        IdempotencyIndex staged_idempotency_index;
+        staged_idempotency_index.reserve(drafts.size());
+        // Preserve the caller's draft ordering while recording which staged event supplies post-blob metadata.
+        std::vector<std::optional<std::size_t>> result_staged_event_indices;
+        result_staged_event_indices.reserve(drafts.size());
         auto staged_next_sequence = next_sequence_;
         auto committed_sequence = previous;
         const auto draft_classification_started = std::chrono::steady_clock::now();
@@ -195,12 +219,12 @@ public:
                 return fail_append("validate_project",
                                    core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "Event draft belongs to a different project"));
-            const auto duplicate = std::ranges::find_if(records_, [&](const auto& record) {
-                return !draft.idempotency_key.empty() && record.project == project &&
-                       record.idempotency_key == draft.idempotency_key;
-            });
-            if (duplicate != records_.end()) {
-                if (!draft_matches_event(draft, *duplicate)) {
+            const auto duplicate_index = find_idempotency_candidate(
+                records_, idempotency_index_, project, draft.idempotency_key, idempotency_index_candidates_examined,
+                idempotency_hash_collisions);
+            if (duplicate_index) {
+                const auto& duplicate = records_[*duplicate_index];
+                if (!draft_matches_event(draft, duplicate)) {
                     // Event type and aggregate kind identify the faulty producer key without exposing serialized data.
                     const auto conflict_context = " for " + draft.event_type + " in " + draft.aggregate_kind;
                     return fail_append("idempotency_content_check",
@@ -211,15 +235,17 @@ public:
                                            "Use a new command or producer-run identity for the distinct event."));
                 }
                 ++existing_duplicate_count;
-                result.batch.events.push_back(*duplicate);
-                committed_sequence = std::max(committed_sequence, duplicate->global_sequence);
+                result.batch.events.push_back(duplicate);
+                result_staged_event_indices.emplace_back(std::nullopt);
+                committed_sequence = std::max(committed_sequence, duplicate.global_sequence);
                 continue;
             }
-            const auto staged_duplicate = std::ranges::find_if(staged_events, [&](const auto& record) {
-                return !draft.idempotency_key.empty() && record.idempotency_key == draft.idempotency_key;
-            });
-            if (staged_duplicate != staged_events.end()) {
-                if (!draft_matches_event(draft, *staged_duplicate)) {
+            const auto staged_duplicate_index = find_idempotency_candidate(
+                staged_events, staged_idempotency_index, project, draft.idempotency_key,
+                idempotency_index_candidates_examined, idempotency_hash_collisions);
+            if (staged_duplicate_index) {
+                const auto& staged_duplicate = staged_events[*staged_duplicate_index];
+                if (!draft_matches_event(draft, staged_duplicate)) {
                     // Batch conflicts need the same bounded identity context while keeping event payloads private.
                     const auto conflict_context = " for " + draft.event_type + " in " + draft.aggregate_kind;
                     return fail_append("batch_idempotency_content_check",
@@ -230,8 +256,9 @@ public:
                                            "Give each distinct event in the batch its own stable idempotency key."));
                 }
                 ++in_batch_duplicate_count;
-                result.batch.events.push_back(*staged_duplicate);
-                committed_sequence = std::max(committed_sequence, staged_duplicate->global_sequence);
+                result.batch.events.push_back(staged_duplicate);
+                result_staged_event_indices.emplace_back(*staged_duplicate_index);
+                committed_sequence = std::max(committed_sequence, staged_duplicate.global_sequence);
                 continue;
             }
             core::events::EventEnvelope event;
@@ -252,7 +279,10 @@ public:
             event.payload = draft.payload;
             event.payload_length = event.payload.size();
             result.batch.events.push_back(event);
+            result_staged_event_indices.emplace_back(staged_events.size());
             committed_sequence = std::max(committed_sequence, event.global_sequence);
+            if (!event.idempotency_key.empty())
+                staged_idempotency_index.emplace(idempotency_hash(project, event.idempotency_key), staged_events.size());
             staged_events.push_back(std::move(event));
         }
         span.attribute("recode.event_store.append.draft_classification_ms",
@@ -279,6 +309,30 @@ public:
         const auto duplicate_event_count = existing_duplicate_count + in_batch_duplicate_count;
 
         if (!staged_events.empty()) {
+            const auto original_record_count = records_.size();
+            if (staged_events.size() > records_.max_size() - original_record_count ||
+                staged_idempotency_index.size() > idempotency_index_.max_size() - idempotency_index_.size())
+                return fail_append("reserve_idempotency_index",
+                                   core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "The event batch exceeds the supported in-memory index size"));
+
+            // Reserve all post-flush structures before the durability boundary so index allocation cannot strand a
+            // committed frame without a live lookup entry. Geometric record growth keeps reserve work amortized.
+            const auto required_record_count = original_record_count + staged_events.size();
+            if (required_record_count > records_.capacity()) {
+                const auto maximum = records_.max_size();
+                const auto geometric_capacity = records_.capacity() > maximum / 2U
+                                                    ? maximum
+                                                    : std::max<std::size_t>(1U, records_.capacity() * 2U);
+                records_.reserve(std::max(required_record_count, geometric_capacity));
+            }
+            const auto required_index_count = idempotency_index_.size() + staged_idempotency_index.size();
+            idempotency_index_.reserve(required_index_count);
+            // The local map keeps staged ordinals compact while drafts are classified; convert them to stable log
+            // ordinals once the locked writer's pre-append record count is known.
+            for (auto& candidate : staged_idempotency_index)
+                candidate.second += original_record_count;
+
             // Validate the whole command first; otherwise a later conflict could leave a needless retained blob.
             const auto retained_payload_started = std::chrono::steady_clock::now();
             for (auto& event : staged_events) {
@@ -297,11 +351,12 @@ public:
                     retained_payload_bytes += event.payload_length;
                 }
                 event.checksum = core::events::checksum(EventCodec::encode(event));
-                // The caller sees the same hydrated payload and reference as projection/replay readers.
-                for (auto& returned : result.batch.events)
-                    if (returned.event_id == event.event_id)
-                        returned = event;
             }
+            // Mirror retained-payload metadata by staged ordinal; a nested ID search here would reintroduce quadratic
+            // work for large unique batches after the idempotency lookup itself had become constant-time.
+            for (std::size_t result_index = 0; result_index < result_staged_event_indices.size(); ++result_index)
+                if (result_staged_event_indices[result_index])
+                    result.batch.events[result_index] = staged_events[*result_staged_event_indices[result_index]];
             span.attribute("recode.event_store.append.retained_payload_prepare_ms",
                            static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                                                          std::chrono::steady_clock::now() - retained_payload_started)
@@ -383,7 +438,9 @@ public:
             // destroy history that a retry or recovery reader is already entitled to observe.
             const bool append_acknowledgement_lost =
                 should_inject_fault(fault_injector_, EventLogAppendFaultPoint::after_commit_flush);
-            records_.insert(records_.end(), staged_events.begin(), staged_events.end());
+            records_.insert(records_.end(), std::make_move_iterator(staged_events.begin()),
+                            std::make_move_iterator(staged_events.end()));
+            idempotency_index_.merge(staged_idempotency_index);
             next_sequence_ = staged_next_sequence;
             span.attribute("recode.event_store.append.commit_state", "stream_flushed_and_indexed");
             span.attribute("recode.event_store.append.durability", "stream_flush_only");
@@ -394,6 +451,12 @@ public:
                            static_cast<std::int64_t>(existing_duplicate_count));
             span.attribute("recode.event_store.append.in_batch_duplicate_count",
                            static_cast<std::int64_t>(in_batch_duplicate_count));
+            span.attribute("recode.event_store.append.idempotency_index_candidates_examined",
+                       static_cast<std::int64_t>(idempotency_index_candidates_examined));
+            span.attribute("recode.event_store.append.idempotency_hash_collisions",
+                       static_cast<std::int64_t>(idempotency_hash_collisions));
+            span.attribute("recode.event_store.append.idempotency_index_entry_count",
+                       static_cast<std::int64_t>(idempotency_index_.size()));
             span.attribute("recode.event_store.append.event_type_counts", event_type_summary());
             span.attribute("recode.event_store.append.retained_payload_count",
                            static_cast<std::int64_t>(retained_payload_count));
@@ -416,6 +479,12 @@ public:
                        static_cast<std::int64_t>(existing_duplicate_count));
         span.attribute("recode.event_store.append.in_batch_duplicate_count",
                        static_cast<std::int64_t>(in_batch_duplicate_count));
+        span.attribute("recode.event_store.append.idempotency_index_candidates_examined",
+                           static_cast<std::int64_t>(idempotency_index_candidates_examined));
+        span.attribute("recode.event_store.append.idempotency_hash_collisions",
+                           static_cast<std::int64_t>(idempotency_hash_collisions));
+        span.attribute("recode.event_store.append.idempotency_index_entry_count",
+                           static_cast<std::int64_t>(idempotency_index_.size()));
         span.attribute("recode.event_store.append.event_type_counts", event_type_summary());
         span.attribute("recode.event_store.append.retained_payload_count",
                        static_cast<std::int64_t>(retained_payload_count));
@@ -439,6 +508,12 @@ public:
                                                    static_cast<std::int64_t>(existing_duplicate_count)},
                                   telemetry::Field{"recode.event_store.append.in_batch_duplicate_count",
                                                    static_cast<std::int64_t>(in_batch_duplicate_count)},
+                                  telemetry::Field{"recode.event_store.append.idempotency_index_candidates_examined",
+                                                   static_cast<std::int64_t>(idempotency_index_candidates_examined)},
+                                  telemetry::Field{"recode.event_store.append.idempotency_hash_collisions",
+                                                   static_cast<std::int64_t>(idempotency_hash_collisions)},
+                                  telemetry::Field{"recode.event_store.append.idempotency_index_entry_count",
+                                                   static_cast<std::int64_t>(idempotency_index_.size())},
                                   telemetry::Field{"recode.event_store.append.event_type_counts",
                                                    event_type_summary()},
                                   telemetry::Field{"recode.event_store.append.retained_payload_count",
@@ -544,15 +619,81 @@ public:
     }
 
 private:
+    /// Maps a hash bucket to one or more committed-record ordinals; exact keys are checked after lookup.
+    using IdempotencyIndex = std::unordered_multimap<std::size_t, std::size_t>;
+
     /// Stores the path and payload store while deferring log validation to `recover`.
     /// @param path Filesystem path of the selected artifact or resource.
     /// @param fault_injector Test hook invoked at named append boundaries.
     /// @param blob_store Project-local content-addressed storage for external event payloads.
     /// @param inline_payload_limit_bytes Maximum payload size stored directly in event frames.
+    /// @param hash_override Optional deterministic collision injection used only by storage tests.
     AppendOnlyLog(std::filesystem::path path, EventLogAppendFaultInjector fault_injector,
-                  std::shared_ptr<storage::RetainedBlobStore> blob_store, std::size_t inline_payload_limit_bytes)
+                  std::shared_ptr<storage::RetainedBlobStore> blob_store, std::size_t inline_payload_limit_bytes,
+                  EventLogIdempotencyHashOverrideForTesting hash_override)
         : path_(std::move(path)), fault_injector_(std::move(fault_injector)), blob_store_(std::move(blob_store)),
-          inline_payload_limit_bytes_(inline_payload_limit_bytes) {}
+          inline_payload_limit_bytes_(inline_payload_limit_bytes),
+          idempotency_hash_override_for_testing_(std::move(hash_override)) {}
+
+    /// Computes a process-local hash for project-scoped idempotency lookup without copying either string.
+    /// @param project Project identity used to preserve the store's current key scope.
+    /// @param idempotency_key Producer key checked against the full event identity after bucket lookup.
+    /// @return Hash bucket key; collisions are permitted because callers always compare the original strings.
+    [[nodiscard]] std::size_t idempotency_hash(const core::ProjectId& project,
+                                               std::string_view idempotency_key) const {
+        if (idempotency_hash_override_for_testing_)
+            return idempotency_hash_override_for_testing_(project.value(), idempotency_key);
+        const auto project_hash = std::hash<std::string_view>{}(project.value());
+        const auto key_hash = std::hash<std::string_view>{}(idempotency_key);
+        return project_hash ^ (key_hash + static_cast<std::size_t>(0x9e3779b97f4a7c15ULL) + (project_hash << 6U) +
+                               (project_hash >> 2U));
+    }
+
+    /// Finds an exact project/key match among candidates and counts hash collisions for telemetry.
+    /// @param events Stable event range addressed by the candidate ordinals.
+    /// @param index Hash-to-ordinal accelerator corresponding to `events`.
+    /// @param project Project identity whose scope participates in key equality.
+    /// @param idempotency_key Full producer key that must match exactly after hashing.
+    /// @param candidates_examined Counter for entries visited in the selected hash bucket.
+    /// @param hash_collisions Counter for bucket entries whose full project/key differs.
+    /// @return Earliest exact match to preserve the old `find_if(records_)` selection order, or no match.
+    [[nodiscard]] std::optional<std::size_t>
+    find_idempotency_candidate(std::span<const core::events::EventEnvelope> events, const IdempotencyIndex& index,
+                               const core::ProjectId& project, std::string_view idempotency_key,
+                               std::size_t& candidates_examined, std::size_t& hash_collisions) const {
+        if (idempotency_key.empty())
+            return std::nullopt;
+        const auto [first, last] = index.equal_range(idempotency_hash(project, idempotency_key));
+        std::optional<std::size_t> earliest_match;
+        for (auto candidate = first; candidate != last; ++candidate) {
+            ++candidates_examined;
+            if (candidate->second >= events.size())
+                continue;
+            const auto& event = events[candidate->second];
+            if (event.project == project && event.idempotency_key == idempotency_key) {
+                if (!earliest_match || candidate->second < *earliest_match)
+                    earliest_match = candidate->second;
+            } else {
+                ++hash_collisions;
+            }
+        }
+        return earliest_match;
+    }
+
+    /// Adds the first recovered event for a project/key pair to the rebuilt accelerator.
+    /// @param record_index Stable vector ordinal of an event already appended to `records_`.
+    /// @param candidates_examined Recovery counter for inspected same-hash entries.
+    /// @param hash_collisions Recovery counter for unrelated full keys sharing a hash bucket.
+    void index_recovered_event(std::size_t record_index, std::size_t& candidates_examined,
+                               std::size_t& hash_collisions) {
+        const auto& event = records_[record_index];
+        if (event.idempotency_key.empty())
+            return;
+        if (find_idempotency_candidate(records_, idempotency_index_, event.project, event.idempotency_key,
+                                       candidates_examined, hash_collisions))
+            return;
+        idempotency_index_.emplace(idempotency_hash(event.project, event.idempotency_key), record_index);
+    }
 
     /// Reads complete frames and truncates only an incomplete final frame.
     [[nodiscard]] core::Result<void> recover() {
@@ -564,6 +705,8 @@ private:
         std::size_t batch_frame_count{};
         std::size_t retained_payload_count{};
         std::uint64_t retained_payload_bytes{};
+        std::size_t idempotency_index_candidates_examined{};
+        std::size_t idempotency_hash_collisions{};
         const auto fail_recovery = [&](std::string_view stage, std::size_t offset,
                                        const core::Error& diagnostic) -> core::Result<void> {
             span.attribute("recode.event_store.recovery.failure_stage", stage);
@@ -621,6 +764,12 @@ private:
             span.attribute("recode.event_store.recovery.truncation_offset", static_cast<std::int64_t>(frame_start));
             span.attribute("recode.event_store.recovery.truncated_bytes",
                            static_cast<std::int64_t>(truncated_bytes));
+            span.attribute("recode.event_store.recovery.idempotency_index_entry_count",
+                           static_cast<std::int64_t>(idempotency_index_.size()));
+            span.attribute("recode.event_store.recovery.idempotency_index_candidates_examined",
+                           static_cast<std::int64_t>(idempotency_index_candidates_examined));
+            span.attribute("recode.event_store.recovery.idempotency_hash_collisions",
+                           static_cast<std::int64_t>(idempotency_hash_collisions));
             span.result("tail_repaired");
             telemetry::log(telemetry::Severity::warning, "event_store", "Truncated an incomplete event-log tail",
                            std::array{telemetry::Field{"recode.event_store.recovery.action",
@@ -679,6 +828,8 @@ private:
                 if (const auto sequence = validate_next_event(*decoded); !sequence)
                     return fail_recovery("event_sequence", frame_start, sequence.error());
                 records_.push_back(std::move(*decoded));
+                index_recovered_event(records_.size() - 1U, idempotency_index_candidates_examined,
+                                      idempotency_hash_collisions);
                 next_sequence_ = records_.back().global_sequence + 1U;
             } else {
                 ++batch_frame_count;
@@ -695,6 +846,8 @@ private:
                     if (const auto sequence = validate_next_event(event); !sequence)
                         return fail_recovery("event_sequence", frame_start, sequence.error());
                     records_.push_back(std::move(event));
+                    index_recovered_event(records_.size() - 1U, idempotency_index_candidates_examined,
+                                          idempotency_hash_collisions);
                     next_sequence_ = records_.back().global_sequence + 1U;
                 }
             }
@@ -710,6 +863,12 @@ private:
                        static_cast<std::int64_t>(retained_payload_count));
         span.attribute("recode.event_store.recovery.retained_payload_bytes",
                        static_cast<std::int64_t>(retained_payload_bytes));
+        span.attribute("recode.event_store.recovery.idempotency_index_entry_count",
+                       static_cast<std::int64_t>(idempotency_index_.size()));
+        span.attribute("recode.event_store.recovery.idempotency_index_candidates_examined",
+                       static_cast<std::int64_t>(idempotency_index_candidates_examined));
+        span.attribute("recode.event_store.recovery.idempotency_hash_collisions",
+                       static_cast<std::int64_t>(idempotency_hash_collisions));
         span.attribute("recode.event_store.recovery.last_sequence", static_cast<std::int64_t>(last_sequence));
         span.result("recovered");
         telemetry::log(telemetry::Severity::info, "event_store", "Project event history recovered",
@@ -725,6 +884,12 @@ private:
                                                    static_cast<std::int64_t>(retained_payload_count)},
                                   telemetry::Field{"recode.event_store.recovery.retained_payload_bytes",
                                                    static_cast<std::int64_t>(retained_payload_bytes)},
+                                  telemetry::Field{"recode.event_store.recovery.idempotency_index_entry_count",
+                                                   static_cast<std::int64_t>(idempotency_index_.size())},
+                                  telemetry::Field{"recode.event_store.recovery.idempotency_index_candidates_examined",
+                                                   static_cast<std::int64_t>(idempotency_index_candidates_examined)},
+                                  telemetry::Field{"recode.event_store.recovery.idempotency_hash_collisions",
+                                                   static_cast<std::int64_t>(idempotency_hash_collisions)},
                                   telemetry::Field{"recode.event_store.recovery.last_sequence",
                                                    static_cast<std::int64_t>(last_sequence)}});
         return {};
@@ -974,10 +1139,14 @@ private:
     std::shared_ptr<storage::RetainedBlobStore> blob_store_;
     /// Maximum event payload size retained inline in each physical event envelope.
     std::size_t inline_payload_limit_bytes_{};
+    /// Optional deterministic collision hook used only by storage correctness tests.
+    EventLogIdempotencyHashOverrideForTesting idempotency_hash_override_for_testing_;
     /// Mutex that protects the associated mutable state from concurrent access.
     mutable std::mutex mutex_;
     /// Decoded records contained in the event log.
     std::vector<core::events::EventEnvelope> records_;
+    /// Project/key hash buckets pointing into `records_`; full strings remain the equality authority.
+    IdempotencyIndex idempotency_index_;
     /// Sequence number assigned to the next appended event.
     std::uint64_t next_sequence_{1};
     /// Whether the event log has been closed to further appends.
