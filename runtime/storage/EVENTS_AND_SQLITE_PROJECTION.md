@@ -101,7 +101,7 @@ correlation_id connects an event to its request or run. causation_id optionally 
 | ListingStateChanged (1) | Initial Sleigh decode; also LegacyAnalysisAdapter promotion of instructions | Snapshot of a decoded instruction | Upsert instructions |
 | FunctionStateChanged (1) | Sleigh seeds, legacy-analysis promotion, and ProjectSession create/rename/signature commands | Complete function snapshot | Upsert compact functions row |
 | SymbolStateChanged (3) | PE loader imports/exports; legacy adapter PDB symbols | Current symbol snapshot, including classification and provenance | Upsert compact symbols row |
-| AnalyzerReferenceSetStateChanged (1) | LegacyAnalysisAdapter after a completed profile with a complete output set | Replace one producer’s entire reference set for one resource scope | Replace rows in references_projection for that owner/scope |
+| AnalyzerReferenceSetStateChanged (2; schema 1 remains readable) | LegacyAnalysisAdapter after a completed profile with a complete output set | Replace one producer’s entire reference set for one resource scope | Replace rows in references_projection for that owner/scope |
 | TypeStateChanged (2) | ProjectSession type upsert; PDB type/signature import in legacy adapter | Complete type snapshot and child descriptions | Upsert data_types |
 | TypeFileStateChanged (1) | ProjectSession type-file commands; PDB header bindings in legacy adapter | Generated type-file binding snapshot | Upsert data_type_files |
 | TypeRemoved (1) | ProjectSession::remove_data_type | Remove the current type while retaining the history fact | Delete data_types row; event history remains |
@@ -150,11 +150,11 @@ SQLite materializes entity_id, space, address, name, namespace, and priority. Th
 
 ### 5.7. AnalyzerReferenceSetStateChanged
 
-This is the complete-reference-set contract. The builder requires nonempty scope, producer, producer version, and input fingerprint; validates stable row IDs and provenance; sorts rows; rejects duplicate IDs; and limits one event to 100,000 references and 32 MiB. The payload contains scope, producer_id, producer_version, read_set_fingerprint, and indexed reference rows.
+This is the complete-reference-set contract. The builder requires nonempty scope, producer, producer version, and input fingerprint; validates stable row IDs and provenance; sorts rows; rejects duplicate IDs; and limits one event to 100,000 references and 32 MiB. Schema 2 stores scope, producer_id, producer_version, read_set_fingerprint, and indexed reference rows with kind, origin, location subtype, offset, shift, and location name. The decoder continues to accept schema-1 rows and their original stable IDs.
 
 LegacyAnalysisAdapter emits it only when the output covers the complete declared profile (complete_profile). An incomplete run does not publish an empty set, so it cannot erase a prior valid result. The reducer deletes only rows owned by the exact pair (producer_id, resource_scope), then inserts the new complete set. A valid empty set intentionally clears that owner/scope; other producers and scopes remain.
 
-Each SQL row records stable entity_id, owner, scope, producer version/input fingerprint, source/target addresses and spaces, kind/access, optional target entity/operand, primary/source flags, flow override, stack offset, external/entry-point flags, and provenance. The schema is created and additively migrated on open; an index on producer_id/resource_scope supports scoped replacement. The reducer validates event type/version and requires source_service=legacy_analysis and aggregate_kind=analyzer_reference_set.
+Each SQL row records stable entity_id, owner, scope, producer version/input fingerprint, source/target addresses and spaces, kind/access, optional target entity/operand, primary/source flags, flow override, stack/location offsets, shift, origin, location subtype/name, external/entry-point flags, and provenance. The schema is created and additively migrated on open; owner, source-address, and target-address indexes support scoped replacement and both address lookup directions. The reducer validates event type/version and requires source_service=legacy_analysis and aggregate_kind=analyzer_reference_set.
 
 ### 5.8. TypeStateChanged, TypeFileStateChanged, and removals
 
@@ -241,7 +241,7 @@ This diagram shows logical flow, not physical SQL foreign keys. Current CREATE T
 
 ### 6.4. Full reference row shape
 
-The logical references_projection columns are entity_id, producer_id, resource_scope, producer_version, read_set_fingerprint, source_space, source_address, target_space, target_address, target_entity, operand_index, kind, primary_reference, source_reference, flow_override_present, flow_override_space, flow_override_address, flow_override_kind, flow_override_target_present, flow_override_target_space, flow_override_target_address, stack_offset, external, entry_point, access, and provenance. Optional target/operand/override facts use presence flags where defined and empty text for absent values where the schema has no separate presence column. The SQLite table has a primary key on entity_id and an owner/scope index; it does not declare a foreign key to event_history.
+The logical references_projection columns are entity_id, producer_id, resource_scope, producer_version, read_set_fingerprint, source_space, source_address, target_space, target_address, target_entity, operand_index, kind, origin, location_kind, offset_present, reference_offset, shift_present, reference_shift, location_name, primary_reference, source_reference, flow_override_present, flow_override_space, flow_override_address, flow_override_kind, flow_override_target_present, flow_override_target_space, flow_override_target_address, stack_offset, external, entry_point, access, and provenance. Optional target/operand/offset/shift/override facts use presence flags where defined and empty text for absent values where the schema has no separate presence column. The table has source-address and target-address indexes in addition to its entity primary key and producer/scope replacement index; it does not declare a foreign key to event_history.
 
 ## 7. Limits that matter when reading the projection
 

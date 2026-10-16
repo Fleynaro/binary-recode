@@ -27,14 +27,16 @@ namespace core = recode::core;
         "DEFAULT 0, flow_override_target_space TEXT NOT NULL DEFAULT '', flow_override_target_address TEXT NOT "
         "NULL DEFAULT '', stack_offset TEXT NOT NULL DEFAULT '', external INTEGER NOT NULL DEFAULT 0, entry_point "
         "INTEGER NOT NULL DEFAULT 0, access TEXT NOT NULL DEFAULT 'unspecified', provenance TEXT NOT NULL DEFAULT "
-        "'');");
+        "'', origin TEXT NOT NULL DEFAULT 'analysis', location_kind TEXT NOT NULL DEFAULT 'memory', offset_present "
+        "INTEGER NOT NULL DEFAULT 0, reference_offset TEXT NOT NULL DEFAULT '', shift_present INTEGER NOT NULL DEFAULT "
+        "0, reference_shift TEXT NOT NULL DEFAULT '', location_name TEXT NOT NULL DEFAULT '');");
     if (!created)
         return std::unexpected(created.error());
 
     const auto columns = connection.query_text_rows("PRAGMA table_info(references_projection);");
     if (!columns)
         return std::unexpected(columns.error());
-    static constexpr std::array<std::pair<std::string_view, std::string_view>, 22> migrations{{
+    static constexpr std::array<std::pair<std::string_view, std::string_view>, 29> migrations{{
         {"producer_id", "TEXT NOT NULL DEFAULT ''"},
         {"resource_scope", "TEXT NOT NULL DEFAULT ''"},
         {"producer_version", "TEXT NOT NULL DEFAULT ''"},
@@ -57,6 +59,13 @@ namespace core = recode::core;
         {"entry_point", "INTEGER NOT NULL DEFAULT 0"},
         {"access", "TEXT NOT NULL DEFAULT 'unspecified'"},
         {"provenance", "TEXT NOT NULL DEFAULT ''"},
+        {"origin", "TEXT NOT NULL DEFAULT 'analysis'"},
+        {"location_kind", "TEXT NOT NULL DEFAULT 'memory'"},
+        {"offset_present", "INTEGER NOT NULL DEFAULT 0"},
+        {"reference_offset", "TEXT NOT NULL DEFAULT ''"},
+        {"shift_present", "INTEGER NOT NULL DEFAULT 0"},
+        {"reference_shift", "TEXT NOT NULL DEFAULT ''"},
+        {"location_name", "TEXT NOT NULL DEFAULT ''"},
     }};
     for (const auto& [name, definition] : migrations) {
         const bool exists = std::ranges::any_of(*columns, [&](const auto& row) {
@@ -70,7 +79,9 @@ namespace core = recode::core;
             return std::unexpected(migrated.error());
     }
     return connection.execute(
-        "CREATE INDEX IF NOT EXISTS references_projection_owner ON references_projection(producer_id,resource_scope);");
+        "CREATE INDEX IF NOT EXISTS references_projection_owner ON references_projection(producer_id,resource_scope);"
+        "CREATE INDEX IF NOT EXISTS references_projection_source ON references_projection(source_space,source_address);"
+        "CREATE INDEX IF NOT EXISTS references_projection_target ON references_projection(target_space,target_address);");
 }
 
 /// Atomically replaces one producer/resource reference materialization from its complete durable event.
@@ -109,6 +120,13 @@ namespace core = recode::core;
             reference.target_entity ? reference.target_entity->value() : std::string{},
             reference.operand_index ? std::to_string(*reference.operand_index) : std::string{},
             std::to_string(std::to_underlying(reference.kind)),
+            std::string{core::reference_origin_name(reference.origin)},
+            std::string{core::reference_location_kind_name(reference.location_kind)},
+            reference.offset ? "1" : "0",
+            reference.offset ? std::to_string(*reference.offset) : std::string{},
+            reference.shift ? "1" : "0",
+            reference.shift ? std::to_string(*reference.shift) : std::string{},
+            reference.location_name,
             reference.primary ? "1" : "0",
             reference.source_reference ? "1" : "0",
             flow_present ? "1" : "0",
@@ -126,10 +144,11 @@ namespace core = recode::core;
         if (const auto inserted = connection.execute(
                 "INSERT INTO references_projection(entity_id,producer_id,resource_scope,producer_version,"
                 "read_set_fingerprint,source_space,source_address,target_space,target_address,target_entity,"
-                "operand_index,kind,primary_reference,source_reference,flow_override_present,flow_override_space,"
+                "operand_index,kind,origin,location_kind,offset_present,reference_offset,shift_present,reference_shift,"
+                "location_name,primary_reference,source_reference,flow_override_present,flow_override_space,"
                 "flow_override_address,flow_override_kind,flow_override_target_present,flow_override_target_space,"
                 "flow_override_target_address,stack_offset,external,entry_point,access,provenance) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?);",
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?);",
                 values);
             !inserted)
             return std::unexpected(inserted.error());

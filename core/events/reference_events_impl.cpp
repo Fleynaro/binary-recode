@@ -23,31 +23,7 @@ static void append_component(std::string& output, std::string_view value) {
 /// @param kind Typed reference relation being encoded.
 /// @return Versioned text-independent kind name.
 [[nodiscard]] static std::string_view kind_name(core::ReferenceKind kind) noexcept {
-    switch (kind) {
-        case core::ReferenceKind::fallthrough:
-            return "fallthrough";
-        case core::ReferenceKind::conditional_jump:
-            return "conditional_jump";
-        case core::ReferenceKind::unconditional_jump:
-            return "unconditional_jump";
-        case core::ReferenceKind::conditional_call:
-            return "conditional_call";
-        case core::ReferenceKind::unconditional_call:
-            return "unconditional_call";
-        case core::ReferenceKind::computed_jump:
-            return "computed_jump";
-        case core::ReferenceKind::computed_call:
-            return "computed_call";
-        case core::ReferenceKind::data:
-            return "data";
-        case core::ReferenceKind::scalar:
-            return "scalar";
-        case core::ReferenceKind::stack:
-            return "stack";
-        case core::ReferenceKind::external:
-            return "external";
-    }
-    return "unknown";
+    return core::reference_kind_name(kind);
 }
 
 /// Parses the stable spelling for a reference kind without relying on enum declaration order.
@@ -66,9 +42,51 @@ static void append_component(std::string& output, std::string_view value) {
         std::pair{"scalar", core::ReferenceKind::scalar},
         std::pair{"stack", core::ReferenceKind::stack},
         std::pair{"external", core::ReferenceKind::external},
+        std::pair{"read", core::ReferenceKind::read},
+        std::pair{"write", core::ReferenceKind::write},
+        std::pair{"read_write", core::ReferenceKind::read_write},
+        std::pair{"read_indirect", core::ReferenceKind::read_indirect},
+        std::pair{"write_indirect", core::ReferenceKind::write_indirect},
+        std::pair{"read_write_indirect", core::ReferenceKind::read_write_indirect},
+        std::pair{"parameter", core::ReferenceKind::parameter},
+        std::pair{"indirection", core::ReferenceKind::indirection},
+        std::pair{"call_override_unconditional", core::ReferenceKind::call_override_unconditional},
+        std::pair{"jump_override_unconditional", core::ReferenceKind::jump_override_unconditional},
+        std::pair{"callother_override_call", core::ReferenceKind::callother_override_call},
+        std::pair{"callother_override_jump", core::ReferenceKind::callother_override_jump},
+        std::pair{"thunk", core::ReferenceKind::thunk},
+        std::pair{"external_reference", core::ReferenceKind::external_reference},
+        std::pair{"conditional_computed_jump", core::ReferenceKind::conditional_computed_jump},
+        std::pair{"conditional_computed_call", core::ReferenceKind::conditional_computed_call},
+        std::pair{"data_indirect", core::ReferenceKind::data_indirect},
     };
     const auto found = std::ranges::find(values, value, [](const auto& item) { return std::string_view{item.first}; });
     return found == values.end() ? std::nullopt : std::optional{found->second};
+}
+
+/// Parses the source-priority classification retained independently from analyzer provenance text.
+/// @param value Event token naming the source class.
+/// @return A known source class, or no value for an unsupported token.
+[[nodiscard]] static std::optional<core::ReferenceOrigin> parse_origin(std::string_view value) noexcept {
+    if (value == "default") return core::ReferenceOrigin::default_origin;
+    if (value == "analysis") return core::ReferenceOrigin::analysis;
+    if (value == "imported") return core::ReferenceOrigin::imported;
+    if (value == "user_defined") return core::ReferenceOrigin::user_defined;
+    if (value == "ai") return core::ReferenceOrigin::ai;
+    return std::nullopt;
+}
+
+/// Parses the address-space or specialized target representation retained by the reference.
+/// @param value Event token naming a reference location subtype.
+/// @return A known target representation, or no value for an unsupported token.
+[[nodiscard]] static std::optional<core::ReferenceLocationKind> parse_location_kind(std::string_view value) noexcept {
+    if (value == "memory") return core::ReferenceLocationKind::memory;
+    if (value == "offset_memory") return core::ReferenceLocationKind::offset_memory;
+    if (value == "shifted_memory") return core::ReferenceLocationKind::shifted_memory;
+    if (value == "stack") return core::ReferenceLocationKind::stack;
+    if (value == "register") return core::ReferenceLocationKind::register_location;
+    if (value == "external") return core::ReferenceLocationKind::external;
+    return std::nullopt;
 }
 
 /// Returns the stable spelling for a reference access direction.
@@ -114,7 +132,7 @@ static void append_address(std::string& output, const core::Address& address) {
 /// Appends all query-visible reference facts except its already-derived row ID.
 /// @param output Canonical identity material being assembled.
 /// @param reference Reference row whose complete typed meaning is hashed.
-static void append_reference_identity(std::string& output, const core::Reference& reference) {
+static void append_legacy_reference_identity(std::string& output, const core::Reference& reference) {
     append_address(output, reference.source);
     append_component(output, reference.target ? "1" : "0");
     if (reference.target)
@@ -137,6 +155,18 @@ static void append_reference_identity(std::string& output, const core::Reference
     append_component(output, reference.entry_point ? "1" : "0");
     append_component(output, access_name(reference.access));
     append_component(output, reference.provenance);
+}
+
+/// Appends version-2 location and source metadata after the compatibility-stable schema-1 identity prefix.
+/// @param output Canonical identity material being assembled.
+/// @param reference Reference row whose richer source and target facts contribute to identity.
+static void append_reference_identity(std::string& output, const core::Reference& reference) {
+    append_legacy_reference_identity(output, reference);
+    append_component(output, core::reference_origin_name(reference.origin));
+    append_component(output, core::reference_location_kind_name(reference.location_kind));
+    append_component(output, reference.offset ? std::to_string(*reference.offset) : std::string_view{});
+    append_component(output, reference.shift ? std::to_string(*reference.shift) : std::string_view{});
+    append_component(output, reference.location_name);
 }
 
 /// Reads one required event field without accepting absent or empty identities.
@@ -210,10 +240,25 @@ namespace recode::core::events {
 /// @return A versioned SHA-256 entity ID stable across reruns and replay.
 [[nodiscard]] EntityId analyzer_reference_row_id(std::string_view scope, std::string_view producer_id,
                                                          const core::Reference& reference) {
-    std::string identity{"analyzer-reference-row.v1"};
+    std::string identity{"analyzer-reference-row.v2"};
     analyzer_reference_event_detail::append_component(identity, scope);
     analyzer_reference_event_detail::append_component(identity, producer_id);
     analyzer_reference_event_detail::append_reference_identity(identity, reference);
+    return EntityId{"analyzer-reference.v2:" + core::sha256_digest_hex(identity)};
+}
+
+/// Reproduces the original analyzer-reference identity for schema-1 event replay only.
+/// @param scope Stable resource identity that owns the complete producer set.
+/// @param producer_id Stable analyzer namespace that owns the row.
+/// @param reference Schema-1 reference facts decoded from the historical event payload.
+/// @return The legacy version-1 digest required to validate existing durable event rows.
+[[nodiscard]] EntityId analyzer_reference_row_id_v1(std::string_view scope, std::string_view producer_id,
+                                                    const core::Reference& reference) {
+    using namespace analyzer_reference_event_detail;
+    std::string identity{"analyzer-reference-row.v1"};
+    append_component(identity, scope);
+    append_component(identity, producer_id);
+    append_legacy_reference_identity(identity, reference);
     return EntityId{"analyzer-reference.v1:" + core::sha256_digest_hex(identity)};
 }
 
@@ -268,7 +313,7 @@ namespace recode::core::events {
                                                  "A complete analyzer reference set contains a duplicate row ID"));
 
     std::map<std::string, std::string> fields{
-        {"payload_schema", "analyzer-reference-set.v1"},
+        {"payload_schema", "analyzer-reference-set.v2"},
         {"scope", scope},
         {"producer_id", producer_id},
         {"producer_version", producer_version},
@@ -291,6 +336,13 @@ namespace recode::core::events {
         put("operand_index_present", reference.operand_index ? "1" : "0");
         put("operand_index", reference.operand_index ? std::to_string(*reference.operand_index) : "");
         put("kind", std::string{kind_name(reference.kind)});
+        put("origin", std::string{core::reference_origin_name(reference.origin)});
+        put("location_kind", std::string{core::reference_location_kind_name(reference.location_kind)});
+        put("offset_present", reference.offset ? "1" : "0");
+        put("reference_offset", reference.offset ? std::to_string(*reference.offset) : "");
+        put("shift_present", reference.shift ? "1" : "0");
+        put("reference_shift", reference.shift ? std::to_string(*reference.shift) : "");
+        put("location_name", reference.location_name);
         put("primary", reference.primary ? "1" : "0");
         put("source_reference", reference.source_reference ? "1" : "0");
         put("flow_override_present", reference.flow_override ? "1" : "0");
@@ -328,7 +380,7 @@ namespace recode::core::events {
                       "analyzer_reference_set",
                       "analyzer-reference-set.v1:" + core::sha256_digest_hex(aggregate_material),
                       std::string{analyzer_reference_set_state_changed_event_type},
-                      1U,
+                      2U,
                       correlation,
                       std::nullopt,
                       "legacy_analysis",
@@ -345,9 +397,11 @@ namespace recode::core::events {
 decode_analyzer_reference_set(std::string_view event_type, std::uint32_t schema_version,
                               std::string_view payload) {
     using namespace analyzer_reference_event_detail;
-    if (event_type != analyzer_reference_set_state_changed_event_type || schema_version != 1U)
+    if (event_type != analyzer_reference_set_state_changed_event_type ||
+        (schema_version != 1U && schema_version != 2U))
         return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,
                                                  "Analyzer reference-set event schema is not supported"));
+    const bool has_typed_location_metadata = schema_version == 2U;
     if (payload.size() > maximum_analyzer_reference_set_payload_bytes)
         return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
                                                  "Analyzer reference-set payload exceeds its durable byte budget"));
@@ -358,11 +412,12 @@ decode_analyzer_reference_set(std::string_view event_type, std::uint32_t schema_
     auto version = required_text(fields, "producer_version");
     auto read_set = required_text(fields, "read_set_fingerprint");
     auto count = required_unsigned(fields, "reference_count");
-    if (!schema || !scope || !producer || !version || !read_set || !count || *schema != "analyzer-reference-set.v1" ||
+    const auto expected_schema = has_typed_location_metadata ? "analyzer-reference-set.v2" : "analyzer-reference-set.v1";
+    if (!schema || !scope || !producer || !version || !read_set || !count || *schema != expected_schema ||
         *count > maximum_analyzer_reference_set_rows)
         return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
                                                  "Analyzer reference-set header is invalid or over budget"));
-    constexpr std::size_t fields_per_reference = 25U;
+    const std::size_t fields_per_reference = has_typed_location_metadata ? 32U : 25U;
     if (fields.size() != 6U + static_cast<std::size_t>(*count) * fields_per_reference)
         return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
                                                  "Analyzer reference-set event has incomplete or unknown row fields"));
@@ -385,6 +440,22 @@ decode_analyzer_reference_set(std::string_view event_type, std::uint32_t schema_
         auto operand_present = boolean("operand_index_present");
         auto operand_index = fields.find(key("operand_index"));
         auto kind_text = text("kind");
+        core::Result<std::string> origin_text{std::string{"analysis"}};
+        core::Result<std::string> location_kind_text{std::string{"memory"}};
+        core::Result<bool> offset_present{false};
+        core::Result<bool> shift_present{false};
+        auto offset_value = fields.end();
+        auto shift_value = fields.end();
+        auto location_name = fields.end();
+        if (has_typed_location_metadata) {
+            origin_text = text("origin");
+            location_kind_text = text("location_kind");
+            offset_present = boolean("offset_present");
+            shift_present = boolean("shift_present");
+            offset_value = fields.find(key("reference_offset"));
+            shift_value = fields.find(key("reference_shift"));
+            location_name = fields.find(key("location_name"));
+        }
         auto primary = boolean("primary");
         auto source_reference = boolean("source_reference");
         auto flow_present = boolean("flow_override_present");
@@ -410,7 +481,9 @@ decode_analyzer_reference_set(std::string_view event_type, std::uint32_t schema_
                                                      "Analyzer reference-set row is incomplete"));
         const auto kind = parse_kind(*kind_text);
         const auto access = parse_access(*access_text);
-        if (!kind || !access || source_space->size() > 256U || target_space->second.size() > 256U ||
+        const auto origin = parse_origin(*origin_text);
+        const auto location = parse_location_kind(*location_kind_text);
+        if (!kind || !access || !origin || !location || source_space->size() > 256U || target_space->second.size() > 256U ||
             provenance->size() > 4096U)
             return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
                                                      "Analyzer reference-set row contains an unsupported value"));
@@ -442,6 +515,34 @@ decode_analyzer_reference_set(std::string_view event_type, std::uint32_t schema_
                                                      "Absent analyzer operand index carries a value"));
         }
         reference.kind = *kind;
+        reference.origin = *origin;
+        reference.location_kind = *location;
+        if (has_typed_location_metadata) {
+            if (!offset_present || !shift_present || offset_value == fields.end() || shift_value == fields.end() ||
+                location_name == fields.end() || location_name->second.size() > 256U)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "Analyzer reference location metadata is incomplete"));
+            if (*offset_present) {
+                auto parsed_offset = required_signed(fields, key("reference_offset"));
+                if (!parsed_offset)
+                    return std::unexpected(parsed_offset.error());
+                reference.offset = *parsed_offset;
+            } else if (!offset_value->second.empty()) {
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "Absent reference offset carries a value"));
+            }
+            if (*shift_present) {
+                auto parsed_shift = required_unsigned(fields, key("reference_shift"));
+                if (!parsed_shift || *parsed_shift > std::numeric_limits<std::uint32_t>::max())
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                             "Analyzer reference shift is invalid"));
+                reference.shift = static_cast<std::uint32_t>(*parsed_shift);
+            } else if (!shift_value->second.empty()) {
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "Absent reference shift carries a value"));
+            }
+            reference.location_name = std::move(location_name->second);
+        }
         reference.primary = *primary;
         reference.source_reference = *source_reference;
         if (*flow_present) {
@@ -484,10 +585,19 @@ decode_analyzer_reference_set(std::string_view event_type, std::uint32_t schema_
                                                      "Absent stack offset carries a value"));
         }
         reference.external = *external;
+        if (!has_typed_location_metadata) {
+            if (reference.stack_offset)
+                reference.location_kind = core::ReferenceLocationKind::stack;
+            else if (reference.external)
+                reference.location_kind = core::ReferenceLocationKind::external;
+        }
         reference.entry_point = *entry_point;
         reference.access = *access;
         reference.provenance = std::move(*provenance);
-        if (reference.id != analyzer_reference_row_id(result.scope, result.producer_id, reference) ||
+        const auto expected_id = has_typed_location_metadata
+                                     ? analyzer_reference_row_id(result.scope, result.producer_id, reference)
+                                     : analyzer_reference_row_id_v1(result.scope, result.producer_id, reference);
+        if (reference.id != expected_id ||
             reference.provenance != analyzer_reference_provenance(result.scope, result.producer_id) ||
             (!result.references.empty() && result.references.back().id.value() >= reference.id.value()))
             return std::unexpected(core::Error::make(

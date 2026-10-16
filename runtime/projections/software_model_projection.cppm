@@ -12,6 +12,7 @@ import recode.core.events.event;
 import recode.core.events.symbol;
 import recode.runtime.projections.software_model.query;
 import recode.runtime.projections.software_model.model_fingerprint;
+import recode.runtime.projections.reference_index;
 import recode.observability.telemetry;
 /// Binds the former runtime telemetry shorthand directly to the shared observability facade.
 namespace telemetry = recode::observability::telemetry;
@@ -421,8 +422,50 @@ public:
 
     /// Returns copies of references from one address.
     /// @param address Source address whose outgoing references are requested.
+    /// @return Owned rows in deterministic projection insertion order.
     [[nodiscard]] std::vector<core::Reference> references_from(core::Address address) const override {
         return model_query::SoftwareModelQuery::references_from(query_context(), address);
+    }
+
+    /// Returns references targeting one exact address through the reverse address index.
+    /// @param address Destination address whose incoming references are requested.
+    /// @return Owned rows in deterministic projection insertion order.
+    [[nodiscard]] std::vector<core::Reference> references_to(core::Address address) const override {
+        return model_query::SoftwareModelQuery::references_to(query_context(), address);
+    }
+
+    /// Counts outgoing references without copying rows for high-fan-out Listing queries.
+    /// @param address Source address whose outgoing reference count is requested.
+    /// @return Number of active source-indexed rows.
+    [[nodiscard]] std::size_t reference_count_from(core::Address address) const override {
+        return model_query::SoftwareModelQuery::reference_count_from(query_context(), address);
+    }
+
+    /// Counts incoming references without copying rows for high-fan-in Listing XREF queries.
+    /// @param address Destination address whose incoming reference count is requested.
+    /// @return Number of active target-indexed rows.
+    [[nodiscard]] std::size_t reference_count_to(core::Address address) const override {
+        return model_query::SoftwareModelQuery::reference_count_to(query_context(), address);
+    }
+
+    /// Returns a bounded page of source-indexed reference rows.
+    /// @param address Exact source address whose references are requested.
+    /// @param offset Zero-based insertion-order page offset.
+    /// @param limit Maximum number of references copied into the page.
+    /// @return Stable total row count and bounded source-indexed copies.
+    [[nodiscard]] core::ReferencePage references_from_page(core::Address address, std::size_t offset,
+                                                           std::size_t limit) const override {
+        return model_query::SoftwareModelQuery::references_from_page(query_context(), address, offset, limit);
+    }
+
+    /// Returns a bounded page of destination-indexed reference rows.
+    /// @param address Exact destination address whose references are requested.
+    /// @param offset Zero-based insertion-order page offset.
+    /// @param limit Maximum number of references copied into the page.
+    /// @return Stable total row count and bounded target-indexed copies.
+    [[nodiscard]] core::ReferencePage references_to_page(core::Address address, std::size_t offset,
+                                                         std::size_t limit) const override {
+        return model_query::SoftwareModelQuery::references_to_page(query_context(), address, offset, limit);
     }
 
     /// Returns all symbols in stable entity order.
@@ -475,49 +518,16 @@ private:
         return std::nullopt;
     }
 
-    /// Returns a version-stable text key for generated flow-reference identities.
-    /// @param kind Semantic reference category to encode into the derived row ID.
-    /// @return Fixed schema text independent of enum declaration order.
-    [[nodiscard]] static std::string_view reference_kind_key(core::ReferenceKind kind) noexcept {
-        switch (kind) {
-            case core::ReferenceKind::fallthrough:
-                return "fallthrough";
-            case core::ReferenceKind::conditional_jump:
-                return "conditional-jump";
-            case core::ReferenceKind::unconditional_jump:
-                return "unconditional-jump";
-            case core::ReferenceKind::conditional_call:
-                return "conditional-call";
-            case core::ReferenceKind::unconditional_call:
-                return "unconditional-call";
-            case core::ReferenceKind::computed_jump:
-                return "computed-jump";
-            case core::ReferenceKind::computed_call:
-                return "computed-call";
-            case core::ReferenceKind::data:
-                return "data";
-            case core::ReferenceKind::scalar:
-                return "scalar";
-            case core::ReferenceKind::stack:
-                return "stack";
-            case core::ReferenceKind::external:
-                return "external";
-        }
-        return "unknown";
-    }
-
     /// Replaces only listing-derived control-flow references for one instruction while preserving other producers.
     /// This deterministic materialization makes direct edges available to queries after replay without running an
     /// analyzer or inventing durable events; future data-reference producers can own separate reference identities.
-    /// @param references Mutable projection collection whose matching source rows are replaced in place.
+    /// @param references Bidirectionally indexed projection rows whose listing-derived subset is replaced.
     /// @param instruction Complete decoded listing row whose direct flow facts define the replacement.
-    static void replace_listing_flow_references(std::vector<core::Reference>& references,
+    static void replace_listing_flow_references(ReferenceIndex& references,
                                                 const core::Instruction& instruction) {
         const auto source = instruction.key.address;
         constexpr std::string_view generated_id_prefix{"listing-flow-reference.v1:"};
-        std::erase_if(references, [&](const core::Reference& reference) {
-            return reference.source == source && reference.id.value().starts_with(generated_id_prefix);
-        });
+        references.remove_source_id_prefix(source, generated_id_prefix);
 
         const auto append_component = [](std::string& destination, std::string_view value) {
             destination += std::to_string(value.size());
@@ -526,9 +536,11 @@ private:
         };
         const auto append_reference = [&](core::ReferenceKind kind, const core::Address& target, bool primary) {
             std::string identity{generated_id_prefix};
+            auto kind_key = std::string{core::reference_kind_name(kind)};
+            std::ranges::replace(kind_key, '_', '-');
             append_component(identity, source.space.name());
             append_component(identity, std::to_string(source.offset));
-            append_component(identity, reference_kind_key(kind));
+            append_component(identity, kind_key);
             append_component(identity, target.space.name());
             append_component(identity, std::to_string(target.offset));
 
@@ -537,20 +549,18 @@ private:
             reference.source = source;
             reference.target = target;
             reference.kind = kind;
+            reference.origin = core::ReferenceOrigin::default_origin;
             reference.primary = primary;
             reference.provenance = instruction.provenance;
-            references.push_back(std::move(reference));
+            references.add(std::move(reference));
         };
 
         if (const auto kind = direct_flow_reference_kind(instruction.flow.kind);
             kind && instruction.flow.target)
             append_reference(*kind, *instruction.flow.target, true);
 
-        // Fallthrough is a real decoded edge, but overflow must not wrap into another address-space location.
-        if (instruction.flow.has_fallthrough &&
-            instruction.length <= std::numeric_limits<std::uint64_t>::max() - source.offset)
-            append_reference(core::ReferenceKind::fallthrough,
-                             core::Address{source.space, source.offset + instruction.length}, false);
+        // Sequential flow is implicit in adjacent listing rows, so storing it would flood the reverse XREF index.
+        // Independently owned references keep their own IDs and are not removed by this listing-owned replacement.
     }
 
     /// Copies a bounded page from an identity-ordered map without materializing unrelated rows.
@@ -629,10 +639,9 @@ private:
                 replacement->scope, replacement->producer_id);
             // A complete set replaces only the exact resource and producer rows; listing flow and other producers
             // remain independent facts even when they share a source address.
-            std::erase_if(references_, [&](const core::Reference& reference) {
-                return reference.provenance == owned_provenance;
-            });
-            references_.insert(references_.end(), replacement->references.begin(), replacement->references.end());
+            references_.remove_provenance(owned_provenance);
+            for (const auto& reference : replacement->references)
+                references_.add(reference);
         } else if (event.event_type == "TypeRemoved") {
             auto id = require("id");
             if (!id)
@@ -1200,8 +1209,8 @@ private:
     std::map<core::EntityId, core::MemoryRegion> regions_;
     /// Current symbol snapshots indexed by their stable project entity identities.
     std::map<core::EntityId, core::Symbol> symbols_;
-    /// Current cross-reference edges projected from committed events.
-    std::vector<core::Reference> references_;
+    /// Current cross-reference rows and both address indexes projected from committed events.
+    ReferenceIndex references_;
     /// Current data-type descriptors indexed by stable type identity.
     std::map<std::string, core::DataTypeDescriptor> types_;
     /// Generated data-type file bindings indexed by file identity.

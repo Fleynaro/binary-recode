@@ -49,6 +49,7 @@ struct MethodMetadata final {
         MethodMetadata{"listing/resolvePosition"},
         MethodMetadata{"listing/settings/get"},
         MethodMetadata{"listing/settings/set", true},
+        MethodMetadata{"listing/xrefs"},
         MethodMetadata{"project/close", true},
         MethodMetadata{"project/create", true},
         MethodMetadata{"project/status"},

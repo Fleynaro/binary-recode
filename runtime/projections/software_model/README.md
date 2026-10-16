@@ -19,20 +19,30 @@ keeping the event-backed rows and synchronization owned by the parent
   4,096 rows, rows over 256 KiB, or collections over 16 MiB fail closed without
   first copying an entire collection.
 - The same provider and fingerprint module support normalized inclusive
-  instruction ranges and exact `references_from` source addresses. They use
+  instruction ranges and exact `references_from` source addresses. Reference
+  reads use the parent [`../reference_index.cppm`](../reference_index.cppm),
+  which indexes both source and target addresses and returns bounded pages in
+  replay insertion order. `IProjectQuery` exposes full and paged reads in both
+  directions so consumers can avoid copying high-fan-in destinations.
+  Fingerprints use the source index instead of scanning unrelated rows. They use
   stable 64-row pages, cap each logical read at 4,096 rows and 16 MiB, validate
   every returned row's scope and ordering/identity, and include the exact query
   key in the token. Instruction-range membership/content and unrelated-address
   isolation have end-to-end projection tests. Listing events now materialize
-  direct call/jump and fallthrough reference rows deterministically, so edits
-  change populated source fingerprints and replay reconstructs the same token.
+  direct call/jump reference rows deterministically while leaving ordinary
+  sequential flow implicit in instruction order. Edits change populated source
+  fingerprints and replay reconstructs the same token; independently owned
+  references at the same source remain intact.
   Complete promoted legacy profiles also commit one scoped replacement event
   for analyzer-discovered data/scalar/stack/external references. Its producer
   fingerprint binds the loaded PE/Sleigh inputs and effective complete profile;
   an empty complete output clears only that producer/resource scope, while
   selected partial profiles cannot retire prior rows. The query-visible access
-  direction participates in fingerprints. Native scheduler-owned reference
-  producers remain future work.
+  direction participates in fingerprints. Analyzer reference event schema v2
+  also retains source class, target location subtype, offset, shift, and register
+  or external location name; schema v1 rows continue to replay with inferred
+  legacy defaults. Native scheduler-owned reference producers remain future
+  work.
 - Parent projection package: [`../README.md`](../README.md).
 - Parent runtime build and C++ module file set:
   [`../../CMakeLists.txt`](../../CMakeLists.txt).
@@ -48,8 +58,8 @@ keeping the event-backed rows and synchronization owned by the parent
 
 ## Ownership and dependencies
 
-`QueryContext` borrows a shared mutex, the current revision, and const
-references to reducer-owned maps. The caller must keep the projection alive for
+`QueryContext` borrows a shared mutex, the current revision, reducer-owned maps,
+and the current `ReferenceIndex`. The caller must keep the projection alive for
 the full query call. `SoftwareModelProjection` continues to own event ordering,
 batch rollback, replay, and every mutation; the query module only returns
 immutable copies. The parent projection's `pinned_snapshot()` copies all

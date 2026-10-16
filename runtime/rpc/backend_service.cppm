@@ -262,6 +262,8 @@ public:
             return listing_rpc_service().listing_info(params);
         if (method == "listing/range")
             return listing_range(params);
+        if (method == "listing/xrefs")
+            return listing_rpc_service().listing_xrefs(params);
         if (method == "listing/resolvePosition")
             return listing_rpc_service().listing_resolve_position(params);
         if (method == "listing/edges")
@@ -1167,9 +1169,10 @@ private:
         });
     }
 
-    /// Refreshes indexed views from the canonical projection and optionally preserves unaffected source artifacts.
+    /// Refreshes indexed views and pins one canonical query revision for Listing references and row snapshots.
     /// @param preserve_source_artifacts Keeps cached generated source for unaffected functions after a scoped mutation.
     void refresh_model(bool preserve_source_artifacts = false) {
+        query_state_.project_query.reset();
         query_state_.instructions.clear();
         query_state_.function_index_by_entry.clear();
         query_state_.instruction_index_by_address.clear();
@@ -1185,6 +1188,7 @@ private:
         const auto query = project_state_.facade->query();
         if (!query)
             return;
+        query_state_.project_query = query;
         query_state_.functions = query->functions();
         for (auto& function : query_state_.functions) {
             if (const auto rename = source_state_.function_renames.find(function.key.entity.value());
@@ -1944,7 +1948,8 @@ private:
                                                   bool enabled) { synchronize_listing_address(address, enabled); }}};
     }
 
-    /// Builds listing endpoints from canonical snapshots, process-local state, and bounded callbacks.
+    /// Builds listing endpoints from pinned canonical snapshots, process-local state, and bounded query callbacks.
+    /// @return Request-local Listing service whose callbacks stay on the currently pinned project revision.
     [[nodiscard]] ListingRpcService listing_rpc_service() {
         return ListingRpcService{ListingRpcContext{
             query_state_.functions, query_state_.instructions, query_state_.symbols, query_state_.listing_rows,
@@ -1958,6 +1963,16 @@ private:
             [this](const core::FunctionSnapshot& function) { return listing_function(function); },
             [this](const core::Instruction& instruction, const core::FunctionSnapshot* owner) {
                 return instruction_value(instruction, owner);
+            },
+            [this](core::Address address, std::size_t offset, std::size_t limit) {
+                return query_state_.project_query
+                           ? query_state_.project_query->references_from_page(address, offset, limit)
+                           : core::ReferencePage{offset, 0U, {}};
+            },
+            [this](core::Address address, std::size_t offset, std::size_t limit) {
+                return query_state_.project_query
+                           ? query_state_.project_query->references_to_page(address, offset, limit)
+                           : core::ReferencePage{offset, 0U, {}};
             },
             [this](std::string_view address, bool enabled, std::optional<std::string_view> session, bool one_shot) {
                 synchronize_listing_address(address, enabled, session, one_shot);

@@ -4,6 +4,7 @@ export module recode.runtime.projections.software_model.query;
 
 import recode.core;
 import recode.core.contracts.project_query;
+import recode.runtime.projections.reference_index;
 import std;
 
 export namespace recode::runtime::projections::software_model::query {
@@ -27,8 +28,8 @@ struct QueryContext final {
     const std::map<core::EntityId, core::MemoryRegion>& regions;
     /// Symbols indexed by stable entity identity.
     const std::map<core::EntityId, core::Symbol>& symbols;
-    /// References in durable insertion order.
-    const std::vector<core::Reference>& references;
+    /// Current reference collection and its bidirectional address indexes.
+    const ReferenceIndex& references;
     /// Data types indexed by stable type identity.
     const std::map<std::string, core::DataTypeDescriptor>& types;
     /// Data-type file bindings indexed by stable binding identity.
@@ -133,17 +134,68 @@ public:
         return {};
     }
 
-    /// Returns copies of references originating at one address in durable insertion order.
+    /// Returns copies of references originating at one address in deterministic insertion order.
     /// @param context Read-only project query context for the requested software-model lookup.
     /// @param address Source address whose outgoing references are requested.
+    /// @return Owned source-indexed rows in projection insertion order.
     [[nodiscard]] static std::vector<core::Reference> references_from(const QueryContext& context,
                                                                       core::Address address) {
         const std::shared_lock lock(context.mutex);
-        std::vector<core::Reference> result;
-        for (const auto& reference : context.references)
-            if (reference.source == address)
-                result.push_back(reference);
-        return result;
+        return context.references.references_from(address);
+    }
+
+    /// Returns copies of references targeting one address in deterministic insertion order.
+    /// @param context Read-only project query context for the requested software-model lookup.
+    /// @param address Destination address whose incoming references are requested.
+    /// @return Owned target-indexed rows in projection insertion order.
+    [[nodiscard]] static std::vector<core::Reference> references_to(const QueryContext& context,
+                                                                     core::Address address) {
+        const std::shared_lock lock(context.mutex);
+        return context.references.references_to(address);
+    }
+
+    /// Returns the number of outgoing references without copying their payloads.
+    /// @param context Read-only project query context for the requested software-model lookup.
+    /// @param address Source address whose outgoing reference count is requested.
+    /// @return Number of rows indexed for the source address.
+    [[nodiscard]] static std::size_t reference_count_from(const QueryContext& context, core::Address address) {
+        const std::shared_lock lock(context.mutex);
+        return context.references.reference_count_from(address);
+    }
+
+    /// Returns the number of incoming references without copying their payloads.
+    /// @param context Read-only project query context for the requested software-model lookup.
+    /// @param address Destination address whose incoming reference count is requested.
+    /// @return Number of rows indexed for the target address.
+    [[nodiscard]] static std::size_t reference_count_to(const QueryContext& context, core::Address address) {
+        const std::shared_lock lock(context.mutex);
+        return context.references.reference_count_to(address);
+    }
+
+    /// Returns one bounded page of outgoing references from the source index.
+    /// @param context Read-only project query context for the requested software-model lookup.
+    /// @param address Source address whose outgoing references are requested.
+    /// @param offset Zero-based insertion-order page offset.
+    /// @param limit Maximum number of rows copied into the page.
+    /// @return Stable total row count and a bounded page of source-indexed copies.
+    [[nodiscard]] static core::ReferencePage references_from_page(const QueryContext& context,
+                                                                  core::Address address, std::size_t offset,
+                                                                  std::size_t limit) {
+        const std::shared_lock lock(context.mutex);
+        return context.references.page_from(address, offset, limit);
+    }
+
+    /// Returns one bounded page of incoming references from the target index.
+    /// @param context Read-only project query context for the requested software-model lookup.
+    /// @param address Destination address whose incoming references are requested.
+    /// @param offset Zero-based insertion-order page offset.
+    /// @param limit Maximum number of rows copied into the page.
+    /// @return Stable total row count and a bounded page of target-indexed copies.
+    [[nodiscard]] static core::ReferencePage references_to_page(const QueryContext& context,
+                                                                 core::Address address, std::size_t offset,
+                                                                 std::size_t limit) {
+        const std::shared_lock lock(context.mutex);
+        return context.references.page_to(address, offset, limit);
     }
 
     /// Returns a bounded page in the same order as the corresponding public range/source query.
@@ -202,26 +254,21 @@ public:
             return page;
         }
         if (partition.kind == Kind::references_from) {
-            // Preserve the public query's durable insertion order because analyzers may consume that ordering.
-            std::size_t total{};
-            for (const auto& reference : context.references)
-                if (reference.source == partition.address && ++total > maximum_project_model_partition_rows)
-                    return std::unexpected(
-                        core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                          "Reference-source currentness exceeds its 4,096-row limit"));
+            const auto indexed = context.references.page_from(partition.address, 0U,
+                                                              maximum_project_model_partition_rows + 1U);
+            const auto total = indexed.total_count;
+            if (total > maximum_project_model_partition_rows)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "Reference-source currentness exceeds its 4,096-row limit"));
             if (offset > total)
                 return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                          "Reference-source page offset exceeds its stable total"));
             Page page{Kind::references_from, offset, total, std::vector<core::Reference>{}};
             auto& rows = std::get<std::vector<core::Reference>>(page.rows);
             rows.reserve(std::min(limit, total - offset));
-            std::size_t position{};
-            for (const auto& reference : context.references)
-                if (reference.source == partition.address) {
-                    if (position >= offset && rows.size() < limit)
-                        rows.push_back(reference);
-                    ++position;
-                }
+            auto indexed_page = context.references.page_from(partition.address, offset, limit);
+            rows = std::move(indexed_page.references);
             return page;
         }
         return std::unexpected(core::Error::make(core::DiagnosticCode::unsupported,

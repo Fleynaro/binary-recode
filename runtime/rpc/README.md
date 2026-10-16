@@ -13,7 +13,7 @@ This package is the process boundary between the C++ runtime and the VS Code ext
 - [`source/`](service/source/README.md) contains source rendering, artifact caching, source-map conversion, and source-tree support.
 - [`API.md`](API.md) documents the native wire contract; shared DTO definitions live in [`../../../re-vscode/contracts/src/index.ts`](../../../re-vscode/contracts/src/index.ts).
 
-`BackendService` borrows project state from the runtime facade and composes request-scoped service collaborators. The event-history APIs use bounded keyset pages and preserve opaque payload bytes for explicit event inspection. Function and decompiler reads operate on direct project snapshots.
+`BackendService` borrows project state from the runtime facade and composes request-scoped service collaborators. The event-history APIs use bounded keyset pages and preserve opaque payload bytes for explicit event inspection. Function and decompiler reads operate on direct project snapshots. Listing XREFs and visible call/jump arrows query the same revision-pinned project reference indexes; each range row includes at most eight preview XREFs, `listing/xrefs` pages the full incoming set in batches of at most 64, and edge reads are capped per viewport request. Ordinary sequential fallthrough stays implicit and does not create projected reference rows.
 
 ## Transport and lifecycle
 

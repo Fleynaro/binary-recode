@@ -1633,6 +1633,11 @@ public:
             reference.source = core::Address{core::AddressSpaceId{"ram"}, legacy_reference.source};
             reference.target = core::Address{core::AddressSpaceId{"ram"}, legacy_reference.target};
             reference.kind = convert_reference_kind(legacy_reference.kind);
+            reference.origin = core::ReferenceOrigin::analysis;
+            if (legacy_reference.kind == legacy::ReferenceKind::stack || legacy_reference.stack_offset)
+                reference.location_kind = core::ReferenceLocationKind::stack;
+            else if (legacy_reference.kind == legacy::ReferenceKind::external)
+                reference.location_kind = core::ReferenceLocationKind::external;
             if (legacy_reference.operand_index) {
                 if (*legacy_reference.operand_index > std::numeric_limits<std::uint32_t>::max())
                     return std::unexpected(core::Error::make(

@@ -574,7 +574,39 @@ public:
 
     /// Returns references originating at an address.
     /// @param address Source address whose outgoing references are requested.
+    /// @return Owned rows in deterministic projection insertion order.
     [[nodiscard]] virtual std::vector<Reference> references_from(Address address) const = 0;
+
+    /// Returns references targeting an address.
+    /// @param address Exact target address whose incoming references are requested.
+    /// @return Owned rows in deterministic projection insertion order.
+    [[nodiscard]] virtual std::vector<Reference> references_to(Address address) const = 0;
+
+    /// Returns the number of outgoing references without copying their rows.
+    /// @param address Exact source address whose outgoing reference count is requested.
+    /// @return Number of indexed rows at the source address.
+    [[nodiscard]] virtual std::size_t reference_count_from(Address address) const = 0;
+
+    /// Returns the number of incoming references without copying their rows.
+    /// @param address Exact destination address whose incoming reference count is requested.
+    /// @return Number of indexed rows at the destination address.
+    [[nodiscard]] virtual std::size_t reference_count_to(Address address) const = 0;
+
+    /// Returns one bounded page from the outgoing reference index.
+    /// @param address Exact source address whose outgoing references are requested.
+    /// @param offset Zero-based row offset in deterministic projection insertion order.
+    /// @param limit Maximum number of references copied into the page.
+    /// @return Total row count and the requested bounded source-indexed copies.
+    [[nodiscard]] virtual ReferencePage references_from_page(Address address, std::size_t offset,
+                                                              std::size_t limit) const = 0;
+
+    /// Returns one bounded page from the incoming reference index.
+    /// @param address Exact destination address whose incoming references are requested.
+    /// @param offset Zero-based row offset in deterministic projection insertion order.
+    /// @param limit Maximum number of references copied into the page.
+    /// @return Total row count and the requested bounded target-indexed copies.
+    [[nodiscard]] virtual ReferencePage references_to_page(Address address, std::size_t offset,
+                                                            std::size_t limit) const = 0;
 
     /// Returns current symbols.
     [[nodiscard]] virtual std::vector<Symbol> symbols() const = 0;

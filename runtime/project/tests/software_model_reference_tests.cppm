@@ -19,8 +19,8 @@ namespace {
 /// @param address Source address owning the instruction and its outgoing edges.
 /// @param kind Decoded transfer kind used to derive the primary flow reference.
 /// @param target Optional concrete branch or call destination; indirect transfers intentionally have none.
-/// @param has_fallthrough Whether the decoded instruction also has a sequential successor.
-/// @param length Encoded instruction size used to calculate the fallthrough address.
+/// @param has_fallthrough Whether the decoded instruction also has an implicit sequential successor.
+/// @param length Encoded instruction size retained as part of the durable listing fact.
 /// @return Complete minimal listing value accepted by the durable listing event codec.
 [[nodiscard]] core::Instruction make_listing(core::Address address, core::FlowKind kind,
                                               std::optional<core::Address> target, bool has_fallthrough,
@@ -86,7 +86,7 @@ namespace {
     return reference;
 }
 
-/// Verifies direct branch/call and fallthrough rows update and replay with their committed listing facts.
+/// Verifies only direct branch/call facts are materialized by listing replay, with no inferred sequential fallthrough.
 TEST(SoftwareModelReferenceProjection, ListingFlowReferencesUpdateAndReplayDeterministically) {
     const auto project = core::ProjectId{"listing-flow-reference-project"};
     const auto ram = core::AddressSpaceId{"ram"};
@@ -111,13 +111,25 @@ TEST(SoftwareModelReferenceProjection, ListingFlowReferencesUpdateAndReplayDeter
     recode::runtime::projections::SoftwareModelProjection projection{project};
     ASSERT_TRUE(projection.apply(history[0]));
     auto branch_references = projection.references_from(branch_source);
-    ASSERT_EQ(branch_references.size(), 2U);
+    ASSERT_EQ(branch_references.size(), 1U);
     EXPECT_EQ(branch_references[0].kind, core::ReferenceKind::conditional_jump);
     EXPECT_EQ(branch_references[0].target, (core::Address{ram, 0x1010U}));
     EXPECT_TRUE(branch_references[0].primary);
-    EXPECT_EQ(branch_references[1].kind, core::ReferenceKind::fallthrough);
-    EXPECT_EQ(branch_references[1].target, (core::Address{ram, 0x1002U}));
-    EXPECT_FALSE(branch_references[1].primary);
+    // The reverse lookup and bounded pages expose the same non-redundant committed rows as the outgoing query.
+    const auto branch_target = core::Address{ram, 0x1010U};
+    EXPECT_EQ(projection.reference_count_from(branch_source), 1U);
+    EXPECT_EQ(projection.reference_count_to(branch_target), 1U);
+    const auto incoming_branch_references = projection.references_to(branch_target);
+    ASSERT_EQ(incoming_branch_references.size(), 1U);
+    EXPECT_EQ(incoming_branch_references.front().source, branch_source);
+    const auto outgoing_page = projection.references_from_page(branch_source, 0U, 1U);
+    ASSERT_EQ(outgoing_page.total_count, 1U);
+    ASSERT_EQ(outgoing_page.references.size(), 1U);
+    EXPECT_EQ(outgoing_page.references.front().kind, core::ReferenceKind::conditional_jump);
+    const auto incoming_page = projection.references_to_page(branch_target, 0U, 1U);
+    ASSERT_EQ(incoming_page.total_count, 1U);
+    ASSERT_EQ(incoming_page.references.size(), 1U);
+    EXPECT_EQ(incoming_page.references.front().id, branch_references.front().id);
     const core::contracts::ProjectModelPartition branch_partition{
         core::contracts::ProjectModelPartitionKind::references_from, branch_source, {}};
     const auto initial_reference_fingerprint = projection.project_model_partition_fingerprint(branch_partition);
@@ -125,24 +137,23 @@ TEST(SoftwareModelReferenceProjection, ListingFlowReferencesUpdateAndReplayDeter
 
     ASSERT_TRUE(projection.apply(history[1]));
     const auto call_references = projection.references_from(call_source);
-    ASSERT_EQ(call_references.size(), 2U);
+    ASSERT_EQ(call_references.size(), 1U);
     EXPECT_EQ(call_references[0].kind, core::ReferenceKind::unconditional_call);
     EXPECT_EQ(call_references[0].target, (core::Address{ram, 0x3000U}));
-    EXPECT_EQ(call_references[1].kind, core::ReferenceKind::fallthrough);
-    EXPECT_EQ(call_references[1].target, (core::Address{ram, 0x2005U}));
 
     ASSERT_TRUE(projection.apply(history[2]));
     branch_references = projection.references_from(branch_source);
     ASSERT_EQ(branch_references.size(), 1U);
     EXPECT_EQ(branch_references.front().kind, core::ReferenceKind::unconditional_jump);
     EXPECT_EQ(branch_references.front().target, (core::Address{ram, 0x1020U}));
+    EXPECT_EQ(projection.reference_count_to(branch_target), 0U);
+    EXPECT_EQ(projection.references_to(core::Address{ram, 0x1020U}).front().source, branch_source);
     const auto updated_reference_fingerprint = projection.project_model_partition_fingerprint(branch_partition);
     ASSERT_TRUE(updated_reference_fingerprint);
     EXPECT_NE(*initial_reference_fingerprint, *updated_reference_fingerprint);
     const auto retained_call_references = projection.references_from(call_source);
     ASSERT_EQ(retained_call_references.size(), call_references.size());
     EXPECT_EQ(retained_call_references[0].id, call_references[0].id);
-    EXPECT_EQ(retained_call_references[1].id, call_references[1].id);
 
     ASSERT_TRUE(projection.apply(history[2]));
     EXPECT_EQ(projection.references_from(branch_source).size(), 1U);
@@ -152,10 +163,74 @@ TEST(SoftwareModelReferenceProjection, ListingFlowReferencesUpdateAndReplayDeter
     EXPECT_EQ(replayed_branch_references.front().id, branch_references.front().id);
     EXPECT_EQ(replayed_branch_references.front().kind, branch_references.front().kind);
     EXPECT_EQ(replayed_branch_references.front().target, branch_references.front().target);
+    EXPECT_EQ(projection.references_to(branch_references.front().target.value()).front().id,
+              replayed_branch_references.front().id);
     const auto replayed_reference_fingerprint = projection.project_model_partition_fingerprint(branch_partition);
     ASSERT_TRUE(replayed_reference_fingerprint);
     EXPECT_EQ(*updated_reference_fingerprint, *replayed_reference_fingerprint);
-    EXPECT_EQ(projection.references_from(call_source).size(), 2U);
+    EXPECT_EQ(projection.references_from(call_source).size(), 1U);
+}
+
+/// Verifies schema-1 reference sets remain decodable with their original row identities and inferred metadata defaults.
+TEST(SoftwareModelReferenceEvents, SchemaOneRowsRetainLegacyIdentityAndDefaultLocationMetadata) {
+    constexpr std::string_view scope{"legacy-resource"};
+    constexpr std::string_view producer{"legacy-reference-producer"};
+    core::Reference reference;
+    reference.source = core::Address{core::AddressSpaceId{"ram"}, 0x5000U};
+    reference.target = core::Address{core::AddressSpaceId{"ram"}, 0x6000U};
+    reference.kind = core::ReferenceKind::read;
+    reference.access = core::ReferenceAccess::read;
+    reference.provenance = core::events::analyzer_reference_provenance(scope, producer);
+    reference.id = core::events::analyzer_reference_row_id_v1(scope, producer, reference);
+
+    std::map<std::string, std::string> fields{
+        {"payload_schema", "analyzer-reference-set.v1"},
+        {"scope", std::string{scope}},
+        {"producer_id", std::string{producer}},
+        {"producer_version", "profile.v1"},
+        {"read_set_fingerprint", "readset.v1"},
+        {"reference_count", "1"},
+    };
+    // Prefix every row fact with its stable event index so the schema-1 decoder sees the original wire layout.
+    const auto put = [&](std::string_view name, std::string value) {
+        fields.emplace("reference.0." + std::string{name}, std::move(value));
+    };
+    put("id", reference.id.value());
+    put("source_space", "ram");
+    put("source_address", "20480");
+    put("target_present", "1");
+    put("target_space", "ram");
+    put("target_address", "24576");
+    put("target_entity", "");
+    put("operand_index_present", "0");
+    put("operand_index", "");
+    put("kind", "read");
+    put("primary", "0");
+    put("source_reference", "0");
+    put("flow_override_present", "0");
+    put("flow_override_space", "");
+    put("flow_override_address", "");
+    put("flow_override_kind", "");
+    put("flow_override_target_present", "0");
+    put("flow_override_target_space", "");
+    put("flow_override_target_address", "");
+    put("stack_offset_present", "0");
+    put("stack_offset", "");
+    put("external", "0");
+    put("entry_point", "0");
+    put("access", "read");
+    put("provenance", reference.provenance);
+
+    const auto decoded = core::events::decode_analyzer_reference_set(
+        core::events::analyzer_reference_set_state_changed_event_type, 1U, core::events::encode_fields(fields));
+    ASSERT_TRUE(decoded) << (decoded ? "" : decoded.error().message);
+    ASSERT_EQ(decoded->references.size(), 1U);
+    EXPECT_EQ(decoded->references.front().id, reference.id);
+    EXPECT_EQ(decoded->references.front().kind, core::ReferenceKind::read);
+    EXPECT_EQ(decoded->references.front().origin, core::ReferenceOrigin::analysis);
+    EXPECT_EQ(decoded->references.front().location_kind, core::ReferenceLocationKind::memory);
+    EXPECT_FALSE(decoded->references.front().offset.has_value());
+    EXPECT_FALSE(decoded->references.front().shift.has_value());
 }
 
 /// Verifies a function's durable identity remains queryable while its hot/cold ranges survive projection replay.
@@ -241,7 +316,7 @@ TEST(SoftwareModelReferenceProjection, AnalyzerReferenceSetsReplaceReplayAndFing
                                                         core::Address{ram, 0x20U}, core::ReferenceKind::scalar,
                                                         core::ReferenceAccess::unspecified, 1U);
     const auto independent_resource = make_analyzer_reference(
-        "resource-b", producer, source, core::Address{ram, 0x5000U}, core::ReferenceKind::data,
+        "resource-b", producer, source, core::Address{ram, 0x5000U}, core::ReferenceKind::data_indirect,
         core::ReferenceAccess::write, 2U);
     const auto replacement_data = make_analyzer_reference("resource-a", producer, source,
                                                           core::Address{ram, 0x4010U}, core::ReferenceKind::data,
@@ -275,10 +350,18 @@ TEST(SoftwareModelReferenceProjection, AnalyzerReferenceSetsReplaceReplayAndFing
     const auto original_rows = projection.references_from(source);
     ASSERT_EQ(original_rows.size(), 4U);
     EXPECT_EQ(original_rows[0].kind, core::ReferenceKind::unconditional_jump);
-    EXPECT_EQ(original_rows[1].kind, core::ReferenceKind::data);
-    EXPECT_EQ(original_rows[1].access, core::ReferenceAccess::read);
-    EXPECT_EQ(original_rows[2].kind, core::ReferenceKind::scalar);
-    EXPECT_EQ(original_rows[3].provenance, independent_resource.provenance);
+    const auto initial_data_row = std::ranges::find(original_rows, initial_data.id, &core::Reference::id);
+    ASSERT_NE(initial_data_row, original_rows.end());
+    EXPECT_EQ(initial_data_row->kind, core::ReferenceKind::data);
+    EXPECT_EQ(initial_data_row->access, core::ReferenceAccess::read);
+    const auto initial_scalar_row = std::ranges::find(original_rows, initial_scalar.id, &core::Reference::id);
+    ASSERT_NE(initial_scalar_row, original_rows.end());
+    EXPECT_EQ(initial_scalar_row->kind, core::ReferenceKind::scalar);
+    const auto independent_resource_row =
+        std::ranges::find(original_rows, independent_resource.id, &core::Reference::id);
+    ASSERT_NE(independent_resource_row, original_rows.end());
+    EXPECT_EQ(independent_resource_row->kind, core::ReferenceKind::data_indirect);
+    EXPECT_EQ(independent_resource_row->provenance, independent_resource.provenance);
 
     const std::vector<core::Reference> replacement_set{replacement_data};
     const auto replacement_draft = core::events::analyzer_reference_set_state_changed(

@@ -56,6 +56,10 @@ struct ListingRpcContext final {
     std::function<JsonValue(const core::FunctionSnapshot&)> listing_function;
     /// Callback that builds the listing JSON value for an instruction.
     std::function<JsonValue(const core::Instruction&, const core::FunctionSnapshot*)> instruction_value;
+    /// Callback that copies a bounded page from the project's source-to-target reference index.
+    std::function<core::ReferencePage(core::Address, std::size_t, std::size_t)> reference_page_from;
+    /// Callback that copies a bounded page from the project's target-to-source reference index.
+    std::function<core::ReferencePage(core::Address, std::size_t, std::size_t)> reference_page_to;
     /// Callback that synchronizes a static address with the debugger listing.
     std::function<void(std::string_view, bool, std::optional<std::string_view>, bool)> synchronize_listing_address;
 
@@ -78,6 +82,8 @@ struct ListingRpcContext final {
     /// @param address_formatter Callback that formats an address for the RPC response.
     /// @param function_formatter Callback that converts a function snapshot to its RPC DTO.
     /// @param instruction_formatter Callback that converts an instruction to its RPC DTO.
+    /// @param source_reference_page Callback that reads a bounded source-indexed reference page.
+    /// @param target_reference_page Callback that reads a bounded destination-indexed reference page.
     /// @param breakpoint_synchronizer Callback that keeps backend breakpoints synchronized with the listing.
     ListingRpcContext(
         const std::vector<core::FunctionSnapshot>& active_functions,
@@ -92,6 +98,8 @@ struct ListingRpcContext final {
         std::function<std::string(const core::Address&)> address_formatter,
         std::function<JsonValue(const core::FunctionSnapshot&)> function_formatter,
         std::function<JsonValue(const core::Instruction&, const core::FunctionSnapshot*)> instruction_formatter,
+        std::function<core::ReferencePage(core::Address, std::size_t, std::size_t)> source_reference_page,
+        std::function<core::ReferencePage(core::Address, std::size_t, std::size_t)> target_reference_page,
         std::function<void(std::string_view, bool, std::optional<std::string_view>, bool)> breakpoint_synchronizer)
         : functions(active_functions), instructions(active_instructions), symbols(active_symbols),
           listing_rows(active_rows), instruction_positions(active_instruction_positions),
@@ -101,6 +109,7 @@ struct ListingRpcContext final {
           service_timestamp(active_service_timestamp), validate_image(std::move(image_validator)),
           parse_address(std::move(address_parser)), address_string(std::move(address_formatter)),
           listing_function(std::move(function_formatter)), instruction_value(std::move(instruction_formatter)),
+          reference_page_from(std::move(source_reference_page)), reference_page_to(std::move(target_reference_page)),
           synchronize_listing_address(std::move(breakpoint_synchronizer)) {}
 };
 
@@ -191,14 +200,129 @@ public:
         return std::nullopt;
     }
 
+    /// Returns the stable backend entry identity for one indexed Listing row.
+    /// @param row Listing row whose indexes refer to the current canonical snapshots.
+    /// @return Function-header, data-symbol, or instruction identity suitable for XREF navigation.
+    [[nodiscard]] std::string listing_entry_id(const ListingRow& row) const {
+        if (row.function_header)
+            return "header." + context_.functions[row.function_index].key.entity.value();
+        if (row.data_row)
+            return "data." + context_.symbols[row.symbol_index].id.value();
+        return "entry." + context_.address_string(context_.instructions[row.instruction_index].key.address);
+    }
+
+    /// Resolves the stable source identity used by an incoming XREF, retaining address navigation for off-listing rows.
+    /// @param source Exact reference source address.
+    /// @return Existing Listing identity or the deterministic instruction-style identity for an external row.
+    [[nodiscard]] std::string reference_source_id(const core::Address& source) const {
+        if (const auto position = listing_position(source))
+            return listing_entry_id(context_.listing_rows[*position]);
+        return "entry." + context_.address_string(source);
+    }
+
+    /// Maps rich reference semantics into the stable coarse XREF display category.
+    /// @param reference Typed project reference whose relationship is displayed.
+    /// @return Category used for restrained badge color and compatibility with existing listing clients.
+    [[nodiscard]] static std::string_view xref_category(const core::Reference& reference) noexcept {
+        if (core::is_call_reference(reference.kind))
+            return "call";
+        if (core::is_jump_reference(reference.kind))
+            return "branch";
+        if (reference.access == core::ReferenceAccess::read || reference.kind == core::ReferenceKind::read ||
+            reference.kind == core::ReferenceKind::read_indirect)
+            return "read";
+        if (reference.access == core::ReferenceAccess::write || reference.kind == core::ReferenceKind::write ||
+            reference.kind == core::ReferenceKind::write_indirect)
+            return "write";
+        switch (core::effective_reference_kind(reference)) {
+            case core::ReferenceKind::stack: return "stack";
+            case core::ReferenceKind::scalar: return "scalar";
+            case core::ReferenceKind::read: return "read";
+            case core::ReferenceKind::write: return "write";
+            case core::ReferenceKind::external:
+            case core::ReferenceKind::external_reference: return "external";
+            case core::ReferenceKind::parameter: return "parameter";
+            case core::ReferenceKind::indirection: return "indirection";
+            case core::ReferenceKind::read_write:
+            case core::ReferenceKind::read_write_indirect:
+                return "read_write";
+            default:
+                return "data";
+        }
+    }
+
+    /// Creates a short human-readable label from the semantic kind and source address.
+    /// @param reference Typed project relation shown as a destination-side XREF.
+    /// @return Compact relationship label that remains understandable in a narrow Listing column.
+    [[nodiscard]] std::string xref_label(const core::Reference& reference) const {
+        std::string label{core::reference_kind_name(core::effective_reference_kind(reference))};
+        std::ranges::replace(label, '_', ' ');
+        label += " from ";
+        label += context_.address_string(reference.source);
+        return label;
+    }
+
+    /// Converts one canonical reference into the complete typed Listing XREF DTO.
+    /// @param reference Indexed reference copied from the destination-address page.
+    /// @param target_id Stable identity of the Listing row containing the destination address.
+    /// @return JSON object retaining source identity, exact addresses, semantics, and operand metadata.
+    /// @throws RpcError If an indexed target-address row violates the required destination invariant.
+    [[nodiscard]] JsonValue xref_value(const core::Reference& reference, std::string_view target_id) const {
+        if (!reference.target)
+            throw RpcError{-32001, "Address XREF page contains a reference without a destination"};
+        auto fields = object({{"id", "xref." + reference.id.value()},
+                              {"sourceId", reference_source_id(reference.source)},
+                              {"sourceAddress", context_.address_string(reference.source)},
+                              {"targetId", std::string{target_id}},
+                              {"targetAddress", context_.address_string(*reference.target)},
+                              {"kind", std::string{xref_category(reference)}},
+                              {"referenceKind", std::string{core::reference_kind_name(core::effective_reference_kind(reference))}},
+                              {"sourceType", std::string{core::reference_origin_name(reference.origin)}},
+                              {"locationKind", std::string{core::reference_location_kind_name(reference.location_kind)}},
+                              {"access", std::string{core::reference_access_name(reference.access)}},
+                              {"primary", reference.primary},
+                              {"label", xref_label(reference)}}).object();
+        if (reference.operand_index)
+            fields.emplace("operandIndex", static_cast<std::int64_t>(*reference.operand_index));
+        if (reference.offset)
+            fields.emplace("offset", std::to_string(*reference.offset));
+        if (reference.shift)
+            fields.emplace("shift", static_cast<std::int64_t>(*reference.shift));
+        if (!reference.location_name.empty())
+            fields.emplace("locationName", reference.location_name);
+        return JsonValue{std::move(fields)};
+    }
+
+    /// Builds a bounded incoming XREF list from the canonical destination index.
+    /// @param target Exact address rendered by the current Listing row.
+    /// @param target_id Stable identity of the destination Listing entry.
+    /// @return At most eight typed XREF DTOs and the total matching reference count.
+    /// @throws RpcError If an indexed target-address row violates the required destination invariant.
+    [[nodiscard]] std::pair<JsonValue::Array, std::size_t> incoming_xrefs(const core::Address& target,
+                                                                          std::string_view target_id) const {
+        constexpr std::size_t visible_reference_limit{8U};
+        const auto page = context_.reference_page_to(target, 0U, visible_reference_limit);
+        JsonValue::Array xrefs;
+        xrefs.reserve(page.references.size());
+        for (const auto& reference : page.references)
+            xrefs.push_back(xref_value(reference, target_id));
+        return {std::move(xrefs), page.total_count};
+    }
+
     /// Converts one indexed listing row into the complete frontend entry DTO.
     /// @param row Database row or projected listing row to decode.
     /// @param position Replay or source position at which the operation begins.
+    /// @return Complete JSON DTO with bounded destination-side references for navigable rows.
+    /// @throws RpcError If an indexed row points outside its captured listing snapshots.
     [[nodiscard]] JsonValue listing_row_value(const ListingRow& row, std::size_t position) const {
         if (row.function_header) {
             if (row.function_index >= context_.functions.size())
                 throw RpcError{-32001, "Listing function header is out of range"};
             const auto& function = context_.functions[row.function_index];
+            auto function_value = context_.listing_function(function).object();
+            auto [xrefs, xref_count] = incoming_xrefs(function.key.entry, "header." + function.key.entity.value());
+            function_value["xrefs"] = std::move(xrefs);
+            function_value["xrefCount"] = static_cast<std::int64_t>(xref_count);
             return object({{"id", "header." + function.key.entity.value()},
                            {"position", static_cast<std::int64_t>(position)},
                            {"address", context_.address_string(function.key.entry)},
@@ -207,20 +331,24 @@ public:
                            {"region", "CODE"},
                            {"xrefs", JsonValue::Array{}},
                            {"kind", "function-header"},
-                           {"function", context_.listing_function(function)},
+                           {"function", JsonValue{std::move(function_value)}},
                            {"eolComment", "entry point"}});
         }
         if (row.data_row) {
             if (row.symbol_index >= context_.symbols.size() || !context_.symbols[row.symbol_index].address)
                 throw RpcError{-32001, "Listing data row is out of range"};
             const auto& symbol = context_.symbols[row.symbol_index];
+            const auto entry_id = "data." + symbol.id.value();
+            auto [xrefs, xref_count] = incoming_xrefs(*symbol.address, entry_id);
             return object({{"id", "data." + symbol.id.value()},
                            {"position", static_cast<std::int64_t>(position)},
                            {"address", context_.address_string(*symbol.address)},
                            {"byteLength", std::int64_t{1}},
                            {"bytes", ""},
                            {"region", "DATA"},
-                           {"xrefs", JsonValue::Array{}},
+                           {"xrefs", std::move(xrefs)},
+                           {"xrefCount", static_cast<std::int64_t>(xref_count)},
+                           {"xrefsTruncated", xref_count > 8U},
                            {"kind", "data"},
                            {"dataTypeId", "type.external"},
                            {"dataTypeName", "external symbol"},
@@ -243,7 +371,11 @@ public:
         result.emplace("position", static_cast<std::int64_t>(position));
         result.emplace("byteLength", static_cast<std::int64_t>(instruction.length));
         result.emplace("region", "CODE");
-        result.emplace("xrefs", JsonValue::Array{});
+        const auto entry_id = "entry." + context_.address_string(instruction.key.address);
+        auto [xrefs, xref_count] = incoming_xrefs(instruction.key.address, entry_id);
+        result.emplace("xrefs", std::move(xrefs));
+        result.emplace("xrefCount", static_cast<std::int64_t>(xref_count));
+        result.emplace("xrefsTruncated", xref_count > 8U);
         result.emplace("kind", "instruction");
         result.emplace("functionId", owner ? owner->key.entity.value() : "");
         result.emplace("registers", JsonValue::Array{});
@@ -313,6 +445,50 @@ public:
                        {"version", static_cast<std::int64_t>(context_.listing_version)}});
     }
 
+    /// Returns one bounded incoming-XREF page from the canonical target-to-source index.
+    /// @param params JSON-RPC object containing imageId, address, offset, and limit.
+    /// @return Exact typed references, total count, continuation state, and listing version.
+    /// @throws RpcError If the image, target address, offset, or page limit is invalid.
+    [[nodiscard]] JsonValue listing_xrefs(const JsonValue& params) const {
+        telemetry::Span span{"rpc.listing.xrefs", telemetry::current_operation_id(), telemetry::SpanKind::server,
+                             "rpc"};
+        context_.validate_image(params);
+        const auto* offset_value = params.find("offset");
+        const auto* limit_value = params.find("limit");
+        // Validate signed values before conversion so malformed offsets cannot wrap into a huge size_t.
+        if (offset_value == nullptr || limit_value == nullptr || !offset_value->is_number() ||
+            !limit_value->is_number() || offset_value->integer() < 0 || limit_value->integer() <= 0)
+            throw RpcError{-32602, "listing XREFs require a non-negative offset and positive limit"};
+
+        constexpr std::size_t maximum_page_size{64U};
+        const auto offset = static_cast<std::size_t>(offset_value->integer());
+        const auto limit = std::min<std::size_t>(static_cast<std::size_t>(limit_value->integer()), maximum_page_size);
+        const auto target = context_.parse_address(required_string(params, "address"));
+        const auto target_position = listing_position(target);
+        const auto target_id = target_position ? listing_entry_id(context_.listing_rows[*target_position])
+                                               : "entry." + context_.address_string(target);
+        const auto page = context_.reference_page_to(target, offset, limit);
+        JsonValue::Array references;
+        references.reserve(page.references.size());
+        for (const auto& reference : page.references)
+            references.push_back(xref_value(reference, target_id));
+        const auto next_offset = offset + references.size();
+        const bool has_more = next_offset < page.total_count;
+        span.attribute("recode.listing.xref.offset", static_cast<std::int64_t>(offset));
+        span.attribute("recode.listing.xref.page_limit", static_cast<std::int64_t>(limit));
+        span.attribute("recode.listing.xref.total_count", static_cast<std::int64_t>(page.total_count));
+        span.attribute("recode.listing.xref.returned_count", static_cast<std::int64_t>(references.size()));
+        span.result(has_more ? "page_returned_more_references" : "page_reached_end");
+        return object({{"imageId", context_.image_id},
+                       {"address", context_.address_string(target)},
+                       {"offset", static_cast<std::int64_t>(offset)},
+                       {"totalCount", static_cast<std::int64_t>(page.total_count)},
+                       {"references", std::move(references)},
+                       {"hasMore", has_more},
+                       {"nextOffset", static_cast<std::int64_t>(next_offset)},
+                       {"version", static_cast<std::int64_t>(context_.listing_version)}});
+    }
+
     /// Resolves a real instruction address through the sorted listing index.
     /// @param params JSON-RPC parameter object supplied by the caller.
     /// @return The logical listing row owning the requested address, or a bounded invalid-parameter error.
@@ -341,9 +517,9 @@ public:
              {"address", context_.address_string(resolved_address)}});
     }
 
-    /// Returns bounded real control-flow edges derived from decoded instruction
-    /// targets and fallthrough metadata.
+    /// Returns bounded control-flow edges selected from the unified source and destination reference indexes.
     /// @param params JSON-RPC parameter object supplied by the caller.
+    /// @return A versioned edge page limited by the request range and reference scan budget.
     [[nodiscard]] JsonValue listing_edges(const JsonValue& params) const {
         telemetry::Span span{"rpc.listing.edges", telemetry::current_operation_id(), telemetry::SpanKind::server,
                              "rpc"};
@@ -352,37 +528,64 @@ public:
         const auto* end = params.find("endPosition");
         if (start == nullptr || end == nullptr || !start->is_number() || !end->is_number())
             throw RpcError{-32602, "listing edges require startPosition and endPosition"};
-        const auto range_start = static_cast<std::size_t>(std::max<std::int64_t>(0, start->integer()));
-        const auto range_end = std::min<std::size_t>(
-            context_.listing_rows.size(), static_cast<std::size_t>(std::max<std::int64_t>(0, end->integer())));
+        const auto range_start = std::min<std::size_t>(
+            context_.listing_rows.size(), static_cast<std::size_t>(std::max<std::int64_t>(0, start->integer())));
+        const auto range_end = std::max(
+            range_start,
+            std::min<std::size_t>(context_.listing_rows.size(),
+                                  static_cast<std::size_t>(std::max<std::int64_t>(0, end->integer()))));
         span.attribute("recode.listing.edge.requested_start_position", start->integer());
         span.attribute("recode.listing.edge.requested_end_position", end->integer());
         span.attribute("recode.listing.edge.effective_start_position", static_cast<std::int64_t>(range_start));
         span.attribute("recode.listing.edge.effective_end_position", static_cast<std::int64_t>(range_end));
-        span.attribute("recode.listing.edge.instruction_scan_count",
-                       static_cast<std::int64_t>(context_.instructions.size()));
+        span.attribute("recode.listing.edge.indexed_row_count", static_cast<std::int64_t>(range_end - range_start));
         JsonValue::Array edges;
-        const auto append_edge = [&](std::size_t source_index, const core::Address& target, std::string_view kind,
-                                     std::string_view reference_type, std::string_view source_kind,
-                                     std::string_view label) {
+        std::set<std::string> emitted_reference_ids;
+        std::set<core::Address> source_addresses;
+        std::set<core::Address> target_addresses;
+        for (std::size_t position = range_start; position < range_end; ++position) {
+            const auto& row = context_.listing_rows[position];
+            if (!row.function_header)
+                target_addresses.insert(listing_row_address(row));
+            if (!row.function_header && !row.data_row && row.instruction_index < context_.instructions.size())
+                source_addresses.insert(context_.instructions[row.instruction_index].key.address);
+        }
+        // Keep only resolvable control-flow rows whose source or destination touches the requested visible window.
+        const auto append_edge = [&](const core::Reference& reference) {
+            if (!reference.target || (!core::is_jump_reference(reference.kind) && !core::is_call_reference(reference.kind)) ||
+                !emitted_reference_ids.insert(reference.id.value()).second)
+                return;
+            const auto source_index_it = context_.instruction_index_by_address.find(reference.source);
+            if (source_index_it == context_.instruction_index_by_address.end())
+                return;
+            const auto source_index = source_index_it->second;
+            if (source_index >= context_.instructions.size() || source_index >= context_.instruction_positions.size())
+                return;
             const auto source_position = context_.instruction_positions[source_index];
-            const auto target_position = listing_position(target);
+            const auto target_position = listing_position(*reference.target);
             if (!target_position || (source_position < range_start && *target_position < range_start) ||
                 (source_position >= range_end && *target_position >= range_end))
                 return;
             const auto& source = context_.instructions[source_index];
-            const auto source_id = "entry." + context_.address_string(source.key.address);
+            const auto source_row_position = listing_position(source.key.address);
+            if (!source_row_position)
+                return;
+            const auto source_id = listing_entry_id(context_.listing_rows[*source_row_position]);
             const auto target_row = context_.listing_rows[*target_position];
-            const auto target_address =
-                target_row.function_header ? context_.functions[target_row.function_index].key.entry
-                : target_row.data_row      ? *context_.symbols[target_row.symbol_index].address
-                                           : context_.instructions[target_row.instruction_index].key.address;
-            const auto target_id = target_row.function_header
-                                       ? "header." + context_.functions[target_row.function_index].key.entity.value()
-                                   : target_row.data_row
-                                       ? "data." + context_.symbols[target_row.symbol_index].id.value()
-                                       : "entry." + context_.address_string(target_address);
-            edges.push_back(object({{"id", "edge." + source_id + "." + target_id + "." + std::string(reference_type)},
+            const auto target_address = listing_row_address(target_row);
+            const auto target_id = listing_entry_id(target_row);
+            const bool call = core::is_call_reference(reference.kind);
+            const bool conditional = reference.kind == core::ReferenceKind::conditional_jump ||
+                                     reference.kind == core::ReferenceKind::conditional_call ||
+                                     reference.kind == core::ReferenceKind::conditional_computed_jump ||
+                                     reference.kind == core::ReferenceKind::conditional_computed_call;
+            const std::string_view kind = call ? "call" : conditional ? "conditional" : "unconditional";
+            const std::string_view reference_type = call ? "call" : "jump";
+            const std::string_view source_kind = call ? "call" : conditional ? "conditional-branch"
+                                                                         : "unconditional-branch";
+            std::string label{core::reference_kind_name(reference.kind)};
+            std::ranges::replace(label, '_', ' ');
+            edges.push_back(object({{"id", "edge." + reference.id.value()},
                                     {"sourceId", source_id},
                                     {"targetId", target_id},
                                     {"sourceAddress", context_.address_string(source.key.address)},
@@ -393,32 +596,40 @@ public:
                                     {"referenceType", std::string(reference_type)},
                                     {"sourceInstructionKind", std::string(source_kind)},
                                     {"sourceMnemonic", source.mnemonic},
-                                    {"label", std::string(label)}}));
+                                    {"label", std::move(label)}}));
         };
-        for (std::size_t index = 0; index < context_.instructions.size(); ++index) {
-            const auto& instruction = context_.instructions[index];
-            if (instruction.flow.target) {
-                switch (instruction.flow.kind) {
-                    case core::FlowKind::conditional_branch:
-                        append_edge(index, *instruction.flow.target, "conditional", "jump", "conditional-branch",
-                                    "conditional branch");
+        constexpr std::size_t page_size{64U};
+        constexpr std::size_t reference_scan_budget{8192U};
+        constexpr std::size_t candidate_limit{513U};
+        std::size_t scanned_reference_count{};
+        // Page address buckets so high fan-out code cannot expand an edge request without the explicit scan budget.
+        const auto collect_indexed = [&](const auto& addresses, const auto& query_page) {
+            for (const auto& address : addresses) {
+                std::size_t offset{};
+                const auto first = query_page(address, offset, page_size);
+                const auto total = first.total_count;
+                auto page = first;
+                while (true) {
+                    if (page.references.empty())
                         break;
-                    case core::FlowKind::call:
-                    case core::FlowKind::conditional_call:
-                    case core::FlowKind::indirect_call:
-                        append_edge(index, *instruction.flow.target, "call", "call", "call", "call");
+                    for (const auto& reference : page.references) {
+                        if (scanned_reference_count >= reference_scan_budget || edges.size() >= candidate_limit)
+                            return;
+                        ++scanned_reference_count;
+                        append_edge(reference);
+                    }
+                    offset += page.references.size();
+                    if (offset >= total || scanned_reference_count >= reference_scan_budget ||
+                        edges.size() >= candidate_limit)
                         break;
-                    case core::FlowKind::branch:
-                    case core::FlowKind::indirect_branch:
-                        append_edge(index, *instruction.flow.target, "unconditional", "jump", "unconditional-branch",
-                                    "jump");
-                        break;
-                    case core::FlowKind::none:
-                    case core::FlowKind::return_op:
-                        break;
+                    page = query_page(address, offset, std::min(page_size, reference_scan_budget - scanned_reference_count));
                 }
             }
-        }
+        };
+        collect_indexed(source_addresses, context_.reference_page_from);
+        if (scanned_reference_count < reference_scan_budget && edges.size() < candidate_limit)
+            collect_indexed(target_addresses, context_.reference_page_to);
+        span.attribute("recode.listing.edge.reference_scan_count", static_cast<std::int64_t>(scanned_reference_count));
         const auto candidate_edge_count = edges.size();
         if (edges.size() > 512U)
             edges.resize(512U);

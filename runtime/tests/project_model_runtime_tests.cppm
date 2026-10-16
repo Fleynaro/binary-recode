@@ -15,6 +15,7 @@ import recode.runtime.analysis.registry;
 import recode.runtime.analysis.scheduler;
 import recode.runtime.analysis.read_set_currentness;
 import recode.runtime.projections.coordinator;
+import recode.runtime.projections.reference_index;
 import recode.runtime.projections.software_model;
 import recode.runtime.projections.software_model.query;
 import recode.runtime.storage.sqlite_connection;
@@ -348,7 +349,7 @@ TEST(RuntimeInfrastructureTest, ProjectModelScopedPartitionPagesRejectOversizedQ
     std::map<core::Address, core::FunctionSnapshot> functions;
     std::map<core::EntityId, core::MemoryRegion> regions;
     std::map<core::EntityId, core::Symbol> symbols;
-    std::vector<core::Reference> references;
+    projections::ReferenceIndex references;
     const core::Address source{core::AddressSpaceId{"ram"}, 0xA000U};
     for (std::size_t index = 0U; index < oversized_count; ++index) {
         const auto address = core::Address{source.space, source.offset + index};
@@ -359,7 +360,7 @@ TEST(RuntimeInfrastructureTest, ProjectModelScopedPartitionPagesRejectOversizedQ
         core::Reference reference;
         reference.id = core::EntityId{"over-limit-reference-" + std::to_string(index)};
         reference.source = source;
-        references.push_back(std::move(reference));
+        references.add(std::move(reference));
     }
     std::map<std::string, core::DataTypeDescriptor> types;
     std::map<std::string, core::DataTypeFileBinding> type_files;
@@ -420,8 +421,7 @@ TEST(RuntimeInfrastructureTest, ProjectModelReferencesFromCurrentnessIsAddressSc
     ASSERT_TRUE(other_source_key);
     EXPECT_NE(*encoded_scope, *other_source_key);
 
-    // This projection currently has no reference-state event, so a synthetic query context verifies page behavior
-    // for populated sources without claiming that production event replay can publish those rows yet.
+    // A synthetic context isolates page boundaries from event setup while using the same indexed row owner as replay.
     std::shared_mutex mutex;
     core::Revision revision{};
     std::map<std::string, std::uint64_t> modified_at;
@@ -429,21 +429,21 @@ TEST(RuntimeInfrastructureTest, ProjectModelReferencesFromCurrentnessIsAddressSc
     std::map<core::Address, core::FunctionSnapshot> functions;
     std::map<core::EntityId, core::MemoryRegion> regions;
     std::map<core::EntityId, core::Symbol> symbols;
-    std::vector<core::Reference> references;
+    projections::ReferenceIndex references;
     core::Reference first;
     first.id = core::EntityId{"source-reference-one"};
     first.source = source;
     first.target = core::Address{source.space, source.offset + 0x20U};
     first.provenance = "operand 0";
-    references.push_back(first);
+    references.add(first);
     core::Reference second = first;
     second.id = core::EntityId{"source-reference-two"};
     second.target = core::Address{source.space, source.offset + 0x40U};
-    references.push_back(second);
+    references.add(second);
     core::Reference other_source = first;
     other_source.id = core::EntityId{"other-source-reference"};
     other_source.source = core::Address{source.space, source.offset + 1U};
-    references.push_back(other_source);
+    references.add(other_source);
     std::map<std::string, core::DataTypeDescriptor> types;
     std::map<std::string, core::DataTypeFileBinding> type_files;
     const projections::software_model::query::QueryContext context{

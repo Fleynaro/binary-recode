@@ -189,6 +189,11 @@ TEST(RuntimeInfrastructureTest, AnalyzerReferenceSetsMigrateAndMaterializeInSqli
         reference.source = core::Address{core::AddressSpaceId{"ram"}, 0x1200U};
         reference.target = core::Address{core::AddressSpaceId{"ram"}, target};
         reference.kind = core::ReferenceKind::data;
+        reference.origin = core::ReferenceOrigin::imported;
+        reference.location_kind = core::ReferenceLocationKind::offset_memory;
+        reference.offset = 0x18;
+        reference.shift = 2U;
+        reference.location_name = "global.data";
         reference.access = core::ReferenceAccess::read_write;
         reference.operand_index = 1U;
         reference.provenance = core::events::analyzer_reference_provenance(scope, producer);
@@ -214,11 +219,12 @@ TEST(RuntimeInfrastructureTest, AnalyzerReferenceSetsMigrateAndMaterializeInSqli
     ASSERT_TRUE(connection) << (connection ? "" : connection.error().message);
     const auto rows = (*connection)->query_text_rows(
         "SELECT producer_id,resource_scope,producer_version,read_set_fingerprint,source_space,source_address,"
-        "target_space,target_address,operand_index,kind,access,provenance FROM references_projection "
+        "target_space,target_address,operand_index,kind,access,provenance,origin,location_kind,reference_offset,"
+        "reference_shift,location_name FROM references_projection "
         "ORDER BY resource_scope;");
     ASSERT_TRUE(rows) << (rows ? "" : rows.error().message);
     ASSERT_EQ(rows->size(), 2U);
-    ASSERT_EQ(rows->front().size(), 12U);
+    ASSERT_EQ(rows->front().size(), 17U);
     EXPECT_EQ(rows->front()[0], producer);
     EXPECT_EQ(rows->front()[1], "resource-a");
     EXPECT_EQ(rows->front()[2], "legacy-reference-profile.v1:test");
@@ -229,6 +235,11 @@ TEST(RuntimeInfrastructureTest, AnalyzerReferenceSetsMigrateAndMaterializeInSqli
     EXPECT_EQ(rows->front()[7], "16384");
     EXPECT_EQ(rows->front()[8], "1");
     EXPECT_EQ(rows->front()[10], std::to_string(std::to_underlying(core::ReferenceAccess::read_write)));
+    EXPECT_EQ(rows->front()[12], "imported");
+    EXPECT_EQ(rows->front()[13], "offset_memory");
+    EXPECT_EQ(rows->front()[14], "24");
+    EXPECT_EQ(rows->front()[15], "2");
+    EXPECT_EQ(rows->front()[16], "global.data");
 
     auto history_page = projection_store.event_history_page(core::events::EventHistoryFilter{
         .kind = std::string{core::events::analyzer_reference_set_state_changed_event_type}, .page_size = 10U});
@@ -244,6 +255,21 @@ TEST(RuntimeInfrastructureTest, AnalyzerReferenceSetsMigrateAndMaterializeInSqli
         << "The history inspector decodes only a bounded summary and sample from the complete output set";
     EXPECT_TRUE(std::ranges::any_of((*detail)->fields, [](const auto& field) {
         return field.key == "reference 1 access" && field.value == "read_write";
+    }));
+    EXPECT_TRUE(std::ranges::any_of((*detail)->fields, [](const auto& field) {
+        return field.key == "reference 1 origin" && field.value == "imported";
+    }));
+    EXPECT_TRUE(std::ranges::any_of((*detail)->fields, [](const auto& field) {
+        return field.key == "reference 1 location kind" && field.value == "offset_memory";
+    }));
+    EXPECT_TRUE(std::ranges::any_of((*detail)->fields, [](const auto& field) {
+        return field.key == "reference 1 offset" && field.value == "24";
+    }));
+    EXPECT_TRUE(std::ranges::any_of((*detail)->fields, [](const auto& field) {
+        return field.key == "reference 1 shift" && field.value == "2";
+    }));
+    EXPECT_TRUE(std::ranges::any_of((*detail)->fields, [](const auto& field) {
+        return field.key == "reference 1 location name" && field.value == "global.data";
     }));
 
     const std::vector<core::Reference> empty_set;

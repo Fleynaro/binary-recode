@@ -378,6 +378,25 @@ TEST_F(BackendServiceIntegrationTest, ListingQueriesPreserveRowsAndEdges) {
         "listing/range",
         object({{"imageId", image}, {"startPosition", std::int64_t{0}}, {"count", std::int64_t{4096}}}));
     EXPECT_LE(large_page.at("entries").array().size(), 512U);
+    bool found_incoming_xref = false;
+    for (const auto& entry : large_page.at("entries").array()) {
+        // Function headers carry their XREF count inside nested function metadata; this check targets rendered rows.
+        if (entry.at("kind").string() == "function-header")
+            continue;
+        ASSERT_TRUE(entry.at("xrefs").is_array());
+        ASSERT_TRUE(entry.at("xrefCount").is_number());
+        if (entry.at("xrefs").array().empty())
+            continue;
+        const auto& xref = entry.at("xrefs").array().front();
+        EXPECT_FALSE(xref.at("sourceId").string().empty());
+        EXPECT_FALSE(xref.at("sourceAddress").string().empty());
+        EXPECT_EQ(xref.at("targetAddress").string(), entry.at("address").string());
+        EXPECT_FALSE(xref.at("referenceKind").string().empty());
+        EXPECT_FALSE(xref.at("locationKind").string().empty());
+        found_incoming_xref = true;
+        break;
+    }
+    EXPECT_TRUE(found_incoming_xref);
     const auto first = first_instruction(first_page);
     const auto resolved =
         service().handle("listing/resolvePosition", object({{"imageId", image}, {"address", first.at("address")}}));
@@ -386,7 +405,14 @@ TEST_F(BackendServiceIntegrationTest, ListingQueriesPreserveRowsAndEdges) {
     const auto edges = service().handle(
         "listing/edges",
         object({{"imageId", image}, {"startPosition", std::int64_t{0}}, {"endPosition", info.at("entryCount")}}));
+    ASSERT_FALSE(edges.at("edges").array().empty());
     EXPECT_TRUE(edges.at("edges").array().size() <= 512U);
+    for (const auto& edge : edges.at("edges").array()) {
+        EXPECT_TRUE(edge.at("id").string().starts_with("edge."));
+        EXPECT_FALSE(edge.at("sourceId").string().empty());
+        EXPECT_FALSE(edge.at("targetId").string().empty());
+        EXPECT_FALSE(edge.at("referenceType").string().empty());
+    }
 
     const auto empty_page = service().handle(
         "listing/range",

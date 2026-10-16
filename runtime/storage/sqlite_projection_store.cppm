@@ -916,7 +916,6 @@ private:
     history_fields(std::string_view event_type, std::uint32_t schema_version, std::string_view payload) {
         using core::events::EventHistoryField;
         std::vector<EventHistoryField> fields;
-        static_cast<void>(schema_version);
         if (event_type == core::events::analyzer_reference_set_state_changed_event_type) {
             const auto decoded = core::events::decode_fields(payload);
             const auto append = [&](std::string key, std::string_view source_key) {
@@ -948,6 +947,16 @@ private:
                                prefix + "target_address");
                         append("reference " + std::to_string(index + 1U) + " kind", prefix + "kind");
                         append("reference " + std::to_string(index + 1U) + " access", prefix + "access");
+                        // Schema 1 did not persist these typed fields, so the inspector only exposes them for v2 rows.
+                        if (schema_version >= 2U) {
+                            append("reference " + std::to_string(index + 1U) + " origin", prefix + "origin");
+                            append("reference " + std::to_string(index + 1U) + " location kind",
+                                   prefix + "location_kind");
+                            append("reference " + std::to_string(index + 1U) + " offset", prefix + "reference_offset");
+                            append("reference " + std::to_string(index + 1U) + " shift", prefix + "reference_shift");
+                            append("reference " + std::to_string(index + 1U) + " location name",
+                                   prefix + "location_name");
+                        }
                     }
                 }
             }

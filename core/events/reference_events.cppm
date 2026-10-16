@@ -43,6 +43,14 @@ struct AnalyzerReferenceSet final {
 [[nodiscard]] EntityId analyzer_reference_row_id(std::string_view scope, std::string_view producer_id,
                                                  const core::Reference& reference);
 
+/// Reproduces the original analyzer-reference identity for schema-1 event replay only.
+/// @param scope Stable resource identity that owns the complete producer set.
+/// @param producer_id Stable analyzer namespace that owns the row.
+/// @param reference Schema-1 reference facts decoded from the historical event payload.
+/// @return The legacy version-1 digest required to validate existing durable event rows.
+[[nodiscard]] EntityId analyzer_reference_row_id_v1(std::string_view scope, std::string_view producer_id,
+                                                    const core::Reference& reference);
+
 /// Returns the stable projection provenance owned by one analyzer reference producer and resource.
 /// @param scope Stable resource identity to which the complete producer set belongs.
 /// @param producer_id Stable producer namespace that owns the rows.
