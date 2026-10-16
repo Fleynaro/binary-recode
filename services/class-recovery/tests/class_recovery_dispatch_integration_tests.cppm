@@ -932,8 +932,8 @@ TEST(ClassRecoveryDispatchIntegration, ResolvesTwoVbtableRoutesToOneVirtualBaseV
 }
 
 /// Exercises ordered base/derived vptr stores, derived/base destruction dispatch, and reuse of the same address.
-/// Reaching-store routes must select the current table target, while an unresolved deallocation boundary prevents
-/// field observations from the later object lifetime from being merged into the earlier object view.
+/// Reaching-store routes must select the current table target, while a direct-call wrapper chain with an unresolved
+/// external effect prevents later field observations from being merged into the earlier object view.
 TEST(ClassRecoveryDispatchIntegration, SeparatesVptrPhasesAcrossDestructionAndAddressReuse) {
     recode::runtime::telemetry::SpanCaptureScope spans;
     recode::runtime::telemetry::DiagnosticCaptureScope logs;
@@ -954,6 +954,8 @@ TEST(ClassRecoveryDispatchIntegration, SeparatesVptrPhasesAcrossDestructionAndAd
     constexpr std::uint64_t vehicle_destructor_entry = 0xd51200U;
     constexpr std::uint64_t vehicle_query_entry = 0xd51300U;
     constexpr std::uint64_t ped_query_entry = 0xd51400U;
+    constexpr std::uint64_t release_adapter_entry = 0xd51500U;
+    constexpr std::uint64_t release_wrapper_entry = 0xd51600U;
     constexpr std::uint64_t external_deallocator_entry = 0xf00000U;
     const std::string driver_name{"construct_destroy_reuse_image"};
 
@@ -1022,18 +1024,21 @@ TEST(ClassRecoveryDispatchIntegration, SeparatesVptrPhasesAcrossDestructionAndAd
                                       {storage("const", object_address, 8U)}));
     const auto pre_reuse_field_address = storage("unique", entry + 0x300U, 8U);
     const auto pre_reuse_field_value = storage("unique", entry + 0x308U, 4U);
-    append_driver_operation(operation(PcodeOpcode::int_add, pre_reuse_field_address,
-                                      {object_pointer, storage("const", 0x20U, 8U)}));
-    append_driver_operation(operation(PcodeOpcode::load, pre_reuse_field_value,
-                                      {storage("const", 1U, 8U), pre_reuse_field_address}, memory_space("ram")));
     append_dispatch(0U, 0x08U, vehicle_construction_store, vehicle_vtable, vehicle_query_entry);
     const auto vehicle_destruction_store = append_vptr_store(vehicle_vtable);
     append_dispatch(1U, 0U, vehicle_destruction_store, vehicle_vtable, vehicle_destructor_entry);
     const auto entity_destruction_store = append_vptr_store(entity_vtable);
     append_dispatch(2U, 0U, entity_destruction_store, entity_vtable, entity_destructor_entry);
+    // Keep the pre-boundary field observation adjacent to the wrapper call so only its transitive opaque effect can
+    // justify a new lifetime view for this same pointer root.
+    append_driver_operation(operation(PcodeOpcode::int_add, pre_reuse_field_address,
+                                      {object_pointer, storage("const", 0x20U, 8U)}));
+    append_driver_operation(operation(PcodeOpcode::load, pre_reuse_field_value,
+                                      {storage("const", 1U, 8U), pre_reuse_field_address}, memory_space("ram")));
+    append_driver_operation(operation(PcodeOpcode::copy, storage("register", 0x08U, 8U), {object_pointer}));
     const auto deallocation_call_address = append_driver_operation(operation(
         PcodeOpcode::call, std::nullopt,
-        {storage("const", external_deallocator_entry, 8U), storage("const", object_address, 8U)}));
+        {storage("const", release_wrapper_entry, 8U), storage("const", object_address, 8U)}));
     const auto reuse_store = append_vptr_store(ped_vtable);
     const auto post_reuse_field_address = storage("unique", entry + 0x310U, 8U);
     const auto post_reuse_field_value = storage("unique", entry + 0x318U, 4U);
@@ -1080,10 +1085,27 @@ TEST(ClassRecoveryDispatchIntegration, SeparatesVptrPhasesAcrossDestructionAndAd
         "vehicle_virtual_destructor", vehicle_destructor_entry, 0x28U);
     const auto vehicle_query = make_receiver_body("vehicle_virtual_query", vehicle_query_entry, 0x20U);
     const auto ped_query = make_receiver_body("ped_virtual_query", ped_query_entry, 0x18U);
+    auto release_adapter = function_input("release_object_adapter", "ram", release_adapter_entry, {
+        one_operation_instruction("release_object_adapter", "ram", release_adapter_entry,
+            operation(PcodeOpcode::call, std::nullopt,
+                      {storage("const", external_deallocator_entry, 8U), storage("register", 0x08U, 8U)})),
+        one_operation_instruction("release_object_adapter", "ram", release_adapter_entry + 1U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+    release_adapter.calling_convention_profile = profile;
+    auto release_wrapper = function_input("release_object_wrapper", "ram", release_wrapper_entry, {
+        one_operation_instruction("release_object_wrapper", "ram", release_wrapper_entry,
+            operation(PcodeOpcode::call, std::nullopt,
+                      {storage("const", release_adapter_entry, 8U), storage("register", 0x08U, 8U)})),
+        one_operation_instruction("release_object_wrapper", "ram", release_wrapper_entry + 1U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+    release_wrapper.calling_convention_profile = profile;
     const auto driver_graph = global_dfg->build_function(driver_input);
     ASSERT_TRUE(driver_graph) << driver_graph.error().message;
     const std::vector<GlobalDfgFunctionInput> receiver_inputs{
-        stale_method, entity_destructor, vehicle_destructor, vehicle_query, ped_query};
+        stale_method, entity_destructor, vehicle_destructor, vehicle_query, ped_query,
+        release_adapter, release_wrapper};
     const auto receiver_graphs = global_dfg->build_functions(receiver_inputs);
     ASSERT_TRUE(receiver_graphs) << receiver_graphs.error().message;
 
@@ -1141,6 +1163,36 @@ TEST(ClassRecoveryDispatchIntegration, SeparatesVptrPhasesAcrossDestructionAndAd
     const auto* post_reuse_value = find_driver_output(post_reuse_field_value);
     ASSERT_NE(pre_reuse_value, nullptr);
     ASSERT_NE(post_reuse_value, nullptr);
+    const auto wrapper_receiver_copy = std::ranges::find_if(
+        (*driver_graph)->operations, [&](const GlobalDfgOperation& operation) {
+            return operation.instruction_address.offset + 1U == deallocation_call_address &&
+                   operation.low_pcode.opcode == PcodeOpcode::copy && operation.output;
+        });
+    ASSERT_NE(wrapper_receiver_copy, (*driver_graph)->operations.end());
+    const auto wrapper_receiver_value = std::ranges::find_if(
+        (*driver_graph)->values, [&](const GlobalDfgValue& value) {
+            return value.defining_operation == wrapper_receiver_copy->id &&
+                   value.storage == storage("register", 0x08U, 8U);
+        });
+    ASSERT_NE(wrapper_receiver_value, (*driver_graph)->values.end());
+    const auto wrapper_call_operation = std::ranges::find_if(
+        (*driver_graph)->operations, [&](const GlobalDfgOperation& operation) {
+            return operation.instruction_address.offset == deallocation_call_address &&
+                   operation.low_pcode.opcode == PcodeOpcode::call;
+        });
+    ASSERT_NE(wrapper_call_operation, (*driver_graph)->operations.end());
+    const auto wrapper_call_boundary = std::ranges::find(
+        (*driver_graph)->call_boundaries, wrapper_call_operation->id, &GlobalDfgCallBoundary::operation);
+    ASSERT_NE(wrapper_call_boundary, (*driver_graph)->call_boundaries.end());
+    const auto wrapper_receiver_input = global_dfg->resolve_call_input(
+        wrapper_call_boundary->id, GlobalDfgLocation{storage("register", 0x08U, 8U), false, {}});
+    ASSERT_TRUE(wrapper_receiver_input);
+    ASSERT_EQ(wrapper_receiver_input->alternatives.size(), 1U);
+    EXPECT_FALSE(wrapper_receiver_input->has_unresolved_remainder);
+    EXPECT_EQ(wrapper_receiver_input->alternatives.front().value.kind, GlobalDfgValueKind::operation_output);
+    EXPECT_EQ(wrapper_receiver_input->alternatives.front().value.function, driver_input.function.key);
+    EXPECT_EQ(wrapper_receiver_input->alternatives.front().value.value_id, wrapper_receiver_value->id)
+        << "The local deallocation wrapper must receive the explicit RCX COPY prepared immediately before CALL.";
     const auto pre_reuse_load_occurrence = dispatch_model_occurrence(
         model, driver_input.function.key, SemanticNodeKind::operation, *pre_reuse_value->defining_operation);
     const auto post_reuse_load_occurrence = dispatch_model_occurrence(
@@ -1279,6 +1331,8 @@ TEST(ClassRecoveryDispatchIntegration, SeparatesVptrPhasesAcrossDestructionAndAd
          "struct EntityImage { void *vptr; unsigned long long id; unsigned int value; };\n"
          "struct VehicleImage : EntityImage { unsigned int vehicle_value; };\n"
          "struct PedImage : EntityImage { unsigned int ped_value; };\n"
+         "void release_object_adapter(void *p) { external_deallocate(p); }\n"
+         "void release_object_wrapper(void *p) { release_object_adapter(p); }\n"
          "void construct_destroy_reuse(EntityImage *p) {\n"
          "    p->vptr = VT_Entity;             // Base construction phase.\n"
          "    p->vptr = VT_Vehicle;            // Derived construction completes.\n"
@@ -1287,7 +1341,7 @@ TEST(ClassRecoveryDispatchIntegration, SeparatesVptrPhasesAcrossDestructionAndAd
          "    p->vptr[0](p);                   // Possible virtual destructor slot.\n"
          "    p->vptr = VT_Entity;             // Base destructor phase.\n"
          "    p->vptr[0](p);\n"
-         "    external_deallocate(p);\n"
+         "    release_object_wrapper(p);\n"
          "    p->vptr = VT_Ped;                // The same address starts another lifetime.\n"
          "    p->vptr[1](p);\n"
          "}\n",
@@ -1302,28 +1356,33 @@ TEST(ClassRecoveryDispatchIntegration, SeparatesVptrPhasesAcrossDestructionAndAd
          "unsigned vehicle_virtual_query(VehicleImage *p) { return p->vehicle_value; }"},
         {ped_query, graph_for(4U),
          "unsigned ped_virtual_query(PedImage *p) { return p->ped_value; }"},
+         {release_adapter, graph_for(5U),
+          "void release_object_adapter(void *p) { external_deallocate(p); }"},
+         {release_wrapper, graph_for(6U),
+          "void release_object_wrapper(void *p) { release_object_adapter(p); }"},
     };
     verify_semantic_reports(
         *global_dfg, "VptrTransitionsFollowConstructionAndDestructionPhases",
         "The same object address receives base and derived vptr stores, dispatches the derived and base destructor "
-        "slots in order, crosses an unresolved deallocation call, and is then reused with a Ped vptr. The report "
-        "shows each call's current reaching STORE and the new lifetime's separate field view.",
+         "slots in order, crosses a two-function wrapper around an unresolved external deallocator, and is then "
+         "reused with a Ped vptr. The report shows each call's current reaching STORE and the new lifetime's separate "
+         "field view.",
         report_functions, model,
         {"The four CALLIND sites resolve respectively to Vehicle query, Vehicle destructor, Entity destructor, and "
          "Ped query using the current vptr STORE and its table relocation.",
          "The Vehicle and Ped field reads at the same numeric address remain in distinct object groups after the "
          "unresolved deallocation boundary.",
          "Each target fact retains the exact reaching vptr STORE, vptr LOAD, and immutable function-slot relocation."},
-        {"The deallocator is external and unresolved, so the model records a possible lifetime boundary and retains "
-         "residual unknown dispatch alternatives.",
+         {"The deallocator is external and unresolved behind two known direct-call wrappers, so the model propagates "
+          "a possible lifetime boundary to the caller while retaining residual unknown dispatch alternatives.",
          "Slot zero is a destructor candidate because it resolves to the supplied destructor bodies; the model does "
          "not prove a universal ABI rule or a closed-world target set."},
         {"The initial mutable-image vptr target is never retained after the first explicit STORE.",
          "The pre-deallocation and reused-object field observations are not asserted to describe one live object."},
         {}, std::move(traversal_origins),
-        {"The Low P-code operation order records Entity vptr installation, Vehicle installation, derived destructor "
-         "dispatch, base destructor dispatch, the unresolved external deallocator, then Ped installation at the same "
-         "address.",
+         {"The Low P-code operation order records Entity vptr installation, Vehicle installation, derived destructor "
+          "dispatch, base destructor dispatch, a direct wrapper and adapter chain ending in an unresolved external "
+          "deallocator, then Ped installation at the same address.",
          "The installed object bytes begin with a different vptr relocation; phase-specific target facts must follow "
          "the local STOREs instead of reading that stale image value."});
 }

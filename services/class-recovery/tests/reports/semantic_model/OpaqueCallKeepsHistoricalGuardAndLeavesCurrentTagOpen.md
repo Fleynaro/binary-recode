@@ -7,7 +7,7 @@ An opaque call occurs after the exact tag write and before two payload accesses.
 | Item | Value |
 |---|---|
 | Program identity | `stress-opaque-call-memory-epoch-v1` |
-| Model identity | `psm-model-sha256-v12-d621f0871c9ca470265d43203f37c410888b8e65e7d93369133e39d8c3ac18c2` |
+| Model identity | `psm-model-sha256-v12-fb1f7540137cd0d26be64695893c20af93161363de14e69707461100c2b1f9a9` |
 | Rule set | `program-semantic-model.rules.v14` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
@@ -321,7 +321,7 @@ flowchart LR
 
 ## Unresolved frontiers
 
-- **object_lifetime_may_have_changed** at `memory_epoch_guard/O10` / G2 / context C1: An unresolved call separates repeated accesses to the same root. The later address may refer to a new lifetime, so prior object identity and vptr state are not carried forward.
+- **object_lifetime_may_have_changed** at `memory_epoch_guard/O10` / G2 / context C1: A call with unresolved or transitive unknown effects separates repeated accesses to the same root. The later address may refer to a new lifetime, so prior object identity and vptr state are not carried forward.
 - **call_target_unresolved** at `memory_epoch_guard/O7`: The call has an unresolved target alternative; known targets remain indexed separately.
 - **residual_unknown_call_target** at `memory_epoch_guard/V1`: Callee return binding includes an unresolved target, clobber, or execution path.
 - **stale_local_discriminator_evidence** at `memory_epoch_guard/V11` / G0: Same-object discriminator and caller-context analysis returned an open frontier.

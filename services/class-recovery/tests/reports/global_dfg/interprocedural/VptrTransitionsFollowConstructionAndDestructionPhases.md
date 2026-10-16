@@ -1,6 +1,6 @@
 # Global DFG Integration Report: VptrTransitionsFollowConstructionAndDestructionPhases
 
-The same object address receives base and derived vptr stores, dispatches the derived and base destructor slots in order, crosses an unresolved deallocation call, and is then reused with a Ped vptr. The report shows each call's current reaching STORE and the new lifetime's separate field view.
+The same object address receives base and derived vptr stores, dispatches the derived and base destructor slots in order, crosses a two-function wrapper around an unresolved external deallocator, and is then reused with a Ped vptr. The report shows each call's current reaching STORE and the new lifetime's separate field view.
 
 ## Call graph
 
@@ -14,20 +14,24 @@ CALL_F2(["entity_virtual_destructor<br/>ram:0xd51100"])
 CALL_F3(["vehicle_virtual_destructor<br/>ram:0xd51200"])
 CALL_F4(["vehicle_virtual_query<br/>ram:0xd51300"])
 CALL_F5(["ped_virtual_query<br/>ram:0xd51400"])
-CALL_F0 -->|O10 at ram:0xd50009 / listed candidate| CALL_F4
+CALL_F6(["release_object_adapter<br/>ram:0xd51500"])
+CALL_F7(["release_object_wrapper<br/>ram:0xd51600"])
+CALL_F0 -->|O8 at ram:0xd50007 / listed candidate| CALL_F4
 CALL_UNKNOWN_F0_C0{{"Residual target/effect unknown"}}
-CALL_F0 -.->|O10 at ram:0xd50009 / residual unknown| CALL_UNKNOWN_F0_C0
-CALL_F0 -->|O16 at ram:0xd5000f / listed candidate| CALL_F3
+CALL_F0 -.->|O8 at ram:0xd50007 / residual unknown| CALL_UNKNOWN_F0_C0
+CALL_F0 -->|O14 at ram:0xd5000d / listed candidate| CALL_F3
 CALL_UNKNOWN_F0_C1{{"Residual target/effect unknown"}}
-CALL_F0 -.->|O16 at ram:0xd5000f / residual unknown| CALL_UNKNOWN_F0_C1
-CALL_F0 -->|O22 at ram:0xd50015 / listed candidate| CALL_F2
+CALL_F0 -.->|O14 at ram:0xd5000d / residual unknown| CALL_UNKNOWN_F0_C1
+CALL_F0 -->|O20 at ram:0xd50013 / listed candidate| CALL_F2
 CALL_UNKNOWN_F0_C2{{"Residual target/effect unknown"}}
-CALL_F0 -.->|O22 at ram:0xd50015 / residual unknown| CALL_UNKNOWN_F0_C2
-CALL_OUTSIDE_F0_C3["Direct target outside this report<br/>0xf00000"]
-CALL_F0 -->|O23 at ram:0xd50016 / direct| CALL_OUTSIDE_F0_C3
-CALL_F0 -->|O31 at ram:0xd5001e / listed candidate| CALL_F5
+CALL_F0 -.->|O20 at ram:0xd50013 / residual unknown| CALL_UNKNOWN_F0_C2
+CALL_F0 -->|O24 at ram:0xd50017 / direct| CALL_F7
+CALL_F0 -->|O32 at ram:0xd5001f / listed candidate| CALL_F5
 CALL_UNKNOWN_F0_C4{{"Residual target/effect unknown"}}
-CALL_F0 -.->|O31 at ram:0xd5001e / residual unknown| CALL_UNKNOWN_F0_C4
+CALL_F0 -.->|O32 at ram:0xd5001f / residual unknown| CALL_UNKNOWN_F0_C4
+CALL_OUTSIDE_F6_C0["Direct target outside this report<br/>0xf00000"]
+CALL_F6 -->|O1 at ram:0xd51500 / direct| CALL_OUTSIDE_F6_C0
+CALL_F7 -->|O1 at ram:0xd51600 / direct| CALL_F6
 classDef reportFunction fill:#e8f3ff,stroke:#247ba0,stroke-width:2px,color:#17212b;
 classDef externalTarget fill:#f4f4f4,stroke:#777,stroke-dasharray:3 3,color:#333;
 classDef unresolvedTarget fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
@@ -37,16 +41,18 @@ class CALL_F2 reportFunction;
 class CALL_F3 reportFunction;
 class CALL_F4 reportFunction;
 class CALL_F5 reportFunction;
+class CALL_F6 reportFunction;
+class CALL_F7 reportFunction;
 class CALL_UNKNOWN_F0_C0 unresolvedTarget;
 class CALL_UNKNOWN_F0_C1 unresolvedTarget;
 class CALL_UNKNOWN_F0_C2 unresolvedTarget;
-class CALL_OUTSIDE_F0_C3 externalTarget;
 class CALL_UNKNOWN_F0_C4 unresolvedTarget;
+class CALL_OUTSIDE_F6_C0 externalTarget;
 ```
 
 ## Analysis-owned target view
 
-Interprocedural queries use immutable view `psm-model-sha256-v12-b12e764fc20c12639b8c0ce8529306e026a4d5a795b666fa5a3021c2a7288015` (epoch 1) pinned to Global DFG target revision 3. This view supplies the call graph and traversal queries without publishing derived rows into the shared target registry.
+Interprocedural queries use immutable view `psm-model-sha256-v12-872a7e56b325c366bea7700882e19a8e52d3472ef0fe862e35e035710192ecc5` (epoch 1) pinned to Global DFG target revision 3. This view supplies the call graph and traversal queries without publishing derived rows into the shared target registry.
 
 ## Analysis boundary
 
@@ -64,6 +70,8 @@ Register aliases below are fixture labels for exact byte ranges; calling-convent
 | vehicle_virtual_destructor | none | no | none |
 | vehicle_virtual_query | none | no | none |
 | ped_virtual_query | none | no | none |
+| release_object_adapter | none | no | none |
+| release_object_wrapper | none | no | none |
 
 ### Resolved function calling conventions
 
@@ -77,21 +85,25 @@ The service applies an explicit profile when one is configured. Register rows sh
 | vehicle_virtual_destructor | function override | `microsoft-x64.windows.v1` | #0 integer/pointer: RCX (register offset 0x8, 8 bytes)<br/>#0 scalar float: XMM0_Qa (register offset 0x100, 8 bytes)<br/>#1 integer/pointer: RDX (register offset 0x10, 8 bytes)<br/>#1 scalar float: XMM1_Qa (register offset 0x108, 8 bytes)<br/>#2 integer/pointer: R8 (register offset 0x40, 8 bytes)<br/>#2 scalar float: XMM2_Qa (register offset 0x110, 8 bytes)<br/>#3 integer/pointer: R9 (register offset 0x48, 8 bytes)<br/>#3 scalar float: XMM3_Qa (register offset 0x118, 8 bytes) | integer/pointer: RAX (register offset 0x0, 8 bytes)<br/>scalar float: XMM0_Qa (register offset 0x100, 8 bytes)<br/>vector: XMM0_vector (register offset 0x100, 16 bytes) | 32 bytes | entry RSP + `0x28`, alignment 8 bytes | RBX (register offset 0x18, 8 bytes), RSP (register offset 0x20, 8 bytes), RBP (register offset 0x28, 8 bytes), RSI (register offset 0x30, 8 bytes), RDI (register offset 0x38, 8 bytes), R12 (register offset 0x60, 8 bytes), R13 (register offset 0x68, 8 bytes), R14 (register offset 0x70, 8 bytes), R15 (register offset 0x78, 8 bytes), XMM6 (register offset 0x130, 16 bytes), XMM7 (register offset 0x138, 16 bytes), XMM8 (register offset 0x140, 16 bytes), XMM9 (register offset 0x148, 16 bytes), XMM10 (register offset 0x150, 16 bytes), XMM11 (register offset 0x158, 16 bytes), XMM12 (register offset 0x160, 16 bytes), XMM13 (register offset 0x168, 16 bytes), XMM14 (register offset 0x170, 16 bytes), XMM15 (register offset 0x178, 16 bytes) |
 | vehicle_virtual_query | function override | `microsoft-x64.windows.v1` | #0 integer/pointer: RCX (register offset 0x8, 8 bytes)<br/>#0 scalar float: XMM0_Qa (register offset 0x100, 8 bytes)<br/>#1 integer/pointer: RDX (register offset 0x10, 8 bytes)<br/>#1 scalar float: XMM1_Qa (register offset 0x108, 8 bytes)<br/>#2 integer/pointer: R8 (register offset 0x40, 8 bytes)<br/>#2 scalar float: XMM2_Qa (register offset 0x110, 8 bytes)<br/>#3 integer/pointer: R9 (register offset 0x48, 8 bytes)<br/>#3 scalar float: XMM3_Qa (register offset 0x118, 8 bytes) | integer/pointer: RAX (register offset 0x0, 8 bytes)<br/>scalar float: XMM0_Qa (register offset 0x100, 8 bytes)<br/>vector: XMM0_vector (register offset 0x100, 16 bytes) | 32 bytes | entry RSP + `0x28`, alignment 8 bytes | RBX (register offset 0x18, 8 bytes), RSP (register offset 0x20, 8 bytes), RBP (register offset 0x28, 8 bytes), RSI (register offset 0x30, 8 bytes), RDI (register offset 0x38, 8 bytes), R12 (register offset 0x60, 8 bytes), R13 (register offset 0x68, 8 bytes), R14 (register offset 0x70, 8 bytes), R15 (register offset 0x78, 8 bytes), XMM6 (register offset 0x130, 16 bytes), XMM7 (register offset 0x138, 16 bytes), XMM8 (register offset 0x140, 16 bytes), XMM9 (register offset 0x148, 16 bytes), XMM10 (register offset 0x150, 16 bytes), XMM11 (register offset 0x158, 16 bytes), XMM12 (register offset 0x160, 16 bytes), XMM13 (register offset 0x168, 16 bytes), XMM14 (register offset 0x170, 16 bytes), XMM15 (register offset 0x178, 16 bytes) |
 | ped_virtual_query | function override | `microsoft-x64.windows.v1` | #0 integer/pointer: RCX (register offset 0x8, 8 bytes)<br/>#0 scalar float: XMM0_Qa (register offset 0x100, 8 bytes)<br/>#1 integer/pointer: RDX (register offset 0x10, 8 bytes)<br/>#1 scalar float: XMM1_Qa (register offset 0x108, 8 bytes)<br/>#2 integer/pointer: R8 (register offset 0x40, 8 bytes)<br/>#2 scalar float: XMM2_Qa (register offset 0x110, 8 bytes)<br/>#3 integer/pointer: R9 (register offset 0x48, 8 bytes)<br/>#3 scalar float: XMM3_Qa (register offset 0x118, 8 bytes) | integer/pointer: RAX (register offset 0x0, 8 bytes)<br/>scalar float: XMM0_Qa (register offset 0x100, 8 bytes)<br/>vector: XMM0_vector (register offset 0x100, 16 bytes) | 32 bytes | entry RSP + `0x28`, alignment 8 bytes | RBX (register offset 0x18, 8 bytes), RSP (register offset 0x20, 8 bytes), RBP (register offset 0x28, 8 bytes), RSI (register offset 0x30, 8 bytes), RDI (register offset 0x38, 8 bytes), R12 (register offset 0x60, 8 bytes), R13 (register offset 0x68, 8 bytes), R14 (register offset 0x70, 8 bytes), R15 (register offset 0x78, 8 bytes), XMM6 (register offset 0x130, 16 bytes), XMM7 (register offset 0x138, 16 bytes), XMM8 (register offset 0x140, 16 bytes), XMM9 (register offset 0x148, 16 bytes), XMM10 (register offset 0x150, 16 bytes), XMM11 (register offset 0x158, 16 bytes), XMM12 (register offset 0x160, 16 bytes), XMM13 (register offset 0x168, 16 bytes), XMM14 (register offset 0x170, 16 bytes), XMM15 (register offset 0x178, 16 bytes) |
+| release_object_adapter | function override | `microsoft-x64.windows.v1` | #0 integer/pointer: RCX (register offset 0x8, 8 bytes)<br/>#0 scalar float: XMM0_Qa (register offset 0x100, 8 bytes)<br/>#1 integer/pointer: RDX (register offset 0x10, 8 bytes)<br/>#1 scalar float: XMM1_Qa (register offset 0x108, 8 bytes)<br/>#2 integer/pointer: R8 (register offset 0x40, 8 bytes)<br/>#2 scalar float: XMM2_Qa (register offset 0x110, 8 bytes)<br/>#3 integer/pointer: R9 (register offset 0x48, 8 bytes)<br/>#3 scalar float: XMM3_Qa (register offset 0x118, 8 bytes) | integer/pointer: RAX (register offset 0x0, 8 bytes)<br/>scalar float: XMM0_Qa (register offset 0x100, 8 bytes)<br/>vector: XMM0_vector (register offset 0x100, 16 bytes) | 32 bytes | entry RSP + `0x28`, alignment 8 bytes | RBX (register offset 0x18, 8 bytes), RSP (register offset 0x20, 8 bytes), RBP (register offset 0x28, 8 bytes), RSI (register offset 0x30, 8 bytes), RDI (register offset 0x38, 8 bytes), R12 (register offset 0x60, 8 bytes), R13 (register offset 0x68, 8 bytes), R14 (register offset 0x70, 8 bytes), R15 (register offset 0x78, 8 bytes), XMM6 (register offset 0x130, 16 bytes), XMM7 (register offset 0x138, 16 bytes), XMM8 (register offset 0x140, 16 bytes), XMM9 (register offset 0x148, 16 bytes), XMM10 (register offset 0x150, 16 bytes), XMM11 (register offset 0x158, 16 bytes), XMM12 (register offset 0x160, 16 bytes), XMM13 (register offset 0x168, 16 bytes), XMM14 (register offset 0x170, 16 bytes), XMM15 (register offset 0x178, 16 bytes) |
+| release_object_wrapper | function override | `microsoft-x64.windows.v1` | #0 integer/pointer: RCX (register offset 0x8, 8 bytes)<br/>#0 scalar float: XMM0_Qa (register offset 0x100, 8 bytes)<br/>#1 integer/pointer: RDX (register offset 0x10, 8 bytes)<br/>#1 scalar float: XMM1_Qa (register offset 0x108, 8 bytes)<br/>#2 integer/pointer: R8 (register offset 0x40, 8 bytes)<br/>#2 scalar float: XMM2_Qa (register offset 0x110, 8 bytes)<br/>#3 integer/pointer: R9 (register offset 0x48, 8 bytes)<br/>#3 scalar float: XMM3_Qa (register offset 0x118, 8 bytes) | integer/pointer: RAX (register offset 0x0, 8 bytes)<br/>scalar float: XMM0_Qa (register offset 0x100, 8 bytes)<br/>vector: XMM0_vector (register offset 0x100, 16 bytes) | 32 bytes | entry RSP + `0x28`, alignment 8 bytes | RBX (register offset 0x18, 8 bytes), RSP (register offset 0x20, 8 bytes), RBP (register offset 0x28, 8 bytes), RSI (register offset 0x30, 8 bytes), RDI (register offset 0x38, 8 bytes), R12 (register offset 0x60, 8 bytes), R13 (register offset 0x68, 8 bytes), R14 (register offset 0x70, 8 bytes), R15 (register offset 0x78, 8 bytes), XMM6 (register offset 0x130, 16 bytes), XMM7 (register offset 0x138, 16 bytes), XMM8 (register offset 0x140, 16 bytes), XMM9 (register offset 0x148, 16 bytes), XMM10 (register offset 0x150, 16 bytes), XMM11 (register offset 0x158, 16 bytes), XMM12 (register offset 0x160, 16 bytes), XMM13 (register offset 0x168, 16 bytes), XMM14 (register offset 0x170, 16 bytes), XMM15 (register offset 0x178, 16 bytes) |
 
 ## Function inventory
 
 | Function | Entry | Blocks | Operations | Values | Calls | Memory | CFG complete |
 |---|---|---:|---:|---:|---:|---:|---|
-| construct_destroy_reuse_image | ram:0xd50000 | 6 | 32 | 30 | 5 | 15 | yes |
+| construct_destroy_reuse_image | ram:0xd50000 | 6 | 33 | 31 | 5 | 15 | yes |
 | stale_image_virtual_method | ram:0xd51000 | 1 | 4 | 7 | 0 | 1 | yes |
 | entity_virtual_destructor | ram:0xd51100 | 1 | 4 | 7 | 0 | 1 | yes |
 | vehicle_virtual_destructor | ram:0xd51200 | 1 | 4 | 7 | 0 | 1 | yes |
 | vehicle_virtual_query | ram:0xd51300 | 1 | 4 | 7 | 0 | 1 | yes |
 | ped_virtual_query | ram:0xd51400 | 1 | 4 | 7 | 0 | 1 | yes |
+| release_object_adapter | ram:0xd51500 | 2 | 2 | 3 | 1 | 0 | yes |
+| release_object_wrapper | ram:0xd51600 | 2 | 2 | 3 | 1 | 0 | yes |
 
 ## Query observations
 
-- The Low P-code operation order records Entity vptr installation, Vehicle installation, derived destructor dispatch, base destructor dispatch, the unresolved external deallocator, then Ped installation at the same address.
+- The Low P-code operation order records Entity vptr installation, Vehicle installation, derived destructor dispatch, base destructor dispatch, a direct wrapper and adapter chain ending in an unresolved external deallocator, then Ped installation at the same address.
 - The installed object bytes begin with a different vptr relocation; phase-specific target facts must follow the local STOREs instead of reading that stale image value.
 
 ### Interprocedural call input resolution
@@ -100,10 +112,12 @@ These rows show demand-driven `resolve_call_input` results for ABI-selected regi
 
 | Call site | Callee function | Requested callee location | Callee LOAD | Resolved value / guard | Caller STORE evidence | Result |
 |---|---|---|---|---|---|---|
-| construct_destroy_reuse_image@ram:13959168/g:1/call:13959177:0 | vehicle_virtual_query | `RCX` | No direct callee LOAD supplied | construct_destroy_reuse_image SSA output V7 (`RCX`): local SSA value | No exact caller STORE in query provenance | complete |
-| construct_destroy_reuse_image@ram:13959168/g:1/call:13959183:0 | vehicle_virtual_destructor | `RCX` | No direct callee LOAD supplied | construct_destroy_reuse_image SSA output V11 (`RCX`): local SSA value | No exact caller STORE in query provenance | complete |
-| construct_destroy_reuse_image@ram:13959168/g:1/call:13959189:0 | entity_virtual_destructor | `RCX` | No direct callee LOAD supplied | construct_destroy_reuse_image SSA output V15 (`RCX`): local SSA value | No exact caller STORE in query provenance | complete |
-| construct_destroy_reuse_image@ram:13959168/g:1/call:13959198:0 | ped_virtual_query | `RCX` | No direct callee LOAD supplied | construct_destroy_reuse_image SSA output V21 (`RCX`): local SSA value | No exact caller STORE in query provenance | complete |
+| construct_destroy_reuse_image@ram:13959168/g:1/call:13959175:0 | vehicle_virtual_query | `RCX` | No direct callee LOAD supplied | construct_destroy_reuse_image SSA output V5 (`RCX`): local SSA value | No exact caller STORE in query provenance | complete |
+| construct_destroy_reuse_image@ram:13959168/g:1/call:13959181:0 | vehicle_virtual_destructor | `RCX` | No direct callee LOAD supplied | construct_destroy_reuse_image SSA output V9 (`RCX`): local SSA value | No exact caller STORE in query provenance | complete |
+| construct_destroy_reuse_image@ram:13959168/g:1/call:13959187:0 | entity_virtual_destructor | `RCX` | No direct callee LOAD supplied | construct_destroy_reuse_image SSA output V13 (`RCX`): local SSA value | No exact caller STORE in query provenance | complete |
+| construct_destroy_reuse_image@ram:13959168/g:1/call:13959191:0 | release_object_wrapper | `RCX` | No direct callee LOAD supplied | construct_destroy_reuse_image SSA output V16 (`RCX`): local SSA value | No exact caller STORE in query provenance | complete |
+| construct_destroy_reuse_image@ram:13959168/g:1/call:13959199:0 | ped_virtual_query | `RCX` | No direct callee LOAD supplied | construct_destroy_reuse_image SSA output V22 (`RCX`): local SSA value | No exact caller STORE in query provenance | complete |
+| release_object_wrapper@ram:13964800/g:8/call:13964800:0 | release_object_adapter | `RCX` | No direct callee LOAD supplied | local entry (`register:0x8:8`): ImplicitEntryRef; no persistent local node | No exact caller STORE in query provenance | complete |
 
 ## Function construct_destroy_reuse_image
 
@@ -117,6 +131,8 @@ This commented C sketch explains the fixture's intended behavior; the graph is b
 struct EntityImage { void *vptr; unsigned long long id; unsigned int value; };
 struct VehicleImage : EntityImage { unsigned int vehicle_value; };
 struct PedImage : EntityImage { unsigned int ped_value; };
+void release_object_adapter(void *p) { external_deallocate(p); }
+void release_object_wrapper(void *p) { release_object_adapter(p); }
 void construct_destroy_reuse(EntityImage *p) {
     p->vptr = VT_Entity;             // Base construction phase.
     p->vptr = VT_Vehicle;            // Derived construction completes.
@@ -125,7 +141,7 @@ void construct_destroy_reuse(EntityImage *p) {
     p->vptr[0](p);                   // Possible virtual destructor slot.
     p->vptr = VT_Entity;             // Base destructor phase.
     p->vptr[0](p);
-    external_deallocate(p);
+    release_object_wrapper(p);
     p->vptr = VT_Ped;                // The same address starts another lifetime.
     p->vptr[1](p);
 }
@@ -138,35 +154,36 @@ void construct_destroy_reuse(EntityImage *p) {
 | ram:0xd50000 | 0 | STORE | — | 0x1:8, 0x840000:8, 0x880100:8 |
 | ram:0xd50001 | 0 | STORE | — | 0x1:8, 0x840000:8, 0x880200:8 |
 | ram:0xd50002 | 0 | COPY | u_d502f0:8 | 0x840000:8 |
-| ram:0xd50003 | 0 | INT_ADD | u_d50300:8 | u_d502f0:8, 0x20:8 |
-| ram:0xd50004 | 0 | LOAD | u_d50308:4 | 0x1:8, u_d50300:8 |
-| ram:0xd50005 | 0 | LOAD | u_d50100:8 | 0x1:8, 0x840000:8 |
-| ram:0xd50006 | 0 | INT_ADD | u_d50108:8 | u_d50100:8, 0x8:8 |
-| ram:0xd50007 | 0 | LOAD | u_d50110:8 | 0x1:8, u_d50108:8 |
-| ram:0xd50008 | 0 | COPY | RCX | 0x840000:8 |
-| ram:0xd50009 | 0 | CALLIND | — | u_d50110:8 |
-| ram:0xd5000a | 0 | STORE | — | 0x1:8, 0x840000:8, 0x880200:8 |
-| ram:0xd5000b | 0 | LOAD | u_d50120:8 | 0x1:8, 0x840000:8 |
-| ram:0xd5000c | 0 | INT_ADD | u_d50128:8 | u_d50120:8, 0x0:8 |
-| ram:0xd5000d | 0 | LOAD | u_d50130:8 | 0x1:8, u_d50128:8 |
-| ram:0xd5000e | 0 | COPY | RCX | 0x840000:8 |
-| ram:0xd5000f | 0 | CALLIND | — | u_d50130:8 |
-| ram:0xd50010 | 0 | STORE | — | 0x1:8, 0x840000:8, 0x880100:8 |
-| ram:0xd50011 | 0 | LOAD | u_d50140:8 | 0x1:8, 0x840000:8 |
-| ram:0xd50012 | 0 | INT_ADD | u_d50148:8 | u_d50140:8, 0x0:8 |
-| ram:0xd50013 | 0 | LOAD | u_d50150:8 | 0x1:8, u_d50148:8 |
-| ram:0xd50014 | 0 | COPY | RCX | 0x840000:8 |
-| ram:0xd50015 | 0 | CALLIND | — | u_d50150:8 |
-| ram:0xd50016 | 0 | CALL | — | 0xf00000:8, 0x840000:8 |
-| ram:0xd50017 | 0 | STORE | — | 0x1:8, 0x840000:8, 0x880300:8 |
-| ram:0xd50018 | 0 | INT_ADD | u_d50310:8 | u_d502f0:8, 0x20:8 |
-| ram:0xd50019 | 0 | LOAD | u_d50318:4 | 0x1:8, u_d50310:8 |
-| ram:0xd5001a | 0 | LOAD | u_d50160:8 | 0x1:8, 0x840000:8 |
-| ram:0xd5001b | 0 | INT_ADD | u_d50168:8 | u_d50160:8, 0x8:8 |
-| ram:0xd5001c | 0 | LOAD | u_d50170:8 | 0x1:8, u_d50168:8 |
-| ram:0xd5001d | 0 | COPY | RCX | 0x840000:8 |
-| ram:0xd5001e | 0 | CALLIND | — | u_d50170:8 |
-| ram:0xd5001f | 0 | RETURN | — | 0x0:8 |
+| ram:0xd50003 | 0 | LOAD | u_d50100:8 | 0x1:8, 0x840000:8 |
+| ram:0xd50004 | 0 | INT_ADD | u_d50108:8 | u_d50100:8, 0x8:8 |
+| ram:0xd50005 | 0 | LOAD | u_d50110:8 | 0x1:8, u_d50108:8 |
+| ram:0xd50006 | 0 | COPY | RCX | 0x840000:8 |
+| ram:0xd50007 | 0 | CALLIND | — | u_d50110:8 |
+| ram:0xd50008 | 0 | STORE | — | 0x1:8, 0x840000:8, 0x880200:8 |
+| ram:0xd50009 | 0 | LOAD | u_d50120:8 | 0x1:8, 0x840000:8 |
+| ram:0xd5000a | 0 | INT_ADD | u_d50128:8 | u_d50120:8, 0x0:8 |
+| ram:0xd5000b | 0 | LOAD | u_d50130:8 | 0x1:8, u_d50128:8 |
+| ram:0xd5000c | 0 | COPY | RCX | 0x840000:8 |
+| ram:0xd5000d | 0 | CALLIND | — | u_d50130:8 |
+| ram:0xd5000e | 0 | STORE | — | 0x1:8, 0x840000:8, 0x880100:8 |
+| ram:0xd5000f | 0 | LOAD | u_d50140:8 | 0x1:8, 0x840000:8 |
+| ram:0xd50010 | 0 | INT_ADD | u_d50148:8 | u_d50140:8, 0x0:8 |
+| ram:0xd50011 | 0 | LOAD | u_d50150:8 | 0x1:8, u_d50148:8 |
+| ram:0xd50012 | 0 | COPY | RCX | 0x840000:8 |
+| ram:0xd50013 | 0 | CALLIND | — | u_d50150:8 |
+| ram:0xd50014 | 0 | INT_ADD | u_d50300:8 | u_d502f0:8, 0x20:8 |
+| ram:0xd50015 | 0 | LOAD | u_d50308:4 | 0x1:8, u_d50300:8 |
+| ram:0xd50016 | 0 | COPY | RCX | u_d502f0:8 |
+| ram:0xd50017 | 0 | CALL | — | 0xd51600:8, 0x840000:8 |
+| ram:0xd50018 | 0 | STORE | — | 0x1:8, 0x840000:8, 0x880300:8 |
+| ram:0xd50019 | 0 | INT_ADD | u_d50310:8 | u_d502f0:8, 0x20:8 |
+| ram:0xd5001a | 0 | LOAD | u_d50318:4 | 0x1:8, u_d50310:8 |
+| ram:0xd5001b | 0 | LOAD | u_d50160:8 | 0x1:8, 0x840000:8 |
+| ram:0xd5001c | 0 | INT_ADD | u_d50168:8 | u_d50160:8, 0x8:8 |
+| ram:0xd5001d | 0 | LOAD | u_d50170:8 | 0x1:8, u_d50168:8 |
+| ram:0xd5001e | 0 | COPY | RCX | 0x840000:8 |
+| ram:0xd5001f | 0 | CALLIND | — | u_d50170:8 |
+| ram:0xd50020 | 0 | RETURN | — | 0x0:8 |
 
 ### Installed machine-image inputs
 
@@ -197,12 +214,12 @@ These exact bytes and relocation formulas were installed in the shared Global DF
 ```mermaid
 flowchart TD
 F0_ENTRY([function entry])
-F0_B1["B1\nram:0xd50000 … ram:0xd50009\nops=10"]
-F0_B2["B2\nram:0xd5000a … ram:0xd5000f\nops=6"]
-F0_B3["B3\nram:0xd50010 … ram:0xd50015\nops=6"]
-F0_B4["B4\nram:0xd50016 … ram:0xd50016\nops=1"]
-F0_B5["B5\nram:0xd50017 … ram:0xd5001e\nops=8"]
-F0_B6["B6\nram:0xd5001f … ram:0xd5001f\nops=1"]
+F0_B1["B1\nram:0xd50000 … ram:0xd50007\nops=8"]
+F0_B2["B2\nram:0xd50008 … ram:0xd5000d\nops=6"]
+F0_B3["B3\nram:0xd5000e … ram:0xd50013\nops=6"]
+F0_B4["B4\nram:0xd50014 … ram:0xd50017\nops=4"]
+F0_B5["B5\nram:0xd50018 … ram:0xd5001f\nops=8"]
+F0_B6["B6\nram:0xd50020 … ram:0xd50020\nops=1"]
 F0_ENTRY -->|entry e1| F0_B1
 F0_B1 -->|e2 unconditional / in-slot 0| F0_B2
 F0_B2 -->|e3 unconditional / in-slot 0| F0_B3
@@ -230,153 +247,157 @@ classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 
 ```mermaid
 flowchart LR
-F0_V3["V3 SSA output\nu_d50308:4"]
-F0_V7["V7 SSA output\nRCX"]
-F0_V11["V11 SSA output\nRCX"]
-F0_V15["V15 SSA output\nRCX"]
-F0_V17["V17 SSA output\nu_d50318:4"]
-F0_V21["V21 SSA output\nRCX"]
-F0_V22["V22 constant\n0x1:8\n0x1"]
-class F0_V22 constantValue;
-F0_V23["V23 constant\n0x840000:8\n0x840000"]
+F0_V5["V5 SSA output\nRCX"]
+F0_V9["V9 SSA output\nRCX"]
+F0_V13["V13 SSA output\nRCX"]
+F0_V15["V15 SSA output\nu_d50308:4"]
+F0_V16["V16 SSA output\nRCX"]
+F0_V18["V18 SSA output\nu_d50318:4"]
+F0_V22["V22 SSA output\nRCX"]
+F0_V23["V23 constant\n0x1:8\n0x1"]
 class F0_V23 constantValue;
-F0_V24["V24 constant\n0x880100:8\n0x880100"]
+F0_V24["V24 constant\n0x840000:8\n0x840000"]
 class F0_V24 constantValue;
-F0_V25["V25 constant\n0x880200:8\n0x880200"]
+F0_V25["V25 constant\n0x880100:8\n0x880100"]
 class F0_V25 constantValue;
-F0_V26["V26 constant\n0x20:8\n0x20"]
+F0_V26["V26 constant\n0x880200:8\n0x880200"]
 class F0_V26 constantValue;
 F0_V27["V27 constant\n0x8:8\n0x8"]
 class F0_V27 constantValue;
 F0_V28["V28 constant\n0x0:8\n0x0"]
 class F0_V28 constantValue;
-F0_V29["V29 constant\n0xf00000:8\n0xf00000"]
+F0_V29["V29 constant\n0x20:8\n0x20"]
 class F0_V29 constantValue;
-F0_V30["V30 constant\n0x880300:8\n0x880300"]
+F0_V30["V30 constant\n0xd51600:8\n0xd51600"]
 class F0_V30 constantValue;
+F0_V31["V31 constant\n0x880300:8\n0x880300"]
+class F0_V31 constantValue;
 F0_O1["O1 STORE\nB1"]
 class F0_O1 loadStoreOperation;
 F0_O2["O2 STORE\nB1"]
 class F0_O2 loadStoreOperation;
 F0_O3["O3 COPY\nB1"]
-F0_O4["O4 INT_ADD\nB1"]
-F0_O5["O5 LOAD\nB1"]
-class F0_O5 loadStoreOperation;
+F0_O4["O4 LOAD\nB1"]
+class F0_O4 loadStoreOperation;
+F0_O5["O5 INT_ADD\nB1"]
 F0_O6["O6 LOAD\nB1"]
 class F0_O6 loadStoreOperation;
-F0_O7["O7 INT_ADD\nB1"]
-F0_O8["O8 LOAD\nB1"]
-class F0_O8 loadStoreOperation;
-F0_O9["O9 COPY\nB1"]
-F0_O10["O10 CALLIND\nB1"]
-F0_O11["O11 STORE\nB2"]
-class F0_O11 loadStoreOperation;
+F0_O7["O7 COPY\nB1"]
+F0_O8["O8 CALLIND\nB1"]
+F0_O9["O9 STORE\nB2"]
+class F0_O9 loadStoreOperation;
+F0_O10["O10 LOAD\nB2"]
+class F0_O10 loadStoreOperation;
+F0_O11["O11 INT_ADD\nB2"]
 F0_O12["O12 LOAD\nB2"]
 class F0_O12 loadStoreOperation;
-F0_O13["O13 INT_ADD\nB2"]
-F0_O14["O14 LOAD\nB2"]
-class F0_O14 loadStoreOperation;
-F0_O15["O15 COPY\nB2"]
-F0_O16["O16 CALLIND\nB2"]
-F0_O17["O17 STORE\nB3"]
-class F0_O17 loadStoreOperation;
+F0_O13["O13 COPY\nB2"]
+F0_O14["O14 CALLIND\nB2"]
+F0_O15["O15 STORE\nB3"]
+class F0_O15 loadStoreOperation;
+F0_O16["O16 LOAD\nB3"]
+class F0_O16 loadStoreOperation;
+F0_O17["O17 INT_ADD\nB3"]
 F0_O18["O18 LOAD\nB3"]
 class F0_O18 loadStoreOperation;
-F0_O19["O19 INT_ADD\nB3"]
-F0_O20["O20 LOAD\nB3"]
-class F0_O20 loadStoreOperation;
-F0_O21["O21 COPY\nB3"]
-F0_O22["O22 CALLIND\nB3"]
-F0_O23["O23 CALL\nB4"]
-F0_O24["O24 STORE\nB5"]
-class F0_O24 loadStoreOperation;
-F0_O25["O25 INT_ADD\nB5"]
-F0_O26["O26 LOAD\nB5"]
-class F0_O26 loadStoreOperation;
+F0_O19["O19 COPY\nB3"]
+F0_O20["O20 CALLIND\nB3"]
+F0_O21["O21 INT_ADD\nB4"]
+F0_O22["O22 LOAD\nB4"]
+class F0_O22 loadStoreOperation;
+F0_O23["O23 COPY\nB4"]
+F0_O24["O24 CALL\nB4"]
+F0_O25["O25 STORE\nB5"]
+class F0_O25 loadStoreOperation;
+F0_O26["O26 INT_ADD\nB5"]
 F0_O27["O27 LOAD\nB5"]
 class F0_O27 loadStoreOperation;
-F0_O28["O28 INT_ADD\nB5"]
-F0_O29["O29 LOAD\nB5"]
-class F0_O29 loadStoreOperation;
-F0_O30["O30 COPY\nB5"]
-F0_O31["O31 CALLIND\nB5"]
-F0_O32["O32 RETURN\nB6"]
-F0_V22 -->|input 0| F0_O1
-F0_V23 -->|input 1| F0_O1
-F0_V24 -->|input 2| F0_O1
-F0_V22 -->|input 0| F0_O2
-F0_V23 -->|input 1| F0_O2
-F0_V25 -->|input 2| F0_O2
-F0_V23 -->|input 0| F0_O3
-F0_O3 -->|writes u_d502f0:8 / input 0| F0_O4
-F0_V26 -->|input 1| F0_O4
-F0_V22 -->|input 0| F0_O5
-F0_O4 -->|writes u_d50300:8 / input 1| F0_O5
-F0_O5 -->|writes u_d50308:4| F0_V3
-F0_V22 -->|input 0| F0_O6
-F0_V23 -->|input 1| F0_O6
-F0_O6 -->|writes u_d50100:8 / input 0| F0_O7
-F0_V27 -->|input 1| F0_O7
-F0_V22 -->|input 0| F0_O8
-F0_O7 -->|writes u_d50108:8 / input 1| F0_O8
+F0_O28["O28 LOAD\nB5"]
+class F0_O28 loadStoreOperation;
+F0_O29["O29 INT_ADD\nB5"]
+F0_O30["O30 LOAD\nB5"]
+class F0_O30 loadStoreOperation;
+F0_O31["O31 COPY\nB5"]
+F0_O32["O32 CALLIND\nB5"]
+F0_O33["O33 RETURN\nB6"]
+F0_V23 -->|input 0| F0_O1
+F0_V24 -->|input 1| F0_O1
+F0_V25 -->|input 2| F0_O1
+F0_V23 -->|input 0| F0_O2
+F0_V24 -->|input 1| F0_O2
+F0_V26 -->|input 2| F0_O2
+F0_V24 -->|input 0| F0_O3
+F0_V23 -->|input 0| F0_O4
+F0_V24 -->|input 1| F0_O4
+F0_O4 -->|writes u_d50100:8 / input 0| F0_O5
+F0_V27 -->|input 1| F0_O5
+F0_V23 -->|input 0| F0_O6
+F0_O5 -->|writes u_d50108:8 / input 1| F0_O6
+F0_V24 -->|input 0| F0_O7
+F0_O7 -->|writes RCX| F0_V5
+F0_O6 -->|writes u_d50110:8 / input 0| F0_O8
 F0_V23 -->|input 0| F0_O9
-F0_O9 -->|writes RCX| F0_V7
-F0_O8 -->|writes u_d50110:8 / input 0| F0_O10
-F0_V22 -->|input 0| F0_O11
-F0_V23 -->|input 1| F0_O11
-F0_V25 -->|input 2| F0_O11
-F0_V22 -->|input 0| F0_O12
-F0_V23 -->|input 1| F0_O12
-F0_O12 -->|writes u_d50120:8 / input 0| F0_O13
-F0_V28 -->|input 1| F0_O13
-F0_V22 -->|input 0| F0_O14
-F0_O13 -->|writes u_d50128:8 / input 1| F0_O14
+F0_V24 -->|input 1| F0_O9
+F0_V26 -->|input 2| F0_O9
+F0_V23 -->|input 0| F0_O10
+F0_V24 -->|input 1| F0_O10
+F0_O10 -->|writes u_d50120:8 / input 0| F0_O11
+F0_V28 -->|input 1| F0_O11
+F0_V23 -->|input 0| F0_O12
+F0_O11 -->|writes u_d50128:8 / input 1| F0_O12
+F0_V24 -->|input 0| F0_O13
+F0_O13 -->|writes RCX| F0_V9
+F0_O12 -->|writes u_d50130:8 / input 0| F0_O14
 F0_V23 -->|input 0| F0_O15
-F0_O15 -->|writes RCX| F0_V11
-F0_O14 -->|writes u_d50130:8 / input 0| F0_O16
-F0_V22 -->|input 0| F0_O17
-F0_V23 -->|input 1| F0_O17
-F0_V24 -->|input 2| F0_O17
-F0_V22 -->|input 0| F0_O18
-F0_V23 -->|input 1| F0_O18
-F0_O18 -->|writes u_d50140:8 / input 0| F0_O19
-F0_V28 -->|input 1| F0_O19
-F0_V22 -->|input 0| F0_O20
-F0_O19 -->|writes u_d50148:8 / input 1| F0_O20
-F0_V23 -->|input 0| F0_O21
-F0_O21 -->|writes RCX| F0_V15
-F0_O20 -->|writes u_d50150:8 / input 0| F0_O22
-F0_V29 -->|input 0| F0_O23
-F0_V23 -->|input 1| F0_O23
-F0_V22 -->|input 0| F0_O24
-F0_V23 -->|input 1| F0_O24
-F0_V30 -->|input 2| F0_O24
-F0_O3 -->|writes u_d502f0:8 / input 0| F0_O25
-F0_V26 -->|input 1| F0_O25
-F0_V22 -->|input 0| F0_O26
-F0_O25 -->|writes u_d50310:8 / input 1| F0_O26
-F0_O26 -->|writes u_d50318:4| F0_V17
-F0_V22 -->|input 0| F0_O27
-F0_V23 -->|input 1| F0_O27
-F0_O27 -->|writes u_d50160:8 / input 0| F0_O28
-F0_V27 -->|input 1| F0_O28
-F0_V22 -->|input 0| F0_O29
-F0_O28 -->|writes u_d50168:8 / input 1| F0_O29
+F0_V24 -->|input 1| F0_O15
+F0_V25 -->|input 2| F0_O15
+F0_V23 -->|input 0| F0_O16
+F0_V24 -->|input 1| F0_O16
+F0_O16 -->|writes u_d50140:8 / input 0| F0_O17
+F0_V28 -->|input 1| F0_O17
+F0_V23 -->|input 0| F0_O18
+F0_O17 -->|writes u_d50148:8 / input 1| F0_O18
+F0_V24 -->|input 0| F0_O19
+F0_O19 -->|writes RCX| F0_V13
+F0_O18 -->|writes u_d50150:8 / input 0| F0_O20
+F0_O3 -->|writes u_d502f0:8 / input 0| F0_O21
+F0_V29 -->|input 1| F0_O21
+F0_V23 -->|input 0| F0_O22
+F0_O21 -->|writes u_d50300:8 / input 1| F0_O22
+F0_O22 -->|writes u_d50308:4| F0_V15
+F0_O3 -->|writes u_d502f0:8 / input 0| F0_O23
+F0_O23 -->|writes RCX| F0_V16
+F0_V30 -->|input 0| F0_O24
+F0_V24 -->|input 1| F0_O24
+F0_V23 -->|input 0| F0_O25
+F0_V24 -->|input 1| F0_O25
+F0_V31 -->|input 2| F0_O25
+F0_O3 -->|writes u_d502f0:8 / input 0| F0_O26
+F0_V29 -->|input 1| F0_O26
+F0_V23 -->|input 0| F0_O27
+F0_O26 -->|writes u_d50310:8 / input 1| F0_O27
+F0_O27 -->|writes u_d50318:4| F0_V18
+F0_V23 -->|input 0| F0_O28
+F0_V24 -->|input 1| F0_O28
+F0_O28 -->|writes u_d50160:8 / input 0| F0_O29
+F0_V27 -->|input 1| F0_O29
 F0_V23 -->|input 0| F0_O30
-F0_O30 -->|writes RCX| F0_V21
-F0_O29 -->|writes u_d50170:8 / input 0| F0_O31
-F0_V28 -->|input 0| F0_O32
+F0_O29 -->|writes u_d50168:8 / input 1| F0_O30
+F0_V24 -->|input 0| F0_O31
+F0_O31 -->|writes RCX| F0_V22
+F0_O30 -->|writes u_d50170:8 / input 0| F0_O32
+F0_V28 -->|input 0| F0_O33
 F0_GM_ram_8650752_8{{"GLOBAL ram [0x840000, 0x840008&#41;"}}
 class F0_GM_ram_8650752_8 globalMemory;
 F0_O1 -->|STORE writes ram:0x840000 &#40;8 bytes&#41;| F0_GM_ram_8650752_8
 F0_O2 -->|STORE writes ram:0x840000 &#40;8 bytes&#41;| F0_GM_ram_8650752_8
-F0_GM_ram_8650752_8 -->|LOAD reads ram:0x840000 &#40;8 bytes&#41;| F0_O6
-F0_O11 -->|STORE writes ram:0x840000 &#40;8 bytes&#41;| F0_GM_ram_8650752_8
-F0_GM_ram_8650752_8 -->|LOAD reads ram:0x840000 &#40;8 bytes&#41;| F0_O12
-F0_O17 -->|STORE writes ram:0x840000 &#40;8 bytes&#41;| F0_GM_ram_8650752_8
-F0_GM_ram_8650752_8 -->|LOAD reads ram:0x840000 &#40;8 bytes&#41;| F0_O18
-F0_O24 -->|STORE writes ram:0x840000 &#40;8 bytes&#41;| F0_GM_ram_8650752_8
-F0_GM_ram_8650752_8 -->|LOAD reads ram:0x840000 &#40;8 bytes&#41;| F0_O27
+F0_GM_ram_8650752_8 -->|LOAD reads ram:0x840000 &#40;8 bytes&#41;| F0_O4
+F0_O9 -->|STORE writes ram:0x840000 &#40;8 bytes&#41;| F0_GM_ram_8650752_8
+F0_GM_ram_8650752_8 -->|LOAD reads ram:0x840000 &#40;8 bytes&#41;| F0_O10
+F0_O15 -->|STORE writes ram:0x840000 &#40;8 bytes&#41;| F0_GM_ram_8650752_8
+F0_GM_ram_8650752_8 -->|LOAD reads ram:0x840000 &#40;8 bytes&#41;| F0_O16
+F0_O25 -->|STORE writes ram:0x840000 &#40;8 bytes&#41;| F0_GM_ram_8650752_8
+F0_GM_ram_8650752_8 -->|LOAD reads ram:0x840000 &#40;8 bytes&#41;| F0_O28
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef globalMemory fill:#cfe2f3,stroke:#3d85c6,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
@@ -387,38 +408,39 @@ classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#
 
 | Op | Block | Address + ordinal | Low P-code | SSA inputs | SSA output | Local guard | Guard precision |
 |---:|---:|---|---|---|---|---|---|
-| O1 | B1 | ram:0xd50000 + 0 | STORE | V22, V23, V24 | — | true | exact under CFG |
-| O2 | B1 | ram:0xd50001 + 0 | STORE | V22, V23, V25 | — | true | exact under CFG |
-| O3 | B1 | ram:0xd50002 + 0 | COPY | V23 | V1 | true | exact under CFG |
-| O4 | B1 | ram:0xd50003 + 0 | INT_ADD | V1, V26 | V2 | true | exact under CFG |
-| O5 | B1 | ram:0xd50004 + 0 | LOAD | V22, V2 | V3 | true | exact under CFG |
-| O6 | B1 | ram:0xd50005 + 0 | LOAD | V22, V23 | V4 | true | exact under CFG |
-| O7 | B1 | ram:0xd50006 + 0 | INT_ADD | V4, V27 | V5 | true | exact under CFG |
-| O8 | B1 | ram:0xd50007 + 0 | LOAD | V22, V5 | V6 | true | exact under CFG |
-| O9 | B1 | ram:0xd50008 + 0 | COPY | V23 | V7 | true | exact under CFG |
-| O10 | B1 | ram:0xd50009 + 0 | CALLIND | V6 | — | true | exact under CFG |
-| O11 | B2 | ram:0xd5000a + 0 | STORE | V22, V23, V25 | — | true | exact under CFG |
-| O12 | B2 | ram:0xd5000b + 0 | LOAD | V22, V23 | V8 | true | exact under CFG |
-| O13 | B2 | ram:0xd5000c + 0 | INT_ADD | V8, V28 | V9 | true | exact under CFG |
-| O14 | B2 | ram:0xd5000d + 0 | LOAD | V22, V9 | V10 | true | exact under CFG |
-| O15 | B2 | ram:0xd5000e + 0 | COPY | V23 | V11 | true | exact under CFG |
-| O16 | B2 | ram:0xd5000f + 0 | CALLIND | V10 | — | true | exact under CFG |
-| O17 | B3 | ram:0xd50010 + 0 | STORE | V22, V23, V24 | — | true | exact under CFG |
-| O18 | B3 | ram:0xd50011 + 0 | LOAD | V22, V23 | V12 | true | exact under CFG |
-| O19 | B3 | ram:0xd50012 + 0 | INT_ADD | V12, V28 | V13 | true | exact under CFG |
-| O20 | B3 | ram:0xd50013 + 0 | LOAD | V22, V13 | V14 | true | exact under CFG |
-| O21 | B3 | ram:0xd50014 + 0 | COPY | V23 | V15 | true | exact under CFG |
-| O22 | B3 | ram:0xd50015 + 0 | CALLIND | V14 | — | true | exact under CFG |
-| O23 | B4 | ram:0xd50016 + 0 | CALL | V29, V23 | — | true | exact under CFG |
-| O24 | B5 | ram:0xd50017 + 0 | STORE | V22, V23, V30 | — | true | exact under CFG |
-| O25 | B5 | ram:0xd50018 + 0 | INT_ADD | V1, V26 | V16 | true | exact under CFG |
-| O26 | B5 | ram:0xd50019 + 0 | LOAD | V22, V16 | V17 | true | exact under CFG |
-| O27 | B5 | ram:0xd5001a + 0 | LOAD | V22, V23 | V18 | true | exact under CFG |
-| O28 | B5 | ram:0xd5001b + 0 | INT_ADD | V18, V27 | V19 | true | exact under CFG |
-| O29 | B5 | ram:0xd5001c + 0 | LOAD | V22, V19 | V20 | true | exact under CFG |
-| O30 | B5 | ram:0xd5001d + 0 | COPY | V23 | V21 | true | exact under CFG |
-| O31 | B5 | ram:0xd5001e + 0 | CALLIND | V20 | — | true | exact under CFG |
-| O32 | B6 | ram:0xd5001f + 0 | RETURN | V28 | — | true | exact under CFG |
+| O1 | B1 | ram:0xd50000 + 0 | STORE | V23, V24, V25 | — | true | exact under CFG |
+| O2 | B1 | ram:0xd50001 + 0 | STORE | V23, V24, V26 | — | true | exact under CFG |
+| O3 | B1 | ram:0xd50002 + 0 | COPY | V24 | V1 | true | exact under CFG |
+| O4 | B1 | ram:0xd50003 + 0 | LOAD | V23, V24 | V2 | true | exact under CFG |
+| O5 | B1 | ram:0xd50004 + 0 | INT_ADD | V2, V27 | V3 | true | exact under CFG |
+| O6 | B1 | ram:0xd50005 + 0 | LOAD | V23, V3 | V4 | true | exact under CFG |
+| O7 | B1 | ram:0xd50006 + 0 | COPY | V24 | V5 | true | exact under CFG |
+| O8 | B1 | ram:0xd50007 + 0 | CALLIND | V4 | — | true | exact under CFG |
+| O9 | B2 | ram:0xd50008 + 0 | STORE | V23, V24, V26 | — | true | exact under CFG |
+| O10 | B2 | ram:0xd50009 + 0 | LOAD | V23, V24 | V6 | true | exact under CFG |
+| O11 | B2 | ram:0xd5000a + 0 | INT_ADD | V6, V28 | V7 | true | exact under CFG |
+| O12 | B2 | ram:0xd5000b + 0 | LOAD | V23, V7 | V8 | true | exact under CFG |
+| O13 | B2 | ram:0xd5000c + 0 | COPY | V24 | V9 | true | exact under CFG |
+| O14 | B2 | ram:0xd5000d + 0 | CALLIND | V8 | — | true | exact under CFG |
+| O15 | B3 | ram:0xd5000e + 0 | STORE | V23, V24, V25 | — | true | exact under CFG |
+| O16 | B3 | ram:0xd5000f + 0 | LOAD | V23, V24 | V10 | true | exact under CFG |
+| O17 | B3 | ram:0xd50010 + 0 | INT_ADD | V10, V28 | V11 | true | exact under CFG |
+| O18 | B3 | ram:0xd50011 + 0 | LOAD | V23, V11 | V12 | true | exact under CFG |
+| O19 | B3 | ram:0xd50012 + 0 | COPY | V24 | V13 | true | exact under CFG |
+| O20 | B3 | ram:0xd50013 + 0 | CALLIND | V12 | — | true | exact under CFG |
+| O21 | B4 | ram:0xd50014 + 0 | INT_ADD | V1, V29 | V14 | true | exact under CFG |
+| O22 | B4 | ram:0xd50015 + 0 | LOAD | V23, V14 | V15 | true | exact under CFG |
+| O23 | B4 | ram:0xd50016 + 0 | COPY | V1 | V16 | true | exact under CFG |
+| O24 | B4 | ram:0xd50017 + 0 | CALL | V30, V24 | — | true | exact under CFG |
+| O25 | B5 | ram:0xd50018 + 0 | STORE | V23, V24, V31 | — | true | exact under CFG |
+| O26 | B5 | ram:0xd50019 + 0 | INT_ADD | V1, V29 | V17 | true | exact under CFG |
+| O27 | B5 | ram:0xd5001a + 0 | LOAD | V23, V17 | V18 | true | exact under CFG |
+| O28 | B5 | ram:0xd5001b + 0 | LOAD | V23, V24 | V19 | true | exact under CFG |
+| O29 | B5 | ram:0xd5001c + 0 | INT_ADD | V19, V27 | V20 | true | exact under CFG |
+| O30 | B5 | ram:0xd5001d + 0 | LOAD | V23, V20 | V21 | true | exact under CFG |
+| O31 | B5 | ram:0xd5001e + 0 | COPY | V24 | V22 | true | exact under CFG |
+| O32 | B5 | ram:0xd5001f + 0 | CALLIND | V21 | — | true | exact under CFG |
+| O33 | B6 | ram:0xd50020 + 0 | RETURN | V28 | — | true | exact under CFG |
 </details>
 
 ### SSA values and sparse entries
@@ -429,35 +451,36 @@ classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#
 | Value | Kind | Storage | Definition | Constant | Ordered inputs / PHI edges | Persistent |
 |---:|---|---|---:|---:|---|---|
 | V1 | SSA output | u_d502f0:8 | O3 | — |  | yes |
-| V2 | SSA output | u_d50300:8 | O4 | — |  | yes |
-| V3 | SSA output | u_d50308:4 | O5 | — |  | yes |
-| V4 | SSA output | u_d50100:8 | O6 | — |  | yes |
-| V5 | SSA output | u_d50108:8 | O7 | — |  | yes |
-| V6 | SSA output | u_d50110:8 | O8 | — |  | yes |
-| V7 | SSA output | RCX | O9 | — |  | yes |
-| V8 | SSA output | u_d50120:8 | O12 | — |  | yes |
-| V9 | SSA output | u_d50128:8 | O13 | — |  | yes |
-| V10 | SSA output | u_d50130:8 | O14 | — |  | yes |
-| V11 | SSA output | RCX | O15 | — |  | yes |
-| V12 | SSA output | u_d50140:8 | O18 | — |  | yes |
-| V13 | SSA output | u_d50148:8 | O19 | — |  | yes |
-| V14 | SSA output | u_d50150:8 | O20 | — |  | yes |
-| V15 | SSA output | RCX | O21 | — |  | yes |
-| V16 | SSA output | u_d50310:8 | O25 | — |  | yes |
-| V17 | SSA output | u_d50318:4 | O26 | — |  | yes |
-| V18 | SSA output | u_d50160:8 | O27 | — |  | yes |
-| V19 | SSA output | u_d50168:8 | O28 | — |  | yes |
-| V20 | SSA output | u_d50170:8 | O29 | — |  | yes |
-| V21 | SSA output | RCX | O30 | — |  | yes |
-| V22 | constant | 0x1:8 | — | 0x1 |  | yes |
-| V23 | constant | 0x840000:8 | — | 0x840000 |  | yes |
-| V24 | constant | 0x880100:8 | — | 0x880100 |  | yes |
-| V25 | constant | 0x880200:8 | — | 0x880200 |  | yes |
-| V26 | constant | 0x20:8 | — | 0x20 |  | yes |
+| V2 | SSA output | u_d50100:8 | O4 | — |  | yes |
+| V3 | SSA output | u_d50108:8 | O5 | — |  | yes |
+| V4 | SSA output | u_d50110:8 | O6 | — |  | yes |
+| V5 | SSA output | RCX | O7 | — |  | yes |
+| V6 | SSA output | u_d50120:8 | O10 | — |  | yes |
+| V7 | SSA output | u_d50128:8 | O11 | — |  | yes |
+| V8 | SSA output | u_d50130:8 | O12 | — |  | yes |
+| V9 | SSA output | RCX | O13 | — |  | yes |
+| V10 | SSA output | u_d50140:8 | O16 | — |  | yes |
+| V11 | SSA output | u_d50148:8 | O17 | — |  | yes |
+| V12 | SSA output | u_d50150:8 | O18 | — |  | yes |
+| V13 | SSA output | RCX | O19 | — |  | yes |
+| V14 | SSA output | u_d50300:8 | O21 | — |  | yes |
+| V15 | SSA output | u_d50308:4 | O22 | — |  | yes |
+| V16 | SSA output | RCX | O23 | — |  | yes |
+| V17 | SSA output | u_d50310:8 | O26 | — |  | yes |
+| V18 | SSA output | u_d50318:4 | O27 | — |  | yes |
+| V19 | SSA output | u_d50160:8 | O28 | — |  | yes |
+| V20 | SSA output | u_d50168:8 | O29 | — |  | yes |
+| V21 | SSA output | u_d50170:8 | O30 | — |  | yes |
+| V22 | SSA output | RCX | O31 | — |  | yes |
+| V23 | constant | 0x1:8 | — | 0x1 |  | yes |
+| V24 | constant | 0x840000:8 | — | 0x840000 |  | yes |
+| V25 | constant | 0x880100:8 | — | 0x880100 |  | yes |
+| V26 | constant | 0x880200:8 | — | 0x880200 |  | yes |
 | V27 | constant | 0x8:8 | — | 0x8 |  | yes |
 | V28 | constant | 0x0:8 | — | 0x0 |  | yes |
-| V29 | constant | 0xf00000:8 | — | 0xf00000 |  | yes |
-| V30 | constant | 0x880300:8 | — | 0x880300 |  | yes |
+| V29 | constant | 0x20:8 | — | 0x20 |  | yes |
+| V30 | constant | 0xd51600:8 | — | 0xd51600 |  | yes |
+| V31 | constant | 0x880300:8 | — | 0x880300 |  | yes |
 </details>
 
 ### Actual local input reads
@@ -481,31 +504,31 @@ Local entry-read certainty asks whether the original value in each tracked funct
 
 | Call site | Kind | Operation | Target value | Direct target | Effect contract |
 |---|---|---:|---:|---|---|
-| construct_destroy_reuse_image@ram:13959168/g:1/call:13959177:0 | 1 | O10 | V6 | unresolved | virtual target/effect relation resolved at query time |
-| construct_destroy_reuse_image@ram:13959168/g:1/call:13959183:0 | 1 | O16 | V10 | unresolved | virtual target/effect relation resolved at query time |
-| construct_destroy_reuse_image@ram:13959168/g:1/call:13959189:0 | 1 | O22 | V14 | unresolved | virtual target/effect relation resolved at query time |
-| construct_destroy_reuse_image@ram:13959168/g:1/call:13959190:0 | 0 | O23 | V29 | 0xf00000 | virtual target/effect relation resolved at query time |
-| construct_destroy_reuse_image@ram:13959168/g:1/call:13959198:0 | 1 | O31 | V20 | unresolved | virtual target/effect relation resolved at query time |
+| construct_destroy_reuse_image@ram:13959168/g:1/call:13959175:0 | 1 | O8 | V4 | unresolved | virtual target/effect relation resolved at query time |
+| construct_destroy_reuse_image@ram:13959168/g:1/call:13959181:0 | 1 | O14 | V8 | unresolved | virtual target/effect relation resolved at query time |
+| construct_destroy_reuse_image@ram:13959168/g:1/call:13959187:0 | 1 | O20 | V12 | unresolved | virtual target/effect relation resolved at query time |
+| construct_destroy_reuse_image@ram:13959168/g:1/call:13959191:0 | 0 | O24 | V30 | 0xd51600 | virtual target/effect relation resolved at query time |
+| construct_destroy_reuse_image@ram:13959168/g:1/call:13959199:0 | 1 | O32 | V21 | unresolved | virtual target/effect relation resolved at query time |
 
 ### Memory accesses
 
 | Access | Operation | Kind | Address value | Content value | Width | May reach | Unknown effect |
 |---:|---:|---|---:|---:|---:|---|---|
-| M1 | O1 | STORE | V23 | V24 | 8 | none observed | no |
-| M2 | O2 | STORE | V23 | V25 | 8 | M1 | no |
-| M3 | O5 | LOAD | V2 | V3 | 4 | M2 | no |
-| M4 | O6 | LOAD | V23 | V4 | 8 | M3 | no |
-| M5 | O8 | LOAD | V5 | V6 | 8 | M4 | no |
-| M6 | O11 | STORE | V23 | V25 | 8 | M5 | yes |
-| M7 | O12 | LOAD | V23 | V8 | 8 | M6 | yes |
-| M8 | O14 | LOAD | V9 | V10 | 8 | M7 | yes |
-| M9 | O17 | STORE | V23 | V24 | 8 | M8 | yes |
-| M10 | O18 | LOAD | V23 | V12 | 8 | M9 | yes |
-| M11 | O20 | LOAD | V13 | V14 | 8 | M10 | yes |
-| M12 | O24 | STORE | V23 | V30 | 8 | M11 | yes |
-| M13 | O26 | LOAD | V16 | V17 | 4 | M12 | yes |
-| M14 | O27 | LOAD | V23 | V18 | 8 | M13 | yes |
-| M15 | O29 | LOAD | V19 | V20 | 8 | M14 | yes |
+| M1 | O1 | STORE | V24 | V25 | 8 | none observed | no |
+| M2 | O2 | STORE | V24 | V26 | 8 | M1 | no |
+| M3 | O4 | LOAD | V24 | V2 | 8 | M2 | no |
+| M4 | O6 | LOAD | V3 | V4 | 8 | M3 | no |
+| M5 | O9 | STORE | V24 | V26 | 8 | M4 | yes |
+| M6 | O10 | LOAD | V24 | V6 | 8 | M5 | yes |
+| M7 | O12 | LOAD | V7 | V8 | 8 | M6 | yes |
+| M8 | O15 | STORE | V24 | V25 | 8 | M7 | yes |
+| M9 | O16 | LOAD | V24 | V10 | 8 | M8 | yes |
+| M10 | O18 | LOAD | V11 | V12 | 8 | M9 | yes |
+| M11 | O22 | LOAD | V14 | V15 | 4 | M10 | yes |
+| M12 | O25 | STORE | V24 | V31 | 8 | M11 | yes |
+| M13 | O27 | LOAD | V17 | V18 | 4 | M12 | yes |
+| M14 | O28 | LOAD | V24 | V19 | 8 | M13 | yes |
+| M15 | O30 | LOAD | V20 | V21 | 8 | M14 | yes |
 
 ## Function stale_image_virtual_method
 
@@ -1152,12 +1175,232 @@ Local entry-read certainty asks whether the original value in each tracked funct
 |---:|---:|---|---:|---:|---:|---|---|
 | M1 | O2 | LOAD | V1 | V2 | 4 | none observed | no |
 
+## Function release_object_adapter
+
+Entry: ram:0xd51500; local graph revision: 7; incomplete CFG: no.
+
+### C source sketch (fixture explanation)
+
+This commented C sketch explains the fixture's intended behavior; the graph is built only from the Low P-code shown below.
+
+```c
+void release_object_adapter(void *p) { external_deallocate(p); }
+```
+
+### Input Low P-code
+
+| Address | Ordinal | Operation | Output | Inputs |
+|---|---:|---|---|---|
+| ram:0xd51500 | 0 | CALL | — | 0xf00000:8, RCX |
+| ram:0xd51501 | 0 | RETURN | — | 0x0:8 |
+
+### CFG and exact incoming-edge slots
+
+```mermaid
+flowchart TD
+F6_ENTRY([function entry])
+F6_B1["B1\nram:0xd51500 … ram:0xd51500\nops=1"]
+F6_B2["B2\nram:0xd51501 … ram:0xd51501\nops=1"]
+F6_ENTRY -->|entry e1| F6_B1
+F6_B1 -->|e2 unconditional / in-slot 0| F6_B2
+class F6_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
+```
+
+<details>
+<summary>CFG edge table</summary>
+
+| Edge | Source | Out slot | Destination | In slot | Predicate | Guard | Back edge |
+|---:|---:|---:|---:|---:|---|---|---|
+| e1 | entry | 0 | B1 | 0 | unconditional | true | no |
+| e2 | B1 | 0 | B2 | 0 | unconditional | true | no |
+</details>
+
+### Local DFG
+
+```mermaid
+flowchart LR
+F6_V1["V1 constant\n0xf00000:8\n0xf00000"]
+class F6_V1 constantValue;
+F6_V2["V2 local entry\nRCX"]
+class F6_V2 entryPoint;
+F6_V3["V3 constant\n0x0:8\n0x0"]
+class F6_V3 constantValue;
+F6_O1["O1 CALL\nB1"]
+F6_O2["O2 RETURN\nB2"]
+F6_V1 -->|input 0| F6_O1
+F6_V2 -->|input 1| F6_O1
+F6_V3 -->|input 0| F6_O2
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
+```
+
+<details>
+<summary>Local DFG operation table</summary>
+
+| Op | Block | Address + ordinal | Low P-code | SSA inputs | SSA output | Local guard | Guard precision |
+|---:|---:|---|---|---|---|---|---|
+| O1 | B1 | ram:0xd51500 + 0 | CALL | V1, V2 | — | true | exact under CFG |
+| O2 | B2 | ram:0xd51501 + 0 | RETURN | V3 | — | true | exact under CFG |
+</details>
+
+### SSA values and sparse entries
+
+<details>
+<summary>SSA values and sparse entries table</summary>
+
+| Value | Kind | Storage | Definition | Constant | Ordered inputs / PHI edges | Persistent |
+|---:|---|---|---:|---:|---|---|
+| V1 | constant | 0xf00000:8 | — | 0xf00000 |  | yes |
+| V2 | local entry | RCX | — | — |  | yes |
+| V3 | constant | 0x0:8 | — | 0x0 |  | yes |
+</details>
+
+### Actual local input reads
+
+Register coordinates are provider-relative byte offsets. The compact identity `register:0x20:8` means register space, byte offset `0x20`, and an 8-byte slice; the tables below spell out those parts. Names come only from aliases declared by this integration fixture. An `unnamed register slice` therefore has a real storage offset and width, but the fixture supplies no portable register name for it. A one-byte row describes one byte of storage, not necessarily a one-byte physical register.
+
+Each row traces original function-entry bytes to a real Low P-code operand use after following local SSA definitions and PHIs. The consumer's input ordinal is zero-based. The SSA value and raw operand columns show the value passed at that use and the varnode named directly by Low P-code; after a COPY or PHI, that varnode can differ from the entry-origin slice.
+
+| Entry-origin storage read | Consumer operation / input ordinal | SSA operand value | Raw Low P-code operand |
+|---|---|---:|---|
+| RCX (register offset 0x8, 8 bytes) | O1 CALL input[1] | V2 | RCX (register offset 0x8, 8 bytes) |
+
+Local entry-read certainty asks whether the original value in each tracked function-entry storage range is consumed within this function before it is overwritten. `must read` means modeled exits require consumption and no modeled unread loop prevents that proof; `may read` means a reachable use exists but some modeled path can avoid it; `proven no` means complete modeled paths do not consume it; `unknown` means missing CFG or call-effect facts prevent a sound answer. These are local facts and do not describe a later callee's use. Byte-level facts are grouped only when adjacent bytes have identical certainty; an exact wider-range result remains separate when its certainty differs from the constituent bytes.
+
+### Local entry-read certainty by storage range
+
+| Entry storage range | Local entry-read certainty | Evidence granularity |
+|---|---|---|
+| RCX (register offset 0x8, 8 bytes) | must read | Exact range and 8 byte facts agree |
+
+### Call boundaries
+
+| Call site | Kind | Operation | Target value | Direct target | Effect contract |
+|---|---|---:|---:|---|---|
+| release_object_adapter@ram:13964544/g:7/call:13964544:0 | 0 | O1 | V1 | 0xf00000 | virtual target/effect relation resolved at query time |
+
+### Memory accesses
+
+| Access | Operation | Kind | Address value | Content value | Width | May reach | Unknown effect |
+|---:|---:|---|---:|---:|---:|---|---|
+
+## Function release_object_wrapper
+
+Entry: ram:0xd51600; local graph revision: 8; incomplete CFG: no.
+
+### C source sketch (fixture explanation)
+
+This commented C sketch explains the fixture's intended behavior; the graph is built only from the Low P-code shown below.
+
+```c
+void release_object_wrapper(void *p) { release_object_adapter(p); }
+```
+
+### Input Low P-code
+
+| Address | Ordinal | Operation | Output | Inputs |
+|---|---:|---|---|---|
+| ram:0xd51600 | 0 | CALL | — | 0xd51500:8, RCX |
+| ram:0xd51601 | 0 | RETURN | — | 0x0:8 |
+
+### CFG and exact incoming-edge slots
+
+```mermaid
+flowchart TD
+F7_ENTRY([function entry])
+F7_B1["B1\nram:0xd51600 … ram:0xd51600\nops=1"]
+F7_B2["B2\nram:0xd51601 … ram:0xd51601\nops=1"]
+F7_ENTRY -->|entry e1| F7_B1
+F7_B1 -->|e2 unconditional / in-slot 0| F7_B2
+class F7_ENTRY entryPoint;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
+```
+
+<details>
+<summary>CFG edge table</summary>
+
+| Edge | Source | Out slot | Destination | In slot | Predicate | Guard | Back edge |
+|---:|---:|---:|---:|---:|---|---|---|
+| e1 | entry | 0 | B1 | 0 | unconditional | true | no |
+| e2 | B1 | 0 | B2 | 0 | unconditional | true | no |
+</details>
+
+### Local DFG
+
+```mermaid
+flowchart LR
+F7_V1["V1 constant\n0xd51500:8\n0xd51500"]
+class F7_V1 constantValue;
+F7_V2["V2 local entry\nRCX"]
+class F7_V2 entryPoint;
+F7_V3["V3 constant\n0x0:8\n0x0"]
+class F7_V3 constantValue;
+F7_O1["O1 CALL\nB1"]
+F7_O2["O2 RETURN\nB2"]
+F7_V1 -->|input 0| F7_O1
+F7_V2 -->|input 1| F7_O1
+F7_V3 -->|input 0| F7_O2
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
+classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
+```
+
+<details>
+<summary>Local DFG operation table</summary>
+
+| Op | Block | Address + ordinal | Low P-code | SSA inputs | SSA output | Local guard | Guard precision |
+|---:|---:|---|---|---|---|---|---|
+| O1 | B1 | ram:0xd51600 + 0 | CALL | V1, V2 | — | true | exact under CFG |
+| O2 | B2 | ram:0xd51601 + 0 | RETURN | V3 | — | true | exact under CFG |
+</details>
+
+### SSA values and sparse entries
+
+<details>
+<summary>SSA values and sparse entries table</summary>
+
+| Value | Kind | Storage | Definition | Constant | Ordered inputs / PHI edges | Persistent |
+|---:|---|---|---:|---:|---|---|
+| V1 | constant | 0xd51500:8 | — | 0xd51500 |  | yes |
+| V2 | local entry | RCX | — | — |  | yes |
+| V3 | constant | 0x0:8 | — | 0x0 |  | yes |
+</details>
+
+### Actual local input reads
+
+Register coordinates are provider-relative byte offsets. The compact identity `register:0x20:8` means register space, byte offset `0x20`, and an 8-byte slice; the tables below spell out those parts. Names come only from aliases declared by this integration fixture. An `unnamed register slice` therefore has a real storage offset and width, but the fixture supplies no portable register name for it. A one-byte row describes one byte of storage, not necessarily a one-byte physical register.
+
+Each row traces original function-entry bytes to a real Low P-code operand use after following local SSA definitions and PHIs. The consumer's input ordinal is zero-based. The SSA value and raw operand columns show the value passed at that use and the varnode named directly by Low P-code; after a COPY or PHI, that varnode can differ from the entry-origin slice.
+
+| Entry-origin storage read | Consumer operation / input ordinal | SSA operand value | Raw Low P-code operand |
+|---|---|---:|---|
+| RCX (register offset 0x8, 8 bytes) | O1 CALL input[1] | V2 | RCX (register offset 0x8, 8 bytes) |
+
+Local entry-read certainty asks whether the original value in each tracked function-entry storage range is consumed within this function before it is overwritten. `must read` means modeled exits require consumption and no modeled unread loop prevents that proof; `may read` means a reachable use exists but some modeled path can avoid it; `proven no` means complete modeled paths do not consume it; `unknown` means missing CFG or call-effect facts prevent a sound answer. These are local facts and do not describe a later callee's use. Byte-level facts are grouped only when adjacent bytes have identical certainty; an exact wider-range result remains separate when its certainty differs from the constituent bytes.
+
+### Local entry-read certainty by storage range
+
+| Entry storage range | Local entry-read certainty | Evidence granularity |
+|---|---|---|
+| RCX (register offset 0x8, 8 bytes) | must read | Exact range and 8 byte facts agree |
+
+### Call boundaries
+
+| Call site | Kind | Operation | Target value | Direct target | Effect contract |
+|---|---|---:|---:|---|---|
+| release_object_wrapper@ram:13964800/g:8/call:13964800:0 | 0 | O1 | V1 | 0xd51500 | virtual target/effect relation resolved at query time |
+
+### Memory accesses
+
+| Access | Operation | Kind | Address value | Content value | Width | May reach | Unknown effect |
+|---:|---:|---|---:|---:|---:|---|---|
+
 
 ## DFG traversal
 
 Each diagram starts at a selected register, unique-space, or constant-space value and follows every dependency edge returned by the bounded service query. Backward arrows point toward inputs; forward arrows point toward consumers and call effects. A partial marker identifies any budget or modeling limit; the diagrams show every edge the service returned, with no separate node inventory.
 
-### Traversal 1: construct_destroy_reuse_image / V6 SSA output / u_d50110:8
+### Traversal 1: construct_destroy_reuse_image / V4 SSA output / u_d50110:8
 
 #### Backward traversal
 
@@ -1165,46 +1408,46 @@ Completeness: **partial**; reason: `unmodeled_dependency_relation`; traversed st
 
 ```mermaid
 graph LR
-F0_V4(["construct_destroy_reuse_image / V4 SSA output<br/>u_d50100:8<br/>def O6"])
-F0_V5(["construct_destroy_reuse_image / V5 SSA output<br/>u_d50108:8<br/>def O7"])
-F0_V6(("construct_destroy_reuse_image / V6 SSA output<br/>u_d50110:8<br/>def O8<br/>[TRAVERSAL ORIGIN]"))
-class F0_V6 traversalOrigin;
-F0_V22(["construct_destroy_reuse_image / V22 constant<br/>0x1:8<br/>0x1"])
-class F0_V22 constantValue;
-F0_V23(["construct_destroy_reuse_image / V23 constant<br/>0x840000:8<br/>0x840000"])
+F0_V2(["construct_destroy_reuse_image / V2 SSA output<br/>u_d50100:8<br/>def O4"])
+F0_V3(["construct_destroy_reuse_image / V3 SSA output<br/>u_d50108:8<br/>def O5"])
+F0_V4(("construct_destroy_reuse_image / V4 SSA output<br/>u_d50110:8<br/>def O6<br/>[TRAVERSAL ORIGIN]"))
+class F0_V4 traversalOrigin;
+F0_V23(["construct_destroy_reuse_image / V23 constant<br/>0x1:8<br/>0x1"])
 class F0_V23 constantValue;
-F0_V25(["construct_destroy_reuse_image / V25 constant<br/>0x880200:8<br/>0x880200"])
-class F0_V25 constantValue;
+F0_V24(["construct_destroy_reuse_image / V24 constant<br/>0x840000:8<br/>0x840000"])
+class F0_V24 constantValue;
+F0_V26(["construct_destroy_reuse_image / V26 constant<br/>0x880200:8<br/>0x880200"])
+class F0_V26 constantValue;
 F0_V27(["construct_destroy_reuse_image / V27 constant<br/>0x8:8<br/>0x8"])
 class F0_V27 constantValue;
 F0_O2["construct_destroy_reuse_image / O2 STORE<br/>ram:0xd50001<br/>inputs 0x1:8, 0x840000:8, 0x880200:8"]
 class F0_O2 loadStoreOperation;
-F0_O6["construct_destroy_reuse_image / O6 LOAD<br/>ram:0xd50005<br/>writes u_d50100:8<br/>inputs 0x1:8, 0x840000:8"]
+F0_O4["construct_destroy_reuse_image / O4 LOAD<br/>ram:0xd50003<br/>writes u_d50100:8<br/>inputs 0x1:8, 0x840000:8"]
+class F0_O4 loadStoreOperation;
+F0_O5["construct_destroy_reuse_image / O5 INT_ADD<br/>ram:0xd50004<br/>writes u_d50108:8<br/>inputs u_d50100:8, 0x8:8"]
+F0_O6["construct_destroy_reuse_image / O6 LOAD<br/>ram:0xd50005<br/>writes u_d50110:8<br/>inputs 0x1:8, u_d50108:8"]
 class F0_O6 loadStoreOperation;
-F0_O7["construct_destroy_reuse_image / O7 INT_ADD<br/>ram:0xd50006<br/>writes u_d50108:8<br/>inputs u_d50100:8, 0x8:8"]
-F0_O8["construct_destroy_reuse_image / O8 LOAD<br/>ram:0xd50007<br/>writes u_d50110:8<br/>inputs 0x1:8, u_d50108:8"]
-class F0_O8 loadStoreOperation;
-F0_O7 -->|value / def-use / must| F0_V4
-F0_O8 -->|address / must| F0_V5
-F0_O2 -->|value / def-use / must| F0_V22
-F0_O6 -->|value / def-use / must| F0_V22
-F0_O8 -->|value / def-use / must| F0_V22
-F0_O2 -->|address / must| F0_V23
-F0_O6 -->|address / must| F0_V23
-F0_O2 -->|value / def-use / must| F0_V25
-F0_O7 -->|value / def-use / must| F0_V27
-F0_O6 -.->|memory contents / may| F0_O2
+F0_O5 -->|value / def-use / must| F0_V2
+F0_O6 -->|address / must| F0_V3
+F0_O2 -->|value / def-use / must| F0_V23
+F0_O4 -->|value / def-use / must| F0_V23
+F0_O6 -->|value / def-use / must| F0_V23
+F0_O2 -->|address / must| F0_V24
+F0_O4 -->|address / must| F0_V24
+F0_O2 -->|value / def-use / must| F0_V26
+F0_O5 -->|value / def-use / must| F0_V27
+F0_O4 -.->|memory contents / may| F0_O2
+F0_V2 -->|value / def-use / must| F0_O4
+F0_O6 -.->|memory contents / unknown| F0_O4
+F0_V3 -->|value / def-use / must| F0_O5
 F0_V4 -->|value / def-use / must| F0_O6
-F0_O8 -.->|memory contents / unknown| F0_O6
-F0_V5 -->|value / def-use / must| F0_O7
-F0_V6 -->|value / def-use / must| F0_O8
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V6_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>node: construct_destroy_reuse_image / V25 constant<br/>0x880200:8<br/>0x880200<br/>guard: unknown<br/>certainty: unknown"}}
-F0_V25 -.->|incomplete frontier| F0_V6_BACKWARD_FRONTIER_0
+F0_V4_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>node: construct_destroy_reuse_image / V26 constant<br/>0x880200:8<br/>0x880200<br/>guard: unknown<br/>certainty: unknown"}}
+F0_V26 -.->|incomplete frontier| F0_V4_BACKWARD_FRONTIER_0
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-class F0_V6_BACKWARD_FRONTIER_0 traversalFrontier;
+class F0_V4_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
 
 #### Forward traversal
@@ -1213,9 +1456,9 @@ Completeness: **partial**; reason: `unmodeled_dependency_relation`; traversed st
 
 ```mermaid
 graph LR
-F0_V6(("construct_destroy_reuse_image / V6 SSA output<br/>u_d50110:8<br/>def O8<br/>[TRAVERSAL ORIGIN]"))
-class F0_V6 traversalOrigin;
-F0_O10["construct_destroy_reuse_image / O10 CALLIND<br/>ram:0xd50009<br/>inputs u_d50110:8"]
+F0_V4(("construct_destroy_reuse_image / V4 SSA output<br/>u_d50110:8<br/>def O6<br/>[TRAVERSAL ORIGIN]"))
+class F0_V4 traversalOrigin;
+F0_O8["construct_destroy_reuse_image / O8 CALLIND<br/>ram:0xd50007<br/>inputs u_d50110:8"]
 F4_V1(["vehicle_virtual_query / V1 SSA output<br/>u_d51400:8<br/>def O1"])
 F4_V2(["vehicle_virtual_query / V2 SSA output<br/>u_d51408:4<br/>def O2"])
 F4_V3(["vehicle_virtual_query / V3 SSA output<br/>register:0x0:4<br/>def O3"])
@@ -1225,24 +1468,24 @@ F4_O1["vehicle_virtual_query / O1 INT_ADD<br/>ram:0xd51300<br/>writes u_d51400:8
 F4_O2["vehicle_virtual_query / O2 LOAD<br/>ram:0xd51301<br/>writes u_d51408:4<br/>inputs 0x1:8, u_d51400:8"]
 class F4_O2 loadStoreOperation;
 F4_O3["vehicle_virtual_query / O3 COPY<br/>ram:0xd51302<br/>writes register:0x0:4<br/>inputs u_d51408:4"]
-F0_V6 -->|value / def-use / must| F0_O10
-F0_O10 -.->|call input / may / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959177:0| F4_V4
-F4_V1 -->|address / must / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959177:0| F4_O2
-F4_V2 -->|value / def-use / must / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959177:0| F4_O3
-F4_V4 -->|value / def-use / must / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959177:0| F4_O1
-F4_O1 -->|value / def-use / must / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959177:0| F4_V1
-F4_O2 -->|value / def-use / must / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959177:0| F4_V2
-F4_O3 -->|value / def-use / must / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959177:0| F4_V3
+F0_V4 -->|value / def-use / must| F0_O8
+F0_O8 -.->|call input / may / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959175:0| F4_V4
+F4_V1 -->|address / must / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959175:0| F4_O2
+F4_V2 -->|value / def-use / must / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959175:0| F4_O3
+F4_V4 -->|value / def-use / must / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959175:0| F4_O1
+F4_O1 -->|value / def-use / must / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959175:0| F4_V1
+F4_O2 -->|value / def-use / must / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959175:0| F4_V2
+F4_O3 -->|value / def-use / must / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959175:0| F4_V3
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V6_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>node: vehicle_virtual_query / V3 SSA output<br/>register:0x0:4<br/>def O3<br/>guard: unknown<br/>certainty: unknown"}}
-F4_V3 -.->|incomplete frontier| F0_V6_FORWARD_FRONTIER_0
+F0_V4_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>node: vehicle_virtual_query / V3 SSA output<br/>register:0x0:4<br/>def O3<br/>guard: unknown<br/>certainty: unknown"}}
+F4_V3 -.->|incomplete frontier| F0_V4_FORWARD_FRONTIER_0
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-class F0_V6_FORWARD_FRONTIER_0 traversalFrontier;
+class F0_V4_FORWARD_FRONTIER_0 traversalFrontier;
 ```
 
-### Traversal 2: construct_destroy_reuse_image / V10 SSA output / u_d50130:8
+### Traversal 2: construct_destroy_reuse_image / V8 SSA output / u_d50130:8
 
 #### Backward traversal
 
@@ -1250,75 +1493,75 @@ Completeness: **partial**; reason: `unknown_memory_effect`; traversed states: **
 
 ```mermaid
 graph LR
-F0_V4(["construct_destroy_reuse_image / V4 SSA output<br/>u_d50100:8<br/>def O6"])
-F0_V5(["construct_destroy_reuse_image / V5 SSA output<br/>u_d50108:8<br/>def O7"])
-F0_V6(["construct_destroy_reuse_image / V6 SSA output<br/>u_d50110:8<br/>def O8"])
-F0_V8(["construct_destroy_reuse_image / V8 SSA output<br/>u_d50120:8<br/>def O12"])
-F0_V9(["construct_destroy_reuse_image / V9 SSA output<br/>u_d50128:8<br/>def O13"])
-F0_V10(("construct_destroy_reuse_image / V10 SSA output<br/>u_d50130:8<br/>def O14<br/>[TRAVERSAL ORIGIN]"))
-class F0_V10 traversalOrigin;
-F0_V22(["construct_destroy_reuse_image / V22 constant<br/>0x1:8<br/>0x1"])
-class F0_V22 constantValue;
-F0_V23(["construct_destroy_reuse_image / V23 constant<br/>0x840000:8<br/>0x840000"])
+F0_V2(["construct_destroy_reuse_image / V2 SSA output<br/>u_d50100:8<br/>def O4"])
+F0_V3(["construct_destroy_reuse_image / V3 SSA output<br/>u_d50108:8<br/>def O5"])
+F0_V4(["construct_destroy_reuse_image / V4 SSA output<br/>u_d50110:8<br/>def O6"])
+F0_V6(["construct_destroy_reuse_image / V6 SSA output<br/>u_d50120:8<br/>def O10"])
+F0_V7(["construct_destroy_reuse_image / V7 SSA output<br/>u_d50128:8<br/>def O11"])
+F0_V8(("construct_destroy_reuse_image / V8 SSA output<br/>u_d50130:8<br/>def O12<br/>[TRAVERSAL ORIGIN]"))
+class F0_V8 traversalOrigin;
+F0_V23(["construct_destroy_reuse_image / V23 constant<br/>0x1:8<br/>0x1"])
 class F0_V23 constantValue;
-F0_V25(["construct_destroy_reuse_image / V25 constant<br/>0x880200:8<br/>0x880200"])
-class F0_V25 constantValue;
+F0_V24(["construct_destroy_reuse_image / V24 constant<br/>0x840000:8<br/>0x840000"])
+class F0_V24 constantValue;
+F0_V26(["construct_destroy_reuse_image / V26 constant<br/>0x880200:8<br/>0x880200"])
+class F0_V26 constantValue;
 F0_V27(["construct_destroy_reuse_image / V27 constant<br/>0x8:8<br/>0x8"])
 class F0_V27 constantValue;
 F0_V28(["construct_destroy_reuse_image / V28 constant<br/>0x0:8<br/>0x0"])
 class F0_V28 constantValue;
 F0_O2["construct_destroy_reuse_image / O2 STORE<br/>ram:0xd50001<br/>inputs 0x1:8, 0x840000:8, 0x880200:8"]
 class F0_O2 loadStoreOperation;
-F0_O6["construct_destroy_reuse_image / O6 LOAD<br/>ram:0xd50005<br/>writes u_d50100:8<br/>inputs 0x1:8, 0x840000:8"]
+F0_O4["construct_destroy_reuse_image / O4 LOAD<br/>ram:0xd50003<br/>writes u_d50100:8<br/>inputs 0x1:8, 0x840000:8"]
+class F0_O4 loadStoreOperation;
+F0_O5["construct_destroy_reuse_image / O5 INT_ADD<br/>ram:0xd50004<br/>writes u_d50108:8<br/>inputs u_d50100:8, 0x8:8"]
+F0_O6["construct_destroy_reuse_image / O6 LOAD<br/>ram:0xd50005<br/>writes u_d50110:8<br/>inputs 0x1:8, u_d50108:8"]
 class F0_O6 loadStoreOperation;
-F0_O7["construct_destroy_reuse_image / O7 INT_ADD<br/>ram:0xd50006<br/>writes u_d50108:8<br/>inputs u_d50100:8, 0x8:8"]
-F0_O8["construct_destroy_reuse_image / O8 LOAD<br/>ram:0xd50007<br/>writes u_d50110:8<br/>inputs 0x1:8, u_d50108:8"]
-class F0_O8 loadStoreOperation;
-F0_O10["construct_destroy_reuse_image / O10 CALLIND<br/>ram:0xd50009<br/>inputs u_d50110:8"]
-F0_O11["construct_destroy_reuse_image / O11 STORE<br/>ram:0xd5000a<br/>inputs 0x1:8, 0x840000:8, 0x880200:8"]
-class F0_O11 loadStoreOperation;
-F0_O12["construct_destroy_reuse_image / O12 LOAD<br/>ram:0xd5000b<br/>writes u_d50120:8<br/>inputs 0x1:8, 0x840000:8"]
+F0_O8["construct_destroy_reuse_image / O8 CALLIND<br/>ram:0xd50007<br/>inputs u_d50110:8"]
+F0_O9["construct_destroy_reuse_image / O9 STORE<br/>ram:0xd50008<br/>inputs 0x1:8, 0x840000:8, 0x880200:8"]
+class F0_O9 loadStoreOperation;
+F0_O10["construct_destroy_reuse_image / O10 LOAD<br/>ram:0xd50009<br/>writes u_d50120:8<br/>inputs 0x1:8, 0x840000:8"]
+class F0_O10 loadStoreOperation;
+F0_O11["construct_destroy_reuse_image / O11 INT_ADD<br/>ram:0xd5000a<br/>writes u_d50128:8<br/>inputs u_d50120:8, 0x0:8"]
+F0_O12["construct_destroy_reuse_image / O12 LOAD<br/>ram:0xd5000b<br/>writes u_d50130:8<br/>inputs 0x1:8, u_d50128:8"]
 class F0_O12 loadStoreOperation;
-F0_O13["construct_destroy_reuse_image / O13 INT_ADD<br/>ram:0xd5000c<br/>writes u_d50128:8<br/>inputs u_d50120:8, 0x0:8"]
-F0_O14["construct_destroy_reuse_image / O14 LOAD<br/>ram:0xd5000d<br/>writes u_d50130:8<br/>inputs 0x1:8, u_d50128:8"]
-class F0_O14 loadStoreOperation;
-F0_O7 -->|value / def-use / must| F0_V4
-F0_O8 -->|address / must| F0_V5
-F0_O10 -->|value / def-use / must| F0_V6
-F0_O13 -->|value / def-use / must| F0_V8
-F0_O14 -->|address / must| F0_V9
-F0_O2 -->|value / def-use / must| F0_V22
-F0_O6 -->|value / def-use / must| F0_V22
-F0_O8 -->|value / def-use / must| F0_V22
-F0_O11 -->|value / def-use / must| F0_V22
-F0_O12 -->|value / def-use / must| F0_V22
-F0_O14 -->|value / def-use / must| F0_V22
-F0_O2 -->|address / must| F0_V23
-F0_O6 -->|address / must| F0_V23
-F0_O11 -->|address / must| F0_V23
-F0_O12 -->|address / must| F0_V23
-F0_O2 -->|value / def-use / must| F0_V25
-F0_O11 -->|value / def-use / must| F0_V25
-F0_O7 -->|value / def-use / must| F0_V27
-F0_O13 -->|value / def-use / must| F0_V28
-F0_O6 -.->|memory contents / may| F0_O2
+F0_O5 -->|value / def-use / must| F0_V2
+F0_O6 -->|address / must| F0_V3
+F0_O8 -->|value / def-use / must| F0_V4
+F0_O11 -->|value / def-use / must| F0_V6
+F0_O12 -->|address / must| F0_V7
+F0_O2 -->|value / def-use / must| F0_V23
+F0_O4 -->|value / def-use / must| F0_V23
+F0_O6 -->|value / def-use / must| F0_V23
+F0_O9 -->|value / def-use / must| F0_V23
+F0_O10 -->|value / def-use / must| F0_V23
+F0_O12 -->|value / def-use / must| F0_V23
+F0_O2 -->|address / must| F0_V24
+F0_O4 -->|address / must| F0_V24
+F0_O9 -->|address / must| F0_V24
+F0_O10 -->|address / must| F0_V24
+F0_O2 -->|value / def-use / must| F0_V26
+F0_O9 -->|value / def-use / must| F0_V26
+F0_O5 -->|value / def-use / must| F0_V27
+F0_O11 -->|value / def-use / must| F0_V28
+F0_O4 -.->|memory contents / may| F0_O2
+F0_V2 -->|value / def-use / must| F0_O4
+F0_O6 -.->|memory contents / unknown| F0_O4
+F0_V3 -->|value / def-use / must| F0_O5
 F0_V4 -->|value / def-use / must| F0_O6
-F0_O8 -.->|memory contents / unknown| F0_O6
-F0_V5 -->|value / def-use / must| F0_O7
-F0_V6 -->|value / def-use / must| F0_O8
-F0_O14 -.->|memory contents / unknown| F0_O10
-F0_O12 -.->|memory contents / may| F0_O11
+F0_O12 -.->|memory contents / unknown| F0_O8
+F0_O10 -.->|memory contents / may| F0_O9
+F0_V6 -->|value / def-use / must| F0_O10
+F0_O12 -.->|memory contents / unknown| F0_O10
+F0_V7 -->|value / def-use / must| F0_O11
 F0_V8 -->|value / def-use / must| F0_O12
-F0_O14 -.->|memory contents / unknown| F0_O12
-F0_V9 -->|value / def-use / must| F0_O13
-F0_V10 -->|value / def-use / must| F0_O14
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V10_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unknown_memory_effect<br/>node: construct_destroy_reuse_image / V25 constant<br/>0x880200:8<br/>0x880200<br/>guard: unknown<br/>certainty: unknown"}}
-F0_V25 -.->|incomplete frontier| F0_V10_BACKWARD_FRONTIER_0
+F0_V8_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unknown_memory_effect<br/>node: construct_destroy_reuse_image / V26 constant<br/>0x880200:8<br/>0x880200<br/>guard: unknown<br/>certainty: unknown"}}
+F0_V26 -.->|incomplete frontier| F0_V8_BACKWARD_FRONTIER_0
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-class F0_V10_BACKWARD_FRONTIER_0 traversalFrontier;
+class F0_V8_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
 
 #### Forward traversal
@@ -1327,9 +1570,9 @@ Completeness: **partial**; reason: `unmodeled_dependency_relation`; traversed st
 
 ```mermaid
 graph LR
-F0_V10(("construct_destroy_reuse_image / V10 SSA output<br/>u_d50130:8<br/>def O14<br/>[TRAVERSAL ORIGIN]"))
-class F0_V10 traversalOrigin;
-F0_O16["construct_destroy_reuse_image / O16 CALLIND<br/>ram:0xd5000f<br/>inputs u_d50130:8"]
+F0_V8(("construct_destroy_reuse_image / V8 SSA output<br/>u_d50130:8<br/>def O12<br/>[TRAVERSAL ORIGIN]"))
+class F0_V8 traversalOrigin;
+F0_O14["construct_destroy_reuse_image / O14 CALLIND<br/>ram:0xd5000d<br/>inputs u_d50130:8"]
 F3_V1(["vehicle_virtual_destructor / V1 SSA output<br/>u_d51300:8<br/>def O1"])
 F3_V2(["vehicle_virtual_destructor / V2 SSA output<br/>u_d51308:4<br/>def O2"])
 F3_V3(["vehicle_virtual_destructor / V3 SSA output<br/>register:0x0:4<br/>def O3"])
@@ -1339,24 +1582,24 @@ F3_O1["vehicle_virtual_destructor / O1 INT_ADD<br/>ram:0xd51200<br/>writes u_d51
 F3_O2["vehicle_virtual_destructor / O2 LOAD<br/>ram:0xd51201<br/>writes u_d51308:4<br/>inputs 0x1:8, u_d51300:8"]
 class F3_O2 loadStoreOperation;
 F3_O3["vehicle_virtual_destructor / O3 COPY<br/>ram:0xd51202<br/>writes register:0x0:4<br/>inputs u_d51308:4"]
-F0_V10 -->|value / def-use / must| F0_O16
-F0_O16 -.->|call input / may / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959183:0| F3_V4
-F3_V1 -->|address / must / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959183:0| F3_O2
-F3_V2 -->|value / def-use / must / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959183:0| F3_O3
-F3_V4 -->|value / def-use / must / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959183:0| F3_O1
-F3_O1 -->|value / def-use / must / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959183:0| F3_V1
-F3_O2 -->|value / def-use / must / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959183:0| F3_V2
-F3_O3 -->|value / def-use / must / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959183:0| F3_V3
+F0_V8 -->|value / def-use / must| F0_O14
+F0_O14 -.->|call input / may / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959181:0| F3_V4
+F3_V1 -->|address / must / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959181:0| F3_O2
+F3_V2 -->|value / def-use / must / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959181:0| F3_O3
+F3_V4 -->|value / def-use / must / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959181:0| F3_O1
+F3_O1 -->|value / def-use / must / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959181:0| F3_V1
+F3_O2 -->|value / def-use / must / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959181:0| F3_V2
+F3_O3 -->|value / def-use / must / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959181:0| F3_V3
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V10_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>node: vehicle_virtual_destructor / V3 SSA output<br/>register:0x0:4<br/>def O3<br/>guard: unknown<br/>certainty: unknown"}}
-F3_V3 -.->|incomplete frontier| F0_V10_FORWARD_FRONTIER_0
+F0_V8_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>node: vehicle_virtual_destructor / V3 SSA output<br/>register:0x0:4<br/>def O3<br/>guard: unknown<br/>certainty: unknown"}}
+F3_V3 -.->|incomplete frontier| F0_V8_FORWARD_FRONTIER_0
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-class F0_V10_FORWARD_FRONTIER_0 traversalFrontier;
+class F0_V8_FORWARD_FRONTIER_0 traversalFrontier;
 ```
 
-### Traversal 3: construct_destroy_reuse_image / V14 SSA output / u_d50150:8
+### Traversal 3: construct_destroy_reuse_image / V12 SSA output / u_d50150:8
 
 #### Backward traversal
 
@@ -1364,105 +1607,105 @@ Completeness: **partial**; reason: `unknown_memory_effect`; traversed states: **
 
 ```mermaid
 graph LR
-F0_V4(["construct_destroy_reuse_image / V4 SSA output<br/>u_d50100:8<br/>def O6"])
-F0_V5(["construct_destroy_reuse_image / V5 SSA output<br/>u_d50108:8<br/>def O7"])
-F0_V6(["construct_destroy_reuse_image / V6 SSA output<br/>u_d50110:8<br/>def O8"])
-F0_V8(["construct_destroy_reuse_image / V8 SSA output<br/>u_d50120:8<br/>def O12"])
-F0_V9(["construct_destroy_reuse_image / V9 SSA output<br/>u_d50128:8<br/>def O13"])
-F0_V10(["construct_destroy_reuse_image / V10 SSA output<br/>u_d50130:8<br/>def O14"])
-F0_V12(["construct_destroy_reuse_image / V12 SSA output<br/>u_d50140:8<br/>def O18"])
-F0_V13(["construct_destroy_reuse_image / V13 SSA output<br/>u_d50148:8<br/>def O19"])
-F0_V14(("construct_destroy_reuse_image / V14 SSA output<br/>u_d50150:8<br/>def O20<br/>[TRAVERSAL ORIGIN]"))
-class F0_V14 traversalOrigin;
-F0_V22(["construct_destroy_reuse_image / V22 constant<br/>0x1:8<br/>0x1"])
-class F0_V22 constantValue;
-F0_V23(["construct_destroy_reuse_image / V23 constant<br/>0x840000:8<br/>0x840000"])
+F0_V2(["construct_destroy_reuse_image / V2 SSA output<br/>u_d50100:8<br/>def O4"])
+F0_V3(["construct_destroy_reuse_image / V3 SSA output<br/>u_d50108:8<br/>def O5"])
+F0_V4(["construct_destroy_reuse_image / V4 SSA output<br/>u_d50110:8<br/>def O6"])
+F0_V6(["construct_destroy_reuse_image / V6 SSA output<br/>u_d50120:8<br/>def O10"])
+F0_V7(["construct_destroy_reuse_image / V7 SSA output<br/>u_d50128:8<br/>def O11"])
+F0_V8(["construct_destroy_reuse_image / V8 SSA output<br/>u_d50130:8<br/>def O12"])
+F0_V10(["construct_destroy_reuse_image / V10 SSA output<br/>u_d50140:8<br/>def O16"])
+F0_V11(["construct_destroy_reuse_image / V11 SSA output<br/>u_d50148:8<br/>def O17"])
+F0_V12(("construct_destroy_reuse_image / V12 SSA output<br/>u_d50150:8<br/>def O18<br/>[TRAVERSAL ORIGIN]"))
+class F0_V12 traversalOrigin;
+F0_V23(["construct_destroy_reuse_image / V23 constant<br/>0x1:8<br/>0x1"])
 class F0_V23 constantValue;
-F0_V24(["construct_destroy_reuse_image / V24 constant<br/>0x880100:8<br/>0x880100"])
+F0_V24(["construct_destroy_reuse_image / V24 constant<br/>0x840000:8<br/>0x840000"])
 class F0_V24 constantValue;
-F0_V25(["construct_destroy_reuse_image / V25 constant<br/>0x880200:8<br/>0x880200"])
+F0_V25(["construct_destroy_reuse_image / V25 constant<br/>0x880100:8<br/>0x880100"])
 class F0_V25 constantValue;
+F0_V26(["construct_destroy_reuse_image / V26 constant<br/>0x880200:8<br/>0x880200"])
+class F0_V26 constantValue;
 F0_V27(["construct_destroy_reuse_image / V27 constant<br/>0x8:8<br/>0x8"])
 class F0_V27 constantValue;
 F0_V28(["construct_destroy_reuse_image / V28 constant<br/>0x0:8<br/>0x0"])
 class F0_V28 constantValue;
 F0_O2["construct_destroy_reuse_image / O2 STORE<br/>ram:0xd50001<br/>inputs 0x1:8, 0x840000:8, 0x880200:8"]
 class F0_O2 loadStoreOperation;
-F0_O6["construct_destroy_reuse_image / O6 LOAD<br/>ram:0xd50005<br/>writes u_d50100:8<br/>inputs 0x1:8, 0x840000:8"]
+F0_O4["construct_destroy_reuse_image / O4 LOAD<br/>ram:0xd50003<br/>writes u_d50100:8<br/>inputs 0x1:8, 0x840000:8"]
+class F0_O4 loadStoreOperation;
+F0_O5["construct_destroy_reuse_image / O5 INT_ADD<br/>ram:0xd50004<br/>writes u_d50108:8<br/>inputs u_d50100:8, 0x8:8"]
+F0_O6["construct_destroy_reuse_image / O6 LOAD<br/>ram:0xd50005<br/>writes u_d50110:8<br/>inputs 0x1:8, u_d50108:8"]
 class F0_O6 loadStoreOperation;
-F0_O7["construct_destroy_reuse_image / O7 INT_ADD<br/>ram:0xd50006<br/>writes u_d50108:8<br/>inputs u_d50100:8, 0x8:8"]
-F0_O8["construct_destroy_reuse_image / O8 LOAD<br/>ram:0xd50007<br/>writes u_d50110:8<br/>inputs 0x1:8, u_d50108:8"]
-class F0_O8 loadStoreOperation;
-F0_O10["construct_destroy_reuse_image / O10 CALLIND<br/>ram:0xd50009<br/>inputs u_d50110:8"]
-F0_O11["construct_destroy_reuse_image / O11 STORE<br/>ram:0xd5000a<br/>inputs 0x1:8, 0x840000:8, 0x880200:8"]
-class F0_O11 loadStoreOperation;
-F0_O12["construct_destroy_reuse_image / O12 LOAD<br/>ram:0xd5000b<br/>writes u_d50120:8<br/>inputs 0x1:8, 0x840000:8"]
+F0_O8["construct_destroy_reuse_image / O8 CALLIND<br/>ram:0xd50007<br/>inputs u_d50110:8"]
+F0_O9["construct_destroy_reuse_image / O9 STORE<br/>ram:0xd50008<br/>inputs 0x1:8, 0x840000:8, 0x880200:8"]
+class F0_O9 loadStoreOperation;
+F0_O10["construct_destroy_reuse_image / O10 LOAD<br/>ram:0xd50009<br/>writes u_d50120:8<br/>inputs 0x1:8, 0x840000:8"]
+class F0_O10 loadStoreOperation;
+F0_O11["construct_destroy_reuse_image / O11 INT_ADD<br/>ram:0xd5000a<br/>writes u_d50128:8<br/>inputs u_d50120:8, 0x0:8"]
+F0_O12["construct_destroy_reuse_image / O12 LOAD<br/>ram:0xd5000b<br/>writes u_d50130:8<br/>inputs 0x1:8, u_d50128:8"]
 class F0_O12 loadStoreOperation;
-F0_O13["construct_destroy_reuse_image / O13 INT_ADD<br/>ram:0xd5000c<br/>writes u_d50128:8<br/>inputs u_d50120:8, 0x0:8"]
-F0_O14["construct_destroy_reuse_image / O14 LOAD<br/>ram:0xd5000d<br/>writes u_d50130:8<br/>inputs 0x1:8, u_d50128:8"]
-class F0_O14 loadStoreOperation;
-F0_O16["construct_destroy_reuse_image / O16 CALLIND<br/>ram:0xd5000f<br/>inputs u_d50130:8"]
-F0_O17["construct_destroy_reuse_image / O17 STORE<br/>ram:0xd50010<br/>inputs 0x1:8, 0x840000:8, 0x880100:8"]
-class F0_O17 loadStoreOperation;
-F0_O18["construct_destroy_reuse_image / O18 LOAD<br/>ram:0xd50011<br/>writes u_d50140:8<br/>inputs 0x1:8, 0x840000:8"]
+F0_O14["construct_destroy_reuse_image / O14 CALLIND<br/>ram:0xd5000d<br/>inputs u_d50130:8"]
+F0_O15["construct_destroy_reuse_image / O15 STORE<br/>ram:0xd5000e<br/>inputs 0x1:8, 0x840000:8, 0x880100:8"]
+class F0_O15 loadStoreOperation;
+F0_O16["construct_destroy_reuse_image / O16 LOAD<br/>ram:0xd5000f<br/>writes u_d50140:8<br/>inputs 0x1:8, 0x840000:8"]
+class F0_O16 loadStoreOperation;
+F0_O17["construct_destroy_reuse_image / O17 INT_ADD<br/>ram:0xd50010<br/>writes u_d50148:8<br/>inputs u_d50140:8, 0x0:8"]
+F0_O18["construct_destroy_reuse_image / O18 LOAD<br/>ram:0xd50011<br/>writes u_d50150:8<br/>inputs 0x1:8, u_d50148:8"]
 class F0_O18 loadStoreOperation;
-F0_O19["construct_destroy_reuse_image / O19 INT_ADD<br/>ram:0xd50012<br/>writes u_d50148:8<br/>inputs u_d50140:8, 0x0:8"]
-F0_O20["construct_destroy_reuse_image / O20 LOAD<br/>ram:0xd50013<br/>writes u_d50150:8<br/>inputs 0x1:8, u_d50148:8"]
-class F0_O20 loadStoreOperation;
-F0_O7 -->|value / def-use / must| F0_V4
-F0_O8 -->|address / must| F0_V5
-F0_O10 -->|value / def-use / must| F0_V6
-F0_O13 -->|value / def-use / must| F0_V8
-F0_O14 -->|address / must| F0_V9
-F0_O16 -->|value / def-use / must| F0_V10
-F0_O19 -->|value / def-use / must| F0_V12
-F0_O20 -->|address / must| F0_V13
-F0_O2 -->|value / def-use / must| F0_V22
-F0_O6 -->|value / def-use / must| F0_V22
-F0_O8 -->|value / def-use / must| F0_V22
-F0_O11 -->|value / def-use / must| F0_V22
-F0_O12 -->|value / def-use / must| F0_V22
-F0_O14 -->|value / def-use / must| F0_V22
-F0_O17 -->|value / def-use / must| F0_V22
-F0_O18 -->|value / def-use / must| F0_V22
-F0_O20 -->|value / def-use / must| F0_V22
-F0_O2 -->|address / must| F0_V23
-F0_O6 -->|address / must| F0_V23
-F0_O11 -->|address / must| F0_V23
-F0_O12 -->|address / must| F0_V23
-F0_O17 -->|address / must| F0_V23
-F0_O18 -->|address / must| F0_V23
-F0_O17 -->|value / def-use / must| F0_V24
-F0_O2 -->|value / def-use / must| F0_V25
-F0_O11 -->|value / def-use / must| F0_V25
-F0_O7 -->|value / def-use / must| F0_V27
-F0_O13 -->|value / def-use / must| F0_V28
-F0_O19 -->|value / def-use / must| F0_V28
-F0_O6 -.->|memory contents / may| F0_O2
+F0_O5 -->|value / def-use / must| F0_V2
+F0_O6 -->|address / must| F0_V3
+F0_O8 -->|value / def-use / must| F0_V4
+F0_O11 -->|value / def-use / must| F0_V6
+F0_O12 -->|address / must| F0_V7
+F0_O14 -->|value / def-use / must| F0_V8
+F0_O17 -->|value / def-use / must| F0_V10
+F0_O18 -->|address / must| F0_V11
+F0_O2 -->|value / def-use / must| F0_V23
+F0_O4 -->|value / def-use / must| F0_V23
+F0_O6 -->|value / def-use / must| F0_V23
+F0_O9 -->|value / def-use / must| F0_V23
+F0_O10 -->|value / def-use / must| F0_V23
+F0_O12 -->|value / def-use / must| F0_V23
+F0_O15 -->|value / def-use / must| F0_V23
+F0_O16 -->|value / def-use / must| F0_V23
+F0_O18 -->|value / def-use / must| F0_V23
+F0_O2 -->|address / must| F0_V24
+F0_O4 -->|address / must| F0_V24
+F0_O9 -->|address / must| F0_V24
+F0_O10 -->|address / must| F0_V24
+F0_O15 -->|address / must| F0_V24
+F0_O16 -->|address / must| F0_V24
+F0_O15 -->|value / def-use / must| F0_V25
+F0_O2 -->|value / def-use / must| F0_V26
+F0_O9 -->|value / def-use / must| F0_V26
+F0_O5 -->|value / def-use / must| F0_V27
+F0_O11 -->|value / def-use / must| F0_V28
+F0_O17 -->|value / def-use / must| F0_V28
+F0_O4 -.->|memory contents / may| F0_O2
+F0_V2 -->|value / def-use / must| F0_O4
+F0_O6 -.->|memory contents / unknown| F0_O4
+F0_V3 -->|value / def-use / must| F0_O5
 F0_V4 -->|value / def-use / must| F0_O6
-F0_O8 -.->|memory contents / unknown| F0_O6
-F0_V5 -->|value / def-use / must| F0_O7
-F0_V6 -->|value / def-use / must| F0_O8
-F0_O14 -.->|memory contents / unknown| F0_O10
-F0_O20 -.->|memory contents / unknown| F0_O10
-F0_O12 -.->|memory contents / may| F0_O11
+F0_O12 -.->|memory contents / unknown| F0_O8
+F0_O18 -.->|memory contents / unknown| F0_O8
+F0_O10 -.->|memory contents / may| F0_O9
+F0_V6 -->|value / def-use / must| F0_O10
+F0_O12 -.->|memory contents / unknown| F0_O10
+F0_V7 -->|value / def-use / must| F0_O11
 F0_V8 -->|value / def-use / must| F0_O12
-F0_O14 -.->|memory contents / unknown| F0_O12
-F0_V9 -->|value / def-use / must| F0_O13
-F0_V10 -->|value / def-use / must| F0_O14
-F0_O20 -.->|memory contents / unknown| F0_O16
-F0_O18 -.->|memory contents / may| F0_O17
+F0_O18 -.->|memory contents / unknown| F0_O14
+F0_O16 -.->|memory contents / may| F0_O15
+F0_V10 -->|value / def-use / must| F0_O16
+F0_O18 -.->|memory contents / unknown| F0_O16
+F0_V11 -->|value / def-use / must| F0_O17
 F0_V12 -->|value / def-use / must| F0_O18
-F0_O20 -.->|memory contents / unknown| F0_O18
-F0_V13 -->|value / def-use / must| F0_O19
-F0_V14 -->|value / def-use / must| F0_O20
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V14_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unknown_memory_effect<br/>node: construct_destroy_reuse_image / V25 constant<br/>0x880200:8<br/>0x880200<br/>guard: unknown<br/>certainty: unknown"}}
-F0_V25 -.->|incomplete frontier| F0_V14_BACKWARD_FRONTIER_0
+F0_V12_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unknown_memory_effect<br/>node: construct_destroy_reuse_image / V26 constant<br/>0x880200:8<br/>0x880200<br/>guard: unknown<br/>certainty: unknown"}}
+F0_V26 -.->|incomplete frontier| F0_V12_BACKWARD_FRONTIER_0
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-class F0_V14_BACKWARD_FRONTIER_0 traversalFrontier;
+class F0_V12_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
 
 #### Forward traversal
@@ -1471,9 +1714,9 @@ Completeness: **partial**; reason: `unmodeled_dependency_relation`; traversed st
 
 ```mermaid
 graph LR
-F0_V14(("construct_destroy_reuse_image / V14 SSA output<br/>u_d50150:8<br/>def O20<br/>[TRAVERSAL ORIGIN]"))
-class F0_V14 traversalOrigin;
-F0_O22["construct_destroy_reuse_image / O22 CALLIND<br/>ram:0xd50015<br/>inputs u_d50150:8"]
+F0_V12(("construct_destroy_reuse_image / V12 SSA output<br/>u_d50150:8<br/>def O18<br/>[TRAVERSAL ORIGIN]"))
+class F0_V12 traversalOrigin;
+F0_O20["construct_destroy_reuse_image / O20 CALLIND<br/>ram:0xd50013<br/>inputs u_d50150:8"]
 F2_V1(["entity_virtual_destructor / V1 SSA output<br/>u_d51200:8<br/>def O1"])
 F2_V2(["entity_virtual_destructor / V2 SSA output<br/>u_d51208:4<br/>def O2"])
 F2_V3(["entity_virtual_destructor / V3 SSA output<br/>register:0x0:4<br/>def O3"])
@@ -1483,24 +1726,24 @@ F2_O1["entity_virtual_destructor / O1 INT_ADD<br/>ram:0xd51100<br/>writes u_d512
 F2_O2["entity_virtual_destructor / O2 LOAD<br/>ram:0xd51101<br/>writes u_d51208:4<br/>inputs 0x1:8, u_d51200:8"]
 class F2_O2 loadStoreOperation;
 F2_O3["entity_virtual_destructor / O3 COPY<br/>ram:0xd51102<br/>writes register:0x0:4<br/>inputs u_d51208:4"]
-F0_V14 -->|value / def-use / must| F0_O22
-F0_O22 -.->|call input / may / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959189:0| F2_V4
-F2_V1 -->|address / must / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959189:0| F2_O2
-F2_V2 -->|value / def-use / must / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959189:0| F2_O3
-F2_V4 -->|value / def-use / must / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959189:0| F2_O1
-F2_O1 -->|value / def-use / must / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959189:0| F2_V1
-F2_O2 -->|value / def-use / must / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959189:0| F2_V2
-F2_O3 -->|value / def-use / must / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959189:0| F2_V3
+F0_V12 -->|value / def-use / must| F0_O20
+F0_O20 -.->|call input / may / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959187:0| F2_V4
+F2_V1 -->|address / must / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959187:0| F2_O2
+F2_V2 -->|value / def-use / must / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959187:0| F2_O3
+F2_V4 -->|value / def-use / must / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959187:0| F2_O1
+F2_O1 -->|value / def-use / must / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959187:0| F2_V1
+F2_O2 -->|value / def-use / must / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959187:0| F2_V2
+F2_O3 -->|value / def-use / must / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959187:0| F2_V3
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V14_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>node: entity_virtual_destructor / V3 SSA output<br/>register:0x0:4<br/>def O3<br/>guard: unknown<br/>certainty: unknown"}}
-F2_V3 -.->|incomplete frontier| F0_V14_FORWARD_FRONTIER_0
+F0_V12_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>node: entity_virtual_destructor / V3 SSA output<br/>register:0x0:4<br/>def O3<br/>guard: unknown<br/>certainty: unknown"}}
+F2_V3 -.->|incomplete frontier| F0_V12_FORWARD_FRONTIER_0
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-class F0_V14_FORWARD_FRONTIER_0 traversalFrontier;
+class F0_V12_FORWARD_FRONTIER_0 traversalFrontier;
 ```
 
-### Traversal 4: construct_destroy_reuse_image / V20 SSA output / u_d50170:8
+### Traversal 4: construct_destroy_reuse_image / V21 SSA output / u_d50170:8
 
 #### Backward traversal
 
@@ -1508,52 +1751,52 @@ Completeness: **partial**; reason: `unknown_memory_effect`; traversed states: **
 
 ```mermaid
 graph LR
-F0_V18(["construct_destroy_reuse_image / V18 SSA output<br/>u_d50160:8<br/>def O27"])
-F0_V19(["construct_destroy_reuse_image / V19 SSA output<br/>u_d50168:8<br/>def O28"])
-F0_V20(("construct_destroy_reuse_image / V20 SSA output<br/>u_d50170:8<br/>def O29<br/>[TRAVERSAL ORIGIN]"))
-class F0_V20 traversalOrigin;
-F0_V22(["construct_destroy_reuse_image / V22 constant<br/>0x1:8<br/>0x1"])
-class F0_V22 constantValue;
-F0_V23(["construct_destroy_reuse_image / V23 constant<br/>0x840000:8<br/>0x840000"])
+F0_V19(["construct_destroy_reuse_image / V19 SSA output<br/>u_d50160:8<br/>def O28"])
+F0_V20(["construct_destroy_reuse_image / V20 SSA output<br/>u_d50168:8<br/>def O29"])
+F0_V21(("construct_destroy_reuse_image / V21 SSA output<br/>u_d50170:8<br/>def O30<br/>[TRAVERSAL ORIGIN]"))
+class F0_V21 traversalOrigin;
+F0_V23(["construct_destroy_reuse_image / V23 constant<br/>0x1:8<br/>0x1"])
 class F0_V23 constantValue;
+F0_V24(["construct_destroy_reuse_image / V24 constant<br/>0x840000:8<br/>0x840000"])
+class F0_V24 constantValue;
 F0_V27(["construct_destroy_reuse_image / V27 constant<br/>0x8:8<br/>0x8"])
 class F0_V27 constantValue;
-F0_V29(["construct_destroy_reuse_image / V29 constant<br/>0xf00000:8<br/>0xf00000"])
-class F0_V29 constantValue;
-F0_V30(["construct_destroy_reuse_image / V30 constant<br/>0x880300:8<br/>0x880300"])
+F0_V30(["construct_destroy_reuse_image / V30 constant<br/>0xd51600:8<br/>0xd51600"])
 class F0_V30 constantValue;
-F0_O23["construct_destroy_reuse_image / O23 CALL<br/>ram:0xd50016<br/>inputs 0xf00000:8, 0x840000:8"]
-F0_O24["construct_destroy_reuse_image / O24 STORE<br/>ram:0xd50017<br/>inputs 0x1:8, 0x840000:8, 0x880300:8"]
-class F0_O24 loadStoreOperation;
-F0_O27["construct_destroy_reuse_image / O27 LOAD<br/>ram:0xd5001a<br/>writes u_d50160:8<br/>inputs 0x1:8, 0x840000:8"]
-class F0_O27 loadStoreOperation;
-F0_O28["construct_destroy_reuse_image / O28 INT_ADD<br/>ram:0xd5001b<br/>writes u_d50168:8<br/>inputs u_d50160:8, 0x8:8"]
-F0_O29["construct_destroy_reuse_image / O29 LOAD<br/>ram:0xd5001c<br/>writes u_d50170:8<br/>inputs 0x1:8, u_d50168:8"]
-class F0_O29 loadStoreOperation;
-F0_O28 -->|value / def-use / must| F0_V18
-F0_O29 -->|address / must| F0_V19
-F0_O24 -->|value / def-use / must| F0_V22
-F0_O27 -->|value / def-use / must| F0_V22
-F0_O29 -->|value / def-use / must| F0_V22
-F0_O23 -->|value / def-use / must| F0_V23
-F0_O24 -->|address / must| F0_V23
-F0_O27 -->|address / must| F0_V23
-F0_O28 -->|value / def-use / must| F0_V27
-F0_O23 -->|value / def-use / must| F0_V29
+F0_V31(["construct_destroy_reuse_image / V31 constant<br/>0x880300:8<br/>0x880300"])
+class F0_V31 constantValue;
+F0_O24["construct_destroy_reuse_image / O24 CALL<br/>ram:0xd50017<br/>inputs 0xd51600:8, 0x840000:8"]
+F0_O25["construct_destroy_reuse_image / O25 STORE<br/>ram:0xd50018<br/>inputs 0x1:8, 0x840000:8, 0x880300:8"]
+class F0_O25 loadStoreOperation;
+F0_O28["construct_destroy_reuse_image / O28 LOAD<br/>ram:0xd5001b<br/>writes u_d50160:8<br/>inputs 0x1:8, 0x840000:8"]
+class F0_O28 loadStoreOperation;
+F0_O29["construct_destroy_reuse_image / O29 INT_ADD<br/>ram:0xd5001c<br/>writes u_d50168:8<br/>inputs u_d50160:8, 0x8:8"]
+F0_O30["construct_destroy_reuse_image / O30 LOAD<br/>ram:0xd5001d<br/>writes u_d50170:8<br/>inputs 0x1:8, u_d50168:8"]
+class F0_O30 loadStoreOperation;
+F0_O29 -->|value / def-use / must| F0_V19
+F0_O30 -->|address / must| F0_V20
+F0_O25 -->|value / def-use / must| F0_V23
+F0_O28 -->|value / def-use / must| F0_V23
+F0_O30 -->|value / def-use / must| F0_V23
+F0_O24 -->|value / def-use / must| F0_V24
+F0_O25 -->|address / must| F0_V24
+F0_O28 -->|address / must| F0_V24
+F0_O29 -->|value / def-use / must| F0_V27
 F0_O24 -->|value / def-use / must| F0_V30
-F0_O29 -.->|memory contents / unknown| F0_O23
-F0_O27 -.->|memory contents / may| F0_O24
-F0_V18 -->|value / def-use / must| F0_O27
-F0_O29 -.->|memory contents / unknown| F0_O27
+F0_O25 -->|value / def-use / must| F0_V31
+F0_O30 -.->|memory contents / unknown| F0_O24
+F0_O28 -.->|memory contents / may| F0_O25
 F0_V19 -->|value / def-use / must| F0_O28
+F0_O30 -.->|memory contents / unknown| F0_O28
 F0_V20 -->|value / def-use / must| F0_O29
+F0_V21 -->|value / def-use / must| F0_O30
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V20_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unknown_memory_effect<br/>node: construct_destroy_reuse_image / V29 constant<br/>0xf00000:8<br/>0xf00000<br/>guard: unknown<br/>certainty: unknown"}}
-F0_V29 -.->|incomplete frontier| F0_V20_BACKWARD_FRONTIER_0
+F0_V21_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unknown_memory_effect<br/>node: construct_destroy_reuse_image / V30 constant<br/>0xd51600:8<br/>0xd51600<br/>guard: unknown<br/>certainty: unknown"}}
+F0_V30 -.->|incomplete frontier| F0_V21_BACKWARD_FRONTIER_0
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-class F0_V20_BACKWARD_FRONTIER_0 traversalFrontier;
+class F0_V21_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
 
 #### Forward traversal
@@ -1562,9 +1805,9 @@ Completeness: **partial**; reason: `unmodeled_dependency_relation`; traversed st
 
 ```mermaid
 graph LR
-F0_V20(("construct_destroy_reuse_image / V20 SSA output<br/>u_d50170:8<br/>def O29<br/>[TRAVERSAL ORIGIN]"))
-class F0_V20 traversalOrigin;
-F0_O31["construct_destroy_reuse_image / O31 CALLIND<br/>ram:0xd5001e<br/>inputs u_d50170:8"]
+F0_V21(("construct_destroy_reuse_image / V21 SSA output<br/>u_d50170:8<br/>def O30<br/>[TRAVERSAL ORIGIN]"))
+class F0_V21 traversalOrigin;
+F0_O32["construct_destroy_reuse_image / O32 CALLIND<br/>ram:0xd5001f<br/>inputs u_d50170:8"]
 F5_V1(["ped_virtual_query / V1 SSA output<br/>u_d51500:8<br/>def O1"])
 F5_V2(["ped_virtual_query / V2 SSA output<br/>u_d51508:4<br/>def O2"])
 F5_V3(["ped_virtual_query / V3 SSA output<br/>register:0x0:4<br/>def O3"])
@@ -1574,61 +1817,157 @@ F5_O1["ped_virtual_query / O1 INT_ADD<br/>ram:0xd51400<br/>writes u_d51500:8<br/
 F5_O2["ped_virtual_query / O2 LOAD<br/>ram:0xd51401<br/>writes u_d51508:4<br/>inputs 0x1:8, u_d51500:8"]
 class F5_O2 loadStoreOperation;
 F5_O3["ped_virtual_query / O3 COPY<br/>ram:0xd51402<br/>writes register:0x0:4<br/>inputs u_d51508:4"]
-F0_V20 -->|value / def-use / must| F0_O31
-F0_O31 -.->|call input / may / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959198:0| F5_V4
-F5_V1 -->|address / must / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959198:0| F5_O2
-F5_V2 -->|value / def-use / must / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959198:0| F5_O3
-F5_V4 -->|value / def-use / must / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959198:0| F5_O1
-F5_O1 -->|value / def-use / must / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959198:0| F5_V1
-F5_O2 -->|value / def-use / must / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959198:0| F5_V2
-F5_O3 -->|value / def-use / must / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959198:0| F5_V3
+F0_V21 -->|value / def-use / must| F0_O32
+F0_O32 -.->|call input / may / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959199:0| F5_V4
+F5_V1 -->|address / must / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959199:0| F5_O2
+F5_V2 -->|value / def-use / must / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959199:0| F5_O3
+F5_V4 -->|value / def-use / must / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959199:0| F5_O1
+F5_O1 -->|value / def-use / must / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959199:0| F5_V1
+F5_O2 -->|value / def-use / must / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959199:0| F5_V2
+F5_O3 -->|value / def-use / must / call chain construct_destroy_reuse_image@ram:13959168/g:1/call:13959199:0| F5_V3
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V20_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>node: ped_virtual_query / V3 SSA output<br/>register:0x0:4<br/>def O3<br/>guard: unknown<br/>certainty: unknown"}}
-F5_V3 -.->|incomplete frontier| F0_V20_FORWARD_FRONTIER_0
+F0_V21_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>node: ped_virtual_query / V3 SSA output<br/>register:0x0:4<br/>def O3<br/>guard: unknown<br/>certainty: unknown"}}
+F5_V3 -.->|incomplete frontier| F0_V21_FORWARD_FRONTIER_0
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-class F0_V20_FORWARD_FRONTIER_0 traversalFrontier;
+class F0_V21_FORWARD_FRONTIER_0 traversalFrontier;
 ```
 
-### Traversal 5: construct_destroy_reuse_image / V3 SSA output / u_d50308:4
+### Traversal 5: construct_destroy_reuse_image / V15 SSA output / u_d50308:4
 
 #### Backward traversal
 
-Completeness: **partial**; reason: `unmodeled_dependency_relation`; traversed states: **9**; nodes: **9**; edges: **9**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `unknown_memory_effect`; traversed states: **37**; nodes: **37**; edges: **64**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
 F0_V1(["construct_destroy_reuse_image / V1 SSA output<br/>u_d502f0:8<br/>def O3"])
-F0_V2(["construct_destroy_reuse_image / V2 SSA output<br/>u_d50300:8<br/>def O4"])
-F0_V3(("construct_destroy_reuse_image / V3 SSA output<br/>u_d50308:4<br/>def O5<br/>[TRAVERSAL ORIGIN]"))
-class F0_V3 traversalOrigin;
-F0_V22(["construct_destroy_reuse_image / V22 constant<br/>0x1:8<br/>0x1"])
-class F0_V22 constantValue;
-F0_V23(["construct_destroy_reuse_image / V23 constant<br/>0x840000:8<br/>0x840000"])
+F0_V2(["construct_destroy_reuse_image / V2 SSA output<br/>u_d50100:8<br/>def O4"])
+F0_V3(["construct_destroy_reuse_image / V3 SSA output<br/>u_d50108:8<br/>def O5"])
+F0_V4(["construct_destroy_reuse_image / V4 SSA output<br/>u_d50110:8<br/>def O6"])
+F0_V6(["construct_destroy_reuse_image / V6 SSA output<br/>u_d50120:8<br/>def O10"])
+F0_V7(["construct_destroy_reuse_image / V7 SSA output<br/>u_d50128:8<br/>def O11"])
+F0_V8(["construct_destroy_reuse_image / V8 SSA output<br/>u_d50130:8<br/>def O12"])
+F0_V10(["construct_destroy_reuse_image / V10 SSA output<br/>u_d50140:8<br/>def O16"])
+F0_V11(["construct_destroy_reuse_image / V11 SSA output<br/>u_d50148:8<br/>def O17"])
+F0_V12(["construct_destroy_reuse_image / V12 SSA output<br/>u_d50150:8<br/>def O18"])
+F0_V14(["construct_destroy_reuse_image / V14 SSA output<br/>u_d50300:8<br/>def O21"])
+F0_V15(("construct_destroy_reuse_image / V15 SSA output<br/>u_d50308:4<br/>def O22<br/>[TRAVERSAL ORIGIN]"))
+class F0_V15 traversalOrigin;
+F0_V23(["construct_destroy_reuse_image / V23 constant<br/>0x1:8<br/>0x1"])
 class F0_V23 constantValue;
-F0_V26(["construct_destroy_reuse_image / V26 constant<br/>0x20:8<br/>0x20"])
+F0_V24(["construct_destroy_reuse_image / V24 constant<br/>0x840000:8<br/>0x840000"])
+class F0_V24 constantValue;
+F0_V25(["construct_destroy_reuse_image / V25 constant<br/>0x880100:8<br/>0x880100"])
+class F0_V25 constantValue;
+F0_V26(["construct_destroy_reuse_image / V26 constant<br/>0x880200:8<br/>0x880200"])
 class F0_V26 constantValue;
+F0_V27(["construct_destroy_reuse_image / V27 constant<br/>0x8:8<br/>0x8"])
+class F0_V27 constantValue;
+F0_V28(["construct_destroy_reuse_image / V28 constant<br/>0x0:8<br/>0x0"])
+class F0_V28 constantValue;
+F0_V29(["construct_destroy_reuse_image / V29 constant<br/>0x20:8<br/>0x20"])
+class F0_V29 constantValue;
+F0_O2["construct_destroy_reuse_image / O2 STORE<br/>ram:0xd50001<br/>inputs 0x1:8, 0x840000:8, 0x880200:8"]
+class F0_O2 loadStoreOperation;
 F0_O3["construct_destroy_reuse_image / O3 COPY<br/>ram:0xd50002<br/>writes u_d502f0:8<br/>inputs 0x840000:8"]
-F0_O4["construct_destroy_reuse_image / O4 INT_ADD<br/>ram:0xd50003<br/>writes u_d50300:8<br/>inputs u_d502f0:8, 0x20:8"]
-F0_O5["construct_destroy_reuse_image / O5 LOAD<br/>ram:0xd50004<br/>writes u_d50308:4<br/>inputs 0x1:8, u_d50300:8"]
-class F0_O5 loadStoreOperation;
-F0_O4 -->|value / def-use / must| F0_V1
-F0_O5 -->|address / must| F0_V2
-F0_O5 -->|value / def-use / must| F0_V22
-F0_O3 -->|value / def-use / must| F0_V23
-F0_O4 -->|value / def-use / must| F0_V26
+F0_O4["construct_destroy_reuse_image / O4 LOAD<br/>ram:0xd50003<br/>writes u_d50100:8<br/>inputs 0x1:8, 0x840000:8"]
+class F0_O4 loadStoreOperation;
+F0_O5["construct_destroy_reuse_image / O5 INT_ADD<br/>ram:0xd50004<br/>writes u_d50108:8<br/>inputs u_d50100:8, 0x8:8"]
+F0_O6["construct_destroy_reuse_image / O6 LOAD<br/>ram:0xd50005<br/>writes u_d50110:8<br/>inputs 0x1:8, u_d50108:8"]
+class F0_O6 loadStoreOperation;
+F0_O8["construct_destroy_reuse_image / O8 CALLIND<br/>ram:0xd50007<br/>inputs u_d50110:8"]
+F0_O9["construct_destroy_reuse_image / O9 STORE<br/>ram:0xd50008<br/>inputs 0x1:8, 0x840000:8, 0x880200:8"]
+class F0_O9 loadStoreOperation;
+F0_O10["construct_destroy_reuse_image / O10 LOAD<br/>ram:0xd50009<br/>writes u_d50120:8<br/>inputs 0x1:8, 0x840000:8"]
+class F0_O10 loadStoreOperation;
+F0_O11["construct_destroy_reuse_image / O11 INT_ADD<br/>ram:0xd5000a<br/>writes u_d50128:8<br/>inputs u_d50120:8, 0x0:8"]
+F0_O12["construct_destroy_reuse_image / O12 LOAD<br/>ram:0xd5000b<br/>writes u_d50130:8<br/>inputs 0x1:8, u_d50128:8"]
+class F0_O12 loadStoreOperation;
+F0_O14["construct_destroy_reuse_image / O14 CALLIND<br/>ram:0xd5000d<br/>inputs u_d50130:8"]
+F0_O15["construct_destroy_reuse_image / O15 STORE<br/>ram:0xd5000e<br/>inputs 0x1:8, 0x840000:8, 0x880100:8"]
+class F0_O15 loadStoreOperation;
+F0_O16["construct_destroy_reuse_image / O16 LOAD<br/>ram:0xd5000f<br/>writes u_d50140:8<br/>inputs 0x1:8, 0x840000:8"]
+class F0_O16 loadStoreOperation;
+F0_O17["construct_destroy_reuse_image / O17 INT_ADD<br/>ram:0xd50010<br/>writes u_d50148:8<br/>inputs u_d50140:8, 0x0:8"]
+F0_O18["construct_destroy_reuse_image / O18 LOAD<br/>ram:0xd50011<br/>writes u_d50150:8<br/>inputs 0x1:8, u_d50148:8"]
+class F0_O18 loadStoreOperation;
+F0_O20["construct_destroy_reuse_image / O20 CALLIND<br/>ram:0xd50013<br/>inputs u_d50150:8"]
+F0_O21["construct_destroy_reuse_image / O21 INT_ADD<br/>ram:0xd50014<br/>writes u_d50300:8<br/>inputs u_d502f0:8, 0x20:8"]
+F0_O22["construct_destroy_reuse_image / O22 LOAD<br/>ram:0xd50015<br/>writes u_d50308:4<br/>inputs 0x1:8, u_d50300:8"]
+class F0_O22 loadStoreOperation;
+F0_O21 -->|value / def-use / must| F0_V1
+F0_O5 -->|value / def-use / must| F0_V2
+F0_O6 -->|address / must| F0_V3
+F0_O8 -->|value / def-use / must| F0_V4
+F0_O11 -->|value / def-use / must| F0_V6
+F0_O12 -->|address / must| F0_V7
+F0_O14 -->|value / def-use / must| F0_V8
+F0_O17 -->|value / def-use / must| F0_V10
+F0_O18 -->|address / must| F0_V11
+F0_O20 -->|value / def-use / must| F0_V12
+F0_O22 -->|address / must| F0_V14
+F0_O2 -->|value / def-use / must| F0_V23
+F0_O4 -->|value / def-use / must| F0_V23
+F0_O6 -->|value / def-use / must| F0_V23
+F0_O9 -->|value / def-use / must| F0_V23
+F0_O10 -->|value / def-use / must| F0_V23
+F0_O12 -->|value / def-use / must| F0_V23
+F0_O15 -->|value / def-use / must| F0_V23
+F0_O16 -->|value / def-use / must| F0_V23
+F0_O18 -->|value / def-use / must| F0_V23
+F0_O22 -->|value / def-use / must| F0_V23
+F0_O2 -->|address / must| F0_V24
+F0_O3 -->|value / def-use / must| F0_V24
+F0_O4 -->|address / must| F0_V24
+F0_O9 -->|address / must| F0_V24
+F0_O10 -->|address / must| F0_V24
+F0_O15 -->|address / must| F0_V24
+F0_O16 -->|address / must| F0_V24
+F0_O15 -->|value / def-use / must| F0_V25
+F0_O2 -->|value / def-use / must| F0_V26
+F0_O9 -->|value / def-use / must| F0_V26
+F0_O5 -->|value / def-use / must| F0_V27
+F0_O11 -->|value / def-use / must| F0_V28
+F0_O17 -->|value / def-use / must| F0_V28
+F0_O21 -->|value / def-use / must| F0_V29
+F0_O4 -.->|memory contents / may| F0_O2
 F0_V1 -->|value / def-use / must| F0_O3
-F0_O5 -.->|memory contents / unknown| F0_O3
+F0_O22 -.->|memory contents / unknown| F0_O3
 F0_V2 -->|value / def-use / must| F0_O4
+F0_O6 -.->|memory contents / unknown| F0_O4
 F0_V3 -->|value / def-use / must| F0_O5
+F0_V4 -->|value / def-use / must| F0_O6
+F0_O12 -.->|memory contents / unknown| F0_O8
+F0_O18 -.->|memory contents / unknown| F0_O8
+F0_O22 -.->|memory contents / unknown| F0_O8
+F0_O10 -.->|memory contents / may| F0_O9
+F0_O22 -.->|memory contents / may| F0_O9
+F0_V6 -->|value / def-use / must| F0_O10
+F0_O12 -.->|memory contents / unknown| F0_O10
+F0_V7 -->|value / def-use / must| F0_O11
+F0_V8 -->|value / def-use / must| F0_O12
+F0_O18 -.->|memory contents / unknown| F0_O14
+F0_O22 -.->|memory contents / may| F0_O14
+F0_O22 -.->|memory contents / unknown| F0_O14
+F0_O16 -.->|memory contents / may| F0_O15
+F0_O22 -.->|memory contents / may| F0_O15
+F0_V10 -->|value / def-use / must| F0_O16
+F0_O18 -.->|memory contents / unknown| F0_O16
+F0_V11 -->|value / def-use / must| F0_O17
+F0_V12 -->|value / def-use / must| F0_O18
+F0_O22 -.->|memory contents / may| F0_O20
+F0_O22 -.->|memory contents / unknown| F0_O20
+F0_V14 -->|value / def-use / must| F0_O21
+F0_V15 -->|value / def-use / must| F0_O22
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V3_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>node: construct_destroy_reuse_image / V22 constant<br/>0x1:8<br/>0x1<br/>guard: unknown<br/>certainty: unknown"}}
-F0_V22 -.->|incomplete frontier| F0_V3_BACKWARD_FRONTIER_0
+F0_V15_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unknown_memory_effect<br/>node: construct_destroy_reuse_image / V26 constant<br/>0x880200:8<br/>0x880200<br/>guard: unknown<br/>certainty: unknown"}}
+F0_V26 -.->|incomplete frontier| F0_V15_BACKWARD_FRONTIER_0
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-class F0_V3_BACKWARD_FRONTIER_0 traversalFrontier;
+class F0_V15_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
 
 #### Forward traversal
@@ -1637,16 +1976,16 @@ Completeness: **partial**; reason: `unmodeled_dependency_relation`; traversed st
 
 ```mermaid
 graph LR
-F0_V3(("construct_destroy_reuse_image / V3 SSA output<br/>u_d50308:4<br/>def O5<br/>[TRAVERSAL ORIGIN]"))
-class F0_V3 traversalOrigin;
+F0_V15(("construct_destroy_reuse_image / V15 SSA output<br/>u_d50308:4<br/>def O22<br/>[TRAVERSAL ORIGIN]"))
+class F0_V15 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V3_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>node: construct_destroy_reuse_image / V3 SSA output<br/>u_d50308:4<br/>def O5<br/>guard: unknown<br/>certainty: unknown"}}
-F0_V3 -.->|incomplete frontier| F0_V3_FORWARD_FRONTIER_0
+F0_V15_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>node: construct_destroy_reuse_image / V15 SSA output<br/>u_d50308:4<br/>def O22<br/>guard: unknown<br/>certainty: unknown"}}
+F0_V15 -.->|incomplete frontier| F0_V15_FORWARD_FRONTIER_0
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-class F0_V3_FORWARD_FRONTIER_0 traversalFrontier;
+class F0_V15_FORWARD_FRONTIER_0 traversalFrontier;
 ```
 
-### Traversal 6: construct_destroy_reuse_image / V17 SSA output / u_d50318:4
+### Traversal 6: construct_destroy_reuse_image / V18 SSA output / u_d50318:4
 
 #### Backward traversal
 
@@ -1655,48 +1994,48 @@ Completeness: **partial**; reason: `unknown_memory_effect`; traversed states: **
 ```mermaid
 graph LR
 F0_V1(["construct_destroy_reuse_image / V1 SSA output<br/>u_d502f0:8<br/>def O3"])
-F0_V16(["construct_destroy_reuse_image / V16 SSA output<br/>u_d50310:8<br/>def O25"])
-F0_V17(("construct_destroy_reuse_image / V17 SSA output<br/>u_d50318:4<br/>def O26<br/>[TRAVERSAL ORIGIN]"))
-class F0_V17 traversalOrigin;
-F0_V22(["construct_destroy_reuse_image / V22 constant<br/>0x1:8<br/>0x1"])
-class F0_V22 constantValue;
-F0_V23(["construct_destroy_reuse_image / V23 constant<br/>0x840000:8<br/>0x840000"])
+F0_V17(["construct_destroy_reuse_image / V17 SSA output<br/>u_d50310:8<br/>def O26"])
+F0_V18(("construct_destroy_reuse_image / V18 SSA output<br/>u_d50318:4<br/>def O27<br/>[TRAVERSAL ORIGIN]"))
+class F0_V18 traversalOrigin;
+F0_V23(["construct_destroy_reuse_image / V23 constant<br/>0x1:8<br/>0x1"])
 class F0_V23 constantValue;
-F0_V26(["construct_destroy_reuse_image / V26 constant<br/>0x20:8<br/>0x20"])
-class F0_V26 constantValue;
-F0_V29(["construct_destroy_reuse_image / V29 constant<br/>0xf00000:8<br/>0xf00000"])
+F0_V24(["construct_destroy_reuse_image / V24 constant<br/>0x840000:8<br/>0x840000"])
+class F0_V24 constantValue;
+F0_V29(["construct_destroy_reuse_image / V29 constant<br/>0x20:8<br/>0x20"])
 class F0_V29 constantValue;
-F0_V30(["construct_destroy_reuse_image / V30 constant<br/>0x880300:8<br/>0x880300"])
+F0_V30(["construct_destroy_reuse_image / V30 constant<br/>0xd51600:8<br/>0xd51600"])
 class F0_V30 constantValue;
+F0_V31(["construct_destroy_reuse_image / V31 constant<br/>0x880300:8<br/>0x880300"])
+class F0_V31 constantValue;
 F0_O3["construct_destroy_reuse_image / O3 COPY<br/>ram:0xd50002<br/>writes u_d502f0:8<br/>inputs 0x840000:8"]
-F0_O23["construct_destroy_reuse_image / O23 CALL<br/>ram:0xd50016<br/>inputs 0xf00000:8, 0x840000:8"]
-F0_O24["construct_destroy_reuse_image / O24 STORE<br/>ram:0xd50017<br/>inputs 0x1:8, 0x840000:8, 0x880300:8"]
-class F0_O24 loadStoreOperation;
-F0_O25["construct_destroy_reuse_image / O25 INT_ADD<br/>ram:0xd50018<br/>writes u_d50310:8<br/>inputs u_d502f0:8, 0x20:8"]
-F0_O26["construct_destroy_reuse_image / O26 LOAD<br/>ram:0xd50019<br/>writes u_d50318:4<br/>inputs 0x1:8, u_d50310:8"]
-class F0_O26 loadStoreOperation;
-F0_O25 -->|value / def-use / must| F0_V1
-F0_O26 -->|address / must| F0_V16
-F0_O24 -->|value / def-use / must| F0_V22
-F0_O26 -->|value / def-use / must| F0_V22
-F0_O3 -->|value / def-use / must| F0_V23
-F0_O23 -->|value / def-use / must| F0_V23
-F0_O24 -->|address / must| F0_V23
-F0_O25 -->|value / def-use / must| F0_V26
-F0_O23 -->|value / def-use / must| F0_V29
+F0_O24["construct_destroy_reuse_image / O24 CALL<br/>ram:0xd50017<br/>inputs 0xd51600:8, 0x840000:8"]
+F0_O25["construct_destroy_reuse_image / O25 STORE<br/>ram:0xd50018<br/>inputs 0x1:8, 0x840000:8, 0x880300:8"]
+class F0_O25 loadStoreOperation;
+F0_O26["construct_destroy_reuse_image / O26 INT_ADD<br/>ram:0xd50019<br/>writes u_d50310:8<br/>inputs u_d502f0:8, 0x20:8"]
+F0_O27["construct_destroy_reuse_image / O27 LOAD<br/>ram:0xd5001a<br/>writes u_d50318:4<br/>inputs 0x1:8, u_d50310:8"]
+class F0_O27 loadStoreOperation;
+F0_O26 -->|value / def-use / must| F0_V1
+F0_O27 -->|address / must| F0_V17
+F0_O25 -->|value / def-use / must| F0_V23
+F0_O27 -->|value / def-use / must| F0_V23
+F0_O3 -->|value / def-use / must| F0_V24
+F0_O24 -->|value / def-use / must| F0_V24
+F0_O25 -->|address / must| F0_V24
+F0_O26 -->|value / def-use / must| F0_V29
 F0_O24 -->|value / def-use / must| F0_V30
+F0_O25 -->|value / def-use / must| F0_V31
 F0_V1 -->|value / def-use / must| F0_O3
-F0_O26 -.->|memory contents / unknown| F0_O23
-F0_O26 -.->|memory contents / may| F0_O24
-F0_V16 -->|value / def-use / must| F0_O25
+F0_O27 -.->|memory contents / unknown| F0_O24
+F0_O27 -.->|memory contents / may| F0_O25
 F0_V17 -->|value / def-use / must| F0_O26
+F0_V18 -->|value / def-use / must| F0_O27
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V17_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unknown_memory_effect<br/>node: construct_destroy_reuse_image / V30 constant<br/>0x880300:8<br/>0x880300<br/>guard: unknown<br/>certainty: unknown"}}
-F0_V30 -.->|incomplete frontier| F0_V17_BACKWARD_FRONTIER_0
+F0_V18_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unknown_memory_effect<br/>node: construct_destroy_reuse_image / V31 constant<br/>0x880300:8<br/>0x880300<br/>guard: unknown<br/>certainty: unknown"}}
+F0_V31 -.->|incomplete frontier| F0_V18_BACKWARD_FRONTIER_0
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-class F0_V17_BACKWARD_FRONTIER_0 traversalFrontier;
+class F0_V18_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
 
 #### Forward traversal
@@ -1705,12 +2044,12 @@ Completeness: **partial**; reason: `unmodeled_dependency_relation`; traversed st
 
 ```mermaid
 graph LR
-F0_V17(("construct_destroy_reuse_image / V17 SSA output<br/>u_d50318:4<br/>def O26<br/>[TRAVERSAL ORIGIN]"))
-class F0_V17 traversalOrigin;
+F0_V18(("construct_destroy_reuse_image / V18 SSA output<br/>u_d50318:4<br/>def O27<br/>[TRAVERSAL ORIGIN]"))
+class F0_V18 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V17_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>node: construct_destroy_reuse_image / V17 SSA output<br/>u_d50318:4<br/>def O26<br/>guard: unknown<br/>certainty: unknown"}}
-F0_V17 -.->|incomplete frontier| F0_V17_FORWARD_FRONTIER_0
+F0_V18_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>node: construct_destroy_reuse_image / V18 SSA output<br/>u_d50318:4<br/>def O27<br/>guard: unknown<br/>certainty: unknown"}}
+F0_V18 -.->|incomplete frontier| F0_V18_FORWARD_FRONTIER_0
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-class F0_V17_FORWARD_FRONTIER_0 traversalFrontier;
+class F0_V18_FORWARD_FRONTIER_0 traversalFrontier;
 ```
 

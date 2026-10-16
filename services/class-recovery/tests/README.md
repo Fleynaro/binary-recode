@@ -52,9 +52,10 @@ documentation-only oracles and are never passed to the analyzer.
   `+0x08` while leaving its pointer origin and relation to the complete object unresolved. These cases assert image
   read provenance, field ownership, same-object and subobject relations, frontiers, and build telemetry; each emits a
   semantic-model report and a paired raw Global DFG report with backward and forward traversals. The S2.9 phase case
-  orders base/derived vptr stores, derived/base destructor-slot calls, an unresolved external deallocator, and a Ped
-  vptr at the reused address. It checks the current table slot and reaching STORE for every CALLIND, keeps incomplete
-  target sets explicit after earlier calls, and splits the later field view behind a possible lifetime boundary.
+  orders base/derived vptr stores, derived/base destructor-slot calls, a two-function direct-call wrapper chain to an
+  unresolved external deallocator, and a Ped vptr at the reused address. It checks the current table slot and reaching
+  STORE for every CALLIND, keeps incomplete target sets explicit after earlier calls, and splits the later field view
+  when the callee's possible lifetime effect propagates through both wrappers.
 - [class_recovery_stress_tests.cppm](class_recovery_stress_tests.cppm) verifies that edge-specific PHI alternatives
   retain two distinct object sources and two distinct contexts when both alternatives reach the same field offset.
   It rejects unsupported same-object and same-type conclusions, checks a loop-carried object pointer with a bounded

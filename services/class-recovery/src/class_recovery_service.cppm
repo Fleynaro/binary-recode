@@ -3190,7 +3190,61 @@ public:
         std::map<std::tuple<std::uint32_t, Address, std::uint32_t>, std::uint32_t> read_fact_indexes;
         std::map<std::pair<std::uint32_t, GlobalDfgId>, std::uint32_t> lifetime_epoch_by_operation;
         std::set<std::tuple<std::uint32_t, std::uint32_t, GlobalDfgId>> emitted_lifetime_frontiers;
-        std::uint64_t unresolved_call_lifetime_boundary_count{};
+        std::uint64_t possible_lifetime_boundary_count{};
+        using FunctionEntryKey = std::pair<std::string, std::uint64_t>;
+        std::map<FunctionEntryKey, std::vector<std::uint32_t>> function_indexes_by_entry;
+        for (const auto& item : work)
+            function_indexes_by_entry[{item.graph->function.entry.space.name(),
+                                       item.graph->function.entry.offset}].push_back(item.function_index);
+
+        std::vector<bool> function_may_end_object_lifetime(work.size(), false);
+        std::vector<std::vector<std::uint32_t>> local_direct_callees(work.size());
+        for (const auto& item : work) {
+            for (const auto& boundary : item.graph->call_boundaries) {
+                if (boundary.kind != GlobalDfgCallKind::direct || !boundary.direct_target) {
+                    // Indirect, tail, and unresolved transfers have no complete local effect body to certify.
+                    function_may_end_object_lifetime[item.function_index] = true;
+                    continue;
+                }
+                const auto target = function_indexes_by_entry.find(
+                    {item.graph->function.entry.space.name(), *boundary.direct_target});
+                if (target == function_indexes_by_entry.end() || target->second.size() != 1U) {
+                    // Missing or address-ambiguous bodies leave the direct call's transitive effects open.
+                    function_may_end_object_lifetime[item.function_index] = true;
+                    continue;
+                }
+                local_direct_callees[item.function_index].push_back(target->second.front());
+            }
+        }
+
+        // Local functions can hide an opaque external effect behind any number of direct wrappers. Propagate that
+        // may-effect summary backwards over the call graph before assigning per-operation lifetime epochs.
+        std::vector<std::vector<std::uint32_t>> direct_callers(work.size());
+        std::deque<std::uint32_t> lifetime_effect_worklist;
+        for (std::uint32_t caller = 0U; caller < local_direct_callees.size(); ++caller) {
+            auto& callees = local_direct_callees[caller];
+            std::ranges::sort(callees);
+            callees.erase(std::unique(callees.begin(), callees.end()), callees.end());
+            for (const auto callee : callees)
+                direct_callers[callee].push_back(caller);
+        }
+        for (std::uint32_t function_index = 0U; function_index < function_may_end_object_lifetime.size();
+             ++function_index) {
+            if (!function_may_end_object_lifetime[function_index])
+                continue;
+            lifetime_effect_worklist.push_back(function_index);
+        }
+        while (!lifetime_effect_worklist.empty()) {
+            const auto callee = lifetime_effect_worklist.front();
+            lifetime_effect_worklist.pop_front();
+            for (const auto caller : direct_callers[callee]) {
+                if (function_may_end_object_lifetime[caller])
+                    continue;
+                function_may_end_object_lifetime[caller] = true;
+                lifetime_effect_worklist.push_back(caller);
+            }
+        }
+
         for (const auto& item : work) {
             std::uint32_t epoch{};
             for (const auto& operation : item.graph->operations) {
@@ -3199,20 +3253,19 @@ public:
                                                          &GlobalDfgCallBoundary::operation);
                 if (boundary == item.graph->call_boundaries.end())
                     continue;
-                const bool direct_target_is_local = boundary->kind == GlobalDfgCallKind::direct &&
-                    boundary->direct_target && std::ranges::any_of(inventory.functions, [&](const auto& candidate) {
-                        return candidate.function.entry.space == item.graph->function.entry.space &&
-                               candidate.function.entry.offset == *boundary->direct_target;
-                    });
-                // An indirect or external call can release or replace storage unless its effect summary proves
-                // otherwise. Keep later views in a new epoch; this intentionally favors split hypotheses over
-                // SameObject claims that survive a possible deallocation and address reuse.
-                const bool may_end_object_lifetime = boundary->kind == GlobalDfgCallKind::indirect ||
-                    boundary->kind == GlobalDfgCallKind::unknown ||
-                    (boundary->kind == GlobalDfgCallKind::direct && !direct_target_is_local);
+                bool may_end_object_lifetime = boundary->kind != GlobalDfgCallKind::direct ||
+                                               !boundary->direct_target;
+                if (!may_end_object_lifetime) {
+                    const auto target = function_indexes_by_entry.find(
+                        {item.graph->function.entry.space.name(), *boundary->direct_target});
+                    may_end_object_lifetime = target == function_indexes_by_entry.end() || target->second.size() != 1U ||
+                        function_may_end_object_lifetime[target->second.front()];
+                }
+                // A call with local opaque effects is an epoch boundary too, even when its immediate target is known.
+                // Until a summary proves those effects cannot release or replace storage, later views stay separate.
                 if (may_end_object_lifetime) {
                     ++epoch;
-                    ++unresolved_call_lifetime_boundary_count;
+                    ++possible_lifetime_boundary_count;
                 }
             }
         }
@@ -3895,7 +3948,8 @@ public:
                     model->object_groups[object->second].incomplete = true;
                     model->frontiers.push_back(SemanticFrontier{
                         "object_lifetime_may_have_changed", operation_occurrence->second, object->second,
-                        "An unresolved call separates repeated accesses to the same root. The later address may "
+                        "A call with unresolved or transitive unknown effects separates repeated accesses to the "
+                        "same root. The later address may "
                         "refer to a new lifetime, so prior object identity and vptr state are not carried forward."});
                 }
 
@@ -6022,7 +6076,7 @@ public:
         span.attribute("class_recovery.table_backed_subobject_relation_count",
                        static_cast<std::int64_t>(resolved_table_subobject_relation_count));
         span.attribute("class_recovery.possible_lifetime_boundary_count",
-                       static_cast<std::int64_t>(unresolved_call_lifetime_boundary_count));
+                       static_cast<std::int64_t>(possible_lifetime_boundary_count));
         span.result(model->complete ? "complete" : "partial");
         telemetry::log_required(
             model->complete ? telemetry::Severity::info : telemetry::Severity::warning, "class_recovery",
@@ -6065,7 +6119,7 @@ public:
                 telemetry::Field{"table_backed_subobject_relation_count",
                                  static_cast<std::int64_t>(resolved_table_subobject_relation_count)},
                 telemetry::Field{"possible_lifetime_boundary_count",
-                                 static_cast<std::int64_t>(unresolved_call_lifetime_boundary_count)}});
+                                 static_cast<std::int64_t>(possible_lifetime_boundary_count)}});
         return std::shared_ptr<const ProgramSemanticModel>{std::move(model)};
     }
 

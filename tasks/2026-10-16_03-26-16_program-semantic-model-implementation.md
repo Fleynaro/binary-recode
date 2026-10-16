@@ -2108,4 +2108,42 @@ This verification-closure milestone took about seven minutes wall-clock. Roughly
 
 #### Final Outcome
 
-The S2.9 fixture and its reviewed report baselines pass the complete focused Class Recovery suite. This is a validated checkpoint, not completion of the overall service: path-sensitive lifetime events, effect summaries for known local call wrappers, the remaining S1/S2/S3/M/L fixture matrix, durable residency, and 200k-function release gates remain open.- Post-staging `git diff --cached --check` reports one extra blank line at EOF in the generated raw-DFG snapshot. The two-line terminator matches the generator output and was retained so the checked-in snapshot remains byte-identical to verified output.
+The S2.9 fixture and its reviewed report baselines pass the complete focused Class Recovery suite. This is a validated checkpoint, not completion of the overall service: path-sensitive lifetime events, effect summaries for known local call wrappers, the remaining S1/S2/S3/M/L fixture matrix, durable residency, and 200k-function release gates remain open.
+
+- Post-staging `git diff --cached --check` reports one extra blank line at EOF in the generated raw-DFG snapshot. The two-line terminator matches the generator output and was retained so the checked-in snapshot remains byte-identical to verified output.
+
+### 2026-10-16 22:22 UTC - S2.9 Transitive Effects Through Local Call Wrappers
+
+#### Execution Timeline
+
+- 22:11-22:22 UTC: Added a fixed-point may-effect summary over direct local call edges, extended the lifecycle fixture with a two-function wrapper chain to an unresolved external deallocator, reviewed both generated reports, updated the two opaque-call snapshots, and completed full VERIFY.
+- The fixture's pre-boundary field read now sits immediately before the wrapper call. It binds RCX with an explicit COPY and checks resolve_call_input returns that exact SSA output, so earlier virtual calls cannot accidentally account for the new lifetime split.
+
+#### Implementation Details
+
+- class_recovery_service.cppm now seeds possible lifetime effects at indirect, unresolved, external, missing-body, and ambiguous direct targets, then propagates the may-effect bit backwards through known direct local callees with an iterative worklist. A caller operation starts a new view when its target body has a transitive unknown effect.
+- class_recovery_dispatch_integration_tests.cppm routes the reuse boundary through construct_destroy_reuse_image -> release_object_wrapper -> release_object_adapter -> external_deallocate. The test verifies the direct call input binding, exact pre/post +0x20 reads, distinct incomplete object views, phase-specific virtual targets, reaching vptr STORE provenance, telemetry, and paired traversal reports.
+- The regenerated semantic and raw DFG reports show both wrapper functions and the caller-to-wrapper argument. The opaque-call report uses the generalized frontier text for local transitive effects.
+- This is still a bounded may-effect summary, not a complete lifetime contract. Known local call graphs with no unresolved/indirect/external boundary are treated as not exposing an opaque lifetime effect; inline allocator behavior and CFG-sensitive call reachability are not yet modeled. The operation-order epoch assignment also remains path-insensitive.
+
+#### Problems and Resolutions
+
+- The first report review exposed that the fixture passed no object receiver in RCX after earlier virtual calls had clobbered it. The driver now emits an explicit COPY immediately before the wrapper call, and a direct resolve_call_input assertion confirms the exact value reaches the call.
+- The first full VERIFY after generalizing frontier text had all semantic assertions pass but found the expected model-identity and one frontier-line snapshot differences in OpaqueCallKeepsHistoricalGuardAndLeavesCurrentTagOpen. The generated diffs were limited to those expected changes; a focused REWRITE updated the two snapshots, and the following full VERIFY passed.
+
+#### Validation
+
+- .\\build.bat class_recovery --test --gtest_filter=*SeparatesVptrPhasesAcrossDestructionAndAddressReuse* --snapshot-mode=rewrite: passed the selected test and Mermaid validation; CTest took 10.36 s and wrapper wall time was about 75.9 s during the implementation rebuild.
+- Repeated the focused S2.9 test after adding the RCX binding assertion: passed; CTest took 10.88 s and wrapper wall time was about 27.5 s.
+- .\\build.bat class_recovery --test --gtest_filter=* --snapshot-mode=verify first ran all 64 assertions with 63 passing and one test reporting only the two stale snapshot comparisons; Mermaid passed with 1,997 diagrams across 305 reports. CTest took 19.30 s and wrapper wall time was about 77 s.
+- .\\build.bat class_recovery --test --gtest_filter=*OpaqueCallKeepsHistoricalGuardAndLeavesCurrentTagOpen* --snapshot-mode=rewrite: passed the selected test and Mermaid validation; CTest took 9.04 s and wrapper wall time was about 65.8 s because the snapshot-mode transition rebuilt module units.
+- Final .\\build.bat class_recovery --test --gtest_filter=* --snapshot-mode=verify: all 64 tests passed; Mermaid parsed 1,997 diagrams across 305 Markdown reports. CTest took 17.07 s (8.17 s test executable and 8.76 s Mermaid validation); wrapper wall time was about 71.9 s including mode reconfiguration and rebuild.
+- git diff --check passed for the final unstaged changes, with only expected LF-to-CRLF notices. No full-project suite, formatter, or static analysis was run.
+
+#### Performance and Process Reflection
+
+This follow-up took about eleven minutes wall-clock. Roughly three minutes went to implementation and source/report review, about three minutes to compare generated snapshots and correct the fixture receiver, and about five minutes to compiler/test waits across five wrapper invocations. The two full-suite runs and three focused runs were each purposeful: implementation feedback, exact argument validation, baseline diagnosis, baseline rewrite, and final VERIFY. Snapshot-mode changes forced two near-minute module rebuilds; retaining a dedicated report-only rewrite target would shorten that part of the loop. No parallel worktree or agent conflicts occurred.
+
+#### Final Outcome
+
+The known-local-wrapper case now propagates unresolved lifetime effects across two direct call edges, and the complete Class Recovery test/snapshot suite passes. The implementation goal remains active: CFG-sensitive lifetime versions, explicit effect contracts and inline lifetime-changing behavior, the remaining mandatory fixture matrix, durable graph-independent residency, and measured 200k-function scale are still open.
