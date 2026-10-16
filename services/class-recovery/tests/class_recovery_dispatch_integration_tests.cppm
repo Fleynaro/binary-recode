@@ -931,6 +931,403 @@ TEST(ClassRecoveryDispatchIntegration, ResolvesTwoVbtableRoutesToOneVirtualBaseV
     })) << "The build log should count accepted virtual-base relations without recording image bytes.";
 }
 
+/// Exercises ordered base/derived vptr stores, derived/base destruction dispatch, and reuse of the same address.
+/// Reaching-store routes must select the current table target, while an unresolved deallocation boundary prevents
+/// field observations from the later object lifetime from being merged into the earlier object view.
+TEST(ClassRecoveryDispatchIntegration, SeparatesVptrPhasesAcrossDestructionAndAddressReuse) {
+    recode::runtime::telemetry::SpanCaptureScope spans;
+    recode::runtime::telemetry::DiagnosticCaptureScope logs;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    const auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    const auto profile = **profile_result;
+    constexpr std::uint64_t entry = 0xd50000U;
+    constexpr std::uint64_t object_address = 0x840000U;
+    constexpr std::uint64_t initial_vtable = 0x880000U;
+    constexpr std::uint64_t entity_vtable = 0x880100U;
+    constexpr std::uint64_t vehicle_vtable = 0x880200U;
+    constexpr std::uint64_t ped_vtable = 0x880300U;
+    constexpr std::uint64_t stale_image_method_entry = 0xd51000U;
+    constexpr std::uint64_t entity_destructor_entry = 0xd51100U;
+    constexpr std::uint64_t vehicle_destructor_entry = 0xd51200U;
+    constexpr std::uint64_t vehicle_query_entry = 0xd51300U;
+    constexpr std::uint64_t ped_query_entry = 0xd51400U;
+    constexpr std::uint64_t external_deallocator_entry = 0xf00000U;
+    const std::string driver_name{"construct_destroy_reuse_image"};
+
+    std::vector<recode::core::Instruction> driver_instructions;
+    std::vector<StorageLocation> dispatch_target_locations;
+    std::vector<std::array<std::uint64_t, 6U>> dispatch_sites;
+    std::uint64_t next_instruction = entry;
+
+    /// Appends one raw Low P-code operation at a unique machine address so vector order is an explicit phase order.
+    /// @param pcode Exact operation to install without source-level prototype information.
+    /// @param flow Provider control-flow information, including the terminal return marker when applicable.
+    /// @return Instruction address used later to recover the operation occurrence and chronological order.
+    /// @invariants Addresses increase in execution order and each helper call appends exactly one instruction.
+    const auto append_driver_operation = [&](recode::core::PcodeOp pcode,
+                                             recode::core::FlowInfo flow = {}) {
+        const auto instruction_address = next_instruction++;
+        driver_instructions.push_back(one_operation_instruction(
+            driver_name, "ram", instruction_address, std::move(pcode), std::move(flow)));
+        return instruction_address;
+    };
+
+    /// Writes one phase's vtable pointer into the same concrete object storage.
+    /// @param vtable Address of the read-only table selected for this construction or destruction phase.
+    /// @return Instruction address of the pointer STORE, retained as target-resolution provenance.
+    /// @invariants The object address is constant while the table value changes only at this explicit STORE.
+    const auto append_vptr_store = [&](std::uint64_t vtable) {
+        return append_driver_operation(operation(
+            PcodeOpcode::store, std::nullopt,
+            {storage("const", 1U, 8U), storage("const", object_address, 8U), storage("const", vtable, 8U)},
+            memory_space("ram")));
+    };
+
+    /// Loads a vptr and one slot, binds the receiver in RCX, and emits the corresponding indirect call.
+    /// @param sequence Unique suffix used for this site's temporary storage identities.
+    /// @param slot_offset Byte offset of the function pointer within the selected vtable.
+    /// @param reaching_vptr_store Instruction address of the latest STORE expected to supply the vptr LOAD.
+    /// @param expected_vtable Table whose immutable slot relocation is expected to resolve the target.
+    /// @param expected_target Function entry expected at the selected vtable slot.
+    /// @return Call-site and provenance coordinates used by the exact assertions below.
+    /// @invariants The target value is loaded through the current object's vptr and the RCX actual is the same object.
+    const auto append_dispatch = [&](std::uint32_t sequence, std::uint64_t slot_offset,
+                                     std::uint64_t reaching_vptr_store, std::uint64_t expected_vtable,
+                                     std::uint64_t expected_target) {
+        const auto vptr = storage("unique", entry + 0x100U + sequence * 0x20U, 8U);
+        const auto slot = storage("unique", entry + 0x108U + sequence * 0x20U, 8U);
+        const auto target = storage("unique", entry + 0x110U + sequence * 0x20U, 8U);
+        const auto vptr_load_address = append_driver_operation(operation(
+            PcodeOpcode::load, vptr,
+            {storage("const", 1U, 8U), storage("const", object_address, 8U)}, memory_space("ram")));
+        append_driver_operation(operation(PcodeOpcode::int_add, slot, {vptr, storage("const", slot_offset, 8U)}));
+        const auto slot_load_address = append_driver_operation(operation(
+            PcodeOpcode::load, target, {storage("const", 1U, 8U), slot}, memory_space("ram")));
+        append_driver_operation(operation(PcodeOpcode::copy, storage("register", 0x08U, 8U),
+                                          {storage("const", object_address, 8U)}));
+        const auto call_address = append_driver_operation(
+            operation(PcodeOpcode::call_ind, std::nullopt, {target}));
+        dispatch_target_locations.push_back(target);
+        dispatch_sites.push_back({reaching_vptr_store, vptr_load_address, slot_load_address,
+                                  call_address, expected_vtable + slot_offset, expected_target});
+    };
+
+    const auto entity_construction_store = append_vptr_store(entity_vtable);
+    const auto vehicle_construction_store = append_vptr_store(vehicle_vtable);
+    const auto object_pointer = storage("unique", entry + 0x2f0U, 8U);
+    append_driver_operation(operation(PcodeOpcode::copy, object_pointer,
+                                      {storage("const", object_address, 8U)}));
+    const auto pre_reuse_field_address = storage("unique", entry + 0x300U, 8U);
+    const auto pre_reuse_field_value = storage("unique", entry + 0x308U, 4U);
+    append_driver_operation(operation(PcodeOpcode::int_add, pre_reuse_field_address,
+                                      {object_pointer, storage("const", 0x20U, 8U)}));
+    append_driver_operation(operation(PcodeOpcode::load, pre_reuse_field_value,
+                                      {storage("const", 1U, 8U), pre_reuse_field_address}, memory_space("ram")));
+    append_dispatch(0U, 0x08U, vehicle_construction_store, vehicle_vtable, vehicle_query_entry);
+    const auto vehicle_destruction_store = append_vptr_store(vehicle_vtable);
+    append_dispatch(1U, 0U, vehicle_destruction_store, vehicle_vtable, vehicle_destructor_entry);
+    const auto entity_destruction_store = append_vptr_store(entity_vtable);
+    append_dispatch(2U, 0U, entity_destruction_store, entity_vtable, entity_destructor_entry);
+    const auto deallocation_call_address = append_driver_operation(operation(
+        PcodeOpcode::call, std::nullopt,
+        {storage("const", external_deallocator_entry, 8U), storage("const", object_address, 8U)}));
+    const auto reuse_store = append_vptr_store(ped_vtable);
+    const auto post_reuse_field_address = storage("unique", entry + 0x310U, 8U);
+    const auto post_reuse_field_value = storage("unique", entry + 0x318U, 4U);
+    append_driver_operation(operation(PcodeOpcode::int_add, post_reuse_field_address,
+                                      {object_pointer, storage("const", 0x20U, 8U)}));
+    append_driver_operation(operation(PcodeOpcode::load, post_reuse_field_value,
+                                      {storage("const", 1U, 8U), post_reuse_field_address}, memory_space("ram")));
+    append_dispatch(3U, 0x08U, reuse_store, ped_vtable, ped_query_entry);
+    append_driver_operation(operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+                             return_flow());
+    auto driver_input = function_input(driver_name, "ram", entry, std::move(driver_instructions));
+    driver_input.calling_convention_profile = profile;
+
+    /// Builds one receiver method body whose field read distinguishes the ABI-bound object view in reports.
+    /// @param name Stable function name shown in call-target and field-provenance tables.
+    /// @param function_entry Function entry address used by the vtable relocation.
+    /// @param field_offset Concrete byte offset read from the incoming RCX object pointer.
+    /// @return ABI-profiled Low P-code function with one four-byte field observation and a return.
+    /// @invariants The function body uses no source type, class name, or report oracle during model construction.
+    const auto make_receiver_body = [&](std::string name, std::uint64_t function_entry,
+                                        std::uint64_t field_offset) {
+        const auto field_address = storage("unique", function_entry + 0x100U, 8U);
+        const auto field_value = storage("unique", function_entry + 0x108U, 4U);
+        auto body = function_input(name, "ram", function_entry, {
+            one_operation_instruction(name, "ram", function_entry,
+                operation(PcodeOpcode::int_add, field_address,
+                          {storage("register", 0x08U, 8U), storage("const", field_offset, 8U)})),
+            one_operation_instruction(name, "ram", function_entry + 1U,
+                operation(PcodeOpcode::load, field_value,
+                          {storage("const", 1U, 8U), field_address}, memory_space("ram"))),
+            one_operation_instruction(name, "ram", function_entry + 2U,
+                operation(PcodeOpcode::copy, storage("register", 0U, 4U), {field_value})),
+            one_operation_instruction(name, "ram", function_entry + 3U,
+                operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+        });
+        body.calling_convention_profile = profile;
+        return body;
+    };
+
+    const auto stale_method = make_receiver_body("stale_image_virtual_method", stale_image_method_entry, 0x18U);
+    const auto entity_destructor = make_receiver_body(
+        "entity_virtual_destructor", entity_destructor_entry, 0x10U);
+    const auto vehicle_destructor = make_receiver_body(
+        "vehicle_virtual_destructor", vehicle_destructor_entry, 0x28U);
+    const auto vehicle_query = make_receiver_body("vehicle_virtual_query", vehicle_query_entry, 0x20U);
+    const auto ped_query = make_receiver_body("ped_virtual_query", ped_query_entry, 0x18U);
+    const auto driver_graph = global_dfg->build_function(driver_input);
+    ASSERT_TRUE(driver_graph) << driver_graph.error().message;
+    const std::vector<GlobalDfgFunctionInput> receiver_inputs{
+        stale_method, entity_destructor, vehicle_destructor, vehicle_query, ped_query};
+    const auto receiver_graphs = global_dfg->build_functions(receiver_inputs);
+    ASSERT_TRUE(receiver_graphs) << receiver_graphs.error().message;
+
+    // The mutable object image begins with an unrelated stale vptr; explicit phase stores must dominate each call.
+    std::vector<std::uint8_t> object_bytes(0x40U, 0U);
+    /// Creates one immutable table region without embedding executable or mutable object bytes in the fixture.
+    /// @param address Base address of the table whose slot contents are supplied by relocations.
+    /// @return Read-only, non-executable region large enough for both virtual slots used by this scenario.
+    /// @invariants Relocations remain the sole source of function-pointer targets in each table.
+    const auto make_table_region = [](std::uint64_t address) {
+        return GlobalDfgMachineDataRegion{Address{AddressSpaceId{"ram"}, address},
+                                          std::vector<std::uint8_t>(0x10U, 0U), true, false, false};
+    };
+    const std::vector<GlobalDfgMachineDataRegion> machine_data_regions{
+        GlobalDfgMachineDataRegion{Address{AddressSpaceId{"ram"}, object_address}, object_bytes,
+                                   false, false, false},
+        make_table_region(initial_vtable), make_table_region(entity_vtable),
+        make_table_region(vehicle_vtable), make_table_region(ped_vtable)};
+    const std::vector<GlobalDfgMachineDataRelocation> machine_data_relocations{
+        {Address{AddressSpaceId{"ram"}, object_address}, 8U,
+         Address{AddressSpaceId{"ram"}, initial_vtable}, 0, GlobalDfgRelocationKind::absolute},
+        {Address{AddressSpaceId{"ram"}, initial_vtable + 0x08U}, 8U,
+         Address{AddressSpaceId{"ram"}, stale_image_method_entry}, 0, GlobalDfgRelocationKind::absolute},
+        {Address{AddressSpaceId{"ram"}, entity_vtable}, 8U,
+         Address{AddressSpaceId{"ram"}, entity_destructor_entry}, 0, GlobalDfgRelocationKind::absolute},
+        {Address{AddressSpaceId{"ram"}, entity_vtable + 0x08U}, 8U,
+         Address{AddressSpaceId{"ram"}, stale_image_method_entry}, 0, GlobalDfgRelocationKind::absolute},
+        {Address{AddressSpaceId{"ram"}, vehicle_vtable}, 8U,
+         Address{AddressSpaceId{"ram"}, vehicle_destructor_entry}, 0, GlobalDfgRelocationKind::absolute},
+        {Address{AddressSpaceId{"ram"}, vehicle_vtable + 0x08U}, 8U,
+         Address{AddressSpaceId{"ram"}, vehicle_query_entry}, 0, GlobalDfgRelocationKind::absolute},
+        {Address{AddressSpaceId{"ram"}, ped_vtable}, 8U,
+         Address{AddressSpaceId{"ram"}, entity_destructor_entry}, 0, GlobalDfgRelocationKind::absolute},
+        {Address{AddressSpaceId{"ram"}, ped_vtable + 0x08U}, 8U,
+         Address{AddressSpaceId{"ram"}, ped_query_entry}, 0, GlobalDfgRelocationKind::absolute},
+    };
+    const auto image_revision = global_dfg->replace_machine_data(machine_data_regions, machine_data_relocations);
+    ASSERT_TRUE(image_revision) << image_revision.error().message;
+    const auto model_result = service->build(*global_dfg, "ordered-vptr-lifetimes-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    EXPECT_EQ(model.machine_data_snapshot_version, *image_revision);
+
+    /// Finds one exact defined SSA output in the driver's canonical graph.
+    /// @param selected Storage slice whose output version is requested.
+    /// @return Graph value with that storage and a defining operation, or null when the fixture is malformed.
+    /// @invariants An implicit input or constant cannot satisfy an output lookup.
+    const auto find_driver_output = [&](const StorageLocation& selected) -> const GlobalDfgValue* {
+        const auto found = std::ranges::find_if((*driver_graph)->values, [&](const GlobalDfgValue& value) {
+            return value.storage == selected && value.defining_operation.has_value();
+        });
+        return found == (*driver_graph)->values.end() ? nullptr : &*found;
+    };
+    const auto* pre_reuse_value = find_driver_output(pre_reuse_field_value);
+    const auto* post_reuse_value = find_driver_output(post_reuse_field_value);
+    ASSERT_NE(pre_reuse_value, nullptr);
+    ASSERT_NE(post_reuse_value, nullptr);
+    const auto pre_reuse_load_occurrence = dispatch_model_occurrence(
+        model, driver_input.function.key, SemanticNodeKind::operation, *pre_reuse_value->defining_operation);
+    const auto post_reuse_load_occurrence = dispatch_model_occurrence(
+        model, driver_input.function.key, SemanticNodeKind::operation, *post_reuse_value->defining_operation);
+    ASSERT_TRUE(pre_reuse_load_occurrence);
+    ASSERT_TRUE(post_reuse_load_occurrence);
+    const auto pre_reuse_field = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& field) {
+        return field.operation_occurrence == *pre_reuse_load_occurrence;
+    });
+    const auto post_reuse_field = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& field) {
+        return field.operation_occurrence == *post_reuse_load_occurrence;
+    });
+    ASSERT_NE(pre_reuse_field, model.fields.end());
+    ASSERT_NE(post_reuse_field, model.fields.end());
+    EXPECT_EQ(pre_reuse_field->byte_offset, 0x20);
+    EXPECT_EQ(post_reuse_field->byte_offset, 0x20);
+    EXPECT_NE(pre_reuse_field->owner_group, post_reuse_field->owner_group)
+        << "The unresolved deallocator separates two accesses to the same numeric address into distinct lifetime views.";
+    ASSERT_LT(post_reuse_field->owner_group, model.object_groups.size());
+    EXPECT_TRUE(model.object_groups[post_reuse_field->owner_group].incomplete)
+        << "A possible lifetime transition must make the later object view visibly incomplete.";
+    EXPECT_TRUE(std::ranges::any_of(model.frontiers, [&](const SemanticFrontier& frontier) {
+        return frontier.reason == "object_lifetime_may_have_changed" &&
+               frontier.object_group == post_reuse_field->owner_group;
+    })) << "The new view must explain why pre-deallocation identity and vptr facts were not carried forward.";
+
+    std::vector<GlobalDfgSliceOrigin> traversal_origins;
+    for (const auto& target_storage : dispatch_target_locations) {
+        const auto* target_value = find_driver_output(target_storage);
+        ASSERT_NE(target_value, nullptr);
+        traversal_origins.push_back(GlobalDfgSliceOrigin{
+            driver_input.function.key, target_value->id, false, (*driver_graph)->graph_version});
+    }
+    traversal_origins.push_back(GlobalDfgSliceOrigin{
+        driver_input.function.key, pre_reuse_value->id, false, (*driver_graph)->graph_version});
+    traversal_origins.push_back(GlobalDfgSliceOrigin{
+        driver_input.function.key, post_reuse_value->id, false, (*driver_graph)->graph_version});
+
+    const std::array<std::uint64_t, 4U> expected_dispatch_targets{
+        vehicle_query_entry, vehicle_destructor_entry, entity_destructor_entry, ped_query_entry};
+    for (std::size_t index = 0U; index < dispatch_sites.size(); ++index) {
+        const auto& site = dispatch_sites[index];
+        const auto call_operation = std::ranges::find_if(
+            (*driver_graph)->operations, [&](const GlobalDfgOperation& candidate) {
+                return candidate.instruction_address.offset == site[3] &&
+                       candidate.low_pcode.opcode == PcodeOpcode::call_ind;
+            });
+        ASSERT_NE(call_operation, (*driver_graph)->operations.end());
+        const auto call_occurrence = dispatch_model_occurrence(
+            model, driver_input.function.key, SemanticNodeKind::operation, call_operation->id);
+        ASSERT_TRUE(call_occurrence);
+        const auto target_fact = std::ranges::find(model.indirect_call_targets, *call_occurrence,
+                                                    &SemanticIndirectCallTargetFact::call_occurrence);
+        ASSERT_NE(target_fact, model.indirect_call_targets.end());
+        ASSERT_EQ(target_fact->candidate_entries.size(), 1U);
+        EXPECT_EQ(target_fact->candidate_entries.front().offset, expected_dispatch_targets[index])
+            << "The target must follow the vptr installed for this exact construction/destruction/reuse phase.";
+        EXPECT_EQ(target_fact->candidate_entries.front().offset, site[5]);
+        if (index == 0U)
+            EXPECT_TRUE(target_fact->expression_resolution_complete)
+                << "The first post-construction call has no earlier unresolved call effect.";
+        else
+            EXPECT_FALSE(target_fact->expression_resolution_complete)
+                << "Later phase targets retain their exact candidate but stay incomplete across unresolved prior calls.";
+        EXPECT_TRUE(target_fact->residual_unknown)
+            << "Static slot evidence gives a concrete candidate but does not prove the runtime target set exhaustive.";
+        EXPECT_NE(target_fact->candidate_entries.front().offset, stale_image_method_entry)
+            << "The object's old load-time vptr must not survive a dominating construction or reuse STORE.";
+
+        const auto reaching_store = std::ranges::find_if(
+            (*driver_graph)->operations, [&](const GlobalDfgOperation& candidate) {
+                return candidate.instruction_address.offset == site[0] &&
+                       candidate.low_pcode.opcode == PcodeOpcode::store;
+            });
+        const auto vptr_load = std::ranges::find_if(
+            (*driver_graph)->operations, [&](const GlobalDfgOperation& candidate) {
+                return candidate.instruction_address.offset == site[1] &&
+                       candidate.low_pcode.opcode == PcodeOpcode::load;
+            });
+        ASSERT_NE(reaching_store, (*driver_graph)->operations.end());
+        ASSERT_NE(vptr_load, (*driver_graph)->operations.end());
+        const auto store_occurrence = dispatch_model_occurrence(
+            model, driver_input.function.key, SemanticNodeKind::operation, reaching_store->id);
+        const auto vptr_load_occurrence = dispatch_model_occurrence(
+            model, driver_input.function.key, SemanticNodeKind::operation, vptr_load->id);
+        ASSERT_TRUE(store_occurrence);
+        ASSERT_TRUE(vptr_load_occurrence);
+        EXPECT_TRUE(std::ranges::any_of(target_fact->value_flow_edges, [&](const auto& edge) {
+            return edge.source_occurrence == *store_occurrence &&
+                   edge.destination_occurrence == *vptr_load_occurrence &&
+                   edge.kind == SemanticIndirectCallFlowKind::memory_store_to_load;
+        })) << "Every phase-specific virtual target must retain the exact reaching vptr STORE route.";
+        EXPECT_TRUE(std::ranges::any_of(model.machine_data_reads, [&](const SemanticMachineDataReadFact& read) {
+            return read.address.offset == site[4] && read.width_bytes == 8U && read.read_only &&
+                   read.relocation_kind == GlobalDfgRelocationKind::absolute &&
+                   read.resolution == SemanticMachineDataReadResolution::absolute_relocation;
+        })) << "The selected function pointer must come from that phase's exact immutable table slot.";
+    }
+    EXPECT_EQ(std::ranges::count_if(model.indirect_call_targets, [&](const auto& target) {
+        return target.candidate_entries.size() == 1U &&
+               target.candidate_entries.front().offset == stale_image_method_entry;
+    }), 0);
+    EXPECT_LT(entity_construction_store, vehicle_construction_store);
+    EXPECT_LT(vehicle_construction_store, vehicle_destruction_store);
+    EXPECT_LT(vehicle_destruction_store, entity_destruction_store);
+    EXPECT_LT(entity_destruction_store, deallocation_call_address);
+    EXPECT_LT(deallocation_call_address, reuse_store);
+
+    const auto build_span = std::ranges::find(spans.spans(), "class_recovery.build",
+                                               &recode::runtime::telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(build_span, spans.spans().end());
+    const auto lifetime_count = std::ranges::find(
+        build_span->attributes, "class_recovery.possible_lifetime_boundary_count",
+        &recode::runtime::telemetry::Field::key);
+    ASSERT_NE(lifetime_count, build_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(lifetime_count->value));
+    EXPECT_GE(std::get<std::int64_t>(lifetime_count->value), 1);
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const auto& record) {
+        return record.component == "class_recovery" &&
+               std::ranges::any_of(record.fields, [](const recode::runtime::telemetry::Field& field) {
+                   return field.key == "possible_lifetime_boundary_count" &&
+                          std::holds_alternative<std::int64_t>(field.value) &&
+                          std::get<std::int64_t>(field.value) >= 1;
+               });
+    })) << "The lifecycle uncertainty should be countable without logging object bytes or pointer payloads.";
+
+    /// Selects the graph corresponding to one receiver body in the same order as its batch build input.
+    /// @param index Zero-based receiver position in receiver_inputs and receiver_graphs.
+    /// @return Immutable graph handle used by the report generator for that function.
+    /// @pre The index is within receiver_graphs; the fixture creates and asserts the complete batch first.
+    const auto graph_for = [&](std::size_t index) -> std::shared_ptr<const GlobalDfgLocalGraph> {
+        return (*receiver_graphs)[index];
+    };
+    const std::vector<SemanticReportFunction> report_functions{
+        {driver_input, *driver_graph,
+         "struct EntityImage { void *vptr; unsigned long long id; unsigned int value; };\n"
+         "struct VehicleImage : EntityImage { unsigned int vehicle_value; };\n"
+         "struct PedImage : EntityImage { unsigned int ped_value; };\n"
+         "void construct_destroy_reuse(EntityImage *p) {\n"
+         "    p->vptr = VT_Entity;             // Base construction phase.\n"
+         "    p->vptr = VT_Vehicle;            // Derived construction completes.\n"
+         "    p->vptr[1](p);                   // Vehicle virtual query.\n"
+         "    p->vptr = VT_Vehicle;            // Derived destructor phase.\n"
+         "    p->vptr[0](p);                   // Possible virtual destructor slot.\n"
+         "    p->vptr = VT_Entity;             // Base destructor phase.\n"
+         "    p->vptr[0](p);\n"
+         "    external_deallocate(p);\n"
+         "    p->vptr = VT_Ped;                // The same address starts another lifetime.\n"
+         "    p->vptr[1](p);\n"
+         "}\n",
+         machine_data_regions, machine_data_relocations},
+        {stale_method, graph_for(0U),
+         "unsigned stale_image_virtual_method(EntityImage *p) { return p->value; }"},
+        {entity_destructor, graph_for(1U),
+         "void entity_virtual_destructor(EntityImage *p) { (void)p->value; }"},
+        {vehicle_destructor, graph_for(2U),
+         "void vehicle_virtual_destructor(VehicleImage *p) { (void)p->vehicle_value; }"},
+        {vehicle_query, graph_for(3U),
+         "unsigned vehicle_virtual_query(VehicleImage *p) { return p->vehicle_value; }"},
+        {ped_query, graph_for(4U),
+         "unsigned ped_virtual_query(PedImage *p) { return p->ped_value; }"},
+    };
+    verify_semantic_reports(
+        *global_dfg, "VptrTransitionsFollowConstructionAndDestructionPhases",
+        "The same object address receives base and derived vptr stores, dispatches the derived and base destructor "
+        "slots in order, crosses an unresolved deallocation call, and is then reused with a Ped vptr. The report "
+        "shows each call's current reaching STORE and the new lifetime's separate field view.",
+        report_functions, model,
+        {"The four CALLIND sites resolve respectively to Vehicle query, Vehicle destructor, Entity destructor, and "
+         "Ped query using the current vptr STORE and its table relocation.",
+         "The Vehicle and Ped field reads at the same numeric address remain in distinct object groups after the "
+         "unresolved deallocation boundary.",
+         "Each target fact retains the exact reaching vptr STORE, vptr LOAD, and immutable function-slot relocation."},
+        {"The deallocator is external and unresolved, so the model records a possible lifetime boundary and retains "
+         "residual unknown dispatch alternatives.",
+         "Slot zero is a destructor candidate because it resolves to the supplied destructor bodies; the model does "
+         "not prove a universal ABI rule or a closed-world target set."},
+        {"The initial mutable-image vptr target is never retained after the first explicit STORE.",
+         "The pre-deallocation and reused-object field observations are not asserted to describe one live object."},
+        {}, std::move(traversal_origins),
+        {"The Low P-code operation order records Entity vptr installation, Vehicle installation, derived destructor "
+         "dispatch, base destructor dispatch, the unresolved external deallocator, then Ped installation at the same "
+         "address.",
+         "The installed object bytes begin with a different vptr relocation; phase-specific target facts must follow "
+         "the local STOREs instead of reading that stale image value."});
+}
+
 /// Verifies an exact vbptr relocation cannot make an absent vbtable entry appear to be a known virtual-base offset.
 /// The field access remains visible for analysis, but no equal-address or subobject proof is allowed without bytes.
 TEST(ClassRecoveryDispatchIntegration, KeepsUnmappedVirtualBaseTableEntryUnresolved) {

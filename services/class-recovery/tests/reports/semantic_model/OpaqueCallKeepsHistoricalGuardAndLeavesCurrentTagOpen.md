@@ -7,7 +7,7 @@ An opaque call occurs after the exact tag write and before two payload accesses.
 | Item | Value |
 |---|---|
 | Program identity | `stress-opaque-call-memory-epoch-v1` |
-| Model identity | `psm-model-sha256-v12-12f7b375730db5f947525dc0d09e1698b0a7ff087c30ecc43b036f7850f71b1f` |
+| Model identity | `psm-model-sha256-v12-d621f0871c9ca470265d43203f37c410888b8e65e7d93369133e39d8c3ac18c2` |
 | Rule set | `program-semantic-model.rules.v14` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
@@ -16,7 +16,7 @@ An opaque call occurs after the exact tag write and before two payload accesses.
 | Memory accesses / transparent queries | 5 / 1 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 1 |
-| Relations / fields / type uses / frontiers | 35 / 5 / 25 / 4 |
+| Relations / fields / type uses / frontiers | 35 / 5 / 25 / 6 |
 
 The source sketches below are independent fixture explanations. Only the raw Low P-code and graph records supply machine evidence. Stable node IDs are function-content-qualified in the model even though the report shortens them for readability.
 
@@ -114,10 +114,10 @@ Content interpretations are machine-use candidates attached to the field's logic
 | Owner | Byte offset | Physical width | Logical bits | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | 0 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | must | machine observation |
-| G0 | 0 | 4 bytes | whole access |  | read | integer (32 bits, must) | `(true && value:v3[unique:10619400:4] == const:1:4)` | must | machine observation |
 | G0 | 0 | 4 bytes | whole access |  | write | unknown (no typed use) | `(true && value:v3[unique:10619400:4] == const:1:4)` | must | machine observation |
 | G1 | 8 | 8 bytes | whole access |  | read | unknown (no typed use) | `(true && value:v3[unique:10619400:4] == const:1:4)` | must | machine observation |
 | G1 | 16 | 8 bytes | whole access |  | read | unknown (no typed use) | `((true && value:v3[unique:10619400:4] == const:1:4) && value:v7[unique:10619424:4] == const:2:4)` | must | machine observation |
+| G2 | 0 | 4 bytes | whole access |  | read | integer (32 bits, must) | `(true && value:v3[unique:10619400:4] == const:1:4)` | must | machine observation |
 
 ## Observed layout-shape candidates
 
@@ -125,8 +125,9 @@ Shapes deduplicate identical machine-observed slot signatures for downstream ana
 
 | Shape | Member object views | Slots | All members free of known frontiers | Observed slots | Supporting field rows |
 |---:|---|---:|---|---|---|
-| S0 | G0 | 1 | yes | +0x0/4B / RW / integer | F0, F1, F3 |
+| S0 | G0 | 1 | yes | +0x0/4B / RW / integer | F0, F1 |
 | S1 | G1 | 2 | yes | +0x8/8B / R<br>+0x10/8B / R | F2, F4 |
+| S2 | G2 | 1 | no | +0x0/4B / R / integer | F3 |
 
 ## Object origin evidence
 
@@ -139,6 +140,7 @@ Origins identify the machine-supported storage region for each candidate view. A
 | G2 | unknown origin | - | - | unknown |
 | G3 | unknown origin | - | - | unknown |
 | G4 | unknown origin | - | - | unknown |
+| G5 | unknown origin | - | - | unknown |
 
 ## Current memory state at access points
 
@@ -319,7 +321,9 @@ flowchart LR
 
 ## Unresolved frontiers
 
+- **object_lifetime_may_have_changed** at `memory_epoch_guard/O10` / G2 / context C1: An unresolved call separates repeated accesses to the same root. The later address may refer to a new lifetime, so prior object identity and vptr state are not carried forward.
 - **call_target_unresolved** at `memory_epoch_guard/O7`: The call has an unresolved target alternative; known targets remain indexed separately.
 - **residual_unknown_call_target** at `memory_epoch_guard/V1`: Callee return binding includes an unresolved target, clobber, or execution path.
 - **stale_local_discriminator_evidence** at `memory_epoch_guard/V11` / G0: Same-object discriminator and caller-context analysis returned an open frontier.
 - **stale_local_discriminator_evidence** at `memory_epoch_guard/V1` / G1: Same-object discriminator and caller-context analysis returned an open frontier.
+- **stale_local_discriminator_evidence** at `memory_epoch_guard/V11` / G2: Same-object discriminator and caller-context analysis returned an open frontier.

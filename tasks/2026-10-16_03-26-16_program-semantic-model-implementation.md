@@ -2012,3 +2012,100 @@ This slice took about seven minutes wall-clock from final S2.8 review to checkpo
 ### Final Outcome
 
 The S2.8 virtual-base slice now includes signed positive/negative vbtable offsets, convergence of two routes to one base, an actual virtual call through that base, mutation-driven invalidation, unresolved external-table behavior, paired visual reports, and telemetry counters. The checkpoint is ready for the user-requested commit. S2.9 construction/destruction chronology and the remaining P0-P12 design acceptance gates are still open; the overall implementation goal remains active.
+
+## 2026-10-16 21:51 UTC - S2.9 Temporal Vptr and Lifetime Work (in progress)
+
+### Execution Timeline
+
+- 21:51 UTC: Started the next S2.9 stress-plan scenario after checkpoint commit `c06f2748`. Inspected the plan, current static-dispatch evaluator, memory-state contracts, and the existing constructor-vptr test.
+- The current service resolves each indirect target from the exact pre-call reaching STORE and already prevents stale initial-image pointers from becoming candidates. The model has discriminator-specific memory-state facts, but no general object-lifetime event contract or deallocation epoch yet.
+
+### Implementation Details
+
+- The next fixture will exercise ordered base/derived vptr writes, derived then base destructor dispatch, and same-address reuse with a new vptr after a deallocation boundary. It will also check slot-read provenance, residual uncertainty, telemetry, and paired reports. Results may require a model-contract extension if the test exposes that current facts cannot represent lifecycle chronology safely.
+
+### Problems and Resolutions
+
+- No implementation issue encountered yet. The prior implementation report's initial idea of a construction/destruction-phase test was not applied before commit; this is a fresh, controlled S2.9 slice.
+
+### Validation
+
+- Read-only inspection only so far; no build or test has been run for this slice.
+
+### Performance and Process Reflection
+
+- Investigation so far took about one minute. It used targeted source/plan searches rather than a broad build or test run. No parallel work or tooling retries occurred.
+
+### Final Outcome
+
+- In progress. The S2.9 test and any required lifecycle representation/implementation remain to be completed and validated.
+
+### 2026-10-16 22:04 UTC - S2.9 Fixture Implemented and Focused Run Green
+
+#### Execution Timeline
+
+- 21:51-22:04 UTC: Added the ordered vptr/lifetime fixture and call-delimited object-view epochs, iterated on compile and semantic failures, then completed a focused REWRITE run.
+- The new report exposed that a raw `INT_ADD(const address, const offset)` was deliberately kept as an opaque computed pointer, so its observed access offset was zero. The fixture now introduces a real COPY root before adding `+0x20`, which gives the service an explicit base view and exact field displacement.
+- A second report review showed the lifetime frontier was present but the owner group stayed marked complete. The service now marks the later object view incomplete when it crosses a lifetime boundary.
+
+#### Implementation Details
+
+- [class_recovery_service.cppm](../services/class-recovery/src/class_recovery_service.cppm) assigns a compact per-function lifetime epoch at calls whose target/effect may be unknown, keys object views by `(function, epoch, root)`, prevents post-boundary absolute/computed addresses from joining earlier views, and emits `object_lifetime_may_have_changed` when a previously observed root reappears. The affected view is marked incomplete; report and telemetry counts expose the decision.
+- [class_recovery_dispatch_integration_tests.cppm](../services/class-recovery/tests/class_recovery_dispatch_integration_tests.cppm) adds base and derived vptr installation, four phase-specific CALLIND targets, derived then base destructor slots, an unresolved external deallocator, and Ped reuse at the same address. It verifies each exact candidate and reaching STORE, target-set incompleteness after prior call effects, separate `+0x20` field views, and the lifetime frontier.
+- The semantic and raw graph report snapshots are generated under `reports/semantic_model/` and `reports/global_dfg/interprocedural/`. The raw traversals originate from all four table-slot targets and both same-address field reads.
+- [README.md](../services/class-recovery/tests/README.md) documents the S2.9 scenario and its conservative lifetime interpretation.
+
+#### Problems and Resolutions
+
+- The first compile failed because the metadata inventory stores `GlobalDfgFunctionInventoryEntry` values, not graph pointers, and because a ranges-filter fallback could not satisfy the MSVC iterator constraints. The lookup now uses the stable function key directly and rejects an ambiguous fallback with a simple bounded loop.
+- The next compile caught use of field names from a different frontier contract revision. The test now checks the contract's `occurrence` and `object_group` fields.
+- The first runtime attempt found zero field-relative offset because both ADD operands were constants; a COPY-rooted pointer preserves the `+0x20` layout fact. It also showed that later call-target expressions correctly retain candidates while remaining incomplete across prior opaque calls; assertions now check that precision split directly.
+- The following report had the expected lifetime frontier but the test compared a brittle dense occurrence handle. It now checks the object group and explicit `incomplete` status, which are the observable lifecycle guarantees.
+
+#### Validation
+
+- `.\build.bat class_recovery --test --gtest_filter=*SeparatesVptrPhasesAcrossDestructionAndAddressReuse* --snapshot-mode=rewrite`: passed the selected GoogleTest (1 test) and Mermaid validation (all reports parsed). CTest took 15.04 s; wrapper wall time was about 101 s because changed C++ module units rebuilt.
+- Three earlier build/test attempts failed during S2.9 iteration and were not counted as green: the first compile failed in service source (~35 s); the second compile failed in the new test contract-field names (~60 s); the first compiled runtime attempt failed the field-offset, lifetime-frontier, and post-call completeness expectations (~75 s). A subsequent focused run failed only the frontier-occurrence comparison (~34 s). The failed fixture expectations were revised from the generated report evidence; no code failure was suppressed.
+- The broad Class Recovery VERIFY suite has not yet been run after the lifetime-epoch grouping change. No full-project test suite, formatter, or static analysis was run.
+
+#### Performance and Process Reflection
+
+This milestone took about 13 minutes wall-clock. Source and report investigation took roughly five minutes; fixture/service editing took about four minutes; build and test waits consumed about four minutes across four failed feedback cycles and the final green run. The module-heavy rebuild after a small test edit cost about 100 seconds, while the actual selected test took under one second and Mermaid validation about 15 seconds. Narrow iteration caught three implementation/test issues before the broad suite. A small service-only compile target and a persistent test process would reduce feedback time; neither exists in the current wrapper.
+
+#### Final Outcome
+
+The S2.9 construction/destruction/address-reuse scenario and reports now pass their focused validation. It proves target-candidate chronology and prevents a repeated root from being unconditionally merged across unresolved call boundaries. The broader Class Recovery VERIFY suite must still validate the conservative group-splitting change; this task remains in progress.
+
+### 2026-10-16 22:11 UTC - S2.9 Full Verification and Checkpoint Readiness
+
+#### Execution Timeline
+
+- 22:04-22:11 UTC: Reviewed the generated lifecycle evidence, refreshed the affected opaque-call snapshots after confirming the intended object-view split, and completed full-suite VERIFY.
+- A first focused snapshot rewrite attempt failed before tests because MSVC could not open one generated object file (C1083: Permission denied). No compiler process remained afterward; rerunning the same command succeeded without a source change.
+- Added documentation to the two local fixture helpers found during final source review.
+
+#### Implementation Details
+
+- The S2.9 semantic baseline for OpaqueCallKeepsHistoricalGuardAndLeavesCurrentTagOpen now shows the post-call read in a distinct incomplete object view with an object_lifetime_may_have_changed frontier. Its raw Global DFG snapshot changes only the derived model identity in the analysis-owned view; the canonical graph remains unchanged.
+- The construction/destruction/address-reuse test has paired semantic-model and raw Global DFG reports. The diagrams preserve all four target traversals and show each target's current reaching vptr STORE plus immutable table-slot relocation.
+- Source changes and remaining limitations are as recorded in the preceding S2.9 milestone. In particular, the current epoch rule treats indirect and external/unresolved direct calls as possible lifetime boundaries; it does not yet consume an explicit transitive no-lifetime/effect summary for known local direct calls. Extending lifecycle effects through local wrappers remains follow-up work before this rule can serve as a complete lifetime model.
+
+#### Problems and Resolutions
+
+- The first full VERIFY after the new grouping rule had all analysis assertions pass but found one stale semantic-report snapshot. The generated-versus-baseline diff showed the intended separation of the post-call read and its incompleteness frontier; the focused REWRITE updated that reviewed baseline and its paired raw-view identity.
+- A subsequent build attempt hit the transient MSVC object-file access error described above. The unchanged retry built successfully and produced the expected report snapshot.
+
+#### Validation
+
+- .\build.bat class_recovery --test --gtest_filter=*OpaqueCallKeepsHistoricalGuardAndLeavesCurrentTagOpen* --snapshot-mode=rewrite: selected GoogleTest and Mermaid validation passed; CTest took 10.72 s and wrapper wall time was about 14.7 s.
+- .\build.bat class_recovery --test --gtest_filter=* --snapshot-mode=verify: all 64 GoogleTests passed; Mermaid validation parsed 1,985 diagrams across 305 Markdown reports. CTest took 18.94 s (8.69 s for the GoogleTest executable and 10.05 s for Mermaid validation); wrapper wall time was about 77.6 s including snapshot-mode reconfiguration and module rebuild.
+- One focused rewrite build attempt failed in about 22.9 s with MSVC C1083 while opening a generated .obj; the same command then passed in about 14.7 s. This was an environment/file-access failure, not a source compile diagnostic.
+- git diff --check passed after the final comment review; Git emitted only the repository's expected LF-to-CRLF notices. No full-project suite, formatter, or static analysis was run.
+
+#### Performance and Process Reflection
+
+This verification-closure milestone took about seven minutes wall-clock. Roughly two minutes went to comparing generated and fixed reports and reviewing the fixture/source; focused build/test waits consumed about 38 seconds across the failed attempt and successful rewrite, while the full VERIFY took about 77.6 seconds because the CMake snapshot-mode transition rebuilt module units. The focused rewrite ran once successfully after one file-access retry; the full suite ran once in VERIFY after the reviewed snapshot update. Confirming the actual generated report diff before rewriting avoided broad snapshot churn. No worktree or parallel-agent conflicts occurred. A build mode that does not rebuild all test module units after changing only snapshot policy would shorten this loop.
+
+#### Final Outcome
+
+The S2.9 fixture and its reviewed report baselines pass the complete focused Class Recovery suite. This is a validated checkpoint, not completion of the overall service: path-sensitive lifetime events, effect summaries for known local call wrappers, the remaining S1/S2/S3/M/L fixture matrix, durable residency, and 200k-function release gates remain open.- Post-staging `git diff --cached --check` reports one extra blank line at EOF in the generated raw-DFG snapshot. The two-line terminator matches the generator output and was retained so the checked-in snapshot remains byte-identical to verified output.

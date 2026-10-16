@@ -3170,14 +3170,16 @@ public:
                 model->occurrences[member].semantic_domain = id;
         }
 
-        std::map<std::pair<std::uint32_t, GlobalDfgId>, std::uint32_t> object_groups_by_root;
+        std::map<std::tuple<std::uint32_t, std::uint32_t, GlobalDfgId>, std::uint32_t> object_groups_by_root;
         std::map<std::pair<std::string, std::uint64_t>, std::uint32_t> absolute_storage_groups_by_root;
+        std::map<std::tuple<std::uint32_t, std::uint32_t, std::string, std::uint64_t>, std::uint32_t>
+            absolute_storage_groups_by_lifetime;
         // Computed roots that resolve to one exact address are unified only inside the current function
-        // activation. This is sufficient to recognize two paths to one virtual base without making an address
-        // reused by another function or lifetime a program-wide object identity.
-        std::map<std::tuple<std::uint32_t, std::string, std::uint64_t>, std::uint32_t>
+        // activation and call-delimited lifetime epoch. This recognizes convergent virtual-base paths without
+        // treating an address observed after an unresolved call as the same live object as before that call.
+        std::map<std::tuple<std::uint32_t, std::uint32_t, std::string, std::uint64_t>, std::uint32_t>
             resolved_runtime_address_groups;
-        std::map<std::pair<std::uint32_t, std::uint32_t>, std::vector<std::uint32_t>>
+        std::map<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t>, std::vector<std::uint32_t>>
             resolved_runtime_address_supports_by_root;
         std::set<std::pair<std::uint32_t, std::uint32_t>> emitted_static_object_relations;
         std::set<std::pair<std::uint32_t, std::uint32_t>> emitted_resolved_address_relations;
@@ -3186,6 +3188,35 @@ public:
             pending_resolved_subobject_keys;
         std::uint64_t resolved_table_subobject_relation_count{};
         std::map<std::tuple<std::uint32_t, Address, std::uint32_t>, std::uint32_t> read_fact_indexes;
+        std::map<std::pair<std::uint32_t, GlobalDfgId>, std::uint32_t> lifetime_epoch_by_operation;
+        std::set<std::tuple<std::uint32_t, std::uint32_t, GlobalDfgId>> emitted_lifetime_frontiers;
+        std::uint64_t unresolved_call_lifetime_boundary_count{};
+        for (const auto& item : work) {
+            std::uint32_t epoch{};
+            for (const auto& operation : item.graph->operations) {
+                lifetime_epoch_by_operation.emplace(std::pair{item.function_index, operation.id}, epoch);
+                const auto boundary = std::ranges::find(item.graph->call_boundaries, operation.id,
+                                                         &GlobalDfgCallBoundary::operation);
+                if (boundary == item.graph->call_boundaries.end())
+                    continue;
+                const bool direct_target_is_local = boundary->kind == GlobalDfgCallKind::direct &&
+                    boundary->direct_target && std::ranges::any_of(inventory.functions, [&](const auto& candidate) {
+                        return candidate.function.entry.space == item.graph->function.entry.space &&
+                               candidate.function.entry.offset == *boundary->direct_target;
+                    });
+                // An indirect or external call can release or replace storage unless its effect summary proves
+                // otherwise. Keep later views in a new epoch; this intentionally favors split hypotheses over
+                // SameObject claims that survive a possible deallocation and address reuse.
+                const bool may_end_object_lifetime = boundary->kind == GlobalDfgCallKind::indirect ||
+                    boundary->kind == GlobalDfgCallKind::unknown ||
+                    (boundary->kind == GlobalDfgCallKind::direct && !direct_target_is_local);
+                if (may_end_object_lifetime) {
+                    ++epoch;
+                    ++unresolved_call_lifetime_boundary_count;
+                }
+            }
+        }
+        std::map<std::pair<std::uint32_t, GlobalDfgId>, std::uint32_t> last_root_lifetime_epoch;
         std::map<std::string, std::uint32_t, std::less<>> context_ids;
         std::map<ValueKey, std::uint32_t> field_for_memory_access;
         std::uint64_t address_adjustment_relation_count{};
@@ -3539,7 +3570,20 @@ public:
                         "A memory access references an SSA node absent from the model occurrence table."});
                     continue;
                 }
-                const auto root_key = std::pair{item.function_index, address.root_value};
+                const auto lifetime_epoch_position = lifetime_epoch_by_operation.find(
+                    {item.function_index, access.operation});
+                const auto lifetime_epoch = lifetime_epoch_position == lifetime_epoch_by_operation.end()
+                    ? 0U : lifetime_epoch_position->second;
+                const auto root_key = std::tuple{item.function_index, lifetime_epoch, address.root_value};
+                bool root_crossed_lifetime_boundary{};
+                auto last_epoch = last_root_lifetime_epoch.find({item.function_index, address.root_value});
+                if (last_epoch == last_root_lifetime_epoch.end())
+                    last_root_lifetime_epoch.emplace(std::pair{item.function_index, address.root_value},
+                                                     lifetime_epoch);
+                else if (last_epoch->second < lifetime_epoch) {
+                    last_epoch->second = lifetime_epoch;
+                    root_crossed_lifetime_boundary = true;
+                }
                 auto object = object_groups_by_root.find(root_key);
                 if (object == object_groups_by_root.end()) {
                     const auto root_value = values.find(address.root_value);
@@ -3583,7 +3627,7 @@ public:
                             std::unique(resolved_address_supports.begin(), resolved_address_supports.end()),
                             resolved_address_supports.end());
                         auto& retained_root_supports = resolved_runtime_address_supports_by_root[
-                            {item.function_index, root_occurrence->second}];
+                            {item.function_index, lifetime_epoch, root_occurrence->second}];
                         retained_root_supports.insert(retained_root_supports.end(),
                                                      resolved_address_supports.begin(),
                                                      resolved_address_supports.end());
@@ -3592,7 +3636,7 @@ public:
                             std::unique(retained_root_supports.begin(), retained_root_supports.end()),
                             retained_root_supports.end());
                         const auto resolved_key = std::tuple{
-                            item.function_index, resolved_runtime_root_address->space.name(),
+                            item.function_index, lifetime_epoch, resolved_runtime_root_address->space.name(),
                             resolved_runtime_root_address->offset};
                         const auto prior_group = resolved_runtime_address_groups.find(resolved_key);
                         if (prior_group != resolved_runtime_address_groups.end()) {
@@ -3606,7 +3650,7 @@ public:
                                 if (emitted_resolved_address_relations.insert(endpoints).second) {
                                     auto relation_supports = resolved_address_supports;
                                     if (const auto prior_supports = resolved_runtime_address_supports_by_root.find(
-                                            {item.function_index, prior_root});
+                                            {item.function_index, lifetime_epoch, prior_root});
                                         prior_supports != resolved_runtime_address_supports_by_root.end())
                                         relation_supports.insert(relation_supports.end(),
                                                                  prior_supports->second.begin(),
@@ -3763,9 +3807,18 @@ public:
                         };
                         retain_resolved_subobject_relation();
                     } else if (static_root_key) {
-                        const auto shared = absolute_storage_groups_by_root.find(*static_root_key);
-                        if (shared != absolute_storage_groups_by_root.end()) {
-                            const auto object_id = shared->second;
+                        const auto lifetime_key = std::tuple{item.function_index, lifetime_epoch,
+                                                             static_root_key->first, static_root_key->second};
+                        const auto shared_global = lifetime_epoch == 0U
+                            ? absolute_storage_groups_by_root.find(*static_root_key)
+                            : absolute_storage_groups_by_root.end();
+                        const auto shared_lifetime = lifetime_epoch == 0U
+                            ? absolute_storage_groups_by_lifetime.end()
+                            : absolute_storage_groups_by_lifetime.find(lifetime_key);
+                        if (shared_global != absolute_storage_groups_by_root.end() ||
+                            shared_lifetime != absolute_storage_groups_by_lifetime.end()) {
+                            const auto object_id = lifetime_epoch == 0U
+                                ? shared_global->second : shared_lifetime->second;
                             object = object_groups_by_root.emplace(root_key, object_id).first;
                             auto& group = model->object_groups[object_id];
                             for (const auto prior_root : group.root_occurrences) {
@@ -3802,7 +3855,10 @@ public:
                                 std::nullopt,
                                 SemanticEvidenceStrength::must};
                             model->object_groups.push_back(std::move(static_group));
-                            absolute_storage_groups_by_root.emplace(*static_root_key, object_id);
+                            if (lifetime_epoch == 0U)
+                                absolute_storage_groups_by_root.emplace(*static_root_key, object_id);
+                            else
+                                absolute_storage_groups_by_lifetime.emplace(lifetime_key, object_id);
                             object = object_groups_by_root.emplace(root_key, object_id).first;
                         }
                     } else {
@@ -3830,6 +3886,17 @@ public:
                         "opaque_address_root", operation_occurrence->second, object->second,
                         "The field is anchored at a computed pointer view; its relationship to an earlier object "
                         "remains unresolved."});
+                }
+                if (root_crossed_lifetime_boundary && emitted_lifetime_frontiers.insert(
+                        {item.function_index, lifetime_epoch, address.root_value}).second) {
+                    // The unresolved call may have ended the old object's lifetime and the same address may now
+                    // name a replacement object. Keep both temporal views queryable without asserting identity.
+                    model->complete = false;
+                    model->object_groups[object->second].incomplete = true;
+                    model->frontiers.push_back(SemanticFrontier{
+                        "object_lifetime_may_have_changed", operation_occurrence->second, object->second,
+                        "An unresolved call separates repeated accesses to the same root. The later address may "
+                        "refer to a new lifetime, so prior object identity and vptr state are not carried forward."});
                 }
 
                 std::string guard{"unknown"};
@@ -5607,7 +5674,7 @@ public:
                 if (!content)
                     continue;
                 for (const auto& [root_key, nested_group] : object_groups_by_root) {
-                    if (root_key.first >= work.size())
+                    if (std::get<0>(root_key) >= work.size())
                         continue;
                     const auto& nested = model->object_groups[nested_group];
                     if (std::ranges::find(nested.root_occurrences, *content) == nested.root_occurrences.end() ||
@@ -5787,20 +5854,32 @@ public:
             if (caller_displacement == 0)
                 continue;
             const auto root_occurrence = model->occurrences[caller_root];
+            std::uint32_t call_lifetime_epoch{};
+            if (binding.boundary_occurrence && *binding.boundary_occurrence < model->occurrences.size()) {
+                const auto& call_occurrence = model->occurrences[*binding.boundary_occurrence];
+                if (const auto epoch = lifetime_epoch_by_operation.find(
+                        {call_occurrence.function_index, call_occurrence.local_id});
+                    epoch != lifetime_epoch_by_operation.end())
+                    call_lifetime_epoch = epoch->second;
+            }
             const auto caller_group = object_groups_by_root.find(
-                {root_occurrence.function_index, root_occurrence.local_id});
+                {root_occurrence.function_index, call_lifetime_epoch, root_occurrence.local_id});
             std::optional<std::uint32_t> caller_group_id;
             if (caller_group != object_groups_by_root.end())
                 caller_group_id = caller_group->second;
             else {
                 // Pointer propagation can create a view group after local field indexing, so consult the published
-                // staging groups when the local memory-access map has no entry for this caller-only receiver.
-                const auto propagated_group = std::ranges::find_if(
-                    model->object_groups, [&](const SemanticObjectGroup& group) {
-                        return std::ranges::find(group.root_occurrences, caller_root) != group.root_occurrences.end();
-                    });
-                if (propagated_group != model->object_groups.end())
-                    caller_group_id = propagated_group->id;
+                // staging groups when the local memory-access map has no entry for this receiver. Multiple matches
+                // mean lifetime context was lost, so guessing one owner would project a field into the wrong epoch.
+                for (const auto& group : model->object_groups) {
+                    if (std::ranges::find(group.root_occurrences, caller_root) == group.root_occurrences.end())
+                        continue;
+                    if (caller_group_id) {
+                        caller_group_id.reset();
+                        break;
+                    }
+                    caller_group_id = group.id;
+                }
             }
             if (!caller_group_id)
                 continue;
@@ -5942,11 +6021,13 @@ public:
                        static_cast<std::int64_t>(interprocedural_field_projection_count));
         span.attribute("class_recovery.table_backed_subobject_relation_count",
                        static_cast<std::int64_t>(resolved_table_subobject_relation_count));
+        span.attribute("class_recovery.possible_lifetime_boundary_count",
+                       static_cast<std::int64_t>(unresolved_call_lifetime_boundary_count));
         span.result(model->complete ? "complete" : "partial");
         telemetry::log_required(
             model->complete ? telemetry::Severity::info : telemetry::Severity::warning, "class_recovery",
             model->complete ? "Program Semantic Model build completed" : "Program Semantic Model build has frontiers",
-            std::array<telemetry::Field, 20>{
+            std::array<telemetry::Field, 21>{
                 telemetry::Field{"function_count", static_cast<std::int64_t>(model->statistics.functions_scanned)},
                 telemetry::Field{"field_count", static_cast<std::int64_t>(model->fields.size())},
                 telemetry::Field{"object_group_count", static_cast<std::int64_t>(model->object_groups.size())},
@@ -5982,7 +6063,9 @@ public:
                 telemetry::Field{"machine_data_read_count",
                                  static_cast<std::int64_t>(model->machine_data_reads.size())},
                 telemetry::Field{"table_backed_subobject_relation_count",
-                                 static_cast<std::int64_t>(resolved_table_subobject_relation_count)}});
+                                 static_cast<std::int64_t>(resolved_table_subobject_relation_count)},
+                telemetry::Field{"possible_lifetime_boundary_count",
+                                 static_cast<std::int64_t>(unresolved_call_lifetime_boundary_count)}});
         return std::shared_ptr<const ProgramSemanticModel>{std::move(model)};
     }
 
