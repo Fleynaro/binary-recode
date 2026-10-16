@@ -243,8 +243,17 @@ TEST(GlobalDfgBitRangeIntegration, SnapshotPreservesExplicitAndUnknownDataByteOr
     ASSERT_EQ(unknown_decoded->functions.size(), 1U);
     EXPECT_FALSE(unknown_decoded->functions.front().memory_big_endian);
 
-    // Older schema-v1 snapshots predate byte-order facts and remain valid when this optional member is absent.
+    // Schema v1 predates both byte-order facts and the checked machine-data image arrays.
     auto legacy_encoded = *unknown_encoded;
+    const auto schema_field = legacy_encoded.find("\"schemaVersion\":2");
+    ASSERT_NE(schema_field, std::string::npos);
+    legacy_encoded.replace(schema_field, std::string{"\"schemaVersion\":2"}.size(), "\"schemaVersion\":1");
+    for (const auto property : {std::string{",\"machineDataRegions\":[]"},
+                                std::string{",\"machineDataRelocations\":[]"}}) {
+        const auto image_property = legacy_encoded.find(property);
+        ASSERT_NE(image_property, std::string::npos);
+        legacy_encoded.erase(image_property, property.size());
+    }
     const auto optional_field = legacy_encoded.find(",\"memoryBigEndian\":null");
     ASSERT_NE(optional_field, std::string::npos);
     legacy_encoded.erase(optional_field, std::string{",\"memoryBigEndian\":null"}.size());
@@ -469,6 +478,13 @@ TEST(GlobalDfgBitRangeIntegration, MissingByteOrderKeepsPartialLaneProjectionUnr
                transition.semantics == GlobalDfgValueFlowSemantics::unresolved_dependency &&
                transition.precision == GlobalDfgValueFlowPrecision::unresolved;
     })) << "Without an explicit byte order, the query must show a frontier, not an exact lane map.";
+    EXPECT_TRUE(std::ranges::any_of(forward.frontiers, [&](const auto& frontier) {
+        return frontier.node && frontier.node->id == *wide_value &&
+               frontier.ranges == std::vector<GlobalDfgBitRange>{{32U, 64U}};
+    })) << "The unresolved route must retain the selected XMM lane on its frontier.";
+    EXPECT_FALSE(std::ranges::any_of(forward.frontiers, [](const auto& frontier) {
+        return frontier.ranges.empty();
+    })) << "An unknown byte layout still has a known selected source lane.";
     EXPECT_FALSE(std::ranges::any_of(forward.transitions, [](const auto& transition) {
         return transition.operation == PcodeOpcode::load &&
                transition.source_ranges == std::vector<GlobalDfgBitRange>{{32U, 64U}} &&
@@ -787,6 +803,93 @@ TEST(GlobalDfgBitRangeIntegration, SubpiecePieceAndZeroExtensionPreserveBitCoord
         false, {}, {},
         {GlobalDfgSliceOrigin{input.function.key, *source_value, false, graph.graph_version}}, false,
         {source_origin, joined_origin, zext_high_origin});
+}
+
+/// Verifies that P-code INSERT preserves the base around a selected lane and places inserted bits exactly.
+/// The assertions guard against the former whole-result computed dependency model, which obscured packed updates.
+TEST(GlobalDfgBitRangeIntegration, InsertMapsReplacedAndPreservedBitRangesExactly) {
+    constexpr std::uint64_t entry = 0x1c800U;
+    const auto base_storage = storage("register", 0x100U, 16U);
+    const auto lane_storage = storage("register", 0x120U, 4U);
+    const auto result_storage = storage("unique", 0x600U, 16U);
+    auto input = make_sequence_input(
+        "insert_exact_lane_mapping", entry,
+        {operation(PcodeOpcode::insert, result_storage,
+                   {base_storage, lane_storage, storage("const", 32U, 4U), storage("const", 32U, 4U)}),
+         operation(PcodeOpcode::store, std::nullopt,
+                   {storage("const", 1U, 8U), storage("const", 0x9100U, 8U), result_storage},
+                   memory_space("ram")),
+         operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)})});
+    GlobalDataFlowService service;
+    const auto built = service.build_function(input);
+    ASSERT_TRUE(built);
+    const auto& graph = **built;
+    const auto base_value = value_at_storage(graph, base_storage, GlobalDfgValueKind::local_entry);
+    const auto lane_value = value_at_storage(graph, lane_storage, GlobalDfgValueKind::local_entry);
+    const auto result_value = output_for_storage(graph, result_storage);
+    ASSERT_TRUE(base_value);
+    ASSERT_TRUE(lane_value);
+    ASSERT_TRUE(result_value);
+
+    const GlobalDfgValueFlowOrigin base_origin{input.function.key, *base_value, graph.graph_version,
+                                                {{0U, 128U}}};
+    const GlobalDfgValueFlowOrigin lane_origin{input.function.key, *lane_value, graph.graph_version,
+                                                {{0U, 32U}}};
+    const GlobalDfgValueFlowOrigin inserted_origin{input.function.key, *result_value, graph.graph_version,
+                                                    {{32U, 64U}}};
+    const auto base_forward = service.forward_value_flow(base_origin);
+    const auto lane_forward = service.forward_value_flow(lane_origin);
+    const auto inserted_backward = service.backward_value_flow(inserted_origin);
+    /// Compares one emitted edge with the exact INSERT endpoints and bit-coordinate mapping.
+    /// @param transition Range-aware edge returned by either traversal direction.
+    /// @param source Expected input value ID, never inferred from display names.
+    /// @param destination Expected result value ID.
+    /// @param source_bits Half-open input bit interval.
+    /// @param destination_bits Half-open output bit interval.
+    /// @return True only when the edge is an exact INSERT composition with every expected field.
+    const auto is_insert_mapping = [](const auto& transition, GlobalDfgId source, GlobalDfgId destination,
+                                      GlobalDfgBitRange source_bits, GlobalDfgBitRange destination_bits) {
+        return transition.operation == PcodeOpcode::insert && transition.source &&
+               transition.source->id == source && transition.destination.id == destination &&
+               transition.source_ranges == std::vector<GlobalDfgBitRange>{source_bits} &&
+               transition.destination_ranges == std::vector<GlobalDfgBitRange>{destination_bits} &&
+               transition.semantics == GlobalDfgValueFlowSemantics::extraction_or_composition &&
+               transition.precision == GlobalDfgValueFlowPrecision::exact_mapping;
+    };
+    EXPECT_TRUE(std::ranges::any_of(lane_forward.transitions, [&](const auto& transition) {
+        return is_insert_mapping(transition, *lane_value, *result_value, {0U, 32U}, {32U, 64U});
+    }));
+    EXPECT_TRUE(std::ranges::any_of(inserted_backward.transitions, [&](const auto& transition) {
+        return is_insert_mapping(transition, *lane_value, *result_value, {0U, 32U}, {32U, 64U});
+    }));
+    EXPECT_TRUE(std::ranges::any_of(base_forward.transitions, [&](const auto& transition) {
+        return is_insert_mapping(transition, *base_value, *result_value, {0U, 32U}, {0U, 32U});
+    }));
+    EXPECT_TRUE(std::ranges::any_of(base_forward.transitions, [&](const auto& transition) {
+        return is_insert_mapping(transition, *base_value, *result_value, {64U, 128U}, {64U, 128U});
+    }));
+    EXPECT_FALSE(std::ranges::any_of(lane_forward.transitions, [&](const auto& transition) {
+        return transition.operation == PcodeOpcode::insert && transition.source &&
+               transition.source->id == *lane_value &&
+               transition.semantics == GlobalDfgValueFlowSemantics::computed_dependency;
+    })) << "A fixed bit-range INSERT is a composition, not arithmetic influence.";
+
+    report::verify_function_report(
+        service, "InsertMapsReplacedAndPreservedBitRangesExactly",
+        "Maps a four-byte source lane into a 128-bit value while retaining exact identity ranges from the base.",
+        {{input, built.value(), {{"register:0x100:16", "XMM0_base"},
+                                 {"register:0x120:4", "lane_Da"}},
+          "struct Vector4 { float lane_0; float lane_1; float lane_2; float lane_3; };\n"
+          "void replace_lane_1(Vector4 *base, float lane) {\n"
+          "    Vector4 result = *base;\n"
+          "    result.lane_1 = lane;\n"
+          "    store_16_bytes(0x9100, result);\n"
+          "}"}},
+        {"INSERT replaces result bits [32,64) with input bits [0,32).",
+         "The base retains exact identity ranges [0,32) and [64,128).",
+         "Forward and backward queries agree on the same range mappings; arithmetic influence is not fabricated."},
+        false, {}, {}, {GlobalDfgSliceOrigin{input.function.key, *lane_value, false, graph.graph_version}}, false,
+        {base_origin, lane_origin, inserted_origin});
 }
 
 /// Verifies that range-aware routes keep their bit map while crossing a matched argument and return boundary.

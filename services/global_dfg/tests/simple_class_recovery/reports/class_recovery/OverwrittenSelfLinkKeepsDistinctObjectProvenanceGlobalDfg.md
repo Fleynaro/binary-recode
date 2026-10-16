@@ -576,7 +576,7 @@ Each diagram starts at a selected register, unique-space, or constant-space valu
 
 #### Backward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **17**; nodes: **15**; edges: **16**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **17**; nodes: **15**; edges: **16**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -624,11 +624,12 @@ classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
 
 #### Forward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **18**; nodes: **7**; edges: **6**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **18**; nodes: **7**; edges: **6**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -649,13 +650,14 @@ F2_O11 -->|value / def-use / must| F2_V7
 F2_O12 -->|value / def-use / must| F2_V8
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
 
 ### Traversal 2: overwrite_link_method / V7 SSA output / u_50:4
 
 #### Backward traversal
 
-Completeness: **partial**; reason: `unmodeled_dependency_relation`; traversed states: **22**; nodes: **20**; edges: **23**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `unmodeled_dependency_relation`; traversed states: **22**; nodes: **20**; edges: **23**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -717,13 +719,15 @@ classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F2_V7_BACKWARD_NOTE{{"Unresolved remainder: unmodeled_dependency_relation"}}
-F2_V7 -.->|incomplete frontier| F2_V7_BACKWARD_NOTE
+F2_V7_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>node: overwrite_link_caller / V6 constant<br/>0x14000:8<br/>0x14000<br/>guard: unknown<br/>certainty: unknown"}}
+F0_V6 -.->|incomplete frontier| F2_V7_BACKWARD_FRONTIER_0
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+class F2_V7_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
 
 #### Forward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **14**; nodes: **3**; edges: **2**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **14**; nodes: **3**; edges: **2**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -734,5 +738,6 @@ F2_O12["overwrite_link_method / O12 COPY<br/>ram:0x2210b<br/>writes register:0x0
 F2_V7 -->|value / def-use / must| F2_O12
 F2_O12 -->|value / def-use / must| F2_V8
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
 

@@ -392,13 +392,13 @@ Caller guards remain separate from each callee-local field guard. The rows below
 | Query | Call-site chain | Caller guard | Callee-local guard | Compatibility | Object binding | Context |
 |---|---|---|---|---|---|---|
 | Entity vehicle_value contexts | entity_parameter_B@ram:77824/g:24/call:77824:0 | true | (true && value:v5[unique:65832:4] == const:1:4) (complete) | unknown | unproven | resolved context |
-| Entity vehicle_value contexts | handle_vehicle@ram:69632/g:18/call:69637:0 | (true && value:v2[unique:69896:4] == const:1:4) | (true && value:v5[unique:65832:4] == const:1:4) (complete) | compatible | proven | resolved context |
+| Entity vehicle_value contexts | handle_vehicle@ram:69632/g:18/call:69637:0 | value:v2[unique:69896:4] == const:1:4 | (true && value:v5[unique:65832:4] == const:1:4) (complete) | compatible | proven | resolved context |
 | Entity vehicle_value contexts | entity_parameter_B@ram:77824/g:24/call:77824:0<br/>entity_parameter_A@ram:78080/g:25/call:78080:0 | true | (true && value:v5[unique:65832:4] == const:1:4) (complete) | unknown | unproven | resolved context |
 | Entity ped_value contexts | entity_parameter_B@ram:77824/g:24/call:77824:0 | true | ((true && value:v5[unique:65832:4] != const:1:4) && value:v5[unique:65832:4] == const:2:4) (complete) | unknown | unproven | resolved context |
-| Entity ped_value contexts | handle_ped@ram:73728/g:19/call:73733:0 | (true && value:v2[unique:73992:4] == const:2:4) | ((true && value:v5[unique:65832:4] != const:1:4) && value:v5[unique:65832:4] == const:2:4) (complete) | compatible | proven | resolved context |
+| Entity ped_value contexts | handle_ped@ram:73728/g:19/call:73733:0 | value:v2[unique:73992:4] == const:2:4 | ((true && value:v5[unique:65832:4] != const:1:4) && value:v5[unique:65832:4] == const:2:4) (complete) | compatible | proven | resolved context |
 | Entity ped_value contexts | entity_parameter_B@ram:77824/g:24/call:77824:0<br/>entity_parameter_A@ram:78080/g:25/call:78080:0 | true | ((true && value:v5[unique:65832:4] != const:1:4) && value:v5[unique:65832:4] == const:2:4) (complete) | unknown | unproven | resolved context |
-| Actor player_value contexts | actor_player_guard@ram:135168/g:20/call:135173:0 | (true && value:v2[unique:135432:4] == const:10:4) | (true && value:v5[unique:131368:4] == const:10:4) (complete) | compatible | proven | resolved context |
-| Actor npc_value contexts | actor_npc_guard@ram:139264/g:21/call:139269:0 | (true && value:v2[unique:139528:4] == const:11:4) | ((true && value:v5[unique:131368:4] != const:10:4) && value:v5[unique:131368:4] == const:11:4) (complete) | compatible | proven | resolved context |
+| Actor player_value contexts | actor_player_guard@ram:135168/g:20/call:135173:0 | value:v2[unique:135432:4] == const:10:4 | (true && value:v5[unique:131368:4] == const:10:4) (complete) | compatible | proven | resolved context |
+| Actor npc_value contexts | actor_npc_guard@ram:139264/g:21/call:139269:0 | value:v2[unique:139528:4] == const:11:4 | ((true && value:v5[unique:131368:4] != const:10:4) && value:v5[unique:131368:4] == const:11:4) (complete) | compatible | proven | resolved context |
 
 ## Caller-provided stack inputs
 

@@ -319,7 +319,7 @@ Each diagram starts at a selected register, unique-space, or constant-space valu
 
 #### Backward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **8**; nodes: **8**; edges: **7**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **8**; nodes: **8**; edges: **7**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -334,20 +334,21 @@ F0_V5(["conditional_rax_caller / V5 constant<br/>0x1111:8<br/>0x1111"])
 class F0_V5 constantValue;
 F0_O1["conditional_rax_caller / O1 COPY<br/>ram:0x1d000<br/>writes RAX<br/>inputs 0x1111:8"]
 F0_O3["conditional_rax_caller / O3 CALL<br/>ram:0x1d002<br/>inputs 0x1d100:8"]
-F0_V1 -.->|call effect / return state / may / &#40;target&#40;conditional_rax_callee@ram:119040&#41; &amp;&amp; &#40;true &amp;&amp; register:144:1 != 0&#41;&#41; / call chain conditional_rax_caller@ram:118784/g:2/call:118786:0| F1_V1
-F1_O3 -->|value / def-use / must / &#40;target&#40;conditional_rax_callee@ram:119040&#41; &amp;&amp; &#40;true &amp;&amp; register:144:1 != 0&#41;&#41; / call chain conditional_rax_caller@ram:118784/g:2/call:118786:0| F1_V5
-F1_V1 -->|value / def-use / must / &#40;target&#40;conditional_rax_callee@ram:119040&#41; &amp;&amp; &#40;true &amp;&amp; register:144:1 != 0&#41;&#41; / call chain conditional_rax_caller@ram:118784/g:2/call:118786:0| F1_O3
-F0_O3 -.->|call input / may / &#40;target&#40;conditional_rax_callee@ram:119040&#41; &amp;&amp; &#40;&#40;true &amp;&amp; register:144:1 == 0&#41; &amp;&amp; register:144:1 == 0&#41;&#41;| F0_V2
-F0_O1 -->|value / def-use / must / &#40;target&#40;conditional_rax_callee@ram:119040&#41; &amp;&amp; &#40;&#40;true &amp;&amp; register:144:1 == 0&#41; &amp;&amp; register:144:1 == 0&#41;&#41;| F0_V5
-F0_V2 -->|value / def-use / must / &#40;target&#40;conditional_rax_callee@ram:119040&#41; &amp;&amp; &#40;&#40;true &amp;&amp; register:144:1 == 0&#41; &amp;&amp; register:144:1 == 0&#41;&#41;| F0_O1
-F0_V1 -.->|call effect / return state / may / &#40;target&#40;conditional_rax_callee@ram:119040&#41; &amp;&amp; &#40;&#40;true &amp;&amp; register:144:1 == 0&#41; &amp;&amp; register:144:1 == 0&#41;&#41; / call chain conditional_rax_caller@ram:118784/g:2/call:118786:0| F0_O3
+F0_V1 -.->|call effect / return state / may / &#40;target&#40;conditional_rax_callee@ram:119040&#41; &amp;&amp; register:144:1 != 0&#41; / call chain conditional_rax_caller@ram:118784/g:2/call:118786:0| F1_V1
+F1_O3 -->|value / def-use / must / &#40;target&#40;conditional_rax_callee@ram:119040&#41; &amp;&amp; register:144:1 != 0&#41; / call chain conditional_rax_caller@ram:118784/g:2/call:118786:0| F1_V5
+F1_V1 -->|value / def-use / must / &#40;target&#40;conditional_rax_callee@ram:119040&#41; &amp;&amp; register:144:1 != 0&#41; / call chain conditional_rax_caller@ram:118784/g:2/call:118786:0| F1_O3
+F0_O3 -.->|call input / may / &#40;target&#40;conditional_rax_callee@ram:119040&#41; &amp;&amp; register:144:1 == 0&#41;| F0_V2
+F0_O1 -->|value / def-use / must / &#40;target&#40;conditional_rax_callee@ram:119040&#41; &amp;&amp; register:144:1 == 0&#41;| F0_V5
+F0_V2 -->|value / def-use / must / &#40;target&#40;conditional_rax_callee@ram:119040&#41; &amp;&amp; register:144:1 == 0&#41;| F0_O1
+F0_V1 -.->|call effect / return state / may / &#40;target&#40;conditional_rax_callee@ram:119040&#41; &amp;&amp; register:144:1 == 0&#41; / call chain conditional_rax_caller@ram:118784/g:2/call:118786:0| F0_O3
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
 
 #### Forward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3**; edges: **2**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3**; edges: **2**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -358,5 +359,6 @@ F0_O4["conditional_rax_caller / O4 COPY<br/>ram:0x1d003<br/>writes u_20:8<br/>in
 F0_V1 -->|value / def-use / must| F0_O4
 F0_O4 -->|value / def-use / must| F0_V4
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
 

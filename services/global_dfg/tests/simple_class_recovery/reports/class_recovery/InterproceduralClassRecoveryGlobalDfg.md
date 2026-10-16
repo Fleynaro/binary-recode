@@ -173,7 +173,7 @@ Register aliases below are fixture labels for exact byte ranges; calling-convent
 
 ### Interprocedural call input resolution
 
-These rows show demand-driven `resolve_call_input` results. A raw `LOAD` reads memory contents, so its stack/global bytes do not appear as local entry-storage rows in the input table; the local graph keeps the `LOAD` and its address dependencies, while this query shows the caller-side memory source when it can be proven. Potential stack and global locations are not eagerly materialized as persistent entry nodes.
+These rows show demand-driven `resolve_call_input` results for ABI-selected register arguments and stack slots consumed by real callee `LOAD` operations. Stack/global bytes remain memory reads in the local graph rather than fabricated entry registers; the query shows the caller-side source and the exact callee `LOAD` when that route is available. Potential locations are not eagerly materialized as persistent entry nodes.
 
 | Call site | Callee function | Requested callee location | Callee LOAD | Resolved value / guard | Caller STORE evidence | Result |
 |---|---|---|---|---|---|---|
@@ -186,7 +186,7 @@ Completeness: **complete**; reason: `none`; visited states: **14**; target snaps
 | Context | Call-site chain | Caller guard | Callee-local guard | Predicate compatibility | Object binding | Context status | Graph revision | Target snapshot |
 |---:|---|---|---|---|---|---|---:|---:|
 | 1 | entity_parameter_B@ram:77824/g:24/call:77824:0 | true | (true && value:v5[unique:65832:4] == const:1:4) (complete) | unknown | unproven | resolved context | 6 | 28 |
-| 2 | handle_vehicle@ram:69632/g:18/call:69637:0 | (true && value:v2[unique:69896:4] == const:1:4) | (true && value:v5[unique:65832:4] == const:1:4) (complete) | compatible | proven | resolved context | 6 | 28 |
+| 2 | handle_vehicle@ram:69632/g:18/call:69637:0 | value:v2[unique:69896:4] == const:1:4 | (true && value:v5[unique:65832:4] == const:1:4) (complete) | compatible | proven | resolved context | 6 | 28 |
 | 3 | entity_parameter_B@ram:77824/g:24/call:77824:0<br/>entity_parameter_A@ram:78080/g:25/call:78080:0 | true | (true && value:v5[unique:65832:4] == const:1:4) (complete) | unknown | unproven | resolved context | 6 | 28 |
 
 
@@ -197,7 +197,7 @@ Completeness: **complete**; reason: `none`; visited states: **14**; target snaps
 | Context | Call-site chain | Caller guard | Callee-local guard | Predicate compatibility | Object binding | Context status | Graph revision | Target snapshot |
 |---:|---|---|---|---|---|---|---:|---:|
 | 1 | entity_parameter_B@ram:77824/g:24/call:77824:0 | true | ((true && value:v5[unique:65832:4] != const:1:4) && value:v5[unique:65832:4] == const:2:4) (complete) | unknown | unproven | resolved context | 6 | 28 |
-| 2 | handle_ped@ram:73728/g:19/call:73733:0 | (true && value:v2[unique:73992:4] == const:2:4) | ((true && value:v5[unique:65832:4] != const:1:4) && value:v5[unique:65832:4] == const:2:4) (complete) | compatible | proven | resolved context | 6 | 28 |
+| 2 | handle_ped@ram:73728/g:19/call:73733:0 | value:v2[unique:73992:4] == const:2:4 | ((true && value:v5[unique:65832:4] != const:1:4) && value:v5[unique:65832:4] == const:2:4) (complete) | compatible | proven | resolved context | 6 | 28 |
 | 3 | entity_parameter_B@ram:77824/g:24/call:77824:0<br/>entity_parameter_A@ram:78080/g:25/call:78080:0 | true | ((true && value:v5[unique:65832:4] != const:1:4) && value:v5[unique:65832:4] == const:2:4) (complete) | unknown | unproven | resolved context | 6 | 28 |
 
 
@@ -207,7 +207,7 @@ Completeness: **complete**; reason: `none`; visited states: **8**; target snapsh
 
 | Context | Call-site chain | Caller guard | Callee-local guard | Predicate compatibility | Object binding | Context status | Graph revision | Target snapshot |
 |---:|---|---|---|---|---|---|---:|---:|
-| 1 | actor_player_guard@ram:135168/g:20/call:135173:0 | (true && value:v2[unique:135432:4] == const:10:4) | (true && value:v5[unique:131368:4] == const:10:4) (complete) | compatible | proven | resolved context | 8 | 28 |
+| 1 | actor_player_guard@ram:135168/g:20/call:135173:0 | value:v2[unique:135432:4] == const:10:4 | (true && value:v5[unique:131368:4] == const:10:4) (complete) | compatible | proven | resolved context | 8 | 28 |
 
 
 ### Actor npc_value contexts
@@ -216,7 +216,7 @@ Completeness: **complete**; reason: `none`; visited states: **8**; target snapsh
 
 | Context | Call-site chain | Caller guard | Callee-local guard | Predicate compatibility | Object binding | Context status | Graph revision | Target snapshot |
 |---:|---|---|---|---|---|---|---:|---:|
-| 1 | actor_npc_guard@ram:139264/g:21/call:139269:0 | (true && value:v2[unique:139528:4] == const:11:4) | ((true && value:v5[unique:131368:4] != const:10:4) && value:v5[unique:131368:4] == const:11:4) (complete) | compatible | proven | resolved context | 8 | 28 |
+| 1 | actor_npc_guard@ram:139264/g:21/call:139269:0 | value:v2[unique:139528:4] == const:11:4 | ((true && value:v5[unique:131368:4] != const:10:4) && value:v5[unique:131368:4] == const:11:4) (complete) | compatible | proven | resolved context | 8 | 28 |
 
 
 ## Function xxx_constructor
@@ -5014,7 +5014,7 @@ Each diagram starts at a selected register, unique-space, or constant-space valu
 
 #### Backward traversal
 
-Completeness: **partial**; reason: `no_caller_for_implicit_entry`; traversed states: **12**; nodes: **11**; edges: **10**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `no_caller_for_implicit_entry`; traversed states: **12**; nodes: **11**; edges: **10**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -5044,19 +5044,21 @@ F5_V8 -->|value / def-use / must| F5_O11
 F5_V9 -->|value / def-use / must| F5_O12
 F23_O1 -.->|call input / may| F24_O1
 F5_V29 -.->|call input / may| F23_O1
-F5_V29 -.->|call input / may / &#40;&#40;true &amp;&amp; value:v2&#91;u_12108:4&#93; == 0x2:4&#41; &amp;&amp; value:v2&#91;u_12108:4&#93; == 0x2:4&#41;| F18_V4
-F5_V29 -.->|call input / may / &#40;&#40;true &amp;&amp; value:v2&#91;u_11108:4&#93; == 0x1:4&#41; &amp;&amp; value:v2&#91;u_11108:4&#93; == 0x1:4&#41;| F17_V4
+F5_V29 -.->|call input / may / value:v2&#91;u_12108:4&#93; == 0x2:4| F18_V4
+F5_V29 -.->|call input / may / value:v2&#91;u_11108:4&#93; == 0x1:4| F17_V4
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F5_V9_BACKWARD_NOTE{{"Unresolved remainder: no_caller_for_implicit_entry"}}
-F5_V9 -.->|incomplete frontier| F5_V9_BACKWARD_NOTE
+F5_V9_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: entity_access_X / V31 constant<br/>0x1:8<br/>0x1<br/>guard: unknown<br/>certainty: unknown"}}
+F5_V31 -.->|incomplete frontier| F5_V9_BACKWARD_FRONTIER_0
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+class F5_V9_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
 
 #### Forward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3**; edges: **2**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3**; edges: **2**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -5067,13 +5069,14 @@ F5_O13["entity_access_X / O13 COPY<br/>ram:0x1000c<br/>writes u_10210:8<br/>inpu
 F5_V9 -->|value / def-use / must| F5_O13
 F5_O13 -->|value / def-use / must| F5_V10
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
 
 ### Traversal 2: entity_return_A / V1 call effect / RAX
 
 #### Backward traversal
 
-Completeness: **partial**; reason: `no_caller_for_implicit_entry`; traversed states: **13**; nodes: **12**; edges: **13**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `no_caller_for_implicit_entry`; traversed states: **13**; nodes: **12**; edges: **13**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -5111,13 +5114,15 @@ classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F26_V1_BACKWARD_NOTE{{"Unresolved remainder: no_caller_for_implicit_entry"}}
-F26_V1 -.->|incomplete frontier| F26_V1_BACKWARD_NOTE
+F26_V1_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: entity_return_C / V6 constant<br/>0x1:8<br/>0x1<br/>guard: unknown<br/>certainty: unknown"}}
+F9_V6 -.->|incomplete frontier| F26_V1_BACKWARD_FRONTIER_0
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+class F26_V1_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
 
 #### Forward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3**; edges: **2**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3**; edges: **2**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -5128,16 +5133,18 @@ F26_O2["entity_return_A / O2 COPY<br/>ram:0x14201<br/>writes u_14220:8<br/>input
 F26_V1 -->|value / def-use / must| F26_O2
 F26_O2 -->|value / def-use / must| F26_V2
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
 
 ### Traversal 3: camera_sample / V8 SSA output / u_30118:4
 
 #### Backward traversal
 
-Completeness: **partial**; reason: `no_caller_for_implicit_entry`; traversed states: **15**; nodes: **13**; edges: **12**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `no_caller_for_implicit_entry`; traversed states: **20**; nodes: **18**; edges: **19**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
+F10_V4(["camera_sample / V4 SSA output<br/>u_30030:8<br/>def O4"])
 F10_V5(["camera_sample / V5 SSA output<br/>u_30100:8<br/>def O6"])
 F10_V6(["camera_sample / V6 SSA output<br/>u_30108:8<br/>def O7"])
 F10_V7(["camera_sample / V7 SSA output<br/>u_30110:8<br/>def O8"])
@@ -5147,25 +5154,39 @@ F10_V10(["camera_sample / V10 local entry<br/>RCX_this"])
 class F10_V10 entryPoint;
 F10_V12(["camera_sample / V12 constant<br/>0x1:8<br/>0x1"])
 class F10_V12 constantValue;
+F10_V13(["camera_sample / V13 constant<br/>0x8:8<br/>0x8"])
+class F10_V13 constantValue;
+F10_V14(["camera_sample / V14 constant<br/>0xcafe:4<br/>0xcafe"])
+class F10_V14 constantValue;
 F10_V15(["camera_sample / V15 constant<br/>0x40:8<br/>0x40"])
 class F10_V15 constantValue;
 F10_V16(["camera_sample / V16 local entry<br/>RDX_index"])
 class F10_V16 entryPoint;
 F10_V17(["camera_sample / V17 constant<br/>0x4:8<br/>0x4"])
 class F10_V17 constantValue;
+F10_O4["camera_sample / O4 INT_ADD<br/>ram:0x30003<br/>writes u_30030:8<br/>inputs RCX_this, 0x8:8"]
+F10_O5["camera_sample / O5 STORE<br/>ram:0x30004<br/>inputs 0x1:8, u_30030:8, 0xcafe:4"]
+class F10_O5 loadStoreOperation;
 F10_O6["camera_sample / O6 INT_ADD<br/>ram:0x30005<br/>writes u_30100:8<br/>inputs RCX_this, 0x40:8"]
 F10_O7["camera_sample / O7 INT_MULT<br/>ram:0x30006<br/>writes u_30108:8<br/>inputs RDX_index, 0x4:8"]
 F10_O8["camera_sample / O8 INT_ADD<br/>ram:0x30007<br/>writes u_30110:8<br/>inputs u_30100:8, u_30108:8"]
 F10_O9["camera_sample / O9 LOAD<br/>ram:0x30008<br/>writes u_30118:4<br/>inputs 0x1:8, u_30110:8"]
 class F10_O9 loadStoreOperation;
+F10_O5 -->|address / must| F10_V4
 F10_O8 -->|value / def-use / must| F10_V5
 F10_O8 -->|value / def-use / must| F10_V6
 F10_O9 -->|address / must| F10_V7
+F10_O4 -->|value / def-use / must| F10_V10
 F10_O6 -->|value / def-use / must| F10_V10
+F10_O5 -->|value / def-use / must| F10_V12
 F10_O9 -->|value / def-use / must| F10_V12
+F10_O4 -->|value / def-use / must| F10_V13
+F10_O5 -->|value / def-use / must| F10_V14
 F10_O6 -->|value / def-use / must| F10_V15
 F10_O7 -->|value / def-use / must| F10_V16
 F10_O7 -->|value / def-use / must| F10_V17
+F10_V4 -->|value / def-use / must| F10_O4
+F10_O9 -.->|memory contents / may| F10_O5
 F10_V5 -->|value / def-use / must| F10_O6
 F10_V6 -->|value / def-use / must| F10_O7
 F10_V7 -->|value / def-use / must| F10_O8
@@ -5174,13 +5195,15 @@ classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F10_V8_BACKWARD_NOTE{{"Unresolved remainder: no_caller_for_implicit_entry"}}
-F10_V8 -.->|incomplete frontier| F10_V8_BACKWARD_NOTE
+F10_V8_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: camera_sample / V13 constant<br/>0x8:8<br/>0x8<br/>guard: unknown<br/>certainty: unknown"}}
+F10_V13 -.->|incomplete frontier| F10_V8_BACKWARD_FRONTIER_0
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+class F10_V8_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
 
 #### Forward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3**; edges: **2**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3**; edges: **2**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -5191,13 +5214,14 @@ F10_O10["camera_sample / O10 COPY<br/>ram:0x30009<br/>writes u_30120:4<br/>input
 F10_V8 -->|value / def-use / must| F10_O10
 F10_O10 -->|value / def-use / must| F10_V9
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
 
 ### Traversal 4: fifth_argument_method / V4 SSA output / u_40118:8
 
 #### Backward traversal
 
-Completeness: **partial**; reason: `no_caller_for_implicit_entry`; traversed states: **23**; nodes: **22**; edges: **24**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `no_caller_for_implicit_entry`; traversed states: **23**; nodes: **22**; edges: **24**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -5263,13 +5287,15 @@ classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F12_V4_BACKWARD_NOTE{{"Unresolved remainder: no_caller_for_implicit_entry"}}
-F12_V4 -.->|incomplete frontier| F12_V4_BACKWARD_NOTE
+F12_V4_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: fifth_argument_caller / V6 constant<br/>0x1:8<br/>0x1<br/>guard: unknown<br/>certainty: unknown"}}
+F27_V6 -.->|incomplete frontier| F12_V4_BACKWARD_FRONTIER_0
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+class F12_V4_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
 
 #### Forward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **8**; nodes: **3**; edges: **2**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **8**; nodes: **3**; edges: **2**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -5280,13 +5306,14 @@ F12_O5["fifth_argument_method / O5 COPY<br/>ram:0x40004<br/>writes register:0xa0
 F12_V4 -->|value / def-use / must| F12_O5
 F12_O5 -->|value / def-use / must| F12_V5
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
 
 ### Traversal 5: fifth_argument_caller / V1 SSA output / u_40108:8
 
 #### Backward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3**; edges: **2**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3**; edges: **2**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -5299,11 +5326,12 @@ F27_O1 -->|value / def-use / must| F27_V3
 F27_V1 -->|value / def-use / must| F27_O1
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
 
 #### Forward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **15**; nodes: **11**; edges: **10**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **15**; nodes: **11**; edges: **10**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -5334,13 +5362,14 @@ F12_O4 -->|value / def-use / must / call chain fifth_argument_caller@ram:262400/
 F12_O5 -->|value / def-use / must / call chain fifth_argument_caller@ram:262400/g:28/call:262403:0| F12_V5
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
 
 ### Traversal 6: recursive_A / V3 SSA output / u_50108:4
 
 #### Backward traversal
 
-Completeness: **partial**; reason: `call_depth_budget`; traversed states: **19**; nodes: **10**; edges: **13**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `call_depth_budget`; traversed states: **19**; nodes: **10**; edges: **13**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -5359,30 +5388,32 @@ F13_O2["recursive_A / O2 LOAD<br/>ram:0x50001<br/>writes u_50108:4<br/>inputs 0x
 class F13_O2 loadStoreOperation;
 F14_O1["recursive_B / O1 CALL<br/>ram:0x50100<br/>inputs 0x50200:8"]
 F15_O1["recursive_C / O1 CALL<br/>ram:0x50200<br/>inputs 0x50000:8"]
-F13_V8 -.->|call input / may / &#40;&#40;true &amp;&amp; value:v4&#91;u_50010:4&#93; != 0x0:4&#41; &amp;&amp; value:v4&#91;u_50010:4&#93; != 0x0:4&#41;| F16_O1
 F13_V8 -.->|call input / may| F16_O1
+F13_V8 -.->|call input / may / value:v4&#91;u_50010:4&#93; != 0x0:4| F16_O1
 F13_O2 -->|address / must| F13_V2
 F13_O1 -->|value / def-use / must| F13_V8
-F14_O1 -.->|call input / may / &#40;&#40;true &amp;&amp; value:v4&#91;u_50010:4&#93; != 0x0:4&#41; &amp;&amp; value:v4&#91;u_50010:4&#93; != 0x0:4&#41;| F13_V8
+F14_O1 -.->|call input / may / value:v4&#91;u_50010:4&#93; != 0x0:4| F13_V8
 F13_O1 -->|value / def-use / must| F13_V9
 F13_O2 -->|value / def-use / must| F13_V10
 F13_V2 -->|value / def-use / must| F13_O1
 F13_V3 -->|value / def-use / must| F13_O2
-F15_O1 -.->|call input / may / &#40;&#40;true &amp;&amp; value:v4&#91;u_50010:4&#93; != 0x0:4&#41; &amp;&amp; value:v4&#91;u_50010:4&#93; != 0x0:4&#41;| F14_O1
 F15_O1 -.->|call input / may| F14_O1
-F13_V8 -.->|call input / may / &#40;&#40;true &amp;&amp; value:v4&#91;u_50010:4&#93; != 0x0:4&#41; &amp;&amp; value:v4&#91;u_50010:4&#93; != 0x0:4&#41;| F15_O1
+F15_O1 -.->|call input / may / value:v4&#91;u_50010:4&#93; != 0x0:4| F14_O1
 F13_V8 -.->|call input / may| F15_O1
+F13_V8 -.->|call input / may / value:v4&#91;u_50010:4&#93; != 0x0:4| F15_O1
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F13_V3_BACKWARD_NOTE{{"Unresolved remainder: call_depth_budget"}}
-F13_V3 -.->|incomplete frontier| F13_V3_BACKWARD_NOTE
+F13_V3_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: call_depth_budget<br/>node: recursive_A / V10 constant<br/>0x1:8<br/>0x1<br/>guard: unknown<br/>certainty: unknown"}}
+F13_V10 -.->|incomplete frontier| F13_V3_BACKWARD_FRONTIER_0
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+class F13_V3_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
 
 #### Forward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **6**; nodes: **6**; edges: **5**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **6**; nodes: **6**; edges: **5**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -5399,4 +5430,5 @@ F13_V5 -->|control / must| F13_O5
 F13_O3 -->|value / def-use / must| F13_V4
 F13_O4 -->|value / def-use / must| F13_V5
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```

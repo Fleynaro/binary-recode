@@ -5,6 +5,17 @@ instruction flow. It keeps each function graph immutable and separate, then comp
 relations and demand-driven state queries. It does not depend on services/decompiler and does not produce C/C++
 source.
 
+Whole-program consumers can use `build_functions` to stage a set of local graphs and refresh cross-function indexes
+once after atomic publication. Direct calls can resolve regardless of batch input order. Its telemetry exposes
+`recode.global_dfg.batch_result` to distinguish an empty successful no-op from a batch that published graph bodies;
+both outcomes retain the bounded success class for metric aggregation. Consumers can use `get_function_inventory_page`
+to enumerate bounded function metadata without copying
+or retaining graph-body handles. The first page captures target and machine-data revisions; its continuation cursor
+rejects later pages after either revision changes. Each entry includes the graph revision and basic operation/value/
+memory/call counts so clients can decide when to acquire a body through `get_local_graph`. Pages are capped at 4,096
+entries. `get_function_inventory_snapshot` remains available to compatibility clients that explicitly need all graph
+handles at once.
+
 ## Module map
 
 - [GLOBAL_DFG_GUIDE.md](GLOBAL_DFG_GUIDE.md) explains local graph isolation, cross-function resolution, traversal,
@@ -15,7 +26,7 @@ source.
   consumes Global DFG to recover simple class-like layouts; this is not part of the production service API.
 - [CMakeLists.txt](CMakeLists.txt) builds ReCode::GlobalDfg from the C++ module interface files.
 - [src/global_dfg_snapshot_codec.cppm](src/global_dfg_snapshot_codec.cppm) implements the versioned, deterministic
-  portable JSON snapshot format used to rebuild graphs without persisting derived node IDs or native pointers.
+ portable JSON snapshot format used to rebuild graphs without persisting derived node IDs or native pointers.
 - [tests/reports/](tests/reports/) stores reviewed Global DFG Markdown snapshots in semantic subdirectories such as
   `simd/`, `bitfields/`, `abi/`, `memory/`, `interprocedural/`, and `control_flow/`.
 - [build.bat](build.bat) selects the root focused global_dfg build mode.
@@ -31,13 +42,36 @@ source.
 GlobalDataFlowService consumes GlobalDfgFunctionInput snapshots. The builder derives stable function-local operation,
 value, block, CFG-edge, call-site, memory-access, and sparse input identities. PHIs retain incoming edge slots, and
 local inputs are created only after real Low P-code operands demand them. Calls retain opaque state barriers even when
-no target is known. Updating call targets changes only the virtual interprocedural relation and its reverse caller
+no target is known. Schema-v5 CFG edges retain typed SSA predicates for simple comparisons, including exact operand
+identities, widths, signedness, BOOL_NEGATE, and taken/fallthrough polarity; unsupported compound guards remain
+untyped. Updating call targets changes only the virtual interprocedural relation and its reverse caller
 index; it does not rebuild a local graph. External analysis can publish candidates either by stable call-site ID or
 by the owning function and exact transfer instruction address, supplying one or more callee entry addresses without
 constructing FunctionKey values. Address candidates remain attached before their bodies are built; unresolved body
 or residual-target uncertainty stays explicit until graph publication resolves it. A terminal BRANCHIND with no
 recovered local successors has a tail-transfer boundary for this same late target discovery, while a jump table with
 explicit local successors stays local control flow.
+
+`replace_machine_data` and `read_machine_data` expose a separate revision-pinned view of loader-mapped bytes. Reads
+return covered chunks only, preserve unmapped gaps, and carry relocation formulas plus optional region byte order;
+they do not zero-fill holes or infer pointers from relocation placeholders. Portable snapshot schema v2 persists the
+image map while the decoder continues to accept schema-v1 graph/call snapshots without mapped data. Image replacement
+advances a dedicated image revision and the coherent program revision so a whole-program consumer cannot publish a
+model assembled from mixed graph, target, and image generations.
+
+`replace_analysis_call_targets` publishes a complete, replaceable candidate contribution owned by one analysis
+producer. These derived rows merge conservatively with external target overlays, update reverse caller links
+atomically, and can be retracted without modifying canonical local graphs. They are intentionally omitted from
+portable snapshots; their producer recomputes them from the restored image and graph inventory.
+
+Queries can instead carry an immutable `GlobalDfgQueryAnalysisTargetOverlay` through `GlobalDfgQueryPolicy`. Its
+session identity and positive local epoch isolate one analysis view, while its source target revision pins it to the
+service snapshot from which it was built. Every target, resolver, input-summary, slice, context, discriminator, and
+transparent value-flow API validates that pin before consuming overlay rows. Result-returning APIs report a stale pin
+as `conflict`; bounded traversal APIs return a partial result with `stale_analysis_target_overlay` (or
+`invalid_analysis_target_overlay` for malformed identity/epoch). These query-local rows never mutate the shared target
+registry or canonical function graphs. Manual/external target facts and direct call targets remain visible within the
+query view.
 
 Calling-convention interpretation is optional and belongs to the service contract, not the decompiler. A client may
 set `GlobalDfgServiceOptions::default_calling_convention_profile` for every function built by one service instance or
@@ -68,9 +102,65 @@ conservative. Query spans record range counts, transitions by precision, and fro
 Forward and backward slices retain storage, accumulated guards, and matched call frames in their visited-state keys.
 Their result includes typed dependency edges for SSA def-use, PHI inputs, memory contents, call-argument bindings, and
 call effects, alongside guarded alternatives and an explicit incomplete reason when a relation cannot be modeled.
+Each edge and frontier also carries a result-local parent-linked call-context ID. For routes within the configured
+materialization cap, the compatibility `call_chain` remains populated; deeper routes omit that repeated vector and
+clients reconstruct the exact call-site path with `materialize_slice_call_context` against the result's context table.
+Edge/frontier deduplication includes the context ID so two invocations of one static callee cannot collapse merely
+because their endpoints and omitted compatibility chains match. Nested recursive call-summary expansion has a
+stack-safety ceiling of 256; an explicit slice worklist can still follow a deeper route and marks unresolved
+return-summary branches partial.
+`forward_slice_many` and `backward_slice_many` accept multiple roots and run them through one worklist and one
+context-sensitive visited set. They return the same union of per-root dependencies while avoiding repeated visits to
+shared cones; their common state budget and target snapshot apply to the whole batch. Existing single-root methods
+remain available and delegate to the same traversal engine. Batch spans record origin, node, edge, visited-state, and
+completeness summaries, plus interned-context and omitted-route counts.
+
+`slice_page` provides a separate resumable worklist API for clients that cannot materialize one complete slice at
+once. The first request pins one origin, direction, policy, and graph/target revision. Each bounded work page returns
+only newly discovered nodes, typed edges, frontiers, and newly interned call-context records; `visited_states` and
+completeness remain cumulative. Append pages in sequence with `append_global_dfg_slice_page` before reconstructing
+call routes. Continuations reject replay, foreign-service cursors, direction changes, and graph/target mutations.
+The service retains compact worklist state rather than source graph handles, and bounds active sessions plus
+approximate retained bytes with an LRU policy. If retention is disabled or exhausted, the page is marked incomplete
+and carries a frontier for the pending state. Clients can call `release_slice_cursor` when abandoning a traversal.
+`GlobalDfgServiceOptions::maximum_slice_cursor_sessions` and `maximum_slice_cursor_bytes` default to 16 sessions
+and 32 MiB of approximate retained state; setting either to zero disables continuation retention. The original
+materialized `forward_slice` and `backward_slice` methods remain unchanged.
+
+`value_flow_page` suspends and resumes the transparent bit-range worklist itself. Each request bounds both output
+records (`limit`) and newly expanded worklist states (`work_items`); a page can therefore contain no new edges while
+still returning a cursor for remaining work. Continuations preserve selected bit intervals, guards, certainty,
+matched call routes, resolved LOAD fragments, and operation witnesses, so extraction, composition, masking, arithmetic,
+and SIMD-lane mappings remain intact across page boundaries. The result counters are cumulative as of each page and
+are final when `has_more` is false. Page records use deterministic worklist discovery order; materialized APIs keep
+their canonical sorted order.
+
+The bounded LRU retains only derived query state and stable graph identities, not graph-body handles. Graph revisions
+used by a suspended cursor are checked before resuming; unrelated graph publication does not rewrite its captured
+slice. Session count and approximate bytes are bounded, including pending states and accumulated evidence. If
+continuation cannot be retained, the response becomes incomplete and exposes a frontier for pending work. Expired,
+foreign, altered, replayed, or stale-graph cursors return typed errors. Clients that stop early can call
+`release_value_flow_cursor` to return retained memory immediately. The existing `forward_value_flow` and
+`backward_value_flow` materialized APIs remain available.
+Slice and transparent value-flow results include a bounded set of structured frontiers alongside the legacy first
+`incomplete_reason`. Each record retains the nearest known node, selected bit ranges when applicable, route guard,
+call-site chain, certainty, and stable reason; `frontiers_truncated` distinguishes a bounded sample from an exhaustive
+frontier list. Value-flow page cursors page those records together with nodes and transitions. Integration Mermaid
+reports draw each returned frontier at the route and range where traversal stopped.
 Transit-only register or stack entry storage stays virtual while the slice crosses a function; the returned path uses
 the relevant call operation as a concrete relay, and the public node list remains closed over every returned edge
 endpoint.
+
+`get_local_guard` preserves the existing readable predicate string and also returns bounded typed path alternatives.
+Each alternative is a conjunction of exact SSA comparison atoms selected by distinct CFG edge occurrences; separate
+alternatives remain disjunctive. The established `complete` flag continues to describe the readable guard expression;
+`typed_alternatives_complete` reports whether every path predicate is represented by exact typed atoms, while
+`typed_route_coverage_complete` separately reports whether the CFG path set was fully enumerated. This distinction lets
+context filtering use an exact tag atom that is a necessary condition on a route even when another compound predicate
+on that same route is unsupported; it may exclude a context only when all route pairs contradict and neither side has
+an omitted or widened route. Unsupported provider predicates remain route-local uncertainty, and loop widening or
+path-budget exhaustion clears route coverage. Identical immutable alternatives are shared by operations in one basic
+block to keep the local graph footprint bounded.
 
 Effective input-use summaries visit the installed call graph with a finite monotone worklist. A revisited function
 does not create a new existential may-use fact, while missing bodies, residual targets, incomplete CFGs, and budgets
@@ -83,10 +173,11 @@ return a nested call's concrete value even when a transit function has no local 
 slice path uses the transit CALL operation instead of inventing an SSA definition. Unwritten or uncertain exit paths
 remain explicit unknown alternatives.
 Context searches map object storage through each caller, conjoin path guards,
-filter definite same-field equality/inequality contradictions, and retain `Unknown` when predicates or bindings are
-unsupported. This tag matcher currently recognizes rendered constant `==` and `!=` comparisons on one normalized
-object field; unsupported disjunctions and compound negations remain Unknown instead of being split into independent
-facts. It does not implement a general predicate DAG or SMT solving.
+filter definite same-field equality/inequality contradictions from typed SSA guard atoms, and retain `Unknown` when
+bindings or route coverage are unresolved. Disjunctive paths remain alternatives, and one contradictory pair cannot
+exclude a context if another complete route pair is compatible. Compound boolean expressions are not flattened into
+independent facts; known conjunctive tag atoms on their route can still participate conservatively. The service does
+not implement a general predicate DAG or SMT solving.
 
 Replacing a function graph invalidates every explicit target overlay owned by its previous call boundaries before
 publishing the replacement. Call-site IDs include their owning graph revision, so stale call handles are rejected
@@ -140,8 +231,9 @@ This service implements the scoped acceptance gates below; broader binary-liftin
   without a reviewed ABI bit map remain unresolved rather than exact.
 - Effective input-use and register-preservation summaries have finite worklists and revision-keyed caches. A shared
   SCC domain for value-specific register outputs and MemorySSA is still absent, so recursive value/effect queries
-  return explicit Unknown at their depth/cycle boundary. Backward and forward slices pair call frames, but this is not
-  a universal matched-return engine for every query family.
+  return explicit Unknown at their depth/cycle boundary. Nested recursive summaries stop at a stack-safe depth of 256,
+  while explicit slices can follow deeper parent-linked routes. Backward and forward slices pair call frames, but this
+  is not a universal matched-return engine for every query family.
 - Context search traverses nested caller chains and filters the tested equality/inequality tag cases. It does not solve
   general Boolean formulas, prove arbitrary memory stability, or compute cyclic contexts to a symbolic fixed point.
 - Snapshot reload and a one-million combined-node query benchmark are covered. The benchmark also exercises a

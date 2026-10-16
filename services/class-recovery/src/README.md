@@ -1,0 +1,54 @@
+# Class Recovery Service Sources
+
+The source module directory owns production implementation for ReCode::ClassRecovery. Modules import Core
+contracts and query Global DFG; they do not inspect decompiler state or retain source graph pointers in the published
+semantic model.
+
+## Modules
+
+- [class_recovery_service.cppm](class_recovery_service.cppm) implements automatic inventory scanning, stable
+  provenance, conservative relation aggregation, function-scoped typed guard atoms, compact occurrence postings, and
+  paged node/group/field/relation explanation queries. Its `apply_user_hypotheses` projection API replaces the full
+  client `SameType`/field-layout set while retaining separately marked hypothesis-strength rows beside machine facts.
+  Version 2 function fingerprints include ABI and machine-effect profiles as well as machine graph facts; version 12
+  model identities use a bounded-memory digest chain over canonical semantic rows and exclude
+  process-local snapshot counters. Published models pin machine-data image revisions alongside
+  graph and call-target revisions. A bounded static-image evaluator follows supported CALLIND target expressions
+  through local reaching stores, exact read-only non-executable image loads, and absolute or place-relative
+  relocations, then publishes producer-owned candidate overlays while preserving a residual unknown alternative.
+  CALLIND facts retain bounded value and memory operation edges with their must/may strength for offline explanation.
+  Scalar type-use rules classify operation operands and outputs independently, including Boolean comparison results,
+  Boolean operators, integer/float conversions, and the condition operand of CBRANCH.
+  Exact reaching stores can also publish context-qualified current-memory-state facts beside historical guard paths.
+  Packed LOAD and STORE observations compose exact bit-range transitions across extraction, masking, shift, and
+  INSERT chains. Read rows point to the extracted lane value; write rows walk back through INSERT to the value placed
+  in that lane. Computed arithmetic remains a dependency boundary and never becomes an exact copy. Structured
+  frontiers retain a uniquely supported context and bit interval, while ambiguous alternatives keep those coordinates
+  unset. Reports display logical field width separately from the wider P-code carrier width and include frontier
+  context/range coordinates when available. Before semantic quantity grouping, direct-call formals that are used as
+  memory addresses seed a bounded call-input prepass so receiver arithmetic stays in the address domain; pointer views
+  propagate across exact signed address steps without becoming same-object or exact-bit relations.
+  After local discriminator analysis, a unique full-width call binding can project an unguarded callee field through
+  exact copies and signed constant receiver adjustments into a caller-owned field row. The projection preserves the
+  original observation, actual argument occurrence, callsite, context, and weakest certainty. Guarded, computed,
+  affine-indexed, cyclic, and ambiguous routes are not projected by this bounded rule and remain visible as local
+  callee evidence for later solver stages.
+- [semantic_snapshot_codec.cppm](semantic_snapshot_codec.cppm) writes deterministic schema-v14 value-only model
+  generations and reads schemas v2-v14 independently of source graph residency. Snapshots include persisted
+  address-space-qualified absolute/TLS and activation-scoped stack-frame origins, complete local
+  guard paths (conjunctions within a route, disjunctions across routes), reversible client-hypothesis provenance,
+  compact machine-read and indirect-target evidence, and operation-level dispatch routes; the service rebuilds
+  transient query postings after reload.
+- The build span and required lifecycle log include aggregate typed-guard route, atom, incomplete-route, masked-
+  operand, exact address-adjustment, pointer-call prepass, and rebased field-view counts. These stage metrics make path widening, receiver
+  rebasing, and mask projection visible without per-operation logs.
+- Typed guard projection recognizes bounded width-preserving COPY/CAST and constant INT_AND chains. It records the
+  original compared SSA value and composed operand mask, so a packed discriminator is not reduced to an anonymous
+  temporary; masks, signed address deltas, and callsite-qualified field projections participate in the v9 model
+  identity v12 and schema-v14 snapshot validation.
+- [Parent service documentation](../README.md) explains the public responsibilities and focused build.
+- [Core contracts](../../../core/contracts/class_recovery.cppm) define the value-only result and caller API.
+- [Global DFG source](../../global_dfg/src/README.md) documents the graph builder, query service, and snapshot codec
+  consumed by this module.
+- [Source CMake target](../CMakeLists.txt) compiles these modules as C++23 and links Core, Global DFG, and telemetry.
+- [Service tests](../tests/README.md) define the fixtures that validate this implementation.

@@ -53,7 +53,7 @@ Register aliases below are fixture labels for exact byte ranges; calling-convent
 
 ### Interprocedural call input resolution
 
-These rows show demand-driven `resolve_call_input` results. A raw `LOAD` reads memory contents, so its stack/global bytes do not appear as local entry-storage rows in the input table; the local graph keeps the `LOAD` and its address dependencies, while this query shows the caller-side memory source when it can be proven. Potential stack and global locations are not eagerly materialized as persistent entry nodes.
+These rows show demand-driven `resolve_call_input` results for ABI-selected register arguments and stack slots consumed by real callee `LOAD` operations. Stack/global bytes remain memory reads in the local graph rather than fabricated entry registers; the query shows the caller-side source and the exact callee `LOAD` when that route is available. Potential locations are not eagerly materialized as persistent entry nodes.
 
 | Call site | Callee function | Requested callee location | Callee LOAD | Resolved value / guard | Caller STORE evidence | Result |
 |---|---|---|---|---|---|---|
@@ -422,7 +422,7 @@ Each diagram starts at a selected register, unique-space, or constant-space valu
 
 #### Backward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **5**; nodes: **4**; edges: **3**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **5**; nodes: **4**; edges: **3**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -437,11 +437,12 @@ F0_O1 -->|value / def-use / must / target&#40;constant_X@ram:74496&#41;| F0_V2
 F0_V1 -->|value / def-use / must / target&#40;constant_X@ram:74496&#41;| F0_O1
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
 
 #### Forward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **6**; nodes: **6**; edges: **5**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **6**; nodes: **6**; edges: **5**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -458,5 +459,6 @@ F1_O1 -->|value / def-use / must| F1_V1
 F2_V1 -->|value / def-use / must| F2_O3
 F2_O3 -->|value / def-use / must| F2_V2
 classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
 

@@ -603,7 +603,7 @@ Each diagram starts at a selected register, unique-space, or constant-space valu
 
 #### Backward traversal
 
-Completeness: **partial**; reason: `unknown_memory_effect`; traversed states: **22**; nodes: **21**; edges: **24**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `unknown_memory_effect`; traversed states: **22**; nodes: **21**; edges: **24**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -664,13 +664,15 @@ classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F1_V8_BACKWARD_NOTE{{"Unresolved remainder: unknown_memory_effect"}}
-F1_V8 -.->|incomplete frontier| F1_V8_BACKWARD_NOTE
+F1_V8_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unknown_memory_effect<br/>node: opaque_raw_allocator / V4 unknown<br/>u_68:8<br/>guard: unknown<br/>certainty: unknown"}}
+F0_V4 -.->|incomplete frontier| F1_V8_BACKWARD_FRONTIER_0
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+class F1_V8_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
 
 #### Forward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3**; edges: **2**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3**; edges: **2**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -681,13 +683,14 @@ F1_O12["small_allocation_parent / O12 INT_ZEXT<br/>ram:0x2310b<br/>writes RAX<br
 F1_V8 -->|value / def-use / must| F1_O12
 F1_O12 -->|value / def-use / must| F1_V11
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
 
 ### Traversal 2: large_allocation_parent / V8 SSA output / u_60:8
 
 #### Backward traversal
 
-Completeness: **partial**; reason: `unknown_memory_effect`; traversed states: **22**; nodes: **21**; edges: **24**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `unknown_memory_effect`; traversed states: **22**; nodes: **21**; edges: **24**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -748,13 +751,15 @@ classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F2_V8_BACKWARD_NOTE{{"Unresolved remainder: unknown_memory_effect"}}
-F2_V8 -.->|incomplete frontier| F2_V8_BACKWARD_NOTE
+F2_V8_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unknown_memory_effect<br/>node: opaque_raw_allocator / V4 unknown<br/>u_68:8<br/>guard: unknown<br/>certainty: unknown"}}
+F0_V4 -.->|incomplete frontier| F2_V8_BACKWARD_FRONTIER_0
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+class F2_V8_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
 
 #### Forward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3**; edges: **2**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3**; edges: **2**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -765,5 +770,6 @@ F2_O12["large_allocation_parent / O12 COPY<br/>ram:0x2320b<br/>writes RAX<br/>in
 F2_V8 -->|value / def-use / must| F2_O12
 F2_O12 -->|value / def-use / must| F2_V11
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
 

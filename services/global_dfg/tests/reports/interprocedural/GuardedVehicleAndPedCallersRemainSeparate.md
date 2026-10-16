@@ -57,8 +57,8 @@ Completeness: **complete**; reason: `none`; visited states: **9**; target snapsh
 
 | Context | Call-site chain | Caller guard | Callee-local guard | Predicate compatibility | Object binding | Context status | Graph revision | Target snapshot |
 |---:|---|---|---|---|---|---|---:|---:|
-| 1 | handle_ped@ram:77824/g:3/call:77829:0 | (true && value:v2[unique:77848:4] == const:2:4) | true (complete) | unknown | proven | resolved context | 1 | 3 |
-| 2 | handle_vehicle@ram:73728/g:2/call:73733:0 | (true && value:v2[unique:73752:4] == const:1:4) | true (complete) | unknown | proven | resolved context | 1 | 3 |
+| 1 | handle_ped@ram:77824/g:3/call:77829:0 | value:v2[unique:77848:4] == const:2:4 | true (complete) | unknown | proven | resolved context | 1 | 3 |
+| 2 | handle_vehicle@ram:73728/g:2/call:73733:0 | value:v2[unique:73752:4] == const:1:4 | true (complete) | unknown | proven | resolved context | 1 | 3 |
 
 
 ## Function entity_inspect
@@ -587,7 +587,7 @@ Each diagram starts at a selected register, unique-space, or constant-space valu
 
 #### Backward traversal
 
-Completeness: **partial**; reason: `no_caller_for_implicit_entry`; traversed states: **4**; nodes: **3**; edges: **2**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `no_caller_for_implicit_entry`; traversed states: **4**; nodes: **3**; edges: **2**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -597,17 +597,19 @@ F2_V4(["handle_ped / V4 local entry<br/>entity"])
 class F2_V4 entryPoint;
 F1_V4(["handle_vehicle / V4 local entry<br/>entity"])
 class F1_V4 entryPoint;
-F0_V7 -.->|call input / may / &#40;&#40;true &amp;&amp; value:v2&#91;u_13018:4&#93; == 0x2:4&#41; &amp;&amp; value:v2&#91;u_13018:4&#93; == 0x2:4&#41;| F2_V4
-F0_V7 -.->|call input / may / &#40;&#40;true &amp;&amp; value:v2&#91;u_12018:4&#93; == 0x1:4&#41; &amp;&amp; value:v2&#91;u_12018:4&#93; == 0x1:4&#41;| F1_V4
+F0_V7 -.->|call input / may / value:v2&#91;u_13018:4&#93; == 0x2:4| F2_V4
+F0_V7 -.->|call input / may / value:v2&#91;u_12018:4&#93; == 0x1:4| F1_V4
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V7_BACKWARD_NOTE{{"Unresolved remainder: no_caller_for_implicit_entry"}}
-F0_V7 -.->|incomplete frontier| F0_V7_BACKWARD_NOTE
+F0_V7_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: handle_vehicle / V4 local entry<br/>entity<br/>guard: unknown<br/>certainty: unknown"}}
+F1_V4 -.->|incomplete frontier| F0_V7_BACKWARD_FRONTIER_0
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+class F0_V7_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
 
 #### Forward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **27**; nodes: **13**; edges: **12**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **27**; nodes: **13**; edges: **12**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -641,5 +643,6 @@ F0_O5 -->|value / def-use / must| F0_V5
 F0_O6 -->|value / def-use / must| F0_V6
 classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
 

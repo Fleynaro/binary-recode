@@ -429,7 +429,7 @@ Each diagram starts at a selected register, unique-space, or constant-space valu
 
 #### Backward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **4**; nodes: **4**; edges: **3**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **4**; nodes: **4**; edges: **3**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -444,11 +444,12 @@ F0_O1 -->|value / def-use / must| F0_V3
 F0_V1 -->|value / def-use / must| F0_O1
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
 
 #### Forward traversal
 
-Completeness: **partial**; reason: `candidate_may_modify_storage`; traversed states: **7**; nodes: **3**; edges: **2**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `candidate_may_modify_storage`; traversed states: **7**; nodes: **3**; edges: **2**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -459,7 +460,9 @@ F0_O2["eax_zero_extend_callee / O2 COPY<br/>ram:0x16001<br/>writes u_40:8<br/>in
 F0_V4 -->|value / def-use / must| F0_O2
 F0_O2 -->|value / def-use / must| F0_V2
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V4_FORWARD_NOTE{{"Unresolved remainder: candidate_may_modify_storage"}}
-F0_V4 -.->|incomplete frontier| F0_V4_FORWARD_NOTE
+F0_V4_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: candidate_may_modify_storage<br/>node: eax_zero_extend_callee / V2 SSA output<br/>u_40:8<br/>def O2<br/>guard: unknown<br/>certainty: unknown"}}
+F0_V2 -.->|incomplete frontier| F0_V4_FORWARD_FRONTIER_0
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+class F0_V4_FORWARD_FRONTIER_0 traversalFrontier;
 ```
 

@@ -311,7 +311,7 @@ Each diagram starts at a selected register, unique-space, or constant-space valu
 
 #### Backward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3**; edges: **2**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3**; edges: **2**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -324,11 +324,12 @@ F1_O2 -->|value / def-use / must| F1_V4
 F1_V2 -->|value / def-use / must| F1_O2
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
 
 #### Forward traversal
 
-Completeness: **partial**; reason: `residual_return_target`; traversed states: **11**; nodes: **7**; edges: **6**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `residual_return_target`; traversed states: **11**; nodes: **7**; edges: **6**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -351,7 +352,9 @@ F0_O2 -->|value / def-use / must / call chain residual_context_caller@ram:102656
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F1_V2_FORWARD_NOTE{{"Unresolved remainder: residual_return_target"}}
-F1_V2 -.->|incomplete frontier| F1_V2_FORWARD_NOTE
+F1_V2_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: residual_return_target<br/>node: residual_context_target / V2 SSA output<br/>u_30:4<br/>def O2<br/>guard: unknown<br/>certainty: unknown"}}
+F0_V2 -.->|incomplete frontier| F1_V2_FORWARD_FRONTIER_0
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+class F1_V2_FORWARD_FRONTIER_0 traversalFrontier;
 ```
 

@@ -1,0 +1,1416 @@
+// Module purpose: This module serializes the compact Program Semantic Model independently of resident Global DFG
+// graph bodies. Its versioned deterministic representation preserves dense relation handles and stable provenance,
+// validates every cross-table index on reload, and rejects malformed snapshots before clients can query them.
+module;
+
+#include <nlohmann/json.hpp>
+
+export module recode.service.class_recovery.snapshot_codec;
+
+import std;
+import recode.core.address;
+import recode.core.contracts.class_recovery;
+import recode.core.diagnostics;
+import recode.core.function;
+import recode.core.identifiers;
+
+export namespace recode::services::class_recovery::detail {
+
+using recode::core::DiagnosticCode;
+using recode::core::Error;
+using recode::core::Result;
+using namespace recode::core::contracts;
+
+namespace snapshot_detail {
+
+using Json = nlohmann::json;
+
+/// Encodes a function key as address-space-qualified bytes rather than display text.
+/// @param key Stable project function key retained in the model manifest.
+/// @return JSON object with entity, entry-space name, and entry offset.
+[[nodiscard]] Json encode_function_key(const recode::core::FunctionKey& key) {
+    return Json{{"entity", key.entity.value()}, {"space", key.entry.space.name()}, {"entry", key.entry.offset}};
+}
+
+/// Encodes one nullable bit interval using explicit half-open coordinates.
+/// @param range Optional logical range stored on a packed observation.
+/// @return Null when the observation is byte-based, otherwise a begin/end object.
+[[nodiscard]] Json encode_bit_range(const std::optional<SemanticBitRange>& range) {
+    if (!range)
+        return nullptr;
+    return Json{{"begin", range->begin_bit}, {"end", range->end_bit}};
+}
+
+/// Encodes one semantic model into a versioned JSON value with deterministic field names.
+/// @param model Immutable semantic relations and their dense source references.
+/// @return Complete JSON value without graph bodies, pointers, or process-local graph versions.
+[[nodiscard]] Json encode_model_value(const ProgramSemanticModel& model) {
+    Json root{{"schema", 14U},
+              {"model_id", model.model_id},
+              {"program_identity", model.program_identity},
+              {"complete", model.complete},
+              {"target_snapshot_version", model.target_snapshot_version},
+              {"machine_data_snapshot_version", model.machine_data_snapshot_version},
+              {"rule_set_version", model.rule_set_version}};
+    auto& functions = root["functions"] = Json::array();
+    for (const auto& function : model.functions)
+        functions.push_back(Json{{"key", encode_function_key(function.function)},
+                                 {"anchor", function.function_anchor},
+                                 {"content", function.function_content_id},
+                                 {"operations", function.operation_count},
+                                 {"values", function.value_count}});
+
+    auto& occurrences = root["occurrences"] = Json::array();
+    for (const auto& occurrence : model.occurrences)
+        occurrences.push_back(Json{{"function", occurrence.function_index},
+                                   {"kind", std::to_underlying(occurrence.kind)},
+                                   {"local_id", occurrence.local_id},
+                                   {"exact_group", occurrence.exact_value_group},
+                                   {"semantic_domain", occurrence.semantic_domain}});
+
+    auto& node_index = root["node_index"] = Json::array();
+    for (const auto& entry : model.node_index)
+        node_index.push_back(Json{{"function", entry.function_index},
+                                  {"kind", std::to_underlying(entry.kind)},
+                                  {"local_id", entry.local_id},
+                                  {"occurrence", entry.occurrence_index}});
+
+    auto& exact_groups = root["exact_value_groups"] = Json::array();
+    for (const auto& group : model.exact_value_groups)
+        exact_groups.push_back(Json{{"id", group.id}, {"members", group.members}});
+
+    auto& domains = root["semantic_domains"] = Json::array();
+    for (const auto& domain : model.semantic_domains)
+        domains.push_back(Json{{"id", domain.id}, {"members", domain.members},
+                               {"rules", domain.propagation_rules}});
+
+    auto& tags = root["tag_assignments"] = Json::array();
+    for (const auto& tag : model.tag_assignments)
+        tags.push_back(Json{{"tag", tag.tag}, {"domain", tag.semantic_domain},
+                            {"context", tag.context_id}, {"strength", std::to_underlying(tag.strength)}});
+
+    auto& objects = root["object_groups"] = Json::array();
+    for (const auto& object : model.object_groups) {
+        Json encoded{{"id", object.id}, {"roots", object.root_occurrences},
+                     {"fields", object.field_indexes}, {"related", object.related_object_groups},
+                     {"memory_state_facts", object.memory_state_fact_indexes},
+                     {"incomplete", object.incomplete},
+                     {"observed_layout_shape", object.observed_layout_shape
+                          ? Json(*object.observed_layout_shape) : Json(nullptr)},
+                     {"origin", nullptr}};
+        if (object.origin) {
+            encoded["origin"] = Json{
+                {"kind", std::to_underlying(object.origin->kind)},
+                {"address", object.origin->address
+                     ? Json{{"space", object.origin->address->space.name()},
+                            {"offset", object.origin->address->offset}}
+                     : Json(nullptr)},
+                {"function_scope", object.origin->function_scope
+                     ? Json(*object.origin->function_scope) : Json(nullptr)},
+                {"strength", std::to_underlying(object.origin->strength)}};
+        }
+        objects.push_back(std::move(encoded));
+    }
+
+    auto& layout_shapes = root["observed_layout_shapes"] = Json::array();
+    for (const auto& shape : model.observed_layout_shapes) {
+        Json fields = Json::array();
+        for (const auto& field : shape.fields)
+            fields.push_back(Json{{"offset", field.byte_offset},
+                                  {"width", field.access_width_bytes},
+                                  {"bits", encode_bit_range(field.logical_bits)},
+                                  {"strides", field.index_strides},
+                                  {"value_kinds", [&] {
+                                       std::vector<std::uint8_t> kinds;
+                                       kinds.reserve(field.value_kinds.size());
+                                       for (const auto kind : field.value_kinds)
+                                           kinds.push_back(std::to_underlying(kind));
+                                       return kinds;
+                                   }()},
+                                  {"read", field.read_observed},
+                                  {"write", field.write_observed}});
+        layout_shapes.push_back(Json{{"id", shape.id},
+                                     {"fields", std::move(fields)},
+                                     {"object_groups", shape.object_groups},
+                                     {"support_fields", shape.support_field_indexes},
+                                     {"all_member_groups_complete", shape.all_member_groups_complete}});
+    }
+
+    auto& fields = root["fields"] = Json::array();
+    for (const auto& field : model.fields) {
+        Json terms = Json::array();
+        for (const auto& term : field.address_terms)
+            terms.push_back(Json{{"index", term.index_occurrence}, {"stride", term.stride_bytes}});
+        fields.push_back(Json{{"owner", field.owner_group}, {"offset", field.byte_offset},
+                              {"width", field.access_width_bytes}, {"bits", encode_bit_range(field.logical_bits)},
+                              {"array_stride", field.array_stride_bytes ? Json(*field.array_stride_bytes) : Json(nullptr)},
+                              {"address_terms", std::move(terms)},
+                              {"operation", field.operation_occurrence},
+                              {"content", field.content_occurrence ? Json(*field.content_occurrence) : Json(nullptr)},
+                              {"guard", field.guard}, {"strength", std::to_underlying(field.strength)},
+                              {"context", field.context_id}, {"write", field.is_write},
+                              {"user_hypothesis_id", field.user_hypothesis_id},
+                              {"projection_source_field", field.projection_source_field
+                                   ? Json(*field.projection_source_field) : Json(nullptr)},
+                              {"projection_call_occurrence", field.projection_call_occurrence
+                                   ? Json(*field.projection_call_occurrence) : Json(nullptr)},
+                              {"projection_actual_occurrence", field.projection_actual_occurrence
+                                   ? Json(*field.projection_actual_occurrence) : Json(nullptr)},
+                              {"projection_byte_displacement", field.projection_byte_displacement
+                                   ? Json(*field.projection_byte_displacement) : Json(nullptr)}});
+    }
+
+    auto& memory_state_facts = root["memory_state_facts"] = Json::array();
+    for (const auto& fact : model.memory_state_facts) {
+        Json alternatives = Json::array();
+        for (const auto& alternative : fact.alternatives)
+            alternatives.push_back(Json{{"source_operation", alternative.source_operation_occurrence},
+                                        {"value", alternative.value_occurrence},
+                                        {"constant", alternative.constant_value
+                                             ? Json(*alternative.constant_value) : Json(nullptr)},
+                                        {"guard", alternative.guard},
+                                        {"strength", std::to_underlying(alternative.strength)}});
+        memory_state_facts.push_back(Json{{"owner", fact.owner_group},
+                                          {"offset", fact.byte_offset},
+                                          {"width", fact.access_width_bytes},
+                                          {"access_operation", fact.access_operation_occurrence},
+                                          {"context", fact.context_id},
+                                          {"alternatives", std::move(alternatives)},
+                                          {"complete", fact.complete},
+                                          {"strength", std::to_underlying(fact.strength)}});
+    }
+
+    auto& relations = root["relations"] = Json::array();
+    for (const auto& relation : model.relations) {
+        relations.push_back(Json{{"kind", std::to_underlying(relation.kind)},
+                                 {"source", relation.source_occurrence},
+                                 {"destination", relation.destination_occurrence},
+                                 {"source_bits", encode_bit_range(relation.source_bits)},
+                                 {"destination_bits", encode_bit_range(relation.destination_bits)},
+                                 {"boundary", relation.boundary_occurrence
+                                                   ? Json(*relation.boundary_occurrence)
+                                                   : Json(nullptr)},
+                                 {"context", relation.context_id},
+                                 {"supports", relation.support_occurrences},
+                                 {"strength", std::to_underlying(relation.strength)},
+                                 {"guard", relation.guard},
+                                 {"transformation", std::to_underlying(relation.transformation)},
+                                 {"user_hypothesis_id", relation.user_hypothesis_id},
+                                 {"byte_displacement", relation.byte_displacement
+                                                              ? Json(*relation.byte_displacement)
+                                                              : Json(nullptr)}});
+    }
+
+    auto& machine_data_reads = root["machine_data_reads"] = Json::array();
+    for (const auto& read : model.machine_data_reads)
+        machine_data_reads.push_back(Json{
+            {"load_occurrence", read.load_occurrence},
+            {"space", read.address.space.name()},
+            {"address", read.address.offset},
+            {"width", read.width_bytes},
+            {"mapped_bytes", read.mapped_byte_count},
+            {"read_only", read.read_only},
+            {"executable", read.executable},
+            {"relocation_kind", read.relocation_kind
+                                     ? Json(std::to_underlying(*read.relocation_kind))
+                                     : Json(nullptr)},
+            {"resolution", std::to_underlying(read.resolution)}});
+
+    auto& indirect_targets = root["indirect_call_targets"] = Json::array();
+    for (const auto& target : model.indirect_call_targets) {
+        Json entries = Json::array();
+        for (const auto& entry : target.candidate_entries)
+            entries.push_back(Json{{"space", entry.space.name()}, {"offset", entry.offset}});
+        Json value_flow_edges = Json::array();
+        for (const auto& edge : target.value_flow_edges)
+            value_flow_edges.push_back(Json{{"source", edge.source_occurrence},
+                                            {"destination", edge.destination_occurrence},
+                                            {"kind", std::to_underlying(edge.kind)},
+                                            {"strength", std::to_underlying(edge.strength)}});
+        indirect_targets.push_back(Json{{"call_occurrence", target.call_occurrence},
+                                        {"image_reads", target.image_read_indexes},
+                                        {"value_flow_edges", std::move(value_flow_edges)},
+                                        {"candidate_functions", target.candidate_function_indexes},
+                                        {"candidate_entries", std::move(entries)},
+                                        {"residual_unknown", target.residual_unknown},
+                                        {"expression_complete", target.expression_resolution_complete}});
+    }
+
+    auto& types = root["type_evidence"] = Json::array();
+    for (const auto& evidence : model.type_evidence)
+        types.push_back(Json{{"subject", evidence.subject_occurrence},
+                             {"kind", std::to_underlying(evidence.kind)},
+                             {"width", evidence.bit_width},
+                             {"provenance", evidence.provenance_occurrence},
+                             {"strength", std::to_underlying(evidence.strength)},
+                             {"context", evidence.context_id}});
+
+    auto& contexts = root["contexts"] = Json::array();
+    for (const auto& context : model.contexts) {
+        const auto encode_predicate = [](const SemanticGuardPredicate& predicate) {
+            return Json{{"left", predicate.left_occurrence},
+                        {"right", predicate.right_occurrence ? Json(*predicate.right_occurrence) : Json(nullptr)},
+                        {"branch", predicate.branch_condition_occurrence},
+                        {"comparison", predicate.comparison_operation_occurrence
+                                           ? Json(*predicate.comparison_operation_occurrence) : Json(nullptr)},
+                        {"alternative_group", predicate.alternative_group},
+                        {"edge", predicate.controlling_edge},
+                        {"operator", std::to_underlying(predicate.predicate)},
+                        {"strength", std::to_underlying(predicate.strength)},
+                        {"left_width_bits", predicate.left_width_bits},
+                        {"right_width_bits", predicate.right_width_bits},
+                        {"left_operand_mask", predicate.left_operand_mask
+                                                    ? Json(*predicate.left_operand_mask) : Json(nullptr)},
+                        {"right_operand_mask", predicate.right_operand_mask
+                                                     ? Json(*predicate.right_operand_mask) : Json(nullptr)}};
+        };
+        Json typed_predicates = Json::array();
+        for (const auto& predicate : context.typed_predicates)
+            typed_predicates.push_back(encode_predicate(predicate));
+        Json guard_alternatives = Json::array();
+        for (const auto& alternative : context.guard_alternatives) {
+            Json predicates = Json::array();
+            for (const auto& predicate : alternative.predicates)
+                predicates.push_back(encode_predicate(predicate));
+            guard_alternatives.push_back(Json{{"complete", alternative.complete},
+                                              {"predicates", std::move(predicates)}});
+        }
+        contexts.push_back(Json{{"id", context.id},
+                                {"subject", context.subject_occurrence
+                                                ? Json(*context.subject_occurrence)
+                                                : Json(nullptr)},
+                                {"predicate", context.predicate},
+                                {"strength", std::to_underlying(context.strength)},
+                                {"alternatives", context.alternative_contexts},
+                                {"function_index", context.function_index},
+                                {"typed_predicates", std::move(typed_predicates)},
+                                {"guard_alternatives", std::move(guard_alternatives)}});
+    }
+
+    auto& frontiers = root["frontiers"] = Json::array();
+    for (const auto& frontier : model.frontiers)
+        frontiers.push_back(Json{{"reason", frontier.reason},
+                                 {"occurrence", frontier.occurrence ? Json(*frontier.occurrence) : Json(nullptr)},
+                                 {"object", frontier.object_group ? Json(*frontier.object_group) : Json(nullptr)},
+                                 {"explanation", frontier.explanation},
+                                 {"context", frontier.context_id},
+                                 {"bits", encode_bit_range(frontier.bit_range)}});
+
+    const auto& stats = model.statistics;
+    root["statistics"] = Json{{"functions", stats.functions_scanned},
+                              {"operations", stats.operations_scanned},
+                              {"values", stats.values_scanned},
+                              {"memory_accesses", stats.memory_accesses_scanned},
+                              {"value_flow_transitions", stats.value_flow_transitions},
+                              {"value_flow_queries", stats.value_flow_queries},
+                              {"call_input_queries", stats.call_input_queries},
+                              {"call_output_queries", stats.call_output_queries},
+                              {"pointer_propagation_depth", stats.pointer_propagation_depth}};
+    return root;
+}
+
+/// Reads an optional unsigned handle while rejecting negative, fractional, and out-of-range JSON numbers.
+/// @param value JSON value expected to represent a dense model index.
+/// @param field Stable field name included in the returned validation diagnostic.
+/// @return Checked 32-bit handle or a typed invalid-argument error.
+[[nodiscard]] Result<std::optional<std::uint32_t>> optional_handle(const Json& value, std::string_view field) {
+    if (value.is_null())
+        return std::optional<std::uint32_t>{};
+    if (!value.is_number_unsigned() && !value.is_number_integer())
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Semantic snapshot contains a non-integer " + std::string{field} +
+                                               " (received " + value.dump() + ")"));
+    const auto raw = value.get<std::int64_t>();
+    if (raw < 0 || static_cast<std::uint64_t>(raw) > std::numeric_limits<std::uint32_t>::max())
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Semantic snapshot contains an out-of-range " + std::string{field}));
+    return std::optional<std::uint32_t>{static_cast<std::uint32_t>(raw)};
+}
+
+/// Reads an optional unsigned 64-bit bit mask without accepting negative or non-integer JSON values.
+/// @param value JSON scalar expected to represent a nullable constant mask.
+/// @param field Stable field name included in a validation error.
+/// @return Checked mask value or an empty optional when the serialized property is null.
+[[nodiscard]] Result<std::optional<std::uint64_t>> optional_unsigned_mask(const Json& value,
+                                                                          std::string_view field) {
+    if (value.is_null())
+        return std::optional<std::uint64_t>{};
+    if (!value.is_number_unsigned() && !value.is_number_integer())
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Semantic snapshot contains a non-integer " + std::string{field}));
+    if (value.is_number_integer() && !value.is_number_unsigned() && value.get<std::int64_t>() < 0)
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Semantic snapshot contains a negative " + std::string{field}));
+    return std::optional<std::uint64_t>{value.get<std::uint64_t>()};
+}
+
+/// Reads an optional signed byte stride without truncating negative or wide affine-address coefficients.
+/// @param value JSON value expected to represent a nullable signed stride.
+/// @param field Stable field name included in the returned validation diagnostic.
+/// @return Checked signed displacement, an empty optional, or a typed invalid-argument error.
+[[nodiscard]] Result<std::optional<std::int64_t>> optional_signed_integer(const Json& value,
+                                                                          std::string_view field) {
+    if (value.is_null())
+        return std::optional<std::int64_t>{};
+    if (!value.is_number_integer() && !value.is_number_unsigned())
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Semantic snapshot contains a non-integer " + std::string{field} +
+                                               " (received " + value.dump() + ")"));
+    if (value.is_number_unsigned()) {
+        const auto raw = value.get<std::uint64_t>();
+        if (raw > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Semantic snapshot contains an out-of-range " + std::string{field}));
+        return std::optional<std::int64_t>{static_cast<std::int64_t>(raw)};
+    }
+    return std::optional<std::int64_t>{value.get<std::int64_t>()};
+}
+
+/// Validates all dense handles after decoding so a corrupt model cannot redirect a query to an unrelated row.
+/// @param model Parsed model whose cross-table references must be checked.
+/// @return Success when every generation-local handle resolves inside this model.
+[[nodiscard]] Result<void> validate_model_handles(const ProgramSemanticModel& model) {
+    for (const auto& occurrence : model.occurrences) {
+        if (occurrence.function_index >= model.functions.size())
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Semantic occurrence references a missing function"));
+        if (occurrence.exact_value_group != std::numeric_limits<std::uint32_t>::max() &&
+            occurrence.exact_value_group >= model.exact_value_groups.size())
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Semantic occurrence references a missing exact-value group"));
+        if (occurrence.semantic_domain != std::numeric_limits<std::uint32_t>::max() &&
+            occurrence.semantic_domain >= model.semantic_domains.size())
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Semantic occurrence references a missing semantic domain"));
+    }
+    for (std::size_t index = 0; index < model.node_index.size(); ++index) {
+        const auto& entry = model.node_index[index];
+        if (entry.function_index >= model.functions.size() || entry.occurrence_index >= model.occurrences.size())
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Semantic node index contains an out-of-range handle"));
+        if (index > 0U) {
+            const auto& previous = model.node_index[index - 1U];
+            if (std::tie(previous.function_index, previous.kind, previous.local_id) >=
+                std::tie(entry.function_index, entry.kind, entry.local_id))
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Semantic node index is not strictly sorted"));
+        }
+    }
+    for (std::size_t index = 0; index < model.exact_value_groups.size(); ++index) {
+        const auto& group = model.exact_value_groups[index];
+        if (group.id != index)
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Exact-value group IDs are not dense"));
+        for (const auto member : group.members) {
+            if (member >= model.occurrences.size() ||
+                model.occurrences[member].exact_value_group != group.id)
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Exact-value group contains an invalid member"));
+        }
+    }
+    for (std::size_t index = 0; index < model.semantic_domains.size(); ++index) {
+        const auto& domain = model.semantic_domains[index];
+        if (domain.id != index)
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Semantic-domain IDs are not dense"));
+        for (const auto member : domain.members) {
+            if (member >= model.occurrences.size() || model.occurrences[member].semantic_domain != domain.id)
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Semantic domain contains an invalid member"));
+        }
+    }
+    for (std::size_t index = 0; index < model.object_groups.size(); ++index) {
+        const auto& object = model.object_groups[index];
+        if (object.id != index)
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Object-group IDs are not dense"));
+        for (const auto root : object.root_occurrences) {
+            if (root >= model.occurrences.size())
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Object group contains an invalid root"));
+        }
+        for (const auto field : object.field_indexes) {
+            if (field >= model.fields.size() || model.fields[field].owner_group != object.id)
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Object group contains an invalid field reference"));
+        }
+        for (const auto state_fact : object.memory_state_fact_indexes) {
+            if (state_fact >= model.memory_state_facts.size() ||
+                model.memory_state_facts[state_fact].owner_group != object.id)
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Object group contains an invalid memory-state fact reference"));
+        }
+        for (const auto related : object.related_object_groups) {
+            if (related >= model.object_groups.size())
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Object group contains an invalid related group"));
+        }
+        if (object.observed_layout_shape && *object.observed_layout_shape >= model.observed_layout_shapes.size())
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Object group references a missing observed-layout shape"));
+        if (object.origin) {
+            const auto& origin = *object.origin;
+            const bool addressed = origin.kind == SemanticObjectOriginKind::absolute_storage ||
+                                   origin.kind == SemanticObjectOriginKind::thread_local_storage;
+            const bool valid_coordinates =
+                (addressed && origin.address && !origin.address->space.name().empty() && !origin.function_scope) ||
+                (origin.kind == SemanticObjectOriginKind::stack_frame && !origin.address &&
+                 origin.function_scope && *origin.function_scope < model.functions.size()) ||
+                (origin.kind == SemanticObjectOriginKind::unknown && !origin.address && !origin.function_scope);
+            if (!valid_coordinates ||
+                std::to_underlying(origin.kind) > std::to_underlying(SemanticObjectOriginKind::stack_frame) ||
+                std::to_underlying(origin.strength) > std::to_underlying(SemanticEvidenceStrength::unknown))
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Object group contains an invalid storage origin"));
+        }
+    }
+    /// Orders shape fields with the same coordinate tuple used by the producer's canonical slot map.
+    /// @param field Descriptor to reduce to its stable byte/bit/stride slot identity.
+    /// @return Owning tuple suitable for strict canonical-order validation.
+    const auto observed_slot_key = [](const SemanticObservedLayoutField& field) {
+        return std::tuple{field.byte_offset, field.access_width_bytes, field.logical_bits.has_value(),
+                          field.logical_bits ? field.logical_bits->begin_bit : 0U,
+                          field.logical_bits ? field.logical_bits->end_bit : 0U, field.index_strides};
+    };
+    for (std::size_t index = 0U; index < model.observed_layout_shapes.size(); ++index) {
+        const auto& shape = model.observed_layout_shapes[index];
+        if (shape.id != index || shape.fields.empty() || shape.object_groups.empty() ||
+            !std::ranges::is_sorted(shape.object_groups) ||
+            std::ranges::adjacent_find(shape.object_groups) != shape.object_groups.end() ||
+            !std::ranges::is_sorted(shape.support_field_indexes) ||
+            std::ranges::adjacent_find(shape.support_field_indexes) != shape.support_field_indexes.end())
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Observed-layout shape identity or membership is not canonical"));
+        for (const auto object_group : shape.object_groups) {
+            if (object_group >= model.object_groups.size() ||
+                model.object_groups[object_group].observed_layout_shape != shape.id)
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Observed-layout shape has an invalid object-group member"));
+        }
+        using ObservedSlotKey = std::tuple<std::int64_t, std::uint32_t, bool, std::uint32_t, std::uint32_t,
+                                           std::vector<std::int64_t>>;
+        std::map<ObservedSlotKey, SemanticObservedLayoutField> expected_slots;
+        std::vector<std::uint32_t> expected_support_fields;
+        bool expected_complete = true;
+        // Rebuild the compact signature from source field rows so a snapshot cannot invent unsupported slots.
+        for (const auto object_group : shape.object_groups) {
+            const auto& object = model.object_groups[object_group];
+            expected_complete = expected_complete && !object.incomplete;
+            for (const auto field_index : object.field_indexes) {
+                if (field_index >= model.fields.size())
+                    return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                       "Observed-layout member references a missing field row"));
+                const auto& source = model.fields[field_index];
+                std::vector<std::int64_t> strides;
+                strides.reserve(source.address_terms.size());
+                for (const auto& term : source.address_terms)
+                    strides.push_back(term.stride_bytes);
+                std::ranges::sort(strides);
+                const bool has_bits = source.logical_bits.has_value();
+                const auto begin_bit = has_bits ? source.logical_bits->begin_bit : 0U;
+                const auto end_bit = has_bits ? source.logical_bits->end_bit : 0U;
+                const ObservedSlotKey key{source.byte_offset, source.access_width_bytes, has_bits,
+                                          begin_bit, end_bit, strides};
+                auto [slot, inserted] = expected_slots.try_emplace(key);
+                auto& descriptor = slot->second;
+                if (inserted) {
+                    descriptor.byte_offset = source.byte_offset;
+                    descriptor.access_width_bytes = source.access_width_bytes;
+                    descriptor.logical_bits = source.logical_bits;
+                    descriptor.index_strides = std::move(strides);
+                }
+                descriptor.read_observed = descriptor.read_observed || !source.is_write;
+                descriptor.write_observed = descriptor.write_observed || source.is_write;
+                if (source.content_occurrence) {
+                    for (const auto& evidence : model.type_evidence)
+                        if (evidence.subject_occurrence == *source.content_occurrence)
+                            descriptor.value_kinds.push_back(evidence.kind);
+                }
+                expected_support_fields.push_back(field_index);
+            }
+        }
+        std::ranges::sort(expected_support_fields);
+        expected_support_fields.erase(std::unique(expected_support_fields.begin(), expected_support_fields.end()),
+                                      expected_support_fields.end());
+        std::vector<SemanticObservedLayoutField> expected_descriptors;
+        expected_descriptors.reserve(expected_slots.size());
+        for (auto& [key, descriptor] : expected_slots) {
+            static_cast<void>(key);
+            std::ranges::sort(descriptor.value_kinds);
+            descriptor.value_kinds.erase(std::unique(descriptor.value_kinds.begin(), descriptor.value_kinds.end()),
+                                         descriptor.value_kinds.end());
+            expected_descriptors.push_back(std::move(descriptor));
+        }
+        if (expected_support_fields != shape.support_field_indexes || expected_descriptors != shape.fields ||
+            expected_complete != shape.all_member_groups_complete)
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Observed-layout shape does not match its field provenance rows"));
+        for (const auto field_index : shape.support_field_indexes) {
+            if (field_index >= model.fields.size() ||
+                !std::ranges::binary_search(shape.object_groups, model.fields[field_index].owner_group))
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Observed-layout shape has unsupported field provenance"));
+        }
+        for (std::size_t field_index = 0U; field_index < shape.fields.size(); ++field_index) {
+            const auto& field = shape.fields[field_index];
+            if (field.access_width_bytes == 0U ||
+                (field.logical_bits && field.logical_bits->begin_bit >= field.logical_bits->end_bit) ||
+                !std::ranges::is_sorted(field.index_strides) ||
+                !std::ranges::is_sorted(field.value_kinds) ||
+                std::ranges::adjacent_find(field.value_kinds) != field.value_kinds.end() ||
+                std::ranges::any_of(field.value_kinds, [](SemanticTypeKind kind) {
+                    return std::to_underlying(kind) > std::to_underlying(SemanticTypeKind::boolean_value);
+                }) ||
+                (!field.read_observed && !field.write_observed))
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Observed-layout shape contains an invalid field descriptor"));
+            if (field_index > 0U &&
+                !(observed_slot_key(shape.fields[field_index - 1U]) < observed_slot_key(field)))
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Observed-layout shape fields are duplicated or not canonically ordered"));
+        }
+    }
+    for (std::size_t index = 0U; index < model.fields.size(); ++index) {
+        const auto& field = model.fields[index];
+        if (field.owner_group >= model.object_groups.size() ||
+            field.operation_occurrence >= model.occurrences.size() ||
+            (field.content_occurrence && *field.content_occurrence >= model.occurrences.size()) ||
+            (field.logical_bits && field.logical_bits->begin_bit >= field.logical_bits->end_bit) ||
+            field.user_hypothesis_id.size() > 256U ||
+            (!field.user_hypothesis_id.empty() && field.strength != SemanticEvidenceStrength::hypothesis) ||
+            (field.context_id != std::numeric_limits<std::uint32_t>::max() &&
+             field.context_id >= model.contexts.size()))
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Semantic field contains an invalid relation handle or range"));
+        for (const auto& term : field.address_terms) {
+            if (term.index_occurrence >= model.occurrences.size())
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Semantic field contains an invalid address index"));
+        }
+        const bool has_projection_source = field.projection_source_field.has_value();
+        const bool has_projection_call = field.projection_call_occurrence.has_value();
+        const bool has_projection_actual = field.projection_actual_occurrence.has_value();
+        const bool has_projection_displacement = field.projection_byte_displacement.has_value();
+        if (has_projection_source || has_projection_call || has_projection_actual || has_projection_displacement) {
+            if (!has_projection_source || !has_projection_call || !has_projection_actual ||
+                !has_projection_displacement ||
+                *field.projection_source_field >= index ||
+                *field.projection_call_occurrence >= model.occurrences.size() ||
+                *field.projection_actual_occurrence >= model.occurrences.size() ||
+                model.occurrences[*field.projection_call_occurrence].kind != SemanticNodeKind::operation ||
+                *field.projection_byte_displacement == 0) {
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Projected field provenance is incomplete or invalid"));
+            }
+            const auto& source = model.fields[*field.projection_source_field];
+            const auto displacement = *field.projection_byte_displacement;
+            const bool overflows = (displacement > 0 && source.byte_offset >
+                                        std::numeric_limits<std::int64_t>::max() - displacement) ||
+                                   (displacement < 0 && source.byte_offset <
+                                        std::numeric_limits<std::int64_t>::min() - displacement);
+            const auto caller_function = model.occurrences[*field.projection_call_occurrence].function_index;
+            const auto& caller_roots = model.object_groups[field.owner_group].root_occurrences;
+            const auto& source_roots = model.object_groups[source.owner_group].root_occurrences;
+            const auto matching_binding = std::ranges::find_if(model.relations, [&](const auto& relation) {
+                return relation.kind == SemanticRelationKind::call_argument &&
+                       relation.boundary_occurrence == field.projection_call_occurrence &&
+                       relation.context_id == field.context_id &&
+                       relation.source_occurrence == *field.projection_actual_occurrence &&
+                       relation.source_occurrence < model.occurrences.size() &&
+                       relation.destination_occurrence < model.occurrences.size() &&
+                       std::ranges::any_of(caller_roots, [&](std::uint32_t root) {
+                           return model.occurrences[root].function_index == caller_function &&
+                                  model.occurrences[relation.source_occurrence].function_index == caller_function;
+                       }) &&
+                       std::ranges::any_of(source_roots, [&](std::uint32_t root) {
+                           return root == relation.destination_occurrence &&
+                                  model.occurrences[root].function_index ==
+                                      model.occurrences[source.operation_occurrence].function_index;
+                       });
+            });
+            if (source.projection_source_field || field.operation_occurrence != source.operation_occurrence ||
+                field.access_width_bytes != source.access_width_bytes || field.logical_bits != source.logical_bits ||
+                field.is_write != source.is_write || overflows ||
+                field.byte_offset != source.byte_offset + displacement || matching_binding == model.relations.end() ||
+                field.strength != static_cast<SemanticEvidenceStrength>(std::max(
+                    std::to_underlying(source.strength), std::to_underlying(matching_binding->strength))))
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Projected field does not match its source observation and call route"));
+        }
+    }
+    for (std::size_t index = 0U; index < model.memory_state_facts.size(); ++index) {
+        const auto& fact = model.memory_state_facts[index];
+        const bool valid_context = fact.context_id == std::numeric_limits<std::uint32_t>::max() ||
+                                   fact.context_id < model.contexts.size();
+        if (fact.owner_group >= model.object_groups.size() || fact.access_width_bytes == 0U ||
+            fact.access_operation_occurrence >= model.occurrences.size() || !valid_context ||
+            model.occurrences[fact.access_operation_occurrence].kind != SemanticNodeKind::operation ||
+            std::to_underlying(fact.strength) > std::to_underlying(SemanticEvidenceStrength::unknown) ||
+            fact.alternatives.empty() ||
+            !std::ranges::any_of(model.object_groups[fact.owner_group].field_indexes, [&](std::uint32_t field) {
+                return field < model.fields.size() &&
+                       model.fields[field].operation_occurrence == fact.access_operation_occurrence;
+            }))
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Semantic memory-state fact has an invalid owner, access, or width"));
+
+        std::optional<std::uint64_t> common_constant;
+        bool all_alternatives_constant = true;
+        for (const auto& alternative : fact.alternatives) {
+            if (alternative.source_operation_occurrence >= model.occurrences.size() ||
+                alternative.value_occurrence >= model.occurrences.size() || alternative.guard.empty() ||
+                std::to_underlying(alternative.strength) >
+                    std::to_underlying(SemanticEvidenceStrength::unknown) ||
+                model.occurrences[alternative.source_operation_occurrence].kind != SemanticNodeKind::operation ||
+                model.occurrences[alternative.value_occurrence].kind != SemanticNodeKind::value ||
+                model.occurrences[alternative.source_operation_occurrence].function_index !=
+                    model.occurrences[fact.access_operation_occurrence].function_index ||
+                model.occurrences[alternative.value_occurrence].function_index !=
+                    model.occurrences[fact.access_operation_occurrence].function_index)
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Semantic memory-state alternative has invalid provenance"));
+            if (!alternative.constant_value) {
+                all_alternatives_constant = false;
+                continue;
+            }
+            if (fact.access_width_bytes < sizeof(std::uint64_t) &&
+                *alternative.constant_value >=
+                    (std::uint64_t{1U} << (fact.access_width_bytes * 8U)))
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Semantic memory-state constant exceeds its byte width"));
+            if (common_constant && *common_constant != *alternative.constant_value)
+                all_alternatives_constant = false;
+            else
+                common_constant = alternative.constant_value;
+        }
+        if (fact.complete &&
+            (!all_alternatives_constant || !common_constant || fact.strength != SemanticEvidenceStrength::must))
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Complete current-state fact does not prove one shared constant"));
+        const auto& group_indexes = model.object_groups[fact.owner_group].memory_state_fact_indexes;
+        if (std::ranges::count(group_indexes, static_cast<std::uint32_t>(index)) != 1)
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Semantic memory-state fact is not indexed exactly once by its owner"));
+    }
+    for (const auto& relation : model.relations) {
+        if (relation.source_occurrence >= model.occurrences.size() ||
+            relation.destination_occurrence >= model.occurrences.size() ||
+            (relation.boundary_occurrence && *relation.boundary_occurrence >= model.occurrences.size()) ||
+            (relation.context_id != std::numeric_limits<std::uint32_t>::max() &&
+             relation.context_id >= model.contexts.size()) ||
+            (relation.source_bits && relation.source_bits->begin_bit >= relation.source_bits->end_bit) ||
+            (relation.destination_bits &&
+             relation.destination_bits->begin_bit >= relation.destination_bits->end_bit) ||
+            relation.user_hypothesis_id.size() > 256U ||
+            (!relation.user_hypothesis_id.empty() &&
+             relation.strength != SemanticEvidenceStrength::hypothesis) ||
+            std::to_underlying(relation.kind) > std::to_underlying(SemanticRelationKind::semantic_quantity) ||
+            std::to_underlying(relation.strength) > std::to_underlying(SemanticEvidenceStrength::unknown) ||
+            (relation.byte_displacement &&
+             ((relation.kind != SemanticRelationKind::address_expression &&
+               relation.kind != SemanticRelationKind::subobject) ||
+              relation.transformation != SemanticTransformationKind::address_calculation)))
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Semantic relation has an invalid endpoint, context, range, or enum"));
+        for (const auto support : relation.support_occurrences) {
+            if (support >= model.occurrences.size())
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Semantic relation contains an invalid support occurrence"));
+        }
+    }
+    for (const auto& read : model.machine_data_reads) {
+        if (read.load_occurrence >= model.occurrences.size() ||
+            model.occurrences[read.load_occurrence].kind != SemanticNodeKind::operation ||
+            read.address.space.empty() || read.width_bytes == 0U || read.width_bytes > 8U ||
+            read.mapped_byte_count > read.width_bytes ||
+            (read.relocation_kind &&
+             std::to_underlying(*read.relocation_kind) >
+                 std::to_underlying(GlobalDfgRelocationKind::unknown)) ||
+            std::to_underlying(read.resolution) >
+                std::to_underlying(SemanticMachineDataReadResolution::relative_to_place_relocation))
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Machine-data evidence contains an invalid source, range, or enum"));
+        if (read.resolution == SemanticMachineDataReadResolution::read_only_bytes &&
+            (read.mapped_byte_count != read.width_bytes || !read.read_only || read.executable ||
+             read.relocation_kind))
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Raw image bytes lack complete read-only non-executable evidence"));
+        if (read.resolution == SemanticMachineDataReadResolution::absolute_relocation &&
+            (read.relocation_kind != GlobalDfgRelocationKind::absolute ||
+             read.mapped_byte_count != read.width_bytes || !read.read_only || read.executable))
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Absolute image evidence has no exact absolute relocation"));
+        if (read.resolution == SemanticMachineDataReadResolution::relative_to_place_relocation &&
+            (read.relocation_kind != GlobalDfgRelocationKind::relative_to_place ||
+             read.mapped_byte_count != read.width_bytes || !read.read_only || read.executable))
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Relative image evidence has no exact place-relative relocation"));
+    }
+    for (const auto& target : model.indirect_call_targets) {
+        if (target.call_occurrence >= model.occurrences.size() ||
+            model.occurrences[target.call_occurrence].kind != SemanticNodeKind::operation)
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Indirect-call fact has no valid call-operation occurrence"));
+        for (const auto read_index : target.image_read_indexes) {
+            if (read_index >= model.machine_data_reads.size() ||
+                model.occurrences[model.machine_data_reads[read_index].load_occurrence].function_index !=
+                    model.occurrences[target.call_occurrence].function_index)
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Indirect-call fact references an invalid or foreign image read"));
+        }
+        for (const auto& edge : target.value_flow_edges) {
+            if (edge.source_occurrence >= model.occurrences.size() ||
+                edge.destination_occurrence >= model.occurrences.size() ||
+                model.occurrences[edge.source_occurrence].kind != SemanticNodeKind::operation ||
+                model.occurrences[edge.destination_occurrence].kind != SemanticNodeKind::operation ||
+                model.occurrences[edge.source_occurrence].function_index !=
+                    model.occurrences[target.call_occurrence].function_index ||
+                model.occurrences[edge.destination_occurrence].function_index !=
+                    model.occurrences[target.call_occurrence].function_index ||
+                std::to_underlying(edge.kind) >
+                    std::to_underlying(SemanticIndirectCallFlowKind::target_to_call) ||
+                std::to_underlying(edge.strength) >
+                    std::to_underlying(SemanticEvidenceStrength::unknown))
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Indirect-call value-flow edge contains an invalid local occurrence"));
+        }
+        for (const auto function_index : target.candidate_function_indexes) {
+            if (function_index >= model.functions.size())
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Indirect-call fact references a missing candidate function"));
+            const auto& candidate = model.functions[function_index].function.entry;
+            if (std::ranges::none_of(target.candidate_entries, [&](const recode::core::Address& entry) {
+                    return entry == candidate;
+                }))
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Candidate function is absent from the target address alternatives"));
+        }
+    }
+    for (const auto& evidence : model.type_evidence) {
+        if (evidence.subject_occurrence >= model.occurrences.size() ||
+            evidence.provenance_occurrence >= model.occurrences.size() ||
+            (evidence.context_id != std::numeric_limits<std::uint32_t>::max() &&
+             evidence.context_id >= model.contexts.size()))
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Semantic type evidence contains an invalid handle"));
+    }
+    for (std::size_t index = 0; index < model.contexts.size(); ++index) {
+        if (model.contexts[index].id != index)
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Context IDs are not dense"));
+        const auto& context = model.contexts[index];
+        if (context.subject_occurrence && *context.subject_occurrence >= model.occurrences.size())
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Context references a missing subject"));
+        if (context.function_index != std::numeric_limits<std::uint32_t>::max() &&
+            context.function_index >= model.functions.size())
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Context references a missing function manifest"));
+        const auto valid_guard_atom = [&](const SemanticGuardPredicate& predicate) {
+            if (predicate.left_occurrence >= model.occurrences.size() ||
+                (predicate.right_occurrence && *predicate.right_occurrence >= model.occurrences.size()) ||
+                predicate.branch_condition_occurrence >= model.occurrences.size() ||
+                (predicate.comparison_operation_occurrence &&
+                 *predicate.comparison_operation_occurrence >= model.occurrences.size()) ||
+                std::to_underlying(predicate.predicate) >
+                    std::to_underlying(GlobalDfgPredicateOperator::zero) ||
+                std::to_underlying(predicate.strength) > std::to_underlying(SemanticEvidenceStrength::unknown))
+                return false;
+            if (context.function_index == std::numeric_limits<std::uint32_t>::max() ||
+                model.occurrences[predicate.left_occurrence].function_index != context.function_index ||
+                model.occurrences[predicate.branch_condition_occurrence].function_index != context.function_index ||
+                (predicate.right_occurrence &&
+                 model.occurrences[*predicate.right_occurrence].function_index != context.function_index) ||
+                (predicate.comparison_operation_occurrence &&
+                 model.occurrences[*predicate.comparison_operation_occurrence].function_index !=
+                     context.function_index))
+                return false;
+            return true;
+        };
+        for (const auto& predicate : context.typed_predicates) {
+            if (!valid_guard_atom(predicate))
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Context contains an invalid or mis-scoped typed guard atom"));
+        }
+        for (const auto& alternative : context.guard_alternatives) {
+            for (const auto& predicate : alternative.predicates) {
+                if (!valid_guard_atom(predicate))
+                    return std::unexpected(Error::make(
+                        DiagnosticCode::invalid_argument,
+                        "Context contains an invalid or mis-scoped predicate alternative"));
+            }
+        }
+        for (const auto alternative : context.alternative_contexts) {
+            if (alternative >= model.contexts.size())
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Context references a missing alternative"));
+        }
+    }
+    for (const auto& tag : model.tag_assignments) {
+        if (tag.tag.empty() || tag.semantic_domain >= model.semantic_domains.size() ||
+            (tag.context_id != std::numeric_limits<std::uint32_t>::max() &&
+             tag.context_id >= model.contexts.size()))
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Semantic tag assignment contains an invalid handle"));
+    }
+    for (const auto& frontier : model.frontiers) {
+        if ((frontier.occurrence && *frontier.occurrence >= model.occurrences.size()) ||
+            (frontier.object_group && *frontier.object_group >= model.object_groups.size()) ||
+            (frontier.context_id != std::numeric_limits<std::uint32_t>::max() &&
+             frontier.context_id >= model.contexts.size()) ||
+            (frontier.bit_range && frontier.bit_range->begin_bit >= frontier.bit_range->end_bit))
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Semantic frontier contains an invalid handle"));
+    }
+    return {};
+}
+
+/// Decodes the versioned JSON value and reconstructs every value-only table.
+/// @param root Parsed JSON object from the deterministic encoder.
+/// @return Model whose vectors retain their serialized order and dense identities.
+[[nodiscard]] Result<ProgramSemanticModel> decode_model_value(const Json& root) {
+        if (!root.is_object() || (root.value("schema", 0U) != 2U && root.value("schema", 0U) != 3U &&
+                                  root.value("schema", 0U) != 4U && root.value("schema", 0U) != 5U &&
+                                  root.value("schema", 0U) != 6U && root.value("schema", 0U) != 7U &&
+                                  root.value("schema", 0U) != 8U && root.value("schema", 0U) != 9U &&
+                                  root.value("schema", 0U) != 10U && root.value("schema", 0U) != 11U &&
+                                  root.value("schema", 0U) != 12U && root.value("schema", 0U) != 13U &&
+                                  root.value("schema", 0U) != 14U))
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Semantic snapshot schema is missing or unsupported"));
+    try {
+        const auto schema = root.value("schema", 0U);
+        ProgramSemanticModel model;
+        model.model_id = root.at("model_id").get<std::string>();
+        model.program_identity = root.at("program_identity").get<std::string>();
+        model.complete = root.at("complete").get<bool>();
+        model.target_snapshot_version = root.at("target_snapshot_version").get<std::uint64_t>();
+        if (root.contains("machine_data_snapshot_version"))
+            model.machine_data_snapshot_version = root.at("machine_data_snapshot_version").get<std::uint64_t>();
+        model.rule_set_version = root.at("rule_set_version").get<std::string>();
+        if (model.model_id.empty() || model.program_identity.empty() || model.rule_set_version.empty())
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Semantic snapshot identities must not be empty"));
+
+        for (const auto& row : root.at("functions")) {
+            const auto& key = row.at("key");
+            recode::core::FunctionKey function{
+                recode::core::EntityId{key.at("entity").get<std::string>()},
+                recode::core::Address{recode::core::AddressSpaceId{key.at("space").get<std::string>()},
+                                      key.at("entry").get<std::uint64_t>()}};
+            model.functions.push_back(SemanticFunctionManifest{
+                std::move(function), row.at("anchor").get<std::string>(), row.at("content").get<std::string>(),
+                row.at("operations").get<std::uint64_t>(), row.at("values").get<std::uint64_t>()});
+        }
+        for (const auto& row : root.at("occurrences")) {
+            const auto kind = row.at("kind").get<std::uint8_t>();
+            if (kind > std::to_underlying(SemanticNodeKind::global_memory))
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Semantic snapshot contains an unknown node kind"));
+            model.occurrences.push_back(SemanticOccurrence{
+                row.at("function").get<std::uint32_t>(), static_cast<SemanticNodeKind>(kind),
+                row.at("local_id").get<GlobalDfgId>(), row.at("exact_group").get<std::uint32_t>(),
+                row.at("semantic_domain").get<std::uint32_t>()});
+        }
+        for (const auto& row : root.at("node_index")) {
+            const auto kind = row.at("kind").get<std::uint8_t>();
+            if (kind > std::to_underlying(SemanticNodeKind::global_memory))
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Semantic node index contains an unknown node kind"));
+            model.node_index.push_back(SemanticNodeIndexEntry{
+                row.at("function").get<std::uint32_t>(), static_cast<SemanticNodeKind>(kind),
+                row.at("local_id").get<GlobalDfgId>(), row.at("occurrence").get<std::uint32_t>()});
+        }
+        for (const auto& row : root.at("exact_value_groups"))
+            model.exact_value_groups.push_back(
+                SemanticExactValueGroup{row.at("id").get<std::uint32_t>(),
+                                        row.at("members").get<std::vector<std::uint32_t>>()});
+        for (const auto& row : root.at("semantic_domains"))
+            model.semantic_domains.push_back(SemanticDomain{row.at("id").get<std::uint32_t>(),
+                                                            row.at("members").get<std::vector<std::uint32_t>>(),
+                                                            row.at("rules").get<std::vector<std::string>>()});
+        for (const auto& row : root.at("tag_assignments")) {
+            const auto strength = row.at("strength").get<std::uint8_t>();
+            if (strength > std::to_underlying(SemanticEvidenceStrength::unknown))
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Semantic tag has an unknown evidence strength"));
+            model.tag_assignments.push_back(SemanticTagAssignment{
+                row.at("tag").get<std::string>(), row.at("domain").get<std::uint32_t>(),
+                row.at("context").get<std::uint32_t>(), static_cast<SemanticEvidenceStrength>(strength)});
+        }
+        for (const auto& row : root.at("object_groups")) {
+            SemanticObjectGroup object{row.at("id").get<std::uint32_t>(),
+                                       row.at("roots").get<std::vector<std::uint32_t>>(),
+                                       row.at("fields").get<std::vector<std::uint32_t>>(),
+                                       row.at("related").get<std::vector<std::uint32_t>>(),
+                                       row.at("incomplete").get<bool>()};
+            if (schema >= 12U) {
+                const auto shape = optional_handle(row.at("observed_layout_shape"), "observed-layout shape");
+                if (!shape)
+                    return std::unexpected(shape.error());
+                object.observed_layout_shape = *shape;
+            }
+            if (schema >= 13U && !row.at("origin").is_null()) {
+                const auto& origin_row = row.at("origin");
+                const auto kind = origin_row.at("kind").get<std::uint8_t>();
+                const auto strength = origin_row.at("strength").get<std::uint8_t>();
+                if (kind > std::to_underlying(SemanticObjectOriginKind::stack_frame) ||
+                    strength > std::to_underlying(SemanticEvidenceStrength::unknown))
+                    return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                       "Semantic object origin has an unknown kind or strength"));
+                std::optional<recode::core::Address> address;
+                if (!origin_row.at("address").is_null()) {
+                    const auto& location = origin_row.at("address");
+                    address = recode::core::Address{
+                        recode::core::AddressSpaceId{location.at("space").get<std::string>()},
+                        location.at("offset").get<std::uint64_t>()};
+                }
+                std::optional<std::uint32_t> function_scope;
+                if (!origin_row.at("function_scope").is_null())
+                    function_scope = origin_row.at("function_scope").get<std::uint32_t>();
+                const auto origin_kind = static_cast<SemanticObjectOriginKind>(kind);
+                const bool addressed_origin = origin_kind == SemanticObjectOriginKind::absolute_storage ||
+                                               origin_kind == SemanticObjectOriginKind::thread_local_storage;
+                if ((addressed_origin && (!address || function_scope)) ||
+                    (origin_kind == SemanticObjectOriginKind::stack_frame &&
+                     (address || !function_scope || *function_scope >= model.functions.size())) ||
+                    (origin_kind == SemanticObjectOriginKind::unknown && (address || function_scope)))
+                    return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                       "Semantic object origin has incompatible scope and location fields"));
+                object.origin = SemanticObjectOrigin{origin_kind, std::move(address), function_scope,
+                                                    static_cast<SemanticEvidenceStrength>(strength)};
+            }
+            if (schema >= 14U)
+                object.memory_state_fact_indexes =
+                    row.at("memory_state_facts").get<std::vector<std::uint32_t>>();
+            model.object_groups.push_back(std::move(object));
+        }
+        for (const auto& row : root.at("fields")) {
+            std::optional<SemanticBitRange> bits;
+            if (!row.at("bits").is_null()) {
+                const auto begin = row.at("bits").at("begin").get<std::uint32_t>();
+                const auto end = row.at("bits").at("end").get<std::uint32_t>();
+                if (begin >= end)
+                    return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                       "Semantic field has an empty or reversed bit range"));
+                bits = SemanticBitRange{begin, end};
+            }
+            std::vector<SemanticAddressIndexTerm> terms;
+            for (const auto& term : row.at("address_terms"))
+                terms.push_back(SemanticAddressIndexTerm{term.at("index").get<std::uint32_t>(),
+                                                         term.at("stride").get<std::int64_t>()});
+            const auto strength = row.at("strength").get<std::uint8_t>();
+            if (strength > std::to_underlying(SemanticEvidenceStrength::unknown))
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Semantic field has an unknown evidence strength"));
+            const auto stride = optional_signed_integer(row.at("array_stride"), "array stride");
+            if (!stride)
+                return std::unexpected(stride.error());
+            const auto content = optional_handle(row.at("content"), "content occurrence");
+            if (!content)
+                return std::unexpected(content.error());
+            const auto projection_source = schema >= 11U
+                ? optional_handle(row.at("projection_source_field"), "projected source field")
+                : Result<std::optional<std::uint32_t>>{std::optional<std::uint32_t>{}};
+            const auto projection_call = schema >= 11U
+                ? optional_handle(row.at("projection_call_occurrence"), "field projection call")
+                : Result<std::optional<std::uint32_t>>{std::optional<std::uint32_t>{}};
+            const auto projection_actual = schema >= 11U
+                ? optional_handle(row.at("projection_actual_occurrence"), "field projection actual argument")
+                : Result<std::optional<std::uint32_t>>{std::optional<std::uint32_t>{}};
+            const auto projection_displacement = schema >= 11U
+                ? optional_signed_integer(row.at("projection_byte_displacement"), "field projection displacement")
+                : Result<std::optional<std::int64_t>>{std::optional<std::int64_t>{}};
+            if (!projection_source)
+                return std::unexpected(projection_source.error());
+            if (!projection_call)
+                return std::unexpected(projection_call.error());
+            if (!projection_actual)
+                return std::unexpected(projection_actual.error());
+            if (!projection_displacement)
+                return std::unexpected(projection_displacement.error());
+            model.fields.push_back(SemanticFieldObservation{
+                row.at("owner").get<std::uint32_t>(), row.at("offset").get<std::int64_t>(),
+                row.at("width").get<std::uint32_t>(), bits, *stride, std::move(terms),
+                row.at("operation").get<std::uint32_t>(), *content, row.at("guard").get<std::string>(),
+                static_cast<SemanticEvidenceStrength>(strength), row.at("context").get<std::uint32_t>(),
+                row.at("write").get<bool>(),
+                schema >= 7U ? row.value("user_hypothesis_id", std::string{}) : std::string{},
+                *projection_source, *projection_call, *projection_actual, *projection_displacement});
+        }
+        if (schema >= 14U) {
+            for (const auto& row : root.at("memory_state_facts")) {
+                SemanticMemoryStateFact fact;
+                fact.owner_group = row.at("owner").get<std::uint32_t>();
+                fact.byte_offset = row.at("offset").get<std::int64_t>();
+                fact.access_width_bytes = row.at("width").get<std::uint32_t>();
+                fact.access_operation_occurrence = row.at("access_operation").get<std::uint32_t>();
+                fact.context_id = row.at("context").get<std::uint32_t>();
+                fact.complete = row.at("complete").get<bool>();
+                const auto strength = row.at("strength").get<std::uint8_t>();
+                if (strength > std::to_underlying(SemanticEvidenceStrength::unknown))
+                    return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                       "Semantic memory-state fact has an unknown strength"));
+                fact.strength = static_cast<SemanticEvidenceStrength>(strength);
+                for (const auto& alternative_row : row.at("alternatives")) {
+                    const auto alternative_strength = alternative_row.at("strength").get<std::uint8_t>();
+                    if (alternative_strength > std::to_underlying(SemanticEvidenceStrength::unknown))
+                        return std::unexpected(Error::make(
+                            DiagnosticCode::invalid_argument,
+                            "Semantic memory-state alternative has an unknown strength"));
+                    std::optional<std::uint64_t> constant;
+                    if (!alternative_row.at("constant").is_null())
+                        constant = alternative_row.at("constant").get<std::uint64_t>();
+                    fact.alternatives.push_back(SemanticMemoryStateAlternative{
+                        alternative_row.at("source_operation").get<std::uint32_t>(),
+                        alternative_row.at("value").get<std::uint32_t>(), constant,
+                        alternative_row.at("guard").get<std::string>(),
+                        static_cast<SemanticEvidenceStrength>(alternative_strength)});
+                }
+                model.memory_state_facts.push_back(std::move(fact));
+            }
+        }
+        if (schema >= 12U) {
+            for (const auto& row : root.at("observed_layout_shapes")) {
+                SemanticObservedLayoutShape shape;
+                shape.id = row.at("id").get<std::uint32_t>();
+                shape.object_groups = row.at("object_groups").get<std::vector<std::uint32_t>>();
+                shape.support_field_indexes = row.at("support_fields").get<std::vector<std::uint32_t>>();
+                shape.all_member_groups_complete = row.at("all_member_groups_complete").get<bool>();
+                for (const auto& field_row : row.at("fields")) {
+                    const auto kind_values = field_row.at("value_kinds").get<std::vector<std::uint8_t>>();
+                    std::vector<SemanticTypeKind> kinds;
+                    kinds.reserve(kind_values.size());
+                    for (const auto kind : kind_values) {
+                        if (kind > std::to_underlying(SemanticTypeKind::boolean_value))
+                            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                               "Observed-layout field has an unknown type-use kind"));
+                        kinds.push_back(static_cast<SemanticTypeKind>(kind));
+                    }
+                    std::optional<SemanticBitRange> bits;
+                    if (!field_row.at("bits").is_null()) {
+                        const auto begin = field_row.at("bits").at("begin").get<std::uint32_t>();
+                        const auto end = field_row.at("bits").at("end").get<std::uint32_t>();
+                        if (begin >= end)
+                            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                               "Observed-layout field has an empty bit range"));
+                        bits = SemanticBitRange{begin, end};
+                    }
+                    shape.fields.push_back(SemanticObservedLayoutField{
+                        field_row.at("offset").get<std::int64_t>(),
+                        field_row.at("width").get<std::uint32_t>(), bits,
+                        field_row.at("strides").get<std::vector<std::int64_t>>(), std::move(kinds),
+                        field_row.at("read").get<bool>(), field_row.at("write").get<bool>()});
+                }
+                model.observed_layout_shapes.push_back(std::move(shape));
+            }
+        }
+        const auto decode_bit_range = [](const Json& value, std::string_view field)
+            -> Result<std::optional<SemanticBitRange>> {
+            if (value.is_null())
+                return std::optional<SemanticBitRange>{};
+            const auto begin = value.at("begin").get<std::uint32_t>();
+            const auto end = value.at("end").get<std::uint32_t>();
+            if (begin >= end)
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Semantic " + std::string{field} + " range is empty or reversed"));
+            return std::optional<SemanticBitRange>{SemanticBitRange{begin, end}};
+        };
+        for (const auto& row : root.at("relations")) {
+            const auto kind = row.at("kind").get<std::uint8_t>();
+            const auto strength = row.at("strength").get<std::uint8_t>();
+            const auto transformation = row.at("transformation").get<std::uint8_t>();
+            if (kind > std::to_underlying(SemanticRelationKind::semantic_quantity) ||
+                strength > std::to_underlying(SemanticEvidenceStrength::unknown) ||
+                transformation > std::to_underlying(SemanticTransformationKind::unresolved))
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Semantic relation contains an unknown enum value"));
+            const auto source_bits = decode_bit_range(row.at("source_bits"), "source bit");
+            const auto destination_bits = decode_bit_range(row.at("destination_bits"), "destination bit");
+            const auto boundary = optional_handle(row.at("boundary"), "relation boundary");
+            if (!source_bits)
+                return std::unexpected(source_bits.error());
+            if (!destination_bits)
+                return std::unexpected(destination_bits.error());
+            if (!boundary)
+                return std::unexpected(boundary.error());
+            std::optional<std::int64_t> byte_displacement;
+            if (schema >= 10U && !row.at("byte_displacement").is_null())
+                byte_displacement = row.at("byte_displacement").get<std::int64_t>();
+            model.relations.push_back(SemanticRelationFact{
+                static_cast<SemanticRelationKind>(kind), row.at("source").get<std::uint32_t>(),
+                row.at("destination").get<std::uint32_t>(), *source_bits, *destination_bits, *boundary,
+                row.at("context").get<std::uint32_t>(), row.at("supports").get<std::vector<std::uint32_t>>(),
+                static_cast<SemanticEvidenceStrength>(strength), row.at("guard").get<std::string>(),
+                static_cast<SemanticTransformationKind>(transformation),
+                schema >= 7U ? row.value("user_hypothesis_id", std::string{}) : std::string{},
+                byte_displacement});
+        }
+        if (schema >= 3U) {
+            for (const auto& row : root.at("machine_data_reads")) {
+                const auto resolution = row.at("resolution").get<std::uint8_t>();
+                if (resolution >
+                    std::to_underlying(SemanticMachineDataReadResolution::relative_to_place_relocation))
+                    return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                       "Machine-data read has an unknown resolution category"));
+                std::optional<GlobalDfgRelocationKind> relocation_kind;
+                if (!row.at("relocation_kind").is_null()) {
+                    const auto raw_kind = row.at("relocation_kind").get<std::uint8_t>();
+                    if (raw_kind > std::to_underlying(GlobalDfgRelocationKind::unknown))
+                        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                           "Machine-data read has an unknown relocation formula"));
+                    relocation_kind = static_cast<GlobalDfgRelocationKind>(raw_kind);
+                }
+                model.machine_data_reads.push_back(SemanticMachineDataReadFact{
+                    row.at("load_occurrence").get<std::uint32_t>(),
+                    recode::core::Address{
+                        recode::core::AddressSpaceId{row.at("space").get<std::string>()},
+                        row.at("address").get<std::uint64_t>()},
+                    row.at("width").get<std::uint32_t>(),
+                    row.at("mapped_bytes").get<std::uint32_t>(),
+                    row.at("read_only").get<bool>(),
+                    row.at("executable").get<bool>(),
+                    relocation_kind,
+                    static_cast<SemanticMachineDataReadResolution>(resolution)});
+            }
+            for (const auto& row : root.at("indirect_call_targets")) {
+                SemanticIndirectCallTargetFact target;
+                target.call_occurrence = row.at("call_occurrence").get<std::uint32_t>();
+                target.image_read_indexes = row.at("image_reads").get<std::vector<std::uint32_t>>();
+                if (row.contains("value_flow_edges")) {
+                    for (const auto& edge_row : row.at("value_flow_edges")) {
+                        const auto kind = edge_row.at("kind").get<std::uint8_t>();
+                        const auto strength = edge_row.at("strength").get<std::uint8_t>();
+                        if (kind > std::to_underlying(SemanticIndirectCallFlowKind::target_to_call) ||
+                            strength > std::to_underlying(SemanticEvidenceStrength::unknown))
+                            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                               "Indirect-call value-flow edge has an unknown category"));
+                        target.value_flow_edges.push_back(SemanticIndirectCallFlowEdge{
+                            edge_row.at("source").get<std::uint32_t>(),
+                            edge_row.at("destination").get<std::uint32_t>(),
+                            static_cast<SemanticIndirectCallFlowKind>(kind),
+                            static_cast<SemanticEvidenceStrength>(strength)});
+                    }
+                }
+                target.candidate_function_indexes =
+                    row.at("candidate_functions").get<std::vector<std::uint32_t>>();
+                for (const auto& entry : row.at("candidate_entries"))
+                    target.candidate_entries.emplace_back(
+                        recode::core::AddressSpaceId{entry.at("space").get<std::string>()},
+                        entry.at("offset").get<std::uint64_t>());
+                target.residual_unknown = row.at("residual_unknown").get<bool>();
+                target.expression_resolution_complete = row.at("expression_complete").get<bool>();
+                model.indirect_call_targets.push_back(std::move(target));
+            }
+        }
+        for (const auto& row : root.at("type_evidence")) {
+            const auto kind = row.at("kind").get<std::uint8_t>();
+            const auto strength = row.at("strength").get<std::uint8_t>();
+            if (kind > std::to_underlying(SemanticTypeKind::boolean_value) ||
+                strength > std::to_underlying(SemanticEvidenceStrength::unknown))
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Semantic type evidence contains an unknown enum value"));
+            model.type_evidence.push_back(SemanticTypeEvidence{
+                row.at("subject").get<std::uint32_t>(), static_cast<SemanticTypeKind>(kind),
+                row.at("width").get<std::uint32_t>(), row.at("provenance").get<std::uint32_t>(),
+                static_cast<SemanticEvidenceStrength>(strength), row.at("context").get<std::uint32_t>()});
+        }
+        for (const auto& row : root.at("contexts")) {
+            const auto strength = row.at("strength").get<std::uint8_t>();
+            if (strength > std::to_underlying(SemanticEvidenceStrength::unknown))
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Semantic context contains an unknown evidence strength"));
+            const auto subject = optional_handle(row.at("subject"), "context subject");
+            if (!subject)
+                return std::unexpected(subject.error());
+            SemanticContextFact context;
+            context.id = row.at("id").get<std::uint32_t>();
+            context.subject_occurrence = *subject;
+            context.predicate = row.at("predicate").get<std::string>();
+            context.strength = static_cast<SemanticEvidenceStrength>(strength);
+            context.alternative_contexts = row.at("alternatives").get<std::vector<std::uint32_t>>();
+            if (row.contains("function_index"))
+                context.function_index = row.at("function_index").get<std::uint32_t>();
+            if (row.contains("typed_predicates")) {
+                for (const auto& atom : row.at("typed_predicates")) {
+                    const auto predicate = atom.at("operator").get<std::uint8_t>();
+                    const auto predicate_strength = atom.at("strength").get<std::uint8_t>();
+                    if (predicate > std::to_underlying(GlobalDfgPredicateOperator::zero) ||
+                        predicate_strength > std::to_underlying(SemanticEvidenceStrength::unknown))
+                        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                           "Semantic snapshot contains an unknown guard atom enum"));
+                    const auto right = optional_handle(atom.at("right"), "guard right operand");
+                    const auto comparison = optional_handle(atom.at("comparison"), "guard comparison operation");
+                    const auto left_mask = schema >= 9U
+                                               ? optional_unsigned_mask(atom.value("left_operand_mask", Json(nullptr)),
+                                                                        "guard left operand mask")
+                                               : Result<std::optional<std::uint64_t>>{std::optional<std::uint64_t>{}};
+                    const auto right_mask = schema >= 9U
+                                                ? optional_unsigned_mask(atom.value("right_operand_mask", Json(nullptr)),
+                                                                         "guard right operand mask")
+                                                : Result<std::optional<std::uint64_t>>{std::optional<std::uint64_t>{}};
+                    if (!right)
+                        return std::unexpected(right.error());
+                    if (!comparison)
+                        return std::unexpected(comparison.error());
+                    if (!left_mask)
+                        return std::unexpected(left_mask.error());
+                    if (!right_mask)
+                        return std::unexpected(right_mask.error());
+                    context.typed_predicates.push_back(SemanticGuardPredicate{
+                        atom.at("left").get<std::uint32_t>(), *right,
+                        atom.at("branch").get<std::uint32_t>(), *comparison,
+                        atom.at("alternative_group").get<GlobalDfgId>(),
+                        atom.at("edge").get<GlobalDfgId>(),
+                        static_cast<GlobalDfgPredicateOperator>(predicate),
+                        static_cast<SemanticEvidenceStrength>(predicate_strength),
+                        atom.value("left_width_bits", 0U), atom.value("right_width_bits", 0U),
+                        *left_mask, *right_mask});
+                }
+            }
+            if (schema >= 8U && row.contains("guard_alternatives")) {
+                for (const auto& route : row.at("guard_alternatives")) {
+                    SemanticGuardAlternative alternative;
+                    alternative.complete = route.at("complete").get<bool>();
+                    for (const auto& atom : route.at("predicates")) {
+                        const auto predicate = atom.at("operator").get<std::uint8_t>();
+                        const auto predicate_strength = atom.at("strength").get<std::uint8_t>();
+                        if (predicate > std::to_underlying(GlobalDfgPredicateOperator::zero) ||
+                            predicate_strength > std::to_underlying(SemanticEvidenceStrength::unknown))
+                            return std::unexpected(Error::make(
+                                DiagnosticCode::invalid_argument,
+                                "Semantic snapshot contains an unknown path predicate enum"));
+                        const auto right = optional_handle(atom.at("right"), "path predicate right operand");
+                        const auto comparison = optional_handle(atom.at("comparison"),
+                                                                "path predicate comparison operation");
+                        const auto left_mask = schema >= 9U
+                                                   ? optional_unsigned_mask(
+                                                         atom.value("left_operand_mask", Json(nullptr)),
+                                                         "path predicate left operand mask")
+                                                   : Result<std::optional<std::uint64_t>>{
+                                                         std::optional<std::uint64_t>{}};
+                        const auto right_mask = schema >= 9U
+                                                    ? optional_unsigned_mask(
+                                                          atom.value("right_operand_mask", Json(nullptr)),
+                                                          "path predicate right operand mask")
+                                                    : Result<std::optional<std::uint64_t>>{
+                                                          std::optional<std::uint64_t>{}};
+                        if (!right)
+                            return std::unexpected(right.error());
+                        if (!comparison)
+                            return std::unexpected(comparison.error());
+                        if (!left_mask)
+                            return std::unexpected(left_mask.error());
+                        if (!right_mask)
+                            return std::unexpected(right_mask.error());
+                        alternative.predicates.push_back(SemanticGuardPredicate{
+                            atom.at("left").get<std::uint32_t>(), *right,
+                            atom.at("branch").get<std::uint32_t>(), *comparison,
+                            atom.at("alternative_group").get<GlobalDfgId>(),
+                            atom.at("edge").get<GlobalDfgId>(),
+                            static_cast<GlobalDfgPredicateOperator>(predicate),
+                            static_cast<SemanticEvidenceStrength>(predicate_strength),
+                            atom.value("left_width_bits", 0U), atom.value("right_width_bits", 0U),
+                            *left_mask, *right_mask});
+                    }
+                    context.guard_alternatives.push_back(std::move(alternative));
+                }
+            }
+            model.contexts.push_back(std::move(context));
+        }
+        for (const auto& row : root.at("frontiers")) {
+            const auto occurrence = optional_handle(row.at("occurrence"), "frontier occurrence");
+            const auto object = optional_handle(row.at("object"), "frontier object");
+            if (!occurrence)
+                return std::unexpected(occurrence.error());
+            if (!object)
+                return std::unexpected(object.error());
+            auto context_id = std::numeric_limits<std::uint32_t>::max();
+            std::optional<SemanticBitRange> bit_range;
+            if (schema >= 6U) {
+                context_id = row.at("context").get<std::uint32_t>();
+                if (!row.at("bits").is_null()) {
+                    const auto begin = row.at("bits").at("begin").get<std::uint32_t>();
+                    const auto end = row.at("bits").at("end").get<std::uint32_t>();
+                    if (begin >= end)
+                        return std::unexpected(Error::make(
+                            DiagnosticCode::invalid_argument,
+                            "Semantic frontier has an empty or reversed bit range"));
+                    bit_range = SemanticBitRange{begin, end};
+                }
+            }
+            model.frontiers.push_back(SemanticFrontier{row.at("reason").get<std::string>(), *occurrence, *object,
+                                                       row.at("explanation").get<std::string>(), context_id,
+                                                       bit_range});
+        }
+        const auto& stats = root.at("statistics");
+        // Schema v5 renames a misleading legacy metric to describe the actual pointer-transfer depth.
+        const auto pointer_depth = schema >= 5U
+                                       ? stats.at("pointer_propagation_depth").get<std::uint64_t>()
+                                       : stats.at("fixed_point_rounds").get<std::uint64_t>();
+        model.statistics = SemanticModelStatistics{
+            stats.at("functions").get<std::uint64_t>(), stats.at("operations").get<std::uint64_t>(),
+            stats.at("values").get<std::uint64_t>(), stats.at("memory_accesses").get<std::uint64_t>(),
+            stats.at("value_flow_transitions").get<std::uint64_t>(),
+            stats.at("value_flow_queries").get<std::uint64_t>(),
+            stats.at("call_input_queries").get<std::uint64_t>(),
+            stats.at("call_output_queries").get<std::uint64_t>(), pointer_depth};
+        auto valid = validate_model_handles(model);
+        if (!valid)
+            return std::unexpected(valid.error());
+        return model;
+    } catch (const std::exception&) {
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Semantic snapshot is malformed or contains a value of the wrong type"));
+    }
+}
+
+} // namespace snapshot_detail
+
+/// Serializes and validates a whole-program semantic model without including binary or graph payloads.
+/// @param model Model whose dense tables and source provenance are being persisted.
+/// @return Deterministic schema-versioned JSON string, or a typed error for invalid handles or size limits.
+[[nodiscard]] Result<std::string> encode_semantic_snapshot(const ProgramSemanticModel& model) {
+    if (model.program_identity.empty() || model.model_id.empty())
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Semantic snapshot requires stable model and program identities"));
+    auto valid = snapshot_detail::validate_model_handles(model);
+    if (!valid)
+        return std::unexpected(valid.error());
+    try {
+        auto encoded = snapshot_detail::encode_model_value(model).dump(-1, ' ', false,
+                                                                       nlohmann::json::error_handler_t::strict);
+        constexpr std::size_t maximum_snapshot_bytes = 256U * 1024U * 1024U;
+        if (encoded.size() > maximum_snapshot_bytes)
+            return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
+                                               "Semantic snapshot exceeds the configured serialization limit"));
+        return encoded;
+    } catch (const std::exception&) {
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Semantic model cannot be serialized as strict UTF-8 JSON"));
+    }
+}
+
+/// Deserializes one supported semantic-model schema and validates every dense query handle.
+/// @param encoded_snapshot Versioned JSON bytes emitted by encode_semantic_snapshot.
+/// @return Immutable-by-convention model value with all table references checked.
+/// @errors Returns invalid_argument for malformed, unsupported, or internally inconsistent snapshot content.
+[[nodiscard]] Result<std::shared_ptr<const ProgramSemanticModel>> decode_semantic_snapshot(
+    std::string_view encoded_snapshot) {
+    constexpr std::size_t maximum_snapshot_bytes = 256U * 1024U * 1024U;
+    if (encoded_snapshot.empty() || encoded_snapshot.size() > maximum_snapshot_bytes)
+        return std::unexpected(Error::make(DiagnosticCode::resource_unavailable,
+                                           "Semantic snapshot is empty or exceeds the decoding size limit"));
+    try {
+        const auto root = nlohmann::json::parse(encoded_snapshot.begin(), encoded_snapshot.end(), nullptr, true, false);
+        auto model = snapshot_detail::decode_model_value(root);
+        if (!model)
+            return std::unexpected(model.error());
+        return std::make_shared<const ProgramSemanticModel>(std::move(*model));
+    } catch (const std::exception&) {
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Semantic snapshot JSON is malformed or exceeds safe parsing limits"));
+    }
+}
+
+} // namespace recode::services::class_recovery::detail

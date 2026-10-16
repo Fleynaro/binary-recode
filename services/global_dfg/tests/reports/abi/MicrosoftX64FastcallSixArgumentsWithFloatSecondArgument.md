@@ -59,7 +59,7 @@ The service applies an explicit profile when one is configured. Register rows sh
 
 ### Interprocedural call input resolution
 
-These rows show demand-driven `resolve_call_input` results. A raw `LOAD` reads memory contents, so its stack/global bytes do not appear as local entry-storage rows in the input table; the local graph keeps the `LOAD` and its address dependencies, while this query shows the caller-side memory source when it can be proven. Potential stack and global locations are not eagerly materialized as persistent entry nodes.
+These rows show demand-driven `resolve_call_input` results for ABI-selected register arguments and stack slots consumed by real callee `LOAD` operations. Stack/global bytes remain memory reads in the local graph rather than fabricated entry registers; the query shows the caller-side source and the exact callee `LOAD` when that route is available. Potential locations are not eagerly materialized as persistent entry nodes.
 
 | Call site | Callee function | Requested callee location | Callee LOAD | Resolved value / guard | Caller STORE evidence | Result |
 |---|---|---|---|---|---|---|
@@ -663,20 +663,22 @@ Each diagram starts at a selected register, unique-space, or constant-space valu
 
 #### Backward traversal
 
-Completeness: **partial**; reason: `unmodeled_dependency_relation`; traversed states: **2**; nodes: **1**; edges: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `unmodeled_dependency_relation`; traversed states: **2**; nodes: **1**; edges: **0**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
 F1_V26(("fastcall_B / V26 local entry<br/>RSP<br/>[TRAVERSAL ORIGIN]"))
 class F1_V26 entryPointOrigin;
 classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
-F1_V26_BACKWARD_NOTE{{"Unresolved remainder: unmodeled_dependency_relation"}}
-F1_V26 -.->|incomplete frontier| F1_V26_BACKWARD_NOTE
+F1_V26_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>node: fastcall_B / V26 local entry<br/>RSP<br/>guard: unknown<br/>certainty: unknown"}}
+F1_V26 -.->|incomplete frontier| F1_V26_BACKWARD_FRONTIER_0
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+class F1_V26_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
 
 #### Forward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **26**; nodes: **22**; edges: **22**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **26**; nodes: **22**; edges: **22**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -729,13 +731,14 @@ F1_O16 -->|value / def-use / must| F1_V16
 F1_O17 -->|value / def-use / must| F1_V17
 classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
 
 ### Traversal 2: fastcall_B / V21 local entry / XMM1
 
 #### Backward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **5**; nodes: **4**; edges: **3**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **5**; nodes: **4**; edges: **3**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -750,11 +753,12 @@ F0_O2 -->|value / def-use / must| F0_V16
 F0_V5 -->|value / def-use / must| F0_O2
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
 
 #### Forward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **22**; nodes: **18**; edges: **17**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **22**; nodes: **18**; edges: **17**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -795,26 +799,29 @@ F1_O15 -->|value / def-use / must| F1_V15
 F1_O16 -->|value / def-use / must| F1_V16
 F1_O17 -->|value / def-use / must| F1_V17
 classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
 
 ### Traversal 3: fastcall_B / V25 local entry / RBX
 
 #### Backward traversal
 
-Completeness: **partial**; reason: `unmodeled_dependency_relation`; traversed states: **2**; nodes: **1**; edges: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `unmodeled_dependency_relation`; traversed states: **2**; nodes: **1**; edges: **0**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
 F1_V25(("fastcall_B / V25 local entry<br/>RBX<br/>[TRAVERSAL ORIGIN]"))
 class F1_V25 entryPointOrigin;
 classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
-F1_V25_BACKWARD_NOTE{{"Unresolved remainder: unmodeled_dependency_relation"}}
-F1_V25 -.->|incomplete frontier| F1_V25_BACKWARD_NOTE
+F1_V25_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>node: fastcall_B / V25 local entry<br/>RBX<br/>guard: unknown<br/>certainty: unknown"}}
+F1_V25 -.->|incomplete frontier| F1_V25_BACKWARD_FRONTIER_0
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+class F1_V25_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
 
 #### Forward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **7**; nodes: **3**; edges: **2**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **7**; nodes: **3**; edges: **2**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -825,26 +832,29 @@ F1_O5["fastcall_B / O5 COPY<br/>ram:0xe004<br/>writes u_b8:8<br/>inputs RBX"]
 F1_V25 -->|value / def-use / must| F1_O5
 F1_O5 -->|value / def-use / must| F1_V5
 classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
 
 ### Traversal 4: fastcall_A / V1 call effect / RDX
 
 #### Backward traversal
 
-Completeness: **partial**; reason: `storage_is_not_a_return_register`; traversed states: **1**; nodes: **1**; edges: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `storage_is_not_a_return_register`; traversed states: **1**; nodes: **1**; edges: **0**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
 F0_V1(("fastcall_A / V1 call effect<br/>RDX<br/>def O11<br/>[TRAVERSAL ORIGIN]"))
 class F0_V1 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V1_BACKWARD_NOTE{{"Unresolved remainder: storage_is_not_a_return_register"}}
-F0_V1 -.->|incomplete frontier| F0_V1_BACKWARD_NOTE
+F0_V1_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: storage_is_not_a_return_register<br/>node: fastcall_A / V1 call effect<br/>RDX<br/>def O11<br/>guard: unknown<br/>certainty: unknown"}}
+F0_V1 -.->|incomplete frontier| F0_V1_BACKWARD_FRONTIER_0
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+class F0_V1_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
 
 #### Forward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3**; edges: **2**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3**; edges: **2**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -855,5 +865,6 @@ F0_O13["fastcall_A / O13 COPY<br/>ram:0xd00c<br/>writes u_c0:8<br/>inputs RDX"]
 F0_V1 -->|value / def-use / must| F0_O13
 F0_O13 -->|value / def-use / must| F0_V13
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
 

@@ -1,0 +1,1125 @@
+// Module purpose: This module defines the durable, value-only contract for whole-program semantic recovery over
+// Global DFG. It separates exact bit identity, object views, type evidence, contextual field observations, and tags
+// client hypotheses, and tags so downstream binary-lifting clients can query one compact model without retaining
+// source graph pointers.
+export module recode.core.contracts.class_recovery;
+
+import std;
+import recode.core.address;
+import recode.core.diagnostics;
+import recode.core.function;
+import recode.core.contracts.global_dfg;
+
+export namespace recode::core::contracts {
+
+/// Classifies a durable source node while keeping operation and value identifier spaces distinct.
+enum class SemanticNodeKind : std::uint8_t {
+    /// A graph value, including a constant occurrence or an SSA result.
+    value,
+    /// A canonical Low P-code operation.
+    operation,
+    /// A shared absolute-memory vertex that has no local function owner.
+    global_memory,
+};
+
+/// Classifies a semantic relation without collapsing unrelated analysis meanings into one equivalence relation.
+enum class SemanticRelationKind : std::uint8_t {
+    /// Selected source and destination bits are proven equal under the attached range map.
+    exact_bits,
+    /// Source bits influence a computed result without implying bit equality.
+    computed_dependency,
+    /// Two contextual references denote one runtime object under their shared lifetime proof.
+    same_object,
+    /// Two references may denote overlapping runtime storage.
+    may_alias,
+    /// One reference denotes a byte-relative subobject or adjusted view of another.
+    subobject,
+    /// One pointer value may refer to an abstract object or region.
+    points_to,
+    /// Two interpretation occurrences have a justified equal source-type constraint.
+    same_type,
+    /// Two interpretations are compatible without proving nominal type equality.
+    compatible_type,
+    /// A semantic tag is propagated according to an explicit policy.
+    semantic_tag,
+    /// One concrete caller-side value supplies a callee entry under this static callsite.
+    call_argument,
+    /// One callee-side value reaches a caller's continuation under this static callsite.
+    call_return,
+    /// One exact incoming CFG edge supplies an alternative PHI operand.
+    phi_alternative,
+    /// One memory operation reads or writes the represented value bits.
+    memory_value,
+    /// One address expression selects an offset or affine subobject of another value.
+    address_expression,
+    /// Two distinct machine values represent one quantity under an approved update policy.
+    semantic_quantity,
+};
+
+/// Names the bit-level transformation carried by one semantic dependency edge.
+enum class SemanticTransformationKind : std::uint8_t {
+    /// No detailed transformation contract is available for this relation.
+    unspecified,
+    /// Source and destination bits are identical over the selected ranges.
+    exact_identity,
+    /// The operation selects a source interval and preserves its bit contents.
+    extraction,
+    /// The operation places source bits into a larger destination value.
+    composition,
+    /// The operation inverts selected source bits.
+    inversion,
+    /// The operation replicates a source sign bit into destination bits.
+    sign_extension,
+    /// The operation fills destination bits with known zeroes.
+    zero_extension,
+    /// The operation supplies destination bits from known constants or architecture-defined fill.
+    constant_fill,
+    /// The operation constrains destination bits through a bitwise mask or selector.
+    mask,
+    /// The operation computes destination bits from source payload rather than copying them.
+    computed,
+    /// A memory LOAD supplies value bits from an address-selected region.
+    memory_load,
+    /// A memory STORE writes value bits to an address-selected region.
+    memory_store,
+    /// A matched call boundary transfers argument bits into a callee entry.
+    call_argument,
+    /// A matched call boundary transfers a callee result into the caller continuation.
+    call_return,
+    /// A CFG merge selects one incoming value under its associated edge guard.
+    phi_alternative,
+    /// An arithmetic expression computes an address or subobject displacement.
+    address_calculation,
+    /// Available graph facts do not support a sound bit mapping.
+    unresolved,
+};
+
+/// States how strongly one machine-grounded or derived fact is supported.
+enum class SemanticEvidenceStrength : std::uint8_t {
+    /// The relation holds on every represented execution in a closed modeled context.
+    must,
+    /// At least one represented execution may establish the relation.
+    may,
+    /// The relation is a supported interpretation that is not yet proven.
+    hypothesis,
+    /// Available machine facts cannot decide the relation.
+    unknown,
+};
+
+/// Describes one stable graph-node identity without using a graph pointer or process-local revision.
+struct StableGlobalDfgNodeRef final {
+    /// Stable digest of the function identity, independent of graph allocation and process lifetime.
+    std::string function_anchor;
+    /// Full content digest that rejects provenance after the function body or graph schema changes.
+    std::string function_content_id;
+    /// Node category that prevents equal numeric value and operation IDs from colliding.
+    SemanticNodeKind kind{SemanticNodeKind::value};
+    /// Local node identity within the content-qualified function graph.
+    GlobalDfgId local_id{};
+    /// Absolute range for a shared memory vertex; absent for function-local nodes.
+    std::optional<GlobalDfgGlobalMemoryLocation> global_memory;
+
+    /// Compares the complete durable identity, including node category and content generation.
+    friend bool operator==(const StableGlobalDfgNodeRef&, const StableGlobalDfgNodeRef&) = default;
+};
+
+/// Records a function's stable identity and the exact body revision used to derive its model observations.
+struct SemanticFunctionManifest final {
+    /// Function key retained for callers that still have the matching program snapshot.
+    FunctionKey function;
+    /// Stable digest of address-space and entry identity, independent of a graph pointer.
+    std::string function_anchor;
+    /// Full digest of canonical operations, ranges, and graph schema used to validate node references.
+    std::string function_content_id;
+    /// Number of source operations scanned while creating the model.
+    std::uint64_t operation_count{};
+    /// Number of source values scanned while creating the model.
+    std::uint64_t value_count{};
+};
+
+/// Names one half-open bit interval in a source value or physical memory container.
+struct SemanticBitRange final {
+    /// Inclusive least-significant-bit offset of the first selected bit.
+    std::uint32_t begin_bit{};
+    /// Exclusive bit offset immediately after the selected range.
+    std::uint32_t end_bit{};
+
+    /// Compares the exact selected interval.
+    friend bool operator==(const SemanticBitRange&, const SemanticBitRange&) = default;
+};
+
+/// Binds one source graph node to dense model relations and an optional selected bit range.
+struct SemanticOccurrence final {
+    /// Index into the model's deduplicated function manifest.
+    std::uint32_t function_index{};
+    /// Category of the local graph identity.
+    SemanticNodeKind kind{SemanticNodeKind::value};
+    /// Local node ID, interpreted only with function_index and kind.
+    GlobalDfgId local_id{};
+    /// Exact-value group ID, or UINT32_MAX when the node is not a value occurrence.
+    std::uint32_t exact_value_group{std::numeric_limits<std::uint32_t>::max()};
+    /// Semantic-domain ID for policy-approved quantity propagation, or UINT32_MAX when unassigned.
+    std::uint32_t semantic_domain{std::numeric_limits<std::uint32_t>::max()};
+};
+
+/// Provides sorted source-node lookup without copying function digests into each occurrence row.
+struct SemanticNodeIndexEntry final {
+    /// Index into the model's deduplicated function manifest.
+    std::uint32_t function_index{};
+    /// Category that separates operation and value ID namespaces.
+    SemanticNodeKind kind{SemanticNodeKind::value};
+    /// Local graph ID resolved by this index row.
+    GlobalDfgId local_id{};
+    /// Occurrence row returned for this stable function/content/node tuple.
+    std::uint32_t occurrence_index{};
+};
+
+/// Stores members whose selected machine bits are proven identical in the represented model.
+struct SemanticExactValueGroup final {
+    /// Dense generation-local group identity.
+    std::uint32_t id{};
+    /// Occurrence indexes in this group; all members have compatible full-width identity evidence.
+    std::vector<std::uint32_t> members;
+};
+
+/// Stores values that can represent one semantic quantity while retaining distinct bit-level identities.
+struct SemanticDomain final {
+    /// Dense generation-local domain identity.
+    std::uint32_t id{};
+    /// Value occurrence indexes associated by a policy-qualified transfer relation.
+    std::vector<std::uint32_t> members;
+    /// Stable rule names that justify the non-identity semantic transfer.
+    std::vector<std::string> propagation_rules;
+};
+
+/// Identifies one semantic tag assignment independently of its machine spelling or source symbol.
+struct SemanticTagAssignment final {
+    /// Canonical client-defined tag, such as Ammo or Entity.
+    std::string tag;
+    /// Semantic-domain identity receiving the assignment.
+    std::uint32_t semantic_domain{};
+    /// Context limiting where the assignment applies, or UINT32_MAX for the whole model view.
+    std::uint32_t context_id{std::numeric_limits<std::uint32_t>::max()};
+    /// Whether propagation follows only exact identity or an approved semantic policy.
+    SemanticEvidenceStrength strength{SemanticEvidenceStrength::must};
+};
+
+/// Defines which already-proven semantic relations may carry a client tag beyond its seed node.
+struct SemanticTagPropagationPolicy final {
+    /// Propagate through full-width exact bit identity groups.
+    bool through_exact_bits{true};
+    /// Propagate through policy-approved semantic quantity domains such as an integer counter update.
+    bool through_semantic_domains{};
+    /// Propagate through same-object relations; this never implies same-type propagation.
+    bool through_same_object{};
+    /// Propagate through explicit SameType facts; compatible-only evidence is excluded.
+    bool through_same_type{};
+    /// Preserve only MUST relations when true; MAY/HYPOTHESIS relations remain listed but do not carry the tag.
+    bool require_must{true};
+};
+
+/// Names one client-supplied semantic tag seed on a content-qualified model occurrence.
+struct SemanticTagSeed final {
+    /// Canonical client label such as Ammo, Entity, or FileHandle.
+    std::string tag;
+    /// Value or operation occurrence chosen by the client as the tag's initial evidence point.
+    std::uint32_t occurrence{};
+    /// Optional context limiting the seed, or UINT32_MAX for every execution context.
+    std::uint32_t context_id{std::numeric_limits<std::uint32_t>::max()};
+};
+
+/// Records one node-level tag binding and the seed that justifies its propagation.
+struct SemanticTagBinding final {
+    /// Canonical client label copied from a requested seed.
+    std::string tag;
+    /// Occurrence that receives the scoped tag in this immutable overlay.
+    std::uint32_t occurrence{};
+    /// Context limiting this binding, or UINT32_MAX for all contexts.
+    std::uint32_t context_id{std::numeric_limits<std::uint32_t>::max()};
+    /// Evidence strength of the path from seed to occurrence.
+    SemanticEvidenceStrength strength{SemanticEvidenceStrength::must};
+    /// Original user-selected seed occurrence.
+    std::uint32_t seed_occurrence{};
+    /// Relation class that justified propagation; seed bindings use exact_bits as the identity path.
+    SemanticRelationKind propagation_relation{SemanticRelationKind::exact_bits};
+};
+
+/// Stores tag propagation results separately from the immutable machine-derived model generation.
+struct SemanticTagOverlay final {
+    /// Model generation this client-owned overlay was derived from.
+    std::string model_id;
+    /// Deterministically ordered scoped tag bindings with their seed provenance.
+    std::vector<SemanticTagBinding> bindings;
+};
+
+/// Stores one dynamic address term in an affine field path.
+struct SemanticAddressIndexTerm final {
+    /// Value occurrence supplying the array or table index.
+    std::uint32_t index_occurrence{};
+    /// Signed byte stride multiplied by this index.
+    std::int64_t stride_bytes{};
+};
+
+/// Names the interpretation evidence collected for one value without selecting a source declaration.
+enum class SemanticTypeKind : std::uint8_t {
+    /// No narrower interpretation is supported by current evidence.
+    unknown_bits,
+    /// Integer arithmetic, comparison-operand, or bit-pattern use evidence.
+    integer,
+    /// IEEE or architecture-specific floating-point use evidence.
+    floating_point,
+    /// Data address use evidence, with pointee type left as an independent variable.
+    data_pointer,
+    /// Code address use evidence from a call or branch target role.
+    code_pointer,
+    /// Vector or lane use evidence without an invented source vector declaration.
+    vector_value,
+    /// Aggregate or byte-layout use evidence from memory operations.
+    aggregate,
+    /// Predicate or condition value produced by comparisons or Boolean operations.
+    boolean_value,
+};
+
+/// Preserves one machine-use constraint and the provenance needed to explain it.
+struct SemanticTypeEvidence final {
+    /// Occurrence whose interpretation is constrained.
+    std::uint32_t subject_occurrence{};
+    /// Machine-use category supported by this evidence site.
+    SemanticTypeKind kind{SemanticTypeKind::unknown_bits};
+    /// Machine bit width consumed or produced by the evidence site.
+    std::uint32_t bit_width{};
+    /// Source instruction or access establishing the use.
+    std::uint32_t provenance_occurrence{};
+    /// Strength of the interpretation in its machine context.
+    SemanticEvidenceStrength strength{SemanticEvidenceStrength::must};
+    /// Context ID qualifying conditional uses, or UINT32_MAX when no context was recovered.
+    std::uint32_t context_id{std::numeric_limits<std::uint32_t>::max()};
+};
+
+/// Describes one canonical byte/bit slot in a machine-observed aggregate layout candidate.
+struct SemanticObservedLayoutField final {
+    /// Signed byte displacement from the candidate view's current origin.
+    std::int64_t byte_offset{};
+    /// Physical byte width accessed by the contributing LOAD or STORE operations.
+    std::uint32_t access_width_bytes{};
+    /// Selected logical lane for packed accesses; absent for a whole-container observation.
+    std::optional<SemanticBitRange> logical_bits;
+    /// Canonically ordered affine index strides; the index values remain in field provenance rows.
+    std::vector<std::int64_t> index_strides;
+    /// Distinct machine-use interpretations observed for the accessed contents, if any.
+    std::vector<SemanticTypeKind> value_kinds;
+    /// Whether at least one read observation contributes to this slot.
+    bool read_observed{};
+    /// Whether at least one write observation contributes to this slot.
+    bool write_observed{};
+
+    /// Compares the full observed slot description, not a guessed source-language declaration.
+    friend bool operator==(const SemanticObservedLayoutField&, const SemanticObservedLayoutField&) = default;
+};
+
+/// Deduplicates object views with the same observed layout while explicitly avoiding nominal type equality claims.
+struct SemanticObservedLayoutShape final {
+    /// Dense generation-local candidate identity.
+    std::uint32_t id{};
+    /// Canonically ordered byte/bit slots observed across all member views.
+    std::vector<SemanticObservedLayoutField> fields;
+    /// Object views with exactly this observed field signature; their runtime and type identities remain separate.
+    std::vector<std::uint32_t> object_groups;
+    /// Source field rows supporting this deduplicated shape, sorted by model field index.
+    std::vector<std::uint32_t> support_field_indexes;
+    /// True only when every member object view has no known unresolved owner/path frontier.
+    bool all_member_groups_complete{};
+};
+
+/// Classifies a machine-supported storage origin without asserting source-level allocation or nominal type identity.
+enum class SemanticObjectOriginKind : std::uint8_t {
+    /// The available value and memory facts do not establish a stable region or lifetime.
+    unknown,
+    /// A value addresses one exact location in a process-wide absolute memory space.
+    absolute_storage,
+    /// An explicitly identified TLS address space names a per-thread storage template.
+    thread_local_storage,
+    /// A normalized entry stack pointer names one function activation's frame coordinate system.
+    stack_frame,
+};
+
+/// Gives a candidate object view a durable, evidence-qualified storage origin.
+struct SemanticObjectOrigin final {
+    /// Machine-derived origin category; it never names a source type or proves a heap allocation.
+    SemanticObjectOriginKind kind{SemanticObjectOriginKind::unknown};
+    /// Exact address for absolute or explicitly TLS-addressed storage; absent for frame-local roots.
+    std::optional<Address> address;
+    /// Function-manifest scope for activation-local origins; absent for process-wide addressed locations.
+    std::optional<std::uint32_t> function_scope;
+    /// Strength of the machine facts that establish this origin classification.
+    SemanticEvidenceStrength strength{SemanticEvidenceStrength::unknown};
+
+    /// Compares every persisted origin coordinate and its certainty.
+    friend bool operator==(const SemanticObjectOrigin&, const SemanticObjectOrigin&) = default;
+};
+
+/// Groups field observations by a candidate object interpretation while preserving ambiguous alternatives.
+struct SemanticObjectGroup final {
+    /// Dense generation-local object/type-view identity.
+    std::uint32_t id{};
+    /// Machine values that can serve as roots for this object interpretation.
+    std::vector<std::uint32_t> root_occurrences;
+    /// Indexes into ProgramSemanticModel::fields owned by this view.
+    std::vector<std::uint32_t> field_indexes;
+    /// Context-qualified parent views that may describe the same allocation or subobject.
+    std::vector<std::uint32_t> related_object_groups;
+    /// Whether the group has a field, alias, root, or context frontier.
+    bool incomplete{};
+    /// Observed layout-shape candidate; this is compatibility evidence and never proves SameType.
+    std::optional<std::uint32_t> observed_layout_shape;
+    /// Explicit storage origin when its address space or frame root is supported by machine facts.
+    std::optional<SemanticObjectOrigin> origin;
+    /// Indices into ProgramSemanticModel::memory_state_facts owned by this object view.
+    std::vector<std::uint32_t> memory_state_fact_indexes;
+};
+
+/// Describes one byte or bit observation from a memory read or write.
+struct SemanticFieldObservation final {
+    /// Candidate owner group for this relative offset; alternatives remain separate groups.
+    std::uint32_t owner_group{};
+    /// Signed byte displacement from the current owner or rebased subobject origin.
+    std::int64_t byte_offset{};
+    /// Physical memory access width, in bytes.
+    std::uint32_t access_width_bytes{};
+    /// Logical selected bits for packed observations; absent for a whole-byte access.
+    std::optional<SemanticBitRange> logical_bits;
+    /// Byte stride for an affine indexed field observation, when proven.
+    std::optional<std::int64_t> array_stride_bytes;
+    /// Independent index terms for multidimensional or strength-reduced accesses.
+    std::vector<SemanticAddressIndexTerm> address_terms;
+    /// Source access operation occurrence retained as compact provenance.
+    std::uint32_t operation_occurrence{};
+    /// SSA value occurrence carrying the logical field contents, when available; packed reads bind to the extracted
+    /// lane value rather than the wider physical LOAD container when an exact range mapping is known.
+    std::optional<std::uint32_t> content_occurrence;
+    /// Local guard rendering retained for display until typed guard contracts are available.
+    std::string guard;
+    /// Strength of the field ownership and offset evidence.
+    SemanticEvidenceStrength strength{SemanticEvidenceStrength::must};
+    /// Context fact qualifying the access, or UINT32_MAX when no guard is available.
+    std::uint32_t context_id{std::numeric_limits<std::uint32_t>::max()};
+    /// True when the memory operation writes the represented bytes.
+    bool is_write{};
+    /// Stable client hypothesis identity; empty means this row is grounded only in machine observations.
+    std::string user_hypothesis_id;
+    /// Original local field row when this observation is a callsite-qualified projection into a caller object view.
+    std::optional<std::uint32_t> projection_source_field;
+    /// Call operation that supplies the receiver view for this projected field observation.
+    std::optional<std::uint32_t> projection_call_occurrence;
+    /// Exact actual argument occurrence paired with the projected callee formal at this callsite.
+    std::optional<std::uint32_t> projection_actual_occurrence;
+    /// Signed caller-side pointer displacement composed with the original field offset.
+    std::optional<std::int64_t> projection_byte_displacement;
+};
+
+/// Retains one concrete reaching STORE alternative for a value known at a later access point.
+struct SemanticMemoryStateAlternative final {
+    /// STORE operation that introduced this memory version on the represented path.
+    std::uint32_t source_operation_occurrence{};
+    /// SSA value written by the source STORE, retained even when constant propagation supplies its bits.
+    std::uint32_t value_occurrence{};
+    /// Known zero-extended value bits when every selected byte is constant; absent for nonconstant data.
+    std::optional<std::uint64_t> constant_value;
+    /// Guard returned by the bounded memory resolver for this particular reaching STORE route.
+    std::string guard{"unknown"};
+    /// Certainty of this alternative after alias and path effects were considered.
+    SemanticEvidenceStrength strength{SemanticEvidenceStrength::unknown};
+
+    /// Compares the complete stored-value route and its certainty.
+    friend bool operator==(const SemanticMemoryStateAlternative&, const SemanticMemoryStateAlternative&) = default;
+};
+
+/// Describes the current discriminator bytes immediately before a guarded object-field access.
+struct SemanticMemoryStateFact final {
+    /// Candidate object view whose relative memory is described by this state observation.
+    std::uint32_t owner_group{};
+    /// Signed object-relative byte displacement of the state bytes.
+    std::int64_t byte_offset{};
+    /// Exact byte width requested from Global DFG for the state value.
+    std::uint32_t access_width_bytes{};
+    /// Field access operation occurrence whose pre-operation memory state is being described.
+    std::uint32_t access_operation_occurrence{};
+    /// Context retaining the historical branch route and any caller binding for this access.
+    std::uint32_t context_id{std::numeric_limits<std::uint32_t>::max()};
+    /// Known reaching STORE alternatives; distinct stores remain alternatives instead of being merged.
+    std::vector<SemanticMemoryStateAlternative> alternatives;
+    /// False when a memory path, alias, call, or resolver budget can still provide another value.
+    bool complete{};
+    /// Strength of the current value set as a whole, separate from each reaching STORE route.
+    SemanticEvidenceStrength strength{SemanticEvidenceStrength::unknown};
+
+    /// Compares every memory coordinate, context, and reaching alternative.
+    friend bool operator==(const SemanticMemoryStateFact&, const SemanticMemoryStateFact&) = default;
+};
+
+/// Stores one branch-edge predicate atom after its operands have been mapped to durable model occurrences.
+struct SemanticGuardPredicate final {
+    /// Left operand occurrence, or the directly tested value for zero/nonzero predicates.
+    std::uint32_t left_occurrence{};
+    /// Right comparison operand, including a constant occurrence when the raw P-code supplied one.
+    std::optional<std::uint32_t> right_occurrence;
+    /// Boolean SSA occurrence consumed by the branch instruction.
+    std::uint32_t branch_condition_occurrence{};
+    /// Comparison operation occurrence, absent only for a direct truth test.
+    std::optional<std::uint32_t> comparison_operation_occurrence;
+    /// Function-local controller block that groups mutually exclusive outgoing edge atoms.
+    GlobalDfgId alternative_group{};
+    /// Exact function-local CFG edge that supplies this predicate atom.
+    GlobalDfgId controlling_edge{};
+    /// Effective comparison selected by this edge, including fallthrough and BOOL_NEGATE polarity.
+    GlobalDfgPredicateOperator predicate{GlobalDfgPredicateOperator::nonzero};
+    /// Evidence certainty for the exact machine edge and its bounded control-dependence mapping.
+    SemanticEvidenceStrength strength{SemanticEvidenceStrength::unknown};
+    /// Width of left_occurrence's compared value in bits, independent of its inferred source type.
+    std::uint32_t left_width_bits{};
+    /// Width of right_occurrence's compared value in bits, zero for a direct truth test.
+    std::uint32_t right_width_bits{};
+    /// Constant AND mask applied to the original left operand before comparison, when proven from Low P-code.
+    std::optional<std::uint64_t> left_operand_mask;
+    /// Constant AND mask applied to the original right operand before comparison, when proven from Low P-code.
+    std::optional<std::uint64_t> right_operand_mask;
+};
+
+/// Preserves one route-specific conjunction of typed branch predicates from the local CFG.
+struct SemanticGuardAlternative final {
+    /// Typed predicates that must hold together on this one route to a guarded operation.
+    std::vector<SemanticGuardPredicate> predicates;
+    /// False when CFG widening, unresolved edges, or a route budget may have omitted a path.
+    bool complete{true};
+};
+
+/// Stores one typed branch or caller fact without merging mutually exclusive execution alternatives.
+struct SemanticContextFact final {
+    /// Dense context identity shared by observations with this exact fact set.
+    std::uint32_t id{};
+    /// Subject occurrence whose value or object field is compared.
+    std::optional<std::uint32_t> subject_occurrence;
+    /// Machine guard as currently provided by the local Global DFG contract.
+    std::string predicate;
+    /// Evidence strength; unsupported or unrelated predicates remain unknown.
+    SemanticEvidenceStrength strength{SemanticEvidenceStrength::unknown};
+    /// Contexts from different callers are alternatives, not a conjunction.
+    std::vector<std::uint32_t> alternative_contexts;
+    /// Function index that scopes local SSA identities and CFG-edge identities in this context.
+    std::uint32_t function_index{std::numeric_limits<std::uint32_t>::max()};
+    /// Typed branch atoms retained per exact edge; equal alternative_group values are OR alternatives.
+    std::vector<SemanticGuardPredicate> typed_predicates;
+    /// Full local path formula: predicates within each row are conjunctive; rows are disjunctive alternatives.
+    /// This is authoritative when present. `typed_predicates` remains a flattened index for legacy clients.
+    std::vector<SemanticGuardAlternative> guard_alternatives;
+};
+
+/// Preserves one typed relation instance without conflating callsite alternatives or source support.
+struct SemanticRelationFact final {
+    /// Semantic relation category kept separate from exact machine-bit identity.
+    SemanticRelationKind kind{SemanticRelationKind::computed_dependency};
+    /// Source value/operation occurrence in semantic dependency direction.
+    std::uint32_t source_occurrence{};
+    /// Destination value/operation occurrence that depends on the source.
+    std::uint32_t destination_occurrence{};
+    /// Exact source bit interval when this relation maps a selected range.
+    std::optional<SemanticBitRange> source_bits;
+    /// Exact destination bit interval when this relation maps a selected range.
+    std::optional<SemanticBitRange> destination_bits;
+    /// Static callsite occurrence, exact PHI edge context, or supporting memory operation when applicable.
+    std::optional<std::uint32_t> boundary_occurrence;
+    /// Context row describing this invocation/guard alternative, or UINT32_MAX when unconditional.
+    std::uint32_t context_id{std::numeric_limits<std::uint32_t>::max()};
+    /// Machine or solver support rows; separate rows remain OR alternatives.
+    std::vector<std::uint32_t> support_occurrences;
+    /// Must/may/hypothesis/unknown strength of this specific relation instance.
+    SemanticEvidenceStrength strength{SemanticEvidenceStrength::unknown};
+    /// Guard rendering retained from Global DFG until typed predicate expressions are exposed there.
+    std::string guard{"true"};
+    /// Transformation semantics retained separately from path certainty and range precision.
+    SemanticTransformationKind transformation{SemanticTransformationKind::unspecified};
+    /// Stable client hypothesis identity; empty means the relation was derived from machine facts.
+    std::string user_hypothesis_id;
+    /// Signed byte displacement for an address expression, or a byte-relative destination view for a subobject
+    /// relation. A subobject relation describes an adjusted pointer view, not allocation identity or type equality.
+    std::optional<std::int64_t> byte_displacement;
+};
+
+/// Selects one reversible client assertion that adds an interpretation without editing machine-derived facts.
+enum class SemanticUserHypothesisKind : std::uint8_t {
+    /// The two selected value occurrences should be treated as one source type for this model generation.
+    same_type,
+    /// A machine-observed field access is hypothesized at a caller-supplied byte offset and optional bit range.
+    field_layout,
+};
+
+/// Describes one stable, replaceable client hypothesis applied to a machine-derived semantic model.
+struct SemanticUserHypothesis final {
+    /// Caller-stable nonempty identity used to trace or revoke this assertion.
+    std::string id;
+    /// Interpretation relation proposed by the client.
+    SemanticUserHypothesisKind kind{SemanticUserHypothesisKind::same_type};
+    /// First value endpoint for SameType, or the observed LOAD/STORE operation for field_layout.
+    StableGlobalDfgNodeRef subject;
+    /// Second value endpoint required only for SameType.
+    std::optional<StableGlobalDfgNodeRef> related_value;
+    /// Signed owner-relative byte offset required only for field_layout.
+    std::optional<std::int64_t> field_byte_offset;
+    /// Optional logical lane in the existing physical access; absent preserves its whole-access interpretation.
+    std::optional<SemanticBitRange> logical_bits;
+};
+
+/// Records one bounded analysis limitation and its strongest unambiguous source coordinates.
+/// The occurrence and object group are generation-local handles; context and bit range are optional refinements.
+/// A missing context uses UINT32_MAX, while competing context/range alternatives remain intentionally unset.
+struct SemanticFrontier final {
+    /// Stable reason code suitable for queries and telemetry aggregation.
+    std::string reason;
+    /// Related source occurrence, when a concrete graph node was available.
+    std::optional<std::uint32_t> occurrence;
+    /// Optional object group whose interpretation has this unresolved dependency.
+    std::optional<std::uint32_t> object_group;
+    /// Short explanation suitable for a diagnostic report without exposing a binary payload.
+    std::string explanation;
+    /// Context that uniquely qualifies this frontier, or UINT32_MAX when several alternatives remain possible.
+    std::uint32_t context_id{std::numeric_limits<std::uint32_t>::max()};
+    /// Exact half-open bit interval involved in the unresolved relation, when one is uniquely supported.
+    std::optional<SemanticBitRange> bit_range;
+};
+
+/// Describes how a static-image scalar was interpreted without retaining its bytes.
+enum class SemanticMachineDataReadResolution : std::uint8_t {
+    /// Mapping, permissions, byte order, or relocation formula prevented pointer interpretation.
+    unresolved,
+    /// Exact bytes from a read-only non-executable mapping supplied the scalar value.
+    read_only_bytes,
+    /// A fully covering absolute relocation supplied the target address.
+    absolute_relocation,
+    /// A fully covering place-relative relocation supplied an encoded displacement.
+    relative_to_place_relocation,
+};
+
+/// Records one bounded machine-image read used while evaluating an indirect target expression.
+struct SemanticMachineDataReadFact final {
+    /// LOAD operation occurrence whose raw P-code requested this address.
+    std::uint32_t load_occurrence{};
+    /// Address range requested from the revision-pinned Global DFG image.
+    Address address;
+    /// Requested width in bytes; static pointer evaluation is bounded to eight bytes.
+    std::uint32_t width_bytes{};
+    /// Exact mapped bytes returned by Global DFG, excluding unmapped gaps.
+    std::uint32_t mapped_byte_count{};
+    /// True only when every mapped byte came from an image region marked read-only.
+    bool read_only{};
+    /// True if any mapped byte came from an executable region.
+    bool executable{};
+    /// Relocation formula overlapping this access, when one was present.
+    std::optional<GlobalDfgRelocationKind> relocation_kind;
+    /// Interpretation selected for this individual read.
+    SemanticMachineDataReadResolution resolution{SemanticMachineDataReadResolution::unresolved};
+};
+
+/// Classifies one edge inside an indirect-call target's bounded local provenance route.
+enum class SemanticIndirectCallFlowKind : std::uint8_t {
+    /// A defining operation produces an input consumed by a later expression operation.
+    ssa_dependency,
+    /// A reaching STORE supplies the bytes consumed by a later LOAD.
+    memory_store_to_load,
+    /// The final target expression supplies the selected CALLIND operation.
+    target_to_call,
+};
+
+/// Retains one durable, operation-level edge on a resolved indirect-call expression route.
+struct SemanticIndirectCallFlowEdge final {
+    /// Source operation occurrence that supplies the target expression or memory contents.
+    std::uint32_t source_occurrence{};
+    /// Destination operation occurrence consuming the source value or memory state.
+    std::uint32_t destination_occurrence{};
+    /// Relationship type that distinguishes ordinary value flow from memory and call-target flow.
+    SemanticIndirectCallFlowKind kind{SemanticIndirectCallFlowKind::ssa_dependency};
+    /// Evidence strength retained by the resolver; may edges must never render as exact dependencies.
+    SemanticEvidenceStrength strength{SemanticEvidenceStrength::unknown};
+};
+
+/// Retains candidate targets and the value/image paths that contributed them to one CALLIND.
+struct SemanticIndirectCallTargetFact final {
+    /// CALLIND operation occurrence that consumes the evaluated target expression.
+    std::uint32_t call_occurrence{};
+    /// Indexes into ProgramSemanticModel::machine_data_reads in expression traversal order.
+    std::vector<std::uint32_t> image_read_indexes;
+    /// Bounded operation-level data and memory dependencies that explain the target expression.
+    std::vector<SemanticIndirectCallFlowEdge> value_flow_edges;
+    /// Function manifests whose exact entry addresses matched discovered candidate addresses.
+    std::vector<std::uint32_t> candidate_function_indexes;
+    /// All discovered address alternatives, including targets whose function bodies are not installed.
+    std::vector<Address> candidate_entries;
+    /// True unless the analyzer proves every target and effect alternative is represented.
+    bool residual_unknown{true};
+    /// True when each supported expression, image read, and relocation step was evaluated.
+    bool expression_resolution_complete{};
+};
+
+/// Compact posting from one source occurrence to one row in a semantic fact table.
+struct SemanticOccurrencePosting final {
+    /// Dense semantic occurrence owning or touching the fact.
+    std::uint32_t occurrence{};
+    /// Row index in the fact table selected by the posting vector.
+    std::uint32_t row_index{};
+};
+
+/// Derived sorted postings used to answer client queries without rescanning every semantic fact.
+struct SemanticModelQueryIndex final {
+    /// Model generation whose authoritative fact tables produced these transient postings.
+    std::string model_id;
+    /// Relation rows grouped by source, destination, or boundary occurrence.
+    std::vector<SemanticOccurrencePosting> relations_by_occurrence;
+    /// Field rows grouped by access operation or data-content occurrence.
+    std::vector<SemanticOccurrencePosting> fields_by_occurrence;
+    /// Memory-state rows grouped by access point, reaching STORE, or stored-value occurrence.
+    std::vector<SemanticOccurrencePosting> memory_state_facts_by_occurrence;
+    /// Type-use rows grouped by constrained occurrence.
+    std::vector<SemanticOccurrencePosting> type_evidence_by_occurrence;
+    /// Frontier rows grouped by their affected occurrence.
+    std::vector<SemanticOccurrencePosting> frontiers_by_occurrence;
+    /// Candidate object groups grouped by each supporting root occurrence.
+    std::vector<SemanticOccurrencePosting> object_groups_by_root;
+    /// Machine-image LOAD facts grouped by their source operation occurrence.
+    std::vector<SemanticOccurrencePosting> machine_data_reads_by_occurrence;
+    /// Indirect target facts grouped by the CALLIND operation occurrence.
+    std::vector<SemanticOccurrencePosting> indirect_call_targets_by_occurrence;
+};
+
+/// Aggregates source coverage and bounded work counters for one immutable model generation.
+struct SemanticModelStatistics final {
+    /// Number of function graphs included in the coherent input inventory.
+    std::uint64_t functions_scanned{};
+    /// Number of operations indexed from those graphs.
+    std::uint64_t operations_scanned{};
+    /// Number of SSA values indexed from those graphs.
+    std::uint64_t values_scanned{};
+    /// Number of raw memory accesses inspected for field observations.
+    std::uint64_t memory_accesses_scanned{};
+    /// Number of Global DFG value-flow transitions used by semantic analysis.
+    std::uint64_t value_flow_transitions{};
+    /// Number of bounded Global DFG flow and slice queries performed during model construction.
+    std::uint64_t value_flow_queries{};
+    /// Number of call-argument resolver queries used to bind caller values to callee entries.
+    std::uint64_t call_input_queries{};
+    /// Number of call-return resolver queries used to bind callee outputs to caller continuations.
+    std::uint64_t call_output_queries{};
+    /// Longest productive full-width pointer-transfer path, excluding the original pointer seed.
+    std::uint64_t pointer_propagation_depth{};
+};
+
+/// Owns the compact queryable semantic result for one coherent Global DFG input generation.
+struct ProgramSemanticModel final {
+    /// Content-addressed identity of this model and its rule/policy version.
+    std::string model_id;
+    /// Stable identifier supplied for the analyzed program image or function corpus.
+    std::string program_identity;
+    /// Function manifest used to resolve dense occurrence indexes and provenance.
+    std::vector<SemanticFunctionManifest> functions;
+    /// Deduplicated references to source graph nodes; no entry stores a graph pointer.
+    std::vector<SemanticOccurrence> occurrences;
+    /// Content-sorted node lookup index; references are qualified by the function manifest.
+    std::vector<SemanticNodeIndexEntry> node_index;
+    /// Components whose selected machine bits are proven identical.
+    std::vector<SemanticExactValueGroup> exact_value_groups;
+    /// Policy-defined semantic quantity relations that may include computed updates.
+    std::vector<SemanticDomain> semantic_domains;
+    /// Client-supplied semantic tags stored as a lightweight projection over semantic domains.
+    std::vector<SemanticTagAssignment> tag_assignments;
+    /// Candidate object and type views with field evidence.
+    std::vector<SemanticObjectGroup> object_groups;
+    /// Deduplicated observed layout signatures for downstream type and class projections.
+    std::vector<SemanticObservedLayoutShape> observed_layout_shapes;
+    /// Machine-grounded field and packed-range observations.
+    std::vector<SemanticFieldObservation> fields;
+    /// Current memory values at selected access points, with separate reaching STORE alternatives.
+    std::vector<SemanticMemoryStateFact> memory_state_facts;
+    /// Context-qualified argument/return, PHI, memory, and derived object relations.
+    std::vector<SemanticRelationFact> relations;
+    /// Read-only image facts used to evaluate static indirect-call target expressions; raw bytes are never stored.
+    std::vector<SemanticMachineDataReadFact> machine_data_reads;
+    /// Candidate target alternatives with exact call and image-read provenance.
+    std::vector<SemanticIndirectCallTargetFact> indirect_call_targets;
+    /// Machine-use constraints for scalar, pointer, vector, and aggregate interpretations.
+    std::vector<SemanticTypeEvidence> type_evidence;
+    /// Interned path and caller-context facts used by field and type observations.
+    std::vector<SemanticContextFact> contexts;
+    /// Bounded unresolved dependencies that prevent a stronger claim.
+    std::vector<SemanticFrontier> frontiers;
+    /// Rebuildable compact query postings; source facts remain authoritative and this index is not serialized.
+    SemanticModelQueryIndex query_index;
+    /// Bounded work and input coverage counts.
+    SemanticModelStatistics statistics;
+    /// True when no modeled path, source, or configured work frontier remains unresolved.
+    bool complete{};
+    /// Global DFG target-set epoch used by every interprocedural result in this model.
+    std::uint64_t target_snapshot_version{};
+    /// Global DFG machine-image revision used by image reads and virtual-target hypotheses.
+    std::uint64_t machine_data_snapshot_version{};
+    /// Versioned analyzer rule vocabulary used to create this model's derived relations.
+    std::string rule_set_version{"program-semantic-model.rules.v14"};
+};
+
+/// Rebuilds deterministic compact query postings after model construction or snapshot reload.
+/// @param model Mutable staging model whose authoritative fact tables have already been validated.
+/// @return No value; replaces derived postings with sorted occurrence-to-row indexes.
+inline void rebuild_semantic_query_index(ProgramSemanticModel& model) {
+    SemanticModelQueryIndex index;
+    index.model_id = model.model_id;
+    for (std::uint32_t group_index = 0; group_index < model.object_groups.size(); ++group_index)
+        for (const auto root : model.object_groups[group_index].root_occurrences)
+            index.object_groups_by_root.push_back(SemanticOccurrencePosting{root, group_index});
+
+    for (std::uint32_t relation_index = 0; relation_index < model.relations.size(); ++relation_index) {
+        const auto& relation = model.relations[relation_index];
+        std::array<std::uint32_t, 3U> occurrences{
+            relation.source_occurrence, relation.destination_occurrence,
+            relation.boundary_occurrence.value_or(std::numeric_limits<std::uint32_t>::max())};
+        std::ranges::sort(occurrences);
+        const auto unique_end = std::ranges::unique(occurrences).begin();
+        for (auto current = occurrences.begin(); current != unique_end; ++current)
+            if (*current != std::numeric_limits<std::uint32_t>::max())
+                index.relations_by_occurrence.push_back(SemanticOccurrencePosting{*current, relation_index});
+    }
+    for (std::uint32_t field_index = 0; field_index < model.fields.size(); ++field_index) {
+        const auto& field = model.fields[field_index];
+        std::array<std::uint32_t, 2U> occurrences{
+            field.operation_occurrence,
+            field.content_occurrence.value_or(std::numeric_limits<std::uint32_t>::max())};
+        std::ranges::sort(occurrences);
+        const auto unique_end = std::ranges::unique(occurrences).begin();
+        for (auto current = occurrences.begin(); current != unique_end; ++current)
+            if (*current != std::numeric_limits<std::uint32_t>::max())
+                index.fields_by_occurrence.push_back(SemanticOccurrencePosting{*current, field_index});
+    }
+    for (std::uint32_t state_index = 0; state_index < model.memory_state_facts.size(); ++state_index) {
+        const auto& fact = model.memory_state_facts[state_index];
+        std::set<std::uint32_t> occurrences{fact.access_operation_occurrence};
+        for (const auto& alternative : fact.alternatives) {
+            occurrences.insert(alternative.source_operation_occurrence);
+            occurrences.insert(alternative.value_occurrence);
+        }
+        for (const auto occurrence : occurrences)
+            index.memory_state_facts_by_occurrence.push_back(
+                SemanticOccurrencePosting{occurrence, state_index});
+    }
+    for (std::uint32_t type_index = 0; type_index < model.type_evidence.size(); ++type_index)
+        index.type_evidence_by_occurrence.push_back(
+            SemanticOccurrencePosting{model.type_evidence[type_index].subject_occurrence, type_index});
+    for (std::uint32_t frontier_index = 0; frontier_index < model.frontiers.size(); ++frontier_index)
+        if (model.frontiers[frontier_index].occurrence)
+            index.frontiers_by_occurrence.push_back(
+                SemanticOccurrencePosting{*model.frontiers[frontier_index].occurrence, frontier_index});
+    for (std::uint32_t read_index = 0; read_index < model.machine_data_reads.size(); ++read_index)
+        index.machine_data_reads_by_occurrence.push_back(
+            SemanticOccurrencePosting{model.machine_data_reads[read_index].load_occurrence, read_index});
+    for (std::uint32_t target_index = 0; target_index < model.indirect_call_targets.size(); ++target_index)
+        index.indirect_call_targets_by_occurrence.push_back(
+            SemanticOccurrencePosting{model.indirect_call_targets[target_index].call_occurrence, target_index});
+
+    /// Orders every posting vector so a query can binary-search a compact occurrence interval.
+    /// @param postings Rows for one fact category.
+    /// @return No value; establishes occurrence then fact-row ordering.
+    const auto order_postings = [](std::vector<SemanticOccurrencePosting>& postings) {
+        std::ranges::sort(postings, [](const SemanticOccurrencePosting& left,
+                                       const SemanticOccurrencePosting& right) {
+            return std::tie(left.occurrence, left.row_index) < std::tie(right.occurrence, right.row_index);
+        });
+    };
+    order_postings(index.relations_by_occurrence);
+    order_postings(index.fields_by_occurrence);
+    order_postings(index.memory_state_facts_by_occurrence);
+    order_postings(index.type_evidence_by_occurrence);
+    order_postings(index.frontiers_by_occurrence);
+    order_postings(index.object_groups_by_root);
+    order_postings(index.machine_data_reads_by_occurrence);
+    order_postings(index.indirect_call_targets_by_occurrence);
+    model.query_index = std::move(index);
+}
+
+/// Builds the stable source reference represented by one model occurrence.
+/// @param model Model whose function manifest and occurrence table own the requested row.
+/// @param occurrence_index Dense row in ProgramSemanticModel::occurrences.
+/// @return Content-qualified node reference that does not contain process-local graph revisions.
+/// @errors Returns invalid_argument when occurrence_index or its function manifest reference is out of range.
+[[nodiscard]] inline Result<StableGlobalDfgNodeRef> stable_node_reference(
+    const ProgramSemanticModel& model, std::uint32_t occurrence_index) {
+    if (occurrence_index >= model.occurrences.size())
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Semantic occurrence index is outside the model"));
+    const auto& occurrence = model.occurrences[occurrence_index];
+    if (occurrence.function_index >= model.functions.size())
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Semantic occurrence references a missing function manifest"));
+    const auto& function = model.functions[occurrence.function_index];
+    return StableGlobalDfgNodeRef{function.function_anchor, function.function_content_id,
+                                  occurrence.kind, occurrence.local_id, std::nullopt};
+}
+
+/// Bounds whole-program model construction and controls whether recoverable frontiers may be published.
+struct ClassRecoveryBuildPolicy final {
+    /// Maximum number of function graphs accepted in one build.
+    std::uint64_t maximum_functions{200000U};
+    /// Maximum number of total operations and values retained in the in-memory staging model.
+    std::uint64_t maximum_occurrences{100000000U};
+    /// Maximum memory accesses retained as field observations.
+    std::uint64_t maximum_field_observations{10000000U};
+    /// Maximum number of bounded Global DFG flow/slice queries used for packed fields and shared-memory transfers.
+    std::uint64_t maximum_value_flow_queries{1000000U};
+    /// Maximum number of semantic worklist steps before the result is marked partial.
+    std::uint64_t maximum_work_items{100000000U};
+    /// Maximum number of logical fields followed through nested pointer loads.
+    std::uint32_t maximum_pointer_depth{32U};
+    /// Maximum transfer-graph hops for propagating a pointer interpretation across exact value/call relations.
+    /// This separate bound keeps long call relays from consuming the nested pointer-field depth budget.
+    std::uint32_t maximum_pointer_transfer_depth{100000U};
+    /// Maximum SSA definition steps used to normalize one address expression, independent of pointer dereferences.
+    std::uint32_t maximum_address_expression_depth{64U};
+    /// Base interprocedural query budgets; build pins coherent graph and target revisions on every query.
+    GlobalDfgQueryPolicy query;
+    /// True to return a partial model with explicit frontiers when a work budget is reached.
+    bool allow_partial_results{true};
+    /// Optional cancellation check invoked between graph and fixed-point stages.
+    std::function<bool()> is_cancelled;
+};
+
+/// Returns every contextual interpretation associated with one stable source node.
+struct SemanticNodeViews final {
+    /// Stable source identity that was queried.
+    StableGlobalDfgNodeRef node;
+    /// Exact-value group when the source node has proven full-width identity.
+    std::optional<std::uint32_t> exact_value_group;
+    /// Semantic quantity group when a supported propagation rule connected the source node.
+    std::optional<std::uint32_t> semantic_domain;
+    /// Object/type views associated with this value occurrence.
+    std::vector<std::uint32_t> object_groups;
+    /// Context facts that jointly qualify this view; separate vector rows returned by the query are alternatives.
+    std::vector<std::uint32_t> contexts;
+    /// Relation-table rows whose endpoint or boundary is this source occurrence.
+    std::vector<std::uint32_t> relation_indexes;
+    /// Field-table rows whose operation or contents endpoint is this source occurrence.
+    std::vector<std::uint32_t> field_indexes;
+    /// Current memory-state rows whose access point, reaching STORE, or value is this occurrence.
+    std::vector<std::uint32_t> memory_state_fact_indexes;
+    /// Type-use evidence rows directly constraining this source occurrence.
+    std::vector<std::uint32_t> type_evidence_indexes;
+    /// Frontier rows that explain unresolved interpretations affecting this occurrence.
+    std::vector<std::uint32_t> frontier_indexes;
+    /// True when no specific interpretation was discovered but the source occurrence is indexed.
+    bool explicitly_unknown{};
+};
+
+/// Describes one offset-based page for model queries with checked client-controlled limits.
+struct SemanticQueryPage final {
+    /// Zero-based row offset into a deterministic query result.
+    std::uint64_t offset{};
+    /// Maximum number of rows returned by one call.
+    std::uint32_t limit{256U};
+};
+
+/// Returns one deterministic page of copied model facts and its complete matching-row count.
+/// @tparam Fact Compact public fact type owned by the immutable model generation.
+template <typename Fact>
+struct SemanticFactPage final {
+    /// Requested page offset after filtering and canonical ordering.
+    std::uint64_t offset{};
+    /// Total number of rows matching the query before pagination.
+    std::uint64_t total_count{};
+    /// Rows copied from the model for this page only.
+    std::vector<Fact> rows;
+};
+
+/// Groups the self-contained parts of one candidate object view into page-bounded query results.
+struct SemanticObjectGroupView final {
+    /// Dense object-group identity selected by the caller.
+    std::uint32_t id{};
+    /// Root machine values that support this object interpretation.
+    std::vector<std::uint32_t> root_occurrences;
+    /// Related contextual object views; these do not imply type equality.
+    std::vector<std::uint32_t> related_object_groups;
+    /// Whether the view retains unresolved owner, field, or context dependencies.
+    bool incomplete{};
+    /// Observed layout-shape candidate, if the view has at least one machine field observation.
+    std::optional<std::uint32_t> observed_layout_shape;
+    /// Machine-supported storage origin; absent when the root region or lifetime is not established.
+    std::optional<SemanticObjectOrigin> origin;
+    /// Page of actual field observations owned by this view.
+    SemanticFactPage<SemanticFieldObservation> fields;
+    /// Page of current memory-state facts applying at this object's field-access points.
+    SemanticFactPage<SemanticMemoryStateFact> memory_state_facts;
+    /// Page of relations touching this view's roots or fields.
+    SemanticFactPage<SemanticRelationFact> relations;
+    /// Page of type-use constraints attached to this view's roots or fields.
+    SemanticFactPage<SemanticTypeEvidence> type_evidence;
+    /// Page of unresolved dependencies attached to this view.
+    SemanticFactPage<SemanticFrontier> frontiers;
+};
+
+/// Returns the bounded descriptor and provenance pages for one structural layout candidate.
+struct SemanticObservedLayoutShapeView final {
+    /// Dense candidate identity in the owning ProgramSemanticModel generation.
+    std::uint32_t id{};
+    /// Whether every member object view is free of a known unresolved path or field frontier.
+    bool all_member_groups_complete{};
+    /// Canonical byte/bit slots with machine-use summaries.
+    SemanticFactPage<SemanticObservedLayoutField> fields;
+    /// Distinct object views that share this observed signature; membership does not imply SameType.
+    SemanticFactPage<std::uint32_t> object_groups;
+    /// Source field rows that support the signature, suitable for provenance expansion.
+    SemanticFactPage<std::uint32_t> support_field_indexes;
+};
+
+/// Returns the bounded evidence needed to explain one stable source node to a client.
+struct SemanticExplanation final {
+    /// Durable source identity requested by the client.
+    StableGlobalDfgNodeRef node;
+    /// True when the stable reference resolves in this model generation; false means it is absent or stale.
+    bool source_present{};
+    /// Context-separated semantic views retained for the source node.
+    std::vector<SemanticNodeViews> views;
+    /// Relations directly involving the node or one of its field observations.
+    SemanticFactPage<SemanticRelationFact> relations;
+    /// Static-image reads directly requested by a LOAD node or referenced by this node's CALLIND target facts.
+    SemanticFactPage<SemanticMachineDataReadFact> machine_data_reads;
+    /// Indirect-call target alternatives directly owned by this CALLIND operation.
+    SemanticFactPage<SemanticIndirectCallTargetFact> indirect_call_targets;
+    /// Memory observations whose operation or payload is the requested node.
+    SemanticFactPage<SemanticFieldObservation> fields;
+    /// Current memory-state facts whose access, source STORE, or value references the requested node.
+    SemanticFactPage<SemanticMemoryStateFact> memory_state_facts;
+    /// Type-use constraints directly attached to the node.
+    SemanticFactPage<SemanticTypeEvidence> type_evidence;
+    /// Unresolved dependencies directly attached to the node.
+    SemanticFactPage<SemanticFrontier> frontiers;
+};
+
+/// Provides automatic whole-program semantic indexing over the existing isolated Global DFG service.
+class IClassRecoveryService {
+public:
+    /// Releases a service implementation through the backend-independent contract.
+    virtual ~IClassRecoveryService() = default;
+
+    /// Builds one deterministic semantic model without caller-selected roots or family labels.
+    /// @param global_dfg Coherent function-graph service used as the authoritative machine graph.
+    /// @param program_identity Stable caller-supplied identity for the image or function corpus.
+    /// @param policy Function, occurrence, access, work and cancellation limits for the staging generation.
+    /// @return Immutable value-only model whose references remain valid after graph bodies are released.
+    /// @errors Returns invalid_argument for malformed policy/identity, resource_unavailable for a changing graph
+    /// inventory, cancelled for explicit cancellation, and resource_unavailable when a hard work limit is reached.
+    [[nodiscard]] virtual Result<std::shared_ptr<const ProgramSemanticModel>> build(
+        IGlobalDataFlowService& global_dfg, std::string_view program_identity,
+        const ClassRecoveryBuildPolicy& policy = {}) = 0;
+
+    /// Reprojects a machine-derived model with a complete replacement set of reversible client hypotheses.
+    /// @param machine_model Immutable model whose machine observations and graph identities remain authoritative.
+    /// @param hypotheses Full active hypothesis set for the derived generation; an empty span removes all client input.
+    /// @return New immutable model containing separately marked hypothesis rows and rebuilt query postings.
+    /// @errors Returns invalid_argument for stale source references, conflicting hypothesis shapes, duplicate IDs,
+    ///         invalid field ranges, or a malformed source model; the input model is never modified.
+    [[nodiscard]] virtual Result<std::shared_ptr<const ProgramSemanticModel>> apply_user_hypotheses(
+        const ProgramSemanticModel& machine_model,
+        std::span<const SemanticUserHypothesis> hypotheses) = 0;
+
+    /// Resolves one durable node reference to all supported contexts and semantic views.
+    /// @param model Immutable model generation that owns the requested result.
+    /// @param node Stable identity previously issued for this program input.
+    /// @return Every matching view, or an empty vector when the body/content anchor is not in this model.
+    /// @errors Returns invalid_argument for malformed digests and resource_exhausted for an invalid page limit.
+    [[nodiscard]] virtual Result<std::vector<SemanticNodeViews>> find_node_views(
+        const ProgramSemanticModel& model, const StableGlobalDfgNodeRef& node,
+        SemanticQueryPage page = {}) const = 0;
+
+    /// Resolves one object-group identity to its fields, type-use constraints, relations, and frontiers.
+    /// @param model Immutable model generation owning the requested group and all provenance handles.
+    /// @param group_id Dense object-group identity from this model.
+    /// @param page Common offset and maximum result size applied independently to each fact category.
+    /// @return Group header plus bounded evidence pages, or invalid_argument when group_id is absent.
+    /// @errors Returns invalid_argument for an invalid page or out-of-range group identity.
+    [[nodiscard]] virtual Result<SemanticObjectGroupView> get_group(
+        const ProgramSemanticModel& model, std::uint32_t group_id,
+        SemanticQueryPage page = {}) const = 0;
+
+    /// Resolves an observed-layout shape into bounded descriptors, members, and supporting machine field rows.
+    /// @param model Immutable semantic generation owning the selected shape and all returned handles.
+    /// @param shape_id Dense layout-shape identity from this model generation.
+    /// @param page Common offset and limit applied independently to descriptors, object groups, and support rows.
+    /// @return Shape summary plus deterministic evidence pages, or invalid_argument for a missing shape/page.
+    /// @errors Returns invalid_argument for invalid page, shape identity, or stale/malformed model query indexes.
+    [[nodiscard]] virtual Result<SemanticObservedLayoutShapeView> get_observed_layout_shape(
+        const ProgramSemanticModel& model, std::uint32_t shape_id,
+        SemanticQueryPage page = {}) const = 0;
+
+    /// Queries field observations across the model or narrows them to one group and/or node occurrence.
+    /// @param model Immutable model generation whose compact field table is queried.
+    /// @param group_id Optional owner group filter.
+    /// @param occurrence Optional operation or content occurrence filter.
+    /// @param page Offset and maximum result size for the deterministic filtered sequence.
+    /// @return Matching field observations and their pre-pagination count.
+    /// @errors Returns invalid_argument for an invalid page or filter handle.
+    [[nodiscard]] virtual Result<SemanticFactPage<SemanticFieldObservation>> query_fields(
+        const ProgramSemanticModel& model, std::optional<std::uint32_t> group_id = std::nullopt,
+        std::optional<std::uint32_t> occurrence = std::nullopt,
+        SemanticQueryPage page = {}) const = 0;
+
+    /// Queries current memory-state facts globally or by owner group/access/source/value occurrence.
+    /// @param model Immutable semantic generation whose state facts are queried.
+    /// @param group_id Optional candidate owner group restriction.
+    /// @param occurrence Optional access, reaching STORE, or stored-value occurrence restriction.
+    /// @param page Offset and maximum result size for the deterministic filtered sequence.
+    /// @return Matching state facts and the complete pre-pagination count.
+    /// @errors Returns invalid_argument for an invalid page, group, or occurrence handle.
+    [[nodiscard]] virtual Result<SemanticFactPage<SemanticMemoryStateFact>> query_memory_state_facts(
+        const ProgramSemanticModel& model, std::optional<std::uint32_t> group_id = std::nullopt,
+        std::optional<std::uint32_t> occurrence = std::nullopt,
+        SemanticQueryPage page = {}) const = 0;
+
+    /// Queries semantic relations touching one occurrence, optionally narrowed to a relation category.
+    /// @param model Immutable model generation whose relation table is queried.
+    /// @param occurrence Optional source, destination, or boundary occurrence filter.
+    /// @param kind Optional typed relation filter.
+    /// @param page Offset and maximum result size for the deterministic filtered sequence.
+    /// @return Matching relation facts and their pre-pagination count.
+    /// @errors Returns invalid_argument for an invalid page or occurrence handle.
+    [[nodiscard]] virtual Result<SemanticFactPage<SemanticRelationFact>> query_relations(
+        const ProgramSemanticModel& model, std::optional<std::uint32_t> occurrence = std::nullopt,
+        std::optional<SemanticRelationKind> kind = std::nullopt,
+        SemanticQueryPage page = {}) const = 0;
+
+    /// Produces a bounded explanation of one durable node, including positive facts and unresolved frontiers.
+    /// @param model Immutable model generation with the source node and evidence.
+    /// @param node Stable source reference to explain.
+    /// @param page Common offset and limit used for each explanation fact category.
+    /// @return Context-separated views and bounded evidence rows for this node.
+    /// @errors Returns invalid_argument for malformed query inputs and resource_exhausted for an invalid page.
+    [[nodiscard]] virtual Result<SemanticExplanation> explain(
+        const ProgramSemanticModel& model, const StableGlobalDfgNodeRef& node,
+        SemanticQueryPage page = {}) const = 0;
+
+    /// Propagates explicit semantic labels through only the relation categories approved by the caller.
+    /// @param model Immutable machine-derived generation used to resolve the seed and proof relations.
+    /// @param seeds Nonempty client-owned labels attached to valid source occurrences and optional contexts.
+    /// @param policy Exact/domain/object/type propagation switches; false switches never infer a relation.
+    /// @return Deterministic overlay whose bindings retain the originating seed and propagation relation.
+    /// @errors Returns invalid_argument for stale model IDs, empty labels, or out-of-range occurrence/context IDs.
+    [[nodiscard]] virtual Result<SemanticTagOverlay> build_tag_overlay(
+        const ProgramSemanticModel& model, std::span<const SemanticTagSeed> seeds,
+        const SemanticTagPropagationPolicy& policy = {}) const = 0;
+
+    /// Encodes one model in a deterministic versioned representation for durable storage.
+    /// @param model Complete or partial immutable semantic model to serialize.
+    /// @return Canonical encoded bytes as a string, without source graph pointers or machine payloads.
+    /// @errors Returns invalid_argument for noncanonical handles or resource_unavailable for oversized data.
+    [[nodiscard]] virtual Result<std::string> encode_snapshot(const ProgramSemanticModel& model) const = 0;
+
+    /// Decodes and validates one durable semantic model snapshot.
+    /// @param encoded_snapshot Versioned bytes previously returned by encode_snapshot.
+    /// @return Immutable validated model generation.
+    /// @errors Returns invalid_argument for malformed, stale, or unsupported schema data.
+    [[nodiscard]] virtual Result<std::shared_ptr<const ProgramSemanticModel>> decode_snapshot(
+        std::string_view encoded_snapshot) const = 0;
+};
+
+} // namespace recode::core::contracts

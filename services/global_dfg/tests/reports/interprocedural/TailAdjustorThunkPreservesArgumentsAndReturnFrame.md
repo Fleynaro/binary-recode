@@ -51,7 +51,7 @@ Register aliases below are fixture labels for exact byte ranges; calling-convent
 
 ### Interprocedural call input resolution
 
-These rows show demand-driven `resolve_call_input` results. A raw `LOAD` reads memory contents, so its stack/global bytes do not appear as local entry-storage rows in the input table; the local graph keeps the `LOAD` and its address dependencies, while this query shows the caller-side memory source when it can be proven. Potential stack and global locations are not eagerly materialized as persistent entry nodes.
+These rows show demand-driven `resolve_call_input` results for ABI-selected register arguments and stack slots consumed by real callee `LOAD` operations. Stack/global bytes remain memory reads in the local graph rather than fabricated entry registers; the query shows the caller-side source and the exact callee `LOAD` when that route is available. Potential locations are not eagerly materialized as persistent entry nodes.
 
 | Call site | Callee function | Requested callee location | Callee LOAD | Resolved value / guard | Caller STORE evidence | Result |
 |---|---|---|---|---|---|---|
@@ -520,7 +520,7 @@ Each diagram starts at a selected register, unique-space, or constant-space valu
 
 #### Backward traversal
 
-Completeness: **partial**; reason: `no_caller_for_implicit_entry`; traversed states: **40**; nodes: **36**; edges: **40**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `no_caller_for_implicit_entry`; traversed states: **40**; nodes: **36**; edges: **40**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -622,13 +622,15 @@ classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F2_V7_BACKWARD_NOTE{{"Unresolved remainder: no_caller_for_implicit_entry"}}
-F2_V7 -.->|incomplete frontier| F2_V7_BACKWARD_NOTE
+F2_V7_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: adjustor_tail_caller / V5 constant<br/>0xe010:8<br/>0xe010<br/>guard: unknown<br/>certainty: unknown"}}
+F0_V5 -.->|incomplete frontier| F2_V7_BACKWARD_FRONTIER_0
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+class F2_V7_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
 
 #### Forward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **9**; nodes: **8**; edges: **7**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **9**; nodes: **8**; edges: **7**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -649,5 +651,6 @@ F0_O4 -.->|call effect / return state / may / &#40;target&#40;adjusted_target_me
 F0_O5 -->|value / def-use / must / &#40;target&#40;adjusted_target_method@ram:131584&#41; &amp;&amp; target&#40;adjustor_tail_thunk@ram:131328&#41;&#41;| F0_V4
 F1_O2 -.->|call effect / return state / may / &#40;target&#40;adjusted_target_method@ram:131584&#41; &amp;&amp; target&#40;adjustor_tail_thunk@ram:131328&#41;&#41;| F0_O4
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
 

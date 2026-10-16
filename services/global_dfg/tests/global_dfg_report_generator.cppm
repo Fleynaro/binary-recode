@@ -1354,6 +1354,47 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
     return "unknown";
 }
 
+/// Formats the context retained for one structured traversal frontier.
+/// @param frontier Bounded stop point with optional node, selected ranges, predicate, and call route.
+/// @param functions Report graph snapshots used to resolve a local node to a readable function label.
+/// @return Multiline label suitable for an orange Mermaid frontier node.
+[[nodiscard]] std::string traversal_frontier_label(
+    const recode::core::contracts::GlobalDfgTraversalFrontier& frontier,
+    std::span<const GlobalDfgReportFunction> functions) {
+    std::string label{"Traversal frontier\nreason: "};
+    label += frontier.reason.empty() ? "unspecified" : frontier.reason;
+    if (frontier.node) {
+        label += "\nnode: ";
+        label += traversal_node_label(*frontier.node, functions);
+    }
+    if (!frontier.ranges.empty()) {
+        label += "\nselected bits: ";
+        for (std::size_t index = 0U; index < frontier.ranges.size(); ++index) {
+            if (index != 0U)
+                label += ", ";
+            label += "[" + std::to_string(frontier.ranges[index].begin_bit) + "," +
+                     std::to_string(frontier.ranges[index].end_bit) + ")";
+        }
+    }
+    if (!frontier.guard.empty() && frontier.guard != "true")
+        label += "\nguard: " + normalize_storage_tokens(frontier.guard);
+    if (!frontier.call_chain.empty()) {
+        label += "\ncall chain: ";
+        for (std::size_t index = 0U; index < frontier.call_chain.size(); ++index) {
+            if (index != 0U)
+                label += " -> ";
+            label += frontier.call_chain[index];
+        }
+    } else if (frontier.call_context_id != 0U) {
+        label += "\ncall route id: " + std::to_string(frontier.call_context_id);
+        if (frontier.call_chain_truncated)
+            label += " (chain omitted; recover through the result call-context table)";
+    }
+    label += "\ncertainty: ";
+    label += traversal_certainty_text(frontier.certainty);
+    return label;
+}
+
 /// Writes one direction of a bounded traversal as a graph whose links preserve the service's returned alternatives.
 /// @param output Destination report stream; the caller owns it and later persists its complete contents.
 /// @param heading Markdown subheading distinguishing backward dependencies from forward consumers.
@@ -1372,7 +1413,9 @@ void write_traversal_diagram(std::ostringstream& output, std::string_view headin
     output << "Completeness: **" << (result.incomplete ? "partial" : "complete") << "**; reason: `"
            << markdown_cell(result.incomplete_reason.empty() ? "none" : result.incomplete_reason)
            << "`; traversed states: **" << result.visited_states << "**; nodes: **" << result.nodes.size()
-           << "**; edges: **" << result.edges.size() << "**. Arrows show this traversal's direction; dotted edges are "
+           << "**; edges: **" << result.edges.size() << "**; frontiers: **" << result.frontiers.size()
+           << (result.frontiers_truncated ? "+" : "")
+           << "**. Arrows show this traversal's direction; dotted edges are "
               "may/unknown alternatives.\n\n";
     output << std::string(3, static_cast<char>(96)) << "mermaid\ngraph LR\n";
     std::vector<GlobalDfgNodeRef> nodes = result.nodes;
@@ -1382,6 +1425,13 @@ void write_traversal_diagram(std::ostringstream& output, std::string_view headin
         if (std::ranges::find(nodes, edge.dependent) == nodes.end())
             nodes.push_back(edge.dependent);
     }
+    for (const auto& frontier : result.frontiers)
+        if (frontier.node && std::ranges::find(nodes, *frontier.node) == nodes.end())
+            nodes.push_back(*frontier.node);
+    auto origin_reference = recode::core::contracts::GlobalDfgNodeRef{
+        origin.function, origin.graph_version.value_or(0U), origin.node, origin.is_operation};
+    origin_reference.global_memory_location = origin.global_memory_location;
+    const auto origin_id = traversal_node_id(origin_reference, functions);
     std::set<std::string> node_styles;
     std::set<std::string> styled_node_ids;
     for (const auto& node : nodes) {
@@ -1424,6 +1474,10 @@ void write_traversal_diagram(std::ostringstream& output, std::string_view headin
                     label += " -> ";
                 label += edge.call_chain[index];
             }
+        } else if (edge.call_context_id != 0U) {
+            label += " / call route id " + std::to_string(edge.call_context_id);
+            if (edge.call_chain_truncated)
+                label += " (chain omitted; recover through the result call-context table)";
         }
         if (edge.global_memory_location) {
             const auto& location = *edge.global_memory_location;
@@ -1438,21 +1492,40 @@ void write_traversal_diagram(std::ostringstream& output, std::string_view headin
         output << traversal_node_id(source, functions) << mermaid_edge << mermaid_label(label, true) << "| "
                << traversal_node_id(destination, functions) << "\n";
     }
-    auto origin_reference = recode::core::contracts::GlobalDfgNodeRef{
-        origin.function, origin.graph_version.value_or(0U), origin.node, origin.is_operation};
-    origin_reference.global_memory_location = origin.global_memory_location;
-    const auto origin_id = traversal_node_id(origin_reference, functions);
     const auto origin_category_style = traversal_node_style_class(origin_reference, functions);
     const auto origin_style = origin_category_style.empty() ? "traversalOrigin" : origin_category_style + "Origin";
     if (!styled_node_ids.contains(origin_id))
         output << "class " << origin_id << " " << origin_style << ";\n";
     node_styles.insert(origin_style);
     write_mermaid_dfg_node_styles(output, node_styles);
-    if (result.incomplete) {
+    std::vector<std::string> structured_frontier_ids;
+    for (std::size_t index = 0U; index < result.frontiers.size(); ++index) {
+        const auto& frontier = result.frontiers[index];
+        const auto frontier_id = origin_id + (forward ? "_FORWARD_FRONTIER_" : "_BACKWARD_FRONTIER_") +
+                                 std::to_string(index);
+        output << frontier_id << "{{\"" << mermaid_label(traversal_frontier_label(frontier, functions))
+               << "\"}}\n";
+        const auto endpoint_id = frontier.node ? traversal_node_id(*frontier.node, functions) : origin_id;
+        // The frontier annotation extends from the last known state in the requested traversal direction.
+        // Reversing this annotation for a backward query would make the report contradict its own arrows.
+        output << endpoint_id << " -.->|incomplete frontier| " << frontier_id << "\n";
+        structured_frontier_ids.push_back(frontier_id);
+    }
+    if (result.frontiers_truncated) {
+        const auto omitted_id = origin_id + (forward ? "_FORWARD_FRONTIERS_OMITTED" : "_BACKWARD_FRONTIERS_OMITTED");
+        output << omitted_id << "{{\"Additional frontier locations omitted by the service cap\"}}\n"
+               << origin_id << " -.->|frontier cap| " << omitted_id << "\n";
+        structured_frontier_ids.push_back(omitted_id);
+    }
+    if (result.incomplete && result.frontiers.empty()) {
         const auto note_id = origin_id + (forward ? "_FORWARD_NOTE" : "_BACKWARD_NOTE");
         output << note_id << "{{\"Unresolved remainder: " << mermaid_label(result.incomplete_reason)
                << "\"}}\n" << origin_id << " -.->|incomplete frontier| " << note_id << "\n";
+        structured_frontier_ids.push_back(note_id);
     }
+    output << "classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;\n";
+    for (const auto& frontier_id : structured_frontier_ids)
+        output << "class " << frontier_id << " traversalFrontier;\n";
     output << std::string(3, static_cast<char>(96)) << "\n\n";
 }
 
@@ -1537,7 +1610,8 @@ void write_value_flow_diagram(std::ostringstream& output, std::string_view headi
     output << "Completeness: **" << (result.incomplete ? "partial" : "complete") << "**; reason: `"
            << markdown_cell(result.incomplete_reason.empty() ? "none" : result.incomplete_reason)
            << "`; visited states: **" << result.visited_states << "**; transitions: **"
-           << result.transitions.size()
+           << result.transitions.size() << "**; structured frontiers: **" << result.frontiers.size()
+           << (result.frontiers_truncated ? "+" : "")
            << "**. Arrows follow the requested traversal direction. Edge labels keep canonical source-to-destination "
               "bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are "
               "computed, conservative, may, or unresolved relations.\n\n";
@@ -1668,6 +1742,29 @@ void write_value_flow_diagram(std::ostringstream& output, std::string_view headi
                                              recode::core::contracts::GlobalDfgValueFlowPrecision::exact_mapping &&
                                          transition.certainty == recode::core::contracts::GlobalDfgProofState::must});
     }
+    for (std::size_t frontier_index = 0U; frontier_index < result.frontiers.size(); ++frontier_index) {
+        const auto& frontier = result.frontiers[frontier_index];
+        const auto frontier_id = "VF" + std::to_string(flow_index) + "_STOP" +
+                                 std::to_string(frontier_index);
+        nodes.emplace("frontier/" + frontier_id,
+                      std::pair{frontier_id, traversal_frontier_label(frontier, functions)});
+        frontier_ids.push_back(frontier_id);
+        const auto endpoint_id = frontier.node
+                                     ? node_id(*frontier.node, std::span{frontier.ranges})
+                                     : node_id(origin_reference, std::span{origin.ranges});
+        const auto label = std::string{"incomplete frontier / "} + frontier.reason + " / " +
+                           std::string{traversal_certainty_text(frontier.certainty)};
+        // Both traversal modes point from the currently reached state toward the unresolved continuation.
+        edges.push_back(RenderedEdge{endpoint_id, frontier_id, label, false});
+    }
+    if (result.frontiers_truncated) {
+        const auto frontier_id = "VF" + std::to_string(flow_index) + "_FRONTIERS_OMITTED";
+        nodes.emplace("frontier/" + frontier_id,
+                      std::pair{frontier_id, std::string{"Additional frontier locations omitted by service cap"}});
+        frontier_ids.push_back(frontier_id);
+        const auto endpoint_id = node_id(origin_reference, std::span{origin.ranges});
+        edges.push_back(RenderedEdge{endpoint_id, frontier_id, "frontier cap", false});
+    }
     // Keep a visible input/output boundary even when no returned edge touches the selected value.
     if (!origin_endpoint_seen)
         static_cast<void>(node_id(origin_reference, std::span{origin.ranges}));
@@ -1703,16 +1800,18 @@ void write_value_flow_diagram(std::ostringstream& output, std::string_view headi
 /// @param service Installed service used to read explicit interprocedural candidate overlays.
 /// @param output Destination Markdown stream owned by the complete report generator.
 /// @param functions Ordered function snapshots included in this report; their order defines stable Mermaid IDs.
+/// @param query_policy Immutable target view used consistently for all rendered call boundaries.
 /// @return No value; appends a Mermaid call graph with explicit out-of-report and unresolved target nodes.
 /// @note External overlays match exact FunctionKeys; direct constant targets link only when one report graph has the
 ///       same entry address.
 void write_call_graph(const recode::core::contracts::IGlobalDataFlowService& service, std::ostringstream& output,
-                      std::span<const GlobalDfgReportFunction> functions) {
+                      std::span<const GlobalDfgReportFunction> functions,
+                      const recode::core::contracts::GlobalDfgQueryPolicy& query_policy) {
     using recode::core::contracts::GlobalDfgCallKind;
     std::map<std::string, recode::core::contracts::GlobalDfgCallTargetSnapshot> target_snapshots;
     for (const auto& function : functions) {
         for (const auto& call : function.graph->call_boundaries) {
-            const auto targets = service.get_call_targets(call.id);
+            const auto targets = service.get_call_targets(call.id, query_policy);
             if (targets)
                 target_snapshots.emplace(call.id, *targets);
         }
@@ -1900,6 +1999,7 @@ void write_call_graph(const recode::core::contracts::IGlobalDataFlowService& ser
 /// @param call_input_observations Typed caller-state resolutions for explicitly demanded callee-entry locations.
 /// @param traversal_observations Both bounded slice results for every selected value origin.
 /// @param value_flow_observations Optional transparent bit-range routes, kept last in each report.
+/// @param query_policy Target overlay and budgets shared by the report's call graph and traversal queries.
 /// @return Complete Markdown text with raw input, tables, and visual graph diagrams.
 [[nodiscard]] std::string generate_report(
     const recode::core::contracts::IGlobalDataFlowService& service, std::string_view test_name,
@@ -1908,11 +2008,20 @@ void write_call_graph(const recode::core::contracts::IGlobalDataFlowService& ser
     std::span<const GlobalDfgContextReportObservation> context_observations,
     std::span<const GlobalDfgCallInputReportObservation> call_input_observations,
     std::span<const GlobalDfgTraversalReportObservation> traversal_observations,
-    std::span<const GlobalDfgValueFlowReportObservation> value_flow_observations) {
+    std::span<const GlobalDfgValueFlowReportObservation> value_flow_observations,
+    const recode::core::contracts::GlobalDfgQueryPolicy& query_policy) {
     using recode::core::contracts::GlobalDfgRegisterWriteMode;
     std::ostringstream output;
     output << "# Global DFG Integration Report: " << test_name << "\n\n" << description << "\n\n";
-    write_call_graph(service, output, functions);
+    write_call_graph(service, output, functions, query_policy);
+    if (query_policy.analysis_target_overlay) {
+        output << "## Analysis-owned target view\n\n"
+               << "Interprocedural queries use immutable view `"
+               << markdown_cell(query_policy.analysis_target_overlay->session_identity)
+               << "` (epoch " << query_policy.analysis_target_overlay->epoch << ") pinned to Global DFG target revision "
+               << query_policy.analysis_target_overlay->source_target_snapshot_version << ". This view supplies the "
+                  "call graph and traversal queries without publishing derived rows into the shared target registry.\n\n";
+    }
     output << "## Analysis boundary\n\n";
     output << "Input is hand-authored canonical Low P-code plus decoded instruction flow. The commented C sketches "
               "are explanatory fixture context only; they do not participate in graph construction. No decompiler "
@@ -2026,11 +2135,11 @@ void write_call_graph(const recode::core::contracts::IGlobalDataFlowService& ser
             output << "- " << observation << "\n";
         if (!call_input_observations.empty()) {
             output << "\n### Interprocedural call input resolution\n\n";
-            output << "These rows show demand-driven `resolve_call_input` results. A raw `LOAD` reads memory "
-                      "contents, so its stack/global bytes do not appear as local entry-storage rows in the input "
-                      "table; the local graph keeps the `LOAD` and its address dependencies, while this query "
-                      "shows the caller-side memory source when it can be proven. Potential stack and global "
-                      "locations are not eagerly materialized as persistent entry nodes.\n\n";
+            output << "These rows show demand-driven `resolve_call_input` results for ABI-selected register "
+                      "arguments and stack slots consumed by real callee `LOAD` operations. Stack/global bytes "
+                      "remain memory reads in the local graph rather than fabricated entry registers; the query "
+                      "shows the caller-side source and the exact callee `LOAD` when that route is available. "
+                      "Potential locations are not eagerly materialized as persistent entry nodes.\n\n";
             output << "| Call site | Callee function | Requested callee location | Callee LOAD | Resolved value / guard | "
                       "Caller STORE evidence | Result |\n"
                       "|---|---|---|---|---|---|---|\n";
@@ -2158,6 +2267,7 @@ export [[nodiscard]] std::string_view report_category_for_name(std::string_view 
 /// @param trim_terminal_blank_line True to remove one extra terminal Markdown blank line for a new standalone golden.
 /// @param value_flow_origins Explicit value/range selections rendered as operation-transparent route diagrams.
 /// @param report_roots Optional per-example report roots; defaults to the Global DFG suite's shared roots.
+/// @param query_policy Optional query-local target view applied to call, slice, and value-flow queries.
 /// @return No value; GoogleTest records write, read, or full-text comparison failures.
 export void verify_function_report(const recode::core::contracts::IGlobalDataFlowService& service,
                                    std::string test_name, std::string description,
@@ -2168,7 +2278,8 @@ export void verify_function_report(const recode::core::contracts::IGlobalDataFlo
                                    std::vector<recode::core::contracts::GlobalDfgSliceOrigin> traversal_origins = {},
                                    bool trim_terminal_blank_line = false,
                                    std::vector<recode::core::contracts::GlobalDfgValueFlowOrigin> value_flow_origins = {},
-                                   std::optional<GlobalDfgReportRoots> report_roots = std::nullopt) {
+                                   std::optional<GlobalDfgReportRoots> report_roots = std::nullopt,
+                                   recode::core::contracts::GlobalDfgQueryPolicy query_policy = {}) {
     ASSERT_FALSE(test_name.empty());
     ASSERT_FALSE(functions.empty());
     ASSERT_TRUE(std::ranges::all_of(functions, [](const auto& function) {
@@ -2190,8 +2301,8 @@ export void verify_function_report(const recode::core::contracts::IGlobalDataFlo
                                 std::format("{:x}", location.start_address) + " / " +
                                 std::to_string(location.size_bytes) + " bytes";
             observation.origin = origin;
-            observation.backward = service.backward_slice(origin);
-            observation.forward = service.forward_slice(origin);
+            observation.backward = service.backward_slice(origin, query_policy);
+            observation.forward = service.forward_slice(origin, query_policy);
             auto expected_origin = recode::core::contracts::GlobalDfgNodeRef{};
             expected_origin.global_memory_location = origin.global_memory_location;
             for (const auto* result : {&observation.backward, &observation.forward}) {
@@ -2231,8 +2342,8 @@ export void verify_function_report(const recode::core::contracts::IGlobalDataFlo
                             std::string{value_kind_text(value->kind)} + " / " +
                             storage_text(*value->storage, owner->register_names);
         observation.origin = pinned_origin;
-        observation.backward = service.backward_slice(pinned_origin);
-        observation.forward = service.forward_slice(pinned_origin);
+        observation.backward = service.backward_slice(pinned_origin, query_policy);
+        observation.forward = service.forward_slice(pinned_origin, query_policy);
         for (const auto* result : {&observation.backward, &observation.forward}) {
             EXPECT_TRUE(std::ranges::find(result->nodes,
                 recode::core::contracts::GlobalDfgNodeRef{owner->graph->function, owner->graph->graph_version,
@@ -2306,8 +2417,10 @@ export void verify_function_report(const recode::core::contracts::IGlobalDataFlo
         observation.label = owner->input.function.name + " / V" + std::to_string(value->id) + " / " +
                             storage_text(*value->storage, owner->register_names) + " / selected bits " +
                             value_flow_ranges_text(origin.ranges);
-        observation.backward = service.backward_value_flow(origin);
-        observation.forward = service.forward_value_flow(origin);
+        recode::core::contracts::GlobalDfgValueFlowPolicy value_flow_policy;
+        value_flow_policy.query = query_policy;
+        observation.backward = service.backward_value_flow(origin, value_flow_policy);
+        observation.forward = service.forward_value_flow(origin, value_flow_policy);
         // The range contract is reviewed at its semantic boundary so computed support cannot be mistaken for copying.
         const auto verify_result = [&](const auto& result) {
             const auto origin_ref = recode::core::contracts::GlobalDfgNodeRef{
@@ -2340,7 +2453,7 @@ export void verify_function_report(const recode::core::contracts::IGlobalDataFlo
     }
     auto generated = generate_report(service, test_name, description, functions, observations,
                                      context_observations, call_input_observations, traversal_observations,
-                                     value_flow_observations);
+                                     value_flow_observations, query_policy);
     if (trim_terminal_blank_line && generated.ends_with("\n\n"))
         generated.pop_back();
     // Shape delimiters inside link labels must remain entity-escaped so the Mermaid lexer cannot consume range or guard text.
@@ -2348,6 +2461,68 @@ export void verify_function_report(const recode::core::contracts::IGlobalDataFlo
     EXPECT_FALSE(unsafe_link_label_line)
         << "A Mermaid edge label has a missing closing delimiter or raw shape token on generated report line "
         << (unsafe_link_label_line ? std::to_string(*unsafe_link_label_line) : "none");
+    // A frontier is the unresolved continuation after the last reached state, so its annotation arrow must leave
+    // that state in both traversal directions; this catches report-only direction inversions independently of DFG edges.
+    const auto has_outgoing_mermaid_edge = [&](std::string_view destination) {
+        std::size_t line_begin = 0U;
+        while (line_begin < generated.size()) {
+            const auto line_end = generated.find('\n', line_begin);
+            const auto line = std::string_view{generated}.substr(
+                line_begin, (line_end == std::string::npos ? generated.size() : line_end) - line_begin);
+            const bool is_edge = line.find(" -->|") != std::string_view::npos ||
+                                 line.find(" -.->|") != std::string_view::npos;
+            if (is_edge && line.ends_with(" " + std::string{destination}))
+                return true;
+            if (line_end == std::string::npos)
+                break;
+            line_begin = line_end + 1U;
+        }
+        return false;
+    };
+    for (std::size_t traversal_index = 0U; traversal_index < traversal_observations.size(); ++traversal_index) {
+        const auto& traversal = traversal_observations[traversal_index];
+        recode::core::contracts::GlobalDfgNodeRef origin_reference{
+            traversal.origin.function, traversal.origin.graph_version.value_or(0U), traversal.origin.node,
+            traversal.origin.is_operation};
+        origin_reference.global_memory_location = traversal.origin.global_memory_location;
+        const auto origin_id = traversal_node_id(origin_reference, functions);
+        const auto verify_frontier_edges = [&](const auto& result, bool forward) {
+            const auto direction = forward ? "_FORWARD_FRONTIER_" : "_BACKWARD_FRONTIER_";
+            for (std::size_t frontier_index = 0U; frontier_index < result.frontiers.size(); ++frontier_index) {
+                const auto frontier_id = origin_id + direction + std::to_string(frontier_index);
+                EXPECT_TRUE(has_outgoing_mermaid_edge(frontier_id))
+                    << "Traversal frontier " << frontier_id
+                    << " must be the destination of its dotted continuation arrow.";
+            }
+            if (result.frontiers_truncated) {
+                const auto frontier_id = origin_id +
+                    (forward ? "_FORWARD_FRONTIERS_OMITTED" : "_BACKWARD_FRONTIERS_OMITTED");
+                EXPECT_TRUE(has_outgoing_mermaid_edge(frontier_id))
+                    << "The bounded frontier-summary node must remain downstream in traversal order.";
+            }
+        };
+        verify_frontier_edges(traversal.backward, false);
+        verify_frontier_edges(traversal.forward, true);
+    }
+    for (std::size_t flow_index = 0U; flow_index < value_flow_observations.size(); ++flow_index) {
+        const auto& flow = value_flow_observations[flow_index];
+        const auto verify_frontier_edges = [&](const auto& result) {
+            for (std::size_t frontier_index = 0U; frontier_index < result.frontiers.size(); ++frontier_index) {
+                const auto frontier_id = "VF" + std::to_string(flow_index) + "_STOP" +
+                                         std::to_string(frontier_index);
+                EXPECT_TRUE(has_outgoing_mermaid_edge(frontier_id))
+                    << "Value-flow frontier " << frontier_id
+                    << " must be the destination of its dotted continuation arrow.";
+            }
+            if (result.frontiers_truncated) {
+                const auto frontier_id = "VF" + std::to_string(flow_index) + "_FRONTIERS_OMITTED";
+                EXPECT_TRUE(has_outgoing_mermaid_edge(frontier_id))
+                    << "The bounded value-flow frontier summary must remain downstream in traversal order.";
+            }
+        };
+        verify_frontier_edges(flow.backward);
+        verify_frontier_edges(flow.forward);
+    }
     // Read tables are a public test artifact: protect their explanations and the link from provenance back to a
     // concrete Low P-code operand so a report cannot regress to opaque storage IDs without failing its owner test.
     EXPECT_NE(generated.find("Entry-origin storage read"), std::string::npos);
@@ -2368,7 +2543,7 @@ export void verify_function_report(const recode::core::contracts::IGlobalDataFlo
         EXPECT_NE(generated.find("CALL_F" + std::to_string(caller_index) + "([\""), std::string::npos)
             << "Every function in the report must have one call-graph vertex.";
         for (const auto& call : caller_graph.call_boundaries) {
-            const auto target_snapshot = service.get_call_targets(call.id);
+            const auto target_snapshot = service.get_call_targets(call.id, query_policy);
             if (target_snapshot && target_snapshot->explicit_overlay) {
                 const bool has_candidates = !target_snapshot->functions.empty() || !target_snapshot->entries.empty();
                 if (has_candidates) {
@@ -2468,6 +2643,16 @@ export void verify_function_report(const recode::core::contracts::IGlobalDataFlo
         // Exact aliases in these fixtures must appear with their coordinates and widths, not as unexplained names.
         for (const auto& [identity, alias] : function.register_names) {
             if (!identity.starts_with("register:"))
+                continue;
+            const bool used_by_local_input = std::ranges::any_of(
+                function.graph->local_input_reads, [&](const auto& read) {
+                    const auto read_identity = "register:0x" + std::format("{:x}", read.storage.offset) + ":" +
+                                               std::to_string(read.storage.size);
+                    return identity == read_identity;
+                });
+            // The report may name every ABI register for call-profile readability; only actual local entry reads
+            // are required to show the alias in the local input-evidence section.
+            if (!used_by_local_input)
                 continue;
             EXPECT_NE(generated.find(alias + " (register offset "), std::string::npos)
                 << "Read evidence must keep the byte range visible for fixture alias " << alias;
@@ -2571,9 +2756,10 @@ export namespace recode::services::global_dfg::report {
         return "bitfields";
     if (contains("Fastcall") || contains("PartialAl") || contains("PartialEax") ||
         contains("ConditionalRaxWrite") || contains("FifthStackPointer") ||
-        contains("ReusedFifthArgument"))
+        contains("ReusedFifthArgument") || contains("Sret"))
         return "abi";
-    if (contains("Pointer") || contains("OutParameter") || contains("Memory") ||
+    if (contains("Pointer") || contains("Handle") || contains("Compressed") || contains("Relative") ||
+        contains("OutParameter") || contains("Memory") ||
         contains("UnreachableCalleeExits") || contains("LoopCarriedCallee"))
         return "memory";
     if (contains("Transit") || contains("Return") || contains("Sequential") || contains("Recursion") ||

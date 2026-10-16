@@ -533,7 +533,7 @@ Each diagram starts at a selected register, unique-space, or constant-space valu
 
 #### Backward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **5**; nodes: **5**; edges: **4**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **5**; nodes: **5**; edges: **4**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -550,11 +550,12 @@ F1_O1 -->|value / def-use / must / &#40;target&#40;empty_Z@ram:75776&#41; &amp;&
 F1_V1 -->|value / def-use / must / &#40;target&#40;empty_Z@ram:75776&#41; &amp;&amp; target&#40;return_eax_Y@ram:75520&#41;&#41;| F1_O1
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
 
 #### Forward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **5**; nodes: **5**; edges: **4**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **5**; nodes: **5**; edges: **4**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -569,13 +570,14 @@ F3_V3 -->|value / def-use / must| F3_O5
 F3_O4 -->|value / def-use / must| F3_V3
 F3_O5 -->|value / def-use / must| F3_V4
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
 
 ### Traversal 2: mixed_return_caller / V2 call effect / XMM0_Da
 
 #### Backward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **5**; nodes: **5**; edges: **4**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **5**; nodes: **5**; edges: **4**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -592,11 +594,12 @@ F0_O1 -->|value / def-use / must / &#40;target&#40;empty_Z@ram:75776&#41; &amp;&
 F0_V1 -->|value / def-use / must / &#40;target&#40;empty_Z@ram:75776&#41; &amp;&amp; target&#40;return_eax_Y@ram:75520&#41; &amp;&amp; target&#40;return_xmm_X@ram:75264&#41;&#41;| F0_O1
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
 
 #### Forward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3**; edges: **2**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3**; edges: **2**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -607,5 +610,6 @@ F3_O5["mixed_return_caller / O5 FLOAT_ADD<br/>ram:0x12904<br/>writes sum<br/>inp
 F3_V2 -->|value / def-use / must| F3_O5
 F3_O5 -->|value / def-use / must| F3_V4
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
 

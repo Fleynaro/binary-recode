@@ -218,7 +218,7 @@ Each diagram starts at a selected register, unique-space, or constant-space valu
 
 #### Backward traversal
 
-Completeness: **partial**; reason: `unmodeled_dependency_relation`; traversed states: **4**; nodes: **4**; edges: **3**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `unmodeled_dependency_relation`; traversed states: **4**; nodes: **4**; edges: **3**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -236,13 +236,15 @@ F0_V1 -->|value / def-use / must| F0_O1
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V1_BACKWARD_NOTE{{"Unresolved remainder: unmodeled_dependency_relation"}}
-F0_V1 -.->|incomplete frontier| F0_V1_BACKWARD_NOTE
+F0_V1_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>node: simd_wide_store_narrow_load / V4 constant<br/>0x1:8<br/>0x1<br/>guard: unknown<br/>certainty: unknown"}}
+F0_V4 -.->|incomplete frontier| F0_V1_BACKWARD_FRONTIER_0
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+class F0_V1_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
 
 #### Forward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **7**; nodes: **7**; edges: **6**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **7**; nodes: **7**; edges: **6**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -265,6 +267,7 @@ F0_O3 -->|value / def-use / must| F0_V2
 F0_O4 -->|value / def-use / must| F0_V3
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
 
 ### Transparent bit-range value flow
@@ -275,22 +278,28 @@ The service keeps every P-code operation in the canonical graph, then returns th
 
 #### Backward value-flow traversal
 
-Completeness: **partial**; reason: `unmodeled_dependency_relation`; visited states: **1**; transitions: **1**. Arrows follow the requested traversal direction. Edge labels keep canonical source-to-destination bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are computed, conservative, may, or unresolved relations.
+Completeness: **partial**; reason: `unmodeled_dependency_relation`; visited states: **1**; transitions: **1**; structured frontiers: **1**. Arrows follow the requested traversal direction. Edge labels keep canonical source-to-destination bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are computed, conservative, may, or unresolved relations.
 
 ```mermaid
 graph LR
 VF0_N0(["simd_wide_store_narrow_load / V1 SSA output<br/>XMM0_vector<br/>def O1<br/>selected bits [32,64&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF0_N3(["simd_wide_store_narrow_load / V4 constant<br/>0x1:8<br/>0x1<br/>selected bits [32,64&#41;"])
 VF0_FRONTIER0(["External or unresolved source frontier"])
+VF0_STOP0(["Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>node: simd_wide_store_narrow_load / V4 constant<br/>0x1:8<br/>0x1<br/>selected bits: [32,64&#41;<br/>guard: unknown<br/>certainty: unknown"])
 VF0_N0 -.->|unresolved dependency / source bits none to destination bits &#91;32,64&#41; / LOAD / role payload / LOAD is a memory-content frontier until a range-aware predecessor is proven / mapping unresolved / unknown / witnessed by simd_wide_store_narrow_load / O1 LOAD<br/>ram:0x1a000<br/>writes XMM0_vector<br/>inputs 0x1:8, 0x5000:8| VF0_FRONTIER0
+VF0_N3 -.->|incomplete frontier / unmodeled_dependency_relation / unknown| VF0_STOP0
 class VF0_N0 valueFlowOrigin;
+class VF0_N3 constantValue;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class VF0_FRONTIER0 flowFrontier;
+class VF0_STOP0 flowFrontier;
 ```
 
 #### Forward value-flow traversal
 
-Completeness: **partial**; reason: `memory_byte_order_unavailable`; visited states: **3**; transitions: **4**. Arrows follow the requested traversal direction. Edge labels keep canonical source-to-destination bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are computed, conservative, may, or unresolved relations.
+Completeness: **partial**; reason: `memory_byte_order_unavailable`; visited states: **3**; transitions: **4**; structured frontiers: **1**. Arrows follow the requested traversal direction. Edge labels keep canonical source-to-destination bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are computed, conservative, may, or unresolved relations.
 
 ```mermaid
 graph LR
@@ -299,43 +308,49 @@ VF0_N4(["simd_wide_store_narrow_load / O5 STORE<br/>ram:0x1a004<br/>inputs 0x1:8
 VF0_N1(["simd_wide_store_narrow_load / V1 SSA output<br/>XMM0_vector<br/>def O1<br/>selected bits [32,64&#41;<br/>[TRAVERSAL ORIGIN]"])
 VF0_N0(["simd_wide_store_narrow_load / V2 SSA output<br/>XMM1_Db<br/>def O3<br/>selected bits [0,32&#41;"])
 VF0_N3(["simd_wide_store_narrow_load / V3 SSA output<br/>XMM1_Db<br/>def O4<br/>selected bits [0,32&#41;"])
+VF0_STOP0(["Traversal frontier<br/>reason: memory_byte_order_unavailable<br/>node: simd_wide_store_narrow_load / V1 SSA output<br/>XMM0_vector<br/>def O1<br/>selected bits: [32,64&#41;<br/>guard: unknown<br/>certainty: unknown"])
 VF0_N1 -.->|unresolved dependency / source bits &#91;32,64&#41; to destination bits &#91;0,32&#41; / LOAD / role payload / Partial memory projection needs explicit target byte order / mapping unresolved / witnessed by simd_wide_store_narrow_load / O3 LOAD<br/>ram:0x1a002<br/>writes XMM1_Db<br/>inputs 0x1:8, 0x6004:8, simd_wide_store_narrow_load / O2 STORE<br/>ram:0x1a001<br/>inputs 0x1:8, 0x6000:8, XMM0_vector| VF0_N0
 VF0_N1 -->|exact identity / source bits &#91;32,64&#41; to destination bits &#91;32,64&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by simd_wide_store_narrow_load / O2 STORE<br/>ram:0x1a001<br/>inputs 0x1:8, 0x6000:8, XMM0_vector| VF0_N2
 VF0_N0 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / FLOAT_MULT / role payload / FLOAT_MULT computes result bits from the selected input / conservative support / witnessed by simd_wide_store_narrow_load / O4 FLOAT_MULT<br/>ram:0x1a003<br/>writes XMM1_Db<br/>inputs XMM1_Db, 0x40000000:4| VF0_N3
 VF0_N3 -->|exact identity / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by simd_wide_store_narrow_load / O5 STORE<br/>ram:0x1a004<br/>inputs 0x1:8, 0x7000:8, XMM1_Db| VF0_N4
+VF0_N1 -.->|incomplete frontier / memory_byte_order_unavailable / unknown| VF0_STOP0
 class VF0_N1 valueFlowOrigin;
 class VF0_N2 loadStoreOperation;
 class VF0_N4 loadStoreOperation;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-VF0_UNRESOLVED{{"Unresolved query remainder: memory_byte_order_unavailable"}}
-VF0_N1 -.->|query-level incomplete frontier| VF0_UNRESOLVED
-class VF0_UNRESOLVED flowFrontier;
+class VF0_STOP0 flowFrontier;
 ```
 
 #### Value-flow selection 2: simd_wide_store_narrow_load / V2 / XMM1_Db / selected bits [0,32)
 
 #### Backward value-flow traversal
 
-Completeness: **partial**; reason: `unmodeled_dependency_relation`; visited states: **2**; transitions: **2**. Arrows follow the requested traversal direction. Edge labels keep canonical source-to-destination bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are computed, conservative, may, or unresolved relations.
+Completeness: **partial**; reason: `unmodeled_dependency_relation`; visited states: **2**; transitions: **2**; structured frontiers: **1**. Arrows follow the requested traversal direction. Edge labels keep canonical source-to-destination bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are computed, conservative, may, or unresolved relations.
 
 ```mermaid
 graph LR
 VF1_N1(["simd_wide_store_narrow_load / V1 SSA output<br/>XMM0_vector<br/>def O1<br/>selected bits [0,128&#41;"])
 VF1_N0(["simd_wide_store_narrow_load / V2 SSA output<br/>XMM1_Db<br/>def O3<br/>selected bits [0,32&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF1_N4(["simd_wide_store_narrow_load / V6 constant<br/>0x6000:8<br/>0x6000<br/>selected bits [0,32&#41;"])
 VF1_FRONTIER1(["External or unresolved source frontier"])
+VF1_STOP0(["Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>node: simd_wide_store_narrow_load / V6 constant<br/>0x6000:8<br/>0x6000<br/>selected bits: [0,32&#41;<br/>guard: unknown<br/>certainty: unknown"])
 VF1_N0 -.->|unresolved dependency / source bits &#91;0,128&#41; to destination bits &#91;0,32&#41; / LOAD / role payload / Partial memory projection needs explicit target byte order / mapping unresolved / witnessed by simd_wide_store_narrow_load / O3 LOAD<br/>ram:0x1a002<br/>writes XMM1_Db<br/>inputs 0x1:8, 0x6004:8, simd_wide_store_narrow_load / O2 STORE<br/>ram:0x1a001<br/>inputs 0x1:8, 0x6000:8, XMM0_vector| VF1_N1
 VF1_N1 -.->|unresolved dependency / source bits none to destination bits &#91;0,128&#41; / LOAD / role payload / LOAD is a memory-content frontier until a range-aware predecessor is proven / mapping unresolved / unknown / witnessed by simd_wide_store_narrow_load / O1 LOAD<br/>ram:0x1a000<br/>writes XMM0_vector<br/>inputs 0x1:8, 0x5000:8| VF1_FRONTIER1
+VF1_N4 -.->|incomplete frontier / unmodeled_dependency_relation / unknown| VF1_STOP0
 class VF1_N0 valueFlowOrigin;
+class VF1_N4 constantValue;
+classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class VF1_FRONTIER1 flowFrontier;
+class VF1_STOP0 flowFrontier;
 ```
 
 #### Forward value-flow traversal
 
-Completeness: **complete**; reason: `none`; visited states: **2**; transitions: **2**. Arrows follow the requested traversal direction. Edge labels keep canonical source-to-destination bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are computed, conservative, may, or unresolved relations.
+Completeness: **complete**; reason: `none`; visited states: **2**; transitions: **2**; structured frontiers: **0**. Arrows follow the requested traversal direction. Edge labels keep canonical source-to-destination bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are computed, conservative, may, or unresolved relations.
 
 ```mermaid
 graph LR

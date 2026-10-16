@@ -296,9 +296,6 @@ private:
             auto& target = graph_.blocks[static_cast<std::size_t>(*destination - 1U)];
             edge.incoming_ordinal = static_cast<std::uint32_t>(target.predecessors.size());
             target.predecessors.push_back(edge.id);
-            edge.is_back_edge = *destination <= source;
-            if (edge.is_back_edge)
-                target.is_loop_header = true;
         } else if (unresolved_exit) {
             graph_.cfg_incomplete = true;
         }
@@ -482,11 +479,53 @@ private:
                 }
             }
         }
+        mark_cfg_cycle_edges();
         span.attribute("recode.global_dfg.block_count", static_cast<std::int64_t>(graph_.blocks.size()));
         span.attribute("recode.global_dfg.edge_count", static_cast<std::int64_t>(graph_.cfg_edges.size()));
+        span.attribute("recode.global_dfg.back_edge_count", static_cast<std::int64_t>(std::ranges::count_if(
+                           graph_.cfg_edges, &GlobalDfgCfgEdge::is_back_edge)));
         span.attribute("recode.global_dfg.cfg_incomplete", graph_.cfg_incomplete);
         span.result(graph_.cfg_incomplete ? "partial" : "ok");
         return {};
+    }
+
+    /// Marks DFS cycle-closing edges independently of block IDs or code-address order.
+    /// @return No value; annotates one or more edges for every local CFG cycle and records each target loop header.
+    /// @post Removing marked edges leaves an acyclic graph, which lets guard propagation process arbitrary layouts.
+    void mark_cfg_cycle_edges() {
+        std::vector<std::uint8_t> color(graph_.blocks.size(), 0U);
+        for (std::size_t start = 0U; start < graph_.blocks.size(); ++start) {
+            if (color[start] != 0U)
+                continue;
+            color[start] = 1U;
+            std::vector<std::pair<std::size_t, std::size_t>> pending{{start, 0U}};
+            while (!pending.empty()) {
+                auto& [source, next_edge] = pending.back();
+                const auto& successors = graph_.blocks[source].successors;
+                if (next_edge >= successors.size()) {
+                    color[source] = 2U;
+                    pending.pop_back();
+                    continue;
+                }
+
+                const auto edge_id = successors[next_edge++];
+                if (edge_id == 0U || edge_id > graph_.cfg_edges.size())
+                    continue;
+                auto& edge = graph_.cfg_edges[static_cast<std::size_t>(edge_id - 1U)];
+                if (!edge.destination || *edge.destination == 0U || *edge.destination > graph_.blocks.size())
+                    continue;
+                const auto destination = static_cast<std::size_t>(*edge.destination - 1U);
+                if (color[destination] == 0U) {
+                    // The explicit stack keeps malformed or deeply nested machine CFGs off the native call stack.
+                    color[destination] = 1U;
+                    pending.emplace_back(destination, 0U);
+                } else if (color[destination] == 1U) {
+                    // A gray destination is an ancestor on this DFS path, so the edge closes a real CFG cycle.
+                    edge.is_back_edge = true;
+                    graph_.blocks[destination].is_loop_header = true;
+                }
+            }
+        }
     }
 
     /// Computes immediate dominators with Lengauer-Tarjan so long straight-line functions stay linear in storage.
@@ -1311,29 +1350,72 @@ private:
         }
     }
 
-    /// Finds a simple base-plus-constant address expression without applying a type or alias assumption.
+    /// Folds a bounded chain of constant pointer additions/subtractions without applying a type or alias assumption.
     /// @param value_id SSA value used as a memory address.
-    /// @return Optional base storage and signed offset when one Low P-code add is sufficient.
+    /// @param depth Number of constant-add nodes already followed; the bound prevents malformed chains from
+    ///              consuming unbounded builder stack.
+    /// @return Optional base storage and signed byte displacement when the expression has one symbolic base.
     [[nodiscard]] std::pair<std::optional<StorageLocation>, std::optional<std::int64_t>>
-    normalize_address(GlobalDfgId value_id) const {
+    normalize_address(GlobalDfgId value_id, std::size_t depth = 0U) const {
         const auto& address_value = graph_.values[value_indices_.at(value_id)];
+        const auto opaque_address = std::pair{address_value.storage, std::optional<std::int64_t>{}};
         if (!address_value.defining_operation)
             return {address_value.storage, address_value.storage ? std::optional<std::int64_t>{0} : std::nullopt};
+        if (depth >= 64U)
+            return opaque_address;
         const auto& definition = graph_.operations[operation_positions_.at(*address_value.defining_operation).graph_ordinal];
-        if (definition.low_pcode.opcode != PcodeOpcode::int_add || definition.inputs.size() != 2U)
+        const bool is_add = definition.low_pcode.opcode == PcodeOpcode::int_add;
+        const bool is_subtract = definition.low_pcode.opcode == PcodeOpcode::int_sub;
+        if ((!is_add && !is_subtract) || definition.inputs.size() != 2U)
             return {address_value.storage, address_value.storage ? std::optional<std::int64_t>{0} : std::nullopt};
         const auto& first = graph_.values[value_indices_.at(definition.inputs[0])];
         const auto& second = graph_.values[value_indices_.at(definition.inputs[1])];
-        const GlobalDfgValue* base = &first;
-        const GlobalDfgValue* offset = &second;
-        if (first.kind == GlobalDfgValueKind::constant) {
+        /// Interprets a P-code constant as a signed two's-complement byte displacement at its declared width.
+        /// @param value Candidate constant whose storage width bounds sign extension.
+        /// @return Signed displacement when it fits the service's 64-bit address model.
+        const auto signed_offset = [](const GlobalDfgValue& value) -> std::optional<std::int64_t> {
+            if (value.kind != GlobalDfgValueKind::constant || !value.constant_value || !value.storage ||
+                value.storage->size == 0U || value.storage->size > sizeof(std::uint64_t))
+                return std::nullopt;
+            const auto bit_width = static_cast<unsigned>(value.storage->size * 8U);
+            const auto mask = bit_width == 64U ? std::numeric_limits<std::uint64_t>::max()
+                                               : (std::uint64_t{1} << bit_width) - 1U;
+            const auto raw = *value.constant_value & mask;
+            const auto sign_bit = std::uint64_t{1} << (bit_width - 1U);
+            if ((raw & sign_bit) == 0U)
+                return static_cast<std::int64_t>(raw);
+            const auto magnitude = ((~raw) & mask) + 1U;
+            if (magnitude == (std::uint64_t{1} << 63U))
+                return std::numeric_limits<std::int64_t>::min();
+            return -static_cast<std::int64_t>(magnitude);
+        };
+
+        const GlobalDfgValue* base{};
+        const GlobalDfgValue* displacement{};
+        if (is_add && first.kind == GlobalDfgValueKind::constant) {
             base = &second;
-            offset = &first;
+            displacement = &first;
+        } else if (second.kind == GlobalDfgValueKind::constant) {
+            base = &first;
+            displacement = &second;
+        } else {
+            return opaque_address;
         }
-        if (!base->storage || !offset->constant_value ||
-            *offset->constant_value > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
-            return {address_value.storage, std::nullopt};
-        return {base->storage, static_cast<std::int64_t>(*offset->constant_value)};
+        auto delta = signed_offset(*displacement);
+        if (!delta)
+            return opaque_address;
+        if (is_subtract) {
+            if (*delta == std::numeric_limits<std::int64_t>::min())
+                return opaque_address;
+            *delta = -*delta;
+        }
+        const auto [normalized_base, normalized_offset] = normalize_address(base->id, depth + 1U);
+        if (!normalized_base || !normalized_offset)
+            return opaque_address;
+        if ((*delta > 0 && *normalized_offset > std::numeric_limits<std::int64_t>::max() - *delta) ||
+            (*delta < 0 && *normalized_offset < std::numeric_limits<std::int64_t>::min() - *delta))
+            return opaque_address;
+        return {normalized_base, *normalized_offset + *delta};
     }
 
     /// Builds conservative memory content and address indexes without claiming exact heap aliases.
@@ -1572,6 +1654,128 @@ private:
         return expression.size() <= 512U ? expression : "unknown(condition_budget)";
     }
 
+    /// Returns a bit width only when byte-to-bit conversion fits the public typed-predicate field.
+    /// @param storage Machine slice whose byte size defines the comparison operand width.
+    /// @return Exact width in bits, or zero when storage is absent or outside the contract range.
+    [[nodiscard]] static std::uint32_t predicate_operand_width(const std::optional<StorageLocation>& storage) {
+        if (!storage || storage->size == 0U ||
+            storage->size > std::numeric_limits<std::uint32_t>::max() / 8U)
+            return 0U;
+        return static_cast<std::uint32_t>(storage->size * 8U);
+    }
+
+    /// Negates one typed comparison while preserving its original operand ordering and SSA provenance.
+    /// @param predicate Predicate atom selected by one branch edge.
+    /// @return No value; changes only its effective logical comparison operator.
+    static void invert_typed_predicate(GlobalDfgTypedPredicate& predicate) {
+        switch (predicate.predicate) {
+            case GlobalDfgPredicateOperator::equal:
+                predicate.predicate = GlobalDfgPredicateOperator::not_equal;
+                break;
+            case GlobalDfgPredicateOperator::not_equal:
+                predicate.predicate = GlobalDfgPredicateOperator::equal;
+                break;
+            case GlobalDfgPredicateOperator::signed_less:
+                predicate.predicate = GlobalDfgPredicateOperator::signed_greater_equal;
+                break;
+            case GlobalDfgPredicateOperator::signed_less_equal:
+                predicate.predicate = GlobalDfgPredicateOperator::signed_greater;
+                break;
+            case GlobalDfgPredicateOperator::signed_greater:
+                predicate.predicate = GlobalDfgPredicateOperator::signed_less_equal;
+                break;
+            case GlobalDfgPredicateOperator::signed_greater_equal:
+                predicate.predicate = GlobalDfgPredicateOperator::signed_less;
+                break;
+            case GlobalDfgPredicateOperator::unsigned_less:
+                predicate.predicate = GlobalDfgPredicateOperator::unsigned_greater_equal;
+                break;
+            case GlobalDfgPredicateOperator::unsigned_less_equal:
+                predicate.predicate = GlobalDfgPredicateOperator::unsigned_greater;
+                break;
+            case GlobalDfgPredicateOperator::unsigned_greater:
+                predicate.predicate = GlobalDfgPredicateOperator::unsigned_less_equal;
+                break;
+            case GlobalDfgPredicateOperator::unsigned_greater_equal:
+                predicate.predicate = GlobalDfgPredicateOperator::unsigned_less;
+                break;
+            case GlobalDfgPredicateOperator::nonzero:
+                predicate.predicate = GlobalDfgPredicateOperator::zero;
+                break;
+            case GlobalDfgPredicateOperator::zero:
+                predicate.predicate = GlobalDfgPredicateOperator::nonzero;
+                break;
+        }
+    }
+
+    /// Reconstructs one comparison atom from the exact SSA definition reaching a branch condition.
+    /// @param value_id Condition value whose defining chain is inspected.
+    /// @param active SSA values already visited while unwrapping copies and boolean negations.
+    /// @return A typed simple predicate, or no value for PHIs, compound conditions, cycles, and unsupported ops.
+    /// @invariants Operand IDs are the graph's reaching SSA values, never a same-storage textual guess.
+    [[nodiscard]] std::optional<GlobalDfgTypedPredicate> typed_condition(
+        GlobalDfgId value_id, std::set<GlobalDfgId>& active) const {
+        if (!active.insert(value_id).second)
+            return std::nullopt;
+        const auto value_position = value_indices_.find(value_id);
+        if (value_position == value_indices_.end()) {
+            active.erase(value_id);
+            return std::nullopt;
+        }
+        const auto& value = graph_.values[value_position->second];
+        if (!value.defining_operation) {
+            active.erase(value_id);
+            if (value.kind != GlobalDfgValueKind::local_entry || !value.storage)
+                return std::nullopt;
+            GlobalDfgTypedPredicate result{value_id, std::nullopt, value_id, std::nullopt,
+                                           GlobalDfgPredicateOperator::nonzero};
+            result.left_width_bits = predicate_operand_width(value.storage);
+            return result;
+        }
+        const auto operation_position = operation_positions_.find(*value.defining_operation);
+        if (operation_position == operation_positions_.end()) {
+            active.erase(value_id);
+            return std::nullopt;
+        }
+        const auto& definition = graph_.operations[operation_position->second.graph_ordinal];
+        if (definition.low_pcode.opcode == PcodeOpcode::copy && definition.inputs.size() == 1U) {
+            auto result = typed_condition(definition.inputs.front(), active);
+            active.erase(value_id);
+            return result;
+        }
+        if (definition.low_pcode.opcode == PcodeOpcode::bool_negate && definition.inputs.size() == 1U) {
+            auto result = typed_condition(definition.inputs.front(), active);
+            active.erase(value_id);
+            if (result)
+                invert_typed_predicate(*result);
+            return result;
+        }
+        if (definition.inputs.size() != 2U) {
+            active.erase(value_id);
+            return std::nullopt;
+        }
+        std::optional<GlobalDfgPredicateOperator> predicate;
+        switch (definition.low_pcode.opcode) {
+            case PcodeOpcode::int_equal: predicate = GlobalDfgPredicateOperator::equal; break;
+            case PcodeOpcode::int_not_equal: predicate = GlobalDfgPredicateOperator::not_equal; break;
+            case PcodeOpcode::int_sless: predicate = GlobalDfgPredicateOperator::signed_less; break;
+            case PcodeOpcode::int_sless_equal: predicate = GlobalDfgPredicateOperator::signed_less_equal; break;
+            case PcodeOpcode::int_less: predicate = GlobalDfgPredicateOperator::unsigned_less; break;
+            case PcodeOpcode::int_less_equal: predicate = GlobalDfgPredicateOperator::unsigned_less_equal; break;
+            default: break;
+        }
+        active.erase(value_id);
+        if (!predicate)
+            return std::nullopt;
+        GlobalDfgTypedPredicate result{value_id, definition.id, definition.inputs[0], definition.inputs[1],
+                                       *predicate};
+        if (definition.low_pcode.inputs.size() == 2U) {
+            result.left_width_bits = predicate_operand_width(definition.low_pcode.inputs[0]);
+            result.right_width_bits = predicate_operand_width(definition.low_pcode.inputs[1]);
+        }
+        return result;
+    }
+
     /// Replaces generated conditional-edge text with a predicate expanded from the branch's exact SSA operand.
     /// @return No value; explicit provider guards are preserved and unsupported SSA forms remain visibly unknown.
     void refresh_branch_guards() {
@@ -1605,9 +1809,20 @@ private:
             }
             std::set<GlobalDfgId> active;
             auto expression = condition_text(operation.inputs[1], active);
+            std::set<GlobalDfgId> typed_active;
+            auto typed_predicate = typed_condition(operation.inputs[1], typed_active);
             if (edge.predicate == GlobalDfgEdgePredicate::branch_not_taken)
                 expression = complement_condition_text(expression);
+            if (typed_predicate) {
+                typed_predicate->branch_condition_value = operation.inputs[1];
+                if (edge.predicate == GlobalDfgEdgePredicate::branch_not_taken) {
+                    // The CFG edge polarity is part of the predicate contract; keep the source comparison intact
+                    // while recording the effective relation selected by this exact edge.
+                    invert_typed_predicate(*typed_predicate);
+                }
+            }
             edge.guard_expression = std::move(expression);
+            edge.typed_predicate = std::move(typed_predicate);
         }
     }
 
@@ -1685,16 +1900,146 @@ private:
             if (pass == graph_.blocks.size())
                 std::ranges::fill(block_guards, "unknown(loop_widening)");
         }
+
+        /// Propagates typed path alternatives once in block order so large functions do not re-traverse every
+        /// predecessor chain for every operation. Branch paths stay disjunctive; cycles and fan-in caps stay open.
+        using TypedAlternatives = std::vector<GlobalDfgGuardAlternative>;
+        using TypedSummary = std::tuple<std::shared_ptr<const TypedAlternatives>, bool, bool>;
+        constexpr std::size_t maximum_typed_guard_paths = 64U;
+        std::vector<TypedSummary> typed_guards_by_block(graph_.blocks.size());
+        std::vector<GlobalDfgId> typed_guard_order;
+        typed_guard_order.reserve(graph_.blocks.size());
+        std::vector<std::size_t> typed_guard_indegree(graph_.blocks.size(), 0U);
+        for (const auto& edge : graph_.cfg_edges) {
+            if (edge.source == 0U || edge.source > graph_.blocks.size() || !edge.destination ||
+                *edge.destination == 0U || *edge.destination > graph_.blocks.size() || edge.is_back_edge)
+                continue;
+            ++typed_guard_indegree[static_cast<std::size_t>(*edge.destination - 1U)];
+        }
+        std::set<GlobalDfgId> ready_blocks;
+        for (const auto& block : graph_.blocks) {
+            if (typed_guard_indegree[static_cast<std::size_t>(block.id - 1U)] == 0U)
+                ready_blocks.insert(block.id);
+        }
+        while (!ready_blocks.empty()) {
+            const auto block_id = *ready_blocks.begin();
+            ready_blocks.erase(ready_blocks.begin());
+            typed_guard_order.push_back(block_id);
+            const auto& block = graph_.blocks[static_cast<std::size_t>(block_id - 1U)];
+            for (const auto edge_id : block.successors) {
+                if (edge_id == 0U || edge_id > graph_.cfg_edges.size())
+                    continue;
+                const auto& edge = graph_.cfg_edges[static_cast<std::size_t>(edge_id - 1U)];
+                if (!edge.destination || edge.is_back_edge || *edge.destination == 0U ||
+                    *edge.destination > graph_.blocks.size())
+                    continue;
+                auto& indegree = typed_guard_indegree[static_cast<std::size_t>(*edge.destination - 1U)];
+                if (indegree > 0U && --indegree == 0U)
+                    ready_blocks.insert(*edge.destination);
+            }
+        }
+        if (typed_guard_order.size() != graph_.blocks.size()) {
+            // Cycle classification is deliberately conservative: any unprocessed residue stays visibly partial.
+            std::set<GlobalDfgId> ordered_blocks(typed_guard_order.begin(), typed_guard_order.end());
+            for (const auto& block : graph_.blocks) {
+                if (ordered_blocks.insert(block.id).second)
+                    typed_guard_order.push_back(block.id);
+            }
+        }
+
+        for (const auto block_id : typed_guard_order) {
+            const auto& block = graph_.blocks[static_cast<std::size_t>(block_id - 1U)];
+            std::vector<GlobalDfgGuardAlternative> alternatives;
+            bool path_budget_hit = false;
+            bool route_coverage_complete = !graph_.cfg_incomplete;
+            for (const auto edge_id : block.predecessors) {
+                if (alternatives.size() >= maximum_typed_guard_paths) {
+                    path_budget_hit = true;
+                    route_coverage_complete = false;
+                    break;
+                }
+                if (edge_id == 0U || edge_id > graph_.cfg_edges.size()) {
+                    alternatives.push_back(GlobalDfgGuardAlternative{{}, false});
+                    route_coverage_complete = false;
+                    continue;
+                }
+                const auto& edge = graph_.cfg_edges[static_cast<std::size_t>(edge_id - 1U)];
+                const auto append_edge = [&](GlobalDfgGuardAlternative alternative) {
+                    if (edge.typed_predicate) {
+                        alternative.atoms.push_back(GlobalDfgGuardAtom{*edge.typed_predicate, edge.id});
+                    } else if (edge.guard_expression != "true") {
+                        // Provider text and unsupported expressions remain readable, but are never promoted to
+                        // typed facts solely because their displayed spelling looks like a comparison.
+                        alternative.complete = false;
+                    }
+                    alternative.complete = alternative.complete && !graph_.cfg_incomplete;
+                    return alternative;
+                };
+
+                if (edge.source == 0U) {
+                    if (!graph_.blocks.empty() && block.id == graph_.blocks.front().id)
+                        alternatives.push_back(append_edge(GlobalDfgGuardAlternative{{}, true}));
+                    // The synthetic source marks the machine entry only for the first block. Builder-created
+                    // synthetic edges on disconnected blocks do not make those blocks execution-reachable.
+                    continue;
+                }
+                if (!edge.destination || edge.source > graph_.blocks.size() || edge.is_back_edge) {
+                    // A cycle edge can carry a known local atom, but its loop-entry history is widened rather than
+                    // recursively copied into every downstream guard context.
+                    alternatives.push_back(append_edge(GlobalDfgGuardAlternative{{}, false}));
+                    route_coverage_complete = false;
+                    continue;
+                }
+                const auto& source_summary = typed_guards_by_block[static_cast<std::size_t>(edge.source - 1U)];
+                const auto& source_routes = std::get<0>(source_summary);
+                route_coverage_complete = route_coverage_complete && std::get<2>(source_summary);
+                if (!source_routes || source_routes->empty())
+                    // A predecessor with no entry-rooted path is itself unreachable, not an unknown caller path.
+                    continue;
+                for (const auto& source_route : *source_routes) {
+                    if (alternatives.size() >= maximum_typed_guard_paths) {
+                        path_budget_hit = true;
+                        route_coverage_complete = false;
+                        break;
+                    }
+                    alternatives.push_back(append_edge(source_route));
+                }
+            }
+            if (alternatives.empty() &&
+                (graph_.cfg_incomplete || block_guards[static_cast<std::size_t>(block.id - 1U)] != "unreachable")) {
+                alternatives.push_back(GlobalDfgGuardAlternative{{}, false});
+                route_coverage_complete = false;
+            }
+            if (path_budget_hit) {
+                if (alternatives.size() < maximum_typed_guard_paths)
+                    alternatives.push_back(GlobalDfgGuardAlternative{{}, false});
+                else
+                    alternatives.back().complete = false;
+                route_coverage_complete = false;
+            }
+            const bool complete = !path_budget_hit && std::ranges::all_of(
+                alternatives, [](const auto& alternative) { return alternative.complete; });
+            typed_guards_by_block[static_cast<std::size_t>(block.id - 1U)] = TypedSummary{
+                std::make_shared<const TypedAlternatives>(std::move(alternatives)), complete,
+                route_coverage_complete};
+        }
+
         for (const auto& operation : graph_.operations) {
             const auto expression = block_guards[static_cast<std::size_t>(operation.parent_block - 1U)];
-            const bool complete = !graph_.cfg_incomplete && !incomplete[static_cast<std::size_t>(operation.parent_block - 1U)] &&
+            const auto& [typed_alternatives, typed_paths_complete, typed_route_coverage_complete] =
+                typed_guards_by_block[static_cast<std::size_t>(operation.parent_block - 1U)];
+            // Keep the legacy text guard confidence stable; structured-path coverage is an additive contract so
+            // consumers that depend on existing guard filtering do not see new false negatives or positives.
+            const bool complete = !graph_.cfg_incomplete &&
+                                  !incomplete[static_cast<std::size_t>(operation.parent_block - 1U)] &&
                                   !expression.starts_with("unknown");
             graph_.operation_guards.emplace(
                 operation.id,
                 GlobalDfgGuardResult{expression,
                                      complete ? GlobalDfgGuardPrecision::exact_under_cfg
                                               : GlobalDfgGuardPrecision::conservative,
-                                     complete});
+                                     complete, std::move(typed_alternatives), typed_paths_complete,
+                                     typed_route_coverage_complete});
         }
         span.attribute("recode.global_dfg.guarded_operation_count",
                        static_cast<std::int64_t>(graph_.operation_guards.size()));

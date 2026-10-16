@@ -144,6 +144,11 @@ if /I "%MODE%"=="global_dfg" (
     set "TEST_FILTER=^global_dfg_tests$"
     goto mode_selected
 )
+if /I "%MODE%"=="class_recovery" (
+    set "BUILD_TARGET=recode_class_recovery class_recovery_tests"
+    set "TEST_FILTER=^(class_recovery_tests|class_recovery_mermaid_validation)$"
+    goto mode_selected
+)
 if /I "%MODE%"=="debugger" (
     set "BUILD_TARGET=win_dbg_eng_tests"
     set "TEST_FILTER=^win_dbg_eng_tests$"

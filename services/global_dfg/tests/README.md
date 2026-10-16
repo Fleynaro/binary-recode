@@ -19,11 +19,33 @@ fragments, contextual tag filtering, persistence, scale, telemetry, and report o
 - [global_dfg_tests.cppm](global_dfg_tests.cppm) covers the portable core contract and service/query behaviors.
   Focused cases cover body-edit target-overlay invalidation, pointer chasing, caller/callee overlap fragments, input
   May/Must transfer, SP-relative stack memory, call-effect barriers, recursive input and preservation-summary
-  convergence, nested and compound-negation tag compatibility, dominance/control dependence, and malformed
-  persistence rollback. Context cases retain Unknown for disjunctions and compound negations the tag matcher cannot
-  solve. The scale case builds more than one million combined operation/value nodes, then queries
+  convergence, nested signed pointer-offset normalization, nested and compound-negation tag compatibility,
+  dominance/control dependence, and malformed persistence rollback. Context tests distinguish incomplete predicate
+  interpretation from missing CFG route coverage: known tag atoms on an enumerated path can reject an incompatible
+  caller, while an untyped disjunction remains Unknown. The scale case builds more than one million combined
+  operation/value nodes, then queries
   across a separate 128-function/127-call chain; it writes nondeterministic timing/counter data to
   `build/test-reports/global_dfg/MillionNodeIndexedQueries.performance.md`.
+  Batch graph publication is covered by the class-recovery 10,000-function relay case; it publishes all bodies before
+  one cross-function index refresh and checks direct-target resolution independently of batch input order.
+  That relay also runs a 10,000-function forward DFG slice, confirms the leaf LOAD is reached, reconstructs the full
+  9,999-call route through result-local context IDs, and checks the compatibility chain is omitted past its cap.
+  `GlobalDfgCallBoundary.ForwardSliceRetainsDistinctCompactRouteIds` verifies two invocations of the same static
+  callee retain separate context edges after edge deduplication and checks the route-count telemetry attributes.
+  `GlobalDfgSlice.BatchBackwardRootsShareCommonDependencyStates` additionally compares batched backward and forward
+  traversals with the union of single-root results, requires fewer visited states where dependency cones overlap, and
+  checks the batch spans expose root and work counters. `GlobalDfgSlicePage.*` covers real worklist continuation,
+  page-union equivalence with the materialized slice, parent-linked call-context reconstruction across A→B→C,
+  replay/foreign/direction/snapshot rejection, explicit release, LRU eviction, malformed page limits, disabled and
+  undersized retention, and telemetry attributes for bounded work.
+  `GlobalDfgValueFlowPage.PreservesTransitionsAcrossGraphPublication` forces one semantic state per page and verifies
+  that SUBPIECE extraction, PIECE recomposition, computed arithmetic support, guards, witnesses, certainty, and call
+  routes survive an intervening unrelated graph publication. `RejectsCursorWhenReferencedGraphChanges` checks source
+  revision invalidation and malformed work limits; `ReportsPendingRangesWhenCursorRetentionIsDisabled` checks the
+  exact selected bits remain explicit when no cursor can be retained. Foreign and altered cursors are also rejected.
+  `BoundedCursorCacheExpiresLeastRecentlyUsedSession` verifies session eviction reports an expired cursor instead of
+  silently truncating the flow, while `ExplicitReleaseDiscardsRetainedResult` checks early memory release and
+  idempotent cleanup.
 - [global_dfg_integration_tests.cppm](global_dfg_integration_tests.cppm) adapts the irreducible-loop and overlapping-
   subregister Low P-code fixtures from the decompiler integration suite and adds a three-function transit case, an
   indirect CALL whose externally supplied instruction-address overlay fans into two candidate functions before or
@@ -119,7 +141,8 @@ fragments, contextual tag filtering, persistence, scale, telemetry, and report o
   under `build/test-reports/global_dfg/`. The applied class-recovery example owns separate goldens under
   [simple_class_recovery/reports/](simple_class_recovery/reports/) and generated copies under
   `build/test-reports/simple_class_recovery/`. Report category selection is centralized in
-  `report_category_for_name` in the generator module.
+  `report_category_for_name` in the generator module; relative pointers, compressed handles, and other pointer or
+  memory-observation fixtures are grouped under `memory/`.
 - [../../../tests/report_snapshots.cppm](../../../tests/report_snapshots.cppm) supplies the shared VERIFY/REWRITE policy
   used by ordinary DFG and applied-example reports. The owning test target links `ReCode::TestReportSnapshots`.
 - Parent build and module registration are in [../CMakeLists.txt](../CMakeLists.txt). Tests use the existing

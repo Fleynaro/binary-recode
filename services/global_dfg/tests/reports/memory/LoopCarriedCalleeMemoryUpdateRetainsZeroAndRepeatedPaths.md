@@ -378,7 +378,7 @@ Each diagram starts at a selected register, unique-space, or constant-space valu
 
 #### Backward traversal
 
-Completeness: **partial**; reason: `unknown_memory_effect`; traversed states: **8**; nodes: **8**; edges: **9**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `unknown_memory_effect`; traversed states: **8**; nodes: **8**; edges: **9**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -409,13 +409,15 @@ F0_V3 -->|value / def-use / must| F0_O7
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V3_BACKWARD_NOTE{{"Unresolved remainder: unknown_memory_effect"}}
-F0_V3 -.->|incomplete frontier| F0_V3_BACKWARD_NOTE
+F0_V3_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unknown_memory_effect<br/>node: loop_memory_driver / V11 constant<br/>0x21100:8<br/>0x21100<br/>guard: unknown<br/>certainty: unknown"}}
+F0_V11 -.->|incomplete frontier| F0_V3_BACKWARD_FRONTIER_0
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+class F0_V3_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
 
 #### Forward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3**; edges: **2**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3**; edges: **2**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -426,5 +428,6 @@ F0_O8["loop_memory_driver / O8 COPY<br/>ram:0x21007<br/>writes register:0x0:8<br
 F0_V3 -->|value / def-use / must| F0_O8
 F0_O8 -->|value / def-use / must| F0_V4
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
 

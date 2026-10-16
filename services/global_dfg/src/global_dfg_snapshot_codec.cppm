@@ -42,6 +42,9 @@ using recode::core::Result;
 using recode::core::StorageLocation;
 using recode::core::contracts::GlobalDfgControlSuccessor;
 using recode::core::contracts::GlobalDfgFunctionInput;
+using recode::core::contracts::GlobalDfgMachineDataRegion;
+using recode::core::contracts::GlobalDfgMachineDataRelocation;
+using recode::core::contracts::GlobalDfgRelocationKind;
 using recode::core::contracts::GlobalDfgMachineEffectProfile;
 using recode::core::contracts::GlobalDfgPortableCallTargetSet;
 using recode::core::contracts::GlobalDfgPortableSnapshot;
@@ -70,6 +73,94 @@ using Json = nlohmann::json;
     if (space.empty())
         throw std::invalid_argument("address space is empty");
     return Address{AddressSpaceId{space}, value.at("offset").get<std::uint64_t>()};
+}
+
+/// Encodes one mapped byte region while keeping gaps and section permissions explicit.
+/// @param region Address range, bytes, and image-level permission facts to persist.
+/// @return Deterministic JSON representation containing every mapped byte exactly once.
+[[nodiscard]] Json encode_machine_data_region(const GlobalDfgMachineDataRegion& region) {
+    Json bytes = Json::array();
+    for (const auto byte : region.bytes)
+        bytes.push_back(static_cast<std::uint32_t>(byte));
+    return Json{{"start", encode_address(region.start)}, {"bytes", std::move(bytes)},
+                {"readOnly", region.read_only}, {"executable", region.executable},
+                {"memoryBigEndian", region.memory_big_endian ? Json(*region.memory_big_endian) : Json{}}};
+}
+
+/// Decodes one checked image range and rejects absent or overflowing mapped bytes.
+/// @param value JSON object containing its address, byte array, and permissions.
+/// @return Reconstructed data region; malformed byte values raise for the outer snapshot diagnostic.
+[[nodiscard]] GlobalDfgMachineDataRegion decode_machine_data_region(const Json& value) {
+    const auto start = decode_address(value.at("start"));
+    const auto& encoded_bytes = value.at("bytes");
+    if (!encoded_bytes.is_array() || encoded_bytes.empty() ||
+        encoded_bytes.size() > std::numeric_limits<std::uint64_t>::max() - start.offset)
+        throw std::invalid_argument("machine-data region has invalid byte coverage");
+    GlobalDfgMachineDataRegion region;
+    region.start = start;
+    region.bytes.reserve(encoded_bytes.size());
+    for (const auto& encoded_byte : encoded_bytes) {
+        if (!encoded_byte.is_number_unsigned() && !encoded_byte.is_number_integer())
+            throw std::invalid_argument("machine-data byte is not an integer");
+        const auto byte = encoded_byte.get<std::int64_t>();
+        if (byte < 0 || byte > 255)
+            throw std::invalid_argument("machine-data byte is outside the byte range");
+        region.bytes.push_back(static_cast<std::uint8_t>(byte));
+    }
+    region.read_only = value.at("readOnly").get<bool>();
+    region.executable = value.at("executable").get<bool>();
+    if (value.contains("memoryBigEndian") && !value.at("memoryBigEndian").is_null()) {
+        if (!value.at("memoryBigEndian").is_boolean())
+            throw std::invalid_argument("machine-data byte order is not a boolean");
+        region.memory_big_endian = value.at("memoryBigEndian").get<bool>();
+    }
+    return region;
+}
+
+/// Encodes a relocation formula as a stable textual token rather than its enum ordinal.
+/// @param kind Loader relocation expression category.
+/// @return Version-tolerant spelling understood by the portable snapshot decoder.
+[[nodiscard]] std::string_view relocation_kind_name(GlobalDfgRelocationKind kind) {
+    switch (kind) {
+        case GlobalDfgRelocationKind::absolute: return "absolute";
+        case GlobalDfgRelocationKind::relative_to_place: return "relative_to_place";
+        case GlobalDfgRelocationKind::image_relative: return "image_relative";
+        case GlobalDfgRelocationKind::unknown: return "unknown";
+    }
+    return "unknown";
+}
+
+/// Encodes one relocation independently from placeholder bytes at its mapped address.
+/// @param relocation Loader expression whose target and addend must remain separately auditable.
+/// @return JSON object with the storage place, width, optional target, addend, and expression kind.
+[[nodiscard]] Json encode_machine_data_relocation(const GlobalDfgMachineDataRelocation& relocation) {
+    return Json{{"place", encode_address(relocation.place)}, {"widthBytes", relocation.width_bytes},
+                {"target", relocation.target ? encode_address(*relocation.target) : Json{}},
+                {"addend", relocation.addend}, {"kind", relocation_kind_name(relocation.kind)}};
+}
+
+/// Decodes one relocation without inferring a target from its stored placeholder bytes.
+/// @param value JSON object containing the address expression and exact storage width.
+/// @return Relocation fact or throws for an unknown token or malformed value.
+[[nodiscard]] GlobalDfgMachineDataRelocation decode_machine_data_relocation(const Json& value) {
+    GlobalDfgMachineDataRelocation relocation;
+    relocation.place = decode_address(value.at("place"));
+    relocation.width_bytes = value.at("widthBytes").get<std::uint8_t>();
+    if (!value.at("target").is_null())
+        relocation.target = decode_address(value.at("target"));
+    relocation.addend = value.at("addend").get<std::int64_t>();
+    const auto kind = value.at("kind").get<std::string>();
+    if (kind == "absolute")
+        relocation.kind = GlobalDfgRelocationKind::absolute;
+    else if (kind == "relative_to_place")
+        relocation.kind = GlobalDfgRelocationKind::relative_to_place;
+    else if (kind == "image_relative")
+        relocation.kind = GlobalDfgRelocationKind::image_relative;
+    else if (kind == "unknown")
+        relocation.kind = GlobalDfgRelocationKind::unknown;
+    else
+        throw std::invalid_argument("unknown machine-data relocation kind");
+    return relocation;
 }
 
 /// Encodes one storage range without widening or normalizing its byte extent.
@@ -441,7 +532,7 @@ export namespace recode::services::global_dfg {
     const recode::core::contracts::GlobalDfgPortableSnapshot& snapshot) {
     using namespace recode::services::global_dfg::snapshot_detail;
     try {
-        if (snapshot.schema_version != 1U)
+        if (snapshot.schema_version != 2U)
             return std::unexpected(invalid_snapshot_error());
         std::vector<const GlobalDfgFunctionInput*> functions;
         functions.reserve(snapshot.functions.size());
@@ -491,11 +582,27 @@ export namespace recode::services::global_dfg {
                                                                         ? Json(*target_set->source_change_sequence)
                                                                         : Json{}}});
         }
+        auto machine_data_regions = snapshot.machine_data_regions;
+        std::ranges::sort(machine_data_regions, [](const auto& left, const auto& right) {
+            return std::tie(left.start.space, left.start.offset) < std::tie(right.start.space, right.start.offset);
+        });
+        Json encoded_regions = Json::array();
+        for (const auto& region : machine_data_regions)
+            encoded_regions.push_back(encode_machine_data_region(region));
+        auto machine_data_relocations = snapshot.machine_data_relocations;
+        std::ranges::sort(machine_data_relocations, [](const auto& left, const auto& right) {
+            return std::tie(left.place.space, left.place.offset) < std::tie(right.place.space, right.place.offset);
+        });
+        Json encoded_relocations = Json::array();
+        for (const auto& relocation : machine_data_relocations)
+            encoded_relocations.push_back(encode_machine_data_relocation(relocation));
         return Json{{"schemaVersion", snapshot.schema_version},
                     {"defaultCallingConventionProfile",
                      encode_calling_convention_profile(snapshot.default_calling_convention_profile)},
                     {"functions", std::move(encoded_functions)},
-                    {"callTargets", std::move(encoded_targets)}}.dump();
+                    {"callTargets", std::move(encoded_targets)},
+                    {"machineDataRegions", std::move(encoded_regions)},
+                    {"machineDataRelocations", std::move(encoded_relocations)}}.dump();
     } catch (const std::exception&) {
         return std::unexpected(invalid_snapshot_error());
     }
@@ -510,16 +617,20 @@ decode_global_dfg_snapshot(std::string_view encoded_snapshot) {
     constexpr std::size_t maximum_snapshot_bytes = 128U * 1024U * 1024U;
     constexpr std::size_t maximum_function_count = 100000U;
     constexpr std::size_t maximum_target_count = 1000000U;
+    constexpr std::size_t maximum_data_region_count = 1000000U;
+    constexpr std::size_t maximum_relocation_count = 4000000U;
     if (encoded_snapshot.empty() || encoded_snapshot.size() > maximum_snapshot_bytes)
         return std::unexpected(invalid_snapshot_error());
     try {
         const auto root = Json::parse(encoded_snapshot);
-        if (root.at("schemaVersion").get<std::uint32_t>() != 1U ||
+        const auto schema_version = root.at("schemaVersion").get<std::uint32_t>();
+        if ((schema_version != 1U && schema_version != 2U) ||
             !root.at("functions").is_array() || !root.at("callTargets").is_array() ||
             root.at("functions").size() > maximum_function_count ||
             root.at("callTargets").size() > maximum_target_count)
             return std::unexpected(invalid_snapshot_error());
         GlobalDfgPortableSnapshot snapshot;
+        snapshot.schema_version = schema_version;
         if (root.contains("defaultCallingConventionProfile"))
             snapshot.default_calling_convention_profile =
                 decode_calling_convention_profile(root.at("defaultCallingConventionProfile"));
@@ -560,6 +671,19 @@ decode_global_dfg_snapshot(std::string_view encoded_snapshot) {
             if (!function_keys.contains(function_order_key(target_set.caller)))
                 return std::unexpected(invalid_snapshot_error());
             snapshot.call_targets.push_back(std::move(target_set));
+        }
+        if (schema_version == 2U) {
+            if (!root.contains("machineDataRegions") || !root.at("machineDataRegions").is_array() ||
+                !root.contains("machineDataRelocations") || !root.at("machineDataRelocations").is_array() ||
+                root.at("machineDataRegions").size() > maximum_data_region_count ||
+                root.at("machineDataRelocations").size() > maximum_relocation_count)
+                return std::unexpected(invalid_snapshot_error());
+            snapshot.machine_data_regions.reserve(root.at("machineDataRegions").size());
+            for (const auto& region : root.at("machineDataRegions"))
+                snapshot.machine_data_regions.push_back(decode_machine_data_region(region));
+            snapshot.machine_data_relocations.reserve(root.at("machineDataRelocations").size());
+            for (const auto& relocation : root.at("machineDataRelocations"))
+                snapshot.machine_data_relocations.push_back(decode_machine_data_relocation(relocation));
         }
         return snapshot;
     } catch (const std::exception&) {

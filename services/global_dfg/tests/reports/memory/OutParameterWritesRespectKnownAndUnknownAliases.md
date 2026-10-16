@@ -661,7 +661,7 @@ Each diagram starts at a selected register, unique-space, or constant-space valu
 
 #### Backward traversal
 
-Completeness: **partial**; reason: `unknown_memory_effect`; traversed states: **9**; nodes: **9**; edges: **8**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `unknown_memory_effect`; traversed states: **9**; nodes: **9**; edges: **8**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -691,13 +691,15 @@ F1_V3 -->|value / def-use / must| F1_O5
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F1_V3_BACKWARD_NOTE{{"Unresolved remainder: unknown_memory_effect"}}
-F1_V3 -.->|incomplete frontier| F1_V3_BACKWARD_NOTE
+F1_V3_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unknown_memory_effect<br/>node: out_parameter_alias / V9 constant<br/>0x1c100:8<br/>0x1c100<br/>guard: unknown<br/>certainty: unknown"}}
+F1_V9 -.->|incomplete frontier| F1_V3_BACKWARD_FRONTIER_0
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+class F1_V3_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
 
 #### Forward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3**; edges: **2**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3**; edges: **2**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -708,13 +710,14 @@ F1_O6["out_parameter_alias / O6 COPY<br/>ram:0x1c205<br/>writes register:0x0:8<b
 F1_V3 -->|value / def-use / must| F1_O6
 F1_O6 -->|value / def-use / must| F1_V4
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
 
 ### Traversal 2: out_parameter_disjoint / V3 SSA output / u_28:4
 
 #### Backward traversal
 
-Completeness: **partial**; reason: `unknown_memory_effect`; traversed states: **11**; nodes: **11**; edges: **12**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `unknown_memory_effect`; traversed states: **11**; nodes: **11**; edges: **12**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -752,13 +755,15 @@ F2_V3 -->|value / def-use / must| F2_O5
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F2_V3_BACKWARD_NOTE{{"Unresolved remainder: unknown_memory_effect"}}
-F2_V3 -.->|incomplete frontier| F2_V3_BACKWARD_NOTE
+F2_V3_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unknown_memory_effect<br/>node: out_parameter_disjoint / V7 constant<br/>0xa:4<br/>0xa<br/>guard: unknown<br/>certainty: unknown"}}
+F2_V7 -.->|incomplete frontier| F2_V3_BACKWARD_FRONTIER_0
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+class F2_V3_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
 
 #### Forward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3**; edges: **2**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3**; edges: **2**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -769,5 +774,6 @@ F2_O6["out_parameter_disjoint / O6 COPY<br/>ram:0x1c305<br/>writes register:0x0:
 F2_V3 -->|value / def-use / must| F2_O6
 F2_O6 -->|value / def-use / must| F2_V4
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
 

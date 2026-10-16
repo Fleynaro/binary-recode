@@ -1,0 +1,89 @@
+# Program Semantic Model and Class Recovery
+
+This service builds a compact whole-program semantic model from the isolated, type-independent Global DFG. It records
+stable provenance, value identity, semantic quantity relations, object field observations, contextual uncertainty, and
+type-use evidence. Scalar use evidence distinguishes comparison operands from Boolean results and keeps conversion
+source and destination interpretations separate. Packed field observations bind exact extracted reads to their
+logical SSA lane, so group queries can return the lane's scalar type evidence without equating it to the wide LOAD.
+Clients can apply a complete replacement set of reversible `SameType` and field-layout hypotheses as separately
+marked, hypothesis-strength rows; removing that set restores the machine-only model without changing source graphs.
+Class layouts are one projection of the model; the service is
+intended to support later type and semantic-tag consumers as well.
+
+## Navigation
+
+- [Design and acceptance plan](../../todo/class-recovery/RECODE_PROGRAM_SEMANTIC_MODEL_DESIGN.md) defines the model,
+  solver stages, required fixtures, scaling gates, reports, and observability.
+- [Mandatory stress fixture specification](../../todo/class-recovery/RECODE_CLASS_RECOVERY_STRESS_FIXTURE_PLAN.md)
+  is the required machine-only integration-test matrix.
+- [Core public contract](../../core/contracts/class_recovery.cppm) defines stable node references, model records,
+  build policy, query APIs, and persistence boundaries.
+- [Source modules](src/README.md) document the service implementation and its relation to Global DFG.
+- [Tests](tests/README.md) document unit and whole-program fixture coverage.
+- [Parent services directory](../README.md) owns CMake service registration and shared build dependencies.
+- [Global DFG](../global_dfg/README.md) owns Low P-code graph construction, CFG/SSA, and interprocedural traversal.
+- [CMake target](CMakeLists.txt) defines ReCode::ClassRecovery; [build.bat](build.bat) selects the focused
+  class_recovery mode from the repository root.
+
+## Dependencies and validation
+
+The service uses C++23 modules, ReCode::Core, the authoritative ReCode::GlobalDfg query service, runtime
+telemetry, and the existing vcpkg-managed dependencies of those targets. It does not depend on the decompiler.
+
+`ClassRecoveryBuildPolicy::maximum_pointer_depth` bounds nested pointer-field following, while the independent
+`maximum_pointer_transfer_depth` bounds exact value/call relation hops used to carry a pointer interpretation across
+the program. Long call relays therefore do not consume the budget intended for nested object paths.
+
+Exact signed pointer arithmetic remains in the model as `address_expression`. When both endpoints have a proven
+data-pointer interpretation, the model also emits a normalized `subobject` adjusted-view relation; a negative
+adjustment is oriented from the lower-address endpoint to the higher-address view. This relation retains its
+call/guard certainty and provenance, links separate object-view groups for navigation without asserting whether
+they share an allocation, and never promotes adjusted addresses to `ExactBits` or `SameObject`.
+
+Before a model is hashed or indexed, structurally identical relation rows are coalesced and their operation-level
+support occurrences are unioned. Distinct callsite, guard, range, or boundary facts remain separate. Guard routes
+remove only repeated copies of the same edge atom, preserving distinct CFG edges as separate alternatives. Semantic
+report graphs include each relation's boundary occurrence in the edge label so two observations between the same
+values remain visually distinguishable.
+
+The immutable result exposes `find_node_views`, `get_group`, `query_fields`, `query_relations`, and `explain` for
+bounded client access to contexts, storage origins, candidate fields, type evidence, provenance relations, and
+unresolved frontiers. Object-group queries return the persisted address-space or activation-scoped origin directly.
+`apply_user_hypotheses` returns a new generation from the source model and full active hypothesis set, preserving
+machine observations alongside hypotheses and marking each client contribution with its stable ID.
+Every model also pins the Global DFG machine-data image epoch alongside its graph and call-target revisions so future
+static-image observations can identify the exact bytes and relocation map used during analysis. Bounded indirect
+target discovery reads only complete read-only non-executable mappings or exact supported relocation expressions;
+its replaceable call-target contributions preserve residual Unknown and are recomputed after graph or image changes.
+Before value grouping, the analyzer identifies ABI register formals that the callee actually dereferences, resolves
+their direct-call actuals once, and treats their address-calculation dependency cones as pointer views. Exact signed
+`INT_ADD`/`PTRADD`/`PTRSUB` steps are retained as contextual address-expression relations across the call boundary;
+related object views remain separate and are never converted to exact-bit or same-object equality by an adjustment.
+Stable function content IDs include the effective ABI calling-convention and machine-effect profiles, Low P-code
+operations, CFG, and memory-access layout. Function fingerprints use the v2 format; model identities use the v12 format.
+The model ID folds canonical model facts through a bounded-memory SHA-256 chain and excludes process-local revision
+counters; equivalent final facts therefore keep the same identity across graph installation order and unrelated image
+revision changes, while a body, ABI/effect profile, field, context, resolved-target, or active hypothesis change produces
+a different identity. The semantic snapshot writer emits schema v14 while retaining read compatibility with schemas
+v2-v14. Schema v13 persists address-space-qualified absolute and TLS storage origins plus function-scoped stack-frame
+origins; schema v14 adds exact reaching-store state alternatives at queried access points. Older snapshots reload
+without fabricating facts introduced by later schemas. Schema v11 preserves exact caller-relative field projections with their source field row, callsite, and signed
+receiver adjustment. Guard contexts preserve disjunctive route alternatives and conjunctive atoms
+per route instead of reducing a nested path to a flat, ambiguous edge list. Typed guard atoms also unwrap bounded
+width-preserving COPY/CAST and constant INT_AND chains, retaining the original SSA source and composed bit mask as
+durable operands for packed discriminators.
+Each indirect-call fact also persists a bounded operation-level route, including local definition edges, reaching
+STORE-to-LOAD evidence, image reads, and the final CALLIND use. Edge strength is retained so a may-alias memory
+route is never presented as a must dependency after the source graphs are evicted.
+Simple CFG comparisons retain typed SSA operands, bit widths, signedness, exact edge polarity, function scope, and
+provenance in contexts; compound, PHI, and unsupported conditions remain unclassified instead of being parsed from
+display strings. Occurrence postings are derived from the semantic fact tables and rebuilt after snapshot reload;
+they are not part of the durable snapshot payload. Schema v12 adds deduplicated observed-layout shape candidates with
+supporting field-row handles; candidates preserve separate object groups and do not imply nominal type equality.
+
+Build and run the focused service tests from the repository root with:
+
+    build.bat class_recovery --test
+
+GoogleTest case selection is available through --gtest_filter=PATTERN. Markdown integration reports are generated
+under the build tree and compared with reviewed baselines in tests/reports/.

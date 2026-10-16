@@ -56,7 +56,7 @@ Completeness: **complete**; reason: `none`; visited states: **10**; target snaps
 
 | Context | Call-site chain | Caller guard | Callee-local guard | Predicate compatibility | Object binding | Context status | Graph revision | Target snapshot |
 |---:|---|---|---|---|---|---|---:|---:|
-| 1 | nested_vehicle_handler@ram:90112/g:2/call:90122:0 | ((true && value:v2[unique:90136:4] == const:1:4) && value:v5[unique:90152:4] == const:3:4) | ((true && value:v2[unique:86040:4] == const:1:4) && value:v6[unique:86056:4] == const:3:4) (complete) | compatible | proven | resolved context | 1 | 3 |
+| 1 | nested_vehicle_handler@ram:90112/g:2/call:90122:0 | (value:v2[unique:90136:4] == const:1:4 && value:v5[unique:90152:4] == const:3:4) | ((true && value:v2[unique:86040:4] == const:1:4) && value:v6[unique:86056:4] == const:3:4) (complete) | compatible | proven | resolved context | 1 | 3 |
 
 
 ### Incoming contexts for the Entity.ped_payload LOAD
@@ -65,7 +65,7 @@ Completeness: **complete**; reason: `none`; visited states: **10**; target snaps
 
 | Context | Call-site chain | Caller guard | Callee-local guard | Predicate compatibility | Object binding | Context status | Graph revision | Target snapshot |
 |---:|---|---|---|---|---|---|---:|---:|
-| 1 | nested_ped_handler@ram:94208/g:3/call:94218:0 | ((true && value:v2[unique:94232:4] == const:2:4) && value:v5[unique:94248:4] == const:4:4) | (((true && value:v2[unique:86040:4] != const:1:4) && value:v2[unique:86040:4] == const:2:4) && value:v11[unique:86056:4] == const:4:4) (complete) | compatible | proven | resolved context | 1 | 3 |
+| 1 | nested_ped_handler@ram:94208/g:3/call:94218:0 | (value:v2[unique:94232:4] == const:2:4 && value:v5[unique:94248:4] == const:4:4) | (((true && value:v2[unique:86040:4] != const:1:4) && value:v2[unique:86040:4] == const:2:4) && value:v11[unique:86056:4] == const:4:4) (complete) | compatible | proven | resolved context | 1 | 3 |
 
 
 ## Function nested_entity_access
@@ -847,7 +847,7 @@ Each diagram starts at a selected register, unique-space, or constant-space valu
 
 #### Backward traversal
 
-Completeness: **partial**; reason: `no_caller_for_implicit_entry`; traversed states: **4**; nodes: **3**; edges: **2**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `no_caller_for_implicit_entry`; traversed states: **4**; nodes: **3**; edges: **2**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -857,17 +857,19 @@ F2_V7(["nested_ped_handler / V7 local entry<br/>entity"])
 class F2_V7 entryPoint;
 F1_V7(["nested_vehicle_handler / V7 local entry<br/>entity"])
 class F1_V7 entryPoint;
-F0_V15 -.->|call input / may / &#40;&#40;&#40;&#40;true &amp;&amp; value:v2&#91;u_17018:4&#93; == 0x2:4&#41; &amp;&amp; value:v5&#91;u_17028:4&#93; == 0x4:4&#41; &amp;&amp; value:v5&#91;u_17028:4&#93; == 0x4:4&#41; &amp;&amp; value:v2&#91;u_17018:4&#93; == 0x2:4&#41;| F2_V7
-F0_V15 -.->|call input / may / &#40;&#40;&#40;&#40;true &amp;&amp; value:v2&#91;u_16018:4&#93; == 0x1:4&#41; &amp;&amp; value:v5&#91;u_16028:4&#93; == 0x3:4&#41; &amp;&amp; value:v5&#91;u_16028:4&#93; == 0x3:4&#41; &amp;&amp; value:v2&#91;u_16018:4&#93; == 0x1:4&#41;| F1_V7
+F0_V15 -.->|call input / may / &#40;value:v2&#91;u_17018:4&#93; == 0x2:4 &amp;&amp; value:v5&#91;u_17028:4&#93; == 0x4:4&#41;| F2_V7
+F0_V15 -.->|call input / may / &#40;value:v2&#91;u_16018:4&#93; == 0x1:4 &amp;&amp; value:v5&#91;u_16028:4&#93; == 0x3:4&#41;| F1_V7
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V15_BACKWARD_NOTE{{"Unresolved remainder: no_caller_for_implicit_entry"}}
-F0_V15 -.->|incomplete frontier| F0_V15_BACKWARD_NOTE
+F0_V15_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: nested_vehicle_handler / V7 local entry<br/>entity<br/>guard: unknown<br/>certainty: unknown"}}
+F1_V7 -.->|incomplete frontier| F0_V15_BACKWARD_FRONTIER_0
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+class F0_V15_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
 
 #### Forward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **241**; nodes: **33**; edges: **32**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **231**; nodes: **33**; edges: **32**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -944,5 +946,6 @@ F0_O21 -->|value / def-use / must| F0_V13
 F0_O22 -->|value / def-use / must| F0_V14
 classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
 

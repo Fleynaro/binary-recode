@@ -1,0 +1,179 @@
+# BodyReplacementRetractsOldFieldEvidence
+
+The same function identity first read offset +0x08, then its Low P-code body was replaced by a read at +0x10. The current semantic generation retains only the replacement evidence; the old immutable generation remains available to clients holding it.
+
+## Analysis manifest
+
+| Item | Value |
+|---|---|
+| Program identity | `body-replacement-v1` |
+| Model identity | `psm-model-sha256-v12-229b4461a106307b12e5e9d9f62132718f06b8f3130abb73662da23b8cc24541` |
+| Rule set | `program-semantic-model.rules.v14` |
+| Global DFG target epoch | 2 |
+| Global DFG machine-data epoch | 0 |
+| Completeness | complete |
+| Functions / operations / values | 1 / 4 / 7 |
+| Memory accesses / transparent queries | 1 / 0 |
+| Current memory-state facts | 0 |
+| Call input / return queries | 0 / 0 |
+| Relations / fields / type uses / frontiers | 9 / 1 / 2 / 0 |
+
+The source sketches below are independent fixture explanations. Only the raw Low P-code and graph records supply machine evidence. Stable node IDs are function-content-qualified in the model even though the report shortens them for readability.
+
+## Function replaceable_field_reader
+
+Entry: `ram:0x927000`; graph revision: 2; operations: 4; values: 7.
+
+### Independent source-model oracle
+
+```c
+struct FxMutableRecord { unsigned long long prefix; unsigned int replacement_value; };
+unsigned int read_replacement_field(FxMutableRecord *p) { return p->replacement_value; }
+```
+
+### Input Low P-code
+
+| Address | P-code ordinal | Operation | Output | Inputs |
+|---|---:|---|---|---|
+| ram:0x927000 | 0 | INT_ADD | unique:0x927200:8 | register:0x8:8, const:0x10:8 |
+| ram:0x927000 | 1 | LOAD | unique:0x927208:4 | const:0x1:8, unique:0x927200:8 |
+| ram:0x927000 | 2 | COPY | register:0x0:4 | unique:0x927208:4 |
+| ram:0x927000 | 3 | RETURN | - | const:0x0:8 |
+
+### Local CFG
+
+```mermaid
+flowchart TD
+  ENTRY_F0([function entry])
+  B_F0_1["block 1"]
+  ENTRY_F0 -->|entry e1| B_F0_1
+```
+
+| Edge | Source | Destination | Guard | Back edge |
+|---:|---:|---:|---|---|
+| 1 | entry | 1 | `true` | no |
+
+### Memory observations
+
+| Access | Operation | Width | Kind | Normalized offset | Unknown effect |
+|---:|---:|---:|---|---:|---|
+| 1 | 2 | 4 bytes | read | 16 | no |
+
+## Exact value groups
+
+Exact groups contain only full-width bit identities; computed arithmetic remains a relation and does not become bit equality.
+
+| Group | Members |
+|---:|---|
+| 0 | O5 (F0/V2), O6 (F0/V3) |
+
+## Semantic quantity domains
+
+| Domain | Members | Rules |
+|---:|---|---|
+| 0 | O5, O6 | `copy.same-width.bits.v1` |
+
+## Recovered field observations
+
+Content interpretations are machine-use candidates attached to the field's logical value. They do not claim a source declaration; packed lane rows refer to the exact value reached by composing bit ranges through extraction and insertion operations. Projected rows are contextual index views of an existing memory observation, not additional LOAD or STORE instructions.
+
+| Owner | Byte offset | Physical width | Logical bits | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
+|---:|---:|---:|---|---|---|---|---|---|---|
+| G0 | 16 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
+
+## Observed layout-shape candidates
+
+Shapes deduplicate identical machine-observed slot signatures for downstream analysis. Their member object groups remain distinct: matching offsets, widths, packed ranges, strides, and use categories do not prove nominal type identity, allocation identity, or a complete source declaration.
+
+| Shape | Member object views | Slots | All members free of known frontiers | Observed slots | Supporting field rows |
+|---:|---|---:|---|---|---|
+| S0 | G0 | 1 | yes | +0x10/4B / R | F0 |
+
+## Object origin evidence
+
+Origins identify the machine-supported storage region for each candidate view. An absolute address does not prove the extent or source name of an aggregate; an explicit TLS space describes a per-thread template; a stack-frame origin is scoped to one function activation and is not a heap object. Unknown origins remain explicit.
+
+| Object view | Origin | Address | Function activation scope | Strength |
+|---:|---|---|---|---|
+| G0 | unknown origin | - | - | unknown |
+| G1 | unknown origin | - | - | unknown |
+
+## Current memory state at access points
+
+Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path agreed on the current value, while each alternative still preserves its own provenance and route.
+
+| Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
+|---:|---|---|---|---|---|---|
+| - | No exact current-state fact was established | - | - | - | - | - |
+
+## Type-use evidence
+
+Each row records a machine-supported interpretation use. Pointer rows constrain the address value; they do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+
+| Subject occurrence | Use | Width | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|
+| `O7 (replaceable_field_reader / V4)` | data pointer | 64 bits | must | C0 / `true` | `O1 (replaceable_field_reader / op2)` |
+| `O4 (replaceable_field_reader / V1)` | data pointer | 64 bits | must | C0 / `true` | `O1 (replaceable_field_reader / op2)` |
+
+## Typed guard atoms
+
+Path rows are disjunctive alternatives and atoms inside one path are conjunctive. Atoms retain value occurrences and exact local CFG edges; an incomplete path is not a proof of exhaustive whole-program type alternatives.
+
+| Context | Path | Path complete | Function scope | Subject | Alternative group | CFG edge | Predicate | Left value (bits) | Right value (bits) | Compare op | Certainty |
+|---:|---:|---|---:|---:|---:|---:|---|---|---|---:|---|
+| - | - | - | - | - | - | - | No typed edge atoms | - | - | - | unknown |
+
+## Context-qualified relation graph
+
+Relation direction follows source-to-dependent data flow. Exact ranges remain in source-to-destination coordinates; computed transforms are never shown as copies. Solid edges represent must-exact bit or constant-address or byte-relative view mappings, while dashed edges represent computed or less certain relations. Range labels use begin..end shorthand for half-open bit intervals.
+
+```mermaid
+flowchart LR
+  O4["F0 / V1"]
+  O5["F0 / V2"]
+  O6["F0 / V3"]
+  O7["F0 / V4"]
+  O8["F0 / V5"]
+  O9["F0 / V6"]
+  O7 -->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c0 / boundary O1| O4
+  O7 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O0| O4
+  O8 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O0| O4
+  O9 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O1| O5
+  O4 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O1| O5
+  O5 -->|exact bits / exact identity / 0..32 to 0..32 / c- / boundary O2| O6
+  O7 -->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c0 / boundary O1| O4
+  O7 -->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c0 / boundary O0| O4
+  O7 -->|subobject / delta +16 bytes / address calculation / unspecified to unspecified / c0 / boundary O0| O4
+```
+
+| Relation | Transformation | From | Source bits | To | Destination bits | Context | Guard | Strength | Boundary |
+|---|---|---:|---|---:|---|---:|---|---|---:|
+| address expression / delta +16 bytes | address calculation | O7 | unspecified | O4 | unspecified | 0 | `true` | must | 1 |
+| computed dependency | address calculation | O7 | unspecified | O4 | unspecified | - | `true` | may | 0 |
+| computed dependency | address calculation | O8 | unspecified | O4 | unspecified | - | `true` | may | 0 |
+| computed dependency | memory load | O9 | unspecified | O5 | unspecified | - | `true` | may | 1 |
+| computed dependency | memory load | O4 | unspecified | O5 | unspecified | - | `true` | may | 1 |
+| exact bits | exact identity | O5 | [0,32) | O6 | [0,32) | - | `true` | must | 2 |
+| subobject / delta +16 bytes | address calculation | O7 | unspecified | O4 | unspecified | 0 | `true` | must | 1 |
+| address expression / delta +16 bytes | address calculation | O7 | unspecified | O4 | unspecified | 0 | `true` | must | 0 |
+| subobject / delta +16 bytes | address calculation | O7 | unspecified | O4 | unspecified | 0 | `true` | must | 0 |
+
+## Independent machine oracle
+
+### MUST
+
+- The active body has one four-byte field read at +0x10.
+- The graph revision and semantic model identity change after body replacement.
+
+### MAY
+
+- The old model remains available to readers that retained its immutable generation.
+
+### MUST NOT
+
+- The current model contains stale +0x08 support from the replaced body.
+- The same function address implies the same graph-content identity.
+
+## Unresolved frontiers
+
+No unresolved frontiers were returned.

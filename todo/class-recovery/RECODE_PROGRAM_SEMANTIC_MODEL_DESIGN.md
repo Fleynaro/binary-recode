@@ -1,6 +1,6 @@
 # Program Semantic Model over Global DFG
 
-**Status:** implementation plan; no production implementation is included in this change.
+**Status:** implementation in progress; unchecked gates below remain outstanding and must pass before the goal is complete.
 
 **Owning service:** services/class-recovery.
 
@@ -104,7 +104,7 @@ These are requirements for the implementation, not descriptions of existing APIs
 | G02 | Inventory returns a vector of shared_ptr graph handles and the service retains all graphs and source inputs | Paged metadata inventory and bounded graph repository leases; retain compact cross-function directories without pinning bodies |
 | G03 | Target updates modify service-wide target sets; snapshots contain no object-conditioned target alternatives | Analysis-owned query session with context-qualified overlay, target provenance and independent epoch |
 | G04 | Guards and transition guards are strings; discriminator matcher recognizes a limited rendered equality/inequality subset | Structured guard references with typed comparisons and stable subjects; strings become presentation only |
-| G05 | Whole slices return vectors; repeated client traversal can revisit the same dependency cones | Bounded adjacency/transition cursor and batch roots; reusable continuation/context state; keep existing materialized APIs |
+| G05 | Whole slices return vectors; repeated client traversal can revisit the same dependency cones | Batch roots and result-local parent-linked call contexts are implemented. Bounded `slice_page` resumes the raw DFG worklist with delta pages and exact context IDs. `value_flow_page` now also suspends/resumes the transparent bit-range worklist, preserving ranges, guards, LOAD fragments, witnesses, certainty, and call routes across one-state pages. Both cursor families have LRU/byte bounds, replay and source-revision checks, explicit release, retention frontiers, and focused coverage. Remaining G05 work is broader short-lock/cancellation integration and source-snapshot pinning for other PSM sessions. |
 | G06 | Value-specific recursive call/effect queries are bounded; no shared recursive value/memory summary lattice | Iterative boundary solving with matched callsite summaries; raw mode remains available as differential reference |
 | G07 | Memory fragments are strongest for exact constant-address cases; no general symbolic points-to analysis | Versioned symbolic memory hooks using PSM abstract addresses/alias results; explicit may clobbers and byte/bit fragment mapping |
 | G08 | Static image bytes, section permissions, relocations, TLS and image revision are not in the Global DFG program view | Read-only program-data capability, backed by existing memory provider; absent data stays unknown |
@@ -852,7 +852,7 @@ Stable semantic IDs are generated from canonical subject/meaning/context keys; n
 
 ## 15. Rebuild policy and attachment interpretation
 
-The user's request authorizes a plan now and accepts rebuilding the semantic model from scratch. The attachment supplies mandatory future fixture coverage, not authorization to begin implementation in this task.
+The user's request authorizes implementation against this plan and accepts rebuilding the semantic model from scratch. The attachment supplies mandatory acceptance coverage and is not an optional or deferred fixture.
 
 | Attachment item | Binding interpretation for this plan |
 |---|---|
@@ -1040,6 +1040,8 @@ Live incremental-versus-cold comparison becomes a future optimization test if in
 
 Use small analogues in normal CI and full workloads in an explicit release/nightly lane. Large tests must be run before declaring scale support; synthetic function count without realistic node/fact counts is insufficient.
 
+**Completed gate evidence (2026-10-16):** L1 batch-publishes 10,000 Low P-code graphs, scans the complete relay in one semantic-model generation, asserts all 9,999 adjacent ABI-matched pointer transfers, verifies leaf-to-root pointer typing and the leaf's exact `+0x10`/four-byte observation, and checks the root resolver returns the caller's exact RCX `local_entry`. A separate full-depth Global DFG forward slice reaches the leaf LOAD in 40,005 visited states, preserves 30,003 edges and 9,999 interned route contexts, and reconstructs the exact 9,999-call route without materializing a repeated compatibility vector. The slice correctly remains partial because a separate caller-saved return-state summary reaches the stack-safe recursive-summary cap; the report states this limitation rather than claiming full-result completeness. The test emits paired semantic and raw Global DFG reports, and the semantic report samples large detail sections while preserving complete model counts and full-model assertions.
+
 Supplement canonical tests with real MSVC x64 /Od and /O2, then /GL, RTTI/exception variants and clang-cl where available. Add ELF/Itanium Clang/GCC lanes on the corresponding CI, with x86-32/ARM64 portability lanes separately scoped. Compiler/debug data may create the scoring oracle but must not be passed into recovery.
 
 Assert surviving machine semantics rather than identical P-code sequences. Sample 1-3 suitable open-source complex C++ binaries after synthetic gates pass, scoring field/owner precision, false type merges, dispatch coverage, memory and unresolved reasons. Do not require proprietary binaries for CI.
@@ -1153,7 +1155,7 @@ Test span presence, bounded attributes, operation/trace correlation, cancellatio
 
 ## 20. Implementation milestones and acceptance gates
 
-Each milestone is a reviewable implementation unit with comments, in-place README updates, focused build/tests and reviewed golden reports. Checkboxes below describe future work; creating this plan does not mark features complete.
+Each milestone is a reviewable implementation unit with comments, in-place README updates, focused build/tests and reviewed golden reports. These checkboxes are live acceptance gates: unchecked work remains outstanding, and implementation code alone does not mark a gate complete.
 
 ### P0 — Freeze inputs and build the independent harness
 
@@ -1175,7 +1177,10 @@ Each milestone is a reviewable implementation unit with comments, in-place READM
 ### P2 — Coherent Global DFG sessions and program access
 
 - [ ] Implement G02/G03/G05/G08 interfaces: paged metadata, bounded leases, target environment, machine data and cursors.
+- [x] Add resumable raw Global DFG slice-worklist pages with exact per-page route-table deltas, replay/snapshot checks, release, LRU/byte bounds, explicit frontiers, and telemetry.
+- [x] Add a transparent bit-range value-flow cursor that suspends and resumes transformation work instead of caching a completed result.
 - [ ] Add typed guard output G04 without breaking existing text-report compatibility.
+- [x] Add bounded structured traversal frontiers with node, bit-range, guard, call-route, certainty, stable reason, pagination, and legacy-reason compatibility (G09).
 - [ ] Keep shared default query behavior unchanged; separate overlay epoch and residual completeness.
 
 **Gate:** two analysis sessions can disagree on contextual targets without changing source SSA/default registry; raw traversal yields correct matched bindings and checked table reads.
@@ -1273,7 +1278,7 @@ Golden workflow:
     build.bat class_recovery --test --gtest_filter=<affected cases> --snapshot-mode=rewrite
     build.bat class_recovery --test --gtest_filter=<affected cases> --snapshot-mode=verify
 
-The exact class_recovery mode is to be added in P1. This planning task does not run it or claim these tests already exist.
+The `class_recovery` build mode and service test target are registered. Each implementation milestone must run the focused cases it adds; the full gate still requires all mandatory fixture scenarios and dependent Global DFG checks.
 
 At release, run the complete service suite, directly dependent Global DFG cases, required compiler lane, large scale tier and report parser validation. Builds/tests receive finite timeouts/cancellation support and recorded durations.
 

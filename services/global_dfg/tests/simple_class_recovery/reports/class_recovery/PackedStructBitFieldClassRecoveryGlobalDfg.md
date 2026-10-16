@@ -329,7 +329,7 @@ Each diagram starts at a selected register, unique-space, or constant-space valu
 
 #### Backward traversal
 
-Completeness: **partial**; reason: `no_caller_for_implicit_entry`; traversed states: **8**; nodes: **7**; edges: **6**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `no_caller_for_implicit_entry`; traversed states: **8**; nodes: **7**; edges: **6**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -355,13 +355,15 @@ classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V2_BACKWARD_NOTE{{"Unresolved remainder: no_caller_for_implicit_entry"}}
-F0_V2 -.->|incomplete frontier| F0_V2_BACKWARD_NOTE
+F0_V2_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: packed_flags_update / V21 constant<br/>0x1:8<br/>0x1<br/>guard: unknown<br/>certainty: unknown"}}
+F0_V21 -.->|incomplete frontier| F0_V2_BACKWARD_FRONTIER_0
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+class F0_V2_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
 
 #### Forward traversal
 
-Completeness: **partial**; reason: `unmodeled_dependency_relation`; traversed states: **32**; nodes: **32**; edges: **33**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `unmodeled_dependency_relation`; traversed states: **32**; nodes: **32**; edges: **33**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -434,8 +436,10 @@ F0_O16 -->|value / def-use / must| F0_V16
 F0_O19 -->|value / def-use / must| F0_V18
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V2_FORWARD_NOTE{{"Unresolved remainder: unmodeled_dependency_relation"}}
-F0_V2 -.->|incomplete frontier| F0_V2_FORWARD_NOTE
+F0_V2_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>node: packed_flags_update / V18 SSA output<br/>register:0x0:2<br/>def O19<br/>guard: unknown<br/>certainty: unknown"}}
+F0_V18 -.->|incomplete frontier| F0_V2_FORWARD_FRONTIER_0
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+class F0_V2_FORWARD_FRONTIER_0 traversalFrontier;
 ```
 
 ### Transparent bit-range value flow
@@ -446,22 +450,25 @@ The service keeps every P-code operation in the canonical graph, then returns th
 
 #### Backward value-flow traversal
 
-Completeness: **partial**; reason: `unresolved_memory_content_range`; visited states: **1**; transitions: **1**. Arrows follow the requested traversal direction. Edge labels keep canonical source-to-destination bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are computed, conservative, may, or unresolved relations.
+Completeness: **partial**; reason: `unresolved_memory_content_range`; visited states: **1**; transitions: **1**; structured frontiers: **1**. Arrows follow the requested traversal direction. Edge labels keep canonical source-to-destination bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are computed, conservative, may, or unresolved relations.
 
 ```mermaid
 graph LR
 VF0_N0(["packed_flags_update / V2 SSA output<br/>u_60018:2<br/>def O2<br/>selected bits [0,16&#41;<br/>[TRAVERSAL ORIGIN]"])
 VF0_FRONTIER0(["External or unresolved source frontier"])
+VF0_STOP0(["Traversal frontier<br/>reason: unresolved_memory_content_range<br/>node: packed_flags_update / V2 SSA output<br/>u_60018:2<br/>def O2<br/>selected bits: [0,16&#41;<br/>guard: unknown<br/>certainty: unknown"])
 VF0_N0 -.->|unresolved dependency / source bits none to destination bits &#91;0,16&#41; / LOAD / role payload / LOAD is a memory-content frontier until a range-aware predecessor is proven / mapping unresolved / unknown / witnessed by packed_flags_update / O2 LOAD<br/>ram:0x60001<br/>writes u_60018:2<br/>inputs 0x1:8, u_60010:8| VF0_FRONTIER0
+VF0_N0 -.->|incomplete frontier / unresolved_memory_content_range / unknown| VF0_STOP0
 class VF0_N0 valueFlowOrigin;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class VF0_FRONTIER0 flowFrontier;
+class VF0_STOP0 flowFrontier;
 ```
 
 #### Forward value-flow traversal
 
-Completeness: **partial**; reason: `unmodeled_dependency_relation`; visited states: **19**; transitions: **21**. Arrows follow the requested traversal direction. Edge labels keep canonical source-to-destination bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are computed, conservative, may, or unresolved relations.
+Completeness: **partial**; reason: `unmodeled_dependency_relation`; visited states: **19**; transitions: **21**; structured frontiers: **1**. Arrows follow the requested traversal direction. Edge labels keep canonical source-to-destination bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are computed, conservative, may, or unresolved relations.
 
 ```mermaid
 graph LR
@@ -479,6 +486,7 @@ VF0_N14(["packed_flags_update / V15 SSA output<br/>u_60052:2<br/>def O15<br/>sel
 VF0_N22(["packed_flags_update / V16 SSA output<br/>u_60054:2<br/>def O16<br/>selected bits [0,3&#41;"])
 VF0_N20(["packed_flags_update / V16 SSA output<br/>u_60054:2<br/>def O16<br/>selected bits [10,16&#41;"])
 VF0_N23(["packed_flags_update / V16 SSA output<br/>u_60054:2<br/>def O16<br/>selected bits [3,10&#41;"])
+VF0_N28(["packed_flags_update / V18 SSA output<br/>register:0x0:2<br/>def O19<br/>selected bits [0,16&#41;"])
 VF0_N7(["packed_flags_update / V18 SSA output<br/>register:0x0:2<br/>def O19<br/>selected bits [0,3&#41;"])
 VF0_N1(["packed_flags_update / V2 SSA output<br/>u_60018:2<br/>def O2<br/>selected bits [0,3&#41;<br/>[TRAVERSAL ORIGIN RANGE]"])
 VF0_N5(["packed_flags_update / V2 SSA output<br/>u_60018:2<br/>def O2<br/>selected bits [10,16&#41;<br/>[TRAVERSAL ORIGIN RANGE]"])
@@ -492,6 +500,7 @@ VF0_N12(["packed_flags_update / V6 SSA output<br/>u_60036:2<br/>def O6<br/>selec
 VF0_N11(["packed_flags_update / V7 SSA output<br/>u_60038:2<br/>def O7<br/>selected bits [0,7&#41;"])
 VF0_N13(["packed_flags_update / V8 SSA output<br/>u_6003a:2<br/>def O8<br/>selected bits [3,10&#41;"])
 VF0_N4(["packed_flags_update / V9 SSA output<br/>u_60040:2<br/>def O9<br/>selected bits [0,6&#41;"])
+VF0_STOP0(["Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>node: packed_flags_update / V18 SSA output<br/>register:0x0:2<br/>def O19<br/>selected bits: [0,16&#41;<br/>guard: unknown<br/>certainty: unknown"])
 VF0_N1 -->|exact identity / source bits &#91;0,3&#41; to destination bits &#91;0,3&#41; / INT_AND / role payload / INT_AND constant-bit mapping / witnessed by packed_flags_update / O3 INT_AND<br/>ram:0x60002<br/>writes u_60030:2<br/>inputs u_60018:2, 0x7:2| VF0_N0
 VF0_N3 -->|extract/compose / source bits &#91;3,16&#41; to destination bits &#91;0,13&#41; / INT_RIGHT / role payload / INT_RIGHT selects the source bit positions / witnessed by packed_flags_update / O4 INT_RIGHT<br/>ram:0x60003<br/>writes u_60032:2<br/>inputs u_60018:2, 0x3:2| VF0_N2
 VF0_N5 -->|extract/compose / source bits &#91;10,16&#41; to destination bits &#91;0,6&#41; / INT_RIGHT / role payload / INT_RIGHT selects the source bit positions / witnessed by packed_flags_update / O9 INT_RIGHT<br/>ram:0x60008<br/>writes u_60040:2<br/>inputs u_60018:2, 0xa:2| VF0_N4
@@ -513,6 +522,7 @@ VF0_N14 -->|exact identity / source bits &#91;3,10&#41; to destination bits &#91
 VF0_N22 -->|exact identity / source bits &#91;0,3&#41; to destination bits &#91;0,3&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by packed_flags_update / O18 STORE<br/>ram:0x60011<br/>inputs 0x1:8, u_60060:8, u_60054:2| VF0_N24
 VF0_N20 -->|exact identity / source bits &#91;10,16&#41; to destination bits &#91;10,16&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by packed_flags_update / O18 STORE<br/>ram:0x60011<br/>inputs 0x1:8, u_60060:8, u_60054:2| VF0_N25
 VF0_N23 -->|exact identity / source bits &#91;3,10&#41; to destination bits &#91;3,10&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by packed_flags_update / O18 STORE<br/>ram:0x60011<br/>inputs 0x1:8, u_60060:8, u_60054:2| VF0_N26
+VF0_N28 -.->|incomplete frontier / unmodeled_dependency_relation / unknown| VF0_STOP0
 class VF0_N1 valueFlowOrigin;
 class VF0_N24 loadStoreOperation;
 class VF0_N25 loadStoreOperation;
@@ -522,18 +532,14 @@ class VF0_N5 valueFlowOrigin;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-VF0_UNRESOLVED{{"Unresolved query remainder: unmodeled_dependency_relation"}}
-VF0_N1 -.->|query-level incomplete frontier| VF0_UNRESOLVED
-VF0_N3 -.->|query-level incomplete frontier| VF0_UNRESOLVED
-VF0_N5 -.->|query-level incomplete frontier| VF0_UNRESOLVED
-class VF0_UNRESOLVED flowFrontier;
+class VF0_STOP0 flowFrontier;
 ```
 
 #### Value-flow selection 2: packed_flags_update / V16 / u_60054:2 / selected bits [3,10)
 
 #### Backward value-flow traversal
 
-Completeness: **partial**; reason: `unresolved_memory_content_range`; visited states: **9**; transitions: **9**. Arrows follow the requested traversal direction. Edge labels keep canonical source-to-destination bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are computed, conservative, may, or unresolved relations.
+Completeness: **partial**; reason: `unresolved_memory_content_range`; visited states: **9**; transitions: **9**; structured frontiers: **1**. Arrows follow the requested traversal direction. Edge labels keep canonical source-to-destination bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are computed, conservative, may, or unresolved relations.
 
 ```mermaid
 graph LR
@@ -547,6 +553,7 @@ VF1_N3(["packed_flags_update / V6 SSA output<br/>u_60036:2<br/>def O6<br/>select
 VF1_N4(["packed_flags_update / V7 SSA output<br/>u_60038:2<br/>def O7<br/>selected bits [0,7&#41;"])
 VF1_N5(["packed_flags_update / V8 SSA output<br/>u_6003a:2<br/>def O8<br/>selected bits [3,10&#41;"])
 VF1_FRONTIER8(["External or unresolved source frontier"])
+VF1_STOP0(["Traversal frontier<br/>reason: unresolved_memory_content_range<br/>node: packed_flags_update / V16 SSA output<br/>u_60054:2<br/>def O16<br/>selected bits: [3,10&#41;<br/>guard: unknown<br/>certainty: unknown"])
 VF1_N0 -->|extract/compose / source bits &#91;3,10&#41; to destination bits &#91;0,7&#41; / INT_RIGHT / role payload / INT_RIGHT selects the source bit positions / witnessed by packed_flags_update / O4 INT_RIGHT<br/>ram:0x60003<br/>writes u_60032:2<br/>inputs u_60018:2, 0x3:2| VF1_N1
 VF1_N2 -->|exact identity / source bits &#91;0,7&#41; to destination bits &#91;0,7&#41; / INT_AND / role payload / INT_AND constant-bit mapping / witnessed by packed_flags_update / O5 INT_AND<br/>ram:0x60004<br/>writes u_60034:2<br/>inputs u_60032:2, 0x7f:2| VF1_N0
 VF1_N3 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,7&#41; to destination bits &#91;0,7&#41; / INT_ADD / role payload / INT_ADD output may depend on all lower input bits / conservative support / witnessed by packed_flags_update / O6 INT_ADD<br/>ram:0x60005<br/>writes u_60036:2<br/>inputs u_60034:2, 0x1:2| VF1_N2
@@ -556,38 +563,40 @@ VF1_N6 -->|exact identity / source bits &#91;3,10&#41; to destination bits &#91;
 VF1_N7 -->|exact identity / source bits &#91;3,10&#41; to destination bits &#91;3,10&#41; / INT_OR / role payload / INT_OR constant-bit mapping / witnessed by packed_flags_update / O16 INT_OR<br/>ram:0x6000f<br/>writes u_60054:2<br/>inputs u_60052:2, u_60050:2| VF1_N6
 VF1_N3 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,7&#41; to destination bits &#91;0,7&#41; / INT_ADD / role payload / INT_ADD output may depend on all lower input bits / conservative support / witnessed by packed_flags_update / O6 INT_ADD<br/>ram:0x60005<br/>writes u_60036:2<br/>inputs u_60034:2, 0x1:2| VF1_N8
 VF1_N1 -.->|unresolved dependency / source bits none to destination bits &#91;3,10&#41; / LOAD / role payload / LOAD is a memory-content frontier until a range-aware predecessor is proven / mapping unresolved / unknown / witnessed by packed_flags_update / O2 LOAD<br/>ram:0x60001<br/>writes u_60018:2<br/>inputs 0x1:8, u_60010:8| VF1_FRONTIER8
+VF1_N7 -.->|incomplete frontier / unresolved_memory_content_range / unknown| VF1_STOP0
 class VF1_N7 valueFlowOrigin;
 class VF1_N8 constantValue;
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class VF1_FRONTIER8 flowFrontier;
+class VF1_STOP0 flowFrontier;
 ```
 
 #### Forward value-flow traversal
 
-Completeness: **partial**; reason: `unmodeled_dependency_relation`; visited states: **1**; transitions: **1**. Arrows follow the requested traversal direction. Edge labels keep canonical source-to-destination bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are computed, conservative, may, or unresolved relations.
+Completeness: **partial**; reason: `unmodeled_dependency_relation`; visited states: **1**; transitions: **1**; structured frontiers: **1**. Arrows follow the requested traversal direction. Edge labels keep canonical source-to-destination bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are computed, conservative, may, or unresolved relations.
 
 ```mermaid
 graph LR
 VF1_N0(["packed_flags_update / O18 STORE<br/>ram:0x60011<br/>inputs 0x1:8, u_60060:8, u_60054:2<br/>selected bits [3,10&#41;"])
 VF1_N1(["packed_flags_update / V16 SSA output<br/>u_60054:2<br/>def O16<br/>selected bits [3,10&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF1_STOP0(["Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>node: packed_flags_update / O18 STORE<br/>ram:0x60011<br/>inputs 0x1:8, u_60060:8, u_60054:2<br/>selected bits: [3,10&#41;<br/>guard: unknown<br/>certainty: unknown"])
 VF1_N1 -->|exact identity / source bits &#91;3,10&#41; to destination bits &#91;3,10&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by packed_flags_update / O18 STORE<br/>ram:0x60011<br/>inputs 0x1:8, u_60060:8, u_60054:2| VF1_N0
+VF1_N0 -.->|incomplete frontier / unmodeled_dependency_relation / unknown| VF1_STOP0
 class VF1_N0 loadStoreOperation;
 class VF1_N1 valueFlowOrigin;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-VF1_UNRESOLVED{{"Unresolved query remainder: unmodeled_dependency_relation"}}
-VF1_N1 -.->|query-level incomplete frontier| VF1_UNRESOLVED
-class VF1_UNRESOLVED flowFrontier;
+class VF1_STOP0 flowFrontier;
 ```
 
 #### Value-flow selection 3: packed_flags_update / V16 / u_60054:2 / selected bits [10,16)
 
 #### Backward value-flow traversal
 
-Completeness: **partial**; reason: `unresolved_memory_content_range`; visited states: **8**; transitions: **8**. Arrows follow the requested traversal direction. Edge labels keep canonical source-to-destination bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are computed, conservative, may, or unresolved relations.
+Completeness: **partial**; reason: `unresolved_memory_content_range`; visited states: **8**; transitions: **8**; structured frontiers: **1**. Arrows follow the requested traversal direction. Edge labels keep canonical source-to-destination bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are computed, conservative, may, or unresolved relations.
 
 ```mermaid
 graph LR
@@ -600,6 +609,7 @@ VF2_N1(["packed_flags_update / V2 SSA output<br/>u_60018:2<br/>def O2<br/>select
 VF2_N7(["packed_flags_update / V25 constant<br/>0x1:2<br/>0x1<br/>selected bits [0,6&#41;"])
 VF2_N0(["packed_flags_update / V9 SSA output<br/>u_60040:2<br/>def O9<br/>selected bits [0,6&#41;"])
 VF2_FRONTIER7(["External or unresolved source frontier"])
+VF2_STOP0(["Traversal frontier<br/>reason: unresolved_memory_content_range<br/>node: packed_flags_update / V16 SSA output<br/>u_60054:2<br/>def O16<br/>selected bits: [10,16&#41;<br/>guard: unknown<br/>certainty: unknown"])
 VF2_N0 -->|extract/compose / source bits &#91;10,16&#41; to destination bits &#91;0,6&#41; / INT_RIGHT / role payload / INT_RIGHT selects the source bit positions / witnessed by packed_flags_update / O9 INT_RIGHT<br/>ram:0x60008<br/>writes u_60040:2<br/>inputs u_60018:2, 0xa:2| VF2_N1
 VF2_N2 -->|exact identity / source bits &#91;0,6&#41; to destination bits &#91;0,6&#41; / INT_AND / role payload / INT_AND constant-bit mapping / witnessed by packed_flags_update / O10 INT_AND<br/>ram:0x60009<br/>writes u_60042:2<br/>inputs u_60040:2, 0x3f:2| VF2_N0
 VF2_N3 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,6&#41; to destination bits &#91;0,6&#41; / INT_ADD / role payload / INT_ADD output may depend on all lower input bits / conservative support / witnessed by packed_flags_update / O11 INT_ADD<br/>ram:0x6000a<br/>writes u_60044:2<br/>inputs u_60042:2, 0x1:2| VF2_N2
@@ -608,29 +618,31 @@ VF2_N5 -->|extract/compose / source bits &#91;0,6&#41; to destination bits &#91;
 VF2_N6 -->|exact identity / source bits &#91;10,16&#41; to destination bits &#91;10,16&#41; / INT_OR / role payload / INT_OR constant-bit mapping / witnessed by packed_flags_update / O16 INT_OR<br/>ram:0x6000f<br/>writes u_60054:2<br/>inputs u_60052:2, u_60050:2| VF2_N5
 VF2_N3 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,6&#41; to destination bits &#91;0,6&#41; / INT_ADD / role payload / INT_ADD output may depend on all lower input bits / conservative support / witnessed by packed_flags_update / O11 INT_ADD<br/>ram:0x6000a<br/>writes u_60044:2<br/>inputs u_60042:2, 0x1:2| VF2_N7
 VF2_N1 -.->|unresolved dependency / source bits none to destination bits &#91;10,16&#41; / LOAD / role payload / LOAD is a memory-content frontier until a range-aware predecessor is proven / mapping unresolved / unknown / witnessed by packed_flags_update / O2 LOAD<br/>ram:0x60001<br/>writes u_60018:2<br/>inputs 0x1:8, u_60010:8| VF2_FRONTIER7
+VF2_N6 -.->|incomplete frontier / unresolved_memory_content_range / unknown| VF2_STOP0
 class VF2_N6 valueFlowOrigin;
 class VF2_N7 constantValue;
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class VF2_FRONTIER7 flowFrontier;
+class VF2_STOP0 flowFrontier;
 ```
 
 #### Forward value-flow traversal
 
-Completeness: **partial**; reason: `unmodeled_dependency_relation`; visited states: **1**; transitions: **1**. Arrows follow the requested traversal direction. Edge labels keep canonical source-to-destination bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are computed, conservative, may, or unresolved relations.
+Completeness: **partial**; reason: `unmodeled_dependency_relation`; visited states: **1**; transitions: **1**; structured frontiers: **1**. Arrows follow the requested traversal direction. Edge labels keep canonical source-to-destination bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are computed, conservative, may, or unresolved relations.
 
 ```mermaid
 graph LR
 VF2_N0(["packed_flags_update / O18 STORE<br/>ram:0x60011<br/>inputs 0x1:8, u_60060:8, u_60054:2<br/>selected bits [10,16&#41;"])
 VF2_N1(["packed_flags_update / V16 SSA output<br/>u_60054:2<br/>def O16<br/>selected bits [10,16&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF2_STOP0(["Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>node: packed_flags_update / O18 STORE<br/>ram:0x60011<br/>inputs 0x1:8, u_60060:8, u_60054:2<br/>selected bits: [10,16&#41;<br/>guard: unknown<br/>certainty: unknown"])
 VF2_N1 -->|exact identity / source bits &#91;10,16&#41; to destination bits &#91;10,16&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by packed_flags_update / O18 STORE<br/>ram:0x60011<br/>inputs 0x1:8, u_60060:8, u_60054:2| VF2_N0
+VF2_N0 -.->|incomplete frontier / unmodeled_dependency_relation / unknown| VF2_STOP0
 class VF2_N0 loadStoreOperation;
 class VF2_N1 valueFlowOrigin;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-VF2_UNRESOLVED{{"Unresolved query remainder: unmodeled_dependency_relation"}}
-VF2_N1 -.->|query-level incomplete frontier| VF2_UNRESOLVED
-class VF2_UNRESOLVED flowFrontier;
+class VF2_STOP0 flowFrontier;
 ```

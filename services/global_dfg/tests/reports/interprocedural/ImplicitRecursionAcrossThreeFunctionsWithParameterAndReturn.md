@@ -466,7 +466,7 @@ Each diagram starts at a selected register, unique-space, or constant-space valu
 
 #### Backward traversal
 
-Completeness: **partial**; reason: `call_depth_budget`; traversed states: **27**; nodes: **8**; edges: **15**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `call_depth_budget`; traversed states: **27**; nodes: **8**; edges: **15**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -499,13 +499,15 @@ F0_V7 -.->|call input / may| F2_O1
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V4_BACKWARD_NOTE{{"Unresolved remainder: call_depth_budget"}}
-F0_V4 -.->|incomplete frontier| F0_V4_BACKWARD_NOTE
+F0_V4_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: call_depth_budget<br/>node: recursive_B / O1 CALL<br/>ram:0x13100<br/>inputs 0x13200:8<br/>guard: unknown<br/>certainty: unknown"}}
+F1_O1 -.->|incomplete frontier| F0_V4_BACKWARD_FRONTIER_0
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+class F0_V4_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
 
 #### Forward traversal
 
-Completeness: **partial**; reason: `call_depth_budget`; traversed states: **139**; nodes: **10**; edges: **21**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `call_depth_budget`; traversed states: **139**; nodes: **10**; edges: **21**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -544,15 +546,17 @@ F2_O1 -.->|call input / may / &#40;true &amp;&amp; register:8:8 != 0x0:8&#41; / 
 F2_O1 -.->|call input / may / &#40;true &amp;&amp; register:8:8 != 0x0:8&#41; / call chain recursive_A@ram:77824/g:3/call:77828:0 -&gt; recursive_B@ram:78080/g:2/call:78080:0 -&gt; recursive_C@ram:78336/g:1/call:78336:0 -&gt; recursive_A@ram:77824/g:3/call:77828:0 -&gt; recursive_B@ram:78080/g:2/call:78080:0 -&gt; recursive_C@ram:78336/g:1/call:78336:0| F0_V7
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V4_FORWARD_NOTE{{"Unresolved remainder: call_depth_budget"}}
-F0_V4 -.->|incomplete frontier| F0_V4_FORWARD_NOTE
+F0_V4_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: call_depth_budget<br/>node: recursive_A / O2 CBRANCH<br/>ram:0x13001<br/>inputs 0x13007:8, u_30:1<br/>guard: unknown<br/>certainty: unknown"}}
+F0_O2 -.->|incomplete frontier| F0_V4_FORWARD_FRONTIER_0
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+class F0_V4_FORWARD_FRONTIER_0 traversalFrontier;
 ```
 
 ### Traversal 2: recursive_A / V1 call effect / RAX
 
 #### Backward traversal
 
-Completeness: **partial**; reason: `unmodeled_dependency_relation`; traversed states: **4**; nodes: **7**; edges: **6**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `unmodeled_dependency_relation`; traversed states: **4**; nodes: **7**; edges: **6**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -565,21 +569,23 @@ F0_O5["recursive_A / O5 CALL<br/>ram:0x13004<br/>inputs 0x13100:8"]
 F0_O8["recursive_A / O8 COPY<br/>ram:0x13007<br/>writes RAX<br/>inputs 0x42:8"]
 F1_O1["recursive_B / O1 CALL<br/>ram:0x13100<br/>inputs 0x13200:8"]
 F2_O1["recursive_C / O1 CALL<br/>ram:0x13200<br/>inputs 0x13000:8"]
-F2_O1 -.->|call effect / return state / may / &#40;target&#40;recursive_B@ram:78080&#41; &amp;&amp; &#40;target&#40;recursive_C@ram:78336&#41; &amp;&amp; &#40;target&#40;recursive_A@ram:77824&#41; &amp;&amp; &#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &#124;&#124; &#40;true &amp;&amp; register:8:8 == 0x0:8&#41;&#41;&#41;&#41;&#41;| F0_V6
-F0_O8 -->|value / def-use / must / &#40;target&#40;recursive_B@ram:78080&#41; &amp;&amp; &#40;target&#40;recursive_C@ram:78336&#41; &amp;&amp; &#40;target&#40;recursive_A@ram:77824&#41; &amp;&amp; &#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &#124;&#124; &#40;true &amp;&amp; register:8:8 == 0x0:8&#41;&#41;&#41;&#41;&#41; / call chain recursive_A@ram:77824/g:3/call:77828:0 -&gt; recursive_B@ram:78080/g:2/call:78080:0 -&gt; recursive_C@ram:78336/g:1/call:78336:0| F0_V13
-F0_V1 -.->|call effect / return state / may / &#40;target&#40;recursive_B@ram:78080&#41; &amp;&amp; &#40;target&#40;recursive_C@ram:78336&#41; &amp;&amp; &#40;target&#40;recursive_A@ram:77824&#41; &amp;&amp; &#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &#124;&#124; &#40;true &amp;&amp; register:8:8 == 0x0:8&#41;&#41;&#41;&#41;&#41;| F0_O5
-F0_V6 -->|value / def-use / must / &#40;target&#40;recursive_B@ram:78080&#41; &amp;&amp; &#40;target&#40;recursive_C@ram:78336&#41; &amp;&amp; &#40;target&#40;recursive_A@ram:77824&#41; &amp;&amp; &#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &#124;&#124; &#40;true &amp;&amp; register:8:8 == 0x0:8&#41;&#41;&#41;&#41;&#41; / call chain recursive_A@ram:77824/g:3/call:77828:0 -&gt; recursive_B@ram:78080/g:2/call:78080:0 -&gt; recursive_C@ram:78336/g:1/call:78336:0| F0_O8
-F0_O5 -.->|call effect / return state / may / &#40;target&#40;recursive_B@ram:78080&#41; &amp;&amp; &#40;target&#40;recursive_C@ram:78336&#41; &amp;&amp; &#40;target&#40;recursive_A@ram:77824&#41; &amp;&amp; &#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &#124;&#124; &#40;true &amp;&amp; register:8:8 == 0x0:8&#41;&#41;&#41;&#41;&#41;| F1_O1
-F1_O1 -.->|call effect / return state / may / &#40;target&#40;recursive_B@ram:78080&#41; &amp;&amp; &#40;target&#40;recursive_C@ram:78336&#41; &amp;&amp; &#40;target&#40;recursive_A@ram:77824&#41; &amp;&amp; &#40;&#40;true &amp;&amp; register:8:8 != 0x0:8&#41; &#124;&#124; &#40;true &amp;&amp; register:8:8 == 0x0:8&#41;&#41;&#41;&#41;&#41;| F2_O1
+F2_O1 -.->|call effect / return state / may / &#40;target&#40;recursive_B@ram:78080&#41; &amp;&amp; target&#40;recursive_C@ram:78336&#41; &amp;&amp; target&#40;recursive_A@ram:77824&#41; &amp;&amp; register:8:8 == 0x0:8&#41;| F0_V6
+F0_O8 -->|value / def-use / must / &#40;target&#40;recursive_B@ram:78080&#41; &amp;&amp; target&#40;recursive_C@ram:78336&#41; &amp;&amp; target&#40;recursive_A@ram:77824&#41; &amp;&amp; register:8:8 == 0x0:8&#41; / call chain recursive_A@ram:77824/g:3/call:77828:0 -&gt; recursive_B@ram:78080/g:2/call:78080:0 -&gt; recursive_C@ram:78336/g:1/call:78336:0| F0_V13
+F0_V1 -.->|call effect / return state / may / &#40;target&#40;recursive_B@ram:78080&#41; &amp;&amp; target&#40;recursive_C@ram:78336&#41; &amp;&amp; target&#40;recursive_A@ram:77824&#41; &amp;&amp; register:8:8 == 0x0:8&#41;| F0_O5
+F0_V6 -->|value / def-use / must / &#40;target&#40;recursive_B@ram:78080&#41; &amp;&amp; target&#40;recursive_C@ram:78336&#41; &amp;&amp; target&#40;recursive_A@ram:77824&#41; &amp;&amp; register:8:8 == 0x0:8&#41; / call chain recursive_A@ram:77824/g:3/call:77828:0 -&gt; recursive_B@ram:78080/g:2/call:78080:0 -&gt; recursive_C@ram:78336/g:1/call:78336:0| F0_O8
+F0_O5 -.->|call effect / return state / may / &#40;target&#40;recursive_B@ram:78080&#41; &amp;&amp; target&#40;recursive_C@ram:78336&#41; &amp;&amp; target&#40;recursive_A@ram:77824&#41; &amp;&amp; register:8:8 == 0x0:8&#41;| F1_O1
+F1_O1 -.->|call effect / return state / may / &#40;target&#40;recursive_B@ram:78080&#41; &amp;&amp; target&#40;recursive_C@ram:78336&#41; &amp;&amp; target&#40;recursive_A@ram:77824&#41; &amp;&amp; register:8:8 == 0x0:8&#41;| F2_O1
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V1_BACKWARD_NOTE{{"Unresolved remainder: unmodeled_dependency_relation"}}
-F0_V1 -.->|incomplete frontier| F0_V1_BACKWARD_NOTE
+F0_V1_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>node: recursive_A / V13 constant<br/>0x42:8<br/>0x42<br/>guard: unknown<br/>certainty: unknown"}}
+F0_V13 -.->|incomplete frontier| F0_V1_BACKWARD_FRONTIER_0
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+class F0_V1_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
 
 #### Forward traversal
 
-Completeness: **partial**; reason: `call_depth_or_cycle`; traversed states: **3**; nodes: **3**; edges: **2**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `call_depth_or_cycle`; traversed states: **3**; nodes: **3**; edges: **2**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -590,7 +596,9 @@ F0_O6["recursive_A / O6 COPY<br/>ram:0x13005<br/>writes u_40:8<br/>inputs RAX"]
 F0_V1 -->|value / def-use / must| F0_O6
 F0_O6 -->|value / def-use / must| F0_V5
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V1_FORWARD_NOTE{{"Unresolved remainder: call_depth_or_cycle"}}
-F0_V1 -.->|incomplete frontier| F0_V1_FORWARD_NOTE
+F0_V1_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: call_depth_or_cycle<br/>node: recursive_A / V5 SSA output<br/>u_40:8<br/>def O6<br/>guard: unknown<br/>certainty: unknown"}}
+F0_V5 -.->|incomplete frontier| F0_V1_FORWARD_FRONTIER_0
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+class F0_V1_FORWARD_FRONTIER_0 traversalFrontier;
 ```
 

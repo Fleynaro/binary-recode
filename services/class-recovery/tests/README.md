@@ -1,0 +1,154 @@
+# Class Recovery Service Tests
+
+This directory validates the public Program Semantic Model contract using machine-backed Low P-code and the real
+Global DFG service. Tests must provide no nominated object roots or family IDs. Independent fixture declarations are
+documentation-only oracles and are never passed to the analyzer.
+
+## Contents
+
+- [CMakeLists.txt](CMakeLists.txt) builds and registers class_recovery_tests with CTest.
+- [class_recovery_fixture_oracle.cppm](class_recovery_fixture_oracle.cppm) provides reusable typed expectations for
+  exact Low P-code operations, ABI pointer width, field ranges, relations, and explicit unresolved frontiers. It checks
+  machine prerequisites before accepting semantic-model evidence and never supplies fixture type names as analyzer
+  inputs.
+- [class_recovery_tests.cppm](class_recovery_tests.cppm) covers stable identities, automatic discovery, value
+  grouping, field observations, function-scoped typed discriminator guards, packed XMM lanes, paged
+  group/relation/explanation queries, relocation-backed CALLIND discovery and target retraction, constructor-written
+  vptr precedence over a conflicting initial image, durable STORE-to-LOAD dispatch paths, reversible client
+  `SameType` and field-layout hypotheses, schema-v14 snapshot round trips plus schema-v13 memory-state and schema-v12 origin migrations, route-structured guard snapshots, report
+  snapshots, and telemetry. Its guard-route case distinguishes OR across routes from AND within a route, and checks
+  current-schema round trips, schema-v7 migration without fabricating later guard facts, and aggregate span counters for
+  mapped routes, atoms, incomplete alternatives, and masked operands. A masked-guard case maps chained constant masks
+  back to the original field LOAD, preserves the composed mask across snapshots, and retains the branch-local route.
+  The disjunctive-guard and signed-address cases also assert canonical fact rows: repeated staging passes must not
+  duplicate exact relations or identical guard atoms, and relation diagrams name their boundary occurrences.
+  The S2.6 multiple-inheritance fixture gives one object separate primary and secondary vptr relocations, resolves both
+  `CALLIND` paths, follows the secondary receiver through a `this - 0x10` thunk, and requires the complete-object
+  `health + 0x20` read. Its model report distinguishes the may-strength `SubobjectAt(+0x10)` route from exact pointer
+  identity, and the paired raw Global DFG report includes the traversal across the secondary call and thunk.
+  The
+  hypothesis case keeps raw observations beside client proposals, checks input-order stability and stale-reference
+  rejection, and verifies that removing the active set restores machine-only model identity.
+- [class_recovery_mega_integration_tests.cppm](class_recovery_mega_integration_tests.cppm) composes two independently
+  discriminator-based object families (Entity/Vehicle/Ped and Device/Weapon/Tool), two untagged standalone types,
+  guarded subtype fields, matching nested pointer-to-`+0x20` observation paths in both hierarchies, an affine array,
+  the fifth Win64 stack argument, a packed 16-byte XMM
+  memory round trip, and a bounded A-to-B-to-C-to-A recursive component into one machine-only program. The standalone
+  `MegaPayload` is observed through the stack argument, while `MegaConfiguration` has an independent four-byte read
+  and eight-byte write. It verifies typed field guards and the Tool float-use evidence alongside both the
+  semantic model and the raw Global DFG report and stores the class-recovery view under
+  [reports/semantic_model/](reports/semantic_model/) and its graph report under
+  [reports/global_dfg/](reports/global_dfg/).
+- [class_recovery_packed_integration_tests.cppm](class_recovery_packed_integration_tests.cppm) verifies an eight-byte
+  memory copy alongside two exact four-byte SUBPIECE lanes, computed float/integer uses, and a later four-byte read.
+  Its semantic report keeps the physical copy width visible while mapping the logical lane ranges; the companion raw
+  Global DFG report records both transparent traversals.
+- [class_recovery_dispatch_integration_tests.cppm](class_recovery_dispatch_integration_tests.cppm) verifies a
+  covariant pointer return through a secondary-base thunk. The non-null path receives the `+0x10` view adjustment,
+  the null path reaches the merge unchanged, and the caller's `+0x08` field read is traced from the thunk result.
+  Both the semantic-model and raw Global DFG report snapshots retain this route.
+- [class_recovery_stress_tests.cppm](class_recovery_stress_tests.cppm) verifies that edge-specific PHI alternatives
+  retain two distinct object sources and two distinct contexts when both alternatives reach the same field offset.
+  It rejects unsupported same-object and same-type conclusions, checks a loop-carried object pointer with a bounded
+  back-edge PHI, preserves duplicate parallel PHI edge slots without inventing extra objects, and follows a pointer
+  stored in an absolute global slot from one function to a pointee field read in another. The global-slot case keeps
+  storage identity separate from pointee identity; a companion case keeps two unrelated writers as distinct may
+  alternatives when a third function reads the shared slot. A loaded pointer-slot fixture proves the second LOAD's
+  +0x08 field has a distinct pointee owner and renders the forward path from pointer contents through address
+  arithmetic to the child LOAD. Identity tests verify insertion-order and unrelated image-revision stability, plus
+  invalidation after Low P-code, ABI-profile, or machine-effect-profile changes. Tag propagation also checks that a
+  later stronger alternative proof reaches downstream bindings. Both global-slot cases write explicit cross-function
+  traversals in the semantic-model and raw Global DFG reports. A scalar typing fixture keeps float/integer comparison
+  inputs distinct from Boolean results and verifies Boolean operator outputs. The unresolved-CFG fixture also checks
+  that a field-coverage frontier retains its unique guard context without claiming complete execution coverage. A
+  body-replacement mutation checks that unique stale field evidence is retracted from the new model generation while
+  the previously published snapshot stays immutable. A second mutation removes one of two independent supports and
+  verifies that the remaining field observation survives alongside the newly added range. M14 also changes a real
+  two-function ABI adjustor from -0x10 to -0x18, checking callsite-scoped receiver arithmetic, separate related pointer
+  views, the callee's +0x20 field row, materialized caller-owned +0x10/+0x08 rows, snapshot provenance, and retraction
+  after body replacement. The M13 recursive-support
+  replay removes the sole external caller from an A-to-B-to-C-to-A component and checks that its call-input fact is
+  retracted while direct SCC transfers remain only as possible flow; cycle closure cannot promote same-object identity
+  to must evidence. The mutation also checks the earlier immutable model still owns its original seed fact, and compares
+  the final model against an independent cold rebuild. A third mutation installs and removes the body for a
+  previously known CALLIND entry, checking pending-target wakeup, field-evidence retraction, and unchanged caller
+  graph identity. The cancellation mutation cancels a rebuild after the first graph enters the staging node scan,
+  checks the typed failure and stage span, and proves a held prior generation still answers queries and serializes
+  byte-for-byte identically. The cache-reload mutation restores both portable source graphs and the semantic snapshot
+  in fresh services, checks stable-content identity and lookup, then replaces one body to prove the old handle does not
+  bind to recycled local IDs. The mutation-order replay installs caller and target in opposite orders, adds and removes
+  the same layout hypothesis, removes the target, and reloads the final source snapshot before comparing canonical
+  model identities. A separate bounded replay replaces two independent reader bodies in opposite orders and compares
+  both results with a cold reconstruction while checking the exact per-function read-support counts. The S1.11 array
+  fixture verifies a two-dimensional grid expression keeps both row/column strides and both unsigned extent guards,
+  and three SOA pointer slots retain distinct indexed child owners even though their lanes share a stride. Mutation stages write paired
+  semantic-model and raw Global DFG reports. Every scenario writes both report views. Its S1.16 fixture uses a typed
+  independent oracle to check the installed Win64 profile, exact Low P-code memory-operation anchors, recovered
+  `+0x20/4` rows, and forbidden `SameType`/`SameObject` conclusions for equal-shaped but separately rooted values.
+  The report keeps the source sketch explanatory and shows the shared observed-layout candidate with separate object
+  groups and provenance rows. Its S3.5 tagged-pointer fixture anchors the raw eight-byte slot read and separate
+  four-byte pointee read, verifies the exact `[3,64)` bit mapping left by `INT_AND` while forbidding whole-pointer
+  identity, and requires an `opaque_address_root` frontier for the unresolved relation between the transformed pointer
+  and its owner. Both report views include the forward route through the mask, address calculation, and child `LOAD`; the
+  raw graph view is under [reports/global_dfg/memory/](reports/global_dfg/memory/). The relative-pointer and compressed-
+  handle S3.5 variants keep their four-byte encoded fields as scalars, report sign/zero-extension routes, and preserve
+  either the opaque relative target or the pool's sixteen-byte affine index stride. Their raw reports are categorized
+  with the memory cases. The S3.10 non-first-argument fixture places a scalar in RCX and the observed object pointer in
+  RDX; its typed manifest verifies ABI argument ordinal 1 and requires the `+0x20/4` field owner to retain the RDX
+  entry value. The hidden-sret variant passes a caller stack buffer in RCX and the independent receiver in RDX,
+  checks both access ordinals, requires separate field-owner groups, forbids swapped call bindings, and records the
+  caller's exact post-call stack-buffer LOAD at current RSP+0x28 (entry-RSP-0x10), and records the Global DFG's MAY
+  confidence instead of upgrading it to an exact ABI proof. Both scenarios produce paired reports.
+- `ClassRecoveryStress.SeparatesStaticTlsAndStackStorageOrigins` reads and writes one exact absolute process-global
+  address from different functions, repeats the numeric address in a distinct explicit TLS space, and accesses the
+  same entry-SP-relative local slot from separate stack activations. A fourth stack path rounds a temporary base down
+  to 16-byte alignment, so the test requires a useful local `+0x20` field view and an explicit opaque-origin frontier.
+  It requires global roots to share their static storage view, keeps TLS and global address spaces separate without
+  claiming thread-independent object identity, and rejects stack-to-global object relations. Its semantic-model and
+  categorized raw Global DFG reports preserve the distinct origins and the remaining frontiers. Schema-v13 reload
+  preserves exact global/TLS addresses and function-scoped stack origins, while schema-v12 migration omits origin facts.
+- `ClassRecoveryStress.KeepsHistoricalAndCurrentDiscriminatorEpochsSeparate` implements S3.12 with an actual
+  pre-STORE `kind == 1` LOAD, an exact `kind = 2` STORE, a field read under the historical branch, and a nested field
+  read guarded by a distinct post-STORE LOAD equal to 2. It verifies exact SSA value subjects so contradictory tag
+  values are never conflated, and writes paired semantic-model/raw-DFG reports.
+- `ClassRecoveryStress.PartialTagStoreKeepsCurrentDiscriminatorUncertain` and
+  `ClassRecoveryStress.OpaqueCallKeepsHistoricalGuardAndLeavesCurrentTagOpen` exercise S3.9/S3.12 invalidation:
+  an unaligned one-byte overwrite cannot synthesize a complete four-byte tag, and an unresolved direct call after an
+  exact tag STORE keeps branch history but prevents that pre-call value from being claimed as current. Both retain
+  payload field observations, assert an explicit uncertainty frontier and telemetry counts, and generate paired
+  semantic-model/raw Global DFG reports under the control-flow report categories.
+- `ClassRecoveryStress.ConditionalAliasRetainsCompetingTagStoreAlternatives` adds the S3.9 conditional `q = p`
+  path. The Global DFG memory resolver keeps the prior tag value as a may alternative and attaches the possible `q`
+  STORE to the unresolved alias route's provenance; class recovery keeps the payload field and exposes the stale
+  current-tag frontier. Its paired report makes the two pointer routes and incomplete memory state inspectable.
+- The S1.2 scalar repeated-call fixture invokes one `x + 1` callee with `0x111` and `0x222`, checks both resolved RCX
+  inputs and RAX outputs, and traverses each route to ensure one callsite's input cannot reach the other callsite's
+  result effect. It writes paired semantic-model and raw Global DFG reports.
+- `ClassRecoveryScale.TenThousandFunctionRelayUsesIterativePointerTransfer` batch-publishes a 10,000-function chain,
+  verifies every adjacent RCX argument binding, checks leaf-to-root pointer typing beyond the nested-field limit,
+  validates the root call's exact RCX local-entry binding with the resolver, and generates paired semantic-model/raw-
+  graph reports. Its semantic report evenly samples detail sections at 128 rows while preserving whole-model counts
+  and full-model test assertions. The acceptance check deliberately measures iterative semantic propagation; materializing every
+  context-expanded slice edge across the entire chain is a separate Global DFG query scalability case.
+- The unaligned packed-bitfield fixture uses one 16-bit LOAD/STORE at byte offset `+3`, extracts adjacent 3-, 7-, and
+  6-bit lanes with shifts and masks, increments two lanes, then rebuilds the value with INSERT. It checks backward and
+  forward value-flow maps, composed field ranges, computed-versus-exact relations, and that read/write observations
+  point to the extracted and updated lane SSA values. Its semantic report lists lanes from low to high and separates
+  logical widths from 16-bit carrier widths; its raw Global DFG report includes both traversal directions.
+- [reports/README.md](reports/README.md) describes generated semantic-model report snapshots. Field tables now show
+  type-use candidates for the exact logical contents occurrence after composing packed read and write ranges, while
+  leaving untyped or ambiguous accesses explicit. Client hypothesis reports mark each proposal as hypothesis-strength
+  and retain its reversible ID beside the source operation.
+- [mermaid_validation/README.md](mermaid_validation/README.md) documents the pinned Mermaid parser used to validate
+  every Mermaid fence in generated class-recovery, class-recovery baseline, Global DFG, and simple class-recovery
+  reports. Install its test-only dependencies with `npm ci` in that directory; CTest runs the parser after the C++
+  report-generating test.
+- [fixtures/README.md](fixtures/README.md) describes the fixture-only source oracle and Low P-code ownership.
+- [Parent service](../README.md) and [implementation sources](../src/README.md) provide module navigation.
+- [Mandatory scenarios](../../../todo/class-recovery/RECODE_CLASS_RECOVERY_STRESS_FIXTURE_PLAN.md) define the
+  interprocedural, virtual-dispatch, packed-field, mutation, and scale gates.
+
+## Running the tests
+
+Run build.bat class_recovery --test from the repository root. During iteration, use the wrapper's
+--gtest_filter=ClassRecovery.* option to run only the model contract suite.

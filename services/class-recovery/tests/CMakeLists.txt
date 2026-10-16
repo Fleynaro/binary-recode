@@ -1,0 +1,63 @@
+find_package(GTest CONFIG REQUIRED)
+
+add_executable(class_recovery_tests)
+target_sources(class_recovery_tests
+    PUBLIC
+        FILE_SET cxx_modules TYPE CXX_MODULES
+        BASE_DIRS
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/../../global_dfg/tests
+        FILES
+            class_recovery_tests.cppm
+            class_recovery_fixture_oracle.cppm
+            class_recovery_mega_integration_tests.cppm
+            class_recovery_packed_integration_tests.cppm
+            class_recovery_dispatch_integration_tests.cppm
+            class_recovery_stress_tests.cppm
+            ../../global_dfg/tests/global_dfg_test_support.cppm
+            ../../global_dfg/tests/global_dfg_report_generator.cppm
+)
+target_link_libraries(class_recovery_tests PRIVATE
+    ReCode::ClassRecovery
+    ReCode::GlobalDfg
+    ReCode::Core
+    ReCode::RuntimeTelemetry
+    ReCode::TestReportSnapshots
+    GTest::gtest_main
+)
+target_compile_features(class_recovery_tests PRIVATE cxx_std_23)
+target_compile_definitions(class_recovery_tests PRIVATE
+    RECODE_CLASS_RECOVERY_REPORT_PATH="${CMAKE_BINARY_DIR}/test-reports/class_recovery"
+    RECODE_CLASS_RECOVERY_GOLDEN_REPORT_PATH="${CMAKE_CURRENT_SOURCE_DIR}/reports"
+    RECODE_GLOBAL_DFG_REPORT_PATH="${CMAKE_BINARY_DIR}/test-reports/global_dfg"
+    RECODE_GLOBAL_DFG_GOLDEN_REPORT_PATH="${CMAKE_CURRENT_SOURCE_DIR}/../../global_dfg/tests/reports"
+)
+add_test(NAME class_recovery_tests COMMAND class_recovery_tests)
+set_tests_properties(class_recovery_tests PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../../.."
+)
+
+# Mermaid diagrams are product-facing report output, so validate their real grammar after the C++ test writes them.
+# Keep Node optional for native builds that do not install the test-only npm dependency tree.
+find_program(RECODE_NODE_EXECUTABLE NAMES node)
+set(RECODE_MERMAID_VALIDATOR_DIR "${CMAKE_CURRENT_SOURCE_DIR}/mermaid_validation")
+if(RECODE_NODE_EXECUTABLE AND
+   EXISTS "${RECODE_MERMAID_VALIDATOR_DIR}/node_modules/mermaid/package.json" AND
+   EXISTS "${RECODE_MERMAID_VALIDATOR_DIR}/node_modules/jsdom/package.json")
+    add_test(NAME class_recovery_mermaid_validation
+        COMMAND "${RECODE_NODE_EXECUTABLE}"
+            "${RECODE_MERMAID_VALIDATOR_DIR}/validate_mermaid_reports.mjs"
+            "${CMAKE_BINARY_DIR}/test-reports/class_recovery"
+            "${CMAKE_CURRENT_SOURCE_DIR}/reports"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../../global_dfg/tests/reports"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../../global_dfg/tests/simple_class_recovery/reports"
+    )
+    set_tests_properties(class_recovery_mermaid_validation PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../../.."
+        DEPENDS class_recovery_tests
+    )
+else()
+    message(STATUS
+        "Class Recovery Mermaid validation is disabled; install Node.js and run npm ci in "
+        "${RECODE_MERMAID_VALIDATOR_DIR} to enable it.")
+endif()

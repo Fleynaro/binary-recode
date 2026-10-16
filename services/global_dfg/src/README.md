@@ -5,12 +5,19 @@ The source modules implement a Low P-code-only function graph builder and a read
 - [global_dfg_builder.cppm](global_dfg_builder.cppm) validates and orders the function input, constructs basic blocks
   and exact edge occurrences, snapshots operations, places sparse entries, edge-indexed PHIs and explicitly profiled
   partial-register compositions lazily, traces local input reads back to original entry slices, marks demanded call
-  effects, and indexes memory facts and local guards.
-- [global_dfg_service.cppm](global_dfg_service.cppm) publishes immutable local graphs, stores versioned call-target
-  sets, maintains reverse caller indexes, and implements register, stack, memory, summary, slice, context, and
+  effects, and indexes memory facts and local guards. Schema-v5 local CFG edges also retain typed predicates for
+  simple SSA comparisons, including operand identities, bit widths, signedness, BOOL_NEGATE, and taken/fallthrough
+  polarity; compound or merged conditions stay text-only/unknown rather than being guessed from storage labels.
+- [global_dfg_service.cppm](global_dfg_service.cppm) publishes immutable local graphs individually or in an atomic
+  batch with one cross-function index refresh. Batch spans classify empty no-ops as `ok` and add the bounded
+  `recode.global_dfg.batch_result=empty` attribute; successful non-empty publication uses `published`. The service
+  stores versioned external and
+  analysis-owned call-target sets, maintains reverse caller indexes, and implements register, stack, memory, summary, slice, context, and
   discriminator queries. Stack queries can normalize real Low P-code SP-relative LOAD/STORE addresses, while
   finite input-summary worklists treat closed call-cycle revisits as the no-consumer base state and preserve Unknown
-  for incomplete targets or exhausted budgets. Register-preservation summaries use a descending worklist over the
+  for incomplete targets or exhausted budgets. The builder folds bounded nested constant `INT_ADD`/`INT_SUB`
+  address expressions into one symbolic base and signed displacement, so routes such as `p + 0x20 - 4` match
+  `p + 0x1c` without conflating distinct dynamic bases. Register-preservation summaries use a descending worklist over the
   reachable call graph, with bounded cache entries keyed by transitive graph and target revisions; recursive cycles
   converge unless a member writes the queried storage. Value-specific output and MemorySSA still use bounded
   recursive queries. Global slices preserve storage/call/guard context and return typed dependency edges. Its
@@ -19,11 +26,22 @@ The source modules implement a Low P-code-only function graph builder and a read
   They keep arithmetic influence separate from bit equality, preserve P-code/memory/call witnesses, and use the
   explicit function-input data byte order for partial memory-fragment projections; absent layout facts remain
   unresolved. Unequal-width call effects stay unresolved without an explicit ABI bit-range rule. Nested
-  context queries carry object bindings and supported tag predicates across caller edges without cloning local
-  graphs.
+  context queries carry object bindings and typed tag predicates across caller edges without cloning local graphs.
+  They preserve CFG path alternatives and distinguish complete route coverage from untyped compound predicates, so
+  known necessary tag atoms can filter a contradiction without parsing guard display strings. The batch slice APIs
+  seed several roots into one call-context-aware worklist and deduplicate shared states without merging distinct
+  guards, parent-linked route IDs, or relay anchors. Slice results retain exact invocation routes in a compact
+  result-local context table and preserve compatibility call-chain vectors only up to the configured cap; nested
+  recursive call-summary expansion has a stack-safe maximum depth of 256. `value_flow_page` pauses and resumes the
+  contextual bit-range worklist at a caller-selected state budget, returning accumulated nodes, semantic transitions,
+  and frontiers in bounded output pages. Its cache estimates retained pending states, visited keys, LOAD resolutions,
+  raw-slice evidence, and accumulated transitions; cursors reject replay, foreign services, direction changes, and
+  changed source graph revisions. Sessions retain no graph-body handles and can be released early. The materialized
+  range-flow APIs remain available for one-shot callers.
 - [global_dfg_snapshot_codec.cppm](global_dfg_snapshot_codec.cppm) owns schema-versioned JSON encoding and decoding
-  for portable source snapshots and call-target overlays; it deliberately serializes canonical Low P-code inputs,
-  optional data byte order, and call targets, then rebuilds derived graph IDs on load.
+  for portable source snapshots, call-target overlays, and mapped machine data/relocations; it serializes canonical
+  Low P-code inputs and image facts, then rebuilds derived graph IDs on load. Schema v2 also accepts schema-v1
+  snapshots that predate image mappings.
 - The graph service contract is [../../../core/contracts/global_dfg.cppm](../../../core/contracts/global_dfg.cppm).
 - Parent configuration is [../CMakeLists.txt](../CMakeLists.txt); the source files are exported through the
   recode_global_dfg CMake module file set.

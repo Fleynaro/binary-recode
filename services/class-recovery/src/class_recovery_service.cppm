@@ -1,0 +1,6641 @@
+// Module purpose: This module implements automatic whole-program discovery over immutable Global DFG function
+// graphs. It creates content-qualified node references, conservative local value relations, object-relative memory
+// observations, typed-use evidence, and explicit frontiers; interprocedural alternatives remain contextual records
+// rather than unconditional unions of every value seen at one shared callee entry.
+export module recode.service.class_recovery;
+
+import std;
+import recode.core.address;
+import recode.core.contracts.class_recovery;
+import recode.core.contracts.global_dfg;
+import recode.core.diagnostics;
+import recode.core.function;
+import recode.core.hypothesis;
+import recode.core.pcode_opcode;
+import recode.core.storage_location;
+import recode.runtime.telemetry;
+import recode.service.class_recovery.snapshot_codec;
+
+namespace recode::services::class_recovery::detail {
+
+using recode::core::Address;
+using recode::core::DiagnosticCode;
+using recode::core::Error;
+using recode::core::FunctionKey;
+using recode::core::PcodeOpcode;
+using recode::core::Result;
+using recode::core::StorageLocation;
+using namespace recode::core::contracts;
+namespace telemetry = recode::runtime::telemetry;
+
+/// Holds one pre-call value selected for a stack-pointer call effect without erasing resolver uncertainty.
+struct PreservedCallEffectInput final {
+    /// Local SSA value that may reach the requested stack-pointer slice before the call.
+    GlobalDfgId predecessor_value{};
+    /// Resolver certainty copied to address and field evidence derived from this candidate.
+    SemanticEvidenceStrength certainty{SemanticEvidenceStrength::unknown};
+};
+
+/// Holds one graph body only for the duration of the current whole-program staging build.
+struct FunctionWork final {
+    /// Shared immutable graph leased from the authoritative Global DFG inventory.
+    std::shared_ptr<const GlobalDfgLocalGraph> graph;
+    /// Dense position assigned after deterministic function ordering.
+    std::uint32_t function_index{};
+    /// Content-independent function key digest.
+    std::string function_anchor;
+    /// Canonical graph-content digest that rejects stale source references.
+    std::string content_id;
+    /// Map from each local SSA value to its compact model occurrence.
+    std::map<GlobalDfgId, std::uint32_t> value_occurrences;
+    /// Map from each local P-code operation to its compact model occurrence.
+    std::map<GlobalDfgId, std::uint32_t> operation_occurrences;
+    /// Map from each function-local memory access to its corresponding field row, when recovered.
+    std::map<GlobalDfgId, std::uint32_t> field_indexes;
+    /// Pre-call candidates and their original certainty for ABI-preserved stack-pointer effects.
+    std::unordered_map<GlobalDfgId, PreservedCallEffectInput> preserved_call_effect_inputs;
+};
+
+/// Names one exact subrange observed after composing operations over a memory-backed value.
+struct PackedReadProjection final {
+    /// Final extracted SSA value that carries the logical field contents.
+    GlobalDfgNodeRef value;
+    /// Original LOAD bits that flow exactly into this logical value.
+    GlobalDfgBitRange memory_bits;
+    /// Must/may/unknown certainty accumulated along the exact projection path.
+    GlobalDfgProofState certainty{GlobalDfgProofState::unknown};
+    /// Guard conjunction retained while composing the projection path.
+    std::string guard{"true"};
+};
+
+/// Holds one bounded worklist state while mapping memory bits through exact value-flow transitions.
+struct PackedReadPath final {
+    /// Current value or operation reached from the memory LOAD.
+    GlobalDfgNodeRef value;
+    /// Original LOAD bit interval represented by this path state.
+    GlobalDfgBitRange memory_bits;
+    /// Current value bit interval corresponding to memory_bits.
+    GlobalDfgBitRange value_bits;
+    /// Must/may/unknown certainty accumulated along the path.
+    GlobalDfgProofState certainty{GlobalDfgProofState::must};
+    /// Guard conjunction that qualifies this path independently of other alternatives.
+    std::string guard{"true"};
+};
+
+/// Preserves one constant byte adjustment without collapsing its immediate source and destination values.
+struct AddressAdjustment final {
+    /// SSA value used as the base of this individual address calculation.
+    GlobalDfgId source_value{};
+    /// SSA value produced by this address calculation.
+    GlobalDfgId destination_value{};
+    /// Low P-code operation that performed the adjustment.
+    GlobalDfgId operation{};
+    /// Signed byte delta, interpreted in the function's address width.
+    std::int64_t byte_displacement{};
+};
+
+/// Carries a normalized base value, signed byte displacement, and independent array-index terms.
+struct AddressExpression final {
+    /// Value whose interpretation owns the addressed object or subobject.
+    GlobalDfgId root_value{};
+    /// Constant byte displacement from root_value.
+    std::int64_t constant_offset{};
+    /// Independent affine terms that remain symbolic in the access.
+    std::vector<std::pair<GlobalDfgId, std::int64_t>> index_terms;
+    /// True only when every address transformation was recognized without losing an operand.
+    bool complete{};
+    /// Exact constant pointer adjustments encountered from the root toward the final memory address.
+    std::vector<AddressAdjustment> adjustments;
+    /// True when the SSA result anchors a local view but its relation to an earlier object is unresolved.
+    bool opaque_root{};
+    /// True when a call-preserved register was rebased through a resolver alternative weaker than MUST.
+    bool may_preserved_register_relation{};
+};
+
+/// Appends one length-framed component so canonical identities cannot collide through concatenation ambiguity.
+/// @param destination Canonical byte sequence under construction.
+/// @param value Exact component bytes to append.
+void append_component(std::string& destination, std::string_view value) {
+    destination.append(std::to_string(value.size()));
+    destination.push_back(':');
+    destination.append(value);
+}
+
+/// Appends one integer using an invariant decimal spelling inside a length-framed identity.
+/// @param destination Canonical byte sequence under construction.
+/// @param value Integer fact to encode.
+void append_integer(std::string& destination, std::uint64_t value) {
+    const auto encoded = std::to_string(value);
+    append_component(destination, encoded);
+}
+
+/// Compares two typed guard atoms without dropping their exact CFG-edge or value provenance.
+/// @param left First mapped predicate atom.
+/// @param right Second mapped predicate atom.
+/// @return True only when both atoms describe the same machine comparison on the same edge.
+[[nodiscard]] bool same_guard_predicate(const SemanticGuardPredicate& left,
+                                        const SemanticGuardPredicate& right) {
+    return left.left_occurrence == right.left_occurrence && left.right_occurrence == right.right_occurrence &&
+           left.branch_condition_occurrence == right.branch_condition_occurrence &&
+           left.comparison_operation_occurrence == right.comparison_operation_occurrence &&
+           left.alternative_group == right.alternative_group && left.controlling_edge == right.controlling_edge &&
+           left.predicate == right.predicate && left.strength == right.strength &&
+           left.left_width_bits == right.left_width_bits && left.right_width_bits == right.right_width_bits &&
+           left.left_operand_mask == right.left_operand_mask && left.right_operand_mask == right.right_operand_mask;
+}
+
+/// Compares complete typed guard routes while preserving their conjunction and completeness state.
+/// @param left First route from the branch alternatives.
+/// @param right Second route from the branch alternatives.
+/// @return True only when both routes contain the same ordered atoms and completeness state.
+[[nodiscard]] bool same_guard_route(const SemanticGuardAlternative& left,
+                                    const SemanticGuardAlternative& right) {
+    return left.complete == right.complete && left.predicates.size() == right.predicates.size() &&
+           std::ranges::equal(left.predicates, right.predicates, same_guard_predicate);
+}
+
+/// Removes repeated copies of the same edge atom while keeping distinct routes as explicit alternatives.
+/// @param typed_predicates Flattened compatibility index of guard atoms, updated in place.
+/// @param alternatives Route-specific conjunctions, updated in place.
+/// @sideeffects Erases only structurally identical duplicate atoms/routes; it never merges distinct CFG edges.
+void normalize_guard_routes(std::vector<SemanticGuardPredicate>& typed_predicates,
+                            std::vector<SemanticGuardAlternative>& alternatives) {
+    const auto remove_repeated_atoms = [](std::vector<SemanticGuardPredicate>& predicates) {
+        std::vector<SemanticGuardPredicate> unique;
+        unique.reserve(predicates.size());
+        for (const auto& predicate : predicates) {
+            if (std::ranges::none_of(unique, [&](const auto& existing) {
+                    return same_guard_predicate(existing, predicate);
+                }))
+                unique.push_back(predicate);
+        }
+        predicates = std::move(unique);
+    };
+    remove_repeated_atoms(typed_predicates);
+    for (auto& alternative : alternatives)
+        remove_repeated_atoms(alternative.predicates);
+
+    std::vector<SemanticGuardAlternative> unique_alternatives;
+    unique_alternatives.reserve(alternatives.size());
+    for (const auto& alternative : alternatives) {
+        if (std::ranges::none_of(unique_alternatives, [&](const auto& existing) {
+                return same_guard_route(existing, alternative);
+            }))
+            unique_alternatives.push_back(alternative);
+    }
+    alternatives = std::move(unique_alternatives);
+}
+
+/// Produces a sortable semantic identity that excludes relation support rows but includes every interpretation axis.
+/// @param relation Relation fact whose machine meaning must remain distinct from other facts.
+/// @return Stable tuple key for grouping exact duplicate relations without losing separate callsite contexts.
+[[nodiscard]] auto semantic_relation_identity(const SemanticRelationFact& relation) {
+    return std::tuple{
+        std::to_underlying(relation.kind), relation.source_occurrence, relation.destination_occurrence,
+        relation.source_bits.has_value(), relation.source_bits ? relation.source_bits->begin_bit : 0U,
+        relation.source_bits ? relation.source_bits->end_bit : 0U,
+        relation.destination_bits.has_value(), relation.destination_bits ? relation.destination_bits->begin_bit : 0U,
+        relation.destination_bits ? relation.destination_bits->end_bit : 0U,
+        relation.boundary_occurrence.has_value(), relation.boundary_occurrence.value_or(0U), relation.context_id,
+        std::to_underlying(relation.strength), std::string_view{relation.guard},
+        std::to_underlying(relation.transformation), std::string_view{relation.user_hypothesis_id},
+        relation.byte_displacement.has_value(), relation.byte_displacement.value_or(std::int64_t{0})};
+}
+
+/// Coalesces duplicate semantic facts while unioning their operation-level provenance.
+/// @param model Mutable staging generation whose facts are complete and ready for identity/index publication.
+/// @return Pair of removed relation-fact and type-evidence row counts.
+/// @sideeffects Rewrites duplicate relations/evidence into deterministic first-seen rows and sorted unique supports.
+[[nodiscard]] std::pair<std::size_t, std::size_t> canonicalize_semantic_facts(ProgramSemanticModel& model) {
+    std::vector<std::size_t> relation_order(model.relations.size());
+    std::iota(relation_order.begin(), relation_order.end(), 0U);
+    std::ranges::stable_sort(relation_order, [&](std::size_t left, std::size_t right) {
+        return semantic_relation_identity(model.relations[left]) < semantic_relation_identity(model.relations[right]);
+    });
+
+    std::vector<std::pair<std::size_t, SemanticRelationFact>> unique_relations;
+    unique_relations.reserve(model.relations.size());
+    for (std::size_t begin = 0U; begin < relation_order.size();) {
+        const auto& first = model.relations[relation_order[begin]];
+        const auto identity = semantic_relation_identity(first);
+        std::size_t end = begin + 1U;
+        auto first_index = relation_order[begin];
+        auto merged = first;
+        for (; end < relation_order.size() &&
+               semantic_relation_identity(model.relations[relation_order[end]]) == identity; ++end) {
+            const auto source_index = relation_order[end];
+            first_index = std::min(first_index, source_index);
+            const auto& supports = model.relations[source_index].support_occurrences;
+            merged.support_occurrences.insert(merged.support_occurrences.end(), supports.begin(), supports.end());
+        }
+        std::ranges::sort(merged.support_occurrences);
+        merged.support_occurrences.erase(
+            std::unique(merged.support_occurrences.begin(), merged.support_occurrences.end()),
+            merged.support_occurrences.end());
+        unique_relations.emplace_back(first_index, std::move(merged));
+        begin = end;
+    }
+    std::ranges::sort(unique_relations, {}, &std::pair<std::size_t, SemanticRelationFact>::first);
+    const auto removed_relations = model.relations.size() - unique_relations.size();
+    model.relations.clear();
+    model.relations.reserve(unique_relations.size());
+    for (auto& [first_index, relation] : unique_relations) {
+        static_cast<void>(first_index);
+        model.relations.push_back(std::move(relation));
+    }
+
+    std::set<std::tuple<std::uint32_t, SemanticTypeKind, std::uint32_t, std::uint32_t,
+                        SemanticEvidenceStrength, std::uint32_t>> evidence_identities;
+    std::vector<SemanticTypeEvidence> unique_evidence;
+    unique_evidence.reserve(model.type_evidence.size());
+    for (const auto& evidence : model.type_evidence) {
+        const auto identity = std::tuple{evidence.subject_occurrence, evidence.kind, evidence.bit_width,
+                                         evidence.provenance_occurrence, evidence.strength, evidence.context_id};
+        if (evidence_identities.insert(identity).second)
+            unique_evidence.push_back(evidence);
+    }
+    const auto removed_type_evidence = model.type_evidence.size() - unique_evidence.size();
+    model.type_evidence = std::move(unique_evidence);
+    return {removed_relations, removed_type_evidence};
+}
+
+/// Assigns each object view to a compact observed-layout signature without merging its object or type identity.
+/// @param model Staging model with final fields, contents-use evidence, and frontiers already collected.
+/// @sideeffects Adds deterministic shape buckets and writes their generation-local IDs into each eligible object view.
+void derive_observed_layout_shapes(ProgramSemanticModel& model) {
+    struct SlotKey final {
+        /// Signed displacement used to distinguish fields at different positions in the owner view.
+        std::int64_t byte_offset{};
+        /// Physical access width prevents narrow lanes from collapsing into their full container.
+        std::uint32_t access_width_bytes{};
+        /// Distinguishes a packed lane from an access whose exact logical bit range is unknown.
+        bool has_logical_bits{};
+        /// Inclusive start coordinate for a packed lane.
+        std::uint32_t begin_bit{};
+        /// Exclusive end coordinate for a packed lane.
+        std::uint32_t end_bit{};
+        /// Sorted affine strides; index identities remain in the supporting field rows.
+        std::vector<std::int64_t> index_strides;
+
+        /// Orders physical and logical slot coordinates independently of source insertion order.
+        bool operator<(const SlotKey& right) const {
+            return std::tie(byte_offset, access_width_bytes, has_logical_bits,
+                            begin_bit, end_bit, index_strides) <
+                   std::tie(right.byte_offset, right.access_width_bytes, right.has_logical_bits,
+                            right.begin_bit, right.end_bit, right.index_strides);
+        }
+    };
+
+    std::map<std::uint32_t, std::set<SemanticTypeKind>> kinds_by_contents;
+    for (const auto& evidence : model.type_evidence)
+        kinds_by_contents[evidence.subject_occurrence].insert(evidence.kind);
+
+    std::map<std::string, std::uint32_t, std::less<>> shape_ids_by_signature;
+    model.observed_layout_shapes.clear();
+    for (auto& object : model.object_groups) {
+        object.observed_layout_shape.reset();
+        std::map<SlotKey, SemanticObservedLayoutField> slots;
+        std::set<std::uint32_t> support_fields;
+        for (const auto field_index : object.field_indexes) {
+            if (field_index >= model.fields.size())
+                continue;
+            const auto& field = model.fields[field_index];
+            SlotKey key;
+            key.byte_offset = field.byte_offset;
+            key.access_width_bytes = field.access_width_bytes;
+            if (field.logical_bits) {
+                key.has_logical_bits = true;
+                key.begin_bit = field.logical_bits->begin_bit;
+                key.end_bit = field.logical_bits->end_bit;
+            }
+            for (const auto& term : field.address_terms)
+                key.index_strides.push_back(term.stride_bytes);
+            std::ranges::sort(key.index_strides);
+
+            auto [slot, inserted] = slots.try_emplace(key);
+            auto& shape_field = slot->second;
+            if (inserted) {
+                shape_field.byte_offset = key.byte_offset;
+                shape_field.access_width_bytes = key.access_width_bytes;
+                if (key.has_logical_bits)
+                    shape_field.logical_bits = SemanticBitRange{key.begin_bit, key.end_bit};
+                shape_field.index_strides = key.index_strides;
+            }
+            shape_field.read_observed = shape_field.read_observed || !field.is_write;
+            shape_field.write_observed = shape_field.write_observed || field.is_write;
+            if (field.content_occurrence) {
+                if (const auto kinds = kinds_by_contents.find(*field.content_occurrence);
+                    kinds != kinds_by_contents.end())
+                    shape_field.value_kinds.insert(shape_field.value_kinds.end(),
+                                                   kinds->second.begin(), kinds->second.end());
+            }
+            support_fields.insert(field_index);
+        }
+        if (slots.empty())
+            continue;
+
+        std::string signature{"program-semantic-model.observed-layout-shape.v1"};
+        SemanticObservedLayoutShape candidate;
+        candidate.all_member_groups_complete = true;
+        for (auto& [slot_key, shape_field] : slots) {
+            static_cast<void>(slot_key);
+            std::ranges::sort(shape_field.value_kinds);
+            shape_field.value_kinds.erase(
+                std::unique(shape_field.value_kinds.begin(), shape_field.value_kinds.end()),
+                shape_field.value_kinds.end());
+            append_component(signature, std::to_string(shape_field.byte_offset));
+            append_integer(signature, shape_field.access_width_bytes);
+            append_integer(signature, shape_field.logical_bits.has_value());
+            if (shape_field.logical_bits) {
+                append_integer(signature, shape_field.logical_bits->begin_bit);
+                append_integer(signature, shape_field.logical_bits->end_bit);
+            }
+            append_integer(signature, shape_field.index_strides.size());
+            for (const auto stride : shape_field.index_strides)
+                append_component(signature, std::to_string(stride));
+            append_integer(signature, shape_field.value_kinds.size());
+            for (const auto kind : shape_field.value_kinds)
+                append_integer(signature, std::to_underlying(kind));
+            append_integer(signature, shape_field.read_observed);
+            append_integer(signature, shape_field.write_observed);
+            candidate.fields.push_back(std::move(shape_field));
+        }
+
+        std::uint32_t shape_id{};
+        const auto found = shape_ids_by_signature.find(signature);
+        if (found == shape_ids_by_signature.end()) {
+            shape_id = static_cast<std::uint32_t>(model.observed_layout_shapes.size());
+            candidate.id = shape_id;
+            model.observed_layout_shapes.push_back(std::move(candidate));
+            shape_ids_by_signature.emplace(std::move(signature), shape_id);
+        } else {
+            shape_id = found->second;
+        }
+        auto& shape = model.observed_layout_shapes[shape_id];
+        shape.object_groups.push_back(object.id);
+        shape.support_field_indexes.insert(shape.support_field_indexes.end(),
+                                           support_fields.begin(), support_fields.end());
+        shape.all_member_groups_complete = shape.all_member_groups_complete && !object.incomplete;
+        object.observed_layout_shape = shape_id;
+    }
+    for (auto& shape : model.observed_layout_shapes) {
+        std::ranges::sort(shape.object_groups);
+        std::ranges::sort(shape.support_field_indexes);
+        shape.support_field_indexes.erase(
+            std::unique(shape.support_field_indexes.begin(), shape.support_field_indexes.end()),
+            shape.support_field_indexes.end());
+    }
+}
+
+/// Builds a content digest with bounded scratch space so large semantic generations do not require a second copy.
+/// Each completed chunk is folded into an order-sensitive SHA-256 chain; callers must append canonical,
+/// length-framed components in deterministic table order.
+class StableIdentityAccumulator final {
+public:
+    /// Initializes the chain with a domain separator that prevents cross-purpose digest reuse.
+    StableIdentityAccumulator() : state_("recode.program_semantic_model.content_chain.v1") {
+        buffer_.reserve(chunk_capacity);
+    }
+
+    /// Adds canonical bytes while keeping temporary storage bounded to one fixed-size chunk.
+    /// @param bytes Next deterministic segment of the canonical model description.
+    void append(std::string_view bytes) {
+        while (!bytes.empty()) {
+            const auto available = chunk_capacity - buffer_.size();
+            const auto count = std::min(available, bytes.size());
+            buffer_.append(bytes.substr(0U, count));
+            bytes.remove_prefix(count);
+            if (buffer_.size() == chunk_capacity)
+                flush_chunk();
+        }
+    }
+
+    /// Adds one length-framed text component so adjacent values cannot collide by concatenation.
+    /// @param value Exact UTF-8 or canonical enum spelling to append.
+    void component(std::string_view value) {
+        append(std::to_string(value.size()));
+        append(":");
+        append(value);
+    }
+
+    /// Adds one integer using the stable decimal encoding used by the model's existing function anchors.
+    /// @param value Unsigned representation of the integer fact.
+    void integer(std::uint64_t value) {
+        component(std::to_string(value));
+    }
+
+    /// Finishes the digest after folding any partial chunk into the chain.
+    /// @return Full SHA-256 hex identity for the canonical byte sequence.
+    [[nodiscard]] std::string finish() {
+        if (!buffer_.empty())
+            flush_chunk();
+        std::string final_material = state_;
+        append_integer(final_material, chunk_count_);
+        return recode::core::hypothesis_digest_hex(final_material);
+    }
+
+private:
+    /// Maximum canonical bytes held before the accumulator folds a chunk into its fixed-size chain state.
+    static constexpr std::size_t chunk_capacity = 64U * 1024U;
+
+    /// Folds the current ordered bytes into a fixed-size state and releases their storage.
+    void flush_chunk() {
+        const auto chunk_digest = recode::core::hypothesis_digest_hex(buffer_);
+        std::string next_state{"recode.program_semantic_model.chain_step.v1"};
+        append_component(next_state, state_);
+        append_component(next_state, chunk_digest);
+        append_integer(next_state, chunk_count_);
+        state_ = recode::core::hypothesis_digest_hex(next_state);
+        ++chunk_count_;
+        buffer_.clear();
+    }
+
+    /// Fixed-size rolling digest state; no per-function or per-fact payload is retained here.
+    std::string state_;
+    /// At most chunk_capacity canonical bytes awaiting the next digest step.
+    std::string buffer_;
+    /// Number of chunks already folded, included to make the chain framing explicit.
+    std::uint64_t chunk_count_{};
+};
+
+/// Computes a model identity from stable source content and resolved semantic inputs, excluding mutable epochs.
+/// @param model Fully assembled staging model before query postings are built.
+/// @return Versioned identity stable across process order and equivalent Global DFG snapshot revisions.
+[[nodiscard]] std::string make_semantic_model_identity(const ProgramSemanticModel& model) {
+    StableIdentityAccumulator identity;
+    identity.component("recode.program_semantic_model.identity.v8");
+    identity.component(model.program_identity);
+    identity.component(model.rule_set_version);
+    identity.integer(model.complete ? 1U : 0U);
+    identity.integer(model.functions.size());
+    for (const auto& function : model.functions) {
+        identity.component(function.function_anchor);
+        identity.component(function.function_content_id);
+        identity.integer(function.operation_count);
+        identity.integer(function.value_count);
+    }
+    identity.integer(model.occurrences.size());
+    for (const auto& occurrence : model.occurrences) {
+        identity.integer(occurrence.function_index);
+        identity.integer(std::to_underlying(occurrence.kind));
+        identity.integer(occurrence.local_id);
+        identity.integer(occurrence.exact_value_group);
+        identity.integer(occurrence.semantic_domain);
+    }
+    identity.integer(model.exact_value_groups.size());
+    for (const auto& group : model.exact_value_groups) {
+        identity.integer(group.id);
+        identity.integer(group.members.size());
+        for (const auto member : group.members)
+            identity.integer(member);
+    }
+    identity.integer(model.semantic_domains.size());
+    for (const auto& domain : model.semantic_domains) {
+        identity.integer(domain.id);
+        identity.integer(domain.members.size());
+        for (const auto member : domain.members)
+            identity.integer(member);
+        identity.integer(domain.propagation_rules.size());
+        for (const auto& rule : domain.propagation_rules)
+            identity.component(rule);
+    }
+
+    // The target and image revisions are process-local counters. Their resolved content is represented by the
+    // following checked image-read and CALLIND facts, allowing identical final models to keep the same identity.
+    identity.integer(model.machine_data_reads.size());
+    for (const auto& read : model.machine_data_reads) {
+        identity.integer(read.load_occurrence);
+        identity.component(read.address.space.name());
+        identity.integer(read.address.offset);
+        identity.integer(read.width_bytes);
+        identity.integer(read.mapped_byte_count);
+        identity.integer(read.read_only ? 1U : 0U);
+        identity.integer(read.executable ? 1U : 0U);
+        identity.integer(read.relocation_kind ? std::to_underlying(*read.relocation_kind) + 1U : 0U);
+        identity.integer(std::to_underlying(read.resolution));
+    }
+    identity.integer(model.indirect_call_targets.size());
+    for (const auto& target : model.indirect_call_targets) {
+        identity.integer(target.call_occurrence);
+        identity.integer(target.residual_unknown ? 1U : 0U);
+        identity.integer(target.expression_resolution_complete ? 1U : 0U);
+        identity.integer(target.candidate_function_indexes.size());
+        for (const auto function_index : target.candidate_function_indexes)
+            identity.integer(function_index);
+        identity.integer(target.candidate_entries.size());
+        for (const auto& address : target.candidate_entries) {
+            identity.component(address.space.name());
+            identity.integer(address.offset);
+        }
+        identity.integer(target.value_flow_edges.size());
+        for (const auto& edge : target.value_flow_edges) {
+            identity.integer(edge.source_occurrence);
+            identity.integer(edge.destination_occurrence);
+            identity.integer(std::to_underlying(edge.kind));
+            identity.integer(std::to_underlying(edge.strength));
+        }
+    }
+    const auto append_range = [&](const std::optional<SemanticBitRange>& range) {
+        if (!range) {
+            identity.integer(0U);
+            return;
+        }
+        identity.integer(1U);
+        identity.integer(range->begin_bit);
+        identity.integer(range->end_bit);
+    };
+    const auto append_optional_occurrence = [&](const std::optional<std::uint32_t>& occurrence) {
+        identity.integer(occurrence ? static_cast<std::uint64_t>(*occurrence) + 1U : 0U);
+    };
+    const auto append_optional_mask = [&](const std::optional<std::uint64_t>& mask) {
+        identity.integer(mask ? 1U : 0U);
+        if (mask)
+            identity.integer(*mask);
+    };
+    identity.integer(model.object_groups.size());
+    for (const auto& group : model.object_groups) {
+        identity.integer(group.id);
+        identity.integer(group.incomplete ? 1U : 0U);
+        identity.integer(group.root_occurrences.size());
+        for (const auto root : group.root_occurrences)
+            identity.integer(root);
+        identity.integer(group.field_indexes.size());
+        for (const auto field : group.field_indexes)
+            identity.integer(field);
+        identity.integer(group.related_object_groups.size());
+        for (const auto related : group.related_object_groups)
+            identity.integer(related);
+        identity.integer(group.observed_layout_shape
+                             ? static_cast<std::uint64_t>(*group.observed_layout_shape) + 1U
+                             : 0U);
+        identity.integer(group.origin ? 1U : 0U);
+        if (group.origin) {
+            identity.integer(std::to_underlying(group.origin->kind));
+            identity.integer(std::to_underlying(group.origin->strength));
+            identity.integer(group.origin->address ? 1U : 0U);
+            if (group.origin->address) {
+                identity.component(group.origin->address->space.name());
+                identity.integer(group.origin->address->offset);
+            }
+            identity.integer(group.origin->function_scope
+                                 ? static_cast<std::uint64_t>(*group.origin->function_scope) + 1U
+                                 : 0U);
+        }
+        identity.integer(group.memory_state_fact_indexes.size());
+        for (const auto fact : group.memory_state_fact_indexes)
+            identity.integer(fact);
+    }
+    identity.integer(model.observed_layout_shapes.size());
+    for (const auto& shape : model.observed_layout_shapes) {
+        identity.integer(shape.id);
+        identity.integer(shape.all_member_groups_complete ? 1U : 0U);
+        identity.integer(shape.object_groups.size());
+        for (const auto object_group : shape.object_groups)
+            identity.integer(object_group);
+        identity.integer(shape.support_field_indexes.size());
+        for (const auto field_index : shape.support_field_indexes)
+            identity.integer(field_index);
+        identity.integer(shape.fields.size());
+        for (const auto& field : shape.fields) {
+            identity.integer(std::bit_cast<std::uint64_t>(field.byte_offset));
+            identity.integer(field.access_width_bytes);
+            append_range(field.logical_bits);
+            identity.integer(field.index_strides.size());
+            for (const auto stride : field.index_strides)
+                identity.integer(std::bit_cast<std::uint64_t>(stride));
+            identity.integer(field.value_kinds.size());
+            for (const auto kind : field.value_kinds)
+                identity.integer(std::to_underlying(kind));
+            identity.integer(field.read_observed ? 1U : 0U);
+            identity.integer(field.write_observed ? 1U : 0U);
+        }
+    }
+    identity.integer(model.fields.size());
+    for (const auto& field : model.fields) {
+        identity.integer(field.owner_group);
+        identity.integer(std::bit_cast<std::uint64_t>(field.byte_offset));
+        identity.integer(field.access_width_bytes);
+        append_range(field.logical_bits);
+        identity.integer(field.array_stride_bytes ? 1U : 0U);
+        if (field.array_stride_bytes)
+            identity.integer(std::bit_cast<std::uint64_t>(*field.array_stride_bytes));
+        identity.integer(field.address_terms.size());
+        for (const auto& term : field.address_terms) {
+            identity.integer(term.index_occurrence);
+            identity.integer(std::bit_cast<std::uint64_t>(term.stride_bytes));
+        }
+        identity.integer(field.operation_occurrence);
+        append_optional_occurrence(field.content_occurrence);
+        identity.component(field.guard);
+        identity.integer(std::to_underlying(field.strength));
+        identity.integer(field.context_id);
+        identity.integer(field.is_write ? 1U : 0U);
+        identity.integer(field.projection_source_field ?
+                             static_cast<std::uint64_t>(*field.projection_source_field) + 1U : 0U);
+        identity.integer(field.projection_call_occurrence ?
+                             static_cast<std::uint64_t>(*field.projection_call_occurrence) + 1U : 0U);
+        identity.integer(field.projection_actual_occurrence ?
+                             static_cast<std::uint64_t>(*field.projection_actual_occurrence) + 1U : 0U);
+        identity.integer(field.projection_byte_displacement ? 1U : 0U);
+        if (field.projection_byte_displacement)
+            identity.integer(std::bit_cast<std::uint64_t>(*field.projection_byte_displacement));
+        if (!field.user_hypothesis_id.empty()) {
+            identity.component("user-field-hypothesis.v1");
+            identity.component(field.user_hypothesis_id);
+        }
+    }
+    identity.integer(model.memory_state_facts.size());
+    for (const auto& fact : model.memory_state_facts) {
+        identity.integer(fact.owner_group);
+        identity.integer(std::bit_cast<std::uint64_t>(fact.byte_offset));
+        identity.integer(fact.access_width_bytes);
+        identity.integer(fact.access_operation_occurrence);
+        identity.integer(fact.context_id);
+        identity.integer(fact.complete ? 1U : 0U);
+        identity.integer(std::to_underlying(fact.strength));
+        identity.integer(fact.alternatives.size());
+        for (const auto& alternative : fact.alternatives) {
+            identity.integer(alternative.source_operation_occurrence);
+            identity.integer(alternative.value_occurrence);
+            identity.integer(alternative.constant_value ? 1U : 0U);
+            if (alternative.constant_value)
+                identity.integer(*alternative.constant_value);
+            identity.component(alternative.guard);
+            identity.integer(std::to_underlying(alternative.strength));
+        }
+    }
+    identity.integer(model.relations.size());
+    for (const auto& relation : model.relations) {
+        identity.integer(std::to_underlying(relation.kind));
+        identity.integer(relation.source_occurrence);
+        identity.integer(relation.destination_occurrence);
+        append_range(relation.source_bits);
+        append_range(relation.destination_bits);
+        append_optional_occurrence(relation.boundary_occurrence);
+        identity.integer(relation.context_id);
+        identity.integer(relation.support_occurrences.size());
+        for (const auto support : relation.support_occurrences)
+            identity.integer(support);
+        identity.integer(std::to_underlying(relation.strength));
+        identity.component(relation.guard);
+        identity.integer(std::to_underlying(relation.transformation));
+        identity.integer(relation.byte_displacement ? 1U : 0U);
+        if (relation.byte_displacement)
+            identity.integer(std::bit_cast<std::uint64_t>(*relation.byte_displacement));
+        if (!relation.user_hypothesis_id.empty()) {
+            identity.component("user-relation-hypothesis.v1");
+            identity.component(relation.user_hypothesis_id);
+        }
+    }
+    identity.integer(model.type_evidence.size());
+    for (const auto& evidence : model.type_evidence) {
+        identity.integer(evidence.subject_occurrence);
+        identity.integer(std::to_underlying(evidence.kind));
+        identity.integer(evidence.bit_width);
+        identity.integer(evidence.provenance_occurrence);
+        identity.integer(std::to_underlying(evidence.strength));
+        identity.integer(evidence.context_id);
+    }
+    identity.integer(model.contexts.size());
+    for (const auto& context : model.contexts) {
+        identity.integer(context.id);
+        append_optional_occurrence(context.subject_occurrence);
+        identity.component(context.predicate);
+        identity.integer(std::to_underlying(context.strength));
+        identity.integer(context.alternative_contexts.size());
+        for (const auto alternative : context.alternative_contexts)
+            identity.integer(alternative);
+        identity.integer(context.function_index);
+        identity.integer(context.typed_predicates.size());
+        for (const auto& predicate : context.typed_predicates) {
+            identity.integer(predicate.left_occurrence);
+            append_optional_occurrence(predicate.right_occurrence);
+            identity.integer(predicate.branch_condition_occurrence);
+            append_optional_occurrence(predicate.comparison_operation_occurrence);
+            identity.integer(predicate.alternative_group);
+            identity.integer(predicate.controlling_edge);
+            identity.integer(std::to_underlying(predicate.predicate));
+            identity.integer(std::to_underlying(predicate.strength));
+            identity.integer(predicate.left_width_bits);
+            identity.integer(predicate.right_width_bits);
+            append_optional_mask(predicate.left_operand_mask);
+            append_optional_mask(predicate.right_operand_mask);
+        }
+        identity.integer(context.guard_alternatives.size());
+        for (const auto& alternative : context.guard_alternatives) {
+            identity.integer(alternative.complete ? 1U : 0U);
+            identity.integer(alternative.predicates.size());
+            for (const auto& predicate : alternative.predicates) {
+                identity.integer(predicate.left_occurrence);
+                append_optional_occurrence(predicate.right_occurrence);
+                identity.integer(predicate.branch_condition_occurrence);
+                append_optional_occurrence(predicate.comparison_operation_occurrence);
+                identity.integer(predicate.alternative_group);
+                identity.integer(predicate.controlling_edge);
+                identity.integer(std::to_underlying(predicate.predicate));
+                identity.integer(std::to_underlying(predicate.strength));
+                identity.integer(predicate.left_width_bits);
+                identity.integer(predicate.right_width_bits);
+                append_optional_mask(predicate.left_operand_mask);
+                append_optional_mask(predicate.right_operand_mask);
+            }
+        }
+    }
+    identity.integer(model.frontiers.size());
+    for (const auto& frontier : model.frontiers) {
+        identity.component(frontier.reason);
+        identity.integer(frontier.occurrence ? static_cast<std::uint64_t>(*frontier.occurrence) + 1U : 0U);
+        identity.integer(frontier.object_group ? static_cast<std::uint64_t>(*frontier.object_group) + 1U : 0U);
+        identity.component(frontier.explanation);
+        identity.integer(frontier.context_id);
+        identity.integer(frontier.bit_range ? 1U : 0U);
+        if (frontier.bit_range) {
+            identity.integer(frontier.bit_range->begin_bit);
+            identity.integer(frontier.bit_range->end_bit);
+        }
+    }
+    identity.integer(model.statistics.functions_scanned);
+    identity.integer(model.statistics.operations_scanned);
+    identity.integer(model.statistics.values_scanned);
+    identity.integer(model.statistics.memory_accesses_scanned);
+    identity.integer(model.statistics.value_flow_transitions);
+    identity.integer(model.statistics.value_flow_queries);
+    identity.integer(model.statistics.call_input_queries);
+    identity.integer(model.statistics.call_output_queries);
+    identity.integer(model.statistics.pointer_propagation_depth);
+    return "psm-model-sha256-v12-" + identity.finish();
+}
+
+/// Adds a context and bit interval to a frontier only when existing semantic evidence has one unique match.
+/// @param model Staging model whose source facts and frontier rows are already complete.
+/// @post Ambiguous context or range alternatives remain unset instead of being collapsed into a false certainty.
+void enrich_frontier_coordinates(ProgramSemanticModel& model) {
+    constexpr auto no_context = std::numeric_limits<std::uint32_t>::max();
+    for (auto& frontier : model.frontiers) {
+        std::set<std::uint32_t> candidate_contexts;
+        std::set<std::pair<std::uint32_t, std::uint32_t>> candidate_ranges;
+        const auto matches_occurrence = [&](std::uint32_t occurrence) {
+            return frontier.occurrence && *frontier.occurrence == occurrence;
+        };
+        const auto retain_context = [&](std::uint32_t context) {
+            if (context != no_context && context < model.contexts.size())
+                candidate_contexts.insert(context);
+        };
+        const auto retain_range = [&](const std::optional<SemanticBitRange>& range) {
+            if (range && range->begin_bit < range->end_bit)
+                candidate_ranges.emplace(range->begin_bit, range->end_bit);
+        };
+
+        for (const auto& field : model.fields) {
+            const bool matches_field = matches_occurrence(field.operation_occurrence) ||
+                                       (field.content_occurrence && matches_occurrence(*field.content_occurrence));
+            const bool matches_object = !frontier.occurrence && frontier.object_group &&
+                                        field.owner_group == *frontier.object_group;
+            if (!matches_field && !matches_object)
+                continue;
+            retain_context(field.context_id);
+            retain_range(field.logical_bits);
+        }
+        for (const auto& relation : model.relations) {
+            if (matches_occurrence(relation.source_occurrence)) {
+                retain_context(relation.context_id);
+                retain_range(relation.source_bits);
+            } else if (matches_occurrence(relation.destination_occurrence)) {
+                retain_context(relation.context_id);
+                retain_range(relation.destination_bits);
+            }
+        }
+        for (const auto& evidence : model.type_evidence) {
+            if (matches_occurrence(evidence.subject_occurrence) ||
+                matches_occurrence(evidence.provenance_occurrence))
+                retain_context(evidence.context_id);
+        }
+        for (const auto& context : model.contexts) {
+            if (context.subject_occurrence && matches_occurrence(*context.subject_occurrence))
+                retain_context(context.id);
+        }
+
+        // A single matching fact is safe to expose; competing call/guard alternatives keep the sentinel.
+        if (frontier.context_id == no_context && candidate_contexts.size() == 1U)
+            frontier.context_id = *candidate_contexts.begin();
+        if (!frontier.bit_range && candidate_ranges.size() == 1U) {
+            const auto [begin, end] = *candidate_ranges.begin();
+            frontier.bit_range = SemanticBitRange{begin, end};
+        }
+    }
+}
+
+/// Copies only one bounded slice from a deterministic, already-filtered fact sequence.
+/// @tparam Fact Model row type returned to the client.
+/// @param matches Every row satisfying the query before paging.
+/// @param page Requested offset and maximum number of rows.
+/// @return Stable page carrying the full result count and the selected rows.
+template <typename Fact>
+[[nodiscard]] SemanticFactPage<Fact> make_fact_page(std::vector<Fact> matches, SemanticQueryPage page) {
+    SemanticFactPage<Fact> result;
+    result.offset = page.offset;
+    result.total_count = matches.size();
+    const auto begin = std::min<std::uint64_t>(page.offset, matches.size());
+    const auto count = std::min<std::uint64_t>(page.limit, matches.size() - begin);
+    result.rows.reserve(static_cast<std::size_t>(count));
+    for (std::uint64_t index = 0; index < count; ++index)
+        result.rows.push_back(std::move(matches[static_cast<std::size_t>(begin + index)]));
+    return result;
+}
+
+/// Checks the shared client-controlled bounds used by every semantic fact query.
+/// @param page Offset and requested result limit.
+/// @return True when the page limit is within the service's fixed safe range.
+[[nodiscard]] bool valid_semantic_page(SemanticQueryPage page) {
+    return page.limit != 0U && page.limit <= 4096U;
+}
+
+/// Finds the contiguous posting range for one occurrence using two binary searches.
+/// @param postings Sorted postings for one semantic fact category.
+/// @param occurrence Dense source-node occurrence requested by the client.
+/// @return Non-owning range valid for the lifetime of the immutable model index.
+[[nodiscard]] std::span<const SemanticOccurrencePosting> postings_for_occurrence(
+    const std::vector<SemanticOccurrencePosting>& postings, std::uint32_t occurrence) {
+    const auto first = std::ranges::lower_bound(postings, occurrence, {}, &SemanticOccurrencePosting::occurrence);
+    const auto last = std::ranges::upper_bound(postings, occurrence, {}, &SemanticOccurrencePosting::occurrence);
+    const auto first_offset = static_cast<std::size_t>(std::distance(postings.begin(), first));
+    const auto count = static_cast<std::size_t>(std::distance(first, last));
+    return std::span<const SemanticOccurrencePosting>{postings}.subspan(first_offset, count);
+}
+
+/// Ensures transient postings were built from the exact model generation being queried.
+/// @param model Immutable semantic generation supplied by the client.
+/// @return True only when the derived posting manifest names the current model ID.
+[[nodiscard]] bool query_index_matches_model(const ProgramSemanticModel& model) {
+    return !model.model_id.empty() && model.query_index.model_id == model.model_id;
+}
+
+/// Resolves one content-qualified local node through the model's sorted occurrence catalog.
+/// @param model Immutable semantic generation supplying the function manifest and node index.
+/// @param node Stable caller reference whose function content and node kind must match exactly.
+/// @return Dense occurrence handle when the local node is present and current; no value for stale/foreign nodes.
+[[nodiscard]] std::optional<std::uint32_t> resolve_hypothesis_occurrence(
+    const ProgramSemanticModel& model, const StableGlobalDfgNodeRef& node) {
+    if (node.function_anchor.empty() || node.function_content_id.empty() || node.global_memory)
+        return std::nullopt;
+    const auto function = std::ranges::find(model.functions, node.function_anchor,
+                                            &SemanticFunctionManifest::function_anchor);
+    if (function == model.functions.end() || function->function_content_id != node.function_content_id)
+        return std::nullopt;
+    const auto function_index = static_cast<std::uint32_t>(function - model.functions.begin());
+    const auto key = std::tuple{function_index, node.kind, node.local_id};
+    const auto found = std::ranges::lower_bound(
+        model.node_index, key, {}, [](const SemanticNodeIndexEntry& entry) {
+            return std::tuple{entry.function_index, entry.kind, entry.local_id};
+        });
+    if (found == model.node_index.end() ||
+        std::tie(found->function_index, found->kind, found->local_id) != key ||
+        found->occurrence_index >= model.occurrences.size())
+        return std::nullopt;
+    return found->occurrence_index;
+}
+
+/// Appends one storage identity without depending on pointer values or process-local address-space handles.
+/// @param destination Canonical function-content byte sequence.
+/// @param storage Optional register, stack, unique, constant, or memory-space slice.
+void append_storage(std::string& destination, const std::optional<StorageLocation>& storage) {
+    if (!storage) {
+        append_component(destination, "no-storage");
+        return;
+    }
+    append_component(destination, storage->space.name());
+    append_integer(destination, storage->offset);
+    append_integer(destination, storage->size);
+}
+
+/// Builds a stable function anchor from its project entity and address-space-qualified entry.
+/// @param function Function identity retained by the source graph.
+/// @return Versioned SHA-256 digest independent of graph allocation and graph revision.
+[[nodiscard]] std::string make_function_anchor(const FunctionKey& function) {
+    std::string canonical{"recode.class_recovery.function_anchor.v1"};
+    append_component(canonical, function.entity.value());
+    append_component(canonical, function.entry.space.name());
+    append_integer(canonical, function.entry.offset);
+    return "psm-function-sha256-v1-" + recode::core::hypothesis_digest_hex(canonical);
+}
+
+/// Composes exact range mappings so field recovery can see through chains such as shift, mask, and INSERT.
+/// @param origin Full-width LOAD output in forward mode or STORE payload in backward mode.
+/// @param width_bits Physical memory access width in bits; zero disables projection.
+/// @param transitions Transparent Global DFG transitions returned for this memory value.
+/// @param forward True maps LOAD source bits to consumers; false maps STORE bits back to payload values.
+/// @param maximum_states Bound on composed paths so loops and branch fan-out remain resource-limited.
+/// @param budget_exhausted Output flag set when more path states remained after the bound was reached.
+/// @return Exact logical-value projections terminating at a computed consumer or an INSERT/STORE lane boundary.
+[[nodiscard]] std::vector<PackedReadProjection> compose_packed_value_projections(
+    const GlobalDfgNodeRef& origin, std::uint32_t width_bits,
+    const std::vector<GlobalDfgValueFlowTransition>& transitions, bool forward,
+    std::size_t maximum_states, bool& budget_exhausted) {
+    budget_exhausted = false;
+    if (width_bits == 0U || maximum_states == 0U)
+        return {};
+
+    // Index edges once so each range state follows only its actual consumers, including context-distinct routes.
+    const auto node_key = [](const GlobalDfgNodeRef& node) {
+        if (node.global_memory_location) {
+            const auto& location = *node.global_memory_location;
+            return std::string{"global/"} + location.memory_space + "/" +
+                   std::to_string(location.start_address) + "/" + std::to_string(location.size_bytes);
+        }
+        return make_function_anchor(node.function) + "/" + std::to_string(node.graph_version) + "/" +
+               (node.is_operation ? "operation/" : "value/") + std::to_string(node.id);
+    };
+    std::map<std::string, std::vector<const GlobalDfgValueFlowTransition*>, std::less<>> outgoing;
+    for (const auto& transition : transitions)
+        if ((forward && transition.source) || !forward)
+            outgoing[node_key(forward ? *transition.source : transition.destination)].push_back(&transition);
+
+    /// Combines guards without collapsing an unknown route into an unconditional true condition.
+    const auto join_guard = [](std::string_view current, std::string_view next) {
+        if (next.empty() || next == "true" || current == next)
+            return std::string{current};
+        if (current == "true")
+            return std::string{next};
+        if (current.starts_with("unknown") || next.starts_with("unknown"))
+            return std::string{"unknown(value_flow_guard)"};
+        auto combined = "(" + std::string{current} + " && " + std::string{next} + ")";
+        return combined.size() <= 512U ? combined : std::string{"unknown(value_flow_guard_budget)"};
+    };
+    /// Retains the least certain edge on a path rather than upgrading alternatives to Must evidence.
+    const auto join_certainty = [](GlobalDfgProofState current, GlobalDfgProofState next) {
+        if (current == GlobalDfgProofState::unknown || next == GlobalDfgProofState::unknown ||
+            current == GlobalDfgProofState::proven_no || next == GlobalDfgProofState::proven_no)
+            return GlobalDfgProofState::unknown;
+        if (current == GlobalDfgProofState::may || next == GlobalDfgProofState::may)
+            return GlobalDfgProofState::may;
+        return GlobalDfgProofState::must;
+    };
+    /// Accepts only operation mappings that preserve a one-to-one bit coordinate relation.
+    const auto exact_range_mapping = [](const GlobalDfgValueFlowTransition& transition) {
+        return transition.precision == GlobalDfgValueFlowPrecision::exact_mapping &&
+               (transition.semantics == GlobalDfgValueFlowSemantics::exact_identity ||
+                transition.semantics == GlobalDfgValueFlowSemantics::extraction_or_composition ||
+                transition.semantics == GlobalDfgValueFlowSemantics::inversion);
+    };
+    /// Serializes every contextual component so loop revisits do not merge distinct source ranges or guards.
+    const auto state_key = [&](const PackedReadPath& path) {
+        return node_key(path.value) + "/" + std::to_string(path.memory_bits.begin_bit) + "/" +
+               std::to_string(path.memory_bits.end_bit) + "/" + std::to_string(path.value_bits.begin_bit) + "/" +
+               std::to_string(path.value_bits.end_bit) + "/" + std::to_string(static_cast<unsigned>(path.certainty)) +
+               "/" + path.guard;
+    };
+    /// Adds one projection only when the same value, range, certainty, and guard are not already represented.
+    const auto append_projection = [](std::vector<PackedReadProjection>& output,
+                                      const GlobalDfgNodeRef& value, GlobalDfgBitRange memory_bits,
+                                      GlobalDfgProofState certainty, std::string guard) {
+        if (memory_bits.begin_bit >= memory_bits.end_bit)
+            return;
+        const auto duplicate = std::ranges::any_of(output, [&](const PackedReadProjection& candidate) {
+            return candidate.value == value && candidate.memory_bits == memory_bits &&
+                   candidate.certainty == certainty && candidate.guard == guard;
+        });
+        if (!duplicate)
+            output.push_back(PackedReadProjection{value, memory_bits, certainty, std::move(guard)});
+    };
+
+    std::vector<PackedReadProjection> projections;
+    std::vector<PackedReadPath> pending{{origin, {0U, width_bits}, {0U, width_bits}}};
+    std::set<std::string, std::less<>> visited;
+    std::size_t visited_states{};
+    while (!pending.empty()) {
+        if (visited_states >= maximum_states) {
+            budget_exhausted = true;
+            break;
+        }
+        auto path = std::move(pending.back());
+        pending.pop_back();
+        if (!visited.insert(state_key(path)).second)
+            continue;
+        ++visited_states;
+        const auto source_transitions = outgoing.find(node_key(path.value));
+        if (source_transitions == outgoing.end())
+            continue;
+
+        for (const auto* transition : source_transitions->second) {
+            if (!transition)
+                continue;
+            if (!transition->source) {
+                if (!forward && transition->destination == path.value &&
+                    !transition->destination_ranges.empty()) {
+                    // Reaching an external input or memory-content frontier still identifies the last exact SSA
+                    // value that supplies the stored lane; uncertainty belongs to its predecessor, not this value.
+                    for (const auto& destination_range : transition->destination_ranges) {
+                        const auto overlap_begin = std::max(path.value_bits.begin_bit, destination_range.begin_bit);
+                        const auto overlap_end = std::min(path.value_bits.end_bit, destination_range.end_bit);
+                        if (overlap_begin >= overlap_end)
+                            continue;
+                        const auto memory_begin = path.memory_bits.begin_bit + overlap_begin -
+                                                  path.value_bits.begin_bit;
+                        append_projection(projections, path.value,
+                                          {memory_begin, memory_begin + overlap_end - overlap_begin},
+                                          path.certainty, join_guard(path.guard, transition->guard));
+                    }
+                }
+                continue;
+            }
+            if (transition->source_ranges.empty() ||
+                transition->source_ranges.size() != transition->destination_ranges.size())
+                continue;
+            const bool exact = exact_range_mapping(*transition);
+            const bool computed_boundary = transition->semantics == GlobalDfgValueFlowSemantics::computed_dependency &&
+                                           transition->role == GlobalDfgValueFlowRole::payload;
+            const bool inserted_lane_boundary = transition->operation == PcodeOpcode::insert &&
+                                                transition->input_ordinal == 1U;
+            const bool store_boundary = transition->operation == PcodeOpcode::store &&
+                                        transition->destination.is_operation;
+            if (!exact && !computed_boundary)
+                continue;
+            for (std::size_t index = 0; index < transition->source_ranges.size(); ++index) {
+                const auto& source_range = transition->source_ranges[index];
+                const auto& destination_range = transition->destination_ranges[index];
+                if (source_range.begin_bit >= source_range.end_bit ||
+                    destination_range.begin_bit >= destination_range.end_bit ||
+                    (exact && source_range.end_bit - source_range.begin_bit !=
+                                  destination_range.end_bit - destination_range.begin_bit))
+                    continue;
+                const auto& selected_range = forward ? source_range : destination_range;
+                const auto& mapped_range = forward ? destination_range : source_range;
+                const auto overlap_begin = std::max(path.value_bits.begin_bit, selected_range.begin_bit);
+                const auto overlap_end = std::min(path.value_bits.end_bit, selected_range.end_bit);
+                if (overlap_begin >= overlap_end)
+                    continue;
+                const auto memory_begin = path.memory_bits.begin_bit + overlap_begin - path.value_bits.begin_bit;
+                const auto memory_end = memory_begin + overlap_end - overlap_begin;
+                const auto mapped_begin = mapped_range.begin_bit + overlap_begin - selected_range.begin_bit;
+                const auto mapped_end = mapped_begin + overlap_end - overlap_begin;
+                const auto certainty = join_certainty(path.certainty, transition->certainty);
+                auto guard = join_guard(path.guard, transition->guard);
+
+                if (computed_boundary || inserted_lane_boundary || store_boundary) {
+                    const auto& projected_value = !forward && inserted_lane_boundary
+                                                      ? *transition->source : path.value;
+                    append_projection(projections, projected_value, {memory_begin, memory_end}, certainty,
+                                      std::move(guard));
+                    continue;
+                }
+                const auto& next_value = forward ? transition->destination : *transition->source;
+                if (exact && !next_value.is_operation) {
+                    pending.push_back(PackedReadPath{next_value, {memory_begin, memory_end},
+                                                     {mapped_begin, mapped_end}, certainty, std::move(guard)});
+                }
+            }
+        }
+    }
+    return projections;
+}
+
+/// Hashes canonical low-level graph contents and the effective ABI profile while excluding process-local revisions.
+/// @param graph Immutable local graph whose provenance identity is being established.
+/// @return Versioned full SHA-256 digest of the machine operations, CFG, accesses, ABI profile, and schema.
+[[nodiscard]] std::string make_function_content_id(const GlobalDfgLocalGraph& graph) {
+    std::string canonical{"recode.class_recovery.function_content.v2"};
+    append_integer(canonical, graph.schema_version);
+    append_component(canonical, graph.function.entry.space.name());
+    append_integer(canonical, graph.function.entry.offset);
+    if (graph.memory_big_endian)
+        append_component(canonical, *graph.memory_big_endian ? "big-endian" : "little-endian");
+    else
+        append_component(canonical, "unknown-byte-order");
+    if (graph.calling_convention_profile) {
+        const auto& profile = *graph.calling_convention_profile;
+        append_component(canonical, "has-abi-profile");
+        append_component(canonical, profile.id);
+        append_component(canonical, profile.compiler_spec_id);
+        const auto append_abi_slots = [&](std::span<const recode::core::AbiRegisterSlot> slots) {
+            append_integer(canonical, slots.size());
+            for (const auto& slot : slots) {
+                append_integer(canonical, slot.ordinal);
+                append_integer(canonical, std::to_underlying(slot.value_class));
+                append_component(canonical, slot.storage.space.name());
+                append_integer(canonical, slot.storage.offset);
+                append_integer(canonical, slot.storage.size);
+            }
+        };
+        append_abi_slots(profile.argument_register_slots);
+        append_abi_slots(profile.return_register_slots);
+        append_integer(canonical, profile.callee_preserved_registers.size());
+        for (const auto& preserved : profile.callee_preserved_registers) {
+            append_component(canonical, preserved.space.name());
+            append_integer(canonical, preserved.offset);
+            append_integer(canonical, preserved.size);
+        }
+        append_integer(canonical, profile.shadow_space_bytes);
+        append_integer(canonical, profile.first_stack_argument_offset_from_entry_sp);
+        append_integer(canonical, profile.stack_argument_alignment);
+        append_component(canonical, profile.variadic_float_register_mirror ? "mirrors-floats" : "no-float-mirror");
+    } else {
+        append_component(canonical, "no-abi-profile");
+    }
+    if (graph.effect_profile) {
+        const auto& profile = *graph.effect_profile;
+        append_component(canonical, "has-machine-effect-profile");
+        append_component(canonical, profile.id);
+        append_component(canonical, profile.return_address_size
+                                        ? std::to_string(*profile.return_address_size)
+                                        : "unknown-return-address-size");
+        if (profile.stack_pointer)
+            append_storage(canonical, profile.stack_pointer);
+        else
+            append_component(canonical, "unknown-stack-pointer");
+        const auto storage_less = [](const StorageLocation& left, const StorageLocation& right) {
+            return std::tuple{left.space.name(), left.offset, left.size} <
+                   std::tuple{right.space.name(), right.offset, right.size};
+        };
+        auto preserved = profile.preserved_storage;
+        std::ranges::sort(preserved, storage_less);
+        append_integer(canonical, preserved.size());
+        for (const auto& storage : preserved)
+            append_storage(canonical, storage);
+        auto volatile_storage = profile.volatile_storage;
+        std::ranges::sort(volatile_storage, storage_less);
+        append_integer(canonical, volatile_storage.size());
+        for (const auto& storage : volatile_storage)
+            append_storage(canonical, storage);
+        auto write_rules = profile.register_write_rules;
+        std::ranges::sort(write_rules, [](const auto& left, const auto& right) {
+            return std::tuple{left.written_storage.space.name(), left.written_storage.offset,
+                              left.written_storage.size, left.full_storage.space.name(),
+                              left.full_storage.offset, left.full_storage.size, left.mode} <
+                   std::tuple{right.written_storage.space.name(), right.written_storage.offset,
+                              right.written_storage.size, right.full_storage.space.name(),
+                              right.full_storage.offset, right.full_storage.size, right.mode};
+        });
+        append_integer(canonical, write_rules.size());
+        for (const auto& rule : write_rules) {
+            append_storage(canonical, rule.written_storage);
+            append_storage(canonical, rule.full_storage);
+            append_integer(canonical, std::to_underlying(rule.mode));
+        }
+        append_component(canonical, profile.convention_is_established ? "convention-established"
+                                                                       : "convention-unestablished");
+    } else {
+        append_component(canonical, "no-machine-effect-profile");
+    }
+    for (const auto& operation : graph.operations) {
+        append_component(canonical, recode::core::format_address(operation.instruction_address));
+        append_integer(canonical, operation.pcode_ordinal);
+        append_integer(canonical, std::to_underlying(operation.low_pcode.opcode));
+        append_storage(canonical, operation.low_pcode.output);
+        append_integer(canonical, operation.low_pcode.inputs.size());
+        for (const auto& input : operation.low_pcode.inputs)
+            append_storage(canonical, input);
+        if (operation.low_pcode.memory_space)
+            append_component(canonical, operation.low_pcode.memory_space->name());
+        else
+            append_component(canonical, "no-memory-space");
+        append_component(canonical, operation.low_pcode.volatile_access ? "volatile" : "ordinary");
+        append_component(canonical, operation.synthetic ? "synthetic" : "machine");
+    }
+    for (const auto& edge : graph.cfg_edges) {
+        append_integer(canonical, edge.source);
+        append_integer(canonical, edge.outgoing_ordinal);
+        append_component(canonical, edge.destination ? std::to_string(*edge.destination) : "unresolved");
+        append_integer(canonical, std::to_underlying(edge.predicate));
+        append_component(canonical, edge.guard_expression);
+    }
+    for (const auto& access : graph.memory_accesses) {
+        append_integer(canonical, access.operation);
+        append_integer(canonical, access.size_bytes);
+        append_component(canonical, access.is_write ? "write" : "read");
+        append_component(canonical, access.volatile_access ? "volatile" : "ordinary");
+        append_storage(canonical, access.normalized_base);
+        append_component(canonical, access.normalized_offset ? std::to_string(*access.normalized_offset) : "unknown");
+    }
+    return "psm-function-content-sha256-v2-" + recode::core::hypothesis_digest_hex(canonical);
+}
+
+/// Converts a constant bit-vector to its signed value at the storage width without undefined shifts.
+/// @param value SSA value whose constant bits and width describe a P-code displacement.
+/// @return Sign-extended displacement when it fits in a supported machine scalar width.
+[[nodiscard]] std::optional<std::int64_t> signed_constant(const GlobalDfgValue& value) {
+    if (value.kind != GlobalDfgValueKind::constant || !value.constant_value || !value.storage ||
+        value.storage->size == 0U || value.storage->size > sizeof(std::uint64_t))
+        return std::nullopt;
+    const auto bit_count = static_cast<std::uint32_t>(value.storage->size * 8U);
+    if (bit_count == 64U)
+        return std::bit_cast<std::int64_t>(*value.constant_value);
+    const auto mask = (std::uint64_t{1U} << bit_count) - 1U;
+    const auto bits = *value.constant_value & mask;
+    const auto sign = std::uint64_t{1U} << (bit_count - 1U);
+    if ((bits & sign) == 0U)
+        return static_cast<std::int64_t>(bits);
+    return static_cast<std::int64_t>(bits) - static_cast<std::int64_t>(std::uint64_t{1U} << bit_count);
+}
+
+/// Adds two signed offsets and reports overflow instead of wrapping object-relative coordinates.
+/// @param left Existing root-relative byte displacement.
+/// @param right Additional displacement to apply.
+/// @return Exact signed sum, or no value when the mathematical sum is outside int64_t.
+[[nodiscard]] std::optional<std::int64_t> checked_add(std::int64_t left, std::int64_t right) {
+    if ((right > 0 && left > std::numeric_limits<std::int64_t>::max() - right) ||
+        (right < 0 && left < std::numeric_limits<std::int64_t>::min() - right))
+        return std::nullopt;
+    return left + right;
+}
+
+/// Multiplies a signed array index by its stride without allowing an overflowed field address.
+/// @param left Signed index or constant factor.
+/// @param right Signed element stride or constant factor.
+/// @return Exact signed product, or no value when it exceeds int64_t.
+[[nodiscard]] std::optional<std::int64_t> checked_multiply(std::int64_t left, std::int64_t right) {
+    if (left == 0 || right == 0)
+        return 0;
+    if ((left == -1 && right == std::numeric_limits<std::int64_t>::min()) ||
+        (right == -1 && left == std::numeric_limits<std::int64_t>::min()))
+        return std::nullopt;
+    if (left > 0) {
+        if ((right > 0 && left > std::numeric_limits<std::int64_t>::max() / right) ||
+            (right < 0 && right < std::numeric_limits<std::int64_t>::min() / left))
+            return std::nullopt;
+    } else if ((right > 0 && left < std::numeric_limits<std::int64_t>::min() / right) ||
+               (right < 0 && left < std::numeric_limits<std::int64_t>::max() / right)) {
+        return std::nullopt;
+    }
+    return left * right;
+}
+
+/// Carries one exact scalar alternative and any address space proven by a relocation or mapped read.
+struct StaticDispatchScalar final {
+    /// Bit-vector payload interpreted at the defining SSA storage width.
+    std::uint64_t bits{};
+    /// Address space attached by an explicit relocation or same-space image mapping.
+    std::optional<recode::core::AddressSpaceId> address_space;
+
+    /// Compares alternatives deterministically for bounded set union.
+    friend auto operator<=>(const StaticDispatchScalar&, const StaticDispatchScalar&) = default;
+};
+
+/// Retains safe provenance for one attempted static-image load without storing the raw bytes.
+struct StaticDispatchReadTrace final {
+    /// Low P-code LOAD operation that requested this table or pointer slot.
+    GlobalDfgId operation{};
+    /// Exact address and address space supplied to the bounded image read API.
+    Address address;
+    /// Requested byte width.
+    std::uint32_t width_bytes{};
+    /// Number of mapped bytes returned before permission and relocation checks.
+    std::uint32_t mapped_byte_count{};
+    /// True only when every mapped byte is in an image region marked read-only.
+    bool read_only{};
+    /// True if any mapped byte is executable.
+    bool executable{};
+    /// Relocation overlapping the requested bytes, if one exists.
+    std::optional<GlobalDfgRelocationKind> relocation_kind;
+    /// Interpretation result exposed in the semantic model.
+    SemanticMachineDataReadResolution resolution{SemanticMachineDataReadResolution::unresolved};
+};
+
+/// Contains known scalar alternatives plus explicit incompleteness from unsupported paths.
+struct StaticDispatchEvaluation final {
+    /// Deduplicated values recovered by the supported expression subset.
+    std::set<StaticDispatchScalar> values;
+    /// Image accesses visited while producing the alternatives.
+    std::vector<StaticDispatchReadTrace> reads;
+    /// Local operation dependencies retained so CALLIND routes can be explained after graph eviction.
+    std::vector<std::tuple<GlobalDfgId, GlobalDfgId, SemanticIndirectCallFlowKind,
+                           SemanticEvidenceStrength>> value_flow_edges;
+    /// True only if every traversed input followed a supported expression and exact mapping.
+    bool complete{true};
+    /// First bounded reason that prevented a complete expression evaluation.
+    std::string incomplete_reason;
+};
+
+/// Adds two offsets using an exact signed addend and rejects mathematical overflow or underflow.
+/// @param base Unsigned address or relocation base.
+/// @param addend Signed loader addend.
+/// @return Exact adjusted offset, or no value when the address cannot be represented.
+[[nodiscard]] std::optional<std::uint64_t> add_signed_address(std::uint64_t base, std::int64_t addend) {
+    if (addend >= 0) {
+        const auto positive = static_cast<std::uint64_t>(addend);
+        if (positive > std::numeric_limits<std::uint64_t>::max() - base)
+            return std::nullopt;
+        return base + positive;
+    }
+    const auto magnitude = static_cast<std::uint64_t>(-(addend + 1)) + 1U;
+    if (magnitude > base)
+        return std::nullopt;
+    return base - magnitude;
+}
+
+/// Returns the exact low-bit mask for an SSA scalar storage width no larger than 64 bits.
+/// @param size_bytes Defining value width in bytes.
+/// @return Mask for the machine scalar, or no value when its width is unsupported.
+[[nodiscard]] std::optional<std::uint64_t> scalar_width_mask(
+    const std::optional<StorageLocation>& storage) {
+    if (!storage || storage->size == 0U || storage->size > sizeof(std::uint64_t))
+        return std::nullopt;
+    const auto bit_count = storage->size * 8U;
+    if (bit_count == 64U)
+        return std::numeric_limits<std::uint64_t>::max();
+    return (std::uint64_t{1U} << bit_count) - 1U;
+}
+
+/// Evaluates a bounded address expression through constants, simple arithmetic, PHIs, and exact image LOADs.
+/// @param graph Immutable local graph whose SSA definitions and memory accesses provide the expression.
+/// @param root_value SSA value consumed as the CALLIND target.
+/// @param global_dfg Authoritative revision-pinned service supplying mapped bytes and relocations.
+/// @param image_revision Machine-data revision captured with the original function inventory.
+/// @param target_revision Coherent target-overlay revision required by the local reaching-memory query.
+/// @param maximum_depth Maximum nested SSA definitions followed before the result becomes unresolved.
+/// @param maximum_states Maximum unique values evaluated across this call-target expression.
+/// @return Exact candidate scalar alternatives, image-read provenance, and an explicit resolution status.
+[[nodiscard]] StaticDispatchEvaluation evaluate_static_dispatch_target(
+    const GlobalDfgLocalGraph& graph, GlobalDfgId root_value,
+    IGlobalDataFlowService& global_dfg, std::uint64_t image_revision, std::uint64_t target_revision,
+    std::uint32_t maximum_depth, std::uint64_t maximum_states) {
+    constexpr std::size_t maximum_alternatives = 64U;
+    std::unordered_map<GlobalDfgId, const GlobalDfgValue*> values;
+    std::unordered_map<GlobalDfgId, const GlobalDfgOperation*> operations;
+    std::unordered_map<GlobalDfgId, const GlobalDfgMemoryAccess*> memory_accesses;
+    values.reserve(graph.values.size());
+    operations.reserve(graph.operations.size());
+    memory_accesses.reserve(graph.memory_accesses.size());
+    for (const auto& value : graph.values)
+        values.emplace(value.id, &value);
+    for (const auto& operation : graph.operations)
+        operations.emplace(operation.id, &operation);
+    for (const auto& access : graph.memory_accesses)
+        memory_accesses.emplace(access.id, &access);
+
+    std::unordered_map<GlobalDfgId, StaticDispatchEvaluation> memoized;
+    std::set<GlobalDfgId> active;
+    std::uint64_t examined_states{};
+    std::function<StaticDispatchEvaluation(GlobalDfgId, std::uint32_t)> evaluate;
+    evaluate = [&](GlobalDfgId value_id, std::uint32_t remaining_depth) -> StaticDispatchEvaluation {
+        if (const auto cached = memoized.find(value_id); cached != memoized.end())
+            return cached->second;
+        StaticDispatchEvaluation result;
+        if (++examined_states > maximum_states) {
+            result.complete = false;
+            result.incomplete_reason = "static_dispatch_state_budget";
+            return result;
+        }
+        const auto value_position = values.find(value_id);
+        if (value_position == values.end()) {
+            result.complete = false;
+            result.incomplete_reason = "static_dispatch_value_missing";
+            return result;
+        }
+        const auto& value = *value_position->second;
+        const auto output_mask = scalar_width_mask(value.storage);
+        if (!output_mask) {
+            result.complete = false;
+            result.incomplete_reason = "static_dispatch_scalar_width_unsupported";
+            return result;
+        }
+        if (value.constant_value) {
+            result.values.insert(StaticDispatchScalar{*value.constant_value & *output_mask, std::nullopt});
+            return result;
+        }
+        if (!value.defining_operation) {
+            result.complete = false;
+            result.incomplete_reason = "static_dispatch_symbolic_input";
+            return result;
+        }
+        if (remaining_depth == 0U) {
+            result.complete = false;
+            result.incomplete_reason = "static_dispatch_depth_budget";
+            return result;
+        }
+        if (!active.insert(value_id).second) {
+            result.complete = false;
+            result.incomplete_reason = "static_dispatch_expression_cycle";
+            return result;
+        }
+        const auto operation_position = operations.find(*value.defining_operation);
+        if (operation_position == operations.end()) {
+            active.erase(value_id);
+            result.complete = false;
+            result.incomplete_reason = "static_dispatch_definition_missing";
+            return result;
+        }
+        const auto& operation = *operation_position->second;
+        const auto finish = [&](StaticDispatchEvaluation finished) {
+            active.erase(value_id);
+            if (finished.complete)
+                memoized.insert_or_assign(value_id, finished);
+            return finished;
+        };
+        const auto merge_input = [&](StaticDispatchEvaluation& destination,
+                                     const StaticDispatchEvaluation& source) {
+            destination.complete = destination.complete && source.complete;
+            if (destination.incomplete_reason.empty() && !source.complete)
+                destination.incomplete_reason = source.incomplete_reason;
+            destination.reads.insert(destination.reads.end(), source.reads.begin(), source.reads.end());
+            destination.value_flow_edges.insert(destination.value_flow_edges.end(),
+                                                source.value_flow_edges.begin(),
+                                                source.value_flow_edges.end());
+        };
+        // Retain only real definition-to-use links from the canonical local graph. Inputs without local definitions
+        // are function entries or constants and are represented by the call's ordinary value/guard facts instead.
+        for (const auto input_id : operation.inputs) {
+            const auto input_value = values.find(input_id);
+            if (input_value != values.end() && input_value->second->defining_operation)
+                result.value_flow_edges.emplace_back(*input_value->second->defining_operation, operation.id,
+                    SemanticIndirectCallFlowKind::ssa_dependency, SemanticEvidenceStrength::must);
+        }
+        if (operation.low_pcode.opcode == PcodeOpcode::multiequal) {
+            if (operation.inputs.empty()) {
+                result.complete = false;
+                result.incomplete_reason = "static_dispatch_empty_phi";
+            }
+            for (const auto input : operation.inputs) {
+                auto alternative = evaluate(input, remaining_depth - 1U);
+                merge_input(result, alternative);
+                result.values.insert(alternative.values.begin(), alternative.values.end());
+                if (result.values.size() > maximum_alternatives) {
+                    result.values.clear();
+                    result.complete = false;
+                    result.incomplete_reason = "static_dispatch_alternative_budget";
+                    break;
+                }
+            }
+            return finish(std::move(result));
+        }
+        if (operation.low_pcode.opcode == PcodeOpcode::load && operation.memory_access) {
+            const auto access_position = memory_accesses.find(*operation.memory_access);
+            if (access_position == memory_accesses.end() || access_position->second->is_write ||
+                access_position->second->volatile_access || !access_position->second->memory_space ||
+                !access_position->second->address_value || access_position->second->size_bytes == 0U ||
+                access_position->second->size_bytes > sizeof(std::uint64_t)) {
+                result.complete = false;
+                result.incomplete_reason = "static_dispatch_load_not_exact";
+                return finish(std::move(result));
+            }
+            const auto& access = *access_position->second;
+            auto addresses = evaluate(*access.address_value, remaining_depth - 1U);
+            merge_input(result, addresses);
+
+            // Resolve the value written by the latest reaching STORE before consulting the initial image. This
+            // prevents a constructor's new vptr or a mutable slot from being mistaken for its load-time image value.
+            bool function_memory_can_reach_entry = false;
+            bool function_memory_has_unresolved_effect = false;
+            bool function_memory_produced_value = false;
+            const auto consume_memory_state = [&](const auto& memory_state) {
+                if (!memory_state) {
+                    function_memory_has_unresolved_effect = true;
+                    return;
+                }
+                const bool entry_only_remainder =
+                    memory_state->incomplete_reason == "no_dominating_exact_store";
+                function_memory_can_reach_entry = function_memory_can_reach_entry || entry_only_remainder;
+                if (memory_state->alternatives.empty())
+                    function_memory_has_unresolved_effect = true;
+                for (const auto& alternative : memory_state->alternatives) {
+                    for (const auto& reference : alternative.provenance) {
+                        if (reference.function != graph.function ||
+                            reference.graph_version != graph.graph_version || !reference.is_operation)
+                            continue;
+                        const auto source_operation = operations.find(reference.id);
+                        if (source_operation != operations.end() &&
+                            source_operation->second->low_pcode.opcode == PcodeOpcode::store) {
+                            result.value_flow_edges.emplace_back(
+                                reference.id, operation.id,
+                                SemanticIndirectCallFlowKind::memory_store_to_load,
+                                alternative.certainty == GlobalDfgProofState::must
+                                    ? SemanticEvidenceStrength::must : SemanticEvidenceStrength::may);
+                        }
+                    }
+                    function_memory_can_reach_entry = function_memory_can_reach_entry ||
+                                                      alternative.value.memory_reaches_entry;
+                    if (alternative.value.constant_value) {
+                        result.values.insert(StaticDispatchScalar{
+                            *alternative.value.constant_value & *output_mask, access.memory_space});
+                        function_memory_has_unresolved_effect = function_memory_has_unresolved_effect ||
+                            alternative.value.kind == GlobalDfgValueKind::unknown;
+                        function_memory_produced_value = true;
+                        continue;
+                    }
+
+                    // A full-width single-source component is a bit-preserving pointer store. Partial byte
+                    // compositions remain unknown here; treating them as an address would invent semantics.
+                    if (alternative.value.memory_components.size() == 1U) {
+                        const auto& component = alternative.value.memory_components.front();
+                        const bool full_width_component = component.destination_byte_offset == 0U &&
+                            component.source_byte_offset == 0U && component.size_bytes == access.size_bytes &&
+                            !component.source_value.is_operation && !component.source_value.global_memory_location &&
+                            component.source_value.function == graph.function &&
+                            component.source_value.graph_version == graph.graph_version;
+                        if (full_width_component) {
+                            auto stored_value = evaluate(component.source_value.id, remaining_depth - 1U);
+                            merge_input(result, stored_value);
+                            for (const auto& stored_scalar : stored_value.values)
+                                result.values.insert(StaticDispatchScalar{
+                                    stored_scalar.bits & *output_mask,
+                                    stored_scalar.address_space.value_or(*access.memory_space)});
+                            function_memory_produced_value = function_memory_produced_value ||
+                                                            !stored_value.values.empty();
+                            continue;
+                        }
+                    }
+
+                    // Reaching-entry values are intentionally deferred to the immutable-image path below.
+                    // Every other symbolic source needs a richer interprocedural memory expression evaluator.
+                    if (!alternative.value.memory_reaches_entry &&
+                        !(entry_only_remainder && alternative.value.kind == GlobalDfgValueKind::unknown))
+                        function_memory_has_unresolved_effect = true;
+                }
+                function_memory_has_unresolved_effect = function_memory_has_unresolved_effect ||
+                    (memory_state->has_unresolved_remainder && !function_memory_can_reach_entry);
+            };
+            GlobalDfgQueryPolicy memory_policy;
+            memory_policy.maximum_visited_states = static_cast<std::size_t>(maximum_states);
+            memory_policy.maximum_pointer_dereference_depth = maximum_depth;
+            memory_policy.expected_graph_version = graph.graph_version;
+            memory_policy.expected_target_snapshot_version = target_revision;
+            const GlobalDfgProgramPoint memory_point{operation.id, GlobalDfgPointPosition::before,
+                                                     graph.graph_version};
+            if (access.normalized_base && access.normalized_offset) {
+                GlobalDfgLocation memory_query{
+                    StorageLocation{"unique", 0U, access.size_bytes}, true, access.memory_space};
+                memory_query.memory_base = access.normalized_base;
+                memory_query.memory_offset = access.normalized_offset;
+                consume_memory_state(global_dfg.resolve_value_at(
+                    graph.function, memory_point, memory_query, memory_policy));
+            } else if (addresses.values.empty()) {
+                function_memory_has_unresolved_effect = true;
+            } else {
+                // Absolute loads can also be overwritten in the current function, so query their exact bytes
+                // before reading the initial image rather than assuming that absolute means immutable.
+                for (const auto& address_value : addresses.values) {
+                    if (address_value.address_space && *address_value.address_space != *access.memory_space) {
+                        function_memory_has_unresolved_effect = true;
+                        continue;
+                    }
+                    GlobalDfgLocation memory_query{
+                        StorageLocation{"const", address_value.bits, access.size_bytes}, true, access.memory_space};
+                    consume_memory_state(global_dfg.resolve_value_at(
+                        graph.function, memory_point, memory_query, memory_policy));
+                }
+            }
+            if (function_memory_has_unresolved_effect) {
+                result.complete = false;
+                if (result.incomplete_reason.empty())
+                    result.incomplete_reason = "static_dispatch_runtime_memory_incomplete";
+            }
+
+            // If every represented path has a full-width local store, the old image contents are dead on these
+            // paths. Only an entry-reachable or unresolved path may additionally contribute the immutable image.
+            if (function_memory_produced_value && !function_memory_can_reach_entry &&
+                !function_memory_has_unresolved_effect)
+                return finish(std::move(result));
+
+            for (const auto& address_value : addresses.values) {
+                if (address_value.address_space && *address_value.address_space != *access.memory_space) {
+                    result.complete = false;
+                    if (result.incomplete_reason.empty())
+                        result.incomplete_reason = "static_dispatch_address_space_mismatch";
+                    result.reads.push_back(StaticDispatchReadTrace{
+                        operation.id, Address{*access.memory_space, address_value.bits}, access.size_bytes,
+                        0U, false, false, std::nullopt, SemanticMachineDataReadResolution::unresolved});
+                    continue;
+                }
+                const Address read_address{*access.memory_space, address_value.bits};
+                const auto read = global_dfg.read_machine_data(
+                    read_address, access.size_bytes,
+                    GlobalDfgMachineDataReadPolicy{access.size_bytes, image_revision});
+                StaticDispatchReadTrace trace{operation.id, read_address, access.size_bytes, 0U,
+                                              false, false, std::nullopt,
+                                              SemanticMachineDataReadResolution::unresolved};
+                if (!read) {
+                    result.complete = false;
+                    if (result.incomplete_reason.empty())
+                        result.incomplete_reason = "static_dispatch_machine_data_read_failed";
+                    result.reads.push_back(std::move(trace));
+                    continue;
+                }
+                trace.mapped_byte_count = read->mapped_byte_count;
+                bool every_byte_read_only = true;
+                bool any_mapped_chunk = false;
+                bool any_byte_executable = false;
+                std::optional<bool> big_endian;
+                bool endianness_consistent = true;
+                std::vector<std::uint8_t> bytes(access.size_bytes);
+                std::vector<bool> byte_seen(access.size_bytes, false);
+                for (const auto& chunk : read->chunks) {
+                    any_mapped_chunk = any_mapped_chunk || !chunk.bytes.empty();
+                    every_byte_read_only = every_byte_read_only && chunk.read_only;
+                    any_byte_executable = any_byte_executable || chunk.executable;
+                    if (!chunk.memory_big_endian)
+                        endianness_consistent = false;
+                    else if (!big_endian)
+                        big_endian = chunk.memory_big_endian;
+                    else
+                        endianness_consistent = endianness_consistent &&
+                                                *big_endian == *chunk.memory_big_endian;
+                    for (std::size_t byte = 0; byte < chunk.bytes.size(); ++byte) {
+                        const auto destination = static_cast<std::size_t>(chunk.request_offset) + byte;
+                        if (destination >= bytes.size() || byte_seen[destination]) {
+                            endianness_consistent = false;
+                            continue;
+                        }
+                        bytes[destination] = chunk.bytes[byte];
+                        byte_seen[destination] = true;
+                    }
+                }
+                trace.read_only = any_mapped_chunk && every_byte_read_only;
+                trace.executable = any_byte_executable;
+                const bool fully_read_only_mapping = read->complete && trace.read_only;
+                if (!read->relocations.empty()) {
+                    const bool one_exact_relocation = read->relocations.size() == 1U &&
+                        read->relocations.front().place == read_address &&
+                        read->relocations.front().width_bytes == access.size_bytes;
+                    if (one_exact_relocation) {
+                        const auto& relocation = read->relocations.front();
+                        trace.relocation_kind = relocation.kind;
+                        if (fully_read_only_mapping && !any_byte_executable && relocation.target &&
+                            relocation.kind == GlobalDfgRelocationKind::absolute) {
+                            const auto adjusted = add_signed_address(relocation.target->offset,
+                                                                    relocation.addend);
+                            if (adjusted) {
+                                result.values.insert(StaticDispatchScalar{*adjusted,
+                                                                         relocation.target->space});
+                                trace.resolution =
+                                    SemanticMachineDataReadResolution::absolute_relocation;
+                            } else {
+                                result.complete = false;
+                                if (result.incomplete_reason.empty())
+                                    result.incomplete_reason = "static_dispatch_relocation_overflow";
+                            }
+                        } else if (fully_read_only_mapping && !any_byte_executable && relocation.target &&
+                                   relocation.kind == GlobalDfgRelocationKind::relative_to_place &&
+                                   relocation.target->space == relocation.place.space) {
+                            auto relative = relocation.target->offset - relocation.place.offset;
+                            relative += static_cast<std::uint64_t>(relocation.addend);
+                            const auto mask = *output_mask;
+                            result.values.insert(StaticDispatchScalar{relative & mask, std::nullopt});
+                            trace.resolution =
+                                SemanticMachineDataReadResolution::relative_to_place_relocation;
+                        } else {
+                            result.complete = false;
+                            if (result.incomplete_reason.empty())
+                                result.incomplete_reason = "static_dispatch_relocation_unresolved";
+                        }
+                    } else {
+                        result.complete = false;
+                        if (result.incomplete_reason.empty())
+                            result.incomplete_reason = "static_dispatch_overlapping_relocations";
+                    }
+                    result.reads.push_back(std::move(trace));
+                    continue;
+                }
+                if (!read->complete || !trace.read_only || any_byte_executable ||
+                    !endianness_consistent || !big_endian ||
+                    std::ranges::any_of(byte_seen, [](bool seen) { return !seen; })) {
+                    result.complete = false;
+                    if (result.incomplete_reason.empty())
+                        result.incomplete_reason = !read->complete ? "static_dispatch_image_gap" :
+                            (any_byte_executable ? "static_dispatch_executable_data" :
+                             (!trace.read_only ? "static_dispatch_writable_image" :
+                              "static_dispatch_byte_order_unknown"));
+                    result.reads.push_back(std::move(trace));
+                    continue;
+                }
+                std::uint64_t decoded{};
+                if (*big_endian) {
+                    for (const auto byte : bytes)
+                        decoded = (decoded << 8U) | byte;
+                } else {
+                    for (std::size_t index = 0; index < bytes.size(); ++index)
+                        decoded |= static_cast<std::uint64_t>(bytes[index]) << (index * 8U);
+                }
+                result.values.insert(StaticDispatchScalar{decoded & *output_mask, access.memory_space});
+                trace.resolution = SemanticMachineDataReadResolution::read_only_bytes;
+                result.reads.push_back(std::move(trace));
+            }
+            if (addresses.values.empty()) {
+                result.complete = false;
+                if (result.incomplete_reason.empty())
+                    result.incomplete_reason = addresses.incomplete_reason.empty()
+                        ? "static_dispatch_address_unresolved" : addresses.incomplete_reason;
+            }
+            return finish(std::move(result));
+        }
+
+        const auto opcode = operation.low_pcode.opcode;
+        if ((opcode == PcodeOpcode::copy || opcode == PcodeOpcode::cast ||
+             opcode == PcodeOpcode::int_zext || opcode == PcodeOpcode::int_sext) &&
+            operation.inputs.size() == 1U) {
+            auto input = evaluate(operation.inputs.front(), remaining_depth - 1U);
+            merge_input(result, input);
+            const auto source = values.find(operation.inputs.front());
+            const auto source_mask = source == values.end()
+                ? std::nullopt : scalar_width_mask(source->second->storage);
+            if (!source_mask ||
+                ((opcode == PcodeOpcode::copy || opcode == PcodeOpcode::cast) &&
+                 source->second->storage->size != value.storage->size)) {
+                result.complete = false;
+                if (result.incomplete_reason.empty())
+                    result.incomplete_reason = "static_dispatch_width_transform_unresolved";
+            } else {
+                for (auto alternative : input.values) {
+                    auto bits = alternative.bits & *source_mask;
+                    if (opcode == PcodeOpcode::int_sext &&
+                        source->second->storage->size < value.storage->size) {
+                        const auto source_bits = source->second->storage->size * 8U;
+                        const auto sign = std::uint64_t{1U} << (source_bits - 1U);
+                        if ((bits & sign) != 0U)
+                            bits |= *output_mask & ~*source_mask;
+                    }
+                    alternative.bits = bits & *output_mask;
+                    result.values.insert(std::move(alternative));
+                }
+            }
+            return finish(std::move(result));
+        }
+
+        const bool pointer_add = opcode == PcodeOpcode::ptradd;
+        const bool binary_arithmetic = opcode == PcodeOpcode::int_add || opcode == PcodeOpcode::int_sub ||
+            opcode == PcodeOpcode::ptrsub || opcode == PcodeOpcode::int_mult ||
+            opcode == PcodeOpcode::int_and || opcode == PcodeOpcode::int_or ||
+            opcode == PcodeOpcode::int_xor;
+        const auto expected_inputs = pointer_add ? 3U : 2U;
+        if ((pointer_add || binary_arithmetic) && operation.inputs.size() == expected_inputs) {
+            std::vector<StaticDispatchEvaluation> operands;
+            operands.reserve(operation.inputs.size());
+            for (const auto input_id : operation.inputs) {
+                operands.push_back(evaluate(input_id, remaining_depth - 1U));
+                merge_input(result, operands.back());
+            }
+            if (std::ranges::any_of(operands, [](const StaticDispatchEvaluation& operand) {
+                    return operand.values.empty();
+                })) {
+                result.complete = false;
+                if (result.incomplete_reason.empty())
+                    result.incomplete_reason = "static_dispatch_arithmetic_input_unresolved";
+                return finish(std::move(result));
+            }
+            for (const auto& left : operands[0].values) {
+                for (const auto& right : operands[1].values) {
+                    const auto address_space = left.address_space ? left.address_space : right.address_space;
+                    if (left.address_space && right.address_space &&
+                        *left.address_space != *right.address_space) {
+                        result.complete = false;
+                        if (result.incomplete_reason.empty())
+                            result.incomplete_reason = "static_dispatch_arithmetic_address_space_conflict";
+                        continue;
+                    }
+                    const auto append_result = [&](std::uint64_t bits) {
+                        result.values.insert(StaticDispatchScalar{bits & *output_mask, address_space});
+                    };
+                    if (pointer_add) {
+                        for (const auto& scale : operands[2].values) {
+                            if (scale.address_space) {
+                                result.complete = false;
+                                if (result.incomplete_reason.empty())
+                                    result.incomplete_reason = "static_dispatch_scale_is_not_scalar";
+                                continue;
+                            }
+                            const auto offset = right.bits * scale.bits;
+                            append_result(left.bits + offset);
+                        }
+                    } else if (opcode == PcodeOpcode::int_add) {
+                        append_result(left.bits + right.bits);
+                    } else if (opcode == PcodeOpcode::int_sub || opcode == PcodeOpcode::ptrsub) {
+                        append_result(left.bits - right.bits);
+                    } else if (opcode == PcodeOpcode::int_mult) {
+                        append_result(left.bits * right.bits);
+                    } else if (opcode == PcodeOpcode::int_and) {
+                        append_result(left.bits & right.bits);
+                    } else if (opcode == PcodeOpcode::int_or) {
+                        append_result(left.bits | right.bits);
+                    } else {
+                        append_result(left.bits ^ right.bits);
+                    }
+                    if (result.values.size() > maximum_alternatives) {
+                        result.values.clear();
+                        result.complete = false;
+                        if (result.incomplete_reason.empty())
+                            result.incomplete_reason = "static_dispatch_alternative_budget";
+                        break;
+                    }
+                }
+                if (result.values.empty() && !result.complete)
+                    break;
+            }
+            return finish(std::move(result));
+        }
+
+        result.complete = false;
+        result.incomplete_reason = "static_dispatch_opcode_unsupported";
+        return finish(std::move(result));
+    };
+
+    auto result = evaluate(root_value, maximum_depth);
+    std::ranges::sort(result.reads, [](const StaticDispatchReadTrace& left,
+                                       const StaticDispatchReadTrace& right) {
+        return std::tie(left.operation, left.address, left.width_bytes) <
+               std::tie(right.operation, right.address, right.width_bytes);
+    });
+    result.reads.erase(std::unique(result.reads.begin(), result.reads.end(),
+                                   [](const StaticDispatchReadTrace& left,
+                                      const StaticDispatchReadTrace& right) {
+        return left.operation == right.operation && left.address == right.address &&
+               left.width_bytes == right.width_bytes;
+    }), result.reads.end());
+    return result;
+}
+
+/// Recognizes a value expression that is one variable index multiplied by a constant byte stride.
+/// @param graph Immutable graph containing the candidate arithmetic value.
+/// @param value_id Candidate SSA value whose definition may be a scaled index.
+/// @param values Indexed local values for this function.
+/// @param operations Indexed local operations for this function.
+/// @return Index value and signed stride when one INT_MULT operand is constant; otherwise no term.
+[[nodiscard]] std::optional<std::pair<GlobalDfgId, std::int64_t>> scaled_index(
+    const GlobalDfgLocalGraph& graph, GlobalDfgId value_id,
+    const std::unordered_map<GlobalDfgId, const GlobalDfgValue*>& values,
+    const std::unordered_map<GlobalDfgId, const GlobalDfgOperation*>& operations) {
+    const auto value = values.find(value_id);
+    if (value == values.end() || !value->second->defining_operation)
+        return std::nullopt;
+    const auto operation = operations.find(*value->second->defining_operation);
+    if (operation == operations.end() || operation->second->low_pcode.opcode != PcodeOpcode::int_mult ||
+        operation->second->inputs.size() != 2U)
+        return std::nullopt;
+    const auto left = values.find(operation->second->inputs[0]);
+    const auto right = values.find(operation->second->inputs[1]);
+    if (left == values.end() || right == values.end())
+        return std::nullopt;
+    const auto left_constant = signed_constant(*left->second);
+    const auto right_constant = signed_constant(*right->second);
+    if (left_constant && !right_constant)
+        return std::pair{operation->second->inputs[1], *left_constant};
+    if (right_constant && !left_constant)
+        return std::pair{operation->second->inputs[0], *right_constant};
+    static_cast<void>(graph);
+    return std::nullopt;
+}
+
+/// Resolves an address expression into a root value, a signed displacement, and affine index terms.
+/// @param graph Local graph owning the expression.
+/// @param value_id SSA value used as a LOAD or STORE address.
+/// @param values Local value index used to inspect definitions and constants.
+/// @param operations Local operation index used to inspect address arithmetic.
+/// @param remaining_depth Number of nested address definitions still allowed.
+/// @param active_values Current recursion path used to stop PHI and malformed-definition cycles.
+/// @return Conservative address expression; complete is false when an operation could not be normalized.
+[[nodiscard]] AddressExpression resolve_address_expression(
+    const GlobalDfgLocalGraph& graph, GlobalDfgId value_id,
+    const std::unordered_map<GlobalDfgId, const GlobalDfgValue*>& values,
+    const std::unordered_map<GlobalDfgId, const GlobalDfgOperation*>& operations,
+    std::uint32_t remaining_depth, std::set<GlobalDfgId>& active_values,
+    const std::unordered_map<GlobalDfgId, PreservedCallEffectInput>* preserved_call_effect_inputs = nullptr) {
+    const auto found_value = values.find(value_id);
+    if (found_value == values.end())
+        return AddressExpression{value_id, 0, {}, false};
+    const auto& value = *found_value->second;
+    if (remaining_depth == 0U || !active_values.insert(value_id).second)
+        // A bounded or cyclic pointer expression can still anchor its own view. Retain downstream offsets while
+        // exposing the unknown parent relation through an explicit semantic frontier at the access site.
+        return AddressExpression{value_id, 0, {}, true, {}, true};
+    const auto finish = [&](AddressExpression result) {
+        active_values.erase(value_id);
+        return result;
+    };
+
+    if (value.kind == GlobalDfgValueKind::call_effect && value.call_site) {
+        if (preserved_call_effect_inputs) {
+            if (const auto predecessor = preserved_call_effect_inputs->find(value_id);
+                predecessor != preserved_call_effect_inputs->end()) {
+                // The profile proves register preservation; the resolver's candidate certainty still qualifies every
+                // object-relative fact derived from this rebase.
+                auto result = resolve_address_expression(
+                    graph, predecessor->second.predecessor_value, values, operations,
+                    remaining_depth - 1U, active_values,
+                    preserved_call_effect_inputs);
+                result.may_preserved_register_relation =
+                    result.may_preserved_register_relation ||
+                    predecessor->second.certainty != SemanticEvidenceStrength::must;
+                return finish(std::move(result));
+            }
+        }
+        if (graph.effect_profile && graph.effect_profile->stack_pointer == value.storage)
+            // A stack pointer crossing an unresolved call cannot be silently treated as a new zero-offset root.
+            return finish(AddressExpression{value_id, 0, {}, true, {}, true});
+        // A post-call register definition is a valid pointer-view root even when the transit callee has no local
+        // COPY to that register. Its object identity remains a separate, context-qualified call-return relation.
+        return finish(AddressExpression{value_id, 0, {}, true});
+    }
+    if (!value.defining_operation)
+        return finish(AddressExpression{value_id, 0, {}, true});
+
+    const auto operation_position = operations.find(*value.defining_operation);
+    if (operation_position == operations.end())
+        return finish(AddressExpression{value_id, 0, {}, false});
+    const auto& operation = *operation_position->second;
+    const auto as_opaque_root = [&] {
+        return finish(AddressExpression{value_id, 0, {}, true, {}, true});
+    };
+    if (operation.low_pcode.opcode == PcodeOpcode::load) {
+        // A pointer loaded from an object field starts a new pointee view. It is a valid
+        // normalization root for a following dereference, but it must not be equated with
+        // the address used by this LOAD or with the containing object.
+        return finish(AddressExpression{value_id, 0, {}, true});
+    }
+    if ((operation.low_pcode.opcode == PcodeOpcode::copy ||
+         operation.low_pcode.opcode == PcodeOpcode::cast) &&
+        operation.inputs.size() == 1U) {
+        const auto source = values.find(operation.inputs.front());
+        if (source != values.end() && source->second->storage && value.storage &&
+            source->second->storage->size == value.storage->size)
+            return finish(resolve_address_expression(graph, operation.inputs.front(), values, operations,
+                                                     remaining_depth - 1U, active_values,
+                                                     preserved_call_effect_inputs));
+        return as_opaque_root();
+    }
+    if (operation.low_pcode.opcode == PcodeOpcode::int_add && operation.inputs.size() == 2U) {
+        const auto left = values.find(operation.inputs[0]);
+        const auto right = values.find(operation.inputs[1]);
+        if (left == values.end() || right == values.end())
+            return finish(AddressExpression{value_id, 0, {}, false});
+        const auto left_constant = signed_constant(*left->second);
+        const auto right_constant = signed_constant(*right->second);
+        if (left_constant.has_value() != right_constant.has_value()) {
+            const auto base_id = left_constant ? operation.inputs[1] : operation.inputs[0];
+            const auto displacement = left_constant ? *left_constant : *right_constant;
+            const auto base = values.find(base_id);
+            if (base == values.end() || !base->second->storage || !value.storage ||
+                base->second->storage->size != value.storage->size)
+                return as_opaque_root();
+            auto result = resolve_address_expression(graph, base_id, values, operations,
+                                                     remaining_depth - 1U, active_values,
+                                                     preserved_call_effect_inputs);
+            const auto sum = checked_add(result.constant_offset, displacement);
+            if (!sum)
+                result.complete = false;
+            else {
+                result.constant_offset = *sum;
+                result.adjustments.push_back(
+                    AddressAdjustment{base_id, value_id, operation.id, displacement});
+            }
+            return finish(std::move(result));
+        }
+        for (const auto [base_ordinal, index_ordinal] :
+             {std::pair<std::size_t, std::size_t>{0U, 1U}, {1U, 0U}}) {
+            const auto term = scaled_index(graph, operation.inputs[index_ordinal], values, operations);
+            if (!term)
+                continue;
+            auto result = resolve_address_expression(graph, operation.inputs[base_ordinal], values, operations,
+                                                     remaining_depth - 1U, active_values,
+                                                     preserved_call_effect_inputs);
+            result.index_terms.push_back(*term);
+            return finish(std::move(result));
+        }
+        return as_opaque_root();
+    }
+    if (operation.low_pcode.opcode == PcodeOpcode::int_sub && operation.inputs.size() == 2U) {
+        const auto base = values.find(operation.inputs[0]);
+        const auto displacement_value = values.find(operation.inputs[1]);
+        if (base == values.end() || displacement_value == values.end())
+            return finish(AddressExpression{value_id, 0, {}, false});
+        const auto displacement_constant = signed_constant(*displacement_value->second);
+        if (!displacement_constant || !base->second->storage || !value.storage ||
+            base->second->storage->size != value.storage->size ||
+            *displacement_constant == std::numeric_limits<std::int64_t>::min())
+            return as_opaque_root();
+
+        // Subtracting a constant is still an exact byte-view adjustment. Keeping this affine case avoids losing
+        // normalized field offsets after an otherwise ordinary base + size - tail calculation.
+        auto result = resolve_address_expression(graph, operation.inputs[0], values, operations,
+                                                 remaining_depth - 1U, active_values,
+                                                 preserved_call_effect_inputs);
+        const auto byte_delta = -*displacement_constant;
+        const auto sum = checked_add(result.constant_offset, byte_delta);
+        if (!sum)
+            result.complete = false;
+        else {
+            result.constant_offset = *sum;
+            result.adjustments.push_back(
+                AddressAdjustment{operation.inputs[0], value_id, operation.id, byte_delta});
+        }
+        return finish(std::move(result));
+    }
+    if (operation.low_pcode.opcode == PcodeOpcode::ptradd && operation.inputs.size() == 3U) {
+        const auto index = values.find(operation.inputs[1]);
+        const auto stride = values.find(operation.inputs[2]);
+        const auto base = values.find(operation.inputs[0]);
+        if (index == values.end() || stride == values.end() || base == values.end() ||
+            !base->second->storage || !value.storage ||
+            base->second->storage->size != value.storage->size)
+            return as_opaque_root();
+        const auto stride_bytes = signed_constant(*stride->second);
+        if (!stride_bytes)
+            return as_opaque_root();
+        auto result = resolve_address_expression(graph, operation.inputs[0], values, operations,
+                                                 remaining_depth - 1U, active_values,
+                                                 preserved_call_effect_inputs);
+        if (const auto constant_index = signed_constant(*index->second)) {
+            const auto displacement = checked_multiply(*constant_index, *stride_bytes);
+            const auto sum = displacement ? checked_add(result.constant_offset, *displacement) : std::nullopt;
+            if (!sum)
+                result.complete = false;
+            else {
+                result.constant_offset = *sum;
+                result.adjustments.push_back(
+                    AddressAdjustment{operation.inputs[0], value_id, operation.id, *displacement});
+            }
+        } else {
+            result.index_terms.emplace_back(operation.inputs[1], *stride_bytes);
+        }
+        return finish(std::move(result));
+    }
+    if (operation.low_pcode.opcode == PcodeOpcode::ptrsub && operation.inputs.size() == 2U) {
+        const auto displacement_value = values.find(operation.inputs[1]);
+        const auto base = values.find(operation.inputs[0]);
+        if (displacement_value == values.end() || base == values.end() || !base->second->storage ||
+            !value.storage || base->second->storage->size != value.storage->size)
+            return as_opaque_root();
+        const auto displacement = signed_constant(*displacement_value->second);
+        if (!displacement)
+            return as_opaque_root();
+        auto result = resolve_address_expression(graph, operation.inputs[0], values, operations,
+                                                 remaining_depth - 1U, active_values,
+                                                 preserved_call_effect_inputs);
+        const auto sum = checked_add(result.constant_offset, *displacement);
+        if (!sum)
+            result.complete = false;
+        else {
+            result.constant_offset = *sum;
+            result.adjustments.push_back(
+                AddressAdjustment{operation.inputs[0], value_id, operation.id, *displacement});
+        }
+        return finish(std::move(result));
+    }
+    // Masked, PHI-selected, and otherwise unsupported pointer definitions remain opaque roots instead of causing
+    // every downstream memory access to disappear from the model.
+    return as_opaque_root();
+}
+
+/// Separates operand interpretation from the value interpretation produced by a P-code operation.
+/// This distinction prevents a comparison from inheriting its operand type as its result type.
+struct OperationTypeEvidenceKinds final {
+    /// Interpretation required by data operands, when the opcode has a supported typed use.
+    std::optional<SemanticTypeKind> input_kind;
+    /// Interpretation of the operation result, independently classified from its operands.
+    std::optional<SemanticTypeKind> output_kind;
+    /// Optional operand ordinal for operations whose other inputs are addresses or metadata.
+    std::optional<std::size_t> constrained_input_ordinal;
+};
+
+/// Classifies the value-level type evidence supported by one canonical P-code opcode.
+/// @param opcode P-code operation whose input and output value uses are being classified.
+/// @return Separate optional input/output evidence kinds and an optional constrained input ordinal.
+[[nodiscard]] OperationTypeEvidenceKinds operation_type_evidence_kinds(PcodeOpcode opcode) {
+    switch (opcode) {
+        case PcodeOpcode::float_equal:
+        case PcodeOpcode::float_not_equal:
+        case PcodeOpcode::float_less:
+        case PcodeOpcode::float_less_equal:
+        case PcodeOpcode::float_nan:
+            return {SemanticTypeKind::floating_point, SemanticTypeKind::boolean_value, std::nullopt};
+        case PcodeOpcode::float_add:
+        case PcodeOpcode::float_sub:
+        case PcodeOpcode::float_mult:
+        case PcodeOpcode::float_div:
+        case PcodeOpcode::float_neg:
+        case PcodeOpcode::float_abs:
+        case PcodeOpcode::float_sqrt:
+        case PcodeOpcode::float_float_to_float:
+        case PcodeOpcode::float_ceil:
+        case PcodeOpcode::float_floor:
+        case PcodeOpcode::float_round:
+            return {SemanticTypeKind::floating_point, SemanticTypeKind::floating_point, std::nullopt};
+        case PcodeOpcode::float_int_to_float:
+            return {SemanticTypeKind::integer, SemanticTypeKind::floating_point, std::nullopt};
+        case PcodeOpcode::float_trunc:
+            return {SemanticTypeKind::floating_point, SemanticTypeKind::integer, std::nullopt};
+        case PcodeOpcode::int_equal:
+        case PcodeOpcode::int_not_equal:
+        case PcodeOpcode::int_sless:
+        case PcodeOpcode::int_sless_equal:
+        case PcodeOpcode::int_less:
+        case PcodeOpcode::int_less_equal:
+            return {SemanticTypeKind::integer, SemanticTypeKind::boolean_value, std::nullopt};
+        case PcodeOpcode::int_carry:
+        case PcodeOpcode::int_scarry:
+        case PcodeOpcode::int_sborrow:
+            return {SemanticTypeKind::integer, SemanticTypeKind::boolean_value, std::nullopt};
+        case PcodeOpcode::int_add:
+        case PcodeOpcode::int_sub:
+        case PcodeOpcode::int_two_comp:
+        case PcodeOpcode::int_negate:
+        case PcodeOpcode::int_xor:
+        case PcodeOpcode::int_and:
+        case PcodeOpcode::int_or:
+        case PcodeOpcode::int_left:
+        case PcodeOpcode::int_right:
+        case PcodeOpcode::int_sright:
+        case PcodeOpcode::int_mult:
+        case PcodeOpcode::int_div:
+        case PcodeOpcode::int_sdiv:
+        case PcodeOpcode::int_rem:
+        case PcodeOpcode::int_srem:
+        case PcodeOpcode::int_zext:
+        case PcodeOpcode::int_sext:
+        case PcodeOpcode::popcount:
+        case PcodeOpcode::lzcount:
+            return {SemanticTypeKind::integer, SemanticTypeKind::integer, std::nullopt};
+        case PcodeOpcode::bool_negate:
+        case PcodeOpcode::bool_xor:
+        case PcodeOpcode::bool_and:
+        case PcodeOpcode::bool_or:
+            return {SemanticTypeKind::boolean_value, SemanticTypeKind::boolean_value, std::nullopt};
+        case PcodeOpcode::cbranch:
+            // Input zero is the branch destination; only input one is the Boolean condition value.
+            return {SemanticTypeKind::boolean_value, std::nullopt, 1U};
+        default:
+            return {};
+    }
+}
+
+/// Maps one canonical P-code operation to its semantic value-flow transformation label.
+/// @param opcode P-code operation responsible for the dependency edge.
+/// @param address_role True when the destination participates in a memory or control-flow address.
+/// @return Transformation category used by client analyzers without reclassifying raw P-code instructions.
+[[nodiscard]] SemanticTransformationKind semantic_transformation(PcodeOpcode opcode, bool address_role = false) {
+    if (address_role || opcode == PcodeOpcode::ptradd || opcode == PcodeOpcode::ptrsub)
+        return SemanticTransformationKind::address_calculation;
+    switch (opcode) {
+        case PcodeOpcode::copy:
+            return SemanticTransformationKind::exact_identity;
+        case PcodeOpcode::load:
+            return SemanticTransformationKind::memory_load;
+        case PcodeOpcode::store:
+            return SemanticTransformationKind::memory_store;
+        case PcodeOpcode::subpiece:
+            return SemanticTransformationKind::extraction;
+        case PcodeOpcode::piece:
+        case PcodeOpcode::insert:
+            return SemanticTransformationKind::composition;
+        case PcodeOpcode::int_zext:
+            return SemanticTransformationKind::zero_extension;
+        case PcodeOpcode::int_sext:
+            return SemanticTransformationKind::sign_extension;
+        case PcodeOpcode::int_and:
+        case PcodeOpcode::int_or:
+            return SemanticTransformationKind::mask;
+        case PcodeOpcode::multiequal:
+            return SemanticTransformationKind::phi_alternative;
+        case PcodeOpcode::call:
+        case PcodeOpcode::call_ind:
+            return SemanticTransformationKind::call_argument;
+        default:
+            return SemanticTransformationKind::computed;
+    }
+}
+
+/// Preserves the Global DFG range-flow semantics for a transparent transition.
+/// @param transition Canonical source-to-destination transition returned by a bounded value-flow query.
+/// @return Transformation category that distinguishes exact bit movement from computed influence.
+[[nodiscard]] SemanticTransformationKind semantic_transformation(
+    const GlobalDfgValueFlowTransition& transition) {
+    // A mask can preserve selected bit intervals exactly while changing the enclosing value; the transform label
+    // must survive on those range-exact edges so clients do not mistake a partial mapping for a full-value copy.
+    if (transition.operation == PcodeOpcode::int_and || transition.operation == PcodeOpcode::int_or)
+        return SemanticTransformationKind::mask;
+    switch (transition.semantics) {
+        case GlobalDfgValueFlowSemantics::exact_identity:
+            return SemanticTransformationKind::exact_identity;
+        case GlobalDfgValueFlowSemantics::extraction_or_composition:
+            if (transition.operation == PcodeOpcode::subpiece ||
+                (transition.source_ranges.size() == 1U && transition.destination_ranges.size() == 1U &&
+                 transition.source_ranges.front().begin_bit > transition.destination_ranges.front().begin_bit))
+                return SemanticTransformationKind::extraction;
+            return SemanticTransformationKind::composition;
+        case GlobalDfgValueFlowSemantics::inversion:
+            return SemanticTransformationKind::inversion;
+        case GlobalDfgValueFlowSemantics::sign_replication:
+            return SemanticTransformationKind::sign_extension;
+        case GlobalDfgValueFlowSemantics::constant_fill:
+            return SemanticTransformationKind::constant_fill;
+        case GlobalDfgValueFlowSemantics::computed_dependency:
+            return SemanticTransformationKind::computed;
+        case GlobalDfgValueFlowSemantics::unresolved_dependency:
+            return SemanticTransformationKind::unresolved;
+    }
+    return SemanticTransformationKind::unresolved;
+}
+
+/// Converts a value-bit interval into its physical memory-bit interval under the graph's byte order.
+/// @param range LSB-oriented interval emitted by Global DFG transparent value flow.
+/// @param container_bits Physical access width in bits.
+/// @param memory_big_endian True when the memory representation reverses byte order within the access.
+/// @return Checked half-open memory interval, or no value when the range exceeds the access container.
+[[nodiscard]] std::optional<SemanticBitRange> memory_layout_range(
+    GlobalDfgBitRange range, std::uint32_t container_bits, bool memory_big_endian) {
+    if (range.begin_bit >= range.end_bit || range.end_bit > container_bits)
+        return std::nullopt;
+    if (memory_big_endian)
+        return SemanticBitRange{container_bits - range.end_bit, container_bits - range.begin_bit};
+    return SemanticBitRange{range.begin_bit, range.end_bit};
+}
+
+/// Propagates pointer interpretations only across full-width value transfers and preserves each call context.
+/// @param model Mutable staging model whose direct data-pointer evidence and transfer relations are complete.
+/// @param maximum_transfer_depth Maximum exact value/call relation hops allowed from a pointer interpretation seed.
+/// @return No value; adds pointer evidence, contextual object-transfer relations, and normalized byte-relative views.
+/// @sideeffects Appends deterministic model facts without merging caller alternatives into one exact-value group.
+/// @invariants Computed dependencies never establish pointer identity; every object transfer has a full-width map;
+/// propagation beyond the configured depth is exposed as an incomplete frontier.
+void propagate_pointer_views(ProgramSemanticModel& model, std::uint32_t maximum_transfer_depth) {
+    telemetry::Span span{"class_recovery.type_constraints", telemetry::current_operation_id(),
+                         telemetry::SpanKind::internal, "class_recovery"};
+    span.attribute("class_recovery.maximum_pointer_transfer_depth",
+                   static_cast<std::int64_t>(maximum_transfer_depth));
+    const auto initial_type_evidence = model.type_evidence.size();
+    const auto initial_object_groups = model.object_groups.size();
+    using PointerState =
+        std::tuple<std::uint32_t, std::uint32_t, std::uint32_t, SemanticEvidenceStrength>;
+    const auto no_context = std::numeric_limits<std::uint32_t>::max();
+    std::map<std::uint32_t, std::vector<std::uint32_t>> transfer_adjacency;
+    for (std::uint32_t relation_index = 0; relation_index < model.relations.size(); ++relation_index) {
+        const auto& relation = model.relations[relation_index];
+        const bool address_transform = relation.kind == SemanticRelationKind::address_expression &&
+                                       relation.byte_displacement &&
+                                       relation.transformation == SemanticTransformationKind::address_calculation;
+        if (!address_transform && relation.kind != SemanticRelationKind::exact_bits &&
+            relation.kind != SemanticRelationKind::call_argument &&
+            relation.kind != SemanticRelationKind::call_return)
+            continue;
+        const bool full_width_transfer = relation.source_bits && relation.destination_bits &&
+            relation.source_bits->begin_bit == 0U && relation.destination_bits->begin_bit == 0U &&
+            relation.source_bits->end_bit == relation.destination_bits->end_bit;
+        if ((!address_transform && !full_width_transfer) ||
+            relation.strength == SemanticEvidenceStrength::unknown)
+            continue;
+        transfer_adjacency[relation.source_occurrence].push_back(relation_index);
+        transfer_adjacency[relation.destination_occurrence].push_back(relation_index);
+    }
+
+    std::set<PointerState> known_pointer_states;
+    std::deque<PointerState> pending;
+    std::map<PointerState, std::uint64_t> propagation_depths;
+    for (const auto& evidence : model.type_evidence) {
+        if (evidence.kind != SemanticTypeKind::data_pointer || evidence.bit_width == 0U)
+            continue;
+        if (evidence.strength == SemanticEvidenceStrength::unknown)
+            continue;
+        const PointerState state{evidence.subject_occurrence, evidence.bit_width, evidence.context_id,
+                                 evidence.strength};
+        if (known_pointer_states.insert(state).second) {
+            propagation_depths.emplace(state, 0U);
+            pending.push_back(state);
+        }
+    }
+
+    std::vector<SemanticTypeEvidence> derived_evidence;
+    std::set<std::uint32_t> depth_limited_occurrences;
+    while (!pending.empty()) {
+        const auto [source, width, source_context, source_strength] = pending.front();
+        pending.pop_front();
+        const auto adjacency = transfer_adjacency.find(source);
+        if (adjacency == transfer_adjacency.end())
+            continue;
+        for (const auto relation_index : adjacency->second) {
+            const auto& relation = model.relations[relation_index];
+            const bool address_transform = relation.kind == SemanticRelationKind::address_expression &&
+                                           relation.byte_displacement &&
+                                           relation.transformation == SemanticTransformationKind::address_calculation;
+            const auto range_width = relation.source_bits
+                ? relation.source_bits->end_bit - relation.source_bits->begin_bit : 0U;
+            if (!address_transform && range_width != width)
+                continue;
+            const auto destination = relation.source_occurrence == source ? relation.destination_occurrence
+                                                                           : relation.source_occurrence;
+            const auto context = relation.context_id == no_context ? source_context : relation.context_id;
+            const auto strength = static_cast<SemanticEvidenceStrength>(std::max(
+                std::to_underlying(source_strength), std::to_underlying(relation.strength)));
+            const PointerState state{destination, width, context, strength};
+            if (known_pointer_states.contains(state))
+                continue;
+            const auto source_depth = propagation_depths.find(
+                PointerState{source, width, source_context, source_strength});
+            const auto next_depth = source_depth == propagation_depths.end() ? 1U : source_depth->second + 1U;
+            if (next_depth > maximum_transfer_depth) {
+                if (depth_limited_occurrences.insert(destination).second) {
+                    model.complete = false;
+                    model.frontiers.push_back(SemanticFrontier{
+                        "pointer_transfer_depth", destination, std::nullopt,
+                        "Pointer interpretation propagation reached the configured transfer-depth limit."});
+                }
+                continue;
+            }
+            known_pointer_states.insert(state);
+            propagation_depths.emplace(state, next_depth);
+            model.statistics.pointer_propagation_depth =
+                std::max(model.statistics.pointer_propagation_depth, next_depth);
+            pending.push_back(state);
+            const auto provenance = relation.boundary_occurrence.value_or(
+                relation.support_occurrences.empty() ? destination : relation.support_occurrences.front());
+            derived_evidence.push_back(SemanticTypeEvidence{
+                destination, SemanticTypeKind::data_pointer, width, provenance, strength, context});
+        }
+    }
+    model.type_evidence.insert(model.type_evidence.end(), derived_evidence.begin(), derived_evidence.end());
+
+    std::map<std::uint32_t, std::uint32_t> group_by_root;
+    for (const auto& group : model.object_groups)
+        for (const auto root : group.root_occurrences)
+            group_by_root.try_emplace(root, group.id);
+    for (const auto& state : known_pointer_states) {
+        const auto occurrence = std::get<0>(state);
+        if (occurrence >= model.occurrences.size() || group_by_root.contains(occurrence))
+            continue;
+        const auto id = static_cast<std::uint32_t>(model.object_groups.size());
+        model.object_groups.push_back(SemanticObjectGroup{id, {occurrence}});
+        group_by_root.emplace(occurrence, id);
+    }
+
+    const auto link_groups = [&](std::uint32_t left_occurrence, std::uint32_t right_occurrence) {
+        const auto left = group_by_root.find(left_occurrence);
+        const auto right = group_by_root.find(right_occurrence);
+        if (left == group_by_root.end() || right == group_by_root.end() || left->second == right->second)
+            return;
+        const auto add_link = [&](std::uint32_t owner, std::uint32_t related) {
+            auto& links = model.object_groups[owner].related_object_groups;
+            if (std::ranges::find(links, related) == links.end())
+                links.push_back(related);
+        };
+        add_link(left->second, right->second);
+        add_link(right->second, left->second);
+    };
+
+    std::set<std::pair<std::uint32_t, std::uint32_t>> pointer_occurrence_widths;
+    for (const auto& state : known_pointer_states)
+        pointer_occurrence_widths.emplace(std::get<0>(state), std::get<1>(state));
+    std::vector<SemanticRelationFact> object_transfers;
+    std::set<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t>> emitted_object_edges;
+    const auto existing_same_object_relations = static_cast<std::int64_t>(std::ranges::count_if(
+        model.relations, [](const SemanticRelationFact& relation) {
+            return relation.kind == SemanticRelationKind::same_object;
+        }));
+    span.attribute("class_recovery.existing_same_object_relations", existing_same_object_relations);
+    // Seed all prior passes first so exact-value evidence cannot re-emit an already materialized contextual edge.
+    for (const auto& relation : model.relations) {
+        if (relation.kind == SemanticRelationKind::same_object)
+            emitted_object_edges.emplace(
+                relation.source_occurrence, relation.destination_occurrence,
+                relation.boundary_occurrence.value_or(no_context), relation.context_id);
+    }
+    span.attribute("class_recovery.existing_same_object_edge_keys",
+                   static_cast<std::int64_t>(emitted_object_edges.size()));
+    for (const auto& relation : model.relations) {
+        if (relation.kind == SemanticRelationKind::same_object)
+            continue;
+        if (relation.kind != SemanticRelationKind::exact_bits &&
+            relation.kind != SemanticRelationKind::call_argument &&
+            relation.kind != SemanticRelationKind::call_return)
+            continue;
+        if (!relation.source_bits || !relation.destination_bits || relation.source_bits->begin_bit != 0U ||
+            relation.destination_bits->begin_bit != 0U ||
+            relation.source_bits->end_bit != relation.destination_bits->end_bit ||
+            relation.strength == SemanticEvidenceStrength::unknown)
+            continue;
+        const auto source_is_pointer = pointer_occurrence_widths.contains(
+            {relation.source_occurrence, relation.source_bits->end_bit});
+        const auto destination_is_pointer = pointer_occurrence_widths.contains(
+            {relation.destination_occurrence, relation.destination_bits->end_bit});
+        if (!source_is_pointer || !destination_is_pointer)
+            continue;
+        const auto boundary = relation.boundary_occurrence.value_or(no_context);
+        if (!emitted_object_edges.emplace(relation.source_occurrence, relation.destination_occurrence,
+                                          boundary, relation.context_id).second)
+            continue;
+        link_groups(relation.source_occurrence, relation.destination_occurrence);
+        object_transfers.push_back(SemanticRelationFact{
+            SemanticRelationKind::same_object, relation.source_occurrence, relation.destination_occurrence,
+            relation.source_bits, relation.destination_bits, relation.boundary_occurrence, relation.context_id,
+            relation.support_occurrences, relation.strength, relation.guard, relation.transformation});
+    }
+    model.relations.insert(model.relations.end(), object_transfers.begin(), object_transfers.end());
+    // Address calculations preserve a pointer interpretation but describe distinct adjusted views. Link their
+    // object groups for navigation while keeping them out of the same-object relation and exact-bit union rules.
+    std::set<std::uint32_t> pointer_occurrences;
+    for (const auto& state : known_pointer_states)
+        pointer_occurrences.insert(std::get<0>(state));
+    // A checked pointer adjustment gives clients a useful byte-relative view relation in addition to its raw
+    // arithmetic provenance. Orient negative adjustments from the lower-address endpoint to the higher view so
+    // `p - 0x10` is represented as `SubobjectAt(+0x10)`; this never identifies a complete-object base or allocation.
+    std::set<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::int64_t>>
+        emitted_subobject_views;
+    std::vector<SemanticRelationFact> subobject_views;
+    for (const auto& relation : model.relations) {
+        if (relation.kind == SemanticRelationKind::subobject && relation.byte_displacement &&
+            *relation.byte_displacement > 0) {
+            emitted_subobject_views.emplace(
+                relation.source_occurrence, relation.destination_occurrence, relation.context_id,
+                relation.boundary_occurrence.value_or(no_context), *relation.byte_displacement);
+            continue;
+        }
+        if (relation.kind != SemanticRelationKind::address_expression || !relation.byte_displacement ||
+            relation.transformation != SemanticTransformationKind::address_calculation ||
+            relation.strength == SemanticEvidenceStrength::unknown ||
+            !pointer_occurrences.contains(relation.source_occurrence) ||
+            !pointer_occurrences.contains(relation.destination_occurrence))
+            continue;
+        auto base_occurrence = relation.source_occurrence;
+        auto view_occurrence = relation.destination_occurrence;
+        auto displacement = *relation.byte_displacement;
+        if (displacement == 0)
+            continue;
+        if (displacement < 0) {
+            if (displacement == std::numeric_limits<std::int64_t>::min())
+                continue;
+            std::swap(base_occurrence, view_occurrence);
+            displacement = -displacement;
+        }
+        if (!emitted_subobject_views.emplace(
+                base_occurrence, view_occurrence, relation.context_id,
+                relation.boundary_occurrence.value_or(no_context), displacement).second)
+            continue;
+        auto view_relation = relation;
+        view_relation.kind = SemanticRelationKind::subobject;
+        view_relation.source_occurrence = base_occurrence;
+        view_relation.destination_occurrence = view_occurrence;
+        view_relation.byte_displacement = displacement;
+        subobject_views.push_back(std::move(view_relation));
+    }
+    model.relations.insert(model.relations.end(), subobject_views.begin(), subobject_views.end());
+    for (const auto& relation : model.relations) {
+        if (relation.kind != SemanticRelationKind::address_expression || !relation.byte_displacement ||
+            relation.transformation != SemanticTransformationKind::address_calculation ||
+            !pointer_occurrences.contains(relation.source_occurrence) ||
+            !pointer_occurrences.contains(relation.destination_occurrence))
+            continue;
+        link_groups(relation.source_occurrence, relation.destination_occurrence);
+    }
+    for (auto& group : model.object_groups)
+        std::ranges::sort(group.related_object_groups);
+    span.attribute("class_recovery.pointer_states", static_cast<std::int64_t>(known_pointer_states.size()));
+    span.attribute("class_recovery.pointer_evidence_added",
+                   static_cast<std::int64_t>(model.type_evidence.size() - initial_type_evidence));
+    span.attribute("class_recovery.object_views_added",
+                   static_cast<std::int64_t>(model.object_groups.size() - initial_object_groups));
+    span.attribute("class_recovery.same_object_relations_added",
+                   static_cast<std::int64_t>(object_transfers.size()));
+    span.attribute("class_recovery.subobject_view_relations_added",
+                   static_cast<std::int64_t>(subobject_views.size()));
+    span.attribute("class_recovery.pointer_transfer_depth_frontiers",
+                   static_cast<std::int64_t>(depth_limited_occurrences.size()));
+    span.result(depth_limited_occurrences.empty() ? "ok" : "partial");
+}
+
+/// Creates a whole-program analyzer whose only source truth is the immutable Global DFG contract.
+class ProgramSemanticAnalyzer final : public IClassRecoveryService {
+public:
+    /// Builds a complete or explicitly partial semantic model under one pinned function/target inventory.
+    /// @param global_dfg Authoritative DFG service supplying all local graphs and transparent flow.
+    /// @param program_identity Stable image or corpus identity included in the generated model ID.
+    /// @param policy Caller-configured function, occurrence, flow, and cancellation limits.
+    /// @return Immutable value-only model with stable references and explicit analysis frontiers.
+    /// @errors Returns invalid_argument, resource_unavailable, or cancelled without publishing a partial model.
+    [[nodiscard]] Result<std::shared_ptr<const ProgramSemanticModel>> build(
+        IGlobalDataFlowService& global_dfg, std::string_view program_identity,
+        const ClassRecoveryBuildPolicy& policy = {}) override {
+        telemetry::Span span{"class_recovery.build", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "class_recovery"};
+        span.attribute("class_recovery.program_identity_present", !program_identity.empty());
+        span.attribute("class_recovery.maximum_functions", static_cast<std::int64_t>(policy.maximum_functions));
+        if (program_identity.empty() || policy.maximum_functions == 0U || policy.maximum_occurrences == 0U ||
+            policy.maximum_field_observations == 0U || policy.maximum_value_flow_queries == 0U ||
+            policy.maximum_work_items == 0U || policy.maximum_pointer_depth == 0U ||
+            policy.maximum_pointer_transfer_depth == 0U ||
+            policy.maximum_address_expression_depth == 0U ||
+            policy.query.maximum_visited_states == 0U || policy.query.maximum_call_depth == 0U) {
+            const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                           "Class recovery requires a program identity and positive work limits");
+            span.fail(error, "validate_request");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "validate_request", error);
+            return std::unexpected(error);
+        }
+        if (policy.is_cancelled && policy.is_cancelled()) {
+            const auto error = Error::make(DiagnosticCode::cancelled,
+                                           "Class recovery was cancelled before graph discovery");
+            span.fail(error, "cancelled_before_discovery");
+            return std::unexpected(error);
+        }
+
+        /// Keeps one revision-pinned metadata prefix without retaining the inventory's graph-body handles.
+        struct InventoryMetadataSnapshot final {
+            /// Bounded source descriptors acquired from the paged Global DFG contract.
+            std::vector<GlobalDfgFunctionInventoryEntry> functions;
+            /// Full installed-function count reported by every page in this revision.
+            std::uint64_t total_function_count{};
+            /// Target/call revision pinned by the first page.
+            std::uint64_t target_snapshot_version{};
+            /// Static-image revision pinned by the first page.
+            std::uint64_t machine_data_snapshot_version{};
+        };
+        const auto read_inventory_metadata = [&](std::uint64_t maximum_entries)
+            -> Result<InventoryMetadataSnapshot> {
+            InventoryMetadataSnapshot snapshot;
+            GlobalDfgFunctionInventoryPageRequest request;
+            const auto requested_limit = std::max<std::uint64_t>(maximum_entries, 1U);
+            request.limit = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                requested_limit, global_dfg_max_function_inventory_page_size));
+            auto page_result = global_dfg.get_function_inventory_page(request);
+            if (!page_result)
+                return std::unexpected(page_result.error());
+            auto page = std::move(*page_result);
+            snapshot.total_function_count = page.total_function_count;
+            snapshot.target_snapshot_version = page.target_snapshot_version;
+            snapshot.machine_data_snapshot_version = page.machine_data_snapshot_version;
+            snapshot.functions.reserve(static_cast<std::size_t>(std::min<std::uint64_t>(
+                maximum_entries, snapshot.total_function_count)));
+            while (true) {
+                for (auto& function : page.functions) {
+                    if (snapshot.functions.size() >= maximum_entries)
+                        break;
+                    snapshot.functions.push_back(std::move(function));
+                }
+                if (snapshot.functions.size() >= maximum_entries || !page.next_cursor)
+                    break;
+                request.cursor = *page.next_cursor;
+                const auto remaining = maximum_entries - snapshot.functions.size();
+                request.limit = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                    std::max<std::uint64_t>(remaining, 1U), global_dfg_max_function_inventory_page_size));
+                page_result = global_dfg.get_function_inventory_page(request);
+                if (!page_result)
+                    return std::unexpected(page_result.error());
+                page = std::move(*page_result);
+                if (page.total_function_count != snapshot.total_function_count ||
+                    page.target_snapshot_version != snapshot.target_snapshot_version ||
+                    page.machine_data_snapshot_version != snapshot.machine_data_snapshot_version)
+                    return std::unexpected(Error::make(
+                        DiagnosticCode::conflict,
+                        "Global DFG inventory pages do not belong to one coherent source revision"));
+            }
+            return snapshot;
+        };
+        auto inventory_result = read_inventory_metadata(policy.maximum_functions);
+        if (!inventory_result) {
+            const auto error = inventory_result.error();
+            span.fail(error, "function_inventory_page");
+            return std::unexpected(error);
+        }
+        auto inventory = std::move(*inventory_result);
+        if (inventory.total_function_count > policy.maximum_functions && !policy.allow_partial_results) {
+            const auto error = Error::make(DiagnosticCode::resource_unavailable,
+                                           "Function inventory exceeds the configured class-recovery limit");
+            span.fail(error, "function_budget");
+            return std::unexpected(error);
+        }
+
+        std::vector<FunctionWork> work;
+        work.reserve(inventory.functions.size());
+        for (const auto& function : inventory.functions) {
+            if (work.size() >= policy.maximum_functions)
+                break;
+            if (policy.is_cancelled && policy.is_cancelled()) {
+                const auto error = Error::make(DiagnosticCode::cancelled,
+                                               "Class recovery was cancelled while scanning the function inventory");
+                span.fail(error, "cancelled_during_inventory");
+                return std::unexpected(error);
+            }
+            const auto graph_result = global_dfg.get_local_graph(function.function, function.graph_version);
+            if (!graph_result) {
+                const auto error = graph_result.error();
+                span.fail(error, "function_graph_lease");
+                return std::unexpected(error);
+            }
+            const auto& graph = *graph_result;
+            FunctionWork item;
+            item.graph = graph;
+            item.function_anchor = make_function_anchor(graph->function);
+            item.content_id = make_function_content_id(*graph);
+            work.push_back(std::move(item));
+        }
+        std::ranges::sort(work, [](const FunctionWork& left, const FunctionWork& right) {
+            return std::tie(left.function_anchor, left.content_id) <
+                   std::tie(right.function_anchor, right.content_id);
+        });
+        std::map<std::string, FunctionWork*, std::less<>> work_by_anchor;
+        for (auto& item : work)
+            work_by_anchor.emplace(item.function_anchor, &item);
+        const auto find_work = [&](const FunctionKey& function, std::uint64_t graph_version) -> FunctionWork* {
+            const auto found = work_by_anchor.find(make_function_anchor(function));
+            if (found == work_by_anchor.end() || found->second->graph->graph_version != graph_version)
+                return nullptr;
+            return found->second;
+        };
+        const auto find_occurrence = [&](const GlobalDfgNodeRef& node) -> std::optional<std::uint32_t> {
+            const auto* item = find_work(node.function, node.graph_version);
+            if (!item)
+                return std::nullopt;
+            const auto& index = node.is_operation ? item->operation_occurrences : item->value_occurrences;
+            const auto found = index.find(node.id);
+            return found == index.end() ? std::nullopt : std::optional<std::uint32_t>{found->second};
+        };
+
+        auto model = std::make_shared<ProgramSemanticModel>();
+        model->program_identity = std::string{program_identity};
+        model->target_snapshot_version = inventory.target_snapshot_version;
+        model->machine_data_snapshot_version = inventory.machine_data_snapshot_version;
+        // Start with a closed-world result; every omitted body, unresolved source, or bounded query clears this flag.
+        model->complete = true;
+        model->statistics.functions_scanned = work.size();
+        if (inventory.total_function_count > work.size()) {
+            model->complete = false;
+            model->frontiers.push_back(SemanticFrontier{
+                "function_budget", std::nullopt, std::nullopt,
+                "The configured function budget omitted one or more installed graph bodies."});
+        }
+
+        std::uint64_t estimated_occurrences{};
+        for (const auto& item : work)
+            estimated_occurrences += item.graph->operations.size() + item.graph->values.size();
+        if (estimated_occurrences > policy.maximum_occurrences && !policy.allow_partial_results) {
+            const auto error = Error::make(DiagnosticCode::resource_unavailable,
+                                           "Graph occurrence inventory exceeds the configured model limit");
+            span.fail(error, "occurrence_budget");
+            return std::unexpected(error);
+        }
+
+        std::uint64_t consumed_work{};
+        for (std::size_t function_index = 0; function_index < work.size(); ++function_index) {
+            if (policy.is_cancelled && policy.is_cancelled()) {
+                const auto error = Error::make(DiagnosticCode::cancelled,
+                                               "Class recovery was cancelled while indexing graph nodes");
+                span.fail(error, "cancelled_during_node_scan");
+                return std::unexpected(error);
+            }
+            auto& item = work[function_index];
+            item.function_index = static_cast<std::uint32_t>(function_index);
+            const auto& graph = *item.graph;
+            if (model->occurrences.size() + graph.operations.size() + graph.values.size() >
+                policy.maximum_occurrences) {
+                model->complete = false;
+                model->frontiers.push_back(SemanticFrontier{
+                    "occurrence_budget", std::nullopt, std::nullopt,
+                    "The model stopped before indexing the next complete function graph."});
+                break;
+            }
+            model->functions.push_back(SemanticFunctionManifest{
+                graph.function, item.function_anchor, item.content_id,
+                graph.operations.size(), graph.values.size()});
+            for (const auto& operation : graph.operations) {
+                const auto occurrence = static_cast<std::uint32_t>(model->occurrences.size());
+                item.operation_occurrences.emplace(operation.id, occurrence);
+                model->occurrences.push_back(SemanticOccurrence{
+                    item.function_index, SemanticNodeKind::operation, operation.id});
+                model->node_index.push_back(SemanticNodeIndexEntry{
+                    item.function_index, SemanticNodeKind::operation, operation.id, occurrence});
+                ++model->statistics.operations_scanned;
+                ++consumed_work;
+            }
+            for (const auto& value : graph.values) {
+                const auto occurrence = static_cast<std::uint32_t>(model->occurrences.size());
+                item.value_occurrences.emplace(value.id, occurrence);
+                model->occurrences.push_back(SemanticOccurrence{
+                    item.function_index, SemanticNodeKind::value, value.id});
+                model->node_index.push_back(SemanticNodeIndexEntry{
+                    item.function_index, SemanticNodeKind::value, value.id, occurrence});
+                ++model->statistics.values_scanned;
+                ++consumed_work;
+            }
+        }
+        std::ranges::sort(model->node_index, [](const SemanticNodeIndexEntry& left,
+                                                const SemanticNodeIndexEntry& right) {
+            return std::tie(left.function_index, left.kind, left.local_id) <
+                   std::tie(right.function_index, right.kind, right.local_id);
+        });
+
+        // Local graph uncertainty is a model frontier even when every observed LOAD/STORE can be normalized.
+        // Keeping it beside the source branch makes later field/type projections unable to mistake an incomplete
+        // path set for exhaustive execution evidence.
+        for (const auto& item : work) {
+            const auto& graph = *item.graph;
+            bool has_explicit_cfg_frontier = false;
+            bool has_unlocated_cfg_frontier = false;
+            std::set<std::uint32_t> cfg_frontier_occurrences;
+            for (const auto& edge : graph.cfg_edges) {
+                const bool unknown_route = edge.predicate == GlobalDfgEdgePredicate::unknown ||
+                                           edge.guard_expression.starts_with("unknown") ||
+                                           (!edge.destination && !edge.external_target);
+                if (!unknown_route)
+                    continue;
+                has_explicit_cfg_frontier = true;
+                model->complete = false;
+                std::optional<std::uint32_t> branch_occurrence;
+                if (edge.source != 0U && edge.source <= graph.blocks.size()) {
+                    const auto& source_block = graph.blocks[static_cast<std::size_t>(edge.source - 1U)];
+                    if (!source_block.operations.empty()) {
+                        const auto branch = item.operation_occurrences.find(source_block.operations.back());
+                        if (branch != item.operation_occurrences.end())
+                            branch_occurrence = branch->second;
+                    }
+                }
+                // Several unresolved successor alternatives from one dispatch share the same source explanation.
+                // Keep one compact frontier per branch instead of duplicating an indistinguishable fact per edge.
+                if (branch_occurrence) {
+                    if (!cfg_frontier_occurrences.insert(*branch_occurrence).second)
+                        continue;
+                } else {
+                    if (has_unlocated_cfg_frontier)
+                        continue;
+                    has_unlocated_cfg_frontier = true;
+                }
+                model->frontiers.push_back(SemanticFrontier{
+                    "cfg_edge_unknown", branch_occurrence, std::nullopt,
+                    "One or more CFG successor edges or path predicates from this operation remain unresolved; "
+                    "observations below them are not exhaustive."});
+            }
+            if (graph.cfg_incomplete && !has_explicit_cfg_frontier) {
+                model->complete = false;
+                model->frontiers.push_back(SemanticFrontier{
+                    "cfg_incomplete", std::nullopt, std::nullopt,
+                    "The local graph is marked CFG-incomplete but has no single edge that identifies the missing "
+                    "control-flow route."});
+            }
+        }
+
+        if (estimated_occurrences > model->occurrences.size()) {
+            model->complete = false;
+            if (model->frontiers.empty() || model->frontiers.back().reason != "occurrence_budget")
+                model->frontiers.push_back(SemanticFrontier{
+                    "occurrence_budget", std::nullopt, std::nullopt,
+                    "The configured occurrence budget omitted graph nodes from the published partial model."});
+        }
+        if (consumed_work > policy.maximum_work_items) {
+            if (!policy.allow_partial_results) {
+                const auto error = Error::make(DiagnosticCode::resource_unavailable,
+                                               "Initial graph scan exceeds the configured work-item limit");
+                span.fail(error, "work_item_budget");
+                return std::unexpected(error);
+            }
+            model->complete = false;
+            model->frontiers.push_back(SemanticFrontier{
+                "work_item_budget", std::nullopt, std::nullopt,
+                "Initial graph indexing exceeded the configured work-item budget."});
+        }
+
+        using ValueKey = std::pair<std::uint32_t, GlobalDfgId>;
+        std::map<ValueKey, std::uint32_t> value_occurrence_by_key;
+        std::vector<std::uint32_t> all_value_occurrences;
+        for (const auto& item : work) {
+            for (const auto& [value_id, occurrence] : item.value_occurrences) {
+                value_occurrence_by_key.emplace(ValueKey{item.function_index, value_id}, occurrence);
+                all_value_occurrences.push_back(occurrence);
+            }
+        }
+        std::vector<std::size_t> exact_parent(model->occurrences.size());
+        std::vector<std::size_t> domain_parent(model->occurrences.size());
+        std::iota(exact_parent.begin(), exact_parent.end(), 0U);
+        std::iota(domain_parent.begin(), domain_parent.end(), 0U);
+        const auto find_root = [](auto&& self, std::vector<std::size_t>& parents,
+                                  std::size_t member) -> std::size_t {
+            if (parents[member] != member)
+                parents[member] = self(self, parents, parents[member]);
+            return parents[member];
+        };
+        const auto unite = [&](std::vector<std::size_t>& parents, std::uint32_t left,
+                               std::uint32_t right) {
+            const auto left_root = find_root(find_root, parents, left);
+            const auto right_root = find_root(find_root, parents, right);
+            if (left_root != right_root)
+                parents[std::max(left_root, right_root)] = std::min(left_root, right_root);
+        };
+        std::map<std::size_t, std::set<std::string>> domain_rules;
+        std::map<std::uint32_t, std::set<GlobalDfgId>> address_values_by_function;
+        using CallInputCacheKey = std::tuple<std::string, std::string, std::uint64_t, std::uint32_t>;
+        std::map<CallInputCacheKey, GlobalDfgResolutionResult> pointer_call_input_cache;
+        std::map<std::uint32_t, std::vector<GlobalDfgId>> interprocedural_address_roots;
+        std::uint64_t pointer_call_input_query_count{};
+        std::uint64_t pointer_call_address_root_count{};
+        std::uint64_t interprocedural_field_projection_count{};
+        std::uint64_t preserved_call_effect_rebase_count{};
+
+        // Discover callee register formals used as memory addresses before quantity grouping. This avoids
+        // interpreting a thunk's `this + constant` as an integer quantity merely because the dereference happens
+        // in a separate function body.
+        std::map<std::uint32_t, std::vector<StorageLocation>> pointer_register_formals;
+        for (const auto& callee : work) {
+            if (!callee.graph->calling_convention_profile)
+                continue;
+            std::unordered_map<GlobalDfgId, const GlobalDfgValue*> callee_values;
+            std::unordered_map<GlobalDfgId, const GlobalDfgOperation*> callee_operations;
+            callee_values.reserve(callee.graph->values.size());
+            callee_operations.reserve(callee.graph->operations.size());
+            for (const auto& value : callee.graph->values)
+                callee_values.emplace(value.id, &value);
+            for (const auto& operation : callee.graph->operations)
+                callee_operations.emplace(operation.id, &operation);
+            auto& formals = pointer_register_formals[callee.function_index];
+            for (const auto& access : callee.graph->memory_accesses) {
+                if (!access.address_value)
+                    continue;
+                std::set<GlobalDfgId> active_values;
+                const auto address = resolve_address_expression(
+                    *callee.graph, *access.address_value, callee_values, callee_operations,
+                    policy.maximum_address_expression_depth, active_values);
+                if (!address.complete)
+                    continue;
+                const auto root = callee_values.find(address.root_value);
+                if (root == callee_values.end() || root->second->kind != GlobalDfgValueKind::local_entry ||
+                    !root->second->storage)
+                    continue;
+                const auto is_argument_register = std::ranges::any_of(
+                    callee.graph->calling_convention_profile->argument_register_slots,
+                    [&](const recode::core::AbiRegisterSlot& slot) {
+                        const auto& argument = slot.storage;
+                        const auto& formal = *root->second->storage;
+                        if (argument.space != formal.space || argument.size == 0U || formal.size == 0U ||
+                            argument.offset > std::numeric_limits<std::uint64_t>::max() - argument.size ||
+                            formal.offset > std::numeric_limits<std::uint64_t>::max() - formal.size)
+                            return false;
+                        return argument.offset < formal.offset + formal.size &&
+                               formal.offset < argument.offset + argument.size;
+                    });
+                if (is_argument_register &&
+                    std::ranges::find(formals, *root->second->storage) == formals.end())
+                    formals.push_back(*root->second->storage);
+            }
+            std::ranges::sort(formals, [](const StorageLocation& left, const StorageLocation& right) {
+                return std::tuple{left.space.name(), left.offset, left.size} <
+                       std::tuple{right.space.name(), right.offset, right.size};
+            });
+        }
+
+        // Resolve only direct callsites here; dynamic target feedback is added in the later target-overlay pass.
+        // The resulting small cache is reused by the full call-binding pass to avoid duplicate resolver work.
+        for (const auto& caller : work) {
+            for (const auto& call : caller.graph->call_boundaries) {
+                if (!call.direct_target)
+                    continue;
+                const auto callee = std::ranges::find_if(work, [&](const FunctionWork& candidate) {
+                    return candidate.graph->function.entry.space == caller.graph->function.entry.space &&
+                           candidate.graph->function.entry.offset == *call.direct_target;
+                });
+                if (callee == work.end())
+                    continue;
+                const auto formals = pointer_register_formals.find(callee->function_index);
+                if (formals == pointer_register_formals.end())
+                    continue;
+                auto query_policy = policy.query;
+                query_policy.expected_graph_version = caller.graph->graph_version;
+                query_policy.expected_target_snapshot_version = inventory.target_snapshot_version;
+                for (const auto& formal_storage : formals->second) {
+                    const CallInputCacheKey key{caller.function_anchor + ":" + call.id,
+                                                formal_storage.space.name(), formal_storage.offset,
+                                                formal_storage.size};
+                    auto resolved = global_dfg.resolve_call_input(
+                        call.id, GlobalDfgLocation{formal_storage, false, {}}, query_policy);
+                    ++pointer_call_input_query_count;
+                    ++model->statistics.call_input_queries;
+                    if (!resolved) {
+                        model->complete = false;
+                        model->frontiers.push_back(SemanticFrontier{
+                            "pointer_call_input_prepass_failed", std::nullopt, std::nullopt,
+                            "A pointer-formal call binding could not classify its caller value before semantic "
+                            "quantity grouping."});
+                        continue;
+                    }
+                    auto [cached, inserted] = pointer_call_input_cache.emplace(key, *resolved);
+                    static_cast<void>(inserted);
+                    for (const auto& alternative : cached->second.alternatives) {
+                        if (!alternative.value.function)
+                            continue;
+                        FunctionWork* source_work{};
+                        if (alternative.value.graph_version) {
+                            source_work = find_work(*alternative.value.function,
+                                                    *alternative.value.graph_version);
+                        } else if (alternative.value.kind == GlobalDfgValueKind::local_entry) {
+                            const auto source = work_by_anchor.find(make_function_anchor(*alternative.value.function));
+                            if (source != work_by_anchor.end())
+                                source_work = source->second;
+                        }
+                        if (!source_work)
+                            continue;
+                        auto source_id = alternative.value.value_id;
+                        if (!source_id && alternative.value.kind == GlobalDfgValueKind::local_entry &&
+                            alternative.value.storage) {
+                            const auto source_entry = std::ranges::find_if(
+                                source_work->graph->values, [&](const GlobalDfgValue& value) {
+                                    return value.kind == GlobalDfgValueKind::local_entry && value.storage &&
+                                           *value.storage == *alternative.value.storage;
+                                });
+                            if (source_entry != source_work->graph->values.end())
+                                source_id = source_entry->id;
+                        }
+                        if (!source_id)
+                            continue;
+                        interprocedural_address_roots[source_work->function_index].push_back(*source_id);
+                        ++pointer_call_address_root_count;
+                    }
+                }
+            }
+        }
+
+        for (auto& item : work) {
+            const auto& graph = *item.graph;
+            std::unordered_map<GlobalDfgId, const GlobalDfgValue*> values;
+            std::unordered_map<GlobalDfgId, const GlobalDfgOperation*> operations;
+            values.reserve(graph.values.size());
+            operations.reserve(graph.operations.size());
+            for (const auto& value : graph.values)
+                values.emplace(value.id, &value);
+            for (const auto& operation : graph.operations)
+                operations.emplace(operation.id, &operation);
+
+            std::set<GlobalDfgId> address_values;
+            std::vector<GlobalDfgId> address_pending;
+            for (const auto& access : graph.memory_accesses) {
+                if (access.address_value)
+                    address_pending.push_back(*access.address_value);
+            }
+            for (const auto& call : graph.call_boundaries) {
+                if (call.target_value)
+                    address_pending.push_back(*call.target_value);
+            }
+            if (const auto call_roots = interprocedural_address_roots.find(item.function_index);
+                call_roots != interprocedural_address_roots.end())
+                address_pending.insert(address_pending.end(), call_roots->second.begin(), call_roots->second.end());
+            while (!address_pending.empty()) {
+                const auto current = address_pending.back();
+                address_pending.pop_back();
+                if (!address_values.insert(current).second)
+                    continue;
+                const auto value = values.find(current);
+                if (value == values.end() || !value->second->defining_operation)
+                    continue;
+                const auto definition = operations.find(*value->second->defining_operation);
+                if (definition == operations.end())
+                    continue;
+                for (const auto input : definition->second->inputs)
+                    address_pending.push_back(input);
+            }
+
+            // A CALL's post-state RSP is an effect value rather than an ordinary SSA copy. Rebase it to the
+            // pre-call RSP only when the captured machine-effect and ABI facts prove preservation and the local
+            // state resolver returns one complete, must-proven value. Without all three facts it stays opaque.
+            if (graph.effect_profile && graph.effect_profile->convention_is_established &&
+                graph.effect_profile->stack_pointer) {
+                const auto& stack_pointer = *graph.effect_profile->stack_pointer;
+                const auto profile_preserves_stack_pointer = std::ranges::any_of(
+                    graph.effect_profile->preserved_storage, [&](const StorageLocation& preserved) {
+                        if (preserved.space != stack_pointer.space || preserved.size == 0U ||
+                            stack_pointer.offset < preserved.offset ||
+                            preserved.offset > std::numeric_limits<std::uint64_t>::max() - preserved.size ||
+                            stack_pointer.offset > std::numeric_limits<std::uint64_t>::max() - stack_pointer.size)
+                            return false;
+                        return stack_pointer.offset + stack_pointer.size <= preserved.offset + preserved.size;
+                    });
+                const auto profile_clobbers_stack_pointer = std::ranges::any_of(
+                    graph.effect_profile->volatile_storage, [&](const StorageLocation& volatile_storage) {
+                        if (volatile_storage.space != stack_pointer.space || volatile_storage.size == 0U ||
+                            stack_pointer.size == 0U ||
+                            volatile_storage.offset >
+                                std::numeric_limits<std::uint64_t>::max() - volatile_storage.size ||
+                            stack_pointer.offset >
+                                std::numeric_limits<std::uint64_t>::max() - stack_pointer.size)
+                            return false;
+                        return volatile_storage.offset < stack_pointer.offset + stack_pointer.size &&
+                               stack_pointer.offset < volatile_storage.offset + volatile_storage.size;
+                    });
+                if (profile_preserves_stack_pointer && !profile_clobbers_stack_pointer) {
+                    for (const auto value_id : address_values) {
+                        const auto effect = values.find(value_id);
+                        if (effect == values.end() || effect->second->kind != GlobalDfgValueKind::call_effect ||
+                            !effect->second->call_site || effect->second->storage != stack_pointer)
+                            continue;
+                        const auto boundary = std::ranges::find(graph.call_boundaries,
+                                                               *effect->second->call_site,
+                                                               &GlobalDfgCallBoundary::id);
+                        if (boundary == graph.call_boundaries.end())
+                            continue;
+
+                        auto query_policy = policy.query;
+                        query_policy.expected_graph_version = graph.graph_version;
+                        query_policy.expected_target_snapshot_version = inventory.target_snapshot_version;
+                        const auto before_call = global_dfg.resolve_value_at(
+                            graph.function,
+                            GlobalDfgProgramPoint{boundary->operation, GlobalDfgPointPosition::before,
+                                                  graph.graph_version},
+                            GlobalDfgLocation{stack_pointer, false, {}}, query_policy);
+                        if (!before_call || before_call->has_unresolved_remainder ||
+                            before_call->alternatives.size() != 1U ||
+                            (before_call->alternatives.front().certainty != GlobalDfgProofState::must &&
+                             before_call->alternatives.front().certainty != GlobalDfgProofState::may))
+                            continue;
+
+                        const auto& source = before_call->alternatives.front().value;
+                        if (source.function != graph.function || source.graph_version != graph.graph_version ||
+                            !source.value_id || source.storage != effect->second->storage)
+                            continue;
+                        const auto source_value = values.find(*source.value_id);
+                        const auto source_occurrence = item.value_occurrences.find(*source.value_id);
+                        const auto effect_occurrence = item.value_occurrences.find(value_id);
+                        const auto boundary_occurrence = item.operation_occurrences.find(boundary->operation);
+                        if (source_value == values.end() || source_value->second->storage != stack_pointer ||
+                            stack_pointer.size == 0U ||
+                            stack_pointer.size > std::numeric_limits<std::uint32_t>::max() / 8U ||
+                            source_occurrence == item.value_occurrences.end() ||
+                            effect_occurrence == item.value_occurrences.end() ||
+                            boundary_occurrence == item.operation_occurrences.end())
+                            continue;
+
+                        item.preserved_call_effect_inputs.emplace(
+                            value_id, PreservedCallEffectInput{*source.value_id,
+                                                               before_call->alternatives.front().certainty ==
+                                                                       GlobalDfgProofState::must
+                                                                   ? SemanticEvidenceStrength::must
+                                                                   : SemanticEvidenceStrength::may});
+                        const SemanticBitRange bits{
+                            0U, static_cast<std::uint32_t>(stack_pointer.size * 8U)};
+                        const auto relation_strength =
+                            before_call->alternatives.front().certainty == GlobalDfgProofState::must
+                                ? SemanticEvidenceStrength::must
+                                : SemanticEvidenceStrength::may;
+                        model->relations.push_back(SemanticRelationFact{
+                            SemanticRelationKind::exact_bits, source_occurrence->second, effect_occurrence->second,
+                            bits, bits, boundary_occurrence->second,
+                            std::numeric_limits<std::uint32_t>::max(), {boundary_occurrence->second},
+                            relation_strength, "true", SemanticTransformationKind::exact_identity});
+                        ++preserved_call_effect_rebase_count;
+                    }
+                }
+            }
+            address_values_by_function.emplace(item.function_index, address_values);
+
+            for (const auto& operation : graph.operations) {
+                if (!operation.output || operation.inputs.empty())
+                    continue;
+                const auto destination = item.value_occurrences.find(*operation.output);
+                if (destination == item.value_occurrences.end())
+                    continue;
+                if (operation.low_pcode.opcode == PcodeOpcode::copy && operation.inputs.size() == 1U) {
+                    const auto source_value = values.find(operation.inputs.front());
+                    const auto output_value = values.find(*operation.output);
+                    const auto source = item.value_occurrences.find(operation.inputs.front());
+                    if (source_value != values.end() && output_value != values.end() &&
+                        source != item.value_occurrences.end() && source_value->second->storage &&
+                        output_value->second->storage &&
+                        source_value->second->storage->size == output_value->second->storage->size) {
+                        unite(exact_parent, source->second, destination->second);
+                        unite(domain_parent, source->second, destination->second);
+                        const auto representative =
+                            find_root(find_root, domain_parent, destination->second);
+                        domain_rules[representative].insert("copy.same-width.bits.v1");
+                    }
+                    continue;
+                }
+                const bool allowed_quantity_update =
+                    operation.low_pcode.opcode == PcodeOpcode::int_add ||
+                    operation.low_pcode.opcode == PcodeOpcode::int_sub ||
+                    operation.low_pcode.opcode == PcodeOpcode::float_add ||
+                    operation.low_pcode.opcode == PcodeOpcode::float_sub;
+                if (!allowed_quantity_update || operation.inputs.size() != 2U ||
+                    address_values.contains(*operation.output))
+                    continue;
+                const auto left = values.find(operation.inputs[0]);
+                const auto right = values.find(operation.inputs[1]);
+                if (left == values.end() || right == values.end())
+                    continue;
+                const bool left_constant = left->second->kind == GlobalDfgValueKind::constant;
+                const bool right_constant = right->second->kind == GlobalDfgValueKind::constant;
+                if (left_constant == right_constant ||
+                    (operation.low_pcode.opcode == PcodeOpcode::int_sub && left_constant))
+                    continue;
+                const auto source_id = left_constant ? operation.inputs[1] : operation.inputs[0];
+                if (address_values.contains(source_id))
+                    continue;
+                const auto source = item.value_occurrences.find(source_id);
+                if (source == item.value_occurrences.end())
+                    continue;
+                unite(domain_parent, source->second, destination->second);
+                const auto representative = find_root(find_root, domain_parent, destination->second);
+                const auto rule = operation.low_pcode.opcode == PcodeOpcode::float_add ||
+                                          operation.low_pcode.opcode == PcodeOpcode::float_sub
+                                      ? "float.constant.quantity_update.v1"
+                                      : "integer.constant.quantity_update.v1";
+                domain_rules[representative].insert(rule);
+            }
+        }
+
+        std::map<std::size_t, std::vector<std::uint32_t>> exact_members;
+        std::map<std::size_t, std::vector<std::uint32_t>> domain_members;
+        for (const auto occurrence : all_value_occurrences) {
+            const auto exact = find_root(find_root, exact_parent, occurrence);
+            const auto domain = find_root(find_root, domain_parent, occurrence);
+            exact_members[exact].push_back(occurrence);
+            domain_members[domain].push_back(occurrence);
+        }
+        for (const auto& [representative, members] : exact_members) {
+            if (members.size() < 2U)
+                continue;
+            const auto id = static_cast<std::uint32_t>(model->exact_value_groups.size());
+            model->exact_value_groups.push_back(SemanticExactValueGroup{id, members});
+            for (const auto member : members)
+                model->occurrences[member].exact_value_group = id;
+            static_cast<void>(representative);
+        }
+        for (const auto& [representative, members] : domain_members) {
+            if (members.size() < 2U)
+                continue;
+            const auto id = static_cast<std::uint32_t>(model->semantic_domains.size());
+            std::vector<std::string> rules;
+            if (const auto found = domain_rules.find(representative); found != domain_rules.end())
+                rules.assign(found->second.begin(), found->second.end());
+            model->semantic_domains.push_back(SemanticDomain{id, members, std::move(rules)});
+            for (const auto member : members)
+                model->occurrences[member].semantic_domain = id;
+        }
+
+        std::map<std::pair<std::uint32_t, GlobalDfgId>, std::uint32_t> object_groups_by_root;
+        std::map<std::pair<std::string, std::uint64_t>, std::uint32_t> absolute_storage_groups_by_root;
+        std::set<std::pair<std::uint32_t, std::uint32_t>> emitted_static_object_relations;
+        std::map<std::string, std::uint32_t, std::less<>> context_ids;
+        std::map<ValueKey, std::uint32_t> field_for_memory_access;
+        std::uint64_t address_adjustment_relation_count{};
+        std::set<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::int64_t>>
+            emitted_address_adjustments;
+        const auto intern_context = [&](std::string key, std::string predicate,
+                                        std::optional<std::uint32_t> subject,
+                                        SemanticEvidenceStrength strength, std::uint32_t function_index,
+                                        std::vector<SemanticGuardPredicate> typed_predicates = {},
+                                        std::vector<SemanticGuardAlternative> guard_alternatives = {}) {
+            // Pointer propagation may meet the same branch edge through both an incoming call and a local
+            // address step. Normalize duplicate copies before they become durable context atoms or report rows.
+            normalize_guard_routes(typed_predicates, guard_alternatives);
+            // The rendered expression is not a unique structural identity: different CFG routes can spell alike.
+            // Include route boundaries and edge identities before interning to prevent accidental AND/OR collapse.
+            for (const auto& alternative : guard_alternatives) {
+                key += alternative.complete ? ":route_complete[" : ":route_partial[";
+                for (const auto& atom : alternative.predicates)
+                    key += std::to_string(atom.alternative_group) + "/" +
+                           std::to_string(atom.controlling_edge) + ";";
+                key += "]";
+            }
+            const auto found = context_ids.find(key);
+            if (found != context_ids.end())
+                return found->second;
+            const auto id = static_cast<std::uint32_t>(model->contexts.size());
+            model->contexts.push_back(SemanticContextFact{
+                id, subject, std::move(predicate), strength, {}, function_index, std::move(typed_predicates),
+                std::move(guard_alternatives)});
+            context_ids.emplace(std::move(key), id);
+            return id;
+        };
+        /// Adds exact local address steps to the model while qualifying them with the boundary that exposed them.
+        /// @param owner Function graph containing the adjusted SSA values and operations.
+        /// @param address Normalized expression whose constant steps are preserved individually.
+        /// @param boundary_occurrence Memory operation or call operation that makes the address relevant.
+        /// @param context_id Guard or invocation context in which this route applies.
+        /// @param guard Human-readable predicate retained as presentation alongside typed context facts.
+        /// @param strength Certainty of the boundary route; exact arithmetic cannot strengthen a may-only call.
+        /// @param object_group Optional local object group that owns a memory access using the expression.
+        /// @param memory_operation_occurrence Memory operation used in a missing-provenance frontier, if any.
+        /// @invariants Address arithmetic is never promoted to exact-bit identity or same-object identity.
+        const auto append_address_adjustment_relations = [&](const FunctionWork& owner,
+                                                              const AddressExpression& address,
+                                                              std::uint32_t boundary_occurrence,
+                                                              std::uint32_t context_id,
+                                                              std::string_view guard,
+                                                              SemanticEvidenceStrength strength,
+                                                              std::optional<std::uint32_t> object_group,
+                                                              std::optional<std::uint32_t>
+                                                                  memory_operation_occurrence) {
+            for (const auto& adjustment : address.adjustments) {
+                const auto source_occurrence = owner.value_occurrences.find(adjustment.source_value);
+                const auto destination_occurrence = owner.value_occurrences.find(adjustment.destination_value);
+                const auto adjustment_operation = owner.operation_occurrences.find(adjustment.operation);
+                if (source_occurrence == owner.value_occurrences.end() ||
+                    destination_occurrence == owner.value_occurrences.end() ||
+                    adjustment_operation == owner.operation_occurrences.end()) {
+                    model->complete = false;
+                    model->frontiers.push_back(SemanticFrontier{
+                        "address_adjustment_provenance_missing", memory_operation_occurrence, object_group,
+                        "A normalized constant pointer adjustment is missing a durable source occurrence."});
+                    continue;
+                }
+                const auto relation_key = std::tuple{
+                    source_occurrence->second, destination_occurrence->second, boundary_occurrence,
+                    context_id, adjustment.byte_displacement};
+                if (!emitted_address_adjustments.insert(relation_key).second)
+                    continue;
+                model->relations.push_back(SemanticRelationFact{
+                    SemanticRelationKind::address_expression, source_occurrence->second,
+                    destination_occurrence->second, std::nullopt, std::nullopt, boundary_occurrence,
+                    context_id,
+                    {source_occurrence->second, destination_occurrence->second, adjustment_operation->second,
+                     boundary_occurrence},
+                    strength, std::string{guard}, SemanticTransformationKind::address_calculation,
+                    {}, adjustment.byte_displacement});
+                ++address_adjustment_relation_count;
+            }
+        };
+        std::uint64_t masked_guard_operand_mapping_count{};
+        /// Replaces a constant-masked comparison result with its original SSA operand plus the proven bit mask.
+        /// @param owner Function-local graph containing the guard expression.
+        /// @param value_id Exact SSA value used as one comparison operand.
+        /// @return Original value and a composed constant AND mask; unsupported expressions retain their result ID.
+        /// @invariants Only width-preserving COPY/CAST and constant INT_AND operations are transparent here.
+        const auto normalize_guard_operand = [](const FunctionWork& owner, GlobalDfgId value_id) {
+            struct NormalizedGuardOperand final {
+                /// Underlying value occurrence to expose in the semantic guard.
+                GlobalDfgId value{};
+                /// Composed mask for `(value & mask)`, absent when no supported mask was found.
+                std::optional<std::uint64_t> mask;
+            };
+            const auto original = value_id;
+            auto current = value_id;
+            std::optional<std::uint64_t> composed_mask;
+            std::set<GlobalDfgId> visited;
+            for (std::size_t depth = 0U; depth < 8U && visited.insert(current).second; ++depth) {
+                const auto value = std::ranges::find(owner.graph->values, current, &GlobalDfgValue::id);
+                if (value == owner.graph->values.end() || !value->defining_operation)
+                    break;
+                const auto operation = std::ranges::find(owner.graph->operations, *value->defining_operation,
+                                                         &GlobalDfgOperation::id);
+                if (operation == owner.graph->operations.end())
+                    break;
+                if ((operation->low_pcode.opcode == PcodeOpcode::copy ||
+                     operation->low_pcode.opcode == PcodeOpcode::cast) &&
+                    operation->inputs.size() == 1U && operation->low_pcode.inputs.size() == 1U && value->storage &&
+                    operation->low_pcode.inputs.front().size == value->storage->size) {
+                    current = operation->inputs.front();
+                    continue;
+                }
+                if (operation->low_pcode.opcode != PcodeOpcode::int_and || operation->inputs.size() != 2U ||
+                    operation->low_pcode.inputs.size() != 2U || !value->storage || value->storage->size == 0U ||
+                    value->storage->size > sizeof(std::uint64_t))
+                    break;
+
+                const auto left = std::ranges::find(owner.graph->values, operation->inputs[0], &GlobalDfgValue::id);
+                const auto right = std::ranges::find(owner.graph->values, operation->inputs[1], &GlobalDfgValue::id);
+                const auto is_constant = [](const auto& candidate, const auto& end) {
+                    return candidate != end && candidate->kind == GlobalDfgValueKind::constant &&
+                           candidate->constant_value.has_value();
+                };
+                const bool left_constant = is_constant(left, owner.graph->values.end());
+                const bool right_constant = is_constant(right, owner.graph->values.end());
+                if (left_constant == right_constant)
+                    break;
+                const auto& constant = left_constant ? *left : *right;
+                const auto source = left_constant ? operation->inputs[1] : operation->inputs[0];
+                const auto width_mask = value->storage->size == sizeof(std::uint64_t)
+                                            ? std::numeric_limits<std::uint64_t>::max()
+                                            : ((std::uint64_t{1U} << (value->storage->size * 8U)) - 1U);
+                const auto current_mask = *constant.constant_value & width_mask;
+                composed_mask = composed_mask ? (*composed_mask & current_mask) : current_mask;
+                current = source;
+            }
+            return NormalizedGuardOperand{composed_mask ? current : original, composed_mask};
+        };
+        const auto map_guard_predicate = [&](const FunctionWork& owner,
+                                             const GlobalDfgTypedPredicate& predicate,
+                                             GlobalDfgId controller_block, GlobalDfgId edge_id,
+                                             bool control_dependency_complete)
+            -> std::optional<SemanticGuardPredicate> {
+            const auto left_operand = normalize_guard_operand(owner, predicate.left_value);
+            const auto left = owner.value_occurrences.find(left_operand.value);
+            const auto branch = owner.value_occurrences.find(predicate.branch_condition_value);
+            if (left == owner.value_occurrences.end() || branch == owner.value_occurrences.end())
+                return std::nullopt;
+            std::optional<std::uint32_t> right_occurrence;
+            std::optional<std::uint64_t> right_operand_mask;
+            if (predicate.right_value) {
+                const auto right_operand = normalize_guard_operand(owner, *predicate.right_value);
+                const auto right = owner.value_occurrences.find(right_operand.value);
+                if (right == owner.value_occurrences.end())
+                    return std::nullopt;
+                right_occurrence = right->second;
+                right_operand_mask = right_operand.mask;
+            }
+            masked_guard_operand_mapping_count += (left_operand.mask ? 1U : 0U) +
+                                                 (right_operand_mask ? 1U : 0U);
+            std::optional<std::uint32_t> comparison_occurrence;
+            if (predicate.comparison_operation) {
+                const auto comparison = owner.operation_occurrences.find(*predicate.comparison_operation);
+                if (comparison == owner.operation_occurrences.end())
+                    return std::nullopt;
+                comparison_occurrence = comparison->second;
+            }
+            return SemanticGuardPredicate{
+                left->second, right_occurrence, branch->second, comparison_occurrence,
+                controller_block, edge_id, predicate.predicate,
+                control_dependency_complete ? SemanticEvidenceStrength::may : SemanticEvidenceStrength::unknown,
+                predicate.left_width_bits, predicate.right_width_bits, left_operand.mask, right_operand_mask};
+        };
+        // Aggregate address and guard work at the model boundary without emitting high-volume per-operation events.
+        std::uint64_t typed_guard_route_mapping_count{};
+        std::uint64_t typed_guard_atom_mapping_count{};
+        std::uint64_t incomplete_guard_route_mapping_count{};
+        const auto operation_guard_facts = [&](const FunctionWork& owner, GlobalDfgId operation_id) {
+            std::pair<std::vector<SemanticGuardPredicate>, std::vector<SemanticGuardAlternative>> result;
+            const auto guard = owner.graph->operation_guards.find(operation_id);
+            if (guard == owner.graph->operation_guards.end() || !guard->second.typed_alternatives)
+                return result;
+            for (const auto& route : *guard->second.typed_alternatives) {
+                ++typed_guard_route_mapping_count;
+                SemanticGuardAlternative mapped_route;
+                mapped_route.complete = route.complete && guard->second.typed_alternatives_complete;
+                for (const auto& atom : route.atoms) {
+                    ++typed_guard_atom_mapping_count;
+                    const auto edge = std::ranges::find(owner.graph->cfg_edges, atom.controlling_edge,
+                                                        &GlobalDfgCfgEdge::id);
+                    if (edge == owner.graph->cfg_edges.end()) {
+                        mapped_route.complete = false;
+                        continue;
+                    }
+                    const auto mapped = map_guard_predicate(owner, atom.predicate, edge->source, edge->id,
+                                                            mapped_route.complete);
+                    if (!mapped) {
+                        mapped_route.complete = false;
+                        continue;
+                    }
+                    mapped_route.predicates.push_back(*mapped);
+                    if (std::ranges::find_if(result.first, [&](const auto& existing) {
+                            return existing.alternative_group == mapped->alternative_group &&
+                                   existing.controlling_edge == mapped->controlling_edge;
+                        }) == result.first.end())
+                        result.first.push_back(*mapped);
+                }
+                if (!mapped_route.complete)
+                    ++incomplete_guard_route_mapping_count;
+                result.second.push_back(std::move(mapped_route));
+            }
+            std::ranges::sort(result.first, [](const SemanticGuardPredicate& left,
+                                               const SemanticGuardPredicate& right) {
+                return std::tie(left.alternative_group, left.controlling_edge) <
+                       std::tie(right.alternative_group, right.controlling_edge);
+            });
+            return result;
+        };
+        for (auto& item : work) {
+            const auto& graph = *item.graph;
+            std::unordered_map<GlobalDfgId, const GlobalDfgValue*> values;
+            std::unordered_map<GlobalDfgId, const GlobalDfgOperation*> operations;
+            values.reserve(graph.values.size());
+            operations.reserve(graph.operations.size());
+            for (const auto& value : graph.values)
+                values.emplace(value.id, &value);
+            for (const auto& operation : graph.operations)
+                operations.emplace(operation.id, &operation);
+            const auto entry_stack_pointer = graph.effect_profile && graph.effect_profile->stack_pointer
+                ? std::ranges::find_if(graph.values, [&](const GlobalDfgValue& value) {
+                      return value.kind == GlobalDfgValueKind::local_entry &&
+                             value.storage == graph.effect_profile->stack_pointer;
+                  })
+                : graph.values.end();
+            for (const auto& access : graph.memory_accesses) {
+                ++model->statistics.memory_accesses_scanned;
+                if (!access.address_value || access.size_bytes == 0U)
+                    continue;
+                std::set<GlobalDfgId> active_values;
+                auto address = resolve_address_expression(graph, *access.address_value, values, operations,
+                                                          policy.maximum_address_expression_depth, active_values,
+                                                          &item.preserved_call_effect_inputs);
+                if (!address.opaque_root && (!address.complete || address.root_value == *access.address_value) &&
+                    access.normalized_base && access.normalized_offset) {
+                    const auto base = std::ranges::find_if(graph.values, [&](const GlobalDfgValue& value) {
+                        return value.storage && *value.storage == *access.normalized_base &&
+                               value.kind == GlobalDfgValueKind::local_entry;
+                    });
+                    if (base != graph.values.end()) {
+                        address.root_value = base->id;
+                        address.constant_offset = *access.normalized_offset;
+                        address.complete = true;
+                    }
+                }
+                if (graph.effect_profile && graph.effect_profile->stack_pointer &&
+                    graph.calling_convention_profile && access.normalized_base &&
+                    *access.normalized_base == *graph.effect_profile->stack_pointer &&
+                    entry_stack_pointer != graph.values.end() && address.complete &&
+                    address.root_value == entry_stack_pointer->id &&
+                    address.constant_offset >= static_cast<std::int64_t>(
+                        graph.calling_convention_profile->first_stack_argument_offset_from_entry_sp)) {
+                    // Classify stack transport only in the entry-SP coordinate after composing the prologue. A
+                    // current RSP+0x28 can be a local result at entry-SP-0x10, not an incoming fifth argument.
+                    continue;
+                }
+                if (!address.complete) {
+                    model->complete = false;
+                    model->frontiers.push_back(SemanticFrontier{
+                        "address_expression_unresolved", std::nullopt, std::nullopt,
+                        "A memory access has an address expression that cannot be normalized without guessing."});
+                    continue;
+                }
+                const auto root_occurrence = item.value_occurrences.find(address.root_value);
+                const auto operation_occurrence = item.operation_occurrences.find(access.operation);
+                if (root_occurrence == item.value_occurrences.end() ||
+                    operation_occurrence == item.operation_occurrences.end()) {
+                    model->complete = false;
+                    model->frontiers.push_back(SemanticFrontier{
+                        "source_node_missing", std::nullopt, std::nullopt,
+                        "A memory access references an SSA node absent from the model occurrence table."});
+                    continue;
+                }
+                const auto root_key = std::pair{item.function_index, address.root_value};
+                auto object = object_groups_by_root.find(root_key);
+                if (object == object_groups_by_root.end()) {
+                    const auto root_value = values.find(address.root_value);
+                    const bool absolute_storage_root = root_value != values.end() &&
+                        root_value->second->kind == GlobalDfgValueKind::constant &&
+                        root_value->second->constant_value && access.memory_space;
+                    const auto static_root_key = absolute_storage_root
+                        ? std::optional<std::pair<std::string, std::uint64_t>>{
+                              std::pair{access.memory_space->name(), *root_value->second->constant_value}}
+                        : std::nullopt;
+                    if (static_root_key) {
+                        const auto shared = absolute_storage_groups_by_root.find(*static_root_key);
+                        if (shared != absolute_storage_groups_by_root.end()) {
+                            const auto object_id = shared->second;
+                            object = object_groups_by_root.emplace(root_key, object_id).first;
+                            auto& group = model->object_groups[object_id];
+                            for (const auto prior_root : group.root_occurrences) {
+                                if (prior_root == root_occurrence->second)
+                                    continue;
+                                // A process-wide absolute address identifies one static storage object. TLS uses
+                                // the same cross-function slot grouping for layout aggregation, but its concrete
+                                // instance is per-thread, so it does not establish unconditional SameObject.
+                                if (access.memory_space->name() != "tls") {
+                                    const auto endpoints = std::minmax(prior_root, root_occurrence->second);
+                                    if (emitted_static_object_relations.insert(endpoints).second)
+                                        model->relations.push_back(SemanticRelationFact{
+                                            SemanticRelationKind::same_object, endpoints.first, endpoints.second,
+                                            std::nullopt, std::nullopt, std::nullopt,
+                                            std::numeric_limits<std::uint32_t>::max(),
+                                            {endpoints.first, endpoints.second}, SemanticEvidenceStrength::must,
+                                            "true", SemanticTransformationKind::unspecified});
+                                }
+                            }
+                            if (std::ranges::find(group.root_occurrences, root_occurrence->second) ==
+                                group.root_occurrences.end())
+                                group.root_occurrences.push_back(root_occurrence->second);
+                        } else {
+                            const auto object_id = static_cast<std::uint32_t>(model->object_groups.size());
+                            SemanticObjectGroup static_group{object_id, {root_occurrence->second}};
+                            // Preserve exact address-space identity on the durable view. The explicit `tls` space
+                            // describes a per-thread template, while other absolute spaces name process-wide slots.
+                            const auto origin_kind = access.memory_space->name() == "tls"
+                                ? SemanticObjectOriginKind::thread_local_storage
+                                : SemanticObjectOriginKind::absolute_storage;
+                            static_group.origin = SemanticObjectOrigin{
+                                origin_kind,
+                                Address{*access.memory_space, *root_value->second->constant_value},
+                                std::nullopt,
+                                SemanticEvidenceStrength::must};
+                            model->object_groups.push_back(std::move(static_group));
+                            absolute_storage_groups_by_root.emplace(*static_root_key, object_id);
+                            object = object_groups_by_root.emplace(root_key, object_id).first;
+                        }
+                    } else {
+                        const auto object_id = static_cast<std::uint32_t>(model->object_groups.size());
+                        SemanticObjectGroup local_group{object_id, {root_occurrence->second}};
+                        // Entry-SP-relative fields share a symbolic activation frame. Recording the function scope
+                        // keeps that frame separate from equal-shaped frames in other functions and from heap views.
+                        if (entry_stack_pointer != graph.values.end() &&
+                            address.root_value == entry_stack_pointer->id && !address.opaque_root) {
+                            local_group.origin = SemanticObjectOrigin{
+                                SemanticObjectOriginKind::stack_frame, std::nullopt, item.function_index,
+                                address.may_preserved_register_relation ? SemanticEvidenceStrength::may
+                                                                      : SemanticEvidenceStrength::must};
+                        }
+                        model->object_groups.push_back(std::move(local_group));
+                        object = object_groups_by_root.emplace(root_key, object_id).first;
+                    }
+                }
+                if (address.opaque_root) {
+                    // The field offset is exact relative to this computed pointer value, but its containing object
+                    // cannot be recovered by pretending a mask, PHI, or unsupported transform was an identity.
+                    model->complete = false;
+                    model->object_groups[object->second].incomplete = true;
+                    model->frontiers.push_back(SemanticFrontier{
+                        "opaque_address_root", operation_occurrence->second, object->second,
+                        "The field is anchored at a computed pointer view; its relationship to an earlier object "
+                        "remains unresolved."});
+                }
+
+                std::string guard{"unknown"};
+                const auto operation_guard = graph.operation_guards.find(access.operation);
+                if (operation_guard != graph.operation_guards.end())
+                    guard = operation_guard->second.expression;
+                const auto access_operation = operations.find(access.operation);
+                auto [guard_predicates, guard_alternatives] = access_operation == operations.end()
+                    ? std::pair{std::vector<SemanticGuardPredicate>{},
+                                std::vector<SemanticGuardAlternative>{}}
+                    : operation_guard_facts(item, access_operation->first);
+                std::string context_key = "local:" + item.function_anchor + ":" + guard;
+                for (const auto& predicate : guard_predicates)
+                    context_key += ":edge=" + std::to_string(predicate.alternative_group) + "/" +
+                                   std::to_string(predicate.controlling_edge);
+                const auto context_strength = guard == "true" ? SemanticEvidenceStrength::must
+                                                               : SemanticEvidenceStrength::unknown;
+                const auto context_id = intern_context(std::move(context_key), guard, std::nullopt,
+                                                      context_strength, item.function_index,
+                                                      std::move(guard_predicates),
+                                                      std::move(guard_alternatives));
+                const auto address_strength = guard.starts_with("unknown") || guard == "unreachable"
+                                                  ? SemanticEvidenceStrength::unknown
+                                                  : address.may_preserved_register_relation
+                                                        ? SemanticEvidenceStrength::may
+                                                        : SemanticEvidenceStrength::must;
+                // Keep each constant address step visible as arithmetic provenance. A caller-side adjustment is
+                // also attached to its matched call argument below, allowing a client to rebase callee-relative
+                // fields without merging the adjusted pointer into the complete object.
+                append_address_adjustment_relations(item, address, operation_occurrence->second, context_id, guard,
+                                                    address_strength, object->second,
+                                                    operation_occurrence->second);
+                std::vector<SemanticAddressIndexTerm> address_terms;
+                for (const auto& [index_value, stride] : address.index_terms) {
+                    const auto index_occurrence = item.value_occurrences.find(index_value);
+                    if (index_occurrence == item.value_occurrences.end()) {
+                        model->complete = false;
+                        model->frontiers.push_back(SemanticFrontier{
+                            "address_index_unresolved", root_occurrence->second, object->second,
+                            "An affine address term refers to an unindexed local value."});
+                        continue;
+                    }
+                    address_terms.push_back(SemanticAddressIndexTerm{index_occurrence->second, stride});
+                }
+                const auto operation = operations.find(access.operation);
+                std::optional<std::uint32_t> content_occurrence;
+                if (access.content_value) {
+                    if (const auto content = item.value_occurrences.find(*access.content_value);
+                        content != item.value_occurrences.end())
+                        content_occurrence = content->second;
+                }
+                if (model->fields.size() >= policy.maximum_field_observations) {
+                    model->complete = false;
+                    model->frontiers.push_back(SemanticFrontier{
+                        "field_observation_budget", operation_occurrence->second, object->second,
+                        "The configured field-observation budget omitted this and subsequent memory accesses."});
+                    break;
+                }
+                const auto field_index = static_cast<std::uint32_t>(model->fields.size());
+                // A precise condition belongs in the access context, so the field is exact within that context.
+                // An unknown/widened predicate does not provide such a context and must not become MUST evidence.
+                const auto strength = guard.starts_with("unknown") || guard == "unreachable"
+                                          ? SemanticEvidenceStrength::unknown
+                                          : address.may_preserved_register_relation
+                                                ? SemanticEvidenceStrength::may
+                                                : SemanticEvidenceStrength::must;
+                model->fields.push_back(SemanticFieldObservation{
+                    object->second, address.constant_offset, access.size_bytes, std::nullopt,
+                    address_terms.size() == 1U ? std::optional<std::int64_t>{address_terms.front().stride_bytes}
+                                               : std::nullopt,
+                    std::move(address_terms), operation_occurrence->second, content_occurrence,
+                    std::move(guard), strength, context_id, access.is_write});
+                model->object_groups[object->second].field_indexes.push_back(field_index);
+                item.field_indexes.emplace(access.id, field_index);
+                field_for_memory_access.emplace(ValueKey{item.function_index, access.id}, field_index);
+                if (model->fields[field_index].guard.starts_with("unknown")) {
+                    // Retain the concrete byte observation, but explain why no exhaustive path context can certify it.
+                    model->complete = false;
+                    model->frontiers.push_back(SemanticFrontier{
+                        "field_guard_unresolved", operation_occurrence->second, object->second,
+                        "The memory access is below an unknown or widened CFG path predicate; its field location is "
+                        "grounded, but execution coverage is not."});
+                }
+
+                const auto root_value = values.find(address.root_value);
+                if (root_value != values.end() && root_value->second->kind != GlobalDfgValueKind::constant) {
+                    const auto bits = root_value->second->storage
+                                          ? root_value->second->storage->size * 8U
+                                          : 0U;
+                    model->type_evidence.push_back(SemanticTypeEvidence{
+                        root_occurrence->second, SemanticTypeKind::data_pointer, bits,
+                        operation_occurrence->second, model->fields[field_index].strength, context_id});
+                }
+                // The address expression itself is also used as a pointer even when normalization rebases it to
+                // an earlier function-entry value. Keeping both roles lets clients distinguish a pointer value
+                // from its owner while following nested dereferences.
+                if (const auto address_value = values.find(*access.address_value);
+                    address_value != values.end() && address_value->second->kind != GlobalDfgValueKind::constant) {
+                    const auto occurrence = item.value_occurrences.find(*access.address_value);
+                    if (occurrence != item.value_occurrences.end()) {
+                        const auto width = address_value->second->storage &&
+                                                   address_value->second->storage->size <=
+                                                       std::numeric_limits<std::uint32_t>::max() / 8U
+                                               ? static_cast<std::uint32_t>(
+                                                     address_value->second->storage->size * 8U)
+                                               : 0U;
+                        model->type_evidence.push_back(SemanticTypeEvidence{
+                            occurrence->second, SemanticTypeKind::data_pointer, width,
+                            operation_occurrence->second, model->fields[field_index].strength, context_id});
+                    }
+                }
+                static_cast<void>(operation);
+            }
+        }
+
+        for (auto& item : work) {
+            const auto& graph = *item.graph;
+            for (const auto& operation : graph.operations) {
+                const auto type_kinds = operation_type_evidence_kinds(operation.low_pcode.opcode);
+                if (!type_kinds.input_kind && !type_kinds.output_kind)
+                    continue;
+                const auto operation_occurrence = item.operation_occurrences.find(operation.id);
+                if (operation_occurrence == item.operation_occurrences.end())
+                    continue;
+                const auto add_type = [&](GlobalDfgId value_id, SemanticTypeKind kind) {
+                    const auto value_occurrence = item.value_occurrences.find(value_id);
+                    if (value_occurrence == item.value_occurrences.end())
+                        return;
+                    const auto address_values = address_values_by_function.find(item.function_index);
+                    if (address_values != address_values_by_function.end() &&
+                        address_values->second.contains(value_id))
+                        return;
+                    const auto value = std::ranges::find(graph.values, value_id, &GlobalDfgValue::id);
+                    if (value == graph.values.end() || value->kind == GlobalDfgValueKind::constant)
+                        return;
+                    const auto width = value->storage && value->storage->size <=
+                                                             std::numeric_limits<std::uint32_t>::max() / 8U
+                                           ? value->storage->size * 8U
+                                           : 0U;
+                    model->type_evidence.push_back(SemanticTypeEvidence{
+                        value_occurrence->second, kind, width, operation_occurrence->second,
+                        SemanticEvidenceStrength::must});
+                };
+                if (operation.output && type_kinds.output_kind)
+                    add_type(*operation.output, *type_kinds.output_kind);
+                if (type_kinds.input_kind) {
+                    for (std::size_t input_ordinal = 0; input_ordinal < operation.inputs.size(); ++input_ordinal) {
+                        if (type_kinds.constrained_input_ordinal &&
+                            input_ordinal != *type_kinds.constrained_input_ordinal)
+                            continue;
+                        add_type(operation.inputs[input_ordinal], *type_kinds.input_kind);
+                    }
+                }
+            }
+            for (const auto& call : graph.call_boundaries) {
+                if (!call.target_value)
+                    continue;
+                const auto target = item.value_occurrences.find(*call.target_value);
+                const auto operation = item.operation_occurrences.find(call.operation);
+                if (target != item.value_occurrences.end() && operation != item.operation_occurrences.end())
+                    model->type_evidence.push_back(SemanticTypeEvidence{
+                        target->second, SemanticTypeKind::code_pointer, 0U, operation->second,
+                        SemanticEvidenceStrength::must});
+            }
+        }
+
+        const auto proof_strength = [](GlobalDfgProofState state) {
+            switch (state) {
+                case GlobalDfgProofState::must:
+                    return SemanticEvidenceStrength::must;
+                case GlobalDfgProofState::may:
+                    return SemanticEvidenceStrength::may;
+                case GlobalDfgProofState::proven_no:
+                case GlobalDfgProofState::unknown:
+                    return SemanticEvidenceStrength::unknown;
+            }
+            return SemanticEvidenceStrength::unknown;
+        };
+        using FlowRelationKey = std::tuple<SemanticRelationKind, std::uint32_t, std::uint32_t,
+                                           std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,
+                                           std::uint32_t, SemanticTransformationKind, std::string>;
+        std::set<FlowRelationKey> flow_relation_keys;
+        const auto append_flow_relations = [&](const GlobalDfgValueFlowTransition& transition) {
+            if (!transition.source)
+                return;
+            const auto source = find_occurrence(*transition.source);
+            const auto destination = find_occurrence(transition.destination);
+            if (!source || !destination)
+                return;
+            std::optional<std::uint32_t> boundary;
+            std::vector<std::uint32_t> supports;
+            for (const auto& witness : transition.witnesses) {
+                if (!witness.is_operation)
+                    continue;
+                if (const auto occurrence = find_occurrence(witness)) {
+                    supports.push_back(*occurrence);
+                    if (!boundary)
+                        boundary = *occurrence;
+                }
+            }
+            if (transition.destination.is_operation)
+                boundary = *destination;
+            if (supports.empty() && boundary)
+                supports.push_back(*boundary);
+            const auto transform = semantic_transformation(transition);
+            const bool exact_mapping = transition.precision == GlobalDfgValueFlowPrecision::exact_mapping &&
+                (transition.semantics == GlobalDfgValueFlowSemantics::exact_identity ||
+                 transition.semantics == GlobalDfgValueFlowSemantics::extraction_or_composition);
+            const auto relation_kind = exact_mapping ? SemanticRelationKind::exact_bits
+                                                      : SemanticRelationKind::computed_dependency;
+            const auto strength = proof_strength(transition.certainty);
+            const auto append_one = [&](std::optional<SemanticBitRange> source_bits,
+                                        std::optional<SemanticBitRange> destination_bits) {
+                const auto no_range = std::numeric_limits<std::uint32_t>::max();
+                const FlowRelationKey key{
+                    relation_kind, *source, *destination,
+                    source_bits ? source_bits->begin_bit : no_range,
+                    source_bits ? source_bits->end_bit : no_range,
+                    destination_bits ? destination_bits->begin_bit : no_range,
+                    destination_bits ? destination_bits->end_bit : no_range,
+                    boundary.value_or(no_range), transform, transition.guard};
+                if (!flow_relation_keys.insert(key).second)
+                    return;
+                model->relations.push_back(SemanticRelationFact{
+                    relation_kind, *source, *destination, source_bits, destination_bits, boundary,
+                    std::numeric_limits<std::uint32_t>::max(), supports, strength, transition.guard, transform});
+            };
+            if (!transition.source_ranges.empty() &&
+                transition.source_ranges.size() == transition.destination_ranges.size()) {
+                for (std::size_t range_index = 0; range_index < transition.source_ranges.size(); ++range_index) {
+                    const auto& source_range = transition.source_ranges[range_index];
+                    const auto& destination_range = transition.destination_ranges[range_index];
+                    if (source_range.begin_bit >= source_range.end_bit ||
+                        destination_range.begin_bit >= destination_range.end_bit)
+                        continue;
+                    append_one(SemanticBitRange{source_range.begin_bit, source_range.end_bit},
+                               SemanticBitRange{destination_range.begin_bit, destination_range.end_bit});
+                }
+            } else {
+                append_one(std::nullopt, std::nullopt);
+            }
+        };
+
+        for (auto& item : work) {
+            const auto& graph = *item.graph;
+            std::unordered_map<GlobalDfgId, const GlobalDfgValue*> values;
+            std::unordered_map<GlobalDfgId, const GlobalDfgOperation*> operations;
+            values.reserve(graph.values.size());
+            operations.reserve(graph.operations.size());
+            for (const auto& value : graph.values)
+                values.emplace(value.id, &value);
+            for (const auto& operation : graph.operations)
+                operations.emplace(operation.id, &operation);
+            for (const auto& access : graph.memory_accesses) {
+                if (access.is_write || !access.content_value)
+                    continue;
+                if (model->statistics.value_flow_queries >= policy.maximum_value_flow_queries) {
+                    model->complete = false;
+                    model->frontiers.push_back(SemanticFrontier{
+                        "value_flow_query_budget", item.operation_occurrences.contains(access.operation)
+                            ? std::optional<std::uint32_t>{item.operation_occurrences.at(access.operation)}
+                            : std::nullopt,
+                        std::nullopt, "The configured transparent-flow budget omitted a packed read query."});
+                    continue;
+                }
+                const auto load_value = values.find(*access.content_value);
+                const auto load_occurrence = item.value_occurrences.find(*access.content_value);
+                const auto memory_operation = operations.find(access.operation);
+                if (load_value == values.end() || load_occurrence == item.value_occurrences.end() ||
+                    memory_operation == operations.end() ||
+                    memory_operation->second->low_pcode.opcode != PcodeOpcode::load)
+                    continue;
+                bool promising = false;
+                for (const auto& use : load_value->second->uses) {
+                    const auto consumer = operations.find(use.consumer);
+                    if (consumer == operations.end())
+                        continue;
+                    const auto opcode = consumer->second->low_pcode.opcode;
+                    if (opcode == PcodeOpcode::subpiece || opcode == PcodeOpcode::piece ||
+                        opcode == PcodeOpcode::insert || opcode == PcodeOpcode::int_and ||
+                        opcode == PcodeOpcode::int_left || opcode == PcodeOpcode::int_right ||
+                        opcode == PcodeOpcode::int_sright) {
+                        promising = true;
+                        break;
+                    }
+                }
+                if (!promising)
+                    continue;
+                GlobalDfgValueFlowPolicy flow_policy;
+                flow_policy.query = policy.query;
+                flow_policy.query.expected_graph_version = graph.graph_version;
+                flow_policy.query.expected_target_snapshot_version = inventory.target_snapshot_version;
+                flow_policy.query.maximum_visited_states =
+                    std::min<std::size_t>(flow_policy.query.maximum_visited_states,
+                                          static_cast<std::size_t>(policy.maximum_work_items));
+                const auto flow = global_dfg.forward_value_flow(
+                    GlobalDfgValueFlowOrigin{graph.function, *access.content_value, graph.graph_version, {}},
+                    flow_policy);
+                ++model->statistics.value_flow_queries;
+                model->statistics.value_flow_transitions += flow.transitions.size();
+                const auto container_bits = load_value->second->storage
+                                                ? load_value->second->storage->size * 8U
+                                                : 0U;
+                bool projection_budget_exhausted{};
+                const auto packed_projections = compose_packed_value_projections(
+                    GlobalDfgNodeRef{graph.function, graph.graph_version, *access.content_value, false},
+                    container_bits, flow.transitions, true,
+                    std::min<std::size_t>(flow_policy.query.maximum_visited_states,
+                                          static_cast<std::size_t>(policy.maximum_work_items)),
+                    projection_budget_exhausted);
+                if (projection_budget_exhausted) {
+                    model->complete = false;
+                    model->frontiers.push_back(SemanticFrontier{
+                        "packed_read_projection_budget", load_occurrence->second, std::nullopt,
+                        "Exact packed-read range composition reached its configured path-state budget."});
+                }
+                for (const auto& transition : flow.transitions)
+                    append_flow_relations(transition);
+                const auto field_index = item.field_indexes.find(access.id);
+                if (field_index != item.field_indexes.end()) {
+                    for (const auto& projection : packed_projections) {
+                        if (projection.memory_bits.end_bit > container_bits ||
+                            (projection.memory_bits.begin_bit == 0U &&
+                             projection.memory_bits.end_bit == container_bits))
+                            continue;
+                        const auto content_occurrence = find_occurrence(projection.value);
+                        const auto logical_bits = memory_layout_range(
+                            projection.memory_bits, container_bits, graph.memory_big_endian.value_or(false));
+                        if (!content_occurrence || !logical_bits)
+                            continue;
+                        if (model->fields.size() >= policy.maximum_field_observations) {
+                            model->complete = false;
+                            model->frontiers.push_back(SemanticFrontier{
+                                "field_observation_budget", load_occurrence->second, std::nullopt,
+                                "The configured field budget omitted a composed logical LOAD bit-range observation."});
+                            break;
+                        }
+                        auto packed = model->fields[field_index->second];
+                        packed.logical_bits = *logical_bits;
+                        packed.content_occurrence = *content_occurrence;
+                        packed.strength = proof_strength(projection.certainty);
+                        if (projection.guard != "true") {
+                            const auto& access_guard = packed.guard;
+                            if (access_guard.empty() || access_guard == "true")
+                                packed.guard = projection.guard;
+                            else if (access_guard != projection.guard &&
+                                     !access_guard.starts_with("unknown") &&
+                                     !projection.guard.starts_with("unknown"))
+                                packed.guard = "(" + access_guard + " && " + projection.guard + ")";
+                            else
+                                packed.guard = "unknown(packed_read_guard)";
+                        }
+                        model->fields.push_back(std::move(packed));
+                        const auto packed_index = static_cast<std::uint32_t>(model->fields.size() - 1U);
+                        model->object_groups[model->fields[packed_index].owner_group].field_indexes.push_back(
+                            packed_index);
+                    }
+                }
+                if (flow.incomplete) {
+                    model->complete = false;
+                    model->frontiers.push_back(SemanticFrontier{
+                        flow.incomplete_reason.empty() ? "value_flow_incomplete" : flow.incomplete_reason,
+                        load_occurrence->second, std::nullopt,
+                        "Transparent value flow stopped before every packed-field route was resolved."});
+                }
+            }
+
+            // Reverse each STORE payload through exact INSERT lanes so written fields point to their actual values,
+            // not to an intermediate wide container that happens to carry those bits.
+            for (const auto& access : graph.memory_accesses) {
+                if (!access.is_write || !access.content_value)
+                    continue;
+                const auto store_field = item.field_indexes.find(access.id);
+                const auto payload = values.find(*access.content_value);
+                const auto store_occurrence = item.operation_occurrences.find(access.operation);
+                if (store_field == item.field_indexes.end() || payload == values.end() ||
+                    store_occurrence == item.operation_occurrences.end() || !payload->second->storage ||
+                    payload->second->storage->size == 0U ||
+                    payload->second->storage->size > std::numeric_limits<std::uint32_t>::max() / 8U)
+                    continue;
+                if (model->statistics.value_flow_queries >= policy.maximum_value_flow_queries) {
+                    model->complete = false;
+                    model->frontiers.push_back(SemanticFrontier{
+                        "value_flow_query_budget", store_occurrence->second, std::nullopt,
+                        "The configured transparent-flow budget omitted a packed write query."});
+                    continue;
+                }
+                GlobalDfgValueFlowPolicy flow_policy;
+                flow_policy.query = policy.query;
+                flow_policy.query.expected_graph_version = graph.graph_version;
+                flow_policy.query.expected_target_snapshot_version = inventory.target_snapshot_version;
+                flow_policy.query.maximum_visited_states =
+                    std::min<std::size_t>(flow_policy.query.maximum_visited_states,
+                                          static_cast<std::size_t>(policy.maximum_work_items));
+                const auto flow = global_dfg.backward_value_flow(
+                    GlobalDfgValueFlowOrigin{graph.function, *access.content_value, graph.graph_version, {}},
+                    flow_policy);
+                ++model->statistics.value_flow_queries;
+                model->statistics.value_flow_transitions += flow.transitions.size();
+                for (const auto& transition : flow.transitions)
+                    append_flow_relations(transition);
+
+                const auto access_width_bits = static_cast<std::uint32_t>(payload->second->storage->size * 8U);
+                bool projection_budget_exhausted{};
+                const auto packed_projections = compose_packed_value_projections(
+                    GlobalDfgNodeRef{graph.function, graph.graph_version, *access.content_value, false},
+                    access_width_bits, flow.transitions, false,
+                    std::min<std::size_t>(flow_policy.query.maximum_visited_states,
+                                          static_cast<std::size_t>(policy.maximum_work_items)),
+                    projection_budget_exhausted);
+                if (projection_budget_exhausted) {
+                    model->complete = false;
+                    model->frontiers.push_back(SemanticFrontier{
+                        "packed_write_projection_budget", store_occurrence->second, std::nullopt,
+                        "Exact packed-write range composition reached its configured path-state budget."});
+                }
+                const auto logical_width_bits = access.size_bytes <=
+                                                        std::numeric_limits<std::uint32_t>::max() / 8U
+                                                    ? static_cast<std::uint32_t>(access.size_bytes * 8U)
+                                                    : 0U;
+                for (const auto& projection : packed_projections) {
+                    if (logical_width_bits == 0U || projection.memory_bits.end_bit > logical_width_bits ||
+                        (projection.memory_bits.begin_bit == 0U &&
+                         projection.memory_bits.end_bit == logical_width_bits))
+                        continue;
+                    const auto content_occurrence = find_occurrence(projection.value);
+                    const auto logical_bits = memory_layout_range(
+                        projection.memory_bits, logical_width_bits, graph.memory_big_endian.value_or(false));
+                    if (!content_occurrence || !logical_bits)
+                        continue;
+                    if (model->fields.size() >= policy.maximum_field_observations) {
+                        model->complete = false;
+                        model->frontiers.push_back(SemanticFrontier{
+                            "field_observation_budget", store_occurrence->second, std::nullopt,
+                            "The configured field budget omitted a composed logical STORE bit-range observation."});
+                        break;
+                    }
+                    auto packed = model->fields[store_field->second];
+                    packed.logical_bits = *logical_bits;
+                    packed.content_occurrence = *content_occurrence;
+                    packed.strength = proof_strength(projection.certainty);
+                    if (projection.guard != "true") {
+                        const auto& access_guard = packed.guard;
+                        if (access_guard.empty() || access_guard == "true")
+                            packed.guard = projection.guard;
+                        else if (access_guard != projection.guard && !access_guard.starts_with("unknown") &&
+                                 !projection.guard.starts_with("unknown"))
+                            packed.guard = "(" + access_guard + " && " + projection.guard + ")";
+                        else
+                            packed.guard = "unknown(packed_write_guard)";
+                    }
+                    model->fields.push_back(std::move(packed));
+                    const auto packed_index = static_cast<std::uint32_t>(model->fields.size() - 1U);
+                    model->object_groups[model->fields[packed_index].owner_group].field_indexes.push_back(
+                        packed_index);
+                }
+                // A pre-existing memory value is a valid externally supplied input to this write route. The field
+                // write remains explained through the exact LOAD value, so an unavailable earlier STORE does not
+                // make the model partial. A missing caller is different: that leaves the stored value's incoming
+                // program route open and must remain visible as a whole-program frontier.
+                if (flow.incomplete && flow.incomplete_reason != "unresolved_memory_content_range") {
+                    model->complete = false;
+                    model->frontiers.push_back(SemanticFrontier{
+                        flow.incomplete_reason.empty() ? "value_flow_incomplete" : flow.incomplete_reason,
+                        store_occurrence->second, std::nullopt,
+                        "Backward transparent value flow could not reach a complete source for the stored value."});
+                }
+            }
+        }
+
+        const auto full_bit_range = [](const std::optional<StorageLocation>& storage)
+            -> std::optional<SemanticBitRange> {
+            if (!storage || storage->size == 0U ||
+                storage->size > std::numeric_limits<std::uint32_t>::max() / 8U)
+                return std::nullopt;
+            return SemanticBitRange{0U, static_cast<std::uint32_t>(storage->size * 8U)};
+        };
+
+        // Shared absolute-memory routes connect values across isolated graphs. They remain may-facts because the
+        // service has no whole-program execution order, but exact byte intersections still preserve bit provenance.
+        {
+        telemetry::Span global_memory_span{"class_recovery.global_memory_transfers",
+                                           telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                           "class_recovery"};
+        global_memory_span.attribute("class_recovery.function_count", static_cast<std::int64_t>(work.size()));
+        const auto global_memory_query_start = model->statistics.value_flow_queries;
+        const auto global_memory_relation_start = model->relations.size();
+        const auto global_memory_frontier_start = model->frontiers.size();
+        std::uint64_t absolute_global_stores_scanned{};
+        const auto absolute_access_start = [](const GlobalDfgMemoryAccess& access)
+            -> std::optional<std::uint64_t> {
+            if (!access.normalized_base || access.normalized_base->space != "const" ||
+                !access.normalized_offset)
+                return std::nullopt;
+            const auto base = access.normalized_base->offset;
+            const auto displacement = *access.normalized_offset;
+            if (displacement >= 0) {
+                const auto positive = static_cast<std::uint64_t>(displacement);
+                if (positive > std::numeric_limits<std::uint64_t>::max() - base)
+                    return std::nullopt;
+                return base + positive;
+            }
+            const auto magnitude = static_cast<std::uint64_t>(-(displacement + 1)) + 1U;
+            if (magnitude > base)
+                return std::nullopt;
+            return base - magnitude;
+        };
+        for (auto& source_work : work) {
+            const auto& source_graph = *source_work.graph;
+            for (const auto& store : source_graph.memory_accesses) {
+                if (!store.is_write || !store.content_value || !store.memory_space || store.size_bytes == 0U ||
+                    !absolute_access_start(store))
+                    continue;
+                ++absolute_global_stores_scanned;
+                const auto source_value_occurrence = source_work.value_occurrences.find(*store.content_value);
+                const auto store_operation_occurrence = source_work.operation_occurrences.find(store.operation);
+                if (source_value_occurrence == source_work.value_occurrences.end() ||
+                    store_operation_occurrence == source_work.operation_occurrences.end())
+                    continue;
+                if (model->statistics.value_flow_queries >= policy.maximum_value_flow_queries) {
+                    model->complete = false;
+                    model->frontiers.push_back(SemanticFrontier{
+                        "value_flow_query_budget", source_value_occurrence->second, std::nullopt,
+                        "The configured Global DFG flow-query budget omitted a shared absolute-memory transfer."});
+                    continue;
+                }
+                GlobalDfgQueryPolicy slice_policy = policy.query;
+                slice_policy.expected_graph_version = source_graph.graph_version;
+                slice_policy.expected_target_snapshot_version = inventory.target_snapshot_version;
+                slice_policy.maximum_visited_states = std::min<std::size_t>(
+                    slice_policy.maximum_visited_states, static_cast<std::size_t>(policy.maximum_work_items));
+                const auto slice = global_dfg.forward_slice(
+                    GlobalDfgSliceOrigin{source_graph.function, *store.content_value, false,
+                                         source_graph.graph_version},
+                    slice_policy);
+                ++model->statistics.value_flow_queries;
+                for (const auto& store_edge : slice.edges) {
+                    if (store_edge.kind != GlobalDfgEdgeKind::global_memory_content ||
+                        store_edge.dependency.function != source_graph.function ||
+                        store_edge.dependency.id != store.operation || !store_edge.dependency.is_operation ||
+                        !store_edge.dependent.global_memory_location)
+                        continue;
+                    for (const auto& load_edge : slice.edges) {
+                        if (load_edge.kind != GlobalDfgEdgeKind::global_memory_content ||
+                            load_edge.dependency.global_memory_location != store_edge.dependent.global_memory_location ||
+                            !load_edge.dependent.is_operation || load_edge.dependent.function == source_graph.function ||
+                            !load_edge.global_memory_location)
+                            continue;
+                        const auto destination_work = std::ranges::find_if(work, [&](const FunctionWork& candidate) {
+                            return candidate.graph->function == load_edge.dependent.function &&
+                                   candidate.graph->graph_version == load_edge.dependent.graph_version;
+                        });
+                        if (destination_work == work.end())
+                            continue;
+                        const auto load_access = std::ranges::find_if(
+                            destination_work->graph->memory_accesses, [&](const GlobalDfgMemoryAccess& access) {
+                                return !access.is_write && access.operation == load_edge.dependent.id &&
+                                       access.content_value.has_value() && access.memory_space == store.memory_space;
+                            });
+                        if (load_access == destination_work->graph->memory_accesses.end())
+                            continue;
+                        const auto destination_value_occurrence = destination_work->value_occurrences.find(
+                            *load_access->content_value);
+                        const auto load_operation_occurrence = destination_work->operation_occurrences.find(
+                            load_access->operation);
+                        const auto source_start = absolute_access_start(store);
+                        const auto destination_start = absolute_access_start(*load_access);
+                        const auto& overlap = load_edge.global_memory_location->storage;
+                        if (destination_value_occurrence == destination_work->value_occurrences.end() ||
+                            load_operation_occurrence == destination_work->operation_occurrences.end() ||
+                            !source_start || !destination_start || overlap.space != "const" || overlap.size == 0U ||
+                            store.size_bytes > std::numeric_limits<std::uint64_t>::max() - *source_start ||
+                            load_access->size_bytes > std::numeric_limits<std::uint64_t>::max() - *destination_start ||
+                            overlap.size > std::numeric_limits<std::uint64_t>::max() - overlap.offset)
+                            continue;
+                        const auto overlap_start = std::max({overlap.offset, *source_start, *destination_start});
+                        const auto overlap_end = std::min({overlap.offset + overlap.size,
+                                                           *source_start + store.size_bytes,
+                                                           *destination_start + load_access->size_bytes});
+                        if (overlap_start >= overlap_end ||
+                            overlap_end - *source_start > std::numeric_limits<std::uint32_t>::max() / 8U ||
+                            overlap_end - *destination_start > std::numeric_limits<std::uint32_t>::max() / 8U)
+                            continue;
+                        const auto source_bits = SemanticBitRange{
+                            static_cast<std::uint32_t>((overlap_start - *source_start) * 8U),
+                            static_cast<std::uint32_t>((overlap_end - *source_start) * 8U)};
+                        const auto destination_bits = SemanticBitRange{
+                            static_cast<std::uint32_t>((overlap_start - *destination_start) * 8U),
+                            static_cast<std::uint32_t>((overlap_end - *destination_start) * 8U)};
+                        const auto certainty = store_edge.certainty == GlobalDfgProofState::unknown ||
+                                                       load_edge.certainty == GlobalDfgProofState::unknown
+                                                   ? GlobalDfgProofState::unknown
+                                                   : store_edge.certainty == GlobalDfgProofState::must &&
+                                                             load_edge.certainty == GlobalDfgProofState::must
+                                                         ? GlobalDfgProofState::must
+                                                         : GlobalDfgProofState::may;
+                        const auto strength = proof_strength(certainty);
+                        const auto guard = load_edge.guard.empty() ? store_edge.guard : load_edge.guard;
+                        const auto boundary = load_operation_occurrence->second;
+                        const FlowRelationKey key{
+                            SemanticRelationKind::exact_bits, source_value_occurrence->second,
+                            destination_value_occurrence->second, source_bits.begin_bit, source_bits.end_bit,
+                            destination_bits.begin_bit, destination_bits.end_bit, boundary,
+                            SemanticTransformationKind::memory_load, guard};
+                        if (!flow_relation_keys.insert(key).second)
+                            continue;
+                        model->relations.push_back(SemanticRelationFact{
+                            SemanticRelationKind::exact_bits, source_value_occurrence->second,
+                            destination_value_occurrence->second, source_bits, destination_bits, boundary,
+                            std::numeric_limits<std::uint32_t>::max(),
+                            {store_operation_occurrence->second, load_operation_occurrence->second},
+                            strength, guard, SemanticTransformationKind::memory_load});
+                    }
+                }
+                if (slice.incomplete) {
+                    model->complete = false;
+                    model->frontiers.push_back(SemanticFrontier{
+                        slice.incomplete_reason.empty() ? "global_memory_flow_incomplete" : slice.incomplete_reason,
+                        store_operation_occurrence->second, std::nullopt,
+                        "Shared absolute-memory routes were retained, but their execution order or alias set is open."});
+                }
+            }
+        }
+        const auto global_memory_queries =
+            model->statistics.value_flow_queries - global_memory_query_start;
+        const auto global_memory_relations = model->relations.size() - global_memory_relation_start;
+        const auto global_memory_frontiers = model->frontiers.size() - global_memory_frontier_start;
+        global_memory_span.attribute("class_recovery.absolute_global_stores_scanned",
+                                     static_cast<std::int64_t>(absolute_global_stores_scanned));
+        global_memory_span.attribute("class_recovery.global_memory_queries",
+                                     static_cast<std::int64_t>(global_memory_queries));
+        global_memory_span.attribute("class_recovery.global_memory_relations",
+                                     static_cast<std::int64_t>(global_memory_relations));
+        global_memory_span.attribute("class_recovery.global_memory_frontiers",
+                                     static_cast<std::int64_t>(global_memory_frontiers));
+        global_memory_span.result(global_memory_frontiers == 0U ? "ok" : "partial");
+        telemetry::log_required(
+            global_memory_frontiers == 0U ? telemetry::Severity::info : telemetry::Severity::warning,
+            "class_recovery", "Global-memory transfer indexing completed",
+            std::array<telemetry::Field, 4>{
+                telemetry::Field{"store_count", static_cast<std::int64_t>(absolute_global_stores_scanned)},
+                telemetry::Field{"query_count", static_cast<std::int64_t>(global_memory_queries)},
+                telemetry::Field{"relation_count", static_cast<std::int64_t>(global_memory_relations)},
+                telemetry::Field{"frontier_count", static_cast<std::int64_t>(global_memory_frontiers)}});
+        }
+
+        // Local operation relations keep computed influence and PHI alternatives visible without unioning them into
+        // the exact-bit components above. The edge context is retained per incoming PHI slot.
+        for (auto& item : work) {
+            const auto& graph = *item.graph;
+            std::unordered_map<GlobalDfgId, const GlobalDfgValue*> values;
+            values.reserve(graph.values.size());
+            for (const auto& value : graph.values)
+                values.emplace(value.id, &value);
+            for (const auto& operation : graph.operations) {
+                const auto operation_occurrence = item.operation_occurrences.find(operation.id);
+                if (operation.output && operation.low_pcode.opcode == PcodeOpcode::copy &&
+                    operation.inputs.size() == 1U) {
+                    const auto source_occurrence = item.value_occurrences.find(operation.inputs.front());
+                    const auto destination_occurrence = item.value_occurrences.find(*operation.output);
+                    const auto source_value = values.find(operation.inputs.front());
+                    const auto destination_value = values.find(*operation.output);
+                    if (operation_occurrence != item.operation_occurrences.end() &&
+                        source_occurrence != item.value_occurrences.end() &&
+                        destination_occurrence != item.value_occurrences.end() && source_value != values.end() &&
+                        destination_value != values.end() && source_value->second->storage &&
+                        destination_value->second->storage &&
+                        source_value->second->storage->size == destination_value->second->storage->size) {
+                        const auto bits = full_bit_range(source_value->second->storage);
+                        model->relations.push_back(SemanticRelationFact{
+                            SemanticRelationKind::exact_bits, source_occurrence->second,
+                            destination_occurrence->second, bits, bits, operation_occurrence->second,
+                            std::numeric_limits<std::uint32_t>::max(), {operation_occurrence->second},
+                            SemanticEvidenceStrength::must, "true", SemanticTransformationKind::exact_identity});
+                    }
+                    continue;
+                }
+                if (operation.output) {
+                    const auto destination_occurrence = item.value_occurrences.find(*operation.output);
+                    if (destination_occurrence != item.value_occurrences.end()) {
+                        for (const auto input_id : operation.inputs) {
+                            const auto source_occurrence = item.value_occurrences.find(input_id);
+                            if (source_occurrence == item.value_occurrences.end())
+                                continue;
+                            const auto semantic_domain = model->occurrences[source_occurrence->second].semantic_domain;
+                            const bool same_domain = semantic_domain != std::numeric_limits<std::uint32_t>::max() &&
+                                semantic_domain == model->occurrences[destination_occurrence->second].semantic_domain;
+                            const auto boundary = operation_occurrence == item.operation_occurrences.end()
+                                                      ? std::nullopt
+                                                      : std::optional<std::uint32_t>{operation_occurrence->second};
+                            const auto support = operation_occurrence == item.operation_occurrences.end()
+                                                     ? std::vector<std::uint32_t>{}
+                                                     : std::vector<std::uint32_t>{operation_occurrence->second};
+                            const auto address_values = address_values_by_function.find(item.function_index);
+                            const bool address_role = operation.output &&
+                                address_values != address_values_by_function.end() &&
+                                address_values->second.contains(*operation.output);
+                            const auto transform = semantic_transformation(operation.low_pcode.opcode, address_role);
+                            // Keep machine influence even when a higher-level policy also recognizes one continuing
+                            // quantity. The two claims answer different queries and neither may replace the other.
+                            model->relations.push_back(SemanticRelationFact{
+                                SemanticRelationKind::computed_dependency, source_occurrence->second,
+                                destination_occurrence->second, std::nullopt, std::nullopt, boundary,
+                                std::numeric_limits<std::uint32_t>::max(), support,
+                                SemanticEvidenceStrength::may, "true", transform});
+                            if (same_domain)
+                                model->relations.push_back(SemanticRelationFact{
+                                    SemanticRelationKind::semantic_quantity, source_occurrence->second,
+                                    destination_occurrence->second, std::nullopt, std::nullopt, boundary,
+                                    std::numeric_limits<std::uint32_t>::max(), support,
+                                    SemanticEvidenceStrength::hypothesis, "true", transform});
+                        }
+                    }
+                }
+            }
+            for (const auto& value : graph.values) {
+                if (value.kind != GlobalDfgValueKind::phi)
+                    continue;
+                const auto destination = item.value_occurrences.find(value.id);
+                if (destination == item.value_occurrences.end())
+                    continue;
+                std::vector<std::uint32_t> alternative_contexts;
+                std::vector<std::pair<std::uint32_t, std::string>> alternatives;
+                for (std::size_t ordinal = 0; ordinal < value.inputs.size(); ++ordinal) {
+                    const auto source = item.value_occurrences.find(value.inputs[ordinal]);
+                    if (source == item.value_occurrences.end())
+                        continue;
+                    std::string guard{"unknown"};
+                    std::vector<SemanticGuardPredicate> typed_predicates;
+                    std::vector<SemanticGuardAlternative> guard_alternatives;
+                    SemanticGuardAlternative phi_route;
+                    if (ordinal < value.phi_incoming_edges.size()) {
+                        const auto edge = std::ranges::find(graph.cfg_edges, value.phi_incoming_edges[ordinal],
+                                                            &GlobalDfgCfgEdge::id);
+                        if (edge != graph.cfg_edges.end()) {
+                            guard = edge->guard_expression;
+                            if (edge->typed_predicate) {
+                                const auto mapped = map_guard_predicate(
+                                    item, *edge->typed_predicate, edge->source, edge->id,
+                                    graph.post_dominance_complete);
+                                if (mapped) {
+                                    typed_predicates.push_back(*mapped);
+                                    phi_route.predicates.push_back(*mapped);
+                                } else {
+                                    phi_route.complete = false;
+                                }
+                            } else if (guard != "true") {
+                                phi_route.complete = false;
+                            }
+                            phi_route.complete = phi_route.complete && graph.post_dominance_complete;
+                        } else {
+                            phi_route.complete = false;
+                        }
+                    } else
+                        phi_route.complete = false;
+                    guard_alternatives.push_back(std::move(phi_route));
+                    const auto context = intern_context(
+                        "phi:" + item.function_anchor + ":" + std::to_string(value.id) + ":" +
+                            std::to_string(ordinal),
+                        guard, destination->second,
+                        guard.starts_with("unknown") || guard == "unreachable"
+                            ? SemanticEvidenceStrength::unknown
+                            : SemanticEvidenceStrength::may,
+                        item.function_index, std::move(typed_predicates), std::move(guard_alternatives));
+                    alternatives.emplace_back(context, guard);
+                    alternative_contexts.push_back(context);
+                    model->relations.push_back(SemanticRelationFact{
+                        SemanticRelationKind::phi_alternative, source->second, destination->second,
+                        std::nullopt, std::nullopt, destination->second, context, {source->second},
+                        SemanticEvidenceStrength::may, std::move(guard),
+                        SemanticTransformationKind::phi_alternative});
+                }
+                for (const auto& [context, guard] : alternatives) {
+                    auto& fact = model->contexts[context];
+                    for (const auto alternative : alternative_contexts)
+                        if (alternative != context)
+                            fact.alternative_contexts.push_back(alternative);
+                    static_cast<void>(guard);
+                }
+            }
+        }
+
+        // Discover constant indirect targets from exact read-only image mappings before call binding. Publishing a
+        // query-local target view lets Global DFG open new call edges without mutating canonical graphs or the
+        // service-wide derived-target registry used by independent analyses.
+        std::uint64_t static_dispatch_queries{};
+        std::uint64_t static_dispatch_candidate_count{};
+        auto analysis_target_overlay = std::make_shared<GlobalDfgQueryAnalysisTargetOverlay>();
+        analysis_target_overlay->source_target_snapshot_version = inventory.target_snapshot_version;
+        analysis_target_overlay->epoch = 1U;
+        if (model->functions.size() == inventory.total_function_count) {
+            std::map<Address, std::vector<std::uint32_t>> function_indexes_by_entry;
+            for (std::uint32_t function_index = 0; function_index < model->functions.size(); ++function_index)
+                function_indexes_by_entry[model->functions[function_index].function.entry].push_back(function_index);
+
+            std::map<std::tuple<std::uint32_t, Address, std::uint32_t>, std::uint32_t> read_fact_indexes;
+            for (auto& caller : work) {
+                for (const auto& call : caller.graph->call_boundaries) {
+                    if (call.kind != GlobalDfgCallKind::indirect || !call.target_value)
+                        continue;
+                    ++static_dispatch_queries;
+                    auto evaluated = evaluate_static_dispatch_target(
+                        *caller.graph, *call.target_value, global_dfg,
+                        inventory.machine_data_snapshot_version, inventory.target_snapshot_version,
+                        policy.maximum_pointer_depth,
+                        policy.maximum_work_items);
+                    const auto call_operation = caller.operation_occurrences.find(call.operation);
+                    if (call_operation == caller.operation_occurrences.end()) {
+                        model->complete = false;
+                        model->frontiers.push_back(SemanticFrontier{
+                            "static_dispatch_call_operation_not_indexed", std::nullopt, std::nullopt,
+                            "An indirect target expression has no durable CALLIND operation occurrence."});
+                        continue;
+                    }
+
+                    SemanticIndirectCallTargetFact target_fact;
+                    target_fact.call_occurrence = call_operation->second;
+                    target_fact.residual_unknown = true;
+                    target_fact.expression_resolution_complete = evaluated.complete;
+                    for (const auto& [source_id, destination_id, kind, strength] : evaluated.value_flow_edges) {
+                        const auto source = caller.operation_occurrences.find(source_id);
+                        const auto destination = caller.operation_occurrences.find(destination_id);
+                        if (source == caller.operation_occurrences.end() ||
+                            destination == caller.operation_occurrences.end()) {
+                            target_fact.expression_resolution_complete = false;
+                            continue;
+                        }
+                        target_fact.value_flow_edges.push_back(
+                            SemanticIndirectCallFlowEdge{source->second, destination->second, kind, strength});
+                    }
+                    const auto target_value = std::ranges::find(
+                        caller.graph->values, *call.target_value, &GlobalDfgValue::id);
+                    if (target_value != caller.graph->values.end() && target_value->defining_operation) {
+                        const auto defining_operation = caller.operation_occurrences.find(
+                            *target_value->defining_operation);
+                        if (defining_operation != caller.operation_occurrences.end())
+                            target_fact.value_flow_edges.push_back(SemanticIndirectCallFlowEdge{
+                                defining_operation->second, call_operation->second,
+                                SemanticIndirectCallFlowKind::target_to_call,
+                                evaluated.complete ? SemanticEvidenceStrength::must :
+                                                     SemanticEvidenceStrength::may});
+                    }
+                    std::ranges::sort(target_fact.value_flow_edges, [](const auto& left, const auto& right) {
+                        return std::tie(left.destination_occurrence, left.source_occurrence, left.kind, left.strength) <
+                               std::tie(right.destination_occurrence, right.source_occurrence, right.kind, right.strength);
+                    });
+                    target_fact.value_flow_edges.erase(
+                        std::unique(target_fact.value_flow_edges.begin(), target_fact.value_flow_edges.end(),
+                                    [](const auto& left, const auto& right) {
+                                        return left.source_occurrence == right.source_occurrence &&
+                                               left.destination_occurrence == right.destination_occurrence &&
+                                               left.kind == right.kind && left.strength == right.strength;
+                                    }),
+                        target_fact.value_flow_edges.end());
+                    for (const auto& read : evaluated.reads) {
+                        const auto load_occurrence = caller.operation_occurrences.find(read.operation);
+                        if (load_occurrence == caller.operation_occurrences.end()) {
+                            target_fact.expression_resolution_complete = false;
+                            continue;
+                        }
+                        const auto read_key = std::tuple{load_occurrence->second, read.address, read.width_bytes};
+                        auto read_fact = read_fact_indexes.find(read_key);
+                        if (read_fact == read_fact_indexes.end()) {
+                            const auto read_index = static_cast<std::uint32_t>(model->machine_data_reads.size());
+                            model->machine_data_reads.push_back(SemanticMachineDataReadFact{
+                                load_occurrence->second, read.address, read.width_bytes, read.mapped_byte_count,
+                                read.read_only, read.executable, read.relocation_kind, read.resolution});
+                            read_fact = read_fact_indexes.emplace(read_key, read_index).first;
+                        }
+                        target_fact.image_read_indexes.push_back(read_fact->second);
+                    }
+                    for (const auto& scalar : evaluated.values) {
+                        const Address candidate_entry{
+                            scalar.address_space.value_or(caller.graph->function.entry.space), scalar.bits};
+                        target_fact.candidate_entries.push_back(candidate_entry);
+                        if (const auto functions_at_entry = function_indexes_by_entry.find(candidate_entry);
+                            functions_at_entry != function_indexes_by_entry.end()) {
+                            target_fact.candidate_function_indexes.insert(
+                                target_fact.candidate_function_indexes.end(),
+                                functions_at_entry->second.begin(), functions_at_entry->second.end());
+                        }
+                    }
+                    std::ranges::sort(target_fact.candidate_entries);
+                    target_fact.candidate_entries.erase(
+                        std::unique(target_fact.candidate_entries.begin(), target_fact.candidate_entries.end()),
+                        target_fact.candidate_entries.end());
+                    std::ranges::sort(target_fact.candidate_function_indexes);
+                    target_fact.candidate_function_indexes.erase(
+                        std::unique(target_fact.candidate_function_indexes.begin(),
+                                    target_fact.candidate_function_indexes.end()),
+                        target_fact.candidate_function_indexes.end());
+                    std::ranges::sort(target_fact.image_read_indexes);
+                    target_fact.image_read_indexes.erase(
+                        std::unique(target_fact.image_read_indexes.begin(), target_fact.image_read_indexes.end()),
+                        target_fact.image_read_indexes.end());
+                    if (target_fact.image_read_indexes.empty() && target_fact.candidate_entries.empty())
+                        continue;
+
+                    static_dispatch_candidate_count += target_fact.candidate_entries.size();
+                    if (!evaluated.complete) {
+                        model->complete = false;
+                        model->frontiers.push_back(SemanticFrontier{
+                            evaluated.incomplete_reason.empty() ? "static_dispatch_expression_unresolved"
+                                                               : evaluated.incomplete_reason,
+                            call_operation->second, std::nullopt,
+                            "Static image traversal retained its known candidates but could not resolve every target-expression path."});
+                    }
+                    if (!target_fact.candidate_entries.empty())
+                        analysis_target_overlay->facts_by_call_site.insert_or_assign(
+                            call.id, GlobalDfgAnalysisCallTargetFact{call.id, {}, target_fact.candidate_entries, true});
+                    model->indirect_call_targets.push_back(std::move(target_fact));
+                }
+            }
+        } else {
+            model->complete = false;
+            model->frontiers.push_back(SemanticFrontier{
+                "static_dispatch_inventory_partial", std::nullopt, std::nullopt,
+                "Automatic target feedback was skipped because the model did not include every installed function body."});
+        }
+        std::string overlay_identity{"recode.class_recovery.query_target_overlay.v1"};
+        append_component(overlay_identity, program_identity);
+        append_integer(overlay_identity, analysis_target_overlay->facts_by_call_site.size());
+        for (const auto& [call_site, fact] : analysis_target_overlay->facts_by_call_site) {
+            append_component(overlay_identity, call_site);
+            append_integer(overlay_identity, fact.residual_unknown ? 1U : 0U);
+            append_integer(overlay_identity, fact.candidate_entries.size());
+            for (const auto& entry : fact.candidate_entries) {
+                append_component(overlay_identity, entry.space.name());
+                append_integer(overlay_identity, entry.offset);
+            }
+        }
+        analysis_target_overlay->session_identity =
+            "psm-target-view-sha256-v1-" + recode::core::hypothesis_digest_hex(overlay_identity);
+        span.attribute("class_recovery.static_dispatch_queries",
+                       static_cast<std::int64_t>(static_dispatch_queries));
+        span.attribute("class_recovery.static_dispatch_candidate_count",
+                       static_cast<std::int64_t>(static_dispatch_candidate_count));
+        span.attribute("class_recovery.machine_data_read_fact_count",
+                       static_cast<std::int64_t>(model->machine_data_reads.size()));
+        span.attribute("class_recovery.indirect_call_fact_count",
+                       static_cast<std::int64_t>(model->indirect_call_targets.size()));
+        span.attribute("class_recovery.target_query_overlay_epoch",
+                       static_cast<std::int64_t>(analysis_target_overlay->epoch));
+
+        // Resolve call bindings against one pinned target epoch. The relation row includes the static callsite and
+        // a per-guard context, so two calls to the same callee never become one unconditional formal-value union.
+        std::uint64_t interprocedural_work{};
+        bool call_work_exhausted = false;
+        for (auto& caller : work) {
+            // One scratch index serves every callsite in this function. Building it once keeps address rebasing
+            // linear in the caller body even when many ABI formals refer to adjusted receiver values.
+            std::unordered_map<GlobalDfgId, const GlobalDfgValue*> caller_values;
+            std::unordered_map<GlobalDfgId, const GlobalDfgOperation*> caller_operations;
+            caller_values.reserve(caller.graph->values.size());
+            caller_operations.reserve(caller.graph->operations.size());
+            for (const auto& value : caller.graph->values)
+                caller_values.emplace(value.id, &value);
+            for (const auto& operation : caller.graph->operations)
+                caller_operations.emplace(operation.id, &operation);
+            for (const auto& call : caller.graph->call_boundaries) {
+                if (call_work_exhausted)
+                    break;
+                const auto call_operation = caller.operation_occurrences.find(call.operation);
+                if (call_operation == caller.operation_occurrences.end()) {
+                    model->complete = false;
+                    model->frontiers.push_back(SemanticFrontier{
+                        "call_operation_not_indexed", std::nullopt, std::nullopt,
+                        "A call boundary refers to an operation omitted from the semantic occurrence index."});
+                    continue;
+                }
+                auto query_policy = policy.query;
+                query_policy.expected_graph_version = caller.graph->graph_version;
+                query_policy.expected_target_snapshot_version = inventory.target_snapshot_version;
+                query_policy.analysis_target_overlay = analysis_target_overlay;
+                const auto site = global_dfg.get_call_site_snapshot(call.id, query_policy);
+                if (!site) {
+                    const auto error = site.error();
+                    span.fail(error, "call_site_snapshot");
+                    return std::unexpected(error);
+                }
+                if (site->target_snapshot_version != inventory.target_snapshot_version ||
+                    site->caller_graph_version != caller.graph->graph_version) {
+                    const auto error = Error::make(DiagnosticCode::conflict,
+                                                   "Call target facts changed during semantic model construction");
+                    span.fail(error, "call_target_epoch_changed");
+                    return std::unexpected(error);
+                }
+
+                std::vector<FunctionWork*> callees;
+                for (const auto& target : site->targets.functions) {
+                    const auto target_work = std::ranges::find_if(work, [&](FunctionWork& candidate) {
+                        return candidate.graph->function == target;
+                    });
+                    if (target_work != work.end())
+                        callees.push_back(&*target_work);
+                    else {
+                        model->complete = false;
+                        model->frontiers.push_back(SemanticFrontier{
+                            "call_target_body_not_indexed", call_operation->second, std::nullopt,
+                            "A call target is known to Global DFG but its body is outside this model inventory."});
+                    }
+                }
+                if (callees.empty() && call.direct_target) {
+                    const auto direct = std::ranges::find_if(work, [&](FunctionWork& candidate) {
+                        return candidate.graph->function.entry.offset == *call.direct_target &&
+                               candidate.graph->function.entry.space == caller.graph->function.entry.space;
+                    });
+                    if (direct != work.end())
+                        callees.push_back(&*direct);
+                }
+                // The immutable call-target snapshot is authoritative after direct targets, overlays, and indexed
+                // target bodies have been resolved. `call.residual_unknown_target` is a raw-boundary default that
+                // remains true before query-time resolution, so consulting it here would reopen every resolved
+                // direct call and incorrectly downgrade exact nested return paths.
+                if (site->targets.residual_unknown || callees.empty()) {
+                    model->complete = false;
+                    model->frontiers.push_back(SemanticFrontier{
+                        callees.empty() ? "call_target_unresolved" : "call_target_residual_unknown",
+                        call_operation->second, std::nullopt,
+                        "The call has an unresolved target alternative; known targets remain indexed separately."});
+                }
+
+                const auto invocation_context = [&](std::string_view guard,
+                                                    SemanticEvidenceStrength strength,
+                                                    std::optional<std::uint32_t> subject) {
+                    const auto call_operation_record = std::ranges::find(
+                        caller.graph->operations, call.operation, &GlobalDfgOperation::id);
+                    auto [caller_predicates, caller_guard_alternatives] =
+                        call_operation_record == caller.graph->operations.end()
+                            ? std::pair{std::vector<SemanticGuardPredicate>{},
+                                        std::vector<SemanticGuardAlternative>{}}
+                            : operation_guard_facts(caller, call_operation_record->id);
+                    // Caller path conditions are typed SSA facts. Keep those atoms beside the invocation binding
+                    // so shared callee observations can be projected into each distinct caller context.
+                    std::string key = "call:" + caller.function_anchor + ":" + call.id + ":" +
+                                      std::string{guard};
+                    for (const auto& predicate_fact : caller_predicates)
+                        key += ":edge=" + std::to_string(predicate_fact.alternative_group) + "/" +
+                               std::to_string(predicate_fact.controlling_edge);
+                    const std::string predicate = "callsite(" + caller.function_anchor + ",op=" +
+                                                  std::to_string(call.operation) + ") && (" +
+                                                  std::string{guard} + ")";
+                    if (!caller_predicates.empty())
+                        subject = caller_predicates.front().left_occurrence;
+                    return intern_context(key, predicate, subject, strength, caller.function_index,
+                                          std::move(caller_predicates),
+                                          std::move(caller_guard_alternatives));
+                };
+                for (const auto* callee : callees) {
+                    std::vector<std::pair<StorageLocation, GlobalDfgId>> formal_bindings;
+                    const auto abi_profile = callee->graph->calling_convention_profile;
+                    if (!abi_profile) {
+                        // A local register read is not automatically a parameter. Without an established profile,
+                        // the service cannot distinguish an incoming argument from arbitrary machine state.
+                        model->complete = false;
+                        model->frontiers.push_back(SemanticFrontier{
+                            "call_input_profile_missing", call_operation->second, std::nullopt,
+                            "The callee has no established ABI profile for mapping entry reads to call arguments."});
+                        continue;
+                    }
+
+                    const auto byte_ranges_overlap = [](const StorageLocation& left,
+                                                        const StorageLocation& right) {
+                        if (left.space != right.space || left.size == 0U || right.size == 0U ||
+                            left.offset > std::numeric_limits<std::uint64_t>::max() - left.size ||
+                            right.offset > std::numeric_limits<std::uint64_t>::max() - right.size)
+                            return false;
+                        return left.offset < right.offset + right.size &&
+                               right.offset < left.offset + left.size;
+                    };
+                    const auto is_abi_register_argument = [&](const StorageLocation& storage) {
+                        return std::ranges::any_of(abi_profile->argument_register_slots,
+                            [&](const recode::core::AbiRegisterSlot& slot) {
+                                return byte_ranges_overlap(storage, slot.storage);
+                            });
+                    };
+                    const auto append_formal_binding = [&](StorageLocation query_storage,
+                                                           GlobalDfgId destination_value) {
+                        const auto duplicate = std::ranges::find_if(formal_bindings,
+                            [&](const auto& binding) {
+                                return binding.first == query_storage &&
+                                       binding.second == destination_value;
+                            });
+                        if (duplicate == formal_bindings.end())
+                            formal_bindings.emplace_back(std::move(query_storage), destination_value);
+                    };
+
+                    // Register parameters are selected by the ABI's declared physical slots. This excludes
+                    // unrelated entry reads such as RSP, preserved registers, and unassigned scratch state.
+                    for (const auto& read : callee->graph->local_input_reads) {
+                        if (!is_abi_register_argument(read.storage))
+                            continue;
+                        const auto formal_value = std::ranges::find_if(
+                            callee->graph->values, [&](const GlobalDfgValue& value) {
+                                return value.kind == GlobalDfgValueKind::local_entry &&
+                                       value.storage == read.storage;
+                            });
+                        if (formal_value != callee->graph->values.end())
+                            append_formal_binding(read.storage, formal_value->id);
+                    }
+
+                    // Stack parameters have no persistent local-entry SSA value: they are LOAD results addressed
+                    // through the callee's established entry RSP. Querying the ABI stack slot at each such LOAD
+                    // binds its contents to that destination value while preserving the memory dereference.
+                    const auto stack_pointer = callee->graph->effect_profile
+                        ? callee->graph->effect_profile->stack_pointer : std::nullopt;
+                    if (stack_pointer) {
+                        for (const auto& access : callee->graph->memory_accesses) {
+                            if (access.is_write || !access.content_value || !access.normalized_base ||
+                                *access.normalized_base != *stack_pointer || !access.normalized_offset ||
+                                *access.normalized_offset < static_cast<std::int64_t>(
+                                    abi_profile->first_stack_argument_offset_from_entry_sp))
+                                continue;
+                            const auto formal_location = StorageLocation{
+                                "stack", static_cast<std::uint64_t>(*access.normalized_offset), access.size_bytes};
+                            const auto formal_value = callee->value_occurrences.find(*access.content_value);
+                            if (formal_value != callee->value_occurrences.end())
+                                append_formal_binding(formal_location, *access.content_value);
+                        }
+                    }
+
+                    std::ranges::sort(formal_bindings, [](const auto& left, const auto& right) {
+                        return std::tuple{left.first.space.name(), left.first.offset, left.first.size, left.second} <
+                               std::tuple{right.first.space.name(), right.first.offset, right.first.size, right.second};
+                    });
+                    for (const auto& [formal_storage, formal_value_id] : formal_bindings) {
+                        if (++interprocedural_work > policy.maximum_work_items) {
+                            call_work_exhausted = true;
+                            model->complete = false;
+                            model->frontiers.push_back(SemanticFrontier{
+                                "interprocedural_work_budget", call_operation->second, std::nullopt,
+                                "The call-binding work budget ended before every argument and return was resolved."});
+                            break;
+                        }
+                        const auto formal_value = std::ranges::find(
+                            callee->graph->values, formal_value_id, &GlobalDfgValue::id);
+                        const auto formal_occurrence = callee->value_occurrences.find(formal_value_id);
+                        if (formal_value == callee->graph->values.end() ||
+                            formal_occurrence == callee->value_occurrences.end()) {
+                            model->complete = false;
+                            model->frontiers.push_back(SemanticFrontier{
+                                "callee_formal_value_missing", call_operation->second, std::nullopt,
+                                "An ABI argument location has no indexed callee value occurrence."});
+                            continue;
+                        }
+                        std::optional<GlobalDfgResolutionResult> resolved_storage;
+                        const CallInputCacheKey cache_key{caller.function_anchor + ":" + call.id,
+                                                          formal_storage.space.name(), formal_storage.offset,
+                                                          formal_storage.size};
+                        if (const auto cached = pointer_call_input_cache.find(cache_key);
+                            cached != pointer_call_input_cache.end()) {
+                            resolved_storage = cached->second;
+                        } else {
+                            const auto resolution = global_dfg.resolve_call_input(
+                                call.id, GlobalDfgLocation{formal_storage, false, {}}, query_policy);
+                            ++model->statistics.call_input_queries;
+                            if (!resolution) {
+                                model->complete = false;
+                                model->frontiers.push_back(SemanticFrontier{
+                                    "call_input_resolution_failed", formal_occurrence->second, std::nullopt,
+                                    "Global DFG could not resolve the callsite-matched caller value for this entry "
+                                    "slice."});
+                                continue;
+                            }
+                            resolved_storage = *resolution;
+                        }
+                        const auto* resolved = &*resolved_storage;
+                        if (resolved->has_unresolved_remainder) {
+                            model->complete = false;
+                            model->frontiers.push_back(SemanticFrontier{
+                                resolved->incomplete_reason.empty() ? "call_input_incomplete"
+                                                                   : resolved->incomplete_reason,
+                                formal_occurrence->second, std::nullopt,
+                                "Caller-to-formal binding includes an unresolved route or target remainder."});
+                        }
+                        for (const auto& alternative : resolved->alternatives) {
+                            if (!alternative.value.function)
+                                continue;
+                            FunctionWork* source_work{};
+                            if (alternative.value.graph_version) {
+                                source_work = find_work(*alternative.value.function,
+                                                        *alternative.value.graph_version);
+                            } else if (alternative.value.kind == GlobalDfgValueKind::local_entry) {
+                                // Sparse implicit-entry references intentionally omit a process graph revision.
+                                // The analysis inventory is pinned for this build, so the stable function anchor
+                                // identifies the sole eligible graph without inventing a node ID or revision.
+                                const auto source_manifest = work_by_anchor.find(
+                                    make_function_anchor(*alternative.value.function));
+                                if (source_manifest != work_by_anchor.end())
+                                    source_work = source_manifest->second;
+                            }
+                            if (!source_work)
+                                continue;
+                            auto source_value_id = alternative.value.value_id;
+                            // Global DFG deliberately represents an unchanged sparse entry as an implicit reference
+                            // without fabricating a persistent node ID. Rebind it only when the source graph
+                            // contains the exact same local-entry storage occurrence.
+                            if (!source_value_id && alternative.value.kind == GlobalDfgValueKind::local_entry &&
+                                alternative.value.storage) {
+                                const auto source_entry = std::ranges::find_if(
+                                    source_work->graph->values, [&](const GlobalDfgValue& value) {
+                                        return value.kind == GlobalDfgValueKind::local_entry && value.storage &&
+                                               *value.storage == *alternative.value.storage;
+                                    });
+                                if (source_entry != source_work->graph->values.end())
+                                    source_value_id = source_entry->id;
+                            }
+                            if (!source_value_id)
+                                continue;
+                            const auto source_occurrence = source_work->value_occurrences.find(*source_value_id);
+                            if (source_occurrence == source_work->value_occurrences.end())
+                                continue;
+                            const auto strength = proof_strength(alternative.certainty);
+                            const auto context = invocation_context(alternative.guard, strength,
+                                                                   formal_occurrence->second);
+                            const auto source_value = std::ranges::find(source_work->graph->values,
+                                                                        *source_value_id, &GlobalDfgValue::id);
+                            const auto source_bits = source_value == source_work->graph->values.end()
+                                                         ? std::nullopt
+                                                         : full_bit_range(source_value->storage);
+                            const auto destination_bits = full_bit_range(formal_value->storage);
+                            model->relations.push_back(SemanticRelationFact{
+                                SemanticRelationKind::call_argument, source_occurrence->second,
+                                formal_occurrence->second, source_bits, destination_bits,
+                                call_operation->second, context, {call_operation->second}, strength,
+                                alternative.guard, SemanticTransformationKind::call_argument});
+                            if (source_bits && destination_bits && source_bits->end_bit == destination_bits->end_bit)
+                                model->relations.push_back(SemanticRelationFact{
+                                    SemanticRelationKind::exact_bits, source_occurrence->second,
+                                    formal_occurrence->second, source_bits, destination_bits,
+                                    call_operation->second, context, {call_operation->second}, strength,
+                                    alternative.guard, SemanticTransformationKind::call_argument});
+                            if (source_work == &caller) {
+                                // The call binding alone identifies the actual receiver value. Preserve its exact
+                                // local adjustment steps under this invocation context so downstream clients can
+                                // compose caller-relative and callee-relative field offsets safely.
+                                std::set<GlobalDfgId> active_address_values;
+                                const auto actual_address = resolve_address_expression(
+                                    *caller.graph, *source_value_id, caller_values, caller_operations,
+                                    policy.maximum_address_expression_depth, active_address_values,
+                                    &caller.preserved_call_effect_inputs);
+                                append_address_adjustment_relations(
+                                    caller, actual_address, call_operation->second, context, alternative.guard,
+                                    strength, std::nullopt, std::nullopt);
+                            }
+                        }
+                    }
+                }
+
+                if (call.kind == GlobalDfgCallKind::tail || call_work_exhausted)
+                    continue;
+                std::vector<const GlobalDfgValue*> effects;
+                for (const auto& value : caller.graph->values)
+                    if (value.kind == GlobalDfgValueKind::call_effect && value.call_site == call.id && value.storage)
+                        effects.push_back(&value);
+                std::ranges::sort(effects, [](const GlobalDfgValue* left, const GlobalDfgValue* right) {
+                    return std::tuple{left->storage->space.name(), left->storage->offset, left->storage->size} <
+                           std::tuple{right->storage->space.name(), right->storage->offset, right->storage->size};
+                });
+                for (const auto* effect : effects) {
+                    if (++interprocedural_work > policy.maximum_work_items) {
+                        call_work_exhausted = true;
+                        model->complete = false;
+                        model->frontiers.push_back(SemanticFrontier{
+                            "interprocedural_work_budget", call_operation->second, std::nullopt,
+                            "The call-binding work budget ended before every return effect was resolved."});
+                        break;
+                    }
+                    const auto effect_occurrence = caller.value_occurrences.find(effect->id);
+                    if (effect_occurrence == caller.value_occurrences.end())
+                        continue;
+                    const auto resolved = global_dfg.resolve_call_output(
+                        call.id, GlobalDfgLocation{*effect->storage, false, {}}, query_policy);
+                    ++model->statistics.call_output_queries;
+                    if (!resolved) {
+                        model->complete = false;
+                        model->frontiers.push_back(SemanticFrontier{
+                            "call_return_resolution_failed", effect_occurrence->second, std::nullopt,
+                            "Global DFG could not resolve the return-state alternatives for this caller effect."});
+                        continue;
+                    }
+                    if (resolved->has_unresolved_remainder) {
+                        model->complete = false;
+                        model->frontiers.push_back(SemanticFrontier{
+                            resolved->incomplete_reason.empty() ? "call_return_incomplete"
+                                                               : resolved->incomplete_reason,
+                            effect_occurrence->second, std::nullopt,
+                            "Callee return binding includes an unresolved target, clobber, or execution path."});
+                    }
+                    for (const auto& alternative : resolved->alternatives) {
+                        if (!alternative.value.function || !alternative.value.graph_version ||
+                            !alternative.value.value_id)
+                            continue;
+                        auto* source_work = find_work(*alternative.value.function,
+                                                      *alternative.value.graph_version);
+                        if (!source_work)
+                            continue;
+                        const auto source_occurrence = source_work->value_occurrences.find(
+                            *alternative.value.value_id);
+                        if (source_occurrence == source_work->value_occurrences.end())
+                            continue;
+                        const auto strength = proof_strength(alternative.certainty);
+                        const auto context = invocation_context(alternative.guard, strength, effect_occurrence->second);
+                        const auto source_value = std::ranges::find(source_work->graph->values,
+                                                                    *alternative.value.value_id,
+                                                                    &GlobalDfgValue::id);
+                        const auto source_bits = source_value == source_work->graph->values.end()
+                                                     ? std::nullopt
+                                                     : full_bit_range(source_value->storage);
+                        const auto destination_bits = full_bit_range(effect->storage);
+                        model->relations.push_back(SemanticRelationFact{
+                            SemanticRelationKind::call_return, source_occurrence->second,
+                            effect_occurrence->second, source_bits, destination_bits, call_operation->second,
+                            context, {call_operation->second}, strength, alternative.guard,
+                            SemanticTransformationKind::call_return});
+                        if (source_bits && destination_bits && source_bits->end_bit == destination_bits->end_bit)
+                            model->relations.push_back(SemanticRelationFact{
+                                SemanticRelationKind::exact_bits, source_occurrence->second,
+                                effect_occurrence->second, source_bits, destination_bits,
+                                call_operation->second, context, {call_operation->second}, strength,
+                                alternative.guard, SemanticTransformationKind::call_return});
+                    }
+                }
+            }
+        }
+
+        // Exact parameter and return mappings inherit pointer interpretation without joining unrelated callsites.
+        // The derived same-object links stay scoped to each transfer relation's context and boundary.
+        propagate_pointer_views(*model, policy.maximum_pointer_transfer_depth);
+
+        // Return-only pointer arithmetic is not visited by the memory-address scanner above. Recover its exact
+        // signed adjustment only after call and field evidence have identified the base as a pointer; this keeps
+        // ordinary integer additions out of the object-view graph while exposing covariant-return and thunk paths.
+        using PointerContextState = std::pair<std::uint32_t, SemanticEvidenceStrength>;
+        std::map<std::uint32_t, std::set<PointerContextState>> pointer_states_by_occurrence;
+        const auto no_context = std::numeric_limits<std::uint32_t>::max();
+        for (const auto& evidence : model->type_evidence) {
+            if (evidence.kind != SemanticTypeKind::data_pointer || evidence.bit_width == 0U ||
+                evidence.strength == SemanticEvidenceStrength::unknown)
+                continue;
+            pointer_states_by_occurrence[evidence.subject_occurrence].emplace(
+                evidence.context_id, evidence.strength);
+        }
+
+        using PointerAdjustmentCandidate =
+            std::tuple<std::size_t, AddressAdjustment, std::uint32_t, std::uint32_t, std::uint32_t>;
+        std::vector<PointerAdjustmentCandidate> pointer_adjustments;
+        std::set<std::tuple<std::size_t, GlobalDfgId, GlobalDfgId, GlobalDfgId, std::int64_t>>
+            pointer_adjustment_candidates;
+        for (std::size_t function_index = 0; function_index < work.size(); ++function_index) {
+            const auto& owner = work[function_index];
+            std::unordered_map<GlobalDfgId, const GlobalDfgValue*> values;
+            std::unordered_map<GlobalDfgId, const GlobalDfgOperation*> operations;
+            values.reserve(owner.graph->values.size());
+            operations.reserve(owner.graph->operations.size());
+            for (const auto& value : owner.graph->values)
+                values.emplace(value.id, &value);
+            for (const auto& operation : owner.graph->operations)
+                operations.emplace(operation.id, &operation);
+            for (const auto& operation : owner.graph->operations) {
+                if (!operation.output || (operation.low_pcode.opcode != PcodeOpcode::int_add &&
+                                          operation.low_pcode.opcode != PcodeOpcode::ptradd &&
+                                          operation.low_pcode.opcode != PcodeOpcode::ptrsub))
+                    continue;
+                std::set<GlobalDfgId> active_values;
+                const auto expression = resolve_address_expression(
+                    *owner.graph, *operation.output, values, operations,
+                    policy.maximum_address_expression_depth, active_values,
+                    &owner.preserved_call_effect_inputs);
+                if (!expression.complete)
+                    continue;
+                for (const auto& adjustment : expression.adjustments) {
+                    const auto source = owner.value_occurrences.find(adjustment.source_value);
+                    const auto destination = owner.value_occurrences.find(adjustment.destination_value);
+                    const auto boundary = owner.operation_occurrences.find(adjustment.operation);
+                    if (source == owner.value_occurrences.end() || destination == owner.value_occurrences.end() ||
+                        boundary == owner.operation_occurrences.end() ||
+                        !pointer_adjustment_candidates.emplace(
+                            function_index, adjustment.source_value, adjustment.destination_value,
+                            adjustment.operation, adjustment.byte_displacement).second)
+                        continue;
+                    pointer_adjustments.emplace_back(
+                        function_index, adjustment, source->second, destination->second, boundary->second);
+                }
+            }
+        }
+
+        using AddressRelationKey =
+            std::tuple<std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::int64_t, std::string>;
+        std::set<AddressRelationKey> emitted_pointer_adjustments;
+        for (const auto& relation : model->relations) {
+            if (relation.kind == SemanticRelationKind::address_expression && relation.byte_displacement)
+                emitted_pointer_adjustments.emplace(
+                    relation.source_occurrence, relation.destination_occurrence,
+                    relation.boundary_occurrence.value_or(no_context), relation.context_id,
+                    *relation.byte_displacement, relation.guard);
+        }
+        std::map<std::pair<std::size_t, GlobalDfgId>, std::uint32_t> local_adjustment_contexts;
+        std::map<std::pair<std::uint32_t, std::uint32_t>, std::uint32_t> combined_adjustment_contexts;
+        std::uint64_t pointer_adjustment_work_items{};
+        bool pointer_adjustment_budget_exhausted{};
+        // Guard strings are explanatory renderings; exact textual repetition is redundant while structured edge
+        // identities remain in the context table and preserve distinct branch provenance.
+        const auto combine_guard_text = [](std::string_view first, std::string_view second) {
+            if (first.empty() || first == "true")
+                return std::string{second.empty() ? "true" : second};
+            if (second.empty() || second == "true" || first == second)
+                return std::string{first};
+            return "(" + std::string{first} + ") && (" + std::string{second} + ")";
+        };
+        const auto local_adjustment_context = [&](const FunctionWork& owner, GlobalDfgId operation_id) {
+            const auto cache_key = std::pair{owner.function_index, operation_id};
+            if (const auto cached = local_adjustment_contexts.find(cache_key);
+                cached != local_adjustment_contexts.end())
+                return cached->second;
+            std::string guard{"unknown"};
+            std::vector<SemanticGuardPredicate> predicates;
+            std::vector<SemanticGuardAlternative> alternatives;
+            bool guard_complete{};
+            if (const auto found = owner.graph->operation_guards.find(operation_id);
+                found != owner.graph->operation_guards.end()) {
+                guard = found->second.expression;
+                auto mapped = operation_guard_facts(owner, operation_id);
+                predicates = std::move(mapped.first);
+                alternatives = std::move(mapped.second);
+                guard_complete = guard == "true" ||
+                    (found->second.typed_alternatives_complete && found->second.typed_route_coverage_complete &&
+                     std::ranges::all_of(alternatives, &SemanticGuardAlternative::complete));
+            }
+            std::string key = "pointer_adjustment_local:" + owner.function_anchor + ":" +
+                              std::to_string(operation_id) + ":" + guard;
+            for (const auto& predicate : predicates)
+                key += ":edge=" + std::to_string(predicate.alternative_group) + "/" +
+                       std::to_string(predicate.controlling_edge);
+            const auto strength = !guard_complete ? SemanticEvidenceStrength::unknown
+                : guard == "true" ? SemanticEvidenceStrength::must : SemanticEvidenceStrength::may;
+            const auto context = intern_context(
+                std::move(key), guard, std::nullopt, strength, owner.function_index,
+                std::move(predicates), std::move(alternatives));
+            local_adjustment_contexts.emplace(cache_key, context);
+            return context;
+        };
+        const auto combined_adjustment_context = [&](std::uint32_t source_context,
+                                                      std::uint32_t local_context) {
+            if (source_context == no_context)
+                return local_context;
+            const auto& local = model->contexts[local_context];
+            if (local.predicate == "true")
+                return source_context;
+            const auto cache_key = std::pair{source_context, local_context};
+            if (const auto cached = combined_adjustment_contexts.find(cache_key);
+                cached != combined_adjustment_contexts.end())
+                return cached->second;
+            const auto source = model->contexts[source_context];
+            const bool same_scoped_guard = !source.guard_alternatives.empty() &&
+                !local.guard_alternatives.empty() && source.function_index == local.function_index &&
+                source.predicate == local.predicate &&
+                source.typed_predicates.size() == local.typed_predicates.size() &&
+                std::ranges::equal(source.typed_predicates, local.typed_predicates, same_guard_predicate) &&
+                source.guard_alternatives.size() == local.guard_alternatives.size() &&
+                std::ranges::equal(source.guard_alternatives, local.guard_alternatives, same_guard_route);
+            std::string combined_predicate;
+            if (same_scoped_guard) {
+                // Reapplying the identical local guard is idempotent, but only when edge and function scope match.
+                combined_predicate = source.predicate;
+            } else if (!source.predicate.empty() && source.predicate == local.predicate) {
+                // The readable expression is proposition-only; keep it idempotent when both sides render the same
+                // formula, while the structured route table below retains each edge and function provenance.
+                combined_predicate = source.predicate;
+            } else if (source.predicate.empty() || source.predicate == "true") {
+                combined_predicate = local.predicate;
+            } else if (local.predicate.empty() || local.predicate == "true") {
+                combined_predicate = source.predicate;
+            } else {
+                combined_predicate = combine_guard_text(source.predicate, local.predicate);
+            }
+            auto predicates = source.typed_predicates;
+            predicates.insert(predicates.end(), local.typed_predicates.begin(), local.typed_predicates.end());
+            std::vector<SemanticGuardAlternative> source_routes = source.guard_alternatives;
+            std::vector<SemanticGuardAlternative> local_routes = local.guard_alternatives;
+            if (source_routes.empty())
+                source_routes.push_back(SemanticGuardAlternative{source.typed_predicates,
+                    source.strength != SemanticEvidenceStrength::unknown});
+            if (local_routes.empty())
+                local_routes.push_back(SemanticGuardAlternative{local.typed_predicates,
+                    local.strength != SemanticEvidenceStrength::unknown});
+            std::vector<SemanticGuardAlternative> combined_routes;
+            if (!source_routes.empty() && !local_routes.empty() &&
+                source_routes.size() > policy.maximum_work_items / local_routes.size()) {
+                model->complete = false;
+                model->frontiers.push_back(SemanticFrontier{
+                    "pointer_adjustment_guard_budget", std::nullopt, std::nullopt,
+                    "The pointer-view guard conjunction exceeded the configured work-item budget."});
+                combined_routes.push_back(SemanticGuardAlternative{{}, false});
+            } else {
+                combined_routes.reserve(source_routes.size() * local_routes.size());
+                for (const auto& source_route : source_routes) {
+                    for (const auto& local_route : local_routes) {
+                        SemanticGuardAlternative route;
+                        route.complete = source_route.complete && local_route.complete;
+                        route.predicates = source_route.predicates;
+                        route.predicates.insert(route.predicates.end(), local_route.predicates.begin(),
+                                                local_route.predicates.end());
+                        combined_routes.push_back(std::move(route));
+                    }
+                }
+            }
+            const auto subject = source.subject_occurrence == local.subject_occurrence
+                ? source.subject_occurrence : std::nullopt;
+            const auto strength = static_cast<SemanticEvidenceStrength>(std::max(
+                std::to_underlying(source.strength), std::to_underlying(local.strength)));
+            const auto combined = intern_context(
+                "pointer_adjustment_conjunction:" + std::to_string(source_context) + ":" +
+                    std::to_string(local_context),
+                combined_predicate, subject, strength, local.function_index,
+                std::move(predicates), std::move(combined_routes));
+            for (const auto alternative : source.alternative_contexts) {
+                auto& alternatives = model->contexts[combined].alternative_contexts;
+                if (std::ranges::find(alternatives, alternative) == alternatives.end())
+                    alternatives.push_back(alternative);
+            }
+            combined_adjustment_contexts.emplace(cache_key, combined);
+            return combined;
+        };
+
+        bool pointer_adjustments_changed = true;
+        while (pointer_adjustments_changed && !pointer_adjustment_budget_exhausted) {
+            pointer_adjustments_changed = false;
+            for (const auto& [function_index, adjustment, source_occurrence,
+                              destination_occurrence, boundary_occurrence] : pointer_adjustments) {
+                if (function_index >= work.size())
+                    continue;
+                auto& owner = work[function_index];
+                const auto source_states = pointer_states_by_occurrence.find(source_occurrence);
+                if (source_states == pointer_states_by_occurrence.end())
+                    continue;
+                const auto local_context = local_adjustment_context(owner, adjustment.operation);
+                const auto local_guard = model->contexts[local_context].predicate;
+                const auto& guard_context = model->contexts[local_context];
+                const bool guard_is_complete = guard_context.strength != SemanticEvidenceStrength::unknown;
+                const auto state_snapshot = source_states->second;
+                for (const auto& [source_context, source_strength] : state_snapshot) {
+                    if (++pointer_adjustment_work_items > policy.maximum_work_items) {
+                        pointer_adjustment_budget_exhausted = true;
+                        model->complete = false;
+                        model->frontiers.push_back(SemanticFrontier{
+                            "pointer_adjustment_work_budget", source_occurrence, std::nullopt,
+                            "The pointer-adjustment worklist stopped before every pointer-valued arithmetic step "
+                            "was indexed."});
+                        break;
+                    }
+                    const auto context = combined_adjustment_context(source_context, local_context);
+                    const auto strength = guard_is_complete
+                        ? static_cast<SemanticEvidenceStrength>(std::max(
+                              std::to_underlying(source_strength),
+                              std::to_underlying(SemanticEvidenceStrength::must)))
+                        : SemanticEvidenceStrength::unknown;
+                    const AddressRelationKey relation_key{
+                        source_occurrence, destination_occurrence, boundary_occurrence, context,
+                        adjustment.byte_displacement,
+                        source_context == no_context || source_context >= model->contexts.size()
+                            ? local_guard
+                            : combine_guard_text(model->contexts[source_context].predicate, local_guard)};
+                    if (emitted_pointer_adjustments.insert(relation_key).second) {
+                        const auto operation_occurrence = owner.operation_occurrences.find(adjustment.operation);
+                        std::vector<std::uint32_t> supports{source_occurrence, destination_occurrence};
+                        if (operation_occurrence != owner.operation_occurrences.end())
+                            supports.push_back(operation_occurrence->second);
+                        model->relations.push_back(SemanticRelationFact{
+                            SemanticRelationKind::address_expression, source_occurrence, destination_occurrence,
+                            std::nullopt, std::nullopt, boundary_occurrence, context, std::move(supports),
+                            strength, std::get<5>(relation_key), SemanticTransformationKind::address_calculation,
+                            {}, adjustment.byte_displacement});
+                        ++address_adjustment_relation_count;
+                    }
+                    if (strength == SemanticEvidenceStrength::unknown)
+                        continue;
+                    const PointerContextState destination_state{context, strength};
+                    if (pointer_states_by_occurrence[destination_occurrence].insert(destination_state).second)
+                        pointer_adjustments_changed = true;
+                }
+                if (pointer_adjustment_budget_exhausted)
+                    break;
+            }
+        }
+        propagate_pointer_views(*model, policy.maximum_pointer_transfer_depth);
+
+        for (std::size_t parent_group = 0; parent_group < model->object_groups.size(); ++parent_group) {
+            const auto roots = model->object_groups[parent_group].root_occurrences;
+            for (const auto root_occurrence : roots) {
+                const auto stable = stable_node_reference(*model, root_occurrence);
+                if (!stable)
+                    continue;
+                const auto function = std::ranges::find(model->functions, stable->function_anchor,
+                                                        &SemanticFunctionManifest::function_anchor);
+                if (function == model->functions.end())
+                    continue;
+                const auto function_index = static_cast<std::uint32_t>(function - model->functions.begin());
+                auto* source = function_index < work.size() ? &work[function_index] : nullptr;
+                if (!source)
+                    continue;
+                const auto root_value = std::ranges::find(source->graph->values, stable->local_id,
+                                                          &GlobalDfgValue::id);
+                if (root_value == source->graph->values.end() || !root_value->storage)
+                    continue;
+                std::optional<std::int64_t> first;
+                std::optional<std::int64_t> end;
+                for (const auto field_index : model->object_groups[parent_group].field_indexes) {
+                    const auto& field = model->fields[field_index];
+                    if (field.logical_bits)
+                        continue;
+                    const auto width = static_cast<std::int64_t>(field.access_width_bytes);
+                    const auto field_end = checked_add(field.byte_offset, width);
+                    if (!field_end)
+                        continue;
+                    first = first ? std::min(*first, field.byte_offset) : field.byte_offset;
+                    end = end ? std::max(*end, *field_end) : *field_end;
+                }
+                if (!first || !end || *first >= *end)
+                    continue;
+                GlobalDfgQueryPolicy discriminator_policy;
+                discriminator_policy.expected_graph_version = source->graph->graph_version;
+                discriminator_policy.expected_target_snapshot_version = inventory.target_snapshot_version;
+                const auto evidence = global_dfg.analyze_discriminator(
+                    GlobalDfgObjectFamilyCandidate{source->graph->function, *root_value->storage,
+                                                   *first, *end, source->graph->graph_version},
+                    discriminator_policy);
+                if (evidence.incomplete) {
+                    model->complete = false;
+                    model->frontiers.push_back(SemanticFrontier{
+                        evidence.incomplete_reason.empty() ? "discriminator_context_incomplete"
+                                                           : evidence.incomplete_reason,
+                        root_occurrence, static_cast<std::uint32_t>(parent_group),
+                        "Same-object discriminator and caller-context analysis returned an open frontier."});
+                }
+                for (const auto& item_evidence : evidence.evidence) {
+                    if (!item_evidence.same_object_proven || item_evidence.guard.empty() ||
+                        item_evidence.guard.starts_with("unknown") || item_evidence.guard == "unreachable")
+                        continue;
+                    const auto access_function = std::ranges::find_if(work, [&](const FunctionWork& candidate) {
+                        return candidate.graph->function == item_evidence.function;
+                    });
+                    if (access_function == work.end())
+                        continue;
+                    const auto field = access_function->field_indexes.find(item_evidence.field_access);
+                    if (field == access_function->field_indexes.end())
+                        continue;
+                    const auto memory_access = std::ranges::find(access_function->graph->memory_accesses,
+                                                                 item_evidence.field_access,
+                                                                 &GlobalDfgMemoryAccess::id);
+                    std::vector<SemanticGuardPredicate> typed_predicates;
+                    std::vector<SemanticGuardAlternative> guard_alternatives;
+                    if (memory_access != access_function->graph->memory_accesses.end()) {
+                        const auto operation = std::ranges::find(access_function->graph->operations,
+                                                                  memory_access->operation,
+                                                                  &GlobalDfgOperation::id);
+                        if (operation != access_function->graph->operations.end())
+                            std::tie(typed_predicates, guard_alternatives) =
+                                operation_guard_facts(*access_function, operation->id);
+                    }
+                    std::string context_key = "discriminator:" + access_function->function_anchor + ":owner=" +
+                                              std::to_string(root_occurrence) + ":" + item_evidence.guard;
+                    for (const auto& predicate : typed_predicates)
+                        context_key += ":edge=" + std::to_string(predicate.alternative_group) + "/" +
+                                       std::to_string(predicate.controlling_edge);
+                    const auto context_id = intern_context(std::move(context_key), item_evidence.guard,
+                                                          root_occurrence, SemanticEvidenceStrength::must,
+                                                          access_function->function_index,
+                                                          std::move(typed_predicates),
+                                                          std::move(guard_alternatives));
+                    if (item_evidence.kind == GlobalDfgDiscriminatorEvidenceKind::exact_reaching_store &&
+                        item_evidence.discriminator_access && item_evidence.discriminator_value &&
+                        item_evidence.discriminator_offset &&
+                        item_evidence.state_alternatives_complete) {
+                        const auto state_access = std::ranges::find(
+                            access_function->graph->memory_accesses, *item_evidence.discriminator_access,
+                            &GlobalDfgMemoryAccess::id);
+                        const auto field_operation_occurrence = model->fields[field->second].operation_occurrence;
+                        const auto state_store = state_access == access_function->graph->memory_accesses.end()
+                            ? access_function->graph->operations.end()
+                            : std::ranges::find(access_function->graph->operations, state_access->operation,
+                                                &GlobalDfgOperation::id);
+                        if (state_access != access_function->graph->memory_accesses.end() &&
+                            state_access->is_write && state_access->size_bytes > 0U &&
+                            state_store != access_function->graph->operations.end() &&
+                            state_store->low_pcode.opcode == PcodeOpcode::store &&
+                            state_store->inputs.size() >= 3U) {
+                            const auto written_value = access_function->value_occurrences.find(
+                                state_store->inputs[2]);
+                            const auto store_occurrence = access_function->operation_occurrences.find(
+                                state_store->id);
+                            if (written_value != access_function->value_occurrences.end() &&
+                                store_occurrence != access_function->operation_occurrences.end()) {
+                                auto& owner_group = model->object_groups[model->fields[field->second].owner_group];
+                                auto state_fact = std::ranges::find_if(
+                                    model->memory_state_facts, [&](const SemanticMemoryStateFact& fact) {
+                                        return fact.owner_group == owner_group.id &&
+                                               fact.byte_offset == *item_evidence.discriminator_offset &&
+                                               fact.access_width_bytes == state_access->size_bytes &&
+                                               fact.access_operation_occurrence == field_operation_occurrence &&
+                                               fact.context_id == context_id;
+                                    });
+                                if (state_fact == model->memory_state_facts.end()) {
+                                    const auto fact_index = static_cast<std::uint32_t>(
+                                        model->memory_state_facts.size());
+                                    model->memory_state_facts.push_back(SemanticMemoryStateFact{
+                                        owner_group.id, *item_evidence.discriminator_offset,
+                                        state_access->size_bytes, field_operation_occurrence, context_id, {},
+                                        item_evidence.state_alternatives_complete,
+                                        item_evidence.state_certainty == GlobalDfgProofState::must
+                                            ? SemanticEvidenceStrength::must
+                                            : SemanticEvidenceStrength::may});
+                                    owner_group.memory_state_fact_indexes.push_back(fact_index);
+                                    state_fact = std::prev(model->memory_state_facts.end());
+                                }
+                                const auto alternative_guard = item_evidence.state_guard == "unknown"
+                                    ? item_evidence.guard : item_evidence.state_guard;
+                                const SemanticMemoryStateAlternative alternative{
+                                    store_occurrence->second, written_value->second,
+                                    item_evidence.discriminator_value, alternative_guard,
+                                    item_evidence.state_alternative_certainty == GlobalDfgProofState::must
+                                        ? SemanticEvidenceStrength::must
+                                        : SemanticEvidenceStrength::may};
+                                const auto existing_alternative = std::ranges::find_if(
+                                    state_fact->alternatives, [&](const SemanticMemoryStateAlternative& current) {
+                                        return current.source_operation_occurrence ==
+                                                   alternative.source_operation_occurrence &&
+                                               current.value_occurrence == alternative.value_occurrence &&
+                                               current.constant_value == alternative.constant_value &&
+                                               current.guard == alternative.guard;
+                                    });
+                                if (existing_alternative == state_fact->alternatives.end())
+                                    state_fact->alternatives.push_back(alternative);
+                            }
+                        }
+                    }
+                    auto& observation = model->fields[field->second];
+                    observation.context_id = context_id;
+                    observation.guard = item_evidence.guard;
+                    observation.strength = SemanticEvidenceStrength::must;
+                }
+            }
+        }
+
+        for (std::size_t group_index = 0; group_index < model->object_groups.size(); ++group_index) {
+            auto& group = model->object_groups[group_index];
+            for (const auto field_index : group.field_indexes) {
+                const auto content = model->fields[field_index].content_occurrence;
+                if (!content)
+                    continue;
+                for (const auto& [root_key, nested_group] : object_groups_by_root) {
+                    if (root_key.first >= work.size())
+                        continue;
+                    const auto& nested = model->object_groups[nested_group];
+                    if (std::ranges::find(nested.root_occurrences, *content) == nested.root_occurrences.end() ||
+                        nested_group == group.id)
+                        continue;
+                    if (std::ranges::find(group.related_object_groups, nested_group) ==
+                        group.related_object_groups.end())
+                        group.related_object_groups.push_back(nested_group);
+                    model->type_evidence.push_back(SemanticTypeEvidence{
+                        *content, SemanticTypeKind::data_pointer, 0U,
+                        model->fields[field_index].operation_occurrence,
+                        model->fields[field_index].strength, model->fields[field_index].context_id});
+                }
+            }
+        }
+
+        // Materialize only exact, unguarded constant-adjustor field views after local discriminator analysis. Keeping
+        // this projection late prevents cross-function rows from contaminating the caller's local address ranges.
+        telemetry::Span projection_span{"class_recovery.field_projection", telemetry::current_operation_id(),
+                                         telemetry::SpanKind::internal, "class_recovery"};
+        const auto local_field_count = model->fields.size();
+        std::set<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::int64_t>>
+            projected_field_keys;
+        std::map<std::uint32_t, std::vector<std::uint32_t>> eligible_fields_by_formal;
+        std::uint64_t projection_binding_count{};
+        std::uint64_t projection_walk_state_count{};
+        std::uint64_t projection_candidate_field_count{};
+        std::uint64_t field_projection_work_items{};
+        bool projection_budget_exhausted{};
+        std::uint64_t eligible_callee_field_count{};
+        for (std::uint32_t field_index = 0U; field_index < local_field_count; ++field_index) {
+            const auto& field = model->fields[field_index];
+            if (field.owner_group >= model->object_groups.size() || field.guard != "true" ||
+                !field.address_terms.empty())
+                continue;
+            const auto operation_function = model->occurrences[field.operation_occurrence].function_index;
+            for (const auto root : model->object_groups[field.owner_group].root_occurrences) {
+                if (model->occurrences[root].function_index == operation_function) {
+                    eligible_fields_by_formal[root].push_back(field_index);
+                    ++eligible_callee_field_count;
+                }
+            }
+        }
+        projection_span.attribute("class_recovery.eligible_callee_field_count",
+                                 static_cast<std::int64_t>(eligible_callee_field_count));
+        std::map<std::uint32_t, std::vector<const SemanticRelationFact*>> exact_incoming;
+        std::map<std::uint32_t, std::vector<const SemanticRelationFact*>> address_incoming;
+        for (const auto& edge : model->relations) {
+            if (edge.kind == SemanticRelationKind::exact_bits && edge.source_bits && edge.destination_bits &&
+                edge.source_bits->begin_bit == edge.destination_bits->begin_bit &&
+                edge.source_bits->end_bit == edge.destination_bits->end_bit &&
+                model->occurrences[edge.source_occurrence].function_index ==
+                    model->occurrences[edge.destination_occurrence].function_index) {
+                exact_incoming[edge.destination_occurrence].push_back(&edge);
+            } else if (edge.kind == SemanticRelationKind::address_expression && edge.boundary_occurrence &&
+                       edge.byte_displacement) {
+                address_incoming[edge.destination_occurrence].push_back(&edge);
+            }
+        }
+        for (const auto& binding : model->relations) {
+            if (projection_budget_exhausted)
+                break;
+            if (binding.kind != SemanticRelationKind::call_argument ||
+                (binding.strength != SemanticEvidenceStrength::must &&
+                 binding.strength != SemanticEvidenceStrength::may) || !binding.boundary_occurrence ||
+                binding.context_id >= model->contexts.size() ||
+                binding.source_occurrence >= model->occurrences.size() ||
+                binding.destination_occurrence >= model->occurrences.size() ||
+                !binding.source_bits || !binding.destination_bits ||
+                binding.source_bits->begin_bit != 0U || binding.destination_bits->begin_bit != 0U ||
+                binding.source_bits->end_bit == 0U ||
+                binding.source_bits->end_bit != binding.destination_bits->end_bit)
+                continue;
+            const auto candidate_fields = eligible_fields_by_formal.find(binding.destination_occurrence);
+            if (candidate_fields == eligible_fields_by_formal.end())
+                continue;
+            const auto pointer_evidence = std::ranges::find_if(model->type_evidence, [&](const auto& evidence) {
+                return evidence.subject_occurrence == binding.destination_occurrence &&
+                       evidence.kind == SemanticTypeKind::data_pointer && evidence.bit_width != 0U;
+            });
+            if (pointer_evidence == model->type_evidence.end() ||
+                binding.destination_bits->end_bit != pointer_evidence->bit_width)
+                continue;
+            if (++field_projection_work_items > policy.maximum_work_items) {
+                projection_budget_exhausted = true;
+                model->complete = false;
+                model->frontiers.push_back(SemanticFrontier{
+                    "interprocedural_field_projection_budget", binding.boundary_occurrence,
+                    std::nullopt, "The bounded field-projection work budget ended before all call routes were visited."});
+                break;
+            }
+            ++projection_binding_count;
+            const auto caller_function = model->occurrences[binding.source_occurrence].function_index;
+            const auto callee_function = model->occurrences[binding.destination_occurrence].function_index;
+            if (caller_function == callee_function)
+                continue;
+
+            // Walk only exact local copies and the address steps attached to this call alternative. Different roots or
+            // deltas mean the invocation is ambiguous, so no caller-relative field is published for that route.
+            struct AddressWalkState final {
+                /// Caller-side SSA value reached while following the actual pointer backward.
+                std::uint32_t occurrence{};
+                /// Exact signed displacement accumulated from the current value back to its candidate root.
+                std::int64_t displacement{};
+                /// Path-local values used to reject a cyclic route instead of treating it as a complete root.
+                std::vector<std::uint32_t> path;
+            };
+            std::vector<AddressWalkState> pending{{binding.source_occurrence, 0, {binding.source_occurrence}}};
+            std::set<std::pair<std::uint32_t, std::int64_t>> visited_states;
+            std::set<std::pair<std::uint32_t, std::int64_t>> roots;
+            bool route_incomplete{};
+            while (!pending.empty()) {
+                auto state = std::move(pending.back());
+                pending.pop_back();
+                if (state.path.size() > policy.maximum_address_expression_depth) {
+                    route_incomplete = true;
+                    continue;
+                }
+                if (!visited_states.emplace(state.occurrence, state.displacement).second)
+                    continue;
+                if (++field_projection_work_items > policy.maximum_work_items) {
+                    route_incomplete = true;
+                    projection_budget_exhausted = true;
+                    model->complete = false;
+                    model->frontiers.push_back(SemanticFrontier{
+                        "interprocedural_field_projection_budget", binding.boundary_occurrence,
+                        std::nullopt,
+                        "The bounded field-projection work budget ended while tracing an exact receiver route."});
+                    break;
+                }
+                ++projection_walk_state_count;
+                bool advanced{};
+                const auto enqueue_parent = [&](const SemanticRelationFact& edge, std::int64_t displacement) {
+                    const auto source = edge.source_occurrence;
+                    if (std::ranges::find(state.path, source) != state.path.end()) {
+                        route_incomplete = true;
+                        return;
+                    }
+                    auto next = state;
+                    next.occurrence = source;
+                    next.displacement = displacement;
+                    next.path.push_back(source);
+                    pending.push_back(std::move(next));
+                    advanced = true;
+                };
+                if (const auto found = exact_incoming.find(state.occurrence); found != exact_incoming.end()) {
+                    for (const auto* edge : found->second) {
+                        if (model->occurrences[edge->source_occurrence].function_index == caller_function &&
+                            edge->source_bits->begin_bit == 0U && edge->destination_bits->begin_bit == 0U &&
+                            edge->source_bits->end_bit == pointer_evidence->bit_width &&
+                            edge->destination_bits->end_bit == pointer_evidence->bit_width)
+                            enqueue_parent(*edge, state.displacement);
+                    }
+                }
+                if (const auto found = address_incoming.find(state.occurrence); found != address_incoming.end()) {
+                    for (const auto* edge : found->second) {
+                        if (model->occurrences[edge->source_occurrence].function_index != caller_function ||
+                            edge->boundary_occurrence != binding.boundary_occurrence ||
+                            edge->context_id != binding.context_id)
+                            continue;
+                        const auto displacement = checked_add(state.displacement, *edge->byte_displacement);
+                        if (!displacement) {
+                            route_incomplete = true;
+                            continue;
+                        }
+                        enqueue_parent(*edge, *displacement);
+                    }
+                }
+                if (!advanced)
+                    roots.emplace(state.occurrence, state.displacement);
+            }
+            if (projection_budget_exhausted)
+                break;
+            if (route_incomplete || roots.size() != 1U)
+                continue;
+            const auto [caller_root, caller_displacement] = *roots.begin();
+            if (caller_displacement == 0)
+                continue;
+            const auto root_occurrence = model->occurrences[caller_root];
+            const auto caller_group = object_groups_by_root.find(
+                {root_occurrence.function_index, root_occurrence.local_id});
+            std::optional<std::uint32_t> caller_group_id;
+            if (caller_group != object_groups_by_root.end())
+                caller_group_id = caller_group->second;
+            else {
+                // Pointer propagation can create a view group after local field indexing, so consult the published
+                // staging groups when the local memory-access map has no entry for this caller-only receiver.
+                const auto propagated_group = std::ranges::find_if(
+                    model->object_groups, [&](const SemanticObjectGroup& group) {
+                        return std::ranges::find(group.root_occurrences, caller_root) != group.root_occurrences.end();
+                    });
+                if (propagated_group != model->object_groups.end())
+                    caller_group_id = propagated_group->id;
+            }
+            if (!caller_group_id)
+                continue;
+
+            for (const auto field_index : candidate_fields->second) {
+                const auto& field = model->fields[field_index];
+                ++projection_candidate_field_count;
+                const auto& callee_owner = model->object_groups[field.owner_group];
+                if (field.projection_source_field ||
+                    std::ranges::find(callee_owner.root_occurrences, binding.destination_occurrence) ==
+                        callee_owner.root_occurrences.end() ||
+                    model->occurrences[field.operation_occurrence].function_index != callee_function)
+                    continue;
+                const auto rebased_offset = checked_add(caller_displacement, field.byte_offset);
+                if (!rebased_offset)
+                    continue;
+                const auto key = std::tuple{field_index, *caller_group_id, *binding.boundary_occurrence,
+                                            binding.context_id, binding.source_occurrence, caller_displacement};
+                if (!projected_field_keys.insert(key).second)
+                    continue;
+                if (model->fields.size() >= policy.maximum_field_observations) {
+                    projection_budget_exhausted = true;
+                    model->complete = false;
+                    model->frontiers.push_back(SemanticFrontier{
+                        "interprocedural_field_projection_budget", *binding.boundary_occurrence, *caller_group_id,
+                        "The field-observation budget ended before every exact adjustor view could be projected."});
+                    projection_budget_exhausted = true;
+                    break;
+                }
+                auto projected = field;
+                projected.owner_group = *caller_group_id;
+                projected.byte_offset = *rebased_offset;
+                projected.context_id = binding.context_id;
+                projected.guard = binding.guard;
+                projected.strength = binding.strength;
+                projected.projection_source_field = field_index;
+                projected.projection_call_occurrence = *binding.boundary_occurrence;
+                projected.projection_actual_occurrence = binding.source_occurrence;
+                projected.projection_byte_displacement = caller_displacement;
+                const auto projected_index = static_cast<std::uint32_t>(model->fields.size());
+                model->fields.push_back(std::move(projected));
+                model->object_groups[*caller_group_id].field_indexes.push_back(projected_index);
+                ++interprocedural_field_projection_count;
+            }
+        }
+        projection_span.attribute("class_recovery.call_binding_count",
+                                 static_cast<std::int64_t>(projection_binding_count));
+        projection_span.attribute("class_recovery.walk_state_count",
+                                 static_cast<std::int64_t>(projection_walk_state_count));
+        projection_span.attribute("class_recovery.candidate_field_count",
+                                 static_cast<std::int64_t>(projection_candidate_field_count));
+        projection_span.attribute("class_recovery.projected_field_count",
+                                 static_cast<std::int64_t>(interprocedural_field_projection_count));
+        projection_span.result(projection_budget_exhausted ? "partial" : "complete");
+
+        if (policy.is_cancelled && policy.is_cancelled()) {
+            const auto error = Error::make(DiagnosticCode::cancelled,
+                                           "Class recovery was cancelled before model publication");
+            span.fail(error, "cancelled_before_publication");
+            return std::unexpected(error);
+        }
+        auto current_inventory_result = read_inventory_metadata(inventory.functions.size());
+        if (!current_inventory_result) {
+            const auto error = current_inventory_result.error();
+            span.fail(error, "source_inventory_validation");
+            return std::unexpected(error);
+        }
+        const auto current_inventory = std::move(*current_inventory_result);
+        if (current_inventory.target_snapshot_version != inventory.target_snapshot_version ||
+            current_inventory.machine_data_snapshot_version != inventory.machine_data_snapshot_version ||
+            current_inventory.total_function_count != inventory.total_function_count ||
+            current_inventory.functions.size() != inventory.functions.size()) {
+            const auto error = Error::make(DiagnosticCode::conflict,
+                                           "Global DFG changed during semantic model construction");
+            span.fail(error, "source_revision_changed");
+            return std::unexpected(error);
+        }
+        for (std::size_t index = 0; index < inventory.functions.size(); ++index) {
+            if (inventory.functions[index].graph_version != current_inventory.functions[index].graph_version ||
+                inventory.functions[index].function != current_inventory.functions[index].function) {
+                const auto error = Error::make(DiagnosticCode::conflict,
+                                               "A Global DFG body changed during semantic model construction");
+                span.fail(error, "source_body_changed");
+                return std::unexpected(error);
+            }
+        }
+        // Frontiers are created at many independent analysis boundaries. Resolve their coordinates only after all
+        // field, relation, type, and context tables exist so cross-stage evidence can qualify them conservatively.
+        enrich_frontier_coordinates(*model);
+        // Two solver passes can rediscover the same fact through different stages. Keep one interpretation row and
+        // union its provenance before hashing or indexing, so staged discovery is idempotent for clients.
+        const auto [removed_relation_facts, removed_type_evidence] = canonicalize_semantic_facts(*model);
+        derive_observed_layout_shapes(*model);
+        // Publish and fingerprint the same final completeness state; intermediate scans may have accumulated a
+        // frontier without yet clearing the optimistic seed flag.
+        model->complete = model->complete && model->frontiers.empty();
+        model->model_id = make_semantic_model_identity(*model);
+        rebuild_semantic_query_index(*model);
+        span.attribute("class_recovery.function_count", static_cast<std::int64_t>(model->statistics.functions_scanned));
+        span.attribute("class_recovery.operation_count", static_cast<std::int64_t>(model->statistics.operations_scanned));
+        span.attribute("class_recovery.value_count", static_cast<std::int64_t>(model->statistics.values_scanned));
+        span.attribute("class_recovery.machine_data_snapshot_version",
+                       static_cast<std::int64_t>(model->machine_data_snapshot_version));
+        span.attribute("class_recovery.field_count", static_cast<std::int64_t>(model->fields.size()));
+        span.attribute("class_recovery.object_group_count", static_cast<std::int64_t>(model->object_groups.size()));
+        span.attribute("class_recovery.memory_state_fact_count",
+                       static_cast<std::int64_t>(model->memory_state_facts.size()));
+        span.attribute("class_recovery.observed_layout_shape_count",
+                       static_cast<std::int64_t>(model->observed_layout_shapes.size()));
+        span.attribute("class_recovery.frontier_count", static_cast<std::int64_t>(model->frontiers.size()));
+        const auto frontier_coordinate_count = std::ranges::count_if(
+            model->frontiers, [](const SemanticFrontier& frontier) {
+                return frontier.context_id != std::numeric_limits<std::uint32_t>::max() ||
+                       frontier.bit_range.has_value();
+            });
+        span.attribute("class_recovery.frontier_coordinate_count",
+                       static_cast<std::int64_t>(frontier_coordinate_count));
+        span.attribute("class_recovery.typed_guard_route_mapping_count",
+                       static_cast<std::int64_t>(typed_guard_route_mapping_count));
+        span.attribute("class_recovery.typed_guard_atom_mapping_count",
+                       static_cast<std::int64_t>(typed_guard_atom_mapping_count));
+        span.attribute("class_recovery.incomplete_guard_route_mapping_count",
+                       static_cast<std::int64_t>(incomplete_guard_route_mapping_count));
+        span.attribute("class_recovery.masked_guard_operand_mapping_count",
+                       static_cast<std::int64_t>(masked_guard_operand_mapping_count));
+        span.attribute("class_recovery.address_adjustment_relation_count",
+                       static_cast<std::int64_t>(address_adjustment_relation_count));
+        span.attribute("class_recovery.duplicate_relation_fact_count",
+                       static_cast<std::int64_t>(removed_relation_facts));
+        span.attribute("class_recovery.duplicate_type_evidence_count",
+                       static_cast<std::int64_t>(removed_type_evidence));
+        span.attribute("class_recovery.pointer_call_input_query_count",
+                       static_cast<std::int64_t>(pointer_call_input_query_count));
+        span.attribute("class_recovery.pointer_call_address_root_count",
+                       static_cast<std::int64_t>(pointer_call_address_root_count));
+        span.attribute("class_recovery.preserved_call_effect_rebase_count",
+                       static_cast<std::int64_t>(preserved_call_effect_rebase_count));
+        span.attribute("class_recovery.interprocedural_field_projection_count",
+                       static_cast<std::int64_t>(interprocedural_field_projection_count));
+        span.result(model->complete ? "complete" : "partial");
+        telemetry::log_required(
+            model->complete ? telemetry::Severity::info : telemetry::Severity::warning, "class_recovery",
+            model->complete ? "Program Semantic Model build completed" : "Program Semantic Model build has frontiers",
+            std::array<telemetry::Field, 19>{
+                telemetry::Field{"function_count", static_cast<std::int64_t>(model->statistics.functions_scanned)},
+                telemetry::Field{"field_count", static_cast<std::int64_t>(model->fields.size())},
+                telemetry::Field{"object_group_count", static_cast<std::int64_t>(model->object_groups.size())},
+                telemetry::Field{"memory_state_fact_count",
+                                 static_cast<std::int64_t>(model->memory_state_facts.size())},
+                telemetry::Field{"observed_layout_shape_count",
+                                 static_cast<std::int64_t>(model->observed_layout_shapes.size())},
+                telemetry::Field{"frontier_count", static_cast<std::int64_t>(model->frontiers.size())},
+                telemetry::Field{"frontier_coordinate_count",
+                                 static_cast<std::int64_t>(frontier_coordinate_count)},
+                telemetry::Field{"typed_guard_route_mapping_count",
+                                 static_cast<std::int64_t>(typed_guard_route_mapping_count)},
+                telemetry::Field{"typed_guard_atom_mapping_count",
+                                 static_cast<std::int64_t>(typed_guard_atom_mapping_count)},
+                telemetry::Field{"incomplete_guard_route_mapping_count",
+                                 static_cast<std::int64_t>(incomplete_guard_route_mapping_count)},
+                telemetry::Field{"masked_guard_operand_mapping_count",
+                                 static_cast<std::int64_t>(masked_guard_operand_mapping_count)},
+                telemetry::Field{"address_adjustment_relation_count",
+                                 static_cast<std::int64_t>(address_adjustment_relation_count)},
+                telemetry::Field{"pointer_call_input_query_count",
+                                 static_cast<std::int64_t>(pointer_call_input_query_count)},
+                telemetry::Field{"pointer_call_address_root_count",
+                                 static_cast<std::int64_t>(pointer_call_address_root_count)},
+                telemetry::Field{"preserved_call_effect_rebase_count",
+                                 static_cast<std::int64_t>(preserved_call_effect_rebase_count)},
+                telemetry::Field{"interprocedural_field_projection_count",
+                                 static_cast<std::int64_t>(interprocedural_field_projection_count)},
+                telemetry::Field{"indirect_call_count",
+                                 static_cast<std::int64_t>(model->indirect_call_targets.size())},
+                telemetry::Field{"static_dispatch_candidate_count",
+                                 static_cast<std::int64_t>(static_dispatch_candidate_count)},
+                telemetry::Field{"machine_data_read_count",
+                                 static_cast<std::int64_t>(model->machine_data_reads.size())}});
+        return std::shared_ptr<const ProgramSemanticModel>{std::move(model)};
+    }
+
+    /// Rebuilds hypothesis projections from an immutable machine-derived model and a complete client input set.
+    /// @param machine_model Source generation containing authoritative graph-derived facts, or a prior projection.
+    /// @param hypotheses Full active set; input order does not affect the resulting model identity.
+    /// @return New immutable model with separately marked hypothesis facts and rebuilt query postings.
+    /// @errors Returns invalid_argument for stale references, ambiguous field anchors, duplicate IDs, invalid ranges,
+    ///         or a malformed source model; machine_model is never modified.
+    [[nodiscard]] Result<std::shared_ptr<const ProgramSemanticModel>> apply_user_hypotheses(
+        const ProgramSemanticModel& machine_model,
+        std::span<const SemanticUserHypothesis> hypotheses) override {
+        telemetry::Span span{"class_recovery.apply_user_hypotheses", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "class_recovery"};
+        span.attribute("class_recovery.hypothesis_count", static_cast<std::int64_t>(hypotheses.size()));
+        if (!query_index_matches_model(machine_model) ||
+            make_semantic_model_identity(machine_model) != machine_model.model_id) {
+            const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                           "User hypotheses require a model with a matching query index");
+            span.fail(error, "validate_model_generation");
+            return std::unexpected(error);
+        }
+
+        auto projected = std::make_shared<ProgramSemanticModel>(machine_model);
+        // Replacement semantics prevent facts from an earlier client overlay from becoming their own support.
+        std::erase_if(projected->fields, [](const SemanticFieldObservation& field) {
+            return !field.user_hypothesis_id.empty();
+        });
+        std::erase_if(projected->relations, [](const SemanticRelationFact& relation) {
+            return !relation.user_hypothesis_id.empty();
+        });
+        for (auto& group : projected->object_groups)
+            group.field_indexes.clear();
+        for (std::uint32_t index = 0U; index < projected->fields.size(); ++index) {
+            const auto owner = projected->fields[index].owner_group;
+            if (owner >= projected->object_groups.size()) {
+                const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                               "Source model contains a field with an invalid owner group");
+                span.fail(error, "validate_source_field_owner");
+                return std::unexpected(error);
+            }
+            projected->object_groups[owner].field_indexes.push_back(index);
+        }
+
+        std::vector<const SemanticUserHypothesis*> ordered;
+        ordered.reserve(hypotheses.size());
+        for (const auto& hypothesis : hypotheses)
+            ordered.push_back(&hypothesis);
+        std::ranges::sort(ordered, [](const auto* left, const auto* right) { return left->id < right->id; });
+        std::set<std::string, std::less<>> hypothesis_ids;
+        for (const auto* hypothesis : ordered) {
+            if (hypothesis->id.empty() || hypothesis->id.size() > 256U ||
+                !hypothesis_ids.insert(hypothesis->id).second) {
+                const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                               "User hypothesis IDs must be unique, nonempty, and at most 256 bytes");
+                span.fail(error, "validate_hypothesis_id");
+                return std::unexpected(error);
+            }
+            const auto subject = resolve_hypothesis_occurrence(*projected, hypothesis->subject);
+            if (!subject) {
+                const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                               "User hypothesis subject is absent or stale for this model generation");
+                span.fail(error, "resolve_hypothesis_subject");
+                return std::unexpected(error);
+            }
+
+            if (hypothesis->kind == SemanticUserHypothesisKind::same_type) {
+                if (hypothesis->subject.kind != SemanticNodeKind::value || !hypothesis->related_value ||
+                    hypothesis->field_byte_offset || hypothesis->logical_bits ||
+                    hypothesis->related_value->kind != SemanticNodeKind::value) {
+                    const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                                   "SameType hypotheses require two value references and no field layout");
+                    span.fail(error, "validate_same_type_shape");
+                    return std::unexpected(error);
+                }
+                const auto related = resolve_hypothesis_occurrence(*projected, *hypothesis->related_value);
+                if (!related || *related == *subject) {
+                    const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                                   "SameType hypothesis endpoint is stale or identical to its subject");
+                    span.fail(error, "resolve_same_type_endpoint");
+                    return std::unexpected(error);
+                }
+                SemanticRelationFact relation;
+                relation.kind = SemanticRelationKind::same_type;
+                relation.source_occurrence = std::min(*subject, *related);
+                relation.destination_occurrence = std::max(*subject, *related);
+                relation.strength = SemanticEvidenceStrength::hypothesis;
+                relation.guard = "true";
+                relation.user_hypothesis_id = hypothesis->id;
+                projected->relations.push_back(std::move(relation));
+                continue;
+            }
+
+            if (hypothesis->kind != SemanticUserHypothesisKind::field_layout ||
+                hypothesis->subject.kind != SemanticNodeKind::operation || hypothesis->related_value ||
+                !hypothesis->field_byte_offset) {
+                const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                               "Field-layout hypotheses require one operation and a signed byte offset");
+                span.fail(error, "validate_field_layout_shape");
+                return std::unexpected(error);
+            }
+            if (hypothesis->logical_bits &&
+                (hypothesis->logical_bits->begin_bit >= hypothesis->logical_bits->end_bit ||
+                 hypothesis->logical_bits->end_bit > std::numeric_limits<std::uint32_t>::max() - 7U)) {
+                const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                               "Field-layout hypothesis has an empty or overflowing bit range");
+                span.fail(error, "validate_hypothesis_bit_range");
+                return std::unexpected(error);
+            }
+            std::vector<SemanticFieldObservation> access_candidates;
+            for (const auto& field : projected->fields) {
+                if (field.operation_occurrence != *subject || field.projection_source_field ||
+                    !field.user_hypothesis_id.empty() ||
+                    (hypothesis->logical_bits && field.logical_bits != hypothesis->logical_bits))
+                    continue;
+                access_candidates.push_back(field);
+            }
+            if (access_candidates.size() != 1U) {
+                const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                               "Field-layout hypothesis must identify exactly one machine field observation");
+                span.fail(error, "resolve_field_observation");
+                return std::unexpected(error);
+            }
+            auto field = std::move(access_candidates.front());
+            if (hypothesis->logical_bits &&
+                hypothesis->logical_bits->end_bit > static_cast<std::uint64_t>(field.access_width_bytes) * 8U) {
+                const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                               "Field-layout hypothesis selects bits outside the physical access width");
+                span.fail(error, "validate_field_access_width");
+                return std::unexpected(error);
+            }
+            field.byte_offset = *hypothesis->field_byte_offset;
+            if (hypothesis->logical_bits)
+                field.logical_bits = hypothesis->logical_bits;
+            field.strength = SemanticEvidenceStrength::hypothesis;
+            field.user_hypothesis_id = hypothesis->id;
+            const auto field_index = static_cast<std::uint32_t>(projected->fields.size());
+            projected->object_groups[field.owner_group].field_indexes.push_back(field_index);
+            projected->fields.push_back(std::move(field));
+        }
+
+        // Fingerprint the active projection while retaining every source graph and target/image revision unchanged.
+        derive_observed_layout_shapes(*projected);
+        projected->model_id = make_semantic_model_identity(*projected);
+        rebuild_semantic_query_index(*projected);
+        span.attribute("class_recovery.projected_field_count", static_cast<std::int64_t>(projected->fields.size()));
+        span.attribute("class_recovery.projected_relation_count",
+                       static_cast<std::int64_t>(projected->relations.size()));
+        span.result("ok");
+        telemetry::log_required(telemetry::Severity::info, "class_recovery",
+                                "Applied replacement semantic hypothesis set",
+                                std::array<telemetry::Field, 3>{
+                                    telemetry::Field{"hypothesis_count", static_cast<std::int64_t>(hypotheses.size())},
+                                    telemetry::Field{"field_count", static_cast<std::int64_t>(projected->fields.size())},
+                                    telemetry::Field{"relation_count", static_cast<std::int64_t>(projected->relations.size())}});
+        return std::shared_ptr<const ProgramSemanticModel>{std::move(projected)};
+    }
+
+    /// Resolves a stable node identity to its indexed context and group view.
+    /// @param model Immutable model generation whose content identity is queried.
+    /// @param node Stable node key including function body content and value/operation kind.
+    /// @param page Offset and maximum row count used for bounded client paging.
+    /// @return Context-separated page of matching views; absent/stale content anchors return an empty page.
+    /// @errors Returns invalid_argument for an invalid query page or incomplete stable reference.
+    [[nodiscard]] Result<std::vector<SemanticNodeViews>> find_node_views(
+        const ProgramSemanticModel& model, const StableGlobalDfgNodeRef& node,
+        SemanticQueryPage page = {}) const override {
+        telemetry::Span span{"class_recovery.find_node_views", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "class_recovery"};
+        if (!valid_semantic_page(page) || node.function_anchor.empty() || node.function_content_id.empty() ||
+            !query_index_matches_model(model)) {
+            const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                           "Semantic node query has an invalid page, source reference, or model index");
+            span.fail(error, "validate_node_query");
+            return std::unexpected(error);
+        }
+        const auto function = std::ranges::find(model.functions, node.function_anchor,
+                                                &SemanticFunctionManifest::function_anchor);
+        if (function == model.functions.end() || function->function_content_id != node.function_content_id)
+            return std::vector<SemanticNodeViews>{};
+        const auto function_index = static_cast<std::uint32_t>(function - model.functions.begin());
+        const auto key = std::tuple{function_index, node.kind, node.local_id};
+        const auto found = std::ranges::lower_bound(
+            model.node_index, key, {}, [](const SemanticNodeIndexEntry& entry) {
+                return std::tuple{entry.function_index, entry.kind, entry.local_id};
+            });
+        if (found == model.node_index.end() ||
+            std::tie(found->function_index, found->kind, found->local_id) != key)
+            return std::vector<SemanticNodeViews>{};
+
+        const auto occurrence_index = found->occurrence_index;
+        const auto& occurrence = model.occurrences[occurrence_index];
+        std::set<std::uint32_t> context_ids_for_node;
+        bool has_unconditional_evidence = false;
+        for (const auto& posting : postings_for_occurrence(model.query_index.relations_by_occurrence,
+                                                           occurrence_index)) {
+            if (posting.row_index >= model.relations.size())
+                continue;
+            const auto& relation = model.relations[posting.row_index];
+            if (relation.context_id == std::numeric_limits<std::uint32_t>::max())
+                has_unconditional_evidence = true;
+            else
+                context_ids_for_node.insert(relation.context_id);
+        }
+        std::set<std::uint32_t> related_object_groups;
+        std::set<std::uint32_t> inherited_invocation_contexts;
+        for (const auto& posting : postings_for_occurrence(model.query_index.object_groups_by_root,
+                                                           occurrence_index))
+            if (posting.row_index < model.object_groups.size())
+                related_object_groups.insert(model.object_groups[posting.row_index].id);
+        for (const auto& posting : postings_for_occurrence(model.query_index.fields_by_occurrence,
+                                                           occurrence_index)) {
+            if (posting.row_index >= model.fields.size())
+                continue;
+            const auto& field = model.fields[posting.row_index];
+            if (field.owner_group < model.object_groups.size())
+                related_object_groups.insert(field.owner_group);
+            if (field.context_id == std::numeric_limits<std::uint32_t>::max())
+                has_unconditional_evidence = true;
+            else
+                context_ids_for_node.insert(field.context_id);
+        }
+        // A field operation can be unconditional inside a shared callee while its object root arrives through
+        // several guarded calls. Project those callsite bindings onto the static field's node views without
+        // duplicating the field observation or treating the caller alternatives as one conjunction.
+        for (const auto group_id : related_object_groups) {
+            if (group_id >= model.object_groups.size())
+                continue;
+            for (const auto root_occurrence : model.object_groups[group_id].root_occurrences) {
+                for (const auto& posting : postings_for_occurrence(model.query_index.relations_by_occurrence,
+                                                                   root_occurrence)) {
+                    if (posting.row_index >= model.relations.size())
+                        continue;
+                    const auto& relation = model.relations[posting.row_index];
+                    if (relation.destination_occurrence != root_occurrence ||
+                        relation.context_id == std::numeric_limits<std::uint32_t>::max() ||
+                        (relation.kind != SemanticRelationKind::call_argument &&
+                         relation.kind != SemanticRelationKind::call_return))
+                        continue;
+                    context_ids_for_node.insert(relation.context_id);
+                    inherited_invocation_contexts.insert(relation.context_id);
+                }
+            }
+        }
+        for (const auto& posting : postings_for_occurrence(model.query_index.type_evidence_by_occurrence,
+                                                           occurrence_index)) {
+            if (posting.row_index >= model.type_evidence.size())
+                continue;
+            const auto context = model.type_evidence[posting.row_index].context_id;
+            if (context == std::numeric_limits<std::uint32_t>::max())
+                has_unconditional_evidence = true;
+            else
+                context_ids_for_node.insert(context);
+        }
+        if (!postings_for_occurrence(model.query_index.frontiers_by_occurrence, occurrence_index).empty())
+            has_unconditional_evidence = true;
+        if (context_ids_for_node.empty() || has_unconditional_evidence)
+            context_ids_for_node.insert(std::numeric_limits<std::uint32_t>::max());
+
+        std::vector<SemanticNodeViews> views;
+        views.reserve(context_ids_for_node.size());
+        for (const auto context_id : context_ids_for_node) {
+            SemanticNodeViews view;
+            view.node = node;
+            std::set<std::uint32_t> view_contexts;
+            if (occurrence.exact_value_group != std::numeric_limits<std::uint32_t>::max())
+                view.exact_value_group = occurrence.exact_value_group;
+            if (occurrence.semantic_domain != std::numeric_limits<std::uint32_t>::max())
+                view.semantic_domain = occurrence.semantic_domain;
+            if (context_id != std::numeric_limits<std::uint32_t>::max())
+                view_contexts.insert(context_id);
+            for (const auto& posting : postings_for_occurrence(model.query_index.object_groups_by_root,
+                                                               occurrence_index))
+                if (posting.row_index < model.object_groups.size())
+                    view.object_groups.push_back(model.object_groups[posting.row_index].id);
+            for (const auto& posting : postings_for_occurrence(model.query_index.fields_by_occurrence,
+                                                               occurrence_index)) {
+                if (posting.row_index >= model.fields.size())
+                    continue;
+                const auto& field = model.fields[posting.row_index];
+                const bool context_matches = field.context_id == context_id ||
+                    field.context_id == std::numeric_limits<std::uint32_t>::max() ||
+                    context_id == std::numeric_limits<std::uint32_t>::max() ||
+                    (inherited_invocation_contexts.contains(context_id) &&
+                     related_object_groups.contains(field.owner_group));
+                if (!context_matches)
+                    continue;
+                view.field_indexes.push_back(posting.row_index);
+                if (inherited_invocation_contexts.contains(context_id) &&
+                    field.context_id != std::numeric_limits<std::uint32_t>::max())
+                    view_contexts.insert(field.context_id);
+                if (field.owner_group < model.object_groups.size() &&
+                    std::ranges::find(view.object_groups, field.owner_group) == view.object_groups.end())
+                    view.object_groups.push_back(field.owner_group);
+            }
+            for (const auto& posting : postings_for_occurrence(
+                     model.query_index.memory_state_facts_by_occurrence, occurrence_index)) {
+                if (posting.row_index >= model.memory_state_facts.size())
+                    continue;
+                const auto& state = model.memory_state_facts[posting.row_index];
+                if (state.context_id == std::numeric_limits<std::uint32_t>::max() ||
+                    context_id == std::numeric_limits<std::uint32_t>::max() ||
+                    state.context_id == context_id) {
+                    view.memory_state_fact_indexes.push_back(posting.row_index);
+                    if (state.owner_group < model.object_groups.size() &&
+                        std::ranges::find(view.object_groups, state.owner_group) == view.object_groups.end())
+                        view.object_groups.push_back(state.owner_group);
+                }
+            }
+            view.contexts.assign(view_contexts.begin(), view_contexts.end());
+            for (const auto& posting : postings_for_occurrence(model.query_index.type_evidence_by_occurrence,
+                                                               occurrence_index)) {
+                if (posting.row_index >= model.type_evidence.size())
+                    continue;
+                const auto& evidence = model.type_evidence[posting.row_index];
+                if (evidence.context_id == std::numeric_limits<std::uint32_t>::max() ||
+                    context_id == std::numeric_limits<std::uint32_t>::max() ||
+                    view_contexts.contains(evidence.context_id))
+                    view.type_evidence_indexes.push_back(posting.row_index);
+            }
+            for (const auto& posting : postings_for_occurrence(model.query_index.relations_by_occurrence,
+                                                               occurrence_index)) {
+                if (posting.row_index >= model.relations.size())
+                    continue;
+                const auto& relation = model.relations[posting.row_index];
+                if (relation.context_id != std::numeric_limits<std::uint32_t>::max() &&
+                    !view_contexts.contains(relation.context_id))
+                    continue;
+                view.relation_indexes.push_back(posting.row_index);
+            }
+            for (const auto& posting : postings_for_occurrence(model.query_index.frontiers_by_occurrence,
+                                                               occurrence_index))
+                if (posting.row_index < model.frontiers.size())
+                    view.frontier_indexes.push_back(posting.row_index);
+            view.explicitly_unknown = !view.exact_value_group && !view.semantic_domain &&
+                                      view.object_groups.empty() && view.relation_indexes.empty() &&
+                                      view.memory_state_fact_indexes.empty() &&
+                                      view.type_evidence_indexes.empty() && view.frontier_indexes.empty();
+            views.push_back(std::move(view));
+        }
+        const auto begin = std::min<std::uint64_t>(page.offset, views.size());
+        const auto count = std::min<std::uint64_t>(page.limit, views.size() - begin);
+        std::vector<SemanticNodeViews> page_result;
+        page_result.reserve(static_cast<std::size_t>(count));
+        for (std::uint64_t index = 0; index < count; ++index)
+            page_result.push_back(std::move(views[static_cast<std::size_t>(begin + index)]));
+        span.attribute("class_recovery.node_kind", node.kind == SemanticNodeKind::operation ? "operation" : "value");
+        span.attribute("class_recovery.view_count", static_cast<std::int64_t>(page_result.size()));
+        span.result("ok");
+        return page_result;
+    }
+
+    /// Resolves a candidate object group to bounded, self-contained fact pages.
+    /// @param model Immutable semantic generation containing the group and its provenance rows.
+    /// @param group_id Dense object-group index to inspect.
+    /// @param page Offset/limit applied independently to fields, current state, relations, types, and frontiers.
+    /// @return Group header with complete counts and bounded evidence pages.
+    /// @errors Returns invalid_argument for a missing group, invalid page, or malformed model handle.
+    [[nodiscard]] Result<SemanticObjectGroupView> get_group(
+        const ProgramSemanticModel& model, std::uint32_t group_id,
+        SemanticQueryPage page = {}) const override {
+        telemetry::Span span{"class_recovery.get_group", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "class_recovery"};
+        if (!valid_semantic_page(page) || !query_index_matches_model(model) ||
+            group_id >= model.object_groups.size() ||
+            model.object_groups[group_id].id != group_id) {
+            const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                           "Object-group query has an invalid page or group identity");
+            span.fail(error, "validate_group_query");
+            return std::unexpected(error);
+        }
+        const auto& group = model.object_groups[group_id];
+        SemanticObjectGroupView view;
+        view.id = group.id;
+        view.root_occurrences = group.root_occurrences;
+        view.related_object_groups = group.related_object_groups;
+        view.incomplete = group.incomplete;
+        view.observed_layout_shape = group.observed_layout_shape;
+        view.origin = group.origin;
+        std::set<std::uint32_t> group_occurrences(group.root_occurrences.begin(), group.root_occurrences.end());
+        std::vector<SemanticFieldObservation> fields;
+        std::vector<SemanticMemoryStateFact> memory_state_facts;
+        fields.reserve(group.field_indexes.size());
+        for (const auto field_index : group.field_indexes) {
+            if (field_index >= model.fields.size()) {
+                const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                               "Object group references a missing field observation");
+                span.fail(error, "validate_group_field_handle");
+                return std::unexpected(error);
+            }
+            const auto& field = model.fields[field_index];
+            fields.push_back(field);
+            group_occurrences.insert(field.operation_occurrence);
+            if (field.content_occurrence)
+                group_occurrences.insert(*field.content_occurrence);
+        }
+        for (const auto fact_index : group.memory_state_fact_indexes) {
+            if (fact_index >= model.memory_state_facts.size()) {
+                const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                               "Object group references a missing memory-state fact");
+                span.fail(error, "validate_group_memory_state_handle");
+                return std::unexpected(error);
+            }
+            const auto& fact = model.memory_state_facts[fact_index];
+            if (fact.owner_group != group_id) {
+                const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                               "Memory-state fact belongs to a different object group");
+                span.fail(error, "validate_group_memory_state_owner");
+                return std::unexpected(error);
+            }
+            memory_state_facts.push_back(fact);
+            group_occurrences.insert(fact.access_operation_occurrence);
+            for (const auto& alternative : fact.alternatives) {
+                group_occurrences.insert(alternative.source_operation_occurrence);
+                group_occurrences.insert(alternative.value_occurrence);
+            }
+        }
+        for (const auto occurrence : group_occurrences) {
+            if (occurrence >= model.occurrences.size()) {
+                const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                               "Object group references a missing semantic occurrence");
+                span.fail(error, "validate_group_occurrence_handle");
+                return std::unexpected(error);
+            }
+        }
+        std::set<std::uint32_t> relation_indexes;
+        std::set<std::uint32_t> type_indexes;
+        std::set<std::uint32_t> frontier_indexes;
+        for (const auto occurrence : group_occurrences) {
+            for (const auto& posting : postings_for_occurrence(model.query_index.relations_by_occurrence,
+                                                               occurrence))
+                relation_indexes.insert(posting.row_index);
+            for (const auto& posting : postings_for_occurrence(model.query_index.type_evidence_by_occurrence,
+                                                               occurrence))
+                type_indexes.insert(posting.row_index);
+            for (const auto& posting : postings_for_occurrence(model.query_index.frontiers_by_occurrence,
+                                                               occurrence))
+                frontier_indexes.insert(posting.row_index);
+        }
+        std::vector<SemanticRelationFact> relations;
+        for (const auto index : relation_indexes) {
+            if (index >= model.relations.size())
+                continue;
+            relations.push_back(model.relations[index]);
+        }
+        std::vector<SemanticTypeEvidence> type_evidence;
+        for (const auto index : type_indexes) {
+            if (index >= model.type_evidence.size())
+                continue;
+            type_evidence.push_back(model.type_evidence[index]);
+        }
+        std::vector<SemanticFrontier> frontiers;
+        for (const auto& frontier : model.frontiers)
+            if (frontier.object_group == group_id)
+                frontiers.push_back(frontier);
+        for (const auto index : frontier_indexes)
+            if (index < model.frontiers.size() && model.frontiers[index].object_group != group_id)
+                frontiers.push_back(model.frontiers[index]);
+        view.fields = make_fact_page(std::move(fields), page);
+        view.memory_state_facts = make_fact_page(std::move(memory_state_facts), page);
+        view.relations = make_fact_page(std::move(relations), page);
+        view.type_evidence = make_fact_page(std::move(type_evidence), page);
+        view.frontiers = make_fact_page(std::move(frontiers), page);
+        span.attribute("class_recovery.group_id", static_cast<std::int64_t>(group_id));
+        span.attribute("class_recovery.group_field_count", static_cast<std::int64_t>(view.fields.total_count));
+        span.attribute("class_recovery.group_memory_state_fact_count",
+                       static_cast<std::int64_t>(view.memory_state_facts.total_count));
+        span.attribute("class_recovery.group_relation_count", static_cast<std::int64_t>(view.relations.total_count));
+        span.result("ok");
+        return view;
+    }
+
+    /// Resolves one interned layout signature into bounded slot and provenance pages.
+    /// @param model Immutable semantic generation that owns shape and source-row handles.
+    /// @param shape_id Dense observed-layout shape identity selected by the caller.
+    /// @param page Offset and limit applied independently to slots, member groups, and support rows.
+    /// @return Complete shape header with deterministic bounded evidence pages.
+    /// @errors Returns invalid_argument when the page, model query index, or shape identity is invalid.
+    [[nodiscard]] Result<SemanticObservedLayoutShapeView> get_observed_layout_shape(
+        const ProgramSemanticModel& model, std::uint32_t shape_id,
+        SemanticQueryPage page = {}) const override {
+        telemetry::Span span{"class_recovery.get_observed_layout_shape", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "class_recovery"};
+        if (!valid_semantic_page(page) || !query_index_matches_model(model) ||
+            shape_id >= model.observed_layout_shapes.size() ||
+            model.observed_layout_shapes[shape_id].id != shape_id) {
+            const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                           "Observed-layout shape query has an invalid page or identity");
+            span.fail(error, "validate_observed_layout_shape_query");
+            return std::unexpected(error);
+        }
+        const auto& shape = model.observed_layout_shapes[shape_id];
+        SemanticObservedLayoutShapeView view;
+        view.id = shape.id;
+        view.all_member_groups_complete = shape.all_member_groups_complete;
+        view.fields = make_fact_page(shape.fields, page);
+        view.object_groups = make_fact_page(shape.object_groups, page);
+        view.support_field_indexes = make_fact_page(shape.support_field_indexes, page);
+        span.attribute("class_recovery.shape_id", static_cast<std::int64_t>(shape_id));
+        span.attribute("class_recovery.shape_field_count", static_cast<std::int64_t>(view.fields.total_count));
+        span.attribute("class_recovery.shape_object_group_count",
+                       static_cast<std::int64_t>(view.object_groups.total_count));
+        span.attribute("class_recovery.shape_support_field_count",
+                       static_cast<std::int64_t>(view.support_field_indexes.total_count));
+        span.result("ok");
+        return view;
+    }
+
+    /// Returns field observations filtered by candidate owner and/or a source operation/value occurrence.
+    /// @param model Immutable semantic generation whose field table is queried.
+    /// @param group_id Optional owner group restriction.
+    /// @param occurrence Optional operation or content occurrence restriction.
+    /// @param page Offset and maximum result count for the filtered fields.
+    /// @return Bounded field page and its complete matching-row count.
+    /// @errors Returns invalid_argument for an invalid page or filter handle.
+    [[nodiscard]] Result<SemanticFactPage<SemanticFieldObservation>> query_fields(
+        const ProgramSemanticModel& model, std::optional<std::uint32_t> group_id,
+        std::optional<std::uint32_t> occurrence, SemanticQueryPage page = {}) const override {
+        telemetry::Span span{"class_recovery.query_fields", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "class_recovery"};
+        if (!valid_semantic_page(page) || !query_index_matches_model(model) ||
+            (group_id && *group_id >= model.object_groups.size()) ||
+            (occurrence && *occurrence >= model.occurrences.size())) {
+            const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                           "Field query has an invalid page or filter handle");
+            span.fail(error, "validate_field_query");
+            return std::unexpected(error);
+        }
+        std::vector<SemanticFieldObservation> matches;
+        if (occurrence) {
+            for (const auto& posting : postings_for_occurrence(model.query_index.fields_by_occurrence,
+                                                               *occurrence)) {
+                if (posting.row_index >= model.fields.size())
+                    continue;
+                const auto& field = model.fields[posting.row_index];
+                if (!group_id || field.owner_group == *group_id)
+                    matches.push_back(field);
+            }
+        } else if (group_id) {
+            for (const auto field_index : model.object_groups[*group_id].field_indexes)
+                if (field_index < model.fields.size())
+                    matches.push_back(model.fields[field_index]);
+        } else {
+            matches = model.fields;
+        }
+        auto result = make_fact_page(std::move(matches), page);
+        span.attribute("class_recovery.field_match_count", static_cast<std::int64_t>(result.total_count));
+        span.attribute("class_recovery.field_page_count", static_cast<std::int64_t>(result.rows.size()));
+        span.result("ok");
+        return result;
+    }
+
+    /// Returns current memory-state facts filtered by owner group and/or source occurrence.
+    /// @param model Immutable semantic generation whose current-state table is queried.
+    /// @param group_id Optional owner group restriction.
+    /// @param occurrence Optional access point, reaching STORE, or stored-value occurrence restriction.
+    /// @param page Offset and maximum result count for the filtered facts.
+    /// @return Bounded current-state page and its complete matching-row count.
+    /// @errors Returns invalid_argument for an invalid page or filter handle.
+    [[nodiscard]] Result<SemanticFactPage<SemanticMemoryStateFact>> query_memory_state_facts(
+        const ProgramSemanticModel& model, std::optional<std::uint32_t> group_id,
+        std::optional<std::uint32_t> occurrence, SemanticQueryPage page = {}) const override {
+        telemetry::Span span{"class_recovery.query_memory_state_facts", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "class_recovery"};
+        if (!valid_semantic_page(page) || !query_index_matches_model(model) ||
+            (group_id && *group_id >= model.object_groups.size()) ||
+            (occurrence && *occurrence >= model.occurrences.size())) {
+            const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                           "Memory-state query has an invalid page or filter handle");
+            span.fail(error, "validate_memory_state_query");
+            return std::unexpected(error);
+        }
+        std::vector<SemanticMemoryStateFact> matches;
+        if (occurrence) {
+            std::set<std::uint32_t> fact_indexes;
+            for (const auto& posting : postings_for_occurrence(
+                     model.query_index.memory_state_facts_by_occurrence, *occurrence)) {
+                if (posting.row_index >= model.memory_state_facts.size())
+                    continue;
+                const auto& fact = model.memory_state_facts[posting.row_index];
+                if ((!group_id || fact.owner_group == *group_id) && fact_indexes.insert(posting.row_index).second)
+                    matches.push_back(fact);
+            }
+        } else if (group_id) {
+            for (const auto fact_index : model.object_groups[*group_id].memory_state_fact_indexes)
+                if (fact_index < model.memory_state_facts.size())
+                    matches.push_back(model.memory_state_facts[fact_index]);
+        } else {
+            matches = model.memory_state_facts;
+        }
+        auto result = make_fact_page(std::move(matches), page);
+        span.attribute("class_recovery.memory_state_match_count",
+                       static_cast<std::int64_t>(result.total_count));
+        span.attribute("class_recovery.memory_state_page_count",
+                       static_cast<std::int64_t>(result.rows.size()));
+        span.result("ok");
+        return result;
+    }
+
+    /// Returns relation facts touching a selected occurrence and/or one relation category.
+    /// @param model Immutable semantic generation whose relation table is queried.
+    /// @param occurrence Optional source, destination, or boundary occurrence restriction.
+    /// @param kind Optional relation category restriction.
+    /// @param page Offset and maximum result count for the filtered relations.
+    /// @return Bounded relation page and its complete matching-row count.
+    /// @errors Returns invalid_argument for an invalid page or occurrence handle.
+    [[nodiscard]] Result<SemanticFactPage<SemanticRelationFact>> query_relations(
+        const ProgramSemanticModel& model, std::optional<std::uint32_t> occurrence,
+        std::optional<SemanticRelationKind> kind, SemanticQueryPage page = {}) const override {
+        telemetry::Span span{"class_recovery.query_relations", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "class_recovery"};
+        if (!valid_semantic_page(page) || !query_index_matches_model(model) ||
+            (occurrence && *occurrence >= model.occurrences.size())) {
+            const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                           "Relation query has an invalid page or occurrence handle");
+            span.fail(error, "validate_relation_query");
+            return std::unexpected(error);
+        }
+        std::vector<SemanticRelationFact> matches;
+        if (occurrence) {
+            for (const auto& posting : postings_for_occurrence(model.query_index.relations_by_occurrence,
+                                                               *occurrence)) {
+                if (posting.row_index >= model.relations.size())
+                    continue;
+                const auto& relation = model.relations[posting.row_index];
+                if (!kind || relation.kind == *kind)
+                    matches.push_back(relation);
+            }
+        } else {
+            for (const auto& relation : model.relations)
+                if (!kind || relation.kind == *kind)
+                    matches.push_back(relation);
+        }
+        auto result = make_fact_page(std::move(matches), page);
+        span.attribute("class_recovery.relation_match_count", static_cast<std::int64_t>(result.total_count));
+        span.attribute("class_recovery.relation_page_count", static_cast<std::int64_t>(result.rows.size()));
+        span.result("ok");
+        return result;
+    }
+
+    /// Collects all bounded evidence attached to one durable node without choosing among context alternatives.
+    /// @param model Immutable semantic generation containing the queried node and evidence.
+    /// @param node Content-qualified source identity selected by a client.
+    /// @param page Common offset/limit for context views and each evidence category.
+    /// @return Context alternatives plus paged relation, field, type, and frontier evidence; source_present is false
+    /// when the stable reference is stale or absent from this generation.
+    /// @errors Returns invalid_argument for malformed node references or page limits.
+    [[nodiscard]] Result<SemanticExplanation> explain(
+        const ProgramSemanticModel& model, const StableGlobalDfgNodeRef& node,
+        SemanticQueryPage page = {}) const override {
+        telemetry::Span span{"class_recovery.explain", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "class_recovery"};
+        auto views = find_node_views(model, node, page);
+        if (!views) {
+            span.fail(views.error(), "query_node_views");
+            return std::unexpected(views.error());
+        }
+        SemanticExplanation explanation;
+        explanation.node = node;
+        explanation.views = *views;
+        const auto function = std::ranges::find(model.functions, node.function_anchor,
+                                                &SemanticFunctionManifest::function_anchor);
+        if (function == model.functions.end() || function->function_content_id != node.function_content_id) {
+            span.result("source_missing");
+            return explanation;
+        }
+        const auto function_index = static_cast<std::uint32_t>(function - model.functions.begin());
+        const auto key = std::tuple{function_index, node.kind, node.local_id};
+        const auto indexed = std::ranges::lower_bound(model.node_index, key, {}, [](const auto& entry) {
+            return std::tuple{entry.function_index, entry.kind, entry.local_id};
+        });
+        if (indexed == model.node_index.end() ||
+            std::tie(indexed->function_index, indexed->kind, indexed->local_id) != key) {
+            span.result("source_missing");
+            return explanation;
+        }
+        explanation.source_present = true;
+        std::set<std::uint32_t> relation_indexes;
+        std::set<std::uint32_t> field_indexes;
+        std::set<std::uint32_t> memory_state_fact_indexes;
+        std::set<std::uint32_t> type_indexes;
+        std::set<std::uint32_t> frontier_indexes;
+        for (const auto& view : explanation.views) {
+            relation_indexes.insert(view.relation_indexes.begin(), view.relation_indexes.end());
+            field_indexes.insert(view.field_indexes.begin(), view.field_indexes.end());
+            memory_state_fact_indexes.insert(view.memory_state_fact_indexes.begin(),
+                                             view.memory_state_fact_indexes.end());
+            type_indexes.insert(view.type_evidence_indexes.begin(), view.type_evidence_indexes.end());
+            frontier_indexes.insert(view.frontier_indexes.begin(), view.frontier_indexes.end());
+        }
+        std::vector<SemanticRelationFact> relations;
+        for (const auto index : relation_indexes) {
+            if (index >= model.relations.size()) {
+                const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                               "Node view references a missing relation fact");
+                span.fail(error, "validate_explain_relation_handle");
+                return std::unexpected(error);
+            }
+            relations.push_back(model.relations[index]);
+        }
+        std::vector<SemanticFieldObservation> fields;
+        for (const auto index : field_indexes) {
+            if (index >= model.fields.size()) {
+                const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                               "Node view references a missing field fact");
+                span.fail(error, "validate_explain_field_handle");
+                return std::unexpected(error);
+            }
+            fields.push_back(model.fields[index]);
+        }
+        std::vector<SemanticTypeEvidence> type_evidence;
+        for (const auto index : type_indexes) {
+            if (index >= model.type_evidence.size()) {
+                const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                               "Node view references missing type evidence");
+                span.fail(error, "validate_explain_type_handle");
+                return std::unexpected(error);
+            }
+            type_evidence.push_back(model.type_evidence[index]);
+        }
+        std::vector<SemanticMemoryStateFact> memory_state_facts;
+        for (const auto index : memory_state_fact_indexes) {
+            if (index >= model.memory_state_facts.size()) {
+                const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                               "Node view references a missing memory-state fact");
+                span.fail(error, "validate_explain_memory_state_handle");
+                return std::unexpected(error);
+            }
+            memory_state_facts.push_back(model.memory_state_facts[index]);
+        }
+        std::vector<SemanticFrontier> frontiers;
+        for (const auto index : frontier_indexes) {
+            if (index >= model.frontiers.size()) {
+                const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                               "Node view references a missing frontier");
+                span.fail(error, "validate_explain_frontier_handle");
+                return std::unexpected(error);
+            }
+            frontiers.push_back(model.frontiers[index]);
+        }
+        explanation.relations = make_fact_page(std::move(relations), page);
+        explanation.fields = make_fact_page(std::move(fields), page);
+        explanation.memory_state_facts = make_fact_page(std::move(memory_state_facts), page);
+        explanation.type_evidence = make_fact_page(std::move(type_evidence), page);
+        explanation.frontiers = make_fact_page(std::move(frontiers), page);
+        std::vector<SemanticIndirectCallTargetFact> indirect_call_targets;
+        for (const auto& posting : postings_for_occurrence(
+                 model.query_index.indirect_call_targets_by_occurrence, indexed->occurrence_index)) {
+            if (posting.row_index >= model.indirect_call_targets.size()) {
+                const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                               "Node query index references a missing indirect-call fact");
+                span.fail(error, "validate_explain_indirect_target_handle");
+                return std::unexpected(error);
+            }
+            indirect_call_targets.push_back(model.indirect_call_targets[posting.row_index]);
+        }
+        // A CALLIND explanation owns the expression-level reads referenced by its target fact as well as any
+        // read directly queried by a LOAD node. This makes one call query self-contained without copying image bytes.
+        std::set<std::uint32_t> machine_read_indexes;
+        for (const auto& posting : postings_for_occurrence(
+                 model.query_index.machine_data_reads_by_occurrence, indexed->occurrence_index)) {
+            if (posting.row_index >= model.machine_data_reads.size()) {
+                const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                               "Node query index references a missing machine-data read fact");
+                span.fail(error, "validate_explain_machine_data_handle");
+                return std::unexpected(error);
+            }
+            machine_read_indexes.insert(posting.row_index);
+        }
+        for (const auto& target : indirect_call_targets) {
+            for (const auto read_index : target.image_read_indexes) {
+                if (read_index >= model.machine_data_reads.size()) {
+                    const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                                   "Indirect target fact references a missing image-read fact");
+                    span.fail(error, "validate_explain_indirect_target_read_handle");
+                    return std::unexpected(error);
+                }
+                machine_read_indexes.insert(read_index);
+            }
+        }
+        std::vector<SemanticMachineDataReadFact> machine_data_reads;
+        for (const auto read_index : machine_read_indexes)
+            machine_data_reads.push_back(model.machine_data_reads[read_index]);
+        explanation.machine_data_reads = make_fact_page(std::move(machine_data_reads), page);
+        explanation.indirect_call_targets = make_fact_page(std::move(indirect_call_targets), page);
+        span.attribute("class_recovery.explanation_relation_count",
+                       static_cast<std::int64_t>(explanation.relations.total_count));
+        span.attribute("class_recovery.explanation_field_count",
+                       static_cast<std::int64_t>(explanation.fields.total_count));
+        span.attribute("class_recovery.explanation_memory_state_fact_count",
+                       static_cast<std::int64_t>(explanation.memory_state_facts.total_count));
+        span.attribute("class_recovery.explanation_machine_data_read_count",
+                       static_cast<std::int64_t>(explanation.machine_data_reads.total_count));
+        span.attribute("class_recovery.explanation_indirect_target_count",
+                       static_cast<std::int64_t>(explanation.indirect_call_targets.total_count));
+        span.result("ok");
+        return explanation;
+    }
+
+    /// Builds a client-owned label overlay by following only the explicitly enabled model relation classes.
+    /// @param model Immutable model whose IDs and proof rows own all returned binding handles.
+    /// @param seeds User-supplied tags attached to indexed occurrences and optional contexts.
+    /// @param policy Controls exact, semantic-domain, same-object, and same-type propagation separately.
+    /// @return Deterministic node-level overlay retaining the seed and relation used for every propagated label.
+    /// @errors Returns invalid_argument when a seed label, node, or context is invalid.
+    [[nodiscard]] Result<SemanticTagOverlay> build_tag_overlay(
+        const ProgramSemanticModel& model, std::span<const SemanticTagSeed> seeds,
+        const SemanticTagPropagationPolicy& policy = {}) const override {
+        telemetry::Span span{"class_recovery.build_tag_overlay", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "class_recovery"};
+        if (!query_index_matches_model(model)) {
+            const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                           "Tag propagation requires a valid model generation and matching query index");
+            span.fail(error, "validate_model");
+            return std::unexpected(error);
+        }
+        struct PendingTag final {
+            /// Client label propagated from a user seed.
+            std::string tag;
+            /// Occurrence at the current breadth-first propagation state.
+            std::uint32_t occurrence{};
+            /// Context that limits this path, or the unconditional context sentinel.
+            std::uint32_t context_id{std::numeric_limits<std::uint32_t>::max()};
+            /// Original seed occurrence retained across relation steps.
+            std::uint32_t seed_occurrence{};
+            /// Weakest relation strength observed along this route.
+            SemanticEvidenceStrength strength{SemanticEvidenceStrength::must};
+            /// Last relation class used to reach this occurrence.
+            SemanticRelationKind relation{SemanticRelationKind::exact_bits};
+        };
+        SemanticTagOverlay overlay;
+        overlay.model_id = model.model_id;
+        std::deque<PendingTag> pending;
+        using TagBindingKey = std::tuple<std::string, std::uint32_t, std::uint32_t, std::uint32_t,
+                                         SemanticRelationKind>;
+        // Tag paths form a small strength lattice. A weaker proof can arrive first through a short route, so the
+        // worklist must revisit the same scoped binding when a later route improves its support.
+        std::map<TagBindingKey, SemanticEvidenceStrength> strongest_binding_strength;
+        std::map<TagBindingKey, std::uint32_t> binding_indexes;
+        for (const auto& seed : seeds) {
+            if (seed.tag.empty() || seed.occurrence >= model.occurrences.size() ||
+                (seed.context_id != std::numeric_limits<std::uint32_t>::max() &&
+                 seed.context_id >= model.contexts.size())) {
+                const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                               "Tag seed has an empty label or invalid occurrence/context handle");
+                span.fail(error, "validate_tag_seed");
+                return std::unexpected(error);
+            }
+            pending.push_back(PendingTag{seed.tag, seed.occurrence, seed.context_id,
+                                         seed.occurrence, SemanticEvidenceStrength::must,
+                                         SemanticRelationKind::semantic_tag});
+        }
+        const auto add_binding = [&](const PendingTag& item) {
+            const TagBindingKey key{item.tag, item.occurrence, item.context_id,
+                                    item.seed_occurrence, item.relation};
+            const auto existing = strongest_binding_strength.find(key);
+            if (existing != strongest_binding_strength.end()) {
+                // Lower enum values are stronger. Re-enqueue only on a strict improvement to guarantee termination.
+                if (std::to_underlying(item.strength) >= std::to_underlying(existing->second))
+                    return false;
+                existing->second = item.strength;
+                const auto binding_index = binding_indexes.at(key);
+                overlay.bindings[binding_index].strength = item.strength;
+            } else {
+                strongest_binding_strength.emplace(key, item.strength);
+                binding_indexes.emplace(key, static_cast<std::uint32_t>(overlay.bindings.size()));
+                overlay.bindings.push_back(SemanticTagBinding{
+                    item.tag, item.occurrence, item.context_id, item.strength,
+                    item.seed_occurrence, item.relation});
+            }
+            return true;
+        };
+        const auto push_if_allowed = [&](const PendingTag& current, std::uint32_t destination,
+                                         std::uint32_t context, SemanticEvidenceStrength strength,
+                                         SemanticRelationKind relation) {
+            if (strength == SemanticEvidenceStrength::unknown ||
+                (policy.require_must && strength != SemanticEvidenceStrength::must))
+                return;
+            const auto combined_strength = static_cast<SemanticEvidenceStrength>(
+                std::max(std::to_underlying(current.strength), std::to_underlying(strength)));
+            pending.push_back(PendingTag{current.tag, destination,
+                                         context == std::numeric_limits<std::uint32_t>::max()
+                                             ? current.context_id
+                                             : context,
+                                         current.seed_occurrence, combined_strength, relation});
+        };
+
+        while (!pending.empty()) {
+            auto current = std::move(pending.front());
+            pending.pop_front();
+            if (!add_binding(current))
+                continue;
+            const auto& occurrence = model.occurrences[current.occurrence];
+            if (policy.through_exact_bits &&
+                occurrence.exact_value_group != std::numeric_limits<std::uint32_t>::max()) {
+                const auto& group = model.exact_value_groups[occurrence.exact_value_group];
+                for (const auto member : group.members)
+                    push_if_allowed(current, member, current.context_id,
+                                    SemanticEvidenceStrength::must, SemanticRelationKind::exact_bits);
+            }
+            if (policy.through_semantic_domains &&
+                occurrence.semantic_domain != std::numeric_limits<std::uint32_t>::max()) {
+                const auto& domain = model.semantic_domains[occurrence.semantic_domain];
+                for (const auto member : domain.members)
+                    push_if_allowed(current, member, current.context_id,
+                                    SemanticEvidenceStrength::hypothesis,
+                                    SemanticRelationKind::semantic_quantity);
+            }
+            for (const auto& posting : postings_for_occurrence(
+                     model.query_index.relations_by_occurrence, current.occurrence)) {
+                if (posting.row_index >= model.relations.size())
+                    continue;
+                const auto& relation = model.relations[posting.row_index];
+                const bool same_object = relation.kind == SemanticRelationKind::same_object &&
+                                         policy.through_same_object;
+                const bool same_type = relation.kind == SemanticRelationKind::same_type &&
+                                       policy.through_same_type;
+                const bool exact_bits = relation.kind == SemanticRelationKind::exact_bits &&
+                                        policy.through_exact_bits;
+                if (!same_object && !same_type && !exact_bits)
+                    continue;
+                if (current.context_id != std::numeric_limits<std::uint32_t>::max() &&
+                    relation.context_id != std::numeric_limits<std::uint32_t>::max() &&
+                    current.context_id != relation.context_id)
+                    continue;
+                if (relation.source_occurrence == current.occurrence)
+                    push_if_allowed(current, relation.destination_occurrence, relation.context_id,
+                                    relation.strength, relation.kind);
+                if (relation.destination_occurrence == current.occurrence)
+                    push_if_allowed(current, relation.source_occurrence, relation.context_id,
+                                    relation.strength, relation.kind);
+            }
+        }
+        std::ranges::sort(overlay.bindings, [](const SemanticTagBinding& left,
+                                               const SemanticTagBinding& right) {
+            return std::tie(left.tag, left.seed_occurrence, left.context_id, left.occurrence,
+                            left.propagation_relation) <
+                   std::tie(right.tag, right.seed_occurrence, right.context_id, right.occurrence,
+                            right.propagation_relation);
+        });
+        span.attribute("class_recovery.tag_seed_count", static_cast<std::int64_t>(seeds.size()));
+        span.attribute("class_recovery.tag_binding_count", static_cast<std::int64_t>(overlay.bindings.size()));
+        span.result("ok");
+        return overlay;
+    }
+
+    /// Encodes a value-only semantic model through the checked deterministic snapshot codec.
+    /// @param model Model whose stable identity and cross-table indexes are persisted.
+    /// @return Versioned canonical JSON bytes or a typed validation error.
+    [[nodiscard]] Result<std::string> encode_snapshot(const ProgramSemanticModel& model) const override {
+        telemetry::Span span{"class_recovery.encode_snapshot", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "class_recovery"};
+        auto encoded = encode_semantic_snapshot(model);
+        if (!encoded) {
+            span.fail(encoded.error(), "encode_snapshot");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "encode_snapshot",
+                                      encoded.error());
+            return std::unexpected(encoded.error());
+        }
+        span.attribute("class_recovery.snapshot_bytes", static_cast<std::int64_t>(encoded->size()));
+        span.result("ok");
+        return encoded;
+    }
+
+    /// Decodes a checked immutable semantic model snapshot without requiring source graph bodies.
+    /// @param encoded_snapshot Versioned JSON bytes previously produced by encode_snapshot.
+    /// @return Immutable model with validated handles, or a typed parse/validation failure.
+    [[nodiscard]] Result<std::shared_ptr<const ProgramSemanticModel>> decode_snapshot(
+        std::string_view encoded_snapshot) const override {
+        telemetry::Span span{"class_recovery.decode_snapshot", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "class_recovery"};
+        auto decoded = decode_semantic_snapshot(encoded_snapshot);
+        if (!decoded) {
+            span.fail(decoded.error(), "decode_snapshot");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "decode_snapshot",
+                                      decoded.error());
+            return std::unexpected(decoded.error());
+        }
+        span.attribute("class_recovery.function_count",
+                       static_cast<std::int64_t>((*decoded)->functions.size()));
+        span.attribute("class_recovery.field_count", static_cast<std::int64_t>((*decoded)->fields.size()));
+        auto indexed_model = std::make_shared<ProgramSemanticModel>(**decoded);
+        const auto stored_model_id = indexed_model->model_id;
+        // Recompute after schema migration so upgraded handles and omitted legacy facts have an identity for the
+        // decoded content, rather than retaining a digest for a different serialization-era row layout.
+        indexed_model->model_id = make_semantic_model_identity(*indexed_model);
+        const bool identity_recomputed = indexed_model->model_id != stored_model_id;
+        span.attribute("class_recovery.identity_recomputed", identity_recomputed);
+        rebuild_semantic_query_index(*indexed_model);
+        span.result(identity_recomputed ? "reindexed" : "ok");
+        return std::shared_ptr<const ProgramSemanticModel>{std::move(indexed_model)};
+    }
+};
+
+} // namespace recode::services::class_recovery::detail
+
+export namespace recode::services::class_recovery {
+
+/// Creates the standalone analyzer that consumes Global DFG and returns immutable Program Semantic Models.
+/// @return Shared backend-independent service implementing the public Core class-recovery contract.
+[[nodiscard]] std::shared_ptr<recode::core::contracts::IClassRecoveryService> make_class_recovery_service() {
+    return std::make_shared<detail::ProgramSemanticAnalyzer>();
+}
+
+} // namespace recode::services::class_recovery

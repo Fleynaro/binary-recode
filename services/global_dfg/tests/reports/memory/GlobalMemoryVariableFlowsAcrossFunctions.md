@@ -697,7 +697,7 @@ Each diagram starts at a selected register, unique-space, or constant-space valu
 
 #### Backward traversal
 
-Completeness: **partial**; reason: `global_memory_order_unknown`; traversed states: **17**; nodes: **17**; edges: **16**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `global_memory_order_unknown`; traversed states: **17**; nodes: **17**; edges: **16**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -751,13 +751,15 @@ classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef globalMemory fill:#cfe2f3,stroke:#3d85c6,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V1_BACKWARD_NOTE{{"Unresolved remainder: global_memory_order_unknown"}}
-F0_V1 -.->|incomplete frontier| F0_V1_BACKWARD_NOTE
+F0_V1_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: global_memory_order_unknown<br/>node: global_writer_A / V3 constant<br/>0x1:8<br/>0x1<br/>guard: unknown<br/>certainty: unknown"}}
+F1_V3 -.->|incomplete frontier| F0_V1_BACKWARD_FRONTIER_0
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+class F0_V1_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
 
 #### Forward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3**; edges: **2**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3**; edges: **2**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -768,13 +770,14 @@ F0_O2["global_reader / O2 COPY<br/>ram:0x18001<br/>writes RAX<br/>inputs u_18020
 F0_V1 -->|value / def-use / must| F0_O2
 F0_O2 -->|value / def-use / must| F0_V2
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
 
 ### Traversal 2: global_writer_A / V1 SSA output / u_18120:8
 
 #### Backward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3**; edges: **2**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3**; edges: **2**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -787,11 +790,12 @@ F1_O1 -->|value / def-use / must| F1_V2
 F1_V1 -->|value / def-use / must| F1_O1
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
 
 #### Forward traversal
 
-Completeness: **partial**; reason: `global_memory_order_unknown`; traversed states: **7**; nodes: **7**; edges: **6**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `global_memory_order_unknown`; traversed states: **7**; nodes: **7**; edges: **6**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -815,15 +819,17 @@ F1_O2 -.->|global memory contents / may / unknown&#40;global_memory_execution_co
 classDef globalMemory fill:#cfe2f3,stroke:#3d85c6,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F1_V1_FORWARD_NOTE{{"Unresolved remainder: global_memory_order_unknown"}}
-F1_V1 -.->|incomplete frontier| F1_V1_FORWARD_NOTE
+F1_V1_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: global_memory_order_unknown<br/>node: global_reader / V2 SSA output<br/>RAX<br/>def O2<br/>guard: unknown<br/>certainty: unknown"}}
+F0_V2 -.->|incomplete frontier| F1_V1_FORWARD_FRONTIER_0
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+class F1_V1_FORWARD_FRONTIER_0 traversalFrontier;
 ```
 
 ### Traversal 3: global_writer_B / V1 SSA output / u_18220:4
 
 #### Backward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3**; edges: **2**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3**; edges: **2**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -836,11 +842,12 @@ F2_O1 -->|value / def-use / must| F2_V2
 F2_V1 -->|value / def-use / must| F2_O1
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
 
 #### Forward traversal
 
-Completeness: **partial**; reason: `global_memory_order_unknown`; traversed states: **7**; nodes: **7**; edges: **6**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `global_memory_order_unknown`; traversed states: **7**; nodes: **7**; edges: **6**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -864,15 +871,17 @@ F2_O2 -.->|global memory contents / may / unknown&#40;global_memory_execution_co
 classDef globalMemory fill:#cfe2f3,stroke:#3d85c6,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F2_V1_FORWARD_NOTE{{"Unresolved remainder: global_memory_order_unknown"}}
-F2_V1 -.->|incomplete frontier| F2_V1_FORWARD_NOTE
+F2_V1_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: global_memory_order_unknown<br/>node: global_reader / V2 SSA output<br/>RAX<br/>def O2<br/>guard: unknown<br/>certainty: unknown"}}
+F0_V2 -.->|incomplete frontier| F2_V1_FORWARD_FRONTIER_0
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+class F2_V1_FORWARD_FRONTIER_0 traversalFrontier;
 ```
 
 ### Traversal 4: GLOBAL MEMORY / ram:0x600000 / 8 bytes
 
 #### Backward traversal
 
-Completeness: **partial**; reason: `global_memory_order_unknown`; traversed states: **13**; nodes: **13**; edges: **12**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `global_memory_order_unknown`; traversed states: **13**; nodes: **13**; edges: **12**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -913,13 +922,15 @@ GlobalMemory_ram_6291456_8 -.->|global memory contents / may / unknown&#40;globa
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef globalMemoryOrigin fill:#cfe2f3,stroke:#d98200,stroke-width:3px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
-GlobalMemory_ram_6291456_8_BACKWARD_NOTE{{"Unresolved remainder: global_memory_order_unknown"}}
-GlobalMemory_ram_6291456_8 -.->|incomplete frontier| GlobalMemory_ram_6291456_8_BACKWARD_NOTE
+GlobalMemory_ram_6291456_8_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: global_memory_order_unknown<br/>node: global_writer_A / V3 constant<br/>0x1:8<br/>0x1<br/>guard: unknown<br/>certainty: unknown"}}
+F1_V3 -.->|incomplete frontier| GlobalMemory_ram_6291456_8_BACKWARD_FRONTIER_0
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+class GlobalMemory_ram_6291456_8_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
 
 #### Forward traversal
 
-Completeness: **partial**; reason: `global_memory_order_unknown`; traversed states: **5**; nodes: **5**; edges: **4**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `global_memory_order_unknown`; traversed states: **5**; nodes: **5**; edges: **4**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -936,7 +947,9 @@ F0_O1 -->|value / def-use / must / unknown&#40;global_memory_execution_context&#
 F0_O2 -->|value / def-use / must / unknown&#40;global_memory_execution_context&#41;| F0_V2
 classDef globalMemoryOrigin fill:#cfe2f3,stroke:#d98200,stroke-width:3px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
-GlobalMemory_ram_6291456_8_FORWARD_NOTE{{"Unresolved remainder: global_memory_order_unknown"}}
-GlobalMemory_ram_6291456_8 -.->|incomplete frontier| GlobalMemory_ram_6291456_8_FORWARD_NOTE
+GlobalMemory_ram_6291456_8_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: global_memory_order_unknown<br/>node: global_reader / V2 SSA output<br/>RAX<br/>def O2<br/>guard: unknown<br/>certainty: unknown"}}
+F0_V2 -.->|incomplete frontier| GlobalMemory_ram_6291456_8_FORWARD_FRONTIER_0
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+class GlobalMemory_ram_6291456_8_FORWARD_FRONTIER_0 traversalFrontier;
 ```
 

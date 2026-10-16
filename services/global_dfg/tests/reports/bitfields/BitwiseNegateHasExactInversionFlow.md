@@ -199,7 +199,7 @@ Each diagram starts at a selected register, unique-space, or constant-space valu
 
 #### Backward traversal
 
-Completeness: **partial**; reason: `no_caller_for_implicit_entry`; traversed states: **4**; nodes: **3**; edges: **2**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `no_caller_for_implicit_entry`; traversed states: **4**; nodes: **3**; edges: **2**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -212,13 +212,15 @@ F0_O1 -->|value / def-use / must| F0_V3
 F0_V1 -->|value / def-use / must| F0_O1
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V1_BACKWARD_NOTE{{"Unresolved remainder: no_caller_for_implicit_entry"}}
-F0_V1 -.->|incomplete frontier| F0_V1_BACKWARD_NOTE
+F0_V1_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: bitwise_negate_range / V3 local entry<br/>source_word<br/>guard: unknown<br/>certainty: unknown"}}
+F0_V3 -.->|incomplete frontier| F0_V1_BACKWARD_FRONTIER_0
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+class F0_V1_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
 
 #### Forward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **2**; nodes: **2**; edges: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **2**; nodes: **2**; edges: **1**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -229,6 +231,7 @@ class F0_O3 loadStoreOperation;
 F0_V1 -->|value / def-use / must| F0_O3
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
 
 ### Transparent bit-range value flow
@@ -239,22 +242,25 @@ The service keeps every P-code operation in the canonical graph, then returns th
 
 #### Backward value-flow traversal
 
-Completeness: **partial**; reason: `no_caller_for_implicit_entry`; visited states: **1**; transitions: **1**. Arrows follow the requested traversal direction. Edge labels keep canonical source-to-destination bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are computed, conservative, may, or unresolved relations.
+Completeness: **partial**; reason: `no_caller_for_implicit_entry`; visited states: **1**; transitions: **1**; structured frontiers: **1**. Arrows follow the requested traversal direction. Edge labels keep canonical source-to-destination bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are computed, conservative, may, or unresolved relations.
 
 ```mermaid
 graph LR
 VF0_N0(["bitwise_negate_range / V3 local entry<br/>source_word<br/>selected bits [3,10&#41;<br/>[TRAVERSAL ORIGIN]"])
 VF0_FRONTIER0(["External or unresolved source frontier"])
+VF0_STOP0(["Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: bitwise_negate_range / V3 local entry<br/>source_word<br/>selected bits: [3,10&#41;<br/>certainty: unknown"])
 VF0_N0 -.->|unresolved dependency / source bits none to destination bits &#91;3,10&#41; / role payload / Function-entry value has no matched caller binding in the installed graph set / mapping unresolved / unknown| VF0_FRONTIER0
+VF0_N0 -.->|incomplete frontier / no_caller_for_implicit_entry / unknown| VF0_STOP0
 class VF0_N0 entryPointOrigin;
 classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class VF0_FRONTIER0 flowFrontier;
+class VF0_STOP0 flowFrontier;
 ```
 
 #### Forward value-flow traversal
 
-Completeness: **complete**; reason: `none`; visited states: **3**; transitions: **4**. Arrows follow the requested traversal direction. Edge labels keep canonical source-to-destination bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are computed, conservative, may, or unresolved relations.
+Completeness: **complete**; reason: `none`; visited states: **3**; transitions: **4**; structured frontiers: **0**. Arrows follow the requested traversal direction. Edge labels keep canonical source-to-destination bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are computed, conservative, may, or unresolved relations.
 
 ```mermaid
 graph LR
@@ -279,26 +285,29 @@ classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#33
 
 #### Backward value-flow traversal
 
-Completeness: **partial**; reason: `no_caller_for_implicit_entry`; visited states: **2**; transitions: **2**. Arrows follow the requested traversal direction. Edge labels keep canonical source-to-destination bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are computed, conservative, may, or unresolved relations.
+Completeness: **partial**; reason: `no_caller_for_implicit_entry`; visited states: **2**; transitions: **2**; structured frontiers: **1**. Arrows follow the requested traversal direction. Edge labels keep canonical source-to-destination bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are computed, conservative, may, or unresolved relations.
 
 ```mermaid
 graph LR
 VF1_N0(["bitwise_negate_range / V1 SSA output<br/>u_540:2<br/>def O1<br/>selected bits [3,10&#41;<br/>[TRAVERSAL ORIGIN]"])
 VF1_N1(["bitwise_negate_range / V3 local entry<br/>source_word<br/>selected bits [3,10&#41;"])
 VF1_FRONTIER1(["External or unresolved source frontier"])
+VF1_STOP0(["Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: bitwise_negate_range / V3 local entry<br/>source_word<br/>selected bits: [3,10&#41;<br/>certainty: unknown"])
 VF1_N0 -->|bit inversion / source bits &#91;3,10&#41; to destination bits &#91;3,10&#41; / INT_NEGATE / role payload / INT_NEGATE inverts each selected bit / witnessed by bitwise_negate_range / O1 INT_NEGATE<br/>ram:0x1f100<br/>writes u_540:2<br/>inputs source_word| VF1_N1
 VF1_N1 -.->|unresolved dependency / source bits none to destination bits &#91;3,10&#41; / role payload / Function-entry value has no matched caller binding in the installed graph set / mapping unresolved / unknown| VF1_FRONTIER1
+VF1_N1 -.->|incomplete frontier / no_caller_for_implicit_entry / unknown| VF1_STOP0
 class VF1_N0 valueFlowOrigin;
 class VF1_N1 entryPoint;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class VF1_FRONTIER1 flowFrontier;
+class VF1_STOP0 flowFrontier;
 ```
 
 #### Forward value-flow traversal
 
-Completeness: **complete**; reason: `none`; visited states: **1**; transitions: **1**. Arrows follow the requested traversal direction. Edge labels keep canonical source-to-destination bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are computed, conservative, may, or unresolved relations.
+Completeness: **complete**; reason: `none`; visited states: **1**; transitions: **1**; structured frontiers: **0**. Arrows follow the requested traversal direction. Edge labels keep canonical source-to-destination bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are computed, conservative, may, or unresolved relations.
 
 ```mermaid
 graph LR
@@ -316,26 +325,29 @@ classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#33
 
 #### Backward value-flow traversal
 
-Completeness: **partial**; reason: `no_caller_for_implicit_entry`; visited states: **2**; transitions: **2**. Arrows follow the requested traversal direction. Edge labels keep canonical source-to-destination bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are computed, conservative, may, or unresolved relations.
+Completeness: **partial**; reason: `no_caller_for_implicit_entry`; visited states: **2**; transitions: **2**; structured frontiers: **1**. Arrows follow the requested traversal direction. Edge labels keep canonical source-to-destination bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are computed, conservative, may, or unresolved relations.
 
 ```mermaid
 graph LR
 VF2_N0(["bitwise_negate_range / V2 SSA output<br/>u_548:2<br/>def O2<br/>selected bits [3,10&#41;<br/>[TRAVERSAL ORIGIN]"])
 VF2_N1(["bitwise_negate_range / V3 local entry<br/>source_word<br/>selected bits [0,10&#41;"])
 VF2_FRONTIER1(["External or unresolved source frontier"])
+VF2_STOP0(["Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: bitwise_negate_range / V3 local entry<br/>source_word<br/>selected bits: [0,10&#41;<br/>certainty: unknown"])
 VF2_N0 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,10&#41; to destination bits &#91;3,10&#41; / INT_2COMP / role payload / INT_2COMP output may depend on all lower input bits / conservative support / witnessed by bitwise_negate_range / O2 INT_2COMP<br/>ram:0x1f101<br/>writes u_548:2<br/>inputs source_word| VF2_N1
 VF2_N1 -.->|unresolved dependency / source bits none to destination bits &#91;0,10&#41; / role payload / Function-entry value has no matched caller binding in the installed graph set / mapping unresolved / unknown| VF2_FRONTIER1
+VF2_N1 -.->|incomplete frontier / no_caller_for_implicit_entry / unknown| VF2_STOP0
 class VF2_N0 valueFlowOrigin;
 class VF2_N1 entryPoint;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class VF2_FRONTIER1 flowFrontier;
+class VF2_STOP0 flowFrontier;
 ```
 
 #### Forward value-flow traversal
 
-Completeness: **complete**; reason: `none`; visited states: **1**; transitions: **1**. Arrows follow the requested traversal direction. Edge labels keep canonical source-to-destination bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are computed, conservative, may, or unresolved relations.
+Completeness: **complete**; reason: `none`; visited states: **1**; transitions: **1**; structured frontiers: **0**. Arrows follow the requested traversal direction. Edge labels keep canonical source-to-destination bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are computed, conservative, may, or unresolved relations.
 
 ```mermaid
 graph LR

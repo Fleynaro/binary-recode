@@ -603,6 +603,8 @@ The authoritative signatures and error behavior are in [`IGlobalDataFlowService`
 | `get_local_guard(function, operation, expected_version?)` | Function-local guard and its precision/completeness. |
 | `backward_slice(origin, policy)` | Bounded dependency-origin traversal. |
 | `forward_slice(origin, policy)` | Bounded consumer traversal. |
+| `slice_page(request)` | Resumable direction-specific DFG worklist that returns only newly discovered records per bounded page. |
+| `release_slice_cursor(cursor)` | Releases an abandoned resumable DFG worklist session. |
 | `find_contexts_of_access(function, memory_access, policy)` | Caller contexts and guard compatibility for one access. |
 | `analyze_discriminator(candidate, policy)` | Bounded machine evidence for candidate tag/discriminator fields. |
 

@@ -1780,12 +1780,24 @@ TEST(GlobalDfgLowPcodeReports, ImplicitRecursionAcrossThreeFunctionsWithParamete
     EXPECT_TRUE(recursive_return->has_unresolved_remainder)
         << "The resolver must report a bounded cycle instead of claiming to compute arbitrary recursion depths.";
     EXPECT_FALSE(recursive_return->incomplete_reason.empty());
-    EXPECT_TRUE(std::ranges::any_of(recursive_return->alternatives, [&](const auto& alternative) {
+    const auto base_return_alternative = std::ranges::find_if(
+        recursive_return->alternatives, [&](const auto& alternative) {
         return alternative.value.kind == GlobalDfgValueKind::operation_output &&
                alternative.value.function == std::optional<FunctionKey>{function_a.function.key} &&
                alternative.value.graph_version == (*graph_a)->graph_version &&
                alternative.value.value_id == a_base_return->id;
-    })) << "The terminating RCX == 0 path must remain an exact RAX alternative beside recursive Unknown.";
+    });
+    ASSERT_NE(base_return_alternative, recursive_return->alternatives.end())
+        << "The terminating RCX == 0 path must remain an exact RAX alternative beside recursive Unknown.";
+    const bool return_guard_has_zero_test =
+        base_return_alternative->guard.find("register:8:8 == 0x0:8") != std::string::npos ||
+        base_return_alternative->guard.find("register:8:8 == const:0:8") != std::string::npos;
+    EXPECT_TRUE(return_guard_has_zero_test)
+        << "The concrete base result must carry the actual equality edge from the recursive callee: "
+        << base_return_alternative->guard;
+    EXPECT_EQ(base_return_alternative->guard.find("register:8:8 !="), std::string::npos)
+        << "A recursive nonzero caller path cannot be conjoined with the same activation's zero return edge: "
+        << base_return_alternative->guard;
     EXPECT_TRUE(std::ranges::any_of(recursive_return->alternatives, [](const auto& alternative) {
         return alternative.value.kind == GlobalDfgValueKind::unknown;
     })) << "The recursive arm must not be mistaken for the terminating base case.";
@@ -1984,6 +1996,93 @@ TEST(GlobalDfgLowPcodeReports, DiamondJoinUsesExactIncomingEdgePhi) {
         {"The join PHI retains exactly two inputs and two distinct incoming-edge identities.",
          "Both PHI edges target the block that consumes the merged temporary.",
          "The incoming definitions carry constants 0x11 and 0x22 on separate diamond arms."});
+}
+
+/// Verifies a backward-address join is not misclassified as a loop and retains both incoming register states.
+/// The fixture deliberately places the adjusting arm after its join in address order, which is common in compiler
+/// layouts and must not make exact guards or the edge-indexed PHI appear cyclic.
+TEST(GlobalDfgLowPcodeReports, BackwardAddressJoinKeepsAcyclicGuardedPhi) {
+    constexpr std::uint64_t entry = 0xc100U;
+    const auto selector = storage("register", 0x08U, 8U);
+    const auto rax = storage("register", 0U, 8U);
+    const auto condition = storage("unique", 0x10U, 1U);
+    const auto incremented = storage("unique", 0x20U, 8U);
+    const auto observed = storage("unique", 0x30U, 8U);
+
+    LowPcodeFixture fixture{"backward_address_join", entry};
+    fixture.emit(operation(PcodeOpcode::int_not_equal, condition,
+                           {selector, storage("const", 0U, 8U)}));
+    fixture.cbranch("adjust_arm", condition);
+    fixture.branch("join");
+    fixture.label("join");
+    fixture.emit(operation(PcodeOpcode::copy, observed, {rax}));
+    fixture.return_from_function();
+    fixture.label("adjust_arm");
+    fixture.emit(operation(PcodeOpcode::int_add, incremented, {rax, storage("const", 1U, 8U)}));
+    fixture.emit(operation(PcodeOpcode::copy, rax, {incremented}));
+    fixture.branch("join");
+    const auto input = fixture.finish();
+
+    GlobalDataFlowService service;
+    const auto built = service.build_function(input);
+    ASSERT_TRUE(built) << built.error().message;
+    const auto& graph = **built;
+    EXPECT_TRUE(std::ranges::none_of(graph.cfg_edges, &GlobalDfgCfgEdge::is_back_edge))
+        << "A branch from a later address back to an earlier-address join is acyclic when the join has no path back.";
+    EXPECT_TRUE(std::ranges::none_of(graph.blocks, &GlobalDfgBlock::is_loop_header));
+
+    const auto join_use = std::ranges::find_if(graph.operations, [&](const auto& candidate) {
+        return candidate.low_pcode.output == observed;
+    });
+    ASSERT_NE(join_use, graph.operations.end());
+    ASSERT_EQ(join_use->inputs.size(), 1U);
+    const auto phi = std::ranges::find_if(graph.values, [&](const auto& value) {
+        return value.id == join_use->inputs.front() && value.kind == GlobalDfgValueKind::phi &&
+               value.storage == rax;
+    });
+    ASSERT_NE(phi, graph.values.end());
+    ASSERT_EQ(phi->inputs.size(), 2U);
+    ASSERT_EQ(phi->phi_incoming_edges.size(), 2U);
+    std::set<GlobalDfgId> incoming_sources;
+    for (const auto edge_id : phi->phi_incoming_edges) {
+        const auto edge = std::ranges::find(graph.cfg_edges, edge_id, &GlobalDfgCfgEdge::id);
+        ASSERT_NE(edge, graph.cfg_edges.end());
+        EXPECT_FALSE(edge->is_back_edge);
+        EXPECT_EQ(edge->destination, std::optional<GlobalDfgId>{join_use->parent_block});
+        incoming_sources.insert(edge->source);
+    }
+    EXPECT_EQ(incoming_sources.size(), 2U);
+
+    const auto adjustment = std::ranges::find_if(graph.operations, [&](const auto& candidate) {
+        return candidate.low_pcode.output == incremented;
+    });
+    ASSERT_NE(adjustment, graph.operations.end());
+    const auto guard = graph.operation_guards.find(adjustment->id);
+    ASSERT_NE(guard, graph.operation_guards.end());
+    ASSERT_TRUE(guard->second.typed_alternatives);
+    ASSERT_TRUE(guard->second.typed_alternatives_complete);
+    ASSERT_EQ(guard->second.typed_alternatives->size(), 1U);
+    ASSERT_EQ(guard->second.typed_alternatives->front().atoms.size(), 1U);
+    EXPECT_EQ(guard->second.typed_alternatives->front().atoms.front().predicate.predicate,
+              GlobalDfgPredicateOperator::not_equal);
+
+    report::verify_function_report(
+        service, "BackwardAddressJoinKeepsAcyclicGuardedPhi",
+        "A non-null-style branch assigns an adjusted RAX value in a later-address block, then joins an unchanged "
+        "fallthrough state at an earlier address. The CFG must preserve both edge-indexed states without inventing a loop.",
+        {{input, *built,
+          {{"register:0x0:8", "RAX"}, {"register:0x8:8", "selector"}},
+          R"c(uint64_t backward_address_join(uint64_t selector, uint64_t value) {
+    uint64_t joined;
+    if (selector != 0U) {
+        value += 1U;
+    }
+    joined = value;
+    return joined;
+})c"}},
+        {"The join reads an edge-indexed RAX PHI with both predecessor edges.",
+         "The later-address adjustment block is not labeled a loop header and retains its exact selector guard.",
+         "The unchanged and incremented values remain separate inputs to the joined machine state."});
 }
 
 /// Verifies six Microsoft x64 fastcall arguments and a floating-point return through raw Low P-code operations.
@@ -3719,6 +3818,90 @@ TEST(GlobalDfgBoundaryIntegration, FifthStackPointerTransitsAcrossThreeFunctions
                                         *b_loaded_pointer->defining_operation, true};
     const GlobalDfgNodeRef c_fifth_load{function_c.function.key, (*graph_c)->graph_version,
                                         *c_loaded_pointer->defining_operation, true};
+    // Compact contexts are the durable invocation identity, so each legacy route vector must reconstruct from the
+    // same context ID even when multiple stack-only calls connect the local graphs.
+    for (const auto& edge : backwards.edges) {
+        if (edge.kind != GlobalDfgEdgeKind::call_argument_binding)
+            continue;
+        const auto route = materialize_slice_call_context(backwards, edge.call_context_id);
+        ASSERT_TRUE(route) << "Every stack argument route must reference a valid interned context.";
+        if (edge.call_chain_truncated)
+            EXPECT_TRUE(edge.call_chain.empty());
+        else
+            EXPECT_EQ(edge.call_chain, *route);
+    }
+    // Selects only the call-to-entry edge, so the assertion checks the actual cross-function stack transition.
+    // @param slice Traversal result whose typed edges are checked.
+    // @param caller_key Function that owns the call boundary.
+    // @param call_operation Operation ID of the selected call instruction.
+    // @param callee_key Function that owns the entry LOAD.
+    // @param load_operation Operation ID of that LOAD.
+    // @return Matching edge, or null when the cross-function binding is missing.
+    const auto find_stack_boundary_edge = [&](const GlobalDfgSliceResult& slice, const FunctionKey& caller_key,
+                                              GlobalDfgId call_operation, const FunctionKey& callee_key,
+                                              GlobalDfgId load_operation)
+        -> const GlobalDfgSliceEdge* {
+        const auto edge = std::ranges::find_if(slice.edges, [&](const auto& candidate) {
+            return candidate.kind == GlobalDfgEdgeKind::call_argument_binding &&
+                   candidate.dependency.function == caller_key && candidate.dependency.is_operation &&
+                   candidate.dependency.id == call_operation && candidate.dependent.function == callee_key &&
+                   candidate.dependent.is_operation && candidate.dependent.id == load_operation;
+        });
+        return edge == slice.edges.end() ? nullptr : &*edge;
+    };
+    const auto a_to_b_route_edge = find_stack_boundary_edge(backwards, function_a.function.key,
+                                                            call_a_b->operation, function_b.function.key,
+                                                            b_fifth_load.id);
+    ASSERT_NE(a_to_b_route_edge, nullptr);
+    const auto a_to_b_route = materialize_slice_call_context(backwards, a_to_b_route_edge->call_context_id);
+    ASSERT_TRUE(a_to_b_route);
+    EXPECT_EQ(*a_to_b_route, (std::vector<GlobalDfgCallSiteId>{call_a_b->id}));
+    const auto b_to_c_route_edge = find_stack_boundary_edge(backwards, function_b.function.key,
+                                                            call_b_c->operation, function_c.function.key,
+                                                            c_fifth_load.id);
+    ASSERT_NE(b_to_c_route_edge, nullptr);
+    const auto b_to_c_route = materialize_slice_call_context(backwards, b_to_c_route_edge->call_context_id);
+    ASSERT_TRUE(b_to_c_route);
+    EXPECT_EQ(*b_to_c_route, (std::vector<GlobalDfgCallSiteId>{call_b_c->id}));
+    GlobalDfgQueryPolicy truncated_route_policy;
+    truncated_route_policy.maximum_materialized_call_chain_depth = 0U;
+    const auto truncated_backwards = service.backward_slice(
+        GlobalDfgSliceOrigin{function_c.function.key, c_loaded_pointer->id, false, (*graph_c)->graph_version},
+        truncated_route_policy);
+    for (const auto& edge : truncated_backwards.edges) {
+        if (edge.kind != GlobalDfgEdgeKind::call_argument_binding)
+            continue;
+        const auto route = materialize_slice_call_context(truncated_backwards, edge.call_context_id);
+        ASSERT_TRUE(route);
+        if (edge.call_context_id == 0U) {
+            EXPECT_TRUE(edge.call_chain.empty());
+            EXPECT_FALSE(edge.call_chain_truncated);
+            continue;
+        }
+        EXPECT_TRUE(edge.call_chain_truncated);
+        EXPECT_TRUE(edge.call_chain.empty());
+        ASSERT_EQ(route->size(), 1U);
+    }
+    const auto truncated_a_to_b_edge = find_stack_boundary_edge(
+        truncated_backwards, function_a.function.key, call_a_b->operation, function_b.function.key,
+        b_fifth_load.id);
+    ASSERT_NE(truncated_a_to_b_edge, nullptr);
+    EXPECT_TRUE(truncated_a_to_b_edge->call_chain_truncated);
+    EXPECT_TRUE(truncated_a_to_b_edge->call_chain.empty());
+    const auto truncated_a_to_b_route = materialize_slice_call_context(
+        truncated_backwards, truncated_a_to_b_edge->call_context_id);
+    ASSERT_TRUE(truncated_a_to_b_route);
+    EXPECT_EQ(*truncated_a_to_b_route, (std::vector<GlobalDfgCallSiteId>{call_a_b->id}));
+    const auto truncated_b_to_c_edge = find_stack_boundary_edge(
+        truncated_backwards, function_b.function.key, call_b_c->operation, function_c.function.key,
+        c_fifth_load.id);
+    ASSERT_NE(truncated_b_to_c_edge, nullptr);
+    EXPECT_TRUE(truncated_b_to_c_edge->call_chain_truncated);
+    EXPECT_TRUE(truncated_b_to_c_edge->call_chain.empty());
+    const auto truncated_b_to_c_route = materialize_slice_call_context(
+        truncated_backwards, truncated_b_to_c_edge->call_context_id);
+    ASSERT_TRUE(truncated_b_to_c_route);
+    EXPECT_EQ(*truncated_b_to_c_route, (std::vector<GlobalDfgCallSiteId>{call_b_c->id}));
     const GlobalDfgLocation fifth_stack_slot{storage("stack", 0x28U, 8U), false, {}};
     const std::vector<report::GlobalDfgCallInputReportObservation> stack_input_observations{
         {"stack_transit_A -> stack_transit_B", "stack_transit_B", fifth_stack_slot, *a_to_b, b_fifth_load},

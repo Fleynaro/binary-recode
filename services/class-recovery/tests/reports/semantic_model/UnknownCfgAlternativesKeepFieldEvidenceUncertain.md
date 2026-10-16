@@ -1,0 +1,176 @@
+# UnknownCfgAlternativesKeepFieldEvidenceUncertain
+
+An unresolved indirect branch reaches either a field reader or a return path. The field offset is grounded in Low P-code, but no exhaustive execution claim is valid.
+
+## Analysis manifest
+
+| Item | Value |
+|---|---|
+| Program identity | `unknown-cfg-field-evidence-v1` |
+| Model identity | `psm-model-sha256-v12-b73b2e9fbbdcc21c16519b8a2251e752f212d7822c01e208c89909b937890187` |
+| Rule set | `program-semantic-model.rules.v14` |
+| Global DFG target epoch | 1 |
+| Global DFG machine-data epoch | 0 |
+| Completeness | partial |
+| Functions / operations / values | 1 / 5 / 7 |
+| Memory accesses / transparent queries | 1 / 0 |
+| Current memory-state facts | 0 |
+| Call input / return queries | 0 / 0 |
+| Relations / fields / type uses / frontiers | 5 / 1 / 2 / 2 |
+
+The source sketches below are independent fixture explanations. Only the raw Low P-code and graph records supply machine evidence. Stable node IDs are function-content-qualified in the model even though the report shortens them for readability.
+
+## Function unknown_guard_field
+
+Entry: `ram:0x925000`; graph revision: 1; operations: 5; values: 7.
+
+### Independent source-model oracle
+
+```c
+unsigned int read_if_dispatch_selects(Object *object) {
+    // The indirect jump may select this block or a separate return block.
+    return object->value_0x10;
+}
+```
+
+### Input Low P-code
+
+| Address | P-code ordinal | Operation | Output | Inputs |
+|---|---:|---|---|---|
+| ram:0x925000 | 0 | BRANCHIND | - | register:0x40:8 |
+| ram:0x925001 | 0 | INT_ADD | unique:0x925100:8 | register:0x8:8, const:0x10:8 |
+| ram:0x925001 | 1 | LOAD | unique:0x925108:4 | const:0x1:8, unique:0x925100:8 |
+| ram:0x925001 | 2 | RETURN | - | const:0x0:8 |
+| ram:0x925002 | 0 | RETURN | - | const:0x0:8 |
+
+### Local CFG
+
+```mermaid
+flowchart TD
+  ENTRY_F0([function entry])
+  B_F0_1["block 1"]
+  B_F0_2["block 2"]
+  B_F0_3["block 3"]
+  ENTRY_F0 -->|entry e1| B_F0_1
+  B_F0_1 -->|e2 / guarded| B_F0_2
+  B_F0_1 -->|e3 / guarded| B_F0_3
+```
+
+| Edge | Source | Destination | Guard | Back edge |
+|---:|---:|---:|---|---|
+| 1 | entry | 1 | `true` | no |
+| 2 | 1 | 2 | `unknown_jump_table_field_path` | no |
+| 3 | 1 | 3 | `unknown_jump_table_return_path` | no |
+
+### Memory observations
+
+| Access | Operation | Width | Kind | Normalized offset | Unknown effect |
+|---:|---:|---:|---|---:|---|
+| 1 | 3 | 4 bytes | read | 16 | no |
+
+## Exact value groups
+
+Exact groups contain only full-width bit identities; computed arithmetic remains a relation and does not become bit equality.
+
+| Group | Members |
+|---:|---|
+
+## Semantic quantity domains
+
+| Domain | Members | Rules |
+|---:|---|---|
+
+## Recovered field observations
+
+Content interpretations are machine-use candidates attached to the field's logical value. They do not claim a source declaration; packed lane rows refer to the exact value reached by composing bit ranges through extraction and insertion operations. Projected rows are contextual index views of an existing memory observation, not additional LOAD or STORE instructions.
+
+| Owner | Byte offset | Physical width | Logical bits | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
+|---:|---:|---:|---|---|---|---|---|---|---|
+| G0 | 16 | 4 bytes | whole access |  | read | unknown (no typed use) | `unknown(cfg_path)` | unknown | machine observation |
+
+## Observed layout-shape candidates
+
+Shapes deduplicate identical machine-observed slot signatures for downstream analysis. Their member object groups remain distinct: matching offsets, widths, packed ranges, strides, and use categories do not prove nominal type identity, allocation identity, or a complete source declaration.
+
+| Shape | Member object views | Slots | All members free of known frontiers | Observed slots | Supporting field rows |
+|---:|---|---:|---|---|---|
+| S0 | G0 | 1 | yes | +0x10/4B / R | F0 |
+
+## Object origin evidence
+
+Origins identify the machine-supported storage region for each candidate view. An absolute address does not prove the extent or source name of an aggregate; an explicit TLS space describes a per-thread template; a stack-frame origin is scoped to one function activation and is not a heap object. Unknown origins remain explicit.
+
+| Object view | Origin | Address | Function activation scope | Strength |
+|---:|---|---|---|---|
+| G0 | unknown origin | - | - | unknown |
+
+## Current memory state at access points
+
+Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path agreed on the current value, while each alternative still preserves its own provenance and route.
+
+| Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
+|---:|---|---|---|---|---|---|
+| - | No exact current-state fact was established | - | - | - | - | - |
+
+## Type-use evidence
+
+Each row records a machine-supported interpretation use. Pointer rows constrain the address value; they do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+
+| Subject occurrence | Use | Width | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|
+| `O8 (unknown_guard_field / V4)` | data pointer | 64 bits | unknown | C0 / `unknown(cfg_path)` | `O2 (unknown_guard_field / op3)` |
+| `O5 (unknown_guard_field / V1)` | data pointer | 64 bits | unknown | C0 / `unknown(cfg_path)` | `O2 (unknown_guard_field / op3)` |
+
+## Typed guard atoms
+
+Path rows are disjunctive alternatives and atoms inside one path are conjunctive. Atoms retain value occurrences and exact local CFG edges; an incomplete path is not a proof of exhaustive whole-program type alternatives.
+
+| Context | Path | Path complete | Function scope | Subject | Alternative group | CFG edge | Predicate | Left value (bits) | Right value (bits) | Compare op | Certainty |
+|---:|---:|---|---:|---:|---:|---:|---|---|---|---:|---|
+| C0 | 0 | partial | F0 | - | - | - | No typed atoms | - | - | - | - |
+
+## Context-qualified relation graph
+
+Relation direction follows source-to-dependent data flow. Exact ranges remain in source-to-destination coordinates; computed transforms are never shown as copies. Solid edges represent must-exact bit or constant-address or byte-relative view mappings, while dashed edges represent computed or less certain relations. Range labels use begin..end shorthand for half-open bit intervals.
+
+```mermaid
+flowchart LR
+  O5["F0 / V1"]
+  O6["F0 / V2"]
+  O8["F0 / V4"]
+  O9["F0 / V5"]
+  O10["F0 / V6"]
+  O8 -.->|address expression / delta +16 bytes / address calculation / unspecified to unspecified / c0 / boundary O2| O5
+  O8 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O1| O5
+  O9 -.->|computed dependency / address calculation / unspecified to unspecified / c- / boundary O1| O5
+  O10 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O2| O6
+  O5 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O2| O6
+```
+
+| Relation | Transformation | From | Source bits | To | Destination bits | Context | Guard | Strength | Boundary |
+|---|---|---:|---|---:|---|---:|---|---|---:|
+| address expression / delta +16 bytes | address calculation | O8 | unspecified | O5 | unspecified | 0 | `unknown(cfg_path)` | unknown | 2 |
+| computed dependency | address calculation | O8 | unspecified | O5 | unspecified | - | `true` | may | 1 |
+| computed dependency | address calculation | O9 | unspecified | O5 | unspecified | - | `true` | may | 1 |
+| computed dependency | memory load | O10 | unspecified | O6 | unspecified | - | `true` | may | 2 |
+| computed dependency | memory load | O5 | unspecified | O6 | unspecified | - | `true` | may | 2 |
+
+## Independent machine oracle
+
+### MUST
+
+- A four-byte read at owner offset +0x10 remains visible with its LOAD provenance.
+
+### MAY
+
+- The field read may execute when the unknown branch selects its block.
+
+### MUST NOT
+
+- The conditional field observation is MUST evidence.
+- The model is complete despite unresolved branch predicates.
+
+## Unresolved frontiers
+
+- **cfg_edge_unknown** at `unknown_guard_field/O1`: One or more CFG successor edges or path predicates from this operation remain unresolved; observations below them are not exhaustive.
+- **field_guard_unresolved** at `unknown_guard_field/O3` / G0 / context C0: The memory access is below an unknown or widened CFG path predicate; its field location is grounded, but execution coverage is not.

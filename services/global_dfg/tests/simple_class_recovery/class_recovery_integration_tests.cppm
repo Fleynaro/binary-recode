@@ -2903,6 +2903,12 @@ TEST(GlobalDfgClassRecovery, RecoversUnalignedPackedBitFieldsThroughTransparentV
     })) << "The high packed field is proven from source bits [10,16) by its exact right-shift map.";
     const auto backward_update = service.backward_value_flow(
         GlobalDfgValueFlowOrigin{graph.function, *packed_store->content_value, graph.graph_version, {{3U, 10U}}});
+    EXPECT_TRUE(std::ranges::any_of(backward_update.frontiers, [](const auto& frontier) {
+        return frontier.ranges == std::vector<GlobalDfgBitRange>{{3U, 10U}};
+    })) << "The unresolved packed STORE remainder must keep the selected seven-bit field range.";
+    EXPECT_FALSE(std::ranges::any_of(backward_update.frontiers, [](const auto& frontier) {
+        return frontier.ranges.empty();
+    })) << "The report must not invent a range-free endpoint for the selected field.";
     EXPECT_TRUE(std::ranges::any_of(backward_update.transitions, [](const auto& transition) {
         return transition.semantics == GlobalDfgValueFlowSemantics::computed_dependency &&
                transition.precision == GlobalDfgValueFlowPrecision::conservative_support;
@@ -2913,6 +2919,9 @@ TEST(GlobalDfgClassRecovery, RecoversUnalignedPackedBitFieldsThroughTransparentV
     }));
     const auto backward_generation = service.backward_value_flow(
         GlobalDfgValueFlowOrigin{graph.function, *packed_store->content_value, graph.graph_version, {{10U, 16U}}});
+    EXPECT_TRUE(std::ranges::any_of(backward_generation.frontiers, [](const auto& frontier) {
+        return frontier.ranges == std::vector<GlobalDfgBitRange>{{10U, 16U}};
+    })) << "The upper-field frontier must retain its distinct six-bit selection.";
     EXPECT_TRUE(std::ranges::any_of(backward_generation.transitions, [](const auto& transition) {
         return transition.semantics == GlobalDfgValueFlowSemantics::computed_dependency &&
                transition.precision == GlobalDfgValueFlowPrecision::conservative_support &&

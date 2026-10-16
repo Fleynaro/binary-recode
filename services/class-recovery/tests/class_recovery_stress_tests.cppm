@@ -1,0 +1,5634 @@
+// Module purpose: This module adds adversarial, machine-only stress fixtures for Program Semantic Model invariants
+// that are easy to miss in a composed report. Each scenario builds real isolated Global DFG graphs, checks exact
+// machine preconditions before semantic expectations, and emits both semantic-model and raw graph reports.
+module;
+
+#include <gtest/gtest.h>
+
+export module recode.service.class_recovery.stress_tests;
+
+import std;
+import recode.core.abi_calling_convention;
+import recode.core.address;
+import recode.core.address_space;
+import recode.core.contracts.class_recovery;
+import recode.core.contracts.global_dfg;
+import recode.core.function;
+import recode.core.flow;
+import recode.core.instruction;
+import recode.core.pcode;
+import recode.core.pcode_opcode;
+import recode.core.storage_location;
+import recode.service.class_recovery;
+import recode.service.class_recovery.tests;
+import recode.service.class_recovery.fixture_oracle;
+import recode.service.global_dfg;
+import recode.runtime.telemetry;
+import global_dfg.test_support;
+import global_dfg.report_generator;
+
+namespace recode::services::class_recovery::stress_tests {
+
+using namespace recode::core::contracts;
+using recode::core::Address;
+using recode::core::AddressSpaceId;
+using recode::core::FlowInfo;
+using recode::core::FlowKind;
+using recode::core::FunctionKey;
+using recode::core::PcodeOpcode;
+using recode::core::StorageLocation;
+using recode::services::class_recovery::tests::SemanticReportFunction;
+using recode::services::class_recovery::tests::schema_v12_snapshot_from_v14;
+using recode::services::class_recovery::tests::schema_v13_snapshot_from_v14;
+using recode::services::class_recovery::tests::verify_semantic_reports;
+using namespace recode::services::class_recovery::tests::fixture_oracle;
+namespace telemetry = recode::runtime::telemetry;
+using recode::services::global_dfg::tests::conditional_flow;
+using recode::services::global_dfg::tests::function_input;
+using recode::services::global_dfg::tests::instruction;
+using recode::services::global_dfg::tests::memory_space;
+using recode::services::global_dfg::tests::operation;
+using recode::services::global_dfg::tests::one_operation_instruction;
+using recode::services::global_dfg::tests::return_flow;
+using recode::services::global_dfg::tests::branch_flow;
+using recode::services::global_dfg::tests::storage;
+
+/// Builds one read or write against an absolute process or TLS storage address without inventing a receiver ABI role.
+/// @param name Fixture function label used only to identify this local machine graph in assertions and reports.
+/// @param entry Unique code entry that scopes the operation and temporary identities.
+/// @param data_space Explicit memory address space, such as the process `ram` space or the fixture's `tls` space.
+/// @param object_base Absolute base address of the storage object in data_space.
+/// @param field_offset Byte displacement from object_base selected by the actual Low P-code address arithmetic.
+/// @param is_write Selects a four-byte STORE when true and an eight-byte LOAD when false.
+/// @param profile Established Win64 convention attached for consistent graph metadata, not as a type oracle.
+/// @return Type-agnostic Low P-code body with one exact access and no source-level argument or type metadata.
+[[nodiscard]] GlobalDfgFunctionInput absolute_storage_field(
+    std::string name, std::uint64_t entry, std::string data_space,
+    std::uint64_t object_base, std::uint64_t field_offset, bool is_write,
+    const recode::core::AbiCallingConventionProfile& profile) {
+    const auto address = storage("const", object_base + field_offset, 8U);
+    std::vector<recode::core::Instruction> instructions;
+    if (is_write) {
+        // The absolute address is the only owner evidence; the stored literal does not name a source field type.
+        instructions.push_back(one_operation_instruction(name, "ram", entry,
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), address, storage("const", 0x2aU, 4U)},
+                      memory_space(data_space))));
+    } else {
+        const auto contents = storage("unique", entry + 0x108U, 8U);
+        instructions.push_back(one_operation_instruction(name, "ram", entry,
+            operation(PcodeOpcode::load, contents,
+                      {storage("const", 1U, 8U), address}, memory_space(data_space))));
+    }
+    instructions.push_back(one_operation_instruction(name, "ram", entry + 1U,
+        operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()));
+    auto input = function_input(std::move(name), "ram", entry, std::move(instructions));
+    input.calling_convention_profile = profile;
+    return input;
+}
+
+/// Builds an established Win64 effect profile that identifies RSP as a frame-relative address root.
+/// @param profile Calling convention whose preservation and stack-argument rules apply to the graph.
+/// @return Function-local stack-pointer identity with the profile's preserved-register facts.
+[[nodiscard]] GlobalDfgMachineEffectProfile stack_frame_effect_profile(
+    const recode::core::AbiCallingConventionProfile& profile) {
+    GlobalDfgMachineEffectProfile effects;
+    effects.id = "class-recovery-stack-origin-fixture";
+    effects.return_address_size = 8U;
+    effects.stack_pointer = storage("register", 0x20U, 8U);
+    effects.preserved_storage = profile.callee_preserved_registers;
+    effects.convention_is_established = true;
+    return effects;
+}
+
+/// Builds one frame-relative access at the same offset used by a separate function activation.
+/// @param name Fixture function label used only to identify this frame's machine graph.
+/// @param entry Unique code entry that scopes the operation and temporary identities.
+/// @param is_write Selects a STORE when true and a LOAD when false.
+/// @param access_width_bytes Physical width shared by the selected STORE/LOAD operation.
+/// @param profile Established Win64 argument and return convention attached to the function graph.
+/// @param effects Machine facts identifying the stack pointer and the current invocation's frame coordinate.
+/// @return Low P-code whose only root is the function's entry stack pointer, not a heap object parameter.
+[[nodiscard]] GlobalDfgFunctionInput stack_frame_field(
+    std::string name, std::uint64_t entry, bool is_write, std::uint32_t access_width_bytes,
+    const recode::core::AbiCallingConventionProfile& profile,
+    const GlobalDfgMachineEffectProfile& effects) {
+    const auto address = storage("unique", entry + 0x100U, 8U);
+    std::vector<recode::core::Instruction> instructions;
+    instructions.push_back(one_operation_instruction(name, "ram", entry,
+        operation(PcodeOpcode::int_sub, storage("register", 0x20U, 8U),
+                  {storage("register", 0x20U, 8U), storage("const", 0x38U, 8U)})));
+    instructions.push_back(one_operation_instruction(name, "ram", entry + 1U,
+        operation(PcodeOpcode::int_add, address,
+                  {storage("register", 0x20U, 8U), storage("const", 0x18U, 8U)})));
+    if (is_write) {
+        instructions.push_back(one_operation_instruction(name, "ram", entry + 2U,
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), address,
+                       storage("const", 0x2aU, access_width_bytes)},
+                      memory_space("ram"))));
+    } else {
+        const auto contents = storage("unique", entry + 0x108U, access_width_bytes);
+        instructions.push_back(one_operation_instruction(name, "ram", entry + 2U,
+            operation(PcodeOpcode::load, contents,
+                      {storage("const", 1U, 8U), address}, memory_space("ram"))));
+    }
+    instructions.push_back(one_operation_instruction(name, "ram", entry + 3U,
+        operation(PcodeOpcode::int_add, storage("register", 0x20U, 8U),
+                  {storage("register", 0x20U, 8U), storage("const", 0x38U, 8U)})));
+    instructions.push_back(one_operation_instruction(name, "ram", entry + 4U,
+        operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()));
+    auto input = function_input(std::move(name), "ram", entry, std::move(instructions), effects);
+    input.calling_convention_profile = profile;
+    return input;
+}
+
+/// Builds a stack access after dynamic downward alignment destroys an exact entry-SP displacement.
+/// @param name Fixture function label used only to identify this local graph in reports and assertions.
+/// @param entry Unique code entry that scopes operation and temporary identities.
+/// @param profile Established Win64 argument and return convention attached to the function graph.
+/// @param effects Machine facts identifying the architectural stack pointer and invocation frame coordinate.
+/// @return Low P-code that saves RSP, subtracts a frame size, rounds a temporary stack base down to 16 bytes,
+///         dereferences that base, and restores RSP; the field remains relative to an opaque aligned base.
+[[nodiscard]] GlobalDfgFunctionInput dynamically_realigned_stack_field(
+    std::string name, std::uint64_t entry,
+    const recode::core::AbiCallingConventionProfile& profile,
+    const GlobalDfgMachineEffectProfile& effects) {
+    const auto saved_stack = storage("unique", entry + 0x100U, 8U);
+    const auto allocated_stack = storage("unique", entry + 0x108U, 8U);
+    const auto aligned_stack = storage("unique", entry + 0x110U, 8U);
+    const auto field_address = storage("unique", entry + 0x118U, 8U);
+    const auto field_value = storage("unique", entry + 0x120U, 4U);
+    const auto alignment_mask = std::numeric_limits<std::uint64_t>::max() ^ std::uint64_t{0xFU};
+    std::vector<recode::core::Instruction> instructions;
+    instructions.push_back(one_operation_instruction(name, "ram", entry,
+        operation(PcodeOpcode::copy, saved_stack, {storage("register", 0x20U, 8U)})));
+    instructions.push_back(one_operation_instruction(name, "ram", entry + 1U,
+        operation(PcodeOpcode::int_sub, allocated_stack,
+                  {saved_stack, storage("const", 0x38U, 8U)})));
+    instructions.push_back(one_operation_instruction(name, "ram", entry + 2U,
+        operation(PcodeOpcode::int_and, aligned_stack,
+                  {allocated_stack, storage("const", alignment_mask, 8U)})));
+    instructions.push_back(one_operation_instruction(name, "ram", entry + 3U,
+        operation(PcodeOpcode::int_add, field_address,
+                  {aligned_stack, storage("const", 0x20U, 8U)})));
+    instructions.push_back(one_operation_instruction(name, "ram", entry + 4U,
+        operation(PcodeOpcode::load, field_value,
+                  {storage("const", 1U, 8U), field_address}, memory_space("ram"))));
+    instructions.push_back(one_operation_instruction(name, "ram", entry + 5U,
+        operation(PcodeOpcode::copy, storage("register", 0x20U, 8U), {saved_stack})));
+    instructions.push_back(one_operation_instruction(name, "ram", entry + 6U,
+        operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()));
+    auto input = function_input(std::move(name), "ram", entry, std::move(instructions), effects);
+    input.calling_convention_profile = profile;
+    return input;
+}
+
+/// Builds an in-place discriminator mutation with guarded reads before and after the write.
+/// @param entry Function entry address used to qualify the function and all unique-space temporaries.
+/// @param store_width_bytes Physical width of the tag STORE; a partial width deliberately leaves current bytes open.
+/// @param store_unknown_value True writes an unconstrained register input; false writes constant value two.
+/// @param store_offset_bytes Byte displacement of the write within the discriminator; nonzero offsets use an
+///        explicit address-calculation operation so the local graph can prove the overlap.
+/// @param opaque_call_after_store True inserts a direct call whose body is absent, creating an unknown memory effect.
+/// @return Low P-code where a value loaded before a STORE guards one field and a new post-STORE LOAD guards another.
+[[nodiscard]] GlobalDfgFunctionInput memory_epoch_guard_fixture(std::uint64_t entry,
+                                                                  std::uint32_t store_width_bytes = 4U,
+                                                                  bool store_unknown_value = false,
+                                                                  std::uint64_t store_offset_bytes = 0U,
+                                                                  bool opaque_call_after_store = false) {
+    const std::string name{"memory_epoch_guard"};
+    const auto receiver = storage("register", 0x08U, 8U);
+    const auto tag_address = storage("unique", entry + 0x100U, 8U);
+    const auto initial_tag = storage("unique", entry + 0x108U, 4U);
+    const auto initial_condition = storage("unique", entry + 0x10cU, 1U);
+    const auto first_payload_address = storage("unique", entry + 0x110U, 8U);
+    const auto first_payload = storage("unique", entry + 0x118U, 8U);
+    const auto current_tag = storage("unique", entry + 0x120U, 4U);
+    const auto current_condition = storage("unique", entry + 0x124U, 1U);
+    const auto second_payload_address = storage("unique", entry + 0x128U, 8U);
+    const auto second_payload = storage("unique", entry + 0x130U, 8U);
+    std::vector<recode::core::PcodeOp> mutation_operations;
+    auto write_address = tag_address;
+    if (store_offset_bytes != 0U) {
+        // Preserve the byte offset as a machine-derived address expression so overlap analysis can attribute the write.
+        write_address = storage("unique", entry + 0x138U, 8U);
+        mutation_operations.push_back(operation(PcodeOpcode::int_add, write_address,
+                                                {tag_address, storage("const", store_offset_bytes, 8U)}));
+    }
+    // An unconstrained register input prevents a partial byte write from appearing constant by accident.
+    const auto written_value = store_unknown_value ? storage("register", 0x50U, store_width_bytes)
+                                                   : storage("const", 2U, store_width_bytes);
+    mutation_operations.push_back(operation(PcodeOpcode::store, std::nullopt,
+                                            {storage("const", 1U, 8U), write_address, written_value},
+                                            memory_space("ram")));
+    if (opaque_call_after_store) {
+        // The absent direct target may mutate arbitrary memory, so the old local tag cannot prove later state.
+        mutation_operations.push_back(operation(PcodeOpcode::call, std::nullopt,
+                                                {storage("const", entry + 0x9000U, 8U)}));
+    }
+    mutation_operations.push_back(operation(PcodeOpcode::int_add, first_payload_address,
+                                            {receiver, storage("const", 0x08U, 8U)}));
+    mutation_operations.push_back(operation(PcodeOpcode::load, first_payload,
+                                            {storage("const", 1U, 8U), first_payload_address},
+                                            memory_space("ram")));
+    mutation_operations.push_back(operation(PcodeOpcode::load, current_tag,
+                                            {storage("const", 1U, 8U), tag_address}, memory_space("ram")));
+    mutation_operations.push_back(operation(PcodeOpcode::int_equal, current_condition,
+                                            {current_tag, storage("const", 2U, 4U)}));
+    mutation_operations.push_back(operation(PcodeOpcode::cbranch, std::nullopt,
+                                            {storage("const", entry + 6U, 8U), current_condition}));
+    return function_input(name, "ram", entry, {
+        instruction(name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::int_add, tag_address, {receiver, storage("const", 0U, 8U)}),
+            operation(PcodeOpcode::load, initial_tag,
+                      {storage("const", 1U, 8U), tag_address}, memory_space("ram")),
+            operation(PcodeOpcode::int_equal, initial_condition,
+                      {initial_tag, storage("const", 1U, 4U)}),
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", entry + 3U, 8U), initial_condition}),
+        }, conditional_flow("ram", entry + 3U)),
+        one_operation_instruction(name, "ram", entry + 1U,
+                                  operation(PcodeOpcode::return_op, std::nullopt,
+                                            {storage("const", 0U, 8U)}),
+                                  return_flow()),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 3U},
+                    std::move(mutation_operations), conditional_flow("ram", entry + 6U)),
+        one_operation_instruction(name, "ram", entry + 4U,
+                                  operation(PcodeOpcode::return_op, std::nullopt,
+                                            {storage("const", 0U, 8U)}),
+                                  return_flow()),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 6U}, {
+            operation(PcodeOpcode::int_add, second_payload_address,
+                      {receiver, storage("const", 0x10U, 8U)}),
+            operation(PcodeOpcode::load, second_payload,
+                      {storage("const", 1U, 8U), second_payload_address}, memory_space("ram")),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+}
+
+/// Builds a guarded object-tag read followed by a path-dependent store through a potentially aliased pointer.
+/// @param entry Function entry address used to qualify the body and temporary value identities.
+/// @return Low P-code with an exact `p.kind = 1`, a `kind == 1` branch, conditional `q = p`, and `q.kind = 2`.
+/// @pre The function has two independent pointer entry registers and one one-byte alias selector.
+/// @post The final `p.kind` query must retain both possible writes (or an explicit unresolved alias alternative).
+[[nodiscard]] GlobalDfgFunctionInput conditional_alias_tag_fixture(std::uint64_t entry) {
+    const std::string name{"conditional_alias_tag"};
+    const auto object = storage("register", 0x08U, 8U);
+    const auto possible_alias = storage("register", 0x10U, 8U);
+    const auto alias_selector = storage("register", 0x48U, 1U);
+    const auto tag_address = storage("unique", entry + 0x100U, 8U);
+    const auto initial_tag = storage("unique", entry + 0x108U, 4U);
+    const auto kind_matches = storage("unique", entry + 0x10cU, 1U);
+    const auto payload_address = storage("unique", entry + 0x110U, 8U);
+    const auto payload = storage("unique", entry + 0x118U, 8U);
+    const auto alias_block = entry + 6U;
+    const auto merge_block = entry + 8U;
+    return function_input(name, "ram", entry, {
+        instruction(name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::int_add, tag_address, {object, storage("const", 0U, 8U)}),
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), tag_address, storage("const", 1U, 4U)}, memory_space("ram")),
+            operation(PcodeOpcode::load, initial_tag,
+                      {storage("const", 1U, 8U), tag_address}, memory_space("ram")),
+            operation(PcodeOpcode::int_equal, kind_matches,
+                      {initial_tag, storage("const", 1U, 4U)}),
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", entry + 3U, 8U), kind_matches}),
+        }, conditional_flow("ram", entry + 3U)),
+        one_operation_instruction(name, "ram", entry + 1U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 3U}, {
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", alias_block, 8U), alias_selector}),
+        }, conditional_flow("ram", alias_block)),
+        one_operation_instruction(name, "ram", entry + 4U,
+            operation(PcodeOpcode::branch, std::nullopt, {storage("const", merge_block, 8U)}),
+            branch_flow("ram", merge_block)),
+        instruction(name, Address{AddressSpaceId{"ram"}, alias_block}, {
+            operation(PcodeOpcode::copy, possible_alias, {object}),
+            operation(PcodeOpcode::branch, std::nullopt, {storage("const", merge_block, 8U)}),
+        }, branch_flow("ram", merge_block)),
+        instruction(name, Address{AddressSpaceId{"ram"}, merge_block}, {
+            operation(PcodeOpcode::int_add, storage("unique", entry + 0x120U, 8U),
+                      {possible_alias, storage("const", 0U, 8U)}),
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), storage("unique", entry + 0x120U, 8U),
+                       storage("const", 2U, 4U)}, memory_space("ram")),
+            operation(PcodeOpcode::int_add, payload_address,
+                      {object, storage("const", 0x08U, 8U)}),
+            operation(PcodeOpcode::load, payload,
+                      {storage("const", 1U, 8U), payload_address}, memory_space("ram")),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+}
+
+/// Creates a same-shaped reader whose input register and field access remain ordinary machine evidence.
+/// @param name Stable fixture function label used only to address this graph in the independent oracle.
+/// @param entry Unique code entry that scopes operation and temporary identities.
+/// @return Low-P-code reader that loads a four-byte value from receiver + 0x20.
+[[nodiscard]] GlobalDfgFunctionInput same_shape_reader(std::string name, std::uint64_t entry) {
+    const auto field_address = storage("unique", entry + 0x100U, 8U);
+    const auto field_value = storage("unique", entry + 0x108U, 4U);
+    return function_input(name, "ram", entry, {
+        instruction(name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::int_add, field_address,
+                      {storage("register", 0x08U, 8U), storage("const", 0x20U, 8U)}),
+            operation(PcodeOpcode::load, field_value,
+                      {storage("const", 1U, 8U), field_address}, memory_space("ram")),
+            operation(PcodeOpcode::copy, storage("register", 0U, 4U), {field_value}),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+}
+
+/// Creates a tagged-pointer access path whose mask changes address bits before a nested field read.
+/// @param name Stable fixture function label used only to scope the machine graph.
+/// @param entry Unique function address used to qualify local values and operations.
+/// @return Low P-code that loads a tagged pointer, clears its low three bits, then reads the pointee at +0x10.
+[[nodiscard]] GlobalDfgFunctionInput tagged_pointer_reader(std::string name, std::uint64_t entry) {
+    const auto tag_slot = storage("unique", entry + 0x100U, 8U);
+    const auto tagged_pointer = storage("unique", entry + 0x108U, 8U);
+    const auto untagged_pointer = storage("unique", entry + 0x110U, 8U);
+    const auto pointee_address = storage("unique", entry + 0x118U, 8U);
+    const auto pointee_value = storage("unique", entry + 0x120U, 4U);
+    const auto pointer_mask = std::numeric_limits<std::uint64_t>::max() ^ std::uint64_t{0x7U};
+    return function_input(name, "ram", entry, {
+        instruction(name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::int_add, tag_slot,
+                      {storage("register", 0x08U, 8U), storage("const", 0U, 8U)}),
+            operation(PcodeOpcode::load, tagged_pointer,
+                      {storage("const", 1U, 8U), tag_slot}, memory_space("ram")),
+            operation(PcodeOpcode::int_and, untagged_pointer,
+                      {tagged_pointer, storage("const", pointer_mask, 8U)}),
+            operation(PcodeOpcode::int_add, pointee_address,
+                      {untagged_pointer, storage("const", 0x10U, 8U)}),
+            operation(PcodeOpcode::load, pointee_value,
+                      {storage("const", 1U, 8U), pointee_address}, memory_space("ram")),
+            operation(PcodeOpcode::copy, storage("register", 0U, 4U), {pointee_value}),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+}
+
+/// Creates a signed relative-pointer access whose pointee is based on the address of the displacement field.
+/// @param name Stable fixture function label used only to scope the machine graph.
+/// @param entry Unique function address used to qualify local values and operations.
+/// @return Low P-code that sign-extends a four-byte relative offset, derives a pointer, then reads its +0x10 field.
+[[nodiscard]] GlobalDfgFunctionInput relative_pointer_reader(std::string name, std::uint64_t entry) {
+    const auto displacement_address = storage("unique", entry + 0x100U, 8U);
+    const auto displacement = storage("unique", entry + 0x108U, 4U);
+    const auto signed_displacement = storage("unique", entry + 0x110U, 8U);
+    const auto relative_target = storage("unique", entry + 0x118U, 8U);
+    const auto payload_address = storage("unique", entry + 0x120U, 8U);
+    const auto payload = storage("unique", entry + 0x128U, 4U);
+    return function_input(name, "ram", entry, {
+        instruction(name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::int_add, displacement_address,
+                      {storage("register", 0x08U, 8U), storage("const", 0x08U, 8U)}),
+            operation(PcodeOpcode::load, displacement,
+                      {storage("const", 1U, 8U), displacement_address}, memory_space("ram")),
+            operation(PcodeOpcode::int_sext, signed_displacement, {displacement}),
+            operation(PcodeOpcode::int_add, relative_target, {displacement_address, signed_displacement}),
+            operation(PcodeOpcode::int_add, payload_address,
+                      {relative_target, storage("const", 0x10U, 8U)}),
+            operation(PcodeOpcode::load, payload,
+                      {storage("const", 1U, 8U), payload_address}, memory_space("ram")),
+            operation(PcodeOpcode::copy, storage("register", 0U, 4U), {payload}),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+}
+
+/// Creates a compressed-handle access where the handle indexes a separate pool of sixteen-byte objects.
+/// @param name Stable fixture function label used only to scope the machine graph.
+/// @param entry Unique function address used to qualify local values and operations.
+/// @return Low P-code that zero-extends and scales a 32-bit handle before reading its pointee at +0x10.
+[[nodiscard]] GlobalDfgFunctionInput compressed_handle_reader(std::string name, std::uint64_t entry) {
+    const auto handle_address = storage("unique", entry + 0x100U, 8U);
+    const auto handle = storage("unique", entry + 0x108U, 4U);
+    const auto expanded_handle = storage("unique", entry + 0x110U, 8U);
+    const auto scaled_handle = storage("unique", entry + 0x118U, 8U);
+    const auto element_address = storage("unique", entry + 0x120U, 8U);
+    const auto payload_address = storage("unique", entry + 0x128U, 8U);
+    const auto payload = storage("unique", entry + 0x130U, 4U);
+    return function_input(name, "ram", entry, {
+        instruction(name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::int_add, handle_address,
+                      {storage("register", 0x08U, 8U), storage("const", 0x08U, 8U)}),
+            operation(PcodeOpcode::load, handle,
+                      {storage("const", 1U, 8U), handle_address}, memory_space("ram")),
+            operation(PcodeOpcode::int_zext, expanded_handle, {handle}),
+            operation(PcodeOpcode::int_mult, scaled_handle,
+                      {expanded_handle, storage("const", 0x10U, 8U)}),
+            operation(PcodeOpcode::int_add, element_address,
+                      {storage("register", 0x10U, 8U), scaled_handle}),
+            operation(PcodeOpcode::int_add, payload_address,
+                      {element_address, storage("const", 0x10U, 8U)}),
+            operation(PcodeOpcode::load, payload,
+                      {storage("const", 1U, 8U), payload_address}, memory_space("ram")),
+            operation(PcodeOpcode::copy, storage("register", 0U, 4U), {payload}),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+}
+
+/// Creates a receiver read from the second Win64 integer argument instead of the conventional first argument.
+/// @param name Stable fixture function label used only to scope the machine graph.
+/// @param entry Unique function address used to qualify local values and operations.
+/// @return Low P-code that reads a four-byte field at +0x20 from the second pointer argument in RDX.
+[[nodiscard]] GlobalDfgFunctionInput non_first_pointer_reader(std::string name, std::uint64_t entry) {
+    const auto field_address = storage("unique", entry + 0x100U, 8U);
+    const auto field_value = storage("unique", entry + 0x108U, 4U);
+    return function_input(name, "ram", entry, {
+        instruction(name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::int_add, field_address,
+                      {storage("register", 0x10U, 8U), storage("const", 0x20U, 8U)}),
+            operation(PcodeOpcode::load, field_value,
+                      {storage("const", 1U, 8U), field_address}, memory_space("ram")),
+            operation(PcodeOpcode::copy, storage("register", 0U, 4U), {field_value}),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+}
+
+/// Creates the explicit ABI control-transfer fact for a machine-level structure-return call.
+/// @param function_name Stable caller identity retained by the instruction snapshot.
+/// @param code_address Address of the CALL instruction in the caller body.
+/// @param callee_entry Entry address encoded by both the P-code target operand and decoded flow.
+/// @return One direct-call instruction with an ordinary continuation after the call.
+[[nodiscard]] recode::core::Instruction sret_call_instruction(
+    std::string_view function_name, std::uint64_t code_address, std::uint64_t callee_entry) {
+    FlowInfo flow;
+    flow.kind = FlowKind::call;
+    flow.target = Address{AddressSpaceId{"ram"}, callee_entry};
+    flow.has_fallthrough = true;
+    return one_operation_instruction(
+        function_name, "ram", code_address,
+        operation(PcodeOpcode::call, std::nullopt, {storage("const", callee_entry, 8U)}), std::move(flow));
+}
+
+/// Creates an established Win64 stack-effect profile for local structure-return storage.
+/// @param profile Calling-convention profile whose preserved-register set must remain consistent with this frame.
+/// @return Machine-effect facts that identify RSP, the return-address width, and the ABI-preserved registers.
+[[nodiscard]] GlobalDfgMachineEffectProfile class_recovery_sret_effect_profile(
+    const recode::core::AbiCallingConventionProfile& profile) {
+    GlobalDfgMachineEffectProfile effects;
+    effects.id = "class-recovery-microsoft-x64-sret-frame";
+    effects.return_address_size = 8U;
+    effects.stack_pointer = storage("register", 0x20U, 8U);
+    effects.preserved_storage = profile.callee_preserved_registers;
+    effects.convention_is_established = true;
+    return effects;
+}
+
+/// Builds the callee body for a Win64 hidden result pointer in RCX and a separate explicit object pointer in RDX.
+/// @param entry Function entry used to scope unique-space addresses and operation identities.
+/// @param profile Established Win64 argument and return slots installed on this callee graph.
+/// @param effects Established stack and preserved-register facts shared with the matching caller.
+/// @return Low P-code callee that stores one result field, reads one receiver field, and mirrors the sret pointer in RAX.
+[[nodiscard]] GlobalDfgFunctionInput hidden_sret_receiver_callee(
+    std::uint64_t entry, const recode::core::AbiCallingConventionProfile& profile,
+    const GlobalDfgMachineEffectProfile& effects) {
+    const std::string name{"hidden_sret_receiver_callee"};
+    const auto result_address = storage("unique", entry + 0x100U, 8U);
+    const auto receiver_address = storage("unique", entry + 0x108U, 8U);
+    const auto receiver_value = storage("unique", entry + 0x110U, 4U);
+    auto input = function_input(name, "ram", entry, {
+        one_operation_instruction(name, "ram", entry,
+            operation(PcodeOpcode::int_add, result_address,
+                      {storage("register", 0x08U, 8U), storage("const", 0x08U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 1U,
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), result_address, storage("const", 0x2aU, 4U)},
+                      memory_space("ram"))),
+        one_operation_instruction(name, "ram", entry + 2U,
+            operation(PcodeOpcode::int_add, receiver_address,
+                      {storage("register", 0x10U, 8U), storage("const", 0x20U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 3U,
+            operation(PcodeOpcode::load, receiver_value,
+                      {storage("const", 1U, 8U), receiver_address}, memory_space("ram"))),
+        one_operation_instruction(name, "ram", entry + 4U,
+            operation(PcodeOpcode::copy, storage("register", 0x00U, 8U),
+                      {storage("register", 0x08U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 5U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    }, effects);
+    input.calling_convention_profile = profile;
+    return input;
+}
+
+/// Builds a caller that passes a local return buffer in RCX and an independent receiver in RDX.
+/// @param entry Caller entry used to scope stack expressions, temporaries, and operation identities.
+/// @param callee_entry Exact direct target encoded at the call site.
+/// @param profile Established Win64 argument and return slots installed on this caller graph.
+/// @param effects Established stack and preserved-register facts shared with the callee.
+/// @return Low P-code caller that reads the result buffer after the call and restores its stack frame.
+[[nodiscard]] GlobalDfgFunctionInput hidden_sret_receiver_caller(
+    std::uint64_t entry, std::uint64_t callee_entry,
+    const recode::core::AbiCallingConventionProfile& profile,
+    const GlobalDfgMachineEffectProfile& effects) {
+    const std::string name{"hidden_sret_receiver_caller"};
+    const auto rsp = storage("register", 0x20U, 8U);
+    const auto result_address = storage("unique", entry + 0x100U, 8U);
+    const auto result_field_address = storage("unique", entry + 0x108U, 8U);
+    const auto result_value = storage("unique", entry + 0x110U, 4U);
+    auto input = function_input(name, "ram", entry, {
+        one_operation_instruction(name, "ram", entry,
+            operation(PcodeOpcode::int_sub, rsp, {rsp, storage("const", 0x38U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 1U,
+            operation(PcodeOpcode::int_add, result_address, {rsp, storage("const", 0x20U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 2U,
+            operation(PcodeOpcode::copy, storage("register", 0x10U, 8U),
+                      {storage("register", 0x08U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 3U,
+            operation(PcodeOpcode::copy, storage("register", 0x08U, 8U), {result_address})),
+        sret_call_instruction(name, entry + 4U, callee_entry),
+        one_operation_instruction(name, "ram", entry + 5U,
+            operation(PcodeOpcode::int_add, result_field_address, {rsp, storage("const", 0x28U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 6U,
+            operation(PcodeOpcode::load, result_value,
+                      {storage("const", 1U, 8U), result_field_address}, memory_space("ram"))),
+        one_operation_instruction(name, "ram", entry + 7U,
+            operation(PcodeOpcode::int_zext, storage("register", 0x00U, 8U), {result_value})),
+        one_operation_instruction(name, "ram", entry + 8U,
+            operation(PcodeOpcode::int_add, rsp, {rsp, storage("const", 0x38U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 9U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    }, effects);
+    input.calling_convention_profile = profile;
+    return input;
+}
+
+/// Creates a deterministic one-field graph so cancellation can be injected between whole function scans.
+/// @param name Stable fixture function name used by the graph identity and report.
+/// @param entry Unique code address that scopes operation and temporary identities.
+/// @param byte_offset Receiver-relative byte displacement used by the machine LOAD.
+/// @return Machine-only Low-P-code body with one exact four-byte field observation.
+[[nodiscard]] GlobalDfgFunctionInput cancellation_reader(
+    std::string name, std::uint64_t entry, std::uint64_t byte_offset) {
+    const auto address = storage("unique", entry + 0x100U, 8U);
+    const auto contents = storage("unique", entry + 0x108U, 4U);
+    return function_input(name, "ram", entry, {
+        instruction(name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::int_add, address,
+                      {storage("register", 0x08U, 8U), storage("const", byte_offset, 8U)}),
+            operation(PcodeOpcode::load, contents,
+                      {storage("const", 1U, 8U), address}, memory_space("ram")),
+            operation(PcodeOpcode::copy, storage("register", 0U, 4U), {contents}),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+}
+
+/// Creates an indexed set of independent receiver-relative LOADs for commutative body-mutation replay tests.
+/// @param name Stable local function identity shared by all revisions of this body.
+/// @param entry Unique code address that qualifies operation and temporary identities.
+/// @param byte_offsets Ordered machine displacements, including duplicate accesses when testing support counts.
+/// @return Low-P-code function whose exact reads can be replaced without changing its stable function anchor.
+[[nodiscard]] GlobalDfgFunctionInput mutation_replay_reader(
+    std::string name, std::uint64_t entry, std::span<const std::uint64_t> byte_offsets) {
+    std::vector<recode::core::PcodeOp> low_operations;
+    low_operations.reserve(byte_offsets.size() * 2U + 1U);
+    for (std::size_t index = 0U; index < byte_offsets.size(); ++index) {
+        const auto address = storage("unique", entry + 0x100U + index * 0x10U, 8U);
+        const auto contents = storage("unique", entry + 0x108U + index * 0x10U, 4U);
+        low_operations.push_back(operation(PcodeOpcode::int_add, address,
+                                           {storage("register", 0x08U, 8U),
+                                            storage("const", byte_offsets[index], 8U)}));
+        low_operations.push_back(operation(PcodeOpcode::load, contents,
+                                           {storage("const", 1U, 8U), address}, memory_space("ram")));
+    }
+    low_operations.push_back(operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}));
+    return function_input(name, "ram", entry, {
+        instruction(name, Address{AddressSpaceId{"ram"}, entry}, std::move(low_operations), return_flow()),
+    });
+}
+
+/// Creates one recursive SCC member that reads a field and transfers its receiver to the next member.
+/// @param name Stable function identity used by the local graph and report.
+/// @param entry Unique machine entry address that scopes P-code and temporary identities.
+/// @param target_entry Direct call target forming the A-to-B-to-C-to-A component.
+/// @param field_offset Receiver-relative byte displacement observed by this member.
+/// @return Machine-only function body with one pointer field read and one recursive-component call.
+[[nodiscard]] GlobalDfgFunctionInput recursive_support_member(
+    std::string name, std::uint64_t entry, std::uint64_t target_entry, std::uint64_t field_offset) {
+    const auto receiver = storage("register", 0x08U, 8U);
+    const auto field_address = storage("unique", entry + 0x100U, 8U);
+    const auto field_value = storage("unique", entry + 0x108U, 4U);
+    return function_input(name, "ram", entry, {
+        instruction(name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::int_add, field_address,
+                      {receiver, storage("const", field_offset, 8U)}),
+            operation(PcodeOpcode::load, field_value,
+                      {storage("const", 1U, 8U), field_address}, memory_space("ram")),
+            operation(PcodeOpcode::call, std::nullopt, {storage("const", target_entry, 8U)}),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+}
+
+/// Creates the only external entry that injects one concrete object pointer into a recursive component.
+/// @param entry Machine entry address for this temporary support function.
+/// @param target_entry Address of the first SCC member receiving the injected pointer.
+/// @param object_address Constant address value copied into the first Win64 integer argument register.
+/// @return Low P-code body whose removal retracts the final non-cyclic source relation to the SCC.
+[[nodiscard]] GlobalDfgFunctionInput recursive_external_support(
+    std::uint64_t entry, std::uint64_t target_entry, std::uint64_t object_address) {
+    constexpr std::string_view name{"recursive_external_support"};
+    return function_input(std::string{name}, "ram", entry, {
+        instruction(std::string{name}, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::copy, storage("register", 0x08U, 8U),
+                      {storage("const", object_address, 8U)}),
+            operation(PcodeOpcode::call, std::nullopt, {storage("const", target_entry, 8U)}),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+}
+
+/// Creates a guarded two-dimensional grid access whose two indices have independent record strides.
+/// @param entry Function address used to scope the grid pointer, row/column values, and arithmetic temporaries.
+/// @return Low P-code guarded by unsigned row < 4 and column < 8 for `grid[row][column].y` at +4, strides 128/16.
+[[nodiscard]] GlobalDfgFunctionInput two_dimensional_grid_reader(std::uint64_t entry) {
+    const std::string name{"two_dimensional_grid_reader"};
+    const auto row_stride = storage("unique", entry + 0x100U, 8U);
+    const auto column_stride = storage("unique", entry + 0x108U, 8U);
+    const auto row_address = storage("unique", entry + 0x110U, 8U);
+    const auto cell_address = storage("unique", entry + 0x118U, 8U);
+    const auto field_address = storage("unique", entry + 0x120U, 8U);
+    const auto contents = storage("unique", entry + 0x128U, 4U);
+    using recode::services::global_dfg::tests::conditional_flow;
+    using recode::services::global_dfg::tests::one_operation_instruction;
+    return function_input(name, "ram", entry, {
+        instruction(name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::int_less, storage("unique", entry + 0x130U, 1U),
+                      {storage("register", 0x10U, 4U), storage("const", 4U, 4U)}),
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", entry + 3U, 8U), storage("unique", entry + 0x130U, 1U)}),
+        }, conditional_flow("ram", entry + 3U)),
+        one_operation_instruction(name, "ram", entry + 1U,
+                                  operation(PcodeOpcode::return_op, std::nullopt,
+                                            {storage("const", 0U, 8U)}),
+                                  return_flow()),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 3U}, {
+            operation(PcodeOpcode::int_less, storage("unique", entry + 0x138U, 1U),
+                      {storage("register", 0x40U, 4U), storage("const", 8U, 4U)}),
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", entry + 7U, 8U), storage("unique", entry + 0x138U, 1U)}),
+        }, conditional_flow("ram", entry + 7U)),
+        one_operation_instruction(name, "ram", entry + 5U,
+                                  operation(PcodeOpcode::return_op, std::nullopt,
+                                            {storage("const", 0U, 8U)}),
+                                  return_flow()),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 7U}, {
+            operation(PcodeOpcode::int_mult, row_stride,
+                      {storage("register", 0x10U, 4U), storage("const", 128U, 8U)}),
+            operation(PcodeOpcode::int_mult, column_stride,
+                      {storage("register", 0x40U, 4U), storage("const", 16U, 8U)}),
+            operation(PcodeOpcode::int_add, row_address,
+                      {storage("register", 0x08U, 8U), row_stride}),
+            operation(PcodeOpcode::int_add, cell_address, {row_address, column_stride}),
+            operation(PcodeOpcode::int_add, field_address,
+                      {cell_address, storage("const", 4U, 8U)}),
+            operation(PcodeOpcode::load, contents,
+                      {storage("const", 1U, 8U), field_address}, memory_space("ram")),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+}
+
+/// Creates three pointer-backed SOA lanes with the same element stride but distinct pointer-slot owners.
+/// @param entry Function address used to qualify the SOA root and all access temporaries.
+/// @return Low P-code that loads the x/y/z array pointers from +8/+16/+24 and reads each indexed float.
+[[nodiscard]] GlobalDfgFunctionInput struct_of_arrays_reader(std::uint64_t entry) {
+    const std::string name{"struct_of_arrays_reader"};
+    const auto scaled_index = storage("unique", entry + 0x100U, 8U);
+    std::vector<recode::core::PcodeOp> low_operations;
+    low_operations.reserve(11U);
+    low_operations.push_back(operation(PcodeOpcode::int_mult, scaled_index,
+                                       {storage("register", 0x10U, 4U), storage("const", 4U, 8U)}));
+    for (std::size_t lane = 0U; lane < 3U; ++lane) {
+        const auto lane_base = entry + 0x120U + lane * 0x30U;
+        const auto pointer_address = storage("unique", lane_base, 8U);
+        const auto array_pointer = storage("unique", lane_base + 0x08U, 8U);
+        const auto element_address = storage("unique", lane_base + 0x10U, 8U);
+        const auto element = storage("unique", lane_base + 0x18U, 4U);
+        const auto slot_offset = 8U + lane * 8U;
+        low_operations.push_back(operation(PcodeOpcode::int_add, pointer_address,
+                                           {storage("register", 0x08U, 8U), storage("const", slot_offset, 8U)}));
+        low_operations.push_back(operation(PcodeOpcode::load, array_pointer,
+                                           {storage("const", 1U, 8U), pointer_address}, memory_space("ram")));
+        low_operations.push_back(operation(PcodeOpcode::int_add, element_address,
+                                           {array_pointer, scaled_index}));
+        low_operations.push_back(operation(PcodeOpcode::load, element,
+                                           {storage("const", 1U, 8U), element_address}, memory_space("ram")));
+    }
+    low_operations.push_back(operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}));
+    return function_input(name, "ram", entry, {
+        instruction(name, Address{AddressSpaceId{"ram"}, entry}, std::move(low_operations), return_flow()),
+    });
+}
+
+/// Builds a local indirect dispatch with one unresolved branch to a field reader and one unresolved return path.
+/// @param entry Function address used to scope the branch, memory access, and unique-space temporaries.
+/// @return Low-P-code graph with explicit but predicate-unknown successor alternatives.
+[[nodiscard]] GlobalDfgFunctionInput unknown_guard_field_fixture(std::uint64_t entry) {
+    const std::string name{"unknown_guard_field"};
+    const auto receiver = storage("register", 0x08U, 8U);
+    const auto target = storage("register", 0x40U, 8U);
+    const auto address = storage("unique", entry + 0x100U, 8U);
+    const auto field = storage("unique", entry + 0x108U, 4U);
+    FlowInfo dispatch_flow;
+    dispatch_flow.kind = FlowKind::indirect_branch;
+    dispatch_flow.has_fallthrough = false;
+    dispatch_flow.terminal = true;
+
+    auto input = function_input(name, "ram", entry, {
+        instruction(name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::branch_ind, std::nullopt, {target}),
+        }, dispatch_flow),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 1U}, {
+            operation(PcodeOpcode::int_add, address, {receiver, storage("const", 0x10U, 8U)}),
+            operation(PcodeOpcode::load, field,
+                      {storage("const", 1U, 8U), address}, memory_space("ram")),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 2U}, {
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+    input.cfg_successors_complete = true;
+    input.explicit_successors = {
+        GlobalDfgControlSuccessor{Address{AddressSpaceId{"ram"}, entry},
+                                  Address{AddressSpaceId{"ram"}, entry + 1U},
+                                  GlobalDfgEdgePredicate::unknown, std::nullopt,
+                                  "unknown_jump_table_field_path"},
+        GlobalDfgControlSuccessor{Address{AddressSpaceId{"ram"}, entry},
+                                  Address{AddressSpaceId{"ram"}, entry + 2U},
+                                  GlobalDfgEdgePredicate::unknown, std::nullopt,
+                                  "unknown_jump_table_return_path"},
+    };
+    return input;
+}
+
+/// Builds a branch-joined pointer value whose inputs are two distinct ABI object parameters.
+/// @param entry Function entry address that scopes instruction identities and unique-space temporaries.
+/// @return A four-block function with two exact incoming PHI edges and one common field read.
+[[nodiscard]] GlobalDfgFunctionInput phi_owner_fixture(std::uint64_t entry) {
+    const std::string name{"phi_owner"};
+    const auto selected = storage("unique", entry + 0x100U, 8U);
+    const auto condition = storage("unique", entry + 0x108U, 1U);
+    const auto address = storage("unique", entry + 0x110U, 8U);
+    const auto field = storage("unique", entry + 0x118U, 4U);
+    return function_input(name, "ram", entry, {
+        instruction(name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::int_equal, condition,
+                      {storage("register", 0x40U, 4U), storage("const", 1U, 4U)}),
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", entry + 2U, 8U), condition}),
+        }, conditional_flow("ram", entry + 2U)),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 1U}, {
+            operation(PcodeOpcode::copy, selected, {storage("register", 0x08U, 8U)}),
+            operation(PcodeOpcode::branch, std::nullopt, {storage("const", entry + 3U, 8U)}),
+        }, branch_flow("ram", entry + 3U)),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 2U}, {
+            operation(PcodeOpcode::copy, selected, {storage("register", 0x10U, 8U)}),
+            operation(PcodeOpcode::branch, std::nullopt, {storage("const", entry + 3U, 8U)}),
+        }, branch_flow("ram", entry + 3U)),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 3U}, {
+            operation(PcodeOpcode::int_add, address, {selected, storage("const", 0x08U, 8U)}),
+            operation(PcodeOpcode::load, field,
+                      {storage("const", 1U, 8U), address}, memory_space("ram")),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+}
+
+/// Builds a loop-carried object pointer whose back edge advances by one fixed record stride.
+/// @param entry Function entry address that scopes instruction identities and unique-space temporaries.
+/// @return A loop with a pointer PHI, one in-loop field read, and a finite-count decrement.
+[[nodiscard]] GlobalDfgFunctionInput loop_carried_object_fixture(std::uint64_t entry) {
+    const std::string name{"loop_carried_object"};
+    const auto condition = storage("unique", entry + 0x100U, 1U);
+    const auto field_address = storage("unique", entry + 0x108U, 8U);
+    const auto field_value = storage("unique", entry + 0x110U, 4U);
+    const auto next_object = storage("unique", entry + 0x118U, 8U);
+    return function_input(name, "ram", entry, {
+        instruction(name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::branch, std::nullopt, {storage("const", entry + 1U, 8U)}),
+        }, branch_flow("ram", entry + 1U)),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 1U}, {
+            operation(PcodeOpcode::int_equal, condition,
+                      {storage("register", 0x10U, 8U), storage("const", 0U, 8U)}),
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", entry + 7U, 8U), condition}),
+        }, conditional_flow("ram", entry + 7U)),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 2U}, {
+            operation(PcodeOpcode::int_add, field_address,
+                      {storage("register", 0x08U, 8U), storage("const", 0x08U, 8U)}),
+            operation(PcodeOpcode::load, field_value,
+                      {storage("const", 1U, 8U), field_address}, memory_space("ram")),
+            operation(PcodeOpcode::int_add, next_object,
+                      {storage("register", 0x08U, 8U), storage("const", 0x10U, 8U)}),
+            operation(PcodeOpcode::copy, storage("register", 0x08U, 8U), {next_object}),
+            operation(PcodeOpcode::int_sub, storage("register", 0x10U, 8U),
+                      {storage("register", 0x10U, 8U), storage("const", 1U, 8U)}),
+            operation(PcodeOpcode::branch, std::nullopt, {storage("const", entry + 1U, 8U)}),
+        }, branch_flow("ram", entry + 1U)),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 7U}, {
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+}
+
+/// Builds a conditional branch whose taken and fallthrough edge occurrences share one destination block.
+/// @param entry Function entry address that scopes instruction identities and unique-space temporaries.
+/// @return A valid function where both parallel CFG edges carry the same copied object pointer into a field read.
+[[nodiscard]] GlobalDfgFunctionInput parallel_edge_owner_fixture(std::uint64_t entry) {
+    const std::string name{"parallel_edge_owner"};
+    const auto selected = storage("unique", entry + 0x100U, 8U);
+    const auto condition = storage("unique", entry + 0x108U, 1U);
+    const auto address = storage("unique", entry + 0x110U, 8U);
+    const auto field = storage("unique", entry + 0x118U, 4U);
+    return function_input(name, "ram", entry, {
+        instruction(name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::copy, selected, {storage("register", 0x08U, 8U)}),
+        }),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 1U}, {
+            operation(PcodeOpcode::int_equal, condition,
+                      {storage("register", 0x10U, 8U), storage("const", 0U, 8U)}),
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", entry + 2U, 8U), condition}),
+        }, conditional_flow("ram", entry + 2U)),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 2U}, {
+            operation(PcodeOpcode::int_add, address, {selected, storage("const", 0x08U, 8U)}),
+            operation(PcodeOpcode::load, field,
+                      {storage("const", 1U, 8U), address}, memory_space("ram")),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+}
+
+/// Finds the value row for one exact machine slice without accepting an operation with a matching numeric ID.
+/// @param graph Immutable Global DFG graph built from the fixture's raw P-code.
+/// @param kind Expected local value role.
+/// @param location Address-space-qualified storage range including its byte width.
+/// @return Matching value record or null when the graph did not materialize that exact slice.
+[[nodiscard]] const GlobalDfgValue* find_value(const GlobalDfgLocalGraph& graph,
+                                               GlobalDfgValueKind kind,
+                                               const StorageLocation& location) {
+    const auto found = std::ranges::find_if(graph.values, [&](const GlobalDfgValue& value) {
+        return value.kind == kind && value.storage == location;
+    });
+    return found == graph.values.end() ? nullptr : &*found;
+}
+
+/// Builds one revision of a scalar field reader while keeping function identity and calling convention unchanged.
+/// @param entry Stable machine address shared by both body revisions in the mutation test.
+/// @param field_offset Receiver-relative byte offset used by the only memory read.
+/// @param temporary_base Revision-specific unique-space base that changes source-body content deterministically.
+/// @return Machine-only Low P-code body whose exact field offset can be retracted and replaced.
+[[nodiscard]] GlobalDfgFunctionInput replaceable_field_reader(std::uint64_t entry, std::uint64_t field_offset,
+                                                              std::uint64_t temporary_base) {
+    const std::string name{"replaceable_field_reader"};
+    const auto receiver = storage("register", 0x08U, 8U);
+    const auto address = storage("unique", temporary_base, 8U);
+    const auto loaded = storage("unique", temporary_base + 8U, 4U);
+    auto input = function_input(name, "ram", entry, {
+        instruction(name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::int_add, address,
+                      {receiver, storage("const", field_offset, 8U)}),
+            operation(PcodeOpcode::load, loaded,
+                      {storage("const", 1U, 8U), address}, memory_space("ram")),
+            operation(PcodeOpcode::copy, storage("register", 0x00U, 4U), {loaded}),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+    return input;
+}
+
+/// Builds a reader with two independent memory observations whose source offsets can be changed between revisions.
+/// @param entry Stable function address shared by both revisions of the support-retraction fixture.
+/// @param field_offsets Receiver-relative offsets for the two ordered LOAD operations.
+/// @param temporary_base Revision-specific unique-space base used to keep Low P-code body identity distinct.
+/// @return Machine-only function body that consumes both loaded values in one arithmetic result.
+/// @pre field_offsets contains exactly two offsets so each observation has one unambiguous LOAD support.
+[[nodiscard]] GlobalDfgFunctionInput two_field_support_reader(
+    std::uint64_t entry, const std::array<std::uint64_t, 2>& field_offsets, std::uint64_t temporary_base) {
+    const std::string name{"two_field_support_reader"};
+    const auto receiver = storage("register", 0x08U, 8U);
+    std::array<StorageLocation, 2> loaded_values{
+        storage("unique", temporary_base + 8U, 4U),
+        storage("unique", temporary_base + 0x18U, 4U)};
+    std::vector<recode::core::PcodeOp> low_operations;
+    low_operations.reserve(7U);
+    for (std::size_t index = 0U; index < field_offsets.size(); ++index) {
+        const auto address = storage("unique", temporary_base + index * 0x10U, 8U);
+        low_operations.push_back(operation(PcodeOpcode::int_add, address,
+                                           {receiver, storage("const", field_offsets[index], 8U)}));
+        low_operations.push_back(operation(PcodeOpcode::load, loaded_values[index],
+                                           {storage("const", 1U, 8U), address}, memory_space("ram")));
+    }
+    const auto combined = storage("unique", temporary_base + 0x20U, 4U);
+    low_operations.push_back(operation(PcodeOpcode::int_add, combined,
+                                       {loaded_values[0], loaded_values[1]}));
+    low_operations.push_back(operation(PcodeOpcode::copy, storage("register", 0x00U, 4U), {combined}));
+    low_operations.push_back(operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}));
+    auto input = function_input(name, "ram", entry, {
+        instruction(name, Address{AddressSpaceId{"ram"}, entry}, std::move(low_operations), return_flow()),
+    });
+    return input;
+}
+
+/// Builds a constant-target CALLIND whose destination body may be installed or removed independently.
+/// @param entry Stable address of the caller function.
+/// @param target_entry Address encoded by the indirect-call target value.
+/// @param profile Explicit ABI profile used to bind the caller's object argument.
+/// @return Machine-only caller Low P-code with one unresolved CALLIND and a normal continuation.
+[[nodiscard]] GlobalDfgFunctionInput late_body_dispatch_caller(
+    std::uint64_t entry, std::uint64_t target_entry,
+    const recode::core::AbiCallingConventionProfile& profile) {
+    const std::string name{"late_body_dispatch_caller"};
+    const auto target_register = storage("register", 0x00U, 8U);
+    const auto call_flow = FlowInfo{FlowKind::indirect_call, std::nullopt,
+                                    target_register, true, false};
+    auto input = function_input(name, "ram", entry, {
+        instruction(name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::copy, target_register, {storage("const", target_entry, 8U)}),
+        }),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 1U}, {
+            operation(PcodeOpcode::call_ind, std::nullopt, {target_register}),
+        }, call_flow),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 2U}, {
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+    input.calling_convention_profile = profile;
+    return input;
+}
+
+/// Builds a candidate target body with one receiver-relative LOAD that becomes queryable only while installed.
+/// @param entry Stable address named by the caller's indirect target expression.
+/// @param profile Explicit ABI profile identifying RCX as the incoming object argument.
+/// @return Machine-only target body with one four-byte read at owner offset +0x20.
+[[nodiscard]] GlobalDfgFunctionInput late_body_field_target(
+    std::uint64_t entry, const recode::core::AbiCallingConventionProfile& profile) {
+    const std::string name{"late_body_field_target"};
+    auto input = function_input(name, "ram", entry, {
+        instruction(name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::int_add, storage("unique", entry + 0x100U, 8U),
+                      {storage("register", 0x08U, 8U), storage("const", 0x20U, 8U)}),
+            operation(PcodeOpcode::load, storage("unique", entry + 0x108U, 4U),
+                      {storage("const", 1U, 8U), storage("unique", entry + 0x100U, 8U)},
+                      memory_space("ram")),
+            operation(PcodeOpcode::copy, storage("register", 0x00U, 4U),
+                      {storage("unique", entry + 0x108U, 4U)}),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+    input.calling_convention_profile = profile;
+    return input;
+}
+
+/// Verifies an unresolved branch alternative cannot promote a conditionally reached field to exhaustive evidence.
+/// The two explicit successors are known as destinations but have unknown predicates, so the reader's offset is a
+/// valid machine observation while its execution coverage and model completeness remain open.
+TEST(ClassRecoveryStress, UnknownCfgAlternativesKeepFieldEvidenceUncertain) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t entry = 0x925000U;
+    auto input = unknown_guard_field_fixture(entry);
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    input.calling_convention_profile = **profile_result;
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph_result = global_dfg->build_function(input);
+    ASSERT_TRUE(graph_result) << graph_result.error().message;
+    const auto graph = *graph_result;
+    const auto load = std::ranges::find_if(graph->operations, [](const GlobalDfgOperation& operation) {
+        return operation.low_pcode.opcode == PcodeOpcode::load;
+    });
+    ASSERT_NE(load, graph->operations.end());
+    const auto local_guard = global_dfg->get_local_guard(input.function.key, load->id);
+    ASSERT_TRUE(local_guard) << local_guard.error().message;
+    EXPECT_FALSE(local_guard->complete);
+    EXPECT_TRUE(local_guard->expression.starts_with("unknown")) << local_guard->expression;
+    const auto branch = std::ranges::find_if(graph->operations, [](const GlobalDfgOperation& operation) {
+        return operation.low_pcode.opcode == PcodeOpcode::branch_ind;
+    });
+    ASSERT_NE(branch, graph->operations.end());
+
+    FixtureOracleManifest manifest;
+    manifest.case_id = "unknown_cfg_field_evidence";
+    manifest.abi_profile_id = (**profile_result).id;
+    manifest.pointer_width_bits = 64U;
+    manifest.machine_accesses = {
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{input.function.key, Address{AddressSpaceId{"ram"}, entry + 1U}, 1U},
+            4U, false, 0x10},
+    };
+    manifest.fields = {
+        FixtureExpectedField{
+            FixtureOperationAnchor{input.function.key, Address{AddressSpaceId{"ram"}, entry + 1U}, 1U},
+            0x10, 4U, std::nullopt, false, SemanticEvidenceStrength::unknown},
+    };
+    manifest.frontiers = {
+        FixtureExpectedFrontier{"cfg_edge_unknown", input.function.key},
+        FixtureExpectedFrontier{"field_guard_unresolved", input.function.key},
+    };
+    const std::vector<SemanticReportFunction> report_functions{{
+        input, graph,
+        "unsigned int read_if_dispatch_selects(Object *object) {\n"
+        "    // The indirect jump may select this block or a separate return block.\n"
+        "    return object->value_0x10;\n"
+        "}"}};
+    verify_fixture_machine_manifest(manifest, report_functions);
+
+    const auto model_result = semantic_service->build(*global_dfg, "unknown-cfg-field-evidence-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    verify_fixture_semantic_manifest(manifest, model, report_functions);
+    const auto field = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& observation) {
+        return observation.byte_offset == 0x10 && observation.access_width_bytes == 4U &&
+               observation.operation_occurrence < model.occurrences.size() &&
+               model.occurrences[observation.operation_occurrence].function_index == 0U;
+    });
+    ASSERT_NE(field, model.fields.end())
+        << "The bounded branch uncertainty must not erase the concrete machine access range.";
+    EXPECT_EQ(field->strength, SemanticEvidenceStrength::unknown);
+    ASSERT_LT(field->owner_group, model.object_groups.size());
+    ASSERT_FALSE(model.object_groups[field->owner_group].root_occurrences.empty());
+    const auto receiver_occurrence = model.object_groups[field->owner_group].root_occurrences.front();
+    EXPECT_TRUE(std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+        return evidence.subject_occurrence == receiver_occurrence &&
+               evidence.kind == SemanticTypeKind::data_pointer &&
+               evidence.strength == SemanticEvidenceStrength::unknown;
+    })) << "Pointer-use interpretation inherits the unresolved access context instead of being promoted to MUST.";
+    EXPECT_FALSE(model.complete);
+    const auto branch_occurrence = std::ranges::find_if(model.occurrences, [&](const SemanticOccurrence& occurrence) {
+        return occurrence.kind == SemanticNodeKind::operation && occurrence.local_id == branch->id;
+    });
+    ASSERT_NE(branch_occurrence, model.occurrences.end());
+    const auto branch_occurrence_index = static_cast<std::uint32_t>(branch_occurrence - model.occurrences.begin());
+    EXPECT_TRUE(std::ranges::any_of(model.frontiers, [](const SemanticFrontier& frontier) {
+        return frontier.reason == "cfg_edge_unknown";
+    })) << "The unresolved edge needs an actionable branch-operation frontier.";
+    EXPECT_TRUE(std::ranges::any_of(model.frontiers, [&](const SemanticFrontier& frontier) {
+        return frontier.reason == "cfg_edge_unknown" && frontier.occurrence == branch_occurrence_index;
+    }));
+    const auto field_frontier = std::ranges::find_if(model.frontiers, [&](const SemanticFrontier& frontier) {
+        return frontier.reason == "field_guard_unresolved" &&
+               frontier.occurrence == field->operation_occurrence;
+    });
+    ASSERT_NE(field_frontier, model.frontiers.end())
+        << "The unresolved access coverage must remain tied to its exact LOAD occurrence.";
+    ASSERT_LT(field->context_id, model.contexts.size());
+    EXPECT_EQ(field_frontier->context_id, field->context_id)
+        << "A unique field context may qualify the access frontier without declaring the guard complete.";
+    EXPECT_FALSE(field_frontier->bit_range)
+        << "This byte-wide read has no narrower packed interval to attach to the frontier.";
+    const auto build_span = std::ranges::find_if(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.build" && span.outcome == "partial";
+    });
+    ASSERT_NE(build_span, spans.spans().end());
+    const auto frontier_coordinate_attribute = std::ranges::find(
+        build_span->attributes, "class_recovery.frontier_coordinate_count", &telemetry::Field::key);
+    ASSERT_NE(frontier_coordinate_attribute, build_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(frontier_coordinate_attribute->value));
+    EXPECT_GT(std::get<std::int64_t>(frontier_coordinate_attribute->value), 0)
+        << "The partial guarded-access build must count its context-qualified frontier.";
+
+    verify_semantic_reports(*global_dfg, "UnknownCfgAlternativesKeepFieldEvidenceUncertain",
+                            "An unresolved indirect branch reaches either a field reader or a return path. The "
+                            "field offset is grounded in Low P-code, but no exhaustive execution claim is valid.",
+                            report_functions, model,
+                            {"A four-byte read at owner offset +0x10 remains visible with its LOAD provenance."},
+                            {"The field read may execute when the unknown branch selects its block."},
+                            {"The conditional field observation is MUST evidence.",
+                             "The model is complete despite unresolved branch predicates."});
+}
+
+/// Verifies a fresh semantic generation retracts support from a replaced body without mutating the old generation.
+/// This covers fixture-plan M11: changing one LOAD offset must remove its unique stale field while preserving the
+/// prior immutable model and publishing the replacement observation with the new source-body identity.
+TEST(ClassRecoveryMutationTest, ReplacingBodyRetractsOldFieldEvidence) {
+    constexpr std::uint64_t entry = 0x927000U;
+    auto original_input = replaceable_field_reader(entry, 0x08U, entry + 0x100U);
+    const auto profile = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile) << profile.error().message;
+    ASSERT_TRUE(profile->has_value());
+    original_input.calling_convention_profile = **profile;
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto original_graph = global_dfg->build_function(original_input);
+    ASSERT_TRUE(original_graph) << original_graph.error().message;
+    const auto original_model = semantic_service->build(*global_dfg, "body-replacement-v1");
+    ASSERT_TRUE(original_model) << original_model.error().message;
+    ASSERT_TRUE(std::ranges::any_of((*original_model)->fields, [](const SemanticFieldObservation& field) {
+        return !field.is_write && field.byte_offset == 0x08 && field.access_width_bytes == 4U;
+    })) << "The first installed body must contribute its original +0x08 read.";
+
+    auto replacement_input = replaceable_field_reader(entry, 0x10U, entry + 0x200U);
+    replacement_input.calling_convention_profile = **profile;
+    const auto replacement_graph = global_dfg->build_function(replacement_input);
+    ASSERT_TRUE(replacement_graph) << replacement_graph.error().message;
+    EXPECT_NE((*replacement_graph)->graph_version, (*original_graph)->graph_version);
+    const auto stale_graph = global_dfg->get_local_graph(original_input.function.key,
+                                                         (*original_graph)->graph_version);
+    EXPECT_FALSE(stale_graph) << "A graph revision handle must not silently resolve to the replacement body.";
+
+    const auto replacement_model = semantic_service->build(*global_dfg, "body-replacement-v1");
+    ASSERT_TRUE(replacement_model) << replacement_model.error().message;
+    EXPECT_NE((*replacement_model)->model_id, (*original_model)->model_id)
+        << "The stable function identity is retained, but its changed Low P-code content changes the model identity.";
+    EXPECT_TRUE(std::ranges::any_of((*replacement_model)->fields, [](const SemanticFieldObservation& field) {
+        return !field.is_write && field.byte_offset == 0x10 && field.access_width_bytes == 4U;
+    })) << "The replacement model must expose the new +0x10 read.";
+    EXPECT_FALSE(std::ranges::any_of((*replacement_model)->fields, [](const SemanticFieldObservation& field) {
+        return !field.is_write && field.byte_offset == 0x08 && field.access_width_bytes == 4U;
+    })) << "No remaining source operation supports the old +0x08 field.";
+    EXPECT_TRUE(std::ranges::any_of((*original_model)->fields, [](const SemanticFieldObservation& field) {
+        return !field.is_write && field.byte_offset == 0x08 && field.access_width_bytes == 4U;
+    })) << "An already published model is immutable and remains explainable after source replacement.";
+
+    // Rebuild the final source snapshot in an independent service so accidental revision history cannot influence
+    // the published canonical content or leave a mutation-only residue in the resulting model.
+    auto fresh_global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto fresh_semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto fresh_graph = fresh_global_dfg->build_function(replacement_input);
+    ASSERT_TRUE(fresh_graph) << fresh_graph.error().message;
+    const auto fresh_model = fresh_semantic_service->build(*fresh_global_dfg, "body-replacement-v1");
+    ASSERT_TRUE(fresh_model) << fresh_model.error().message;
+    EXPECT_EQ((*replacement_model)->model_id, (*fresh_model)->model_id)
+        << "Replaying the final Low P-code snapshot from an empty service must match the mutation result.";
+
+    const std::vector<SemanticReportFunction> report_functions{{
+        replacement_input, *replacement_graph,
+        "struct FxMutableRecord { unsigned long long prefix; unsigned int replacement_value; };\n"
+        "unsigned int read_replacement_field(FxMutableRecord *p) { return p->replacement_value; }"}};
+    verify_semantic_reports(
+        *global_dfg, "BodyReplacementRetractsOldFieldEvidence",
+        "The same function identity first read offset +0x08, then its Low P-code body was replaced by a read at +0x10. "
+        "The current semantic generation retains only the replacement evidence; the old immutable generation remains "
+        "available to clients holding it.",
+        report_functions, **replacement_model,
+        {"The active body has one four-byte field read at +0x10.",
+         "The graph revision and semantic model identity change after body replacement."},
+        {"The old model remains available to readers that retained its immutable generation."},
+        {"The current model contains stale +0x08 support from the replaced body.",
+         "The same function address implies the same graph-content identity."});
+}
+
+/// Verifies removing one machine support retracts only that support while an independent read keeps its field alive.
+/// This covers fixture-plan M12: a repeated +0x20 read is reduced to one surviving access while +0x38 is introduced.
+TEST(ClassRecoveryMutationTest, RemovingOneFieldSupportRetainsOtherObservation) {
+    constexpr std::uint64_t entry = 0x928000U;
+    auto original_input = two_field_support_reader(entry, {0x20U, 0x20U}, entry + 0x100U);
+    const auto profile = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile) << profile.error().message;
+    ASSERT_TRUE(profile->has_value());
+    original_input.calling_convention_profile = **profile;
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto original_graph = global_dfg->build_function(original_input);
+    ASSERT_TRUE(original_graph) << original_graph.error().message;
+    const auto original_model = semantic_service->build(*global_dfg, "independent-field-support-v1");
+    ASSERT_TRUE(original_model) << original_model.error().message;
+    /// Counts distinct access observations that support one exact byte offset and physical width.
+    /// @param model Immutable semantic generation whose rows are counted.
+    /// @param offset Owner-relative byte offset selected by this mutation assertion.
+    /// @return Number of read rows with the requested exact width and offset.
+    const auto count_field_reads = [](const ProgramSemanticModel& model, std::int64_t offset) {
+        return std::ranges::count_if(model.fields, [offset](const SemanticFieldObservation& field) {
+            return !field.is_write && field.byte_offset == offset && field.access_width_bytes == 4U;
+        });
+    };
+    EXPECT_EQ(count_field_reads(**original_model, 0x20), 2U)
+        << "The baseline contains two distinct LOAD operations supporting the same field range.";
+
+    auto replacement_input = two_field_support_reader(entry, {0x20U, 0x38U}, entry + 0x200U);
+    replacement_input.calling_convention_profile = **profile;
+    const auto replacement_graph = global_dfg->build_function(replacement_input);
+    ASSERT_TRUE(replacement_graph) << replacement_graph.error().message;
+    EXPECT_NE((*replacement_graph)->graph_version, (*original_graph)->graph_version);
+    const auto replacement_model = semantic_service->build(*global_dfg, "independent-field-support-v1");
+    ASSERT_TRUE(replacement_model) << replacement_model.error().message;
+
+    EXPECT_EQ(count_field_reads(**replacement_model, 0x20), 1U)
+        << "Removing one supporting operation must not retract the surviving +0x20 LOAD.";
+    EXPECT_EQ(count_field_reads(**replacement_model, 0x38), 1U)
+        << "The replacement body contributes its new independent +0x38 LOAD.";
+    const auto retained_field = std::ranges::find_if((*replacement_model)->fields,
+        [](const SemanticFieldObservation& field) {
+            return !field.is_write && field.byte_offset == 0x20 && field.access_width_bytes == 4U;
+        });
+    const auto added_field = std::ranges::find_if((*replacement_model)->fields,
+        [](const SemanticFieldObservation& field) {
+            return !field.is_write && field.byte_offset == 0x38 && field.access_width_bytes == 4U;
+        });
+    ASSERT_NE(retained_field, (*replacement_model)->fields.end());
+    ASSERT_NE(added_field, (*replacement_model)->fields.end());
+    EXPECT_EQ(retained_field->owner_group, added_field->owner_group)
+        << "Both observations originate from the same receiver even though their field offsets differ.";
+    EXPECT_EQ(retained_field->strength, SemanticEvidenceStrength::must)
+        << "The surviving support remains a concrete observation after its sibling is removed.";
+    EXPECT_EQ(count_field_reads(**original_model, 0x20), 2U)
+        << "The previously published model retains both supports from its own immutable generation.";
+    EXPECT_EQ((*replacement_model)->object_groups.size(), (*original_model)->object_groups.size())
+        << "The same receiver interpretation remains available across the body revision.";
+
+    // A cold reconstruction must derive the same retained support set without relying on stale cached rows.
+    auto fresh_global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto fresh_semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto fresh_graph = fresh_global_dfg->build_function(replacement_input);
+    ASSERT_TRUE(fresh_graph) << fresh_graph.error().message;
+    const auto fresh_model = fresh_semantic_service->build(*fresh_global_dfg, "independent-field-support-v1");
+    ASSERT_TRUE(fresh_model) << fresh_model.error().message;
+    EXPECT_EQ((*replacement_model)->model_id, (*fresh_model)->model_id);
+
+    const std::vector<SemanticReportFunction> report_functions{{
+        replacement_input, *replacement_graph,
+        "struct FxSupportRecord { unsigned char prefix[0x20]; unsigned int shared; "
+        "unsigned char gap[0x14]; unsigned int added; };\n"
+        "unsigned int read_support_fields(FxSupportRecord *p) { return p->shared + p->added; }"}};
+    verify_semantic_reports(
+        *global_dfg, "RemovingOneFieldSupportRetainsOtherObservation",
+        "The original body had two independent four-byte reads at +0x20. Its replacement retains one of those "
+        "machine observations and adds a read at +0x38; the old generation remains immutable.",
+        report_functions, **replacement_model,
+        {"One active +0x20 read remains after its sibling support is removed.",
+         "One new four-byte read at +0x38 is grounded in the replacement body.",
+         "A cold rebuild of the final snapshot has the same canonical model identity."},
+        {"The removed second +0x20 observation remains available only through the prior immutable model."},
+        {"The surviving +0x20 observation disappears when one independent LOAD is removed.",
+         "The final model retains both old +0x20 support rows.",
+         "The replacement creates duplicate evidence without a corresponding Low P-code LOAD."});
+}
+
+/// Verifies removing the final external caller retracts its support edge without damaging the recursive SCC.
+/// The retained A-to-B-to-C-to-A transfers are independently machine-grounded, while the deleted seed-to-A edge
+/// must disappear from the new generation and agree with a cold rebuild rather than survive as cyclic residue.
+TEST(ClassRecoveryMutationTest, RemovingFinalExternalSupportRetractsOnlyItsRecursiveSccEvidence) {
+    constexpr std::uint64_t support_entry = 0x928000U;
+    constexpr std::uint64_t member_a_entry = 0x928100U;
+    constexpr std::uint64_t member_b_entry = 0x928200U;
+    constexpr std::uint64_t member_c_entry = 0x928300U;
+    constexpr std::uint64_t object_address = 0xA12000U;
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+
+    std::vector<GlobalDfgFunctionInput> inputs{
+        recursive_external_support(support_entry, member_a_entry, object_address),
+        recursive_support_member("recursive_member_A", member_a_entry, member_b_entry, 0x20U),
+        recursive_support_member("recursive_member_B", member_b_entry, member_c_entry, 0x28U),
+        recursive_support_member("recursive_member_C", member_c_entry, member_a_entry, 0x30U),
+    };
+    for (auto& input : inputs)
+        input.calling_convention_profile = **profile_result;
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    std::map<std::uint64_t, std::shared_ptr<const GlobalDfgLocalGraph>> graphs;
+    for (const auto& input : inputs) {
+        const auto graph = global_dfg->build_function(input);
+        ASSERT_TRUE(graph) << graph.error().message;
+        graphs.emplace(input.function.key.entry.offset, *graph);
+    }
+
+    const auto initial_result = semantic_service->build(*global_dfg, "recursive-external-support-v1");
+    ASSERT_TRUE(initial_result) << initial_result.error().message;
+    const auto& initial = **initial_result;
+    const auto support_graph = graphs.at(support_entry);
+    const auto support_copy = std::ranges::find_if(support_graph->operations, [](const auto& candidate) {
+        return candidate.low_pcode.opcode == PcodeOpcode::copy && candidate.output.has_value();
+    });
+    ASSERT_NE(support_copy, support_graph->operations.end());
+    const auto support_value = std::ranges::find_if(support_graph->values, [&](const GlobalDfgValue& candidate) {
+        return candidate.id == *support_copy->output;
+    });
+    ASSERT_NE(support_value, support_graph->values.end());
+
+    const auto occurrence_for = [](const ProgramSemanticModel& model, const FunctionKey& function,
+                                   GlobalDfgId value_id) -> std::optional<std::uint32_t> {
+        const auto manifest = std::ranges::find(model.functions, function, &SemanticFunctionManifest::function);
+        if (manifest == model.functions.end())
+            return std::nullopt;
+        const auto function_index = static_cast<std::uint32_t>(manifest - model.functions.begin());
+        const auto occurrence = std::ranges::find_if(model.occurrences, [&](const SemanticOccurrence& candidate) {
+            return candidate.function_index == function_index && candidate.kind == SemanticNodeKind::value &&
+                   candidate.local_id == value_id;
+        });
+        if (occurrence == model.occurrences.end())
+            return std::nullopt;
+        return static_cast<std::uint32_t>(occurrence - model.occurrences.begin());
+    };
+    const auto member_a_graph = graphs.at(member_a_entry);
+    const auto member_a_entry_value = std::ranges::find_if(member_a_graph->values, [](const GlobalDfgValue& value) {
+        return value.kind == GlobalDfgValueKind::local_entry &&
+               value.storage == std::optional<StorageLocation>{storage("register", 0x08U, 8U)};
+    });
+    ASSERT_NE(member_a_entry_value, member_a_graph->values.end());
+    const auto support_occurrence = occurrence_for(initial, inputs.front().function.key, support_value->id);
+    const auto member_a_occurrence = occurrence_for(initial, inputs[1].function.key, member_a_entry_value->id);
+    ASSERT_TRUE(support_occurrence);
+    ASSERT_TRUE(member_a_occurrence);
+    const auto seed_edge = std::ranges::find_if(initial.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::call_argument &&
+               relation.source_occurrence == *support_occurrence &&
+               relation.destination_occurrence == *member_a_occurrence;
+    });
+    ASSERT_NE(seed_edge, initial.relations.end())
+        << "The installed external seed must be the exact source support entering member A.";
+
+    const auto component_call_edges = [&](const ProgramSemanticModel& model) {
+        return std::ranges::count_if(model.relations, [&](const SemanticRelationFact& relation) {
+            if (relation.kind != SemanticRelationKind::call_argument ||
+                relation.source_occurrence >= model.occurrences.size() ||
+                relation.destination_occurrence >= model.occurrences.size())
+                return false;
+            const auto source_index = model.occurrences[relation.source_occurrence].function_index;
+            const auto destination_index = model.occurrences[relation.destination_occurrence].function_index;
+            if (source_index >= model.functions.size() || destination_index >= model.functions.size())
+                return false;
+            const auto& source_function = model.functions[source_index].function;
+            const auto& destination_function = model.functions[destination_index].function;
+            return source_function != inputs.front().function.key &&
+                   destination_function != inputs.front().function.key;
+        });
+    };
+    EXPECT_GE(component_call_edges(initial), 3U)
+        << "Every recursive member transfer has independent Low P-code call evidence.";
+
+    const std::vector<SemanticReportFunction> initial_report_functions{
+        {inputs[0], graphs.at(support_entry),
+         "void seed_component(Token *token) { recursive_member_A(token); }"},
+        {inputs[1], member_a_graph,
+         "void recursive_member_A(Token *token) { (void)token->field_0x20; recursive_member_B(token); }"},
+        {inputs[2], graphs.at(member_b_entry),
+         "void recursive_member_B(Token *token) { (void)token->field_0x28; recursive_member_C(token); }"},
+        {inputs[3], graphs.at(member_c_entry),
+         "void recursive_member_C(Token *token) { (void)token->field_0x30; recursive_member_A(token); }"}};
+    verify_semantic_reports(
+        *global_dfg, "M13RecursiveExternalSupportPresent",
+        "One external function injects a concrete object pointer into an A-to-B-to-C-to-A call component. The report "
+        "shows the seed edge separately from the three recursive transfers.",
+        initial_report_functions, initial,
+        {"The external COPY value reaches member A through a call-argument relation.",
+         "The recursive component contains three independently grounded call transfers."},
+        {"The field observations remain attached to their function-local receiver evidence."},
+        {"The recursive component's cyclic edges alone are treated as proof of the removed external source."});
+
+    const auto removed = global_dfg->remove_function(inputs.front().function.key);
+    ASSERT_TRUE(removed) << removed.error().message;
+    const auto removed_result = semantic_service->build(*global_dfg, "recursive-external-support-v1");
+    ASSERT_TRUE(removed_result) << removed_result.error().message;
+    const auto& after_removal = **removed_result;
+    EXPECT_EQ(after_removal.functions.size(), 3U);
+    EXPECT_FALSE(occurrence_for(after_removal, inputs.front().function.key, support_value->id));
+    EXPECT_FALSE(std::ranges::any_of(after_removal.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::call_argument &&
+               relation.destination_occurrence < after_removal.occurrences.size() &&
+               after_removal.occurrences[relation.destination_occurrence].function_index <
+                   after_removal.functions.size() &&
+               after_removal.functions[after_removal.occurrences[relation.destination_occurrence].function_index]
+                       .function == inputs[1].function.key &&
+               relation.source_occurrence < after_removal.occurrences.size() &&
+               after_removal.functions[after_removal.occurrences[relation.source_occurrence].function_index]
+                       .function == inputs.front().function.key;
+    })) << "No call-input fact may refer to a source occurrence after its owning graph is removed.";
+    EXPECT_GE(component_call_edges(after_removal), 3U)
+        << "Removing the external support must leave the independently supported recursive component intact.";
+    EXPECT_FALSE(std::ranges::any_of(after_removal.relations, [&](const SemanticRelationFact& relation) {
+        if (relation.kind != SemanticRelationKind::same_object ||
+            relation.strength != SemanticEvidenceStrength::must ||
+            relation.source_occurrence >= after_removal.occurrences.size() ||
+            relation.destination_occurrence >= after_removal.occurrences.size())
+            return false;
+        const auto source_function = after_removal.occurrences[relation.source_occurrence].function_index;
+        const auto destination_function = after_removal.occurrences[relation.destination_occurrence].function_index;
+        return source_function < after_removal.functions.size() &&
+               destination_function < after_removal.functions.size() &&
+               after_removal.functions[source_function].function != inputs.front().function.key &&
+               after_removal.functions[destination_function].function != inputs.front().function.key;
+    })) << "A recursive cycle may retain possible transport, but must not certify object identity without an acyclic proof.";
+    const auto retained_old_seed = std::ranges::find_if(initial.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::call_argument &&
+               relation.source_occurrence == *support_occurrence &&
+               relation.destination_occurrence == *member_a_occurrence;
+    });
+    ASSERT_NE(retained_old_seed, initial.relations.end())
+        << "Publishing a retracted generation must not mutate the previously returned immutable model.";
+    EXPECT_GE(component_call_edges(initial), 3U)
+        << "The old immutable generation must retain the recursive facts returned before removal.";
+
+    auto fresh_global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto fresh_semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    for (std::size_t index = 1U; index < inputs.size(); ++index)
+        ASSERT_TRUE(fresh_global_dfg->build_function(inputs[index]));
+    const auto cold_result = fresh_semantic_service->build(*fresh_global_dfg, "recursive-external-support-v1");
+    ASSERT_TRUE(cold_result) << cold_result.error().message;
+    EXPECT_EQ(after_removal.model_id, (*cold_result)->model_id)
+        << "Deleting the final external support must match a cold build of the closed recursive component.";
+
+    std::vector<SemanticReportFunction> final_report_functions;
+    for (std::size_t index = 1U; index < inputs.size(); ++index)
+        final_report_functions.push_back({inputs[index], graphs.at(inputs[index].function.key.entry.offset),
+                                          initial_report_functions[index].source_oracle});
+    verify_semantic_reports(
+        *global_dfg, "M13RecursiveExternalSupportRemoved",
+        "The only external entry was removed. The new generation retracts its value and call-argument support while "
+        "retaining only the direct machine-supported A-to-B-to-C-to-A component.",
+        final_report_functions, after_removal,
+        {"The removed source function and its occurrence are absent from the current model.",
+         "The recursive members and their local field observations remain available.",
+         "Recursive call transport stays may-level and does not certify same-object identity by cycle closure.",
+         "The result has the same canonical identity as an independent cold reconstruction."},
+        {"The closed recursive cycle remains a supported call component without the deleted external caller."},
+        {"The removed external source still appears as a current function or call-input relation.",
+         "The recursive cycle alone is promoted to a must same-object proof.",
+         "The recursive transfer edges are deleted along with the external seed."});
+}
+
+/// Verifies a pending CALLIND address gains and loses body-backed evidence as its target body changes availability.
+/// Fixture-plan M17 requires known target addresses to remain pending before installation and wake without
+/// rebuilding an unchanged caller graph when the matching function body appears.
+TEST(ClassRecoveryMutationTest, LateIndirectTargetBodyCanBeInstalledAndRemoved) {
+    constexpr std::uint64_t caller_entry = 0x929000U;
+    constexpr std::uint64_t target_entry = 0x92a000U;
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    auto caller_input = late_body_dispatch_caller(caller_entry, target_entry, **profile_result);
+    auto target_input = late_body_field_target(target_entry, **profile_result);
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto caller_graph = global_dfg->build_function(caller_input);
+    ASSERT_TRUE(caller_graph) << caller_graph.error().message;
+    ASSERT_EQ((*caller_graph)->call_boundaries.size(), 1U);
+    EXPECT_EQ((*caller_graph)->call_boundaries.front().kind, GlobalDfgCallKind::indirect);
+    const auto original_caller_graph = *caller_graph;
+
+    /// Finds the call-target fact for the fixture caller without depending on manifest row order.
+    /// @param model Immutable semantic generation whose target table is searched.
+    /// @return The row owned by the caller's CALLIND, or null if no target fact was emitted.
+    const auto target_fact_for = [&](const ProgramSemanticModel& model)
+        -> const SemanticIndirectCallTargetFact* {
+        const auto found = std::ranges::find_if(model.indirect_call_targets, [&](const auto& fact) {
+            return fact.call_occurrence < model.occurrences.size() &&
+                   model.occurrences[fact.call_occurrence].function_index < model.functions.size() &&
+                   model.functions[model.occurrences[fact.call_occurrence].function_index].function ==
+                       caller_input.function.key;
+        });
+        return found == model.indirect_call_targets.end() ? nullptr : &*found;
+    };
+    /// Checks whether a function manifest owns one concrete four-byte read at the requested object offset.
+    /// @param model Immutable semantic model containing the field observations.
+    /// @param function Stable owner function whose body must support the observation.
+    /// @param offset Signed byte displacement to match from the recovered root view.
+    /// @return True only when one machine-backed field observation matches all three coordinates.
+    const auto has_field_read = [](const ProgramSemanticModel& model, const recode::core::FunctionKey& function,
+                                   std::int64_t offset) {
+        return std::ranges::any_of(model.fields, [&](const SemanticFieldObservation& field) {
+            if (field.is_write || field.byte_offset != offset || field.access_width_bytes != 4U ||
+                field.operation_occurrence >= model.occurrences.size())
+                return false;
+            const auto function_index = model.occurrences[field.operation_occurrence].function_index;
+            return function_index < model.functions.size() && model.functions[function_index].function == function;
+        });
+    };
+
+    const auto pending_model_result = semantic_service->build(*global_dfg, "late-indirect-body-v1");
+    ASSERT_TRUE(pending_model_result) << pending_model_result.error().message;
+    const auto& pending_model = **pending_model_result;
+    EXPECT_EQ(pending_model.functions.size(), 1U)
+        << "The absent target body must not appear in the pinned function manifest.";
+    const auto* pending_target = target_fact_for(pending_model);
+    ASSERT_NE(pending_target, nullptr);
+    EXPECT_TRUE(std::ranges::any_of(pending_target->candidate_entries, [&](const Address& address) {
+        return address.space == target_input.function.key.entry.space && address.offset == target_entry;
+    })) << "The known function address remains pending when no target body is installed.";
+    EXPECT_TRUE(pending_target->candidate_function_indexes.empty());
+    EXPECT_FALSE(has_field_read(pending_model, target_input.function.key, 0x20));
+    verify_semantic_reports(
+        *global_dfg, "LateIndirectTargetBodyBeforeInstall",
+        "The CALLIND expression names a code address for which this program view has no installed function body.",
+        {{caller_input, original_caller_graph,
+          "void dispatch_if_available(Object *object) { call_indirect(0x92a000, object); }"}},
+        pending_model,
+        {"The exact pending code address 0x92a000 remains attached to the caller's CALLIND."},
+        {"The target can acquire body-backed effects if its Low-P-code graph is installed later."},
+        {"A missing function body contributes invented local field observations."});
+
+    const auto target_graph = global_dfg->build_function(target_input);
+    ASSERT_TRUE(target_graph) << target_graph.error().message;
+    const auto installed_model_result = semantic_service->build(*global_dfg, "late-indirect-body-v1");
+    ASSERT_TRUE(installed_model_result) << installed_model_result.error().message;
+    const auto& installed_model = **installed_model_result;
+    EXPECT_EQ(installed_model.functions.size(), 2U)
+        << "Installing the target adds its source graph to the next model generation.";
+    const auto* installed_target = target_fact_for(installed_model);
+    ASSERT_NE(installed_target, nullptr);
+    EXPECT_TRUE(std::ranges::any_of(installed_target->candidate_function_indexes, [&](std::uint32_t index) {
+        return index < installed_model.functions.size() &&
+               installed_model.functions[index].function == target_input.function.key;
+    })) << "The newly installed body must resolve the already-known code address.";
+    EXPECT_TRUE(has_field_read(installed_model, target_input.function.key, 0x20));
+    EXPECT_GT(installed_model.statistics.call_input_queries, 0U);
+    const auto caller_after_install = global_dfg->get_local_graph(caller_input.function.key);
+    ASSERT_TRUE(caller_after_install) << caller_after_install.error().message;
+    EXPECT_EQ(caller_after_install->get(), original_caller_graph.get())
+        << "Target arrival must not rebuild the unchanged CALLIND caller graph.";
+    verify_semantic_reports(
+        *global_dfg, "LateIndirectTargetBodyAfterInstall",
+        "The function body matching the pending CALLIND address is now installed. The analysis session resolves its "
+        "field use without replacing the caller's local graph.",
+        {{caller_input, original_caller_graph,
+          "void dispatch_if_available(Object *object) { call_indirect(0x92a000, object); }"},
+         {target_input, *target_graph,
+          "unsigned int late_method(Object *object) { return object->field_0x20; }"}},
+        installed_model,
+        {"The CALLIND target resolves to the newly installed function body.",
+         "The target's four-byte read at +0x20 is grounded in its Low P-code."},
+        {"The same caller graph revision remains installed across target-body arrival."},
+        {"The new target requires replacement of the unchanged caller graph."});
+
+    const auto removed = global_dfg->remove_function(target_input.function.key);
+    ASSERT_TRUE(removed) << removed.error().message;
+    const auto removed_model_result = semantic_service->build(*global_dfg, "late-indirect-body-v1");
+    ASSERT_TRUE(removed_model_result) << removed_model_result.error().message;
+    const auto& removed_model = **removed_model_result;
+    EXPECT_EQ(removed_model.functions.size(), 1U)
+        << "Removing the target retracts its body from the current source manifest.";
+    const auto* removed_target = target_fact_for(removed_model);
+    ASSERT_NE(removed_target, nullptr);
+    EXPECT_TRUE(std::ranges::any_of(removed_target->candidate_entries, [&](const Address& address) {
+        return address.space == target_input.function.key.entry.space && address.offset == target_entry;
+    }));
+    EXPECT_TRUE(removed_target->candidate_function_indexes.empty());
+    EXPECT_TRUE(removed_target->residual_unknown)
+        << "A known but bodyless code address has unresolved machine effects.";
+    EXPECT_FALSE(has_field_read(removed_model, target_input.function.key, 0x20));
+    EXPECT_TRUE(has_field_read(installed_model, target_input.function.key, 0x20))
+        << "A previously published immutable model retains the body-backed field observation.";
+    const auto caller_after_removal = global_dfg->get_local_graph(caller_input.function.key);
+    ASSERT_TRUE(caller_after_removal) << caller_after_removal.error().message;
+    EXPECT_EQ(caller_after_removal->get(), original_caller_graph.get());
+
+    // A clean reconstruction rejects any hidden dependency on the add/remove mutation history.
+    auto fresh_global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto fresh_semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto fresh_caller_graph = fresh_global_dfg->build_function(caller_input);
+    ASSERT_TRUE(fresh_caller_graph) << fresh_caller_graph.error().message;
+    const auto fresh_removed_model = fresh_semantic_service->build(*fresh_global_dfg, "late-indirect-body-v1");
+    ASSERT_TRUE(fresh_removed_model) << fresh_removed_model.error().message;
+    EXPECT_EQ(removed_model.model_id, (*fresh_removed_model)->model_id);
+    verify_semantic_reports(
+        *global_dfg, "LateIndirectTargetBodyAfterRemoval",
+        "The target body was removed while the caller still names its entry. That address remains pending, its "
+        "body-specific field evidence is retracted, and the previous model remains immutable.",
+        {{caller_input, original_caller_graph,
+          "void dispatch_if_available(Object *object) { call_indirect(0x92a000, object); }"}},
+        removed_model,
+        {"The pending target entry remains known but has no installed function body.",
+         "The removed body's +0x20 observation is absent from the current model.",
+         "A cold rebuild matches the post-removal model identity."},
+        {"Readers holding the earlier immutable model can still inspect its field observation."},
+        {"The removed body continues to supply field or call-input facts to the current model.",
+         "Removing the target body changes the unchanged caller graph revision."});
+}
+
+/// Cancels a staging generation after one of three function graphs was indexed and retains the prior immutable model.
+/// The callback's deterministic checkpoint proves cancellation happened mid-build; a post-cancel query and durable
+/// encoding must still match the completed generation rather than a partially mutated staging result.
+TEST(ClassRecoveryMutationTest, MidBuildCancellationPreservesPreviousGeneration) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t first_entry = 0x92b000U;
+    std::vector<GlobalDfgFunctionInput> inputs{
+        cancellation_reader("cancel_reader_one", first_entry, 0x08U),
+        cancellation_reader("cancel_reader_two", first_entry + 0x100U, 0x10U),
+        cancellation_reader("cancel_reader_three", first_entry + 0x200U, 0x18U),
+    };
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    std::vector<SemanticReportFunction> report_functions;
+    for (auto& input : inputs) {
+        const auto graph = global_dfg->build_function(input);
+        ASSERT_TRUE(graph) << graph.error().message;
+        report_functions.push_back({input, *graph,
+                                    "struct FxCancellationReader { unsigned int values[8]; };\n"
+                                    "unsigned int read_one(FxCancellationReader *object);"});
+    }
+
+    const auto baseline = semantic_service->build(*global_dfg, "cancel-preserves-generation-v1");
+    ASSERT_TRUE(baseline) << baseline.error().message;
+    ASSERT_EQ((*baseline)->functions.size(), 3U);
+    ASSERT_EQ((*baseline)->fields.size(), 3U);
+    const auto baseline_model_id = (*baseline)->model_id;
+    const auto baseline_encoding = semantic_service->encode_snapshot(**baseline);
+    ASSERT_TRUE(baseline_encoding) << baseline_encoding.error().message;
+    const auto baseline_field = (*baseline)->fields.front();
+    const auto baseline_field_query = semantic_service->query_fields(
+        **baseline, baseline_field.owner_group, baseline_field.operation_occurrence);
+    ASSERT_TRUE(baseline_field_query) << baseline_field_query.error().message;
+    ASSERT_EQ(baseline_field_query->total_count, 1U);
+
+    // Build checks cancellation once before discovery, once per inventory row, then once before each node scan.
+    // Returning true on check six deterministically stops after the first graph's occurrences were indexed.
+    std::uint32_t cancellation_checks{};
+    ClassRecoveryBuildPolicy policy;
+    policy.is_cancelled = [&cancellation_checks] {
+        ++cancellation_checks;
+        return cancellation_checks == 6U;
+    };
+    const auto cancelled_build = semantic_service->build(
+        *global_dfg, "cancel-preserves-generation-v1", policy);
+    ASSERT_FALSE(cancelled_build);
+    EXPECT_EQ(cancelled_build.error().code, recode::core::DiagnosticCode::cancelled);
+    EXPECT_EQ(cancellation_checks, 6U)
+        << "Cancellation must be observed after staged work has begun, before the next graph scan.";
+
+    // The build API returns immutable generations rather than maintaining a mutable current-model slot. Keeping and
+    // querying this pre-existing generation proves the failed staging result cannot rewrite client-visible facts.
+    EXPECT_EQ((*baseline)->model_id, baseline_model_id)
+        << "The immutable model identity remains available after an unrelated staging build is cancelled.";
+    const auto after_cancel_encoding = semantic_service->encode_snapshot(**baseline);
+    ASSERT_TRUE(after_cancel_encoding) << after_cancel_encoding.error().message;
+    EXPECT_EQ(*after_cancel_encoding, *baseline_encoding);
+    const auto after_cancel_field_query = semantic_service->query_fields(
+        **baseline, baseline_field.owner_group, baseline_field.operation_occurrence);
+    ASSERT_TRUE(after_cancel_field_query) << after_cancel_field_query.error().message;
+    ASSERT_EQ(after_cancel_field_query->total_count, 1U);
+    EXPECT_EQ(after_cancel_field_query->rows.front().operation_occurrence,
+              baseline_field_query->rows.front().operation_occurrence);
+    EXPECT_EQ(after_cancel_field_query->rows.front().byte_offset, baseline_field_query->rows.front().byte_offset);
+
+    const auto build_span = std::ranges::find_if(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.build" && span.outcome == "error";
+    });
+    ASSERT_NE(build_span, spans.spans().end());
+    EXPECT_TRUE(std::ranges::any_of(build_span->attributes, [](const telemetry::Field& field) {
+        return field.key == "recode.error.stage" &&
+               std::get_if<std::string>(&field.value) != nullptr &&
+               std::get<std::string>(field.value) == "cancelled_during_node_scan";
+    })) << "Telemetry should identify the bounded stage that observed cancellation.";
+
+    verify_semantic_reports(
+        *global_dfg, "MidBuildCancellationPreservesPreviousGeneration",
+        "A second semantic build was cancelled while indexing the second of three function graphs. The API returned "
+        "a typed cancellation and no partial model; clients retaining the complete earlier generation can still "
+        "query and serialize exactly the same field evidence.",
+        report_functions, **baseline,
+        {"The earlier complete generation retains one four-byte LOAD from each of three graph bodies.",
+         "Cancellation is reported at the node-scan boundary and returns no model."},
+        {"Clients holding the immutable prior generation may continue querying it after the failed build."},
+        {"A cancelled staging build mutates the previous model or its durable snapshot."});
+}
+
+/// Reloads both source graphs and semantic facts, then proves content anchors survive exact reconstruction only.
+/// The snapshot round trip creates new process-local graph revisions; a later body change deliberately reuses the
+/// same function address and local ID shape so the old content-qualified reference must stop resolving.
+TEST(ClassRecoverySnapshotTest, ReloadingGraphAndSemanticCachesPreservesContentAndRejectsStaleBodies) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t first_entry = 0x92c000U;
+    std::vector<GlobalDfgFunctionInput> inputs{
+        cancellation_reader("reload_reader_one", first_entry, 0x08U),
+        cancellation_reader("reload_reader_two", first_entry + 0x100U, 0x10U),
+        cancellation_reader("reload_reader_three", first_entry + 0x200U, 0x18U),
+    };
+    auto original_global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto original_semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    for (const auto& input : inputs) {
+        const auto graph = original_global_dfg->build_function(input);
+        ASSERT_TRUE(graph) << graph.error().message;
+    }
+    const auto original_model = original_semantic_service->build(
+        *original_global_dfg, "graph-and-semantic-cache-reload-v1");
+    ASSERT_TRUE(original_model) << original_model.error().message;
+    ASSERT_EQ((*original_model)->fields.size(), 3U);
+
+    const auto original_field = std::ranges::find_if((*original_model)->fields, [](const auto& field) {
+        return field.byte_offset == 0x08 && field.access_width_bytes == 4U;
+    });
+    ASSERT_NE(original_field, (*original_model)->fields.end());
+    const auto field_anchor = original_field->operation_occurrence;
+    const auto stale_after_mutation = stable_node_reference(**original_model, field_anchor);
+    ASSERT_TRUE(stale_after_mutation) << stale_after_mutation.error().message;
+    const auto encoded_semantic_model = original_semantic_service->encode_snapshot(**original_model);
+    ASSERT_TRUE(encoded_semantic_model) << encoded_semantic_model.error().message;
+    const auto encoded_global_graphs = original_global_dfg->save_portable_snapshot();
+    ASSERT_TRUE(encoded_global_graphs) << encoded_global_graphs.error().message;
+
+    // A fresh service instance rebuilds local IDs from canonical inputs; graph-version counters are process-local.
+    auto reloaded_global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    ASSERT_TRUE(reloaded_global_dfg->load_portable_snapshot(*encoded_global_graphs));
+    auto reloaded_semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto decoded_semantic_model = reloaded_semantic_service->decode_snapshot(*encoded_semantic_model);
+    ASSERT_TRUE(decoded_semantic_model) << decoded_semantic_model.error().message;
+    const auto reloaded_model = reloaded_semantic_service->build(
+        *reloaded_global_dfg, "graph-and-semantic-cache-reload-v1");
+    ASSERT_TRUE(reloaded_model) << reloaded_model.error().message;
+    EXPECT_EQ((*reloaded_model)->model_id, (*original_model)->model_id)
+        << "Rebuilding the same canonical graph and semantic caches must not depend on process-local revision IDs.";
+    EXPECT_EQ((*reloaded_model)->fields.size(), (*original_model)->fields.size());
+    EXPECT_EQ((*decoded_semantic_model)->model_id, (*original_model)->model_id);
+
+    const auto reloaded_views = reloaded_semantic_service->find_node_views(
+        **reloaded_model, *stale_after_mutation);
+    ASSERT_TRUE(reloaded_views) << (reloaded_views ? "" : reloaded_views.error().message);
+    ASSERT_FALSE(reloaded_views->empty())
+        << "Exact content reconstruction must preserve a previously issued stable node reference.";
+    const auto reloaded_field = std::ranges::find_if((*reloaded_model)->fields, [](const auto& field) {
+        return field.byte_offset == 0x08 && field.access_width_bytes == 4U;
+    });
+    ASSERT_NE(reloaded_field, (*reloaded_model)->fields.end());
+    const auto reloaded_field_query = reloaded_semantic_service->query_fields(
+        **reloaded_model, reloaded_field->owner_group, reloaded_field->operation_occurrence);
+    ASSERT_TRUE(reloaded_field_query) << reloaded_field_query.error().message;
+    ASSERT_EQ(reloaded_field_query->total_count, 1U);
+    EXPECT_EQ(reloaded_field_query->rows.front().byte_offset, 0x08);
+
+    std::vector<SemanticReportFunction> report_functions;
+    for (const auto& input : inputs) {
+        const auto graph = reloaded_global_dfg->get_local_graph(input.function.key);
+        ASSERT_TRUE(graph) << graph.error().message;
+        report_functions.push_back({input, *graph,
+                                    "struct FxReloadRecord { unsigned int first; unsigned int second; };\n"
+                                    "unsigned int read_member(FxReloadRecord *object);"});
+    }
+    verify_semantic_reports(
+        *reloaded_global_dfg, "ProjectAndSemanticCacheReloadReusesDurableIdentity",
+        "The Global DFG source snapshot and the semantic model were loaded by fresh service instances. The canonical "
+        "model identity and stable node lookup match the pre-reload result even though local graph revisions were "
+        "allocated again.",
+        report_functions, **reloaded_model,
+        {"All three content-qualified field observations survive the source and semantic snapshot reload.",
+         "The field at +0x08 is queryable through the stable reference issued before reload."},
+        {},
+        {"A process-local graph revision number is part of the durable semantic model identity."});
+
+    // Replacing only one function retains its function anchor but changes its content digest and dependent handles.
+    const auto changed_input = cancellation_reader("reload_reader_one", first_entry, 0x40U);
+    const auto changed_graph = reloaded_global_dfg->build_function(changed_input);
+    ASSERT_TRUE(changed_graph) << changed_graph.error().message;
+    const auto changed_model = reloaded_semantic_service->build(
+        *reloaded_global_dfg, "graph-and-semantic-cache-reload-v1");
+    ASSERT_TRUE(changed_model) << changed_model.error().message;
+    EXPECT_NE((*changed_model)->model_id, (*reloaded_model)->model_id);
+    const auto stale_views = reloaded_semantic_service->find_node_views(
+        **changed_model, *stale_after_mutation);
+    ASSERT_TRUE(stale_views) << (stale_views ? "" : stale_views.error().message);
+    EXPECT_TRUE(stale_views->empty())
+        << "Recycled graph-local node IDs must not bind to a new body at the same function address.";
+    EXPECT_TRUE(std::ranges::any_of((*changed_model)->fields, [](const SemanticFieldObservation& field) {
+        return field.byte_offset == 0x40 && field.access_width_bytes == 4U;
+    }));
+    EXPECT_TRUE(std::ranges::any_of((*reloaded_model)->fields, [](const SemanticFieldObservation& field) {
+        return field.byte_offset == 0x08 && field.access_width_bytes == 4U;
+    })) << "The prior immutable generation remains queryable after the replacement.";
+
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "global_dfg.service.load_portable_snapshot" && span.outcome == "ok";
+    }));
+}
+
+/// Replays target installation, a reversible layout proposal, target removal, and reload in two valid orders.
+/// The final call graph is identical although one trace installs the caller first and the other installs its target
+/// first; the comparison rejects insertion-order-dependent semantic grouping and stale target/user rows.
+TEST(ClassRecoveryMutationTest, MutationOrderAndCacheReplayProduceSameFinalContent) {
+    constexpr std::uint64_t caller_entry = 0x92d000U;
+    constexpr std::uint64_t target_entry = 0x92e000U;
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    const auto caller_input = late_body_dispatch_caller(caller_entry, target_entry, **profile_result);
+    const auto target_input = late_body_field_target(target_entry, **profile_result);
+
+    auto global_first = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_first = recode::services::class_recovery::make_class_recovery_service();
+    const auto caller_graph_first = global_first->build_function(caller_input);
+    ASSERT_TRUE(caller_graph_first) << caller_graph_first.error().message;
+    const auto pending_first = semantic_first->build(*global_first, "mutation-order-replay-v1");
+    ASSERT_TRUE(pending_first) << pending_first.error().message;
+    const auto target_graph_first = global_first->build_function(target_input);
+    ASSERT_TRUE(target_graph_first) << target_graph_first.error().message;
+    const auto installed_first = semantic_first->build(*global_first, "mutation-order-replay-v1");
+    ASSERT_TRUE(installed_first) << installed_first.error().message;
+    ASSERT_TRUE(std::ranges::any_of((*installed_first)->fields, [&](const auto& field) {
+        return field.byte_offset == 0x20 && field.access_width_bytes == 4U &&
+               field.operation_occurrence < (*installed_first)->occurrences.size() &&
+               (*installed_first)->functions[
+                   (*installed_first)->occurrences[field.operation_occurrence].function_index].function ==
+                   target_input.function.key;
+    })) << "The body-backed field must appear after installation in the caller-first trace.";
+    const auto target_field_first = std::ranges::find_if((*installed_first)->fields, [&](const auto& field) {
+        return field.byte_offset == 0x20 && field.access_width_bytes == 4U &&
+               field.operation_occurrence < (*installed_first)->occurrences.size() &&
+               (*installed_first)->functions[
+                   (*installed_first)->occurrences[field.operation_occurrence].function_index].function ==
+                   target_input.function.key;
+    });
+    ASSERT_NE(target_field_first, (*installed_first)->fields.end());
+    const auto field_reference_first = stable_node_reference(
+        **installed_first, target_field_first->operation_occurrence);
+    ASSERT_TRUE(field_reference_first) << field_reference_first.error().message;
+    SemanticUserHypothesis layout_first;
+    layout_first.id = "mutation-order-temporary-field-layout";
+    layout_first.kind = SemanticUserHypothesisKind::field_layout;
+    layout_first.subject = *field_reference_first;
+    layout_first.field_byte_offset = 0x28;
+    const std::array first_hypotheses{layout_first};
+    const auto projected_first = semantic_first->apply_user_hypotheses(**installed_first, first_hypotheses);
+    ASSERT_TRUE(projected_first) << projected_first.error().message;
+    const auto machine_only_first = semantic_first->apply_user_hypotheses(
+        **projected_first, std::span<const SemanticUserHypothesis>{});
+    ASSERT_TRUE(machine_only_first) << machine_only_first.error().message;
+    EXPECT_EQ((*machine_only_first)->model_id, (*installed_first)->model_id)
+        << "Removing the whole client input set must restore the exact installed-body model.";
+
+    const auto target_removed_first = global_first->remove_function(target_input.function.key);
+    ASSERT_TRUE(target_removed_first) << target_removed_first.error().message;
+    const auto final_first = semantic_first->build(*global_first, "mutation-order-replay-v1");
+    ASSERT_TRUE(final_first) << final_first.error().message;
+    ASSERT_EQ((*final_first)->functions.size(), 1U);
+    EXPECT_TRUE(std::ranges::none_of((*final_first)->fields, [&](const auto& field) {
+        return field.operation_occurrence < (*final_first)->occurrences.size() &&
+               (*final_first)->functions[
+                   (*final_first)->occurrences[field.operation_occurrence].function_index].function ==
+                   target_input.function.key;
+    })) << "Removing the target must retract all field observations supported only by its body.";
+
+    // This second valid order begins with the body available, then adds the caller before the same proposal cycle.
+    auto global_second = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_second = recode::services::class_recovery::make_class_recovery_service();
+    const auto target_graph_second = global_second->build_function(target_input);
+    ASSERT_TRUE(target_graph_second) << target_graph_second.error().message;
+    const auto target_only = semantic_second->build(*global_second, "mutation-order-replay-v1");
+    ASSERT_TRUE(target_only) << target_only.error().message;
+    ASSERT_TRUE(std::ranges::any_of((*target_only)->fields, [](const auto& field) {
+        return field.byte_offset == 0x20 && field.access_width_bytes == 4U;
+    }));
+    const auto caller_graph_second = global_second->build_function(caller_input);
+    ASSERT_TRUE(caller_graph_second) << caller_graph_second.error().message;
+    const auto installed_second = semantic_second->build(*global_second, "mutation-order-replay-v1");
+    ASSERT_TRUE(installed_second) << installed_second.error().message;
+    const auto target_field_second = std::ranges::find_if((*installed_second)->fields, [&](const auto& field) {
+        return field.byte_offset == 0x20 && field.access_width_bytes == 4U &&
+               field.operation_occurrence < (*installed_second)->occurrences.size() &&
+               (*installed_second)->functions[
+                   (*installed_second)->occurrences[field.operation_occurrence].function_index].function ==
+                   target_input.function.key;
+    });
+    ASSERT_NE(target_field_second, (*installed_second)->fields.end());
+    const auto field_reference_second = stable_node_reference(
+        **installed_second, target_field_second->operation_occurrence);
+    ASSERT_TRUE(field_reference_second) << field_reference_second.error().message;
+    auto layout_second = layout_first;
+    layout_second.subject = *field_reference_second;
+    const std::array second_hypotheses{layout_second};
+    const auto projected_second = semantic_second->apply_user_hypotheses(**installed_second, second_hypotheses);
+    ASSERT_TRUE(projected_second) << projected_second.error().message;
+    const auto machine_only_second = semantic_second->apply_user_hypotheses(
+        **projected_second, std::span<const SemanticUserHypothesis>{});
+    ASSERT_TRUE(machine_only_second) << machine_only_second.error().message;
+    EXPECT_EQ((*machine_only_second)->model_id, (*installed_second)->model_id);
+
+    const auto target_removed_second = global_second->remove_function(target_input.function.key);
+    ASSERT_TRUE(target_removed_second) << target_removed_second.error().message;
+    const auto source_snapshot = global_second->save_portable_snapshot();
+    ASSERT_TRUE(source_snapshot) << source_snapshot.error().message;
+    auto reloaded_global = recode::services::global_dfg::make_global_dfg_service();
+    ASSERT_TRUE(reloaded_global->load_portable_snapshot(*source_snapshot));
+    auto reloaded_semantic = recode::services::class_recovery::make_class_recovery_service();
+    const auto final_second = reloaded_semantic->build(*reloaded_global, "mutation-order-replay-v1");
+    ASSERT_TRUE(final_second) << final_second.error().message;
+
+    EXPECT_EQ((*final_first)->model_id, (*final_second)->model_id)
+        << "Different valid graph-install orders and a final portable reload must produce identical canonical facts.";
+    EXPECT_EQ((*final_first)->fields.size(), (*final_second)->fields.size());
+    EXPECT_EQ((*final_first)->indirect_call_targets.size(), (*final_second)->indirect_call_targets.size());
+    EXPECT_TRUE(std::ranges::all_of((*final_second)->indirect_call_targets, [](const auto& fact) {
+        return fact.candidate_function_indexes.empty() && fact.residual_unknown;
+    })) << "No removed target-body contribution may survive the final replay.";
+
+    const auto reloaded_caller = reloaded_global->get_local_graph(caller_input.function.key);
+    ASSERT_TRUE(reloaded_caller) << reloaded_caller.error().message;
+    verify_semantic_reports(
+        *reloaded_global, "MutationOrderAndCacheReplayProduceSameFinalContent",
+        "Two valid traces installed the same caller and target in different orders, temporarily applied and removed "
+        "the same client field-layout hypothesis, removed the target body, and rebuilt from a portable source "
+        "snapshot. Their final content-addressed semantic models agree.",
+        {{caller_input, *reloaded_caller,
+          "void dispatch_if_available(Object *object) { call_indirect(0x92e000, object); }"}},
+        **final_second,
+        {"The final model contains the unchanged caller and a pending CALLIND address with residual Unknown.",
+         "The final canonical model identity is equal across both installation orders and reload."},
+        {},
+        {"The removed target continues to contribute its +0x20 field or client layout hypothesis.",
+         "A target address with no body is reported as an exhaustive resolved call."});
+}
+
+/// Verifies independent body replacements converge to one canonical model regardless of update order.
+/// Two readers initially support +0x20; one replacement removes only one support and adds +0x38, while the other
+/// replacement moves its sole support to +0x38. This checks replay determinism without treating equal layouts as
+/// evidence that the functions' runtime objects are identical.
+TEST(ClassRecoveryMutationTest, IndependentBodyMutationOrdersRemainCanonical) {
+    constexpr std::uint64_t support_entry = 0x92f000U;
+    constexpr std::uint64_t unique_entry = 0x92f100U;
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    const std::array<std::uint64_t, 2U> support_initial_offsets{0x20U, 0x20U};
+    const std::array<std::uint64_t, 2U> support_final_offsets{0x20U, 0x38U};
+    const std::array<std::uint64_t, 1U> unique_initial_offsets{0x20U};
+    const std::array<std::uint64_t, 1U> unique_final_offsets{0x38U};
+    auto support_initial = mutation_replay_reader("support_reader", support_entry, support_initial_offsets);
+    auto support_final = mutation_replay_reader("support_reader", support_entry, support_final_offsets);
+    auto unique_initial = mutation_replay_reader("unique_reader", unique_entry, unique_initial_offsets);
+    auto unique_final = mutation_replay_reader("unique_reader", unique_entry, unique_final_offsets);
+    support_initial.calling_convention_profile = **profile_result;
+    support_final.calling_convention_profile = **profile_result;
+    unique_initial.calling_convention_profile = **profile_result;
+    unique_final.calling_convention_profile = **profile_result;
+
+    const auto count_function_reads = [](const ProgramSemanticModel& model,
+                                         const recode::core::FunctionKey& function,
+                                         std::int64_t byte_offset) {
+        return std::ranges::count_if(model.fields, [&](const SemanticFieldObservation& field) {
+            if (field.is_write || field.byte_offset != byte_offset || field.access_width_bytes != 4U ||
+                field.operation_occurrence >= model.occurrences.size())
+                return false;
+            const auto function_index = model.occurrences[field.operation_occurrence].function_index;
+            return function_index < model.functions.size() && model.functions[function_index].function == function;
+        });
+    };
+
+    auto first_global = recode::services::global_dfg::make_global_dfg_service();
+    auto first_semantic = recode::services::class_recovery::make_class_recovery_service();
+    ASSERT_TRUE(first_global->build_function(support_initial));
+    ASSERT_TRUE(first_global->build_function(unique_initial));
+    const auto first_baseline = first_semantic->build(*first_global, "independent-mutation-order-v1");
+    ASSERT_TRUE(first_baseline) << first_baseline.error().message;
+    ASSERT_EQ(count_function_reads(**first_baseline, support_initial.function.key, 0x20), 2U);
+    ASSERT_EQ(count_function_reads(**first_baseline, unique_initial.function.key, 0x20), 1U);
+
+    ASSERT_TRUE(first_global->build_function(support_final));
+    const auto first_after_support = first_semantic->build(*first_global, "independent-mutation-order-v1");
+    ASSERT_TRUE(first_after_support) << first_after_support.error().message;
+    EXPECT_EQ(count_function_reads(**first_after_support, support_final.function.key, 0x20), 1U);
+    EXPECT_EQ(count_function_reads(**first_after_support, unique_final.function.key, 0x20), 1U);
+    ASSERT_TRUE(first_global->build_function(unique_final));
+    const auto final_first = first_semantic->build(*first_global, "independent-mutation-order-v1");
+    ASSERT_TRUE(final_first) << final_first.error().message;
+
+    auto second_global = recode::services::global_dfg::make_global_dfg_service();
+    auto second_semantic = recode::services::class_recovery::make_class_recovery_service();
+    ASSERT_TRUE(second_global->build_function(unique_initial));
+    ASSERT_TRUE(second_global->build_function(support_initial));
+    const auto second_baseline = second_semantic->build(*second_global, "independent-mutation-order-v1");
+    ASSERT_TRUE(second_baseline) << second_baseline.error().message;
+    ASSERT_EQ((*first_baseline)->model_id, (*second_baseline)->model_id);
+    ASSERT_TRUE(second_global->build_function(unique_final));
+    const auto second_after_unique = second_semantic->build(*second_global, "independent-mutation-order-v1");
+    ASSERT_TRUE(second_after_unique) << second_after_unique.error().message;
+    EXPECT_EQ(count_function_reads(**second_after_unique, support_final.function.key, 0x20), 2U);
+    EXPECT_EQ(count_function_reads(**second_after_unique, unique_final.function.key, 0x38), 1U);
+    ASSERT_TRUE(second_global->build_function(support_final));
+    const auto final_second = second_semantic->build(*second_global, "independent-mutation-order-v1");
+    ASSERT_TRUE(final_second) << final_second.error().message;
+
+    EXPECT_EQ((*final_first)->model_id, (*final_second)->model_id)
+        << "The final canonical facts must not depend on which independent body was replaced first.";
+    EXPECT_EQ(count_function_reads(**final_first, support_final.function.key, 0x20), 1U);
+    EXPECT_EQ(count_function_reads(**final_first, support_final.function.key, 0x38), 1U);
+    EXPECT_EQ(count_function_reads(**final_first, unique_final.function.key, 0x20), 0U);
+    EXPECT_EQ(count_function_reads(**final_first, unique_final.function.key, 0x38), 1U);
+    EXPECT_EQ(count_function_reads(**final_second, support_final.function.key, 0x20), 1U);
+    EXPECT_EQ(count_function_reads(**final_second, support_final.function.key, 0x38), 1U);
+    EXPECT_EQ(count_function_reads(**final_second, unique_final.function.key, 0x20), 0U);
+    EXPECT_EQ(count_function_reads(**final_second, unique_final.function.key, 0x38), 1U);
+    EXPECT_EQ(count_function_reads(**first_baseline, support_initial.function.key, 0x20), 2U)
+        << "Publishing later generations must not mutate the old baseline snapshot.";
+
+    auto cold_global = recode::services::global_dfg::make_global_dfg_service();
+    auto cold_semantic = recode::services::class_recovery::make_class_recovery_service();
+    ASSERT_TRUE(cold_global->build_function(support_final));
+    ASSERT_TRUE(cold_global->build_function(unique_final));
+    const auto cold_final = cold_semantic->build(*cold_global, "independent-mutation-order-v1");
+    ASSERT_TRUE(cold_final) << cold_final.error().message;
+    EXPECT_EQ((*final_first)->model_id, (*cold_final)->model_id)
+        << "The replay identity must match a cold reconstruction of the final machine inputs.";
+
+    const auto support_graph = first_global->get_local_graph(support_final.function.key);
+    const auto unique_graph = first_global->get_local_graph(unique_final.function.key);
+    ASSERT_TRUE(support_graph) << support_graph.error().message;
+    ASSERT_TRUE(unique_graph) << unique_graph.error().message;
+    const std::vector<SemanticReportFunction> report_functions{
+        {support_final, *support_graph,
+         "struct SupportRecord { unsigned char prefix[0x20]; unsigned int retained; "
+         "unsigned char gap[0x14]; unsigned int replacement; };\n"
+         "void read_support_record(SupportRecord *p) { read32((unsigned long long)p + 0x20); "
+         "read32((unsigned long long)p + 0x38); }"},
+        {unique_final, *unique_graph,
+         "struct UniqueRecord { unsigned char prefix[0x38]; unsigned int replacement; };\n"
+         "void read_unique_record(UniqueRecord *p) { read32((unsigned long long)p + 0x38); }"}};
+    verify_semantic_reports(
+        *first_global, "IndependentBodyMutationOrdersRemainCanonical",
+        "Two independent reader bodies are replaced in opposite orders. One replacement retains one of two +0x20 "
+        "supports and adds +0x38; the other moves its sole access from +0x20 to +0x38. Both orders and a cold "
+        "reconstruction converge to the same immutable semantic facts.",
+        report_functions, **final_first,
+        {"The support reader retains one +0x20 observation and gains one +0x38 observation.",
+         "The unique reader retracts its old +0x20 observation and contributes one +0x38 observation.",
+         "Reversing body-replacement order produces the same canonical model id."},
+        {"The two functions have compatible machine field layouts."},
+        {"The removed +0x20 LOAD remains in the final model.",
+         "The mutation order changes the final canonical model identity."});
+}
+
+/// Verifies nested affine terms retain both dimensions, their unsigned bounds, and independent SOA pointer owners.
+/// Machine comparisons justify the grid's guarded extents, while equal SOA element strides do not merge pointers.
+TEST(ClassRecoveryStress, MultidimensionalGridAndSoaUseIndependentAffinePaths) {
+    constexpr std::uint64_t grid_entry = 0x933000U;
+    constexpr std::uint64_t soa_entry = 0x933100U;
+    auto grid_input = two_dimensional_grid_reader(grid_entry);
+    auto soa_input = struct_of_arrays_reader(soa_entry);
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    grid_input.calling_convention_profile = **profile_result;
+    soa_input.calling_convention_profile = **profile_result;
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto grid_graph = global_dfg->build_function(grid_input);
+    ASSERT_TRUE(grid_graph) << grid_graph.error().message;
+    const auto soa_graph = global_dfg->build_function(soa_input);
+    ASSERT_TRUE(soa_graph) << soa_graph.error().message;
+    const auto model_result = semantic_service->build(*global_dfg, "s1-11-grid-and-soa-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+
+    const auto function_fields = [&](const recode::core::FunctionKey& function) {
+        std::vector<const SemanticFieldObservation*> result;
+        for (const auto& field : model.fields) {
+            if (field.operation_occurrence >= model.occurrences.size())
+                continue;
+            const auto function_index = model.occurrences[field.operation_occurrence].function_index;
+            if (function_index < model.functions.size() && model.functions[function_index].function == function)
+                result.push_back(&field);
+        }
+        return result;
+    };
+
+    const auto grid_fields = function_fields(grid_input.function.key);
+    const auto grid_element = std::ranges::find_if(grid_fields, [](const SemanticFieldObservation* field) {
+        return !field->is_write && field->byte_offset == 4 && field->access_width_bytes == 4U;
+    });
+    ASSERT_NE(grid_element, grid_fields.end())
+        << "The grid's scalar field displacement must remain separate from both dynamic indices.";
+    EXPECT_FALSE((*grid_element)->array_stride_bytes)
+        << "A two-dimensional address has no single stride that can represent both dimensions.";
+    ASSERT_EQ((*grid_element)->address_terms.size(), 2U);
+    std::vector<std::int64_t> grid_strides;
+    for (const auto& term : (*grid_element)->address_terms)
+        grid_strides.push_back(term.stride_bytes);
+    std::ranges::sort(grid_strides);
+    EXPECT_EQ(grid_strides, (std::vector<std::int64_t>{16, 128}));
+    EXPECT_NE((*grid_element)->address_terms[0].index_occurrence,
+              (*grid_element)->address_terms[1].index_occurrence)
+        << "The row and column must remain independent machine values.";
+    ASSERT_LT((*grid_element)->context_id, model.contexts.size());
+    const auto& grid_context = model.contexts[(*grid_element)->context_id];
+    ASSERT_EQ(grid_context.guard_alternatives.size(), 1U)
+        << "This access has one route, whose predicates form a conjunction.";
+    EXPECT_TRUE(grid_context.guard_alternatives.front().complete);
+    ASSERT_EQ(grid_context.guard_alternatives.front().predicates.size(), 2U)
+        << "The route must preserve both unsigned extent checks together.";
+    ASSERT_EQ(grid_context.typed_predicates.size(), 2U)
+        << "The flat compatibility index must expose both atoms in addition to the authoritative route formula.";
+    EXPECT_TRUE(std::ranges::all_of(grid_context.typed_predicates, [](const auto& predicate) {
+        return predicate.predicate == GlobalDfgPredicateOperator::unsigned_less &&
+               predicate.left_width_bits == 32U && predicate.right_width_bits == 32U;
+    })) << "The extent predicates retain unsigned 32-bit comparison semantics.";
+    std::set<std::uint64_t> proven_extents;
+    for (const auto& predicate : grid_context.guard_alternatives.front().predicates) {
+        ASSERT_TRUE(predicate.right_occurrence);
+        const auto& right_occurrence = model.occurrences[*predicate.right_occurrence];
+        const auto constant = std::ranges::find((*grid_graph)->values, right_occurrence.local_id,
+                                                &GlobalDfgValue::id);
+        ASSERT_NE(constant, (*grid_graph)->values.end());
+        ASSERT_TRUE(constant->constant_value);
+        proven_extents.insert(*constant->constant_value);
+    }
+    EXPECT_EQ(proven_extents, (std::set<std::uint64_t>{4U, 8U}))
+        << "The independent path atoms must retain their actual row and column limits.";
+
+    const auto soa_fields = function_fields(soa_input.function.key);
+    std::set<std::int64_t> pointer_slots;
+    std::set<std::uint32_t> array_owner_groups;
+    std::size_t indexed_lane_reads{};
+    for (const auto* field : soa_fields) {
+        if (field->is_write)
+            continue;
+        if (field->access_width_bytes == 8U &&
+            (field->byte_offset == 8 || field->byte_offset == 16 || field->byte_offset == 24))
+            pointer_slots.insert(field->byte_offset);
+        if (field->access_width_bytes == 4U && field->byte_offset == 0 &&
+            field->array_stride_bytes == 4 && field->address_terms.size() == 1U) {
+            ++indexed_lane_reads;
+            array_owner_groups.insert(field->owner_group);
+        }
+    }
+    EXPECT_EQ(pointer_slots, (std::set<std::int64_t>{8, 16, 24}))
+        << "The xs, ys, and zs pointers are three concrete fields in the SOA object.";
+    EXPECT_EQ(indexed_lane_reads, 3U)
+        << "Each independently loaded pointer contributes one four-byte indexed lane read.";
+    EXPECT_EQ(array_owner_groups.size(), 3U)
+        << "Equal element shapes and strides do not prove that the three backing arrays share an owner.";
+
+    const std::vector<SemanticReportFunction> report_functions{
+        {grid_input, *grid_graph,
+         "struct Particle { float x; float y; float z; unsigned int flags; };\n"
+         "struct Grid { Particle cells[4][8]; };\n"
+         "void read_grid_y(Grid *g, unsigned int row, unsigned int column) { "
+         "if (row < 4 && column < 8) (void)g->cells[row][column].y; }"},
+        {soa_input, *soa_graph,
+         "struct ParticleSoA { unsigned int count; float *xs; float *ys; float *zs; };\n"
+         "void read_soa_lanes(ParticleSoA *p, unsigned int i) { "
+         "(void)p->xs[i]; (void)p->ys[i]; (void)p->zs[i]; }"}};
+    verify_semantic_reports(
+        *global_dfg, "MultidimensionalGridAndSoaUseIndependentAffinePaths",
+        "A two-dimensional array access carries independent row and column strides before a scalar field offset; "
+        "two unsigned comparisons guard the access. Three SOA pointer fields each lead to a separately rooted "
+        "indexed read, and equal element strides are not treated as common object identity.",
+        report_functions, model,
+        {"The grid field is at byte displacement +4 with independent strides 128 and 16.",
+         "The SOA object exposes pointer slots at +8, +16, and +24.",
+         "Three four-byte indexed reads use stride 4 while retaining distinct candidate owner groups."},
+        {"The row and column predicates bound the observed grid access on this machine path."},
+        {"The row or column comparisons are dropped from the guarded field context.",
+         "The three SOA array pointers are asserted to name one allocation because their strides match."});
+}
+
+/// Verifies PHI alternatives keep distinct object sources and CFG-edge provenance in the automatic model.
+/// The branch join deliberately gives the two pointer parameters the same later field use; layout similarity is
+/// useful evidence, but the join must not claim that the two runtime allocations are the same object or type.
+TEST(ClassRecoveryStress, PhiEdgeAlternativesDoNotMergeObjects) {
+    constexpr std::uint64_t entry = 0x930000U;
+    auto input = phi_owner_fixture(entry);
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    input.calling_convention_profile = **profile_result;
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph = global_dfg->build_function(input);
+    ASSERT_TRUE(graph) << graph.error().message;
+    const auto phi = std::ranges::find_if((*graph)->values, [](const GlobalDfgValue& value) {
+        return value.kind == GlobalDfgValueKind::phi;
+    });
+    ASSERT_NE(phi, (*graph)->values.end()) << "The machine precondition requires a real SSA join value.";
+    ASSERT_EQ(phi->inputs.size(), 2U);
+    ASSERT_EQ(phi->phi_incoming_edges.size(), 2U)
+        << "Each branch occurrence must retain the exact CFG edge that supplies its PHI input.";
+    EXPECT_NE(phi->phi_incoming_edges[0], phi->phi_incoming_edges[1]);
+    const auto first_input = find_value(**graph, GlobalDfgValueKind::local_entry,
+                                        storage("register", 0x08U, 8U));
+    const auto second_input = find_value(**graph, GlobalDfgValueKind::local_entry,
+                                         storage("register", 0x10U, 8U));
+    ASSERT_NE(first_input, nullptr);
+    ASSERT_NE(second_input, nullptr);
+
+    const auto model_result = semantic_service->build(*global_dfg, "stress-phi-owner-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    const auto manifest = std::ranges::find_if(model.functions, [&](const auto& function) {
+        return function.function == input.function.key;
+    });
+    ASSERT_NE(manifest, model.functions.end());
+    const auto function_index = static_cast<std::uint32_t>(manifest - model.functions.begin());
+    const auto occurrence_for = [&](GlobalDfgId local_id) {
+        return std::ranges::find_if(model.occurrences, [&](const SemanticOccurrence& occurrence) {
+            return occurrence.function_index == function_index && occurrence.kind == SemanticNodeKind::value &&
+                   occurrence.local_id == local_id;
+        });
+    };
+    const auto phi_occurrence = occurrence_for(phi->id);
+    const auto first_occurrence = occurrence_for(first_input->id);
+    const auto second_occurrence = occurrence_for(second_input->id);
+    ASSERT_NE(phi_occurrence, model.occurrences.end());
+    ASSERT_NE(first_occurrence, model.occurrences.end());
+    ASSERT_NE(second_occurrence, model.occurrences.end());
+    const auto phi_index = static_cast<std::uint32_t>(phi_occurrence - model.occurrences.begin());
+    const auto first_index = static_cast<std::uint32_t>(first_occurrence - model.occurrences.begin());
+    const auto second_index = static_cast<std::uint32_t>(second_occurrence - model.occurrences.begin());
+
+    std::set<std::uint32_t> incoming_contexts;
+    std::set<GlobalDfgId> incoming_source_ids;
+    for (const auto& relation : model.relations) {
+        if (relation.kind != SemanticRelationKind::phi_alternative ||
+            relation.destination_occurrence != phi_index)
+            continue;
+        ASSERT_LT(relation.source_occurrence, model.occurrences.size());
+        incoming_source_ids.insert(model.occurrences[relation.source_occurrence].local_id);
+        incoming_contexts.insert(relation.context_id);
+    }
+    EXPECT_EQ(incoming_source_ids, (std::set<GlobalDfgId>{phi->inputs[0], phi->inputs[1]}));
+    EXPECT_EQ(incoming_contexts.size(), 2U)
+        << "A PHI must keep edge alternatives as separate contexts rather than flattening both inputs.";
+    std::set<GlobalDfgId> copy_origins;
+    for (const auto phi_input_id : phi->inputs) {
+        const auto input_value = std::ranges::find_if((*graph)->values, [&](const GlobalDfgValue& value) {
+            return value.id == phi_input_id;
+        });
+        ASSERT_NE(input_value, (*graph)->values.end());
+        ASSERT_TRUE(input_value->defining_operation.has_value());
+        const auto definition = std::ranges::find_if((*graph)->operations, [&](const GlobalDfgOperation& op) {
+            return op.id == *input_value->defining_operation;
+        });
+        ASSERT_NE(definition, (*graph)->operations.end());
+        ASSERT_EQ(definition->low_pcode.opcode, PcodeOpcode::copy);
+        ASSERT_EQ(definition->inputs.size(), 1U);
+        copy_origins.insert(definition->inputs.front());
+    }
+    EXPECT_EQ(copy_origins, (std::set<GlobalDfgId>{first_input->id, second_input->id}))
+        << "The immediate PHI inputs are branch-local COPY outputs, whose sources must remain the two ABI entries.";
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::same_object &&
+               ((relation.source_occurrence == first_index && relation.destination_occurrence == second_index) ||
+                (relation.source_occurrence == second_index && relation.destination_occurrence == first_index));
+    })) << "Sharing a PHI and one field use does not prove the two actual pointers name one allocation.";
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::same_type &&
+               ((relation.source_occurrence == first_index && relation.destination_occurrence == second_index) ||
+                (relation.source_occurrence == second_index && relation.destination_occurrence == first_index));
+    })) << "One common observed range is not a proof of source-language type equality.";
+    const auto joined_field = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& field) {
+        return field.byte_offset == 0x08 && field.access_width_bytes == 4U &&
+               field.operation_occurrence < model.occurrences.size() &&
+               model.occurrences[field.operation_occurrence].function_index == function_index;
+    });
+    ASSERT_NE(joined_field, model.fields.end())
+        << "The join's common field use must remain observable at its physical offset.";
+    EXPECT_EQ(joined_field->strength, SemanticEvidenceStrength::must)
+        << "Both complementary, completely modeled branch alternatives reach the common field load.";
+
+    const std::vector<SemanticReportFunction> report_functions{{
+        input, *graph,
+        "struct FxAlpha { unsigned long long common; unsigned int alpha_only; };\n"
+        "struct FxBeta { unsigned long long common; unsigned int beta_only; };\n"
+        "void inspect_one(FxAlpha *a, FxBeta *b, unsigned int choose) {\n"
+        "    void *p = choose == 1 ? (void *)a : (void *)b;\n"
+        "    observe32(read32((unsigned long long)p + 0x08));\n"
+        "}"}};
+    // The guard contains a disjunction; encoding its pipes keeps the newly expanded evidence table parseable.
+    const std::array<std::string, 0> no_expectations{};
+    const auto rendered = recode::services::class_recovery::tests::render_semantic_model_report(
+        "PhiEdgeAlternativesDoNotMergeObjects", "Guard table escaping regression.", report_functions, model,
+        no_expectations, no_expectations, no_expectations);
+    EXPECT_NE(rendered.find("&#124;&#124;"), std::string::npos)
+        << "Logical OR inside a guard must not be mistaken for a Markdown table-column separator.";
+    verify_semantic_reports(*global_dfg, "PhiEdgeAlternativesDoNotMergeObjects",
+                            "A branch-selected pointer from two distinct register arguments reaches one common field "
+                            "access. Exact incoming-edge provenance is required, while object and type equality "
+                            "remain unproven.",
+                            report_functions,
+                            model,
+                            {"Global DFG materializes two incoming edges for the joined pointer.",
+                             "The common field access retains its exact +0x08 byte offset and width.",
+                             "Both PHI inputs remain separately queryable sources."},
+                            {"The two owners may share a compatible prefix layout."},
+                            {"The two source pointers are not proven to denote one allocation.",
+                             "A shared field offset does not prove the source types are equal."});
+}
+
+/// Verifies a pointer PHI with a loop back edge is processed finitely and still exposes its in-loop field access.
+/// The record stride is machine evidence; the source sketch is only used to make the report's intended layout clear.
+TEST(ClassRecoveryStress, LoopCarriedPointerPhiKeepsFieldEvidenceAndTerminates) {
+    constexpr std::uint64_t entry = 0x931000U;
+    auto input = loop_carried_object_fixture(entry);
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    input.calling_convention_profile = **profile_result;
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph = global_dfg->build_function(input);
+    ASSERT_TRUE(graph) << graph.error().message;
+    EXPECT_TRUE((*graph)->dominance_complete);
+    EXPECT_FALSE((*graph)->post_dominance_complete)
+        << "The loop may diverge, so terminating-path post-dominators must remain explicitly incomplete.";
+
+    const auto pointer_phi = std::ranges::find_if((*graph)->values, [](const GlobalDfgValue& value) {
+        return value.kind == GlobalDfgValueKind::phi &&
+               value.storage == std::optional<StorageLocation>{storage("register", 0x08U, 8U)};
+    });
+    ASSERT_NE(pointer_phi, (*graph)->values.end()) << "The back-edge must create a pointer-state PHI.";
+    ASSERT_EQ(pointer_phi->inputs.size(), 2U);
+    ASSERT_EQ(pointer_phi->phi_incoming_edges.size(), 2U);
+    EXPECT_NE(pointer_phi->phi_incoming_edges[0], pointer_phi->phi_incoming_edges[1]);
+    const auto back_edge_count = std::ranges::count_if((*graph)->cfg_edges, [&](const GlobalDfgCfgEdge& edge) {
+        return edge.id == pointer_phi->phi_incoming_edges[0] || edge.id == pointer_phi->phi_incoming_edges[1]
+                   ? edge.is_back_edge
+                   : false;
+    });
+    EXPECT_EQ(back_edge_count, 1);
+
+    const auto model_result = semantic_service->build(*global_dfg, "stress-loop-carried-pointer-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    EXPECT_LT(model.statistics.pointer_propagation_depth, 32U)
+        << "The cyclic value relation must be summarized with bounded work, not recursively unfolded.";
+    const auto loop_field = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& field) {
+        return field.byte_offset == 0x08U && field.access_width_bytes == 4U &&
+               field.operation_occurrence < model.occurrences.size() &&
+               model.occurrences[field.operation_occurrence].function_index == 0U;
+    });
+    ASSERT_NE(loop_field, model.fields.end())
+        << "The field read before the stride update must remain attached to the loop-carried object view.";
+    EXPECT_EQ(loop_field->strength, SemanticEvidenceStrength::unknown)
+        << "A widened loop path cannot promote an exact field offset into MUST execution evidence.";
+    EXPECT_FALSE(model.complete)
+        << "The unknown loop path must be visible as an incomplete model frontier.";
+    EXPECT_TRUE(std::ranges::any_of(model.frontiers, [](const SemanticFrontier& frontier) {
+        return frontier.reason == "field_guard_unresolved";
+    }));
+
+    const std::vector<SemanticReportFunction> report_functions{{
+        input, *graph,
+        "struct FxRecord { unsigned int value_0x08; unsigned char padding[4]; };\n"
+        "void scan(FxRecord *records, unsigned long long count) {\n"
+        "    while (count != 0) {\n"
+        "        observe32(records->value_0x08);\n"
+        "        records = (FxRecord *)((unsigned char *)records + 0x10);\n"
+        "        --count;\n"
+        "    }\n"
+        "}"}};
+    verify_semantic_reports(*global_dfg, "LoopCarriedPointerPhiKeepsFieldEvidenceAndTerminates",
+                            "A loop carries a record pointer through an exact back-edge PHI, reads a field at +0x08, "
+                            "and advances the pointer by a machine-observed 0x10-byte stride.",
+                            report_functions,
+                            model,
+                            {"The Global DFG has a two-input pointer PHI with distinct entry and loop-back CFG edges.",
+                             "The loop may diverge, so post-dominance is marked incomplete.",
+                             "The +0x08 four-byte memory read remains visible in the bounded semantic model."},
+                            {"The repeated address pattern is compatible with a record array of stride 0x10."},
+                            {"The layout does not prove a source-language class or allocation strategy."});
+}
+
+/// Verifies duplicate CFG edges are retained as separate PHI slots even when they carry the same SSA object value.
+/// This prevents a block-predecessor set from silently replacing the graph's ordered edge-occurrence contract.
+TEST(ClassRecoveryStress, ParallelPhiEdgesRemainDistinctWithoutInventingObjectAlternatives) {
+    constexpr std::uint64_t entry = 0x932000U;
+    auto input = parallel_edge_owner_fixture(entry);
+    const auto selected = storage("unique", entry + 0x100U, 8U);
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    input.calling_convention_profile = **profile_result;
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph = global_dfg->build_function(input);
+    ASSERT_TRUE(graph) << graph.error().message;
+    const auto phi = std::ranges::find_if((*graph)->values, [&](const GlobalDfgValue& value) {
+        return value.kind == GlobalDfgValueKind::phi && value.storage == selected;
+    });
+    ASSERT_NE(phi, (*graph)->values.end())
+        << "The join must materialize a PHI for the two incoming edge occurrences.";
+    ASSERT_EQ(phi->inputs.size(), 2U);
+    ASSERT_EQ(phi->phi_incoming_edges.size(), 2U);
+    EXPECT_EQ(phi->inputs[0], phi->inputs[1])
+        << "Both branch outcomes carry the same reaching definition because no write separates the parallel edges.";
+    EXPECT_NE(phi->phi_incoming_edges[0], phi->phi_incoming_edges[1]);
+    const auto first_edge = std::ranges::find((*graph)->cfg_edges, phi->phi_incoming_edges[0],
+                                              &GlobalDfgCfgEdge::id);
+    const auto second_edge = std::ranges::find((*graph)->cfg_edges, phi->phi_incoming_edges[1],
+                                               &GlobalDfgCfgEdge::id);
+    ASSERT_NE(first_edge, (*graph)->cfg_edges.end());
+    ASSERT_NE(second_edge, (*graph)->cfg_edges.end());
+    EXPECT_EQ(first_edge->source, second_edge->source);
+    EXPECT_EQ(first_edge->destination, second_edge->destination);
+    EXPECT_NE(first_edge->outgoing_ordinal, second_edge->outgoing_ordinal);
+    EXPECT_NE(first_edge->predicate, second_edge->predicate);
+
+    const auto model_result = semantic_service->build(*global_dfg, "stress-parallel-phi-edges-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    const auto manifest = std::ranges::find_if(model.functions, [&](const auto& function) {
+        return function.function == input.function.key;
+    });
+    ASSERT_NE(manifest, model.functions.end());
+    const auto function_index = static_cast<std::uint32_t>(manifest - model.functions.begin());
+    const auto phi_occurrence = std::ranges::find_if(model.occurrences, [&](const SemanticOccurrence& occurrence) {
+        return occurrence.function_index == function_index && occurrence.kind == SemanticNodeKind::value &&
+               occurrence.local_id == phi->id;
+    });
+    ASSERT_NE(phi_occurrence, model.occurrences.end());
+    const auto phi_index = static_cast<std::uint32_t>(phi_occurrence - model.occurrences.begin());
+    std::set<std::uint32_t> source_occurrences;
+    std::set<std::uint32_t> phi_contexts;
+    for (const auto& relation : model.relations) {
+        if (relation.kind != SemanticRelationKind::phi_alternative ||
+            relation.destination_occurrence != phi_index)
+            continue;
+        source_occurrences.insert(relation.source_occurrence);
+        phi_contexts.insert(relation.context_id);
+    }
+    EXPECT_EQ(source_occurrences.size(), 1U)
+        << "Duplicate routes to one value must not be misreported as two runtime object candidates.";
+    EXPECT_EQ(phi_contexts.size(), 2U)
+        << "Distinct predecessor edge occurrences remain separately inspectable at the semantic layer.";
+    const auto parallel_field = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& field_observation) {
+        return field_observation.byte_offset == 0x08 && field_observation.access_width_bytes == 4U;
+    });
+    ASSERT_NE(parallel_field, model.fields.end());
+    EXPECT_EQ(parallel_field->strength, SemanticEvidenceStrength::must)
+        << "Both parallel edge outcomes reach the field load, so its closed-context evidence is exhaustive.";
+
+    const std::vector<SemanticReportFunction> report_functions{{
+        input, *graph,
+        "struct FxOwner { unsigned int value_0x08; };\n"
+        "unsigned int read_after_parallel_edges(FxOwner *p, unsigned long long selector) {\n"
+        "    if (selector == 0) { } else { }\n"
+        "    return p->value_0x08;\n"
+        "}"}};
+    verify_semantic_reports(*global_dfg, "ParallelPhiEdgesRemainDistinctWithoutInventingObjectAlternatives",
+                            "A conditional branch has taken and fallthrough edges to the same join. The SSA value "
+                            "is identical on both edges, but the edge occurrences and their guards remain distinct.",
+                            report_functions,
+                            model,
+                            {"Two distinct CFG edge IDs have the same source and destination blocks.",
+                             "The PHI has two ordered edge slots containing the same reaching SSA value.",
+                             "The common +0x08 field observation is retained."},
+                            {"The field access is compatible with a record member at +0x08."},
+                            {"Parallel control-flow edges do not establish two object allocations or two types."});
+}
+
+/// Verifies a pointer stored in a global slot by one function reaches a pointee field read in another function.
+/// The absolute global slot and the pointed-to allocation are separate storage identities and must not be merged.
+TEST(ClassRecoveryStress, GlobalPointerSlotTransfersObjectProvenanceAcrossFunctions) {
+    constexpr std::uint64_t global_slot_address = 0xA00000U;
+    constexpr std::uint64_t writer_entry = 0x940000U;
+    constexpr std::uint64_t reader_entry = 0x941000U;
+    const auto global_slot = storage("const", global_slot_address, 8U);
+    auto writer = function_input("global_pointer_writer", "ram", writer_entry, {
+        instruction("global_pointer_writer", Address{AddressSpaceId{"ram"}, writer_entry}, {
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), global_slot, storage("register", 0x08U, 8U)},
+                      memory_space("ram")),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+    const auto loaded_pointer = storage("unique", reader_entry + 0x100U, 8U);
+    const auto field_address = storage("unique", reader_entry + 0x108U, 8U);
+    const auto loaded_field = storage("unique", reader_entry + 0x110U, 4U);
+    auto reader = function_input("global_pointer_reader", "ram", reader_entry, {
+        instruction("global_pointer_reader", Address{AddressSpaceId{"ram"}, reader_entry}, {
+            operation(PcodeOpcode::load, loaded_pointer,
+                      {storage("const", 1U, 8U), global_slot}, memory_space("ram")),
+            operation(PcodeOpcode::int_add, field_address,
+                      {loaded_pointer, storage("const", 0x08U, 8U)}),
+            operation(PcodeOpcode::load, loaded_field,
+                      {storage("const", 1U, 8U), field_address}, memory_space("ram")),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    writer.calling_convention_profile = **profile_result;
+    reader.calling_convention_profile = **profile_result;
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto writer_graph = global_dfg->build_function(writer);
+    ASSERT_TRUE(writer_graph) << writer_graph.error().message;
+    const auto reader_graph = global_dfg->build_function(reader);
+    ASSERT_TRUE(reader_graph) << reader_graph.error().message;
+    const auto* writer_input = find_value(**writer_graph, GlobalDfgValueKind::local_entry,
+                                          storage("register", 0x08U, 8U));
+    ASSERT_NE(writer_input, nullptr);
+    const auto global_load = std::ranges::find_if((*reader_graph)->memory_accesses,
+                                                  [](const GlobalDfgMemoryAccess& access) {
+        return !access.is_write && access.normalized_base ==
+                                       std::optional<StorageLocation>{storage("const", global_slot_address, 8U)};
+    });
+    ASSERT_NE(global_load, (*reader_graph)->memory_accesses.end());
+    ASSERT_TRUE(global_load->content_value);
+
+    const auto raw_slice = global_dfg->forward_slice(GlobalDfgSliceOrigin{
+        writer.function.key, writer_input->id, false, (*writer_graph)->graph_version});
+    const auto reader_global_load_operation = global_load->operation;
+    EXPECT_TRUE(std::ranges::any_of(raw_slice.edges, [&](const GlobalDfgSliceEdge& edge) {
+        return edge.kind == GlobalDfgEdgeKind::global_memory_content &&
+               edge.dependent.function == reader.function.key &&
+               edge.dependent.id == reader_global_load_operation;
+    })) << "The authoritative slice must cross the shared global-memory vertex to the reader LOAD.";
+
+    const auto model_result = semantic_service->build(*global_dfg, "stress-global-pointer-slot-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    const auto source_manifest = std::ranges::find_if(model.functions, [&](const auto& function) {
+        return function.function == writer.function.key;
+    });
+    const auto destination_manifest = std::ranges::find_if(model.functions, [&](const auto& function) {
+        return function.function == reader.function.key;
+    });
+    ASSERT_NE(source_manifest, model.functions.end());
+    ASSERT_NE(destination_manifest, model.functions.end());
+    const auto source_index = static_cast<std::uint32_t>(source_manifest - model.functions.begin());
+    const auto destination_index = static_cast<std::uint32_t>(destination_manifest - model.functions.begin());
+    const auto source_occurrence = std::ranges::find_if(model.occurrences, [&](const SemanticOccurrence& occurrence) {
+        return occurrence.function_index == source_index && occurrence.kind == SemanticNodeKind::value &&
+               occurrence.local_id == writer_input->id;
+    });
+    const auto destination_occurrence = std::ranges::find_if(
+        model.occurrences, [&](const SemanticOccurrence& occurrence) {
+            return occurrence.function_index == destination_index && occurrence.kind == SemanticNodeKind::value &&
+                   occurrence.local_id == *global_load->content_value;
+        });
+    ASSERT_NE(source_occurrence, model.occurrences.end());
+    ASSERT_NE(destination_occurrence, model.occurrences.end());
+    const auto source_index_value = static_cast<std::uint32_t>(source_occurrence - model.occurrences.begin());
+    const auto destination_index_value = static_cast<std::uint32_t>(destination_occurrence - model.occurrences.begin());
+    EXPECT_TRUE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.source_occurrence == source_index_value &&
+               relation.destination_occurrence == destination_index_value &&
+               (relation.kind == SemanticRelationKind::exact_bits ||
+                relation.kind == SemanticRelationKind::computed_dependency);
+    })) << "The semantic index must persist the Global DFG's cross-function global-memory transfer.";
+    EXPECT_TRUE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::same_object &&
+               relation.source_occurrence == source_index_value &&
+               relation.destination_occurrence == destination_index_value;
+    })) << "Pointer interpretation at the field access must propagate back through the global-slot relation.";
+    EXPECT_TRUE(std::ranges::any_of(model.fields, [&](const SemanticFieldObservation& field_observation) {
+        return field_observation.byte_offset == 0x08 && field_observation.access_width_bytes == 4U &&
+               field_observation.operation_occurrence < model.occurrences.size() &&
+               model.occurrences[field_observation.operation_occurrence].function_index == destination_index;
+    })) << "The reader's +0x08 field remains attached to the pointer value recovered from the global slot.";
+    EXPECT_TRUE(std::ranges::any_of(model.frontiers, [](const SemanticFrontier& frontier) {
+        return frontier.reason == "no_caller_for_implicit_entry";
+    })) << "The writer is a root-level fixture function, so its stored pointer input has no modeled caller.";
+
+    const std::vector<SemanticReportFunction> report_functions{{
+        writer, *writer_graph,
+        "struct FxTarget { unsigned int value_0x08; };\n"
+        "FxTarget *shared_target;\n"
+        "void publish(FxTarget *p) { shared_target = p; }"}, {
+        reader, *reader_graph,
+        "struct FxTarget { unsigned int value_0x08; };\n"
+        "extern FxTarget *shared_target;\n"
+        "unsigned int consume(void) { return shared_target->value_0x08; }"}};
+    const std::vector<GlobalDfgSliceOrigin> traversal_origins{{
+        writer.function.key, writer_input->id, false, (*writer_graph)->graph_version}};
+    verify_semantic_reports(*global_dfg, "GlobalPointerSlotTransfersObjectProvenanceAcrossFunctions",
+                            "One function stores an object pointer into an absolute global slot; another loads that "
+                            "pointer and reads a field from its pointee.",
+                            report_functions,
+                            model,
+                            {"Global DFG value flow connects the writer's pointer input to the reader's global LOAD.",
+                             "The reader field is observed at +0x08 with a four-byte access width.",
+                             "Pointer identity propagates through the shared global slot with its may certainty."},
+                            {"The global slot stores a pointer compatible with FxTarget."},
+                            {"The global address is a storage slot and is not the identity of the pointed-to object."},
+                            {}, traversal_origins,
+                            {"A forward slice from the writer's RCX entry crosses the shared global-memory vertex "
+                             "and reaches the reader's absolute LOAD. The route remains may because global memory "
+                             "execution order and competing aliases are not closed."});
+}
+
+/// Verifies two independent global-slot writers stay alternative object sources when a third function reads the slot.
+/// A shared read can may-alias either source, but the unknown write order must not collapse the source allocations.
+TEST(ClassRecoveryStress, GlobalSlotWriterAlternativesRemainMayAndSeparate) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t global_slot_address = 0xA10000U;
+    constexpr std::uint64_t first_writer_entry = 0x950000U;
+    constexpr std::uint64_t second_writer_entry = 0x951000U;
+    constexpr std::uint64_t reader_entry = 0x952000U;
+    const auto global_slot = storage("const", global_slot_address, 8U);
+
+    // Each writer uses a different ABI input and has no call-order relation to the other writer.
+    auto first_writer = function_input("global_slot_writer_A", "ram", first_writer_entry, {
+        instruction("global_slot_writer_A", Address{AddressSpaceId{"ram"}, first_writer_entry}, {
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), global_slot, storage("register", 0x08U, 8U)},
+                      memory_space("ram")),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+    auto second_writer = function_input("global_slot_writer_B", "ram", second_writer_entry, {
+        instruction("global_slot_writer_B", Address{AddressSpaceId{"ram"}, second_writer_entry}, {
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), global_slot, storage("register", 0x10U, 8U)},
+                      memory_space("ram")),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+    const auto loaded_pointer = storage("unique", reader_entry + 0x100U, 8U);
+    const auto field_address = storage("unique", reader_entry + 0x108U, 8U);
+    const auto loaded_field = storage("unique", reader_entry + 0x110U, 4U);
+    auto reader = function_input("global_slot_reader", "ram", reader_entry, {
+        instruction("global_slot_reader", Address{AddressSpaceId{"ram"}, reader_entry}, {
+            operation(PcodeOpcode::load, loaded_pointer,
+                      {storage("const", 1U, 8U), global_slot}, memory_space("ram")),
+            operation(PcodeOpcode::int_add, field_address,
+                      {loaded_pointer, storage("const", 0x08U, 8U)}),
+            operation(PcodeOpcode::load, loaded_field,
+                      {storage("const", 1U, 8U), field_address}, memory_space("ram")),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    first_writer.calling_convention_profile = **profile_result;
+    second_writer.calling_convention_profile = **profile_result;
+    reader.calling_convention_profile = **profile_result;
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto first_graph = global_dfg->build_function(first_writer);
+    ASSERT_TRUE(first_graph) << first_graph.error().message;
+    const auto second_graph = global_dfg->build_function(second_writer);
+    ASSERT_TRUE(second_graph) << second_graph.error().message;
+    const auto reader_graph = global_dfg->build_function(reader);
+    ASSERT_TRUE(reader_graph) << reader_graph.error().message;
+    const auto* first_input = find_value(**first_graph, GlobalDfgValueKind::local_entry,
+                                         storage("register", 0x08U, 8U));
+    const auto* second_input = find_value(**second_graph, GlobalDfgValueKind::local_entry,
+                                          storage("register", 0x10U, 8U));
+    ASSERT_NE(first_input, nullptr);
+    ASSERT_NE(second_input, nullptr);
+    const auto global_load = std::ranges::find_if((*reader_graph)->memory_accesses,
+                                                  [&](const GlobalDfgMemoryAccess& access) {
+        return !access.is_write && access.normalized_base ==
+                                       std::optional<StorageLocation>{storage("const", global_slot_address, 8U)};
+    });
+    ASSERT_NE(global_load, (*reader_graph)->memory_accesses.end());
+    ASSERT_TRUE(global_load->content_value);
+    const auto reader_load_operation = global_load->operation;
+
+    // Each writer's bounded slice must independently reach the same exact reader LOAD through global memory.
+    const auto first_slice = global_dfg->forward_slice(GlobalDfgSliceOrigin{
+        first_writer.function.key, first_input->id, false, (*first_graph)->graph_version});
+    const auto second_slice = global_dfg->forward_slice(GlobalDfgSliceOrigin{
+        second_writer.function.key, second_input->id, false, (*second_graph)->graph_version});
+    const auto reaches_reader_load = [&](const GlobalDfgSliceResult& slice) {
+        return std::ranges::any_of(slice.edges, [&](const GlobalDfgSliceEdge& edge) {
+            return edge.kind == GlobalDfgEdgeKind::global_memory_content &&
+                   edge.dependent.function == reader.function.key &&
+                   edge.dependent.id == reader_load_operation && edge.dependent.is_operation;
+        });
+    };
+    EXPECT_TRUE(reaches_reader_load(first_slice));
+    EXPECT_TRUE(reaches_reader_load(second_slice));
+
+    const auto model_result = semantic_service->build(*global_dfg, "stress-global-slot-alternatives-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.global_memory_transfers" && span.outcome == "partial" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+                   return attribute.key == "class_recovery.global_memory_relations" &&
+                          std::holds_alternative<std::int64_t>(attribute.value) &&
+                          std::get<std::int64_t>(attribute.value) >= 2;
+               });
+    })) << "The stage span must expose bounded global-transfer counts and its unknown execution-order frontier.";
+    const auto manifest_index = [&](const recode::core::FunctionKey& function) {
+        const auto manifest = std::ranges::find_if(model.functions, [&](const auto& row) {
+            return row.function == function;
+        });
+        return manifest == model.functions.end()
+                   ? std::numeric_limits<std::uint32_t>::max()
+                   : static_cast<std::uint32_t>(manifest - model.functions.begin());
+    };
+    const auto first_function_index = manifest_index(first_writer.function.key);
+    const auto second_function_index = manifest_index(second_writer.function.key);
+    const auto reader_function_index = manifest_index(reader.function.key);
+    ASSERT_NE(first_function_index, std::numeric_limits<std::uint32_t>::max());
+    ASSERT_NE(second_function_index, std::numeric_limits<std::uint32_t>::max());
+    ASSERT_NE(reader_function_index, std::numeric_limits<std::uint32_t>::max());
+    const auto occurrence_for = [&](std::uint32_t function_index, GlobalDfgId local_id) {
+        return std::ranges::find_if(model.occurrences, [&](const SemanticOccurrence& occurrence) {
+            return occurrence.function_index == function_index && occurrence.kind == SemanticNodeKind::value &&
+                   occurrence.local_id == local_id;
+        });
+    };
+    const auto first_occurrence = occurrence_for(first_function_index, first_input->id);
+    const auto second_occurrence = occurrence_for(second_function_index, second_input->id);
+    const auto destination_occurrence = occurrence_for(reader_function_index, *global_load->content_value);
+    ASSERT_NE(first_occurrence, model.occurrences.end());
+    ASSERT_NE(second_occurrence, model.occurrences.end());
+    ASSERT_NE(destination_occurrence, model.occurrences.end());
+    const auto first_index = static_cast<std::uint32_t>(first_occurrence - model.occurrences.begin());
+    const auto second_index = static_cast<std::uint32_t>(second_occurrence - model.occurrences.begin());
+    const auto destination_index = static_cast<std::uint32_t>(destination_occurrence - model.occurrences.begin());
+
+    // Distinct writes produce two may routes; neither route is promoted to a must identity or a type equality.
+    for (const auto source_index : {first_index, second_index}) {
+        const auto transfer = std::ranges::find_if(model.relations, [&](const SemanticRelationFact& relation) {
+            return relation.kind == SemanticRelationKind::exact_bits &&
+                   relation.transformation == SemanticTransformationKind::memory_load &&
+                   relation.source_occurrence == source_index &&
+                   relation.destination_occurrence == destination_index;
+        });
+        ASSERT_NE(transfer, model.relations.end())
+            << "Every independent writer must retain a route to the shared global LOAD.";
+        EXPECT_EQ(transfer->strength, SemanticEvidenceStrength::may);
+        EXPECT_NE(transfer->guard.find("global_memory_execution_context"), std::string::npos);
+        EXPECT_TRUE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+            return relation.kind == SemanticRelationKind::same_object && relation.strength ==
+                       SemanticEvidenceStrength::may && relation.source_occurrence == source_index &&
+                   relation.destination_occurrence == destination_index;
+        })) << "Pointer interpretation may project each memory route as an object alternative.";
+    }
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        return (relation.kind == SemanticRelationKind::same_object ||
+                relation.kind == SemanticRelationKind::same_type) &&
+               ((relation.source_occurrence == first_index && relation.destination_occurrence == second_index) ||
+                (relation.source_occurrence == second_index && relation.destination_occurrence == first_index));
+    })) << "A common read of a may-written slot does not prove its independent writers are one object or type.";
+    EXPECT_TRUE(std::ranges::any_of(model.fields, [&](const SemanticFieldObservation& observation) {
+        return !observation.is_write && observation.byte_offset == 0x08 &&
+               observation.access_width_bytes == 4U &&
+               model.occurrences[observation.operation_occurrence].function_index == reader_function_index;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(model.frontiers, [](const SemanticFrontier& frontier) {
+        return frontier.reason == "global_memory_order_unknown";
+    }));
+
+    const std::vector<SemanticReportFunction> report_functions{{
+        first_writer, *first_graph,
+        "struct FxTargetA { unsigned int value_0x08; };\n"
+        "void publish_A(FxTargetA *p) { shared_target = p; }"}, {
+        second_writer, *second_graph,
+        "struct FxTargetB { unsigned int value_0x08; };\n"
+        "void publish_B(FxTargetB *p) { shared_target = p; }"}, {
+        reader, *reader_graph,
+        "unsigned int consume(void) { return shared_target->value_0x08; }"}};
+    verify_semantic_reports(*global_dfg, "GlobalSlotWriterAlternativesRemainMayAndSeparate",
+                            "Two unrelated functions may store distinct object pointers into one global slot; a "
+                            "third function reads the slot and then reads a field from whichever object was stored.",
+                            report_functions,
+                            model,
+                            {"Both writer inputs reach the reader LOAD through separate may memory routes.",
+                             "The reader retains the +0x08 four-byte field observation."},
+                            {"The current global slot value may point to either writer's object."},
+                            {"The two writer inputs are one proven object or one proven type.",
+                             "Either writer is the uniquely last write at the reader."},
+                            {},
+                            {{first_writer.function.key, first_input->id, false, (*first_graph)->graph_version},
+                             {second_writer.function.key, second_input->id, false, (*second_graph)->graph_version}},
+                            {"Two independent forward slices reach the same reader LOAD through the shared global "
+                             "memory vertex. Their writer order is unknown, so each persisted route is may."});
+}
+
+/// Verifies absolute global/TLS storage shares only its address-space-qualified view while stack frames remain
+/// activation-local and dynamic realignment stays unresolved. It also checks the public origin query, durable schema
+/// migration, and rejection of malformed origin coordinates; the repeated shapes ensure address roots, rather than
+/// source labels, control each positive identity and negative merge assertion.
+TEST(ClassRecoveryStress, SeparatesStaticTlsAndStackStorageOrigins) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t global_base = 0xB00000U;
+    constexpr std::uint64_t tls_base = 0xB00000U;
+    constexpr std::uint64_t global_reader_entry = 0xA20000U;
+    constexpr std::uint64_t global_writer_entry = 0xA20100U;
+    constexpr std::uint64_t tls_reader_entry = 0xA20200U;
+    constexpr std::uint64_t tls_writer_entry = 0xA20300U;
+    constexpr std::uint64_t stack_writer_entry = 0xA20400U;
+    constexpr std::uint64_t stack_reader_entry = 0xA20500U;
+    constexpr std::uint64_t realigned_stack_entry = 0xA20600U;
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    const auto& profile = **profile_result;
+    const auto stack_effects = stack_frame_effect_profile(profile);
+
+    // Global and TLS slots have identical numeric addresses but different machine data spaces and lifetimes.
+    std::vector<GlobalDfgFunctionInput> inputs;
+    inputs.push_back(absolute_storage_field("absolute_global_slot_reader", global_reader_entry, "ram",
+                                            global_base, 0U, false, profile));
+    inputs.push_back(absolute_storage_field("absolute_global_slot_writer", global_writer_entry, "ram",
+                                            global_base, 0U, true, profile));
+    inputs.push_back(absolute_storage_field("tls_slot_reader", tls_reader_entry, "tls",
+                                            tls_base, 0U, false, profile));
+    inputs.push_back(absolute_storage_field("tls_slot_writer", tls_writer_entry, "tls",
+                                            tls_base, 0U, true, profile));
+    inputs.push_back(stack_frame_field("stack_frame_flags_writer", stack_writer_entry, true, 4U,
+                                       profile, stack_effects));
+    inputs.push_back(stack_frame_field("stack_frame_flags_reader", stack_reader_entry, false, 4U,
+                                       profile, stack_effects));
+    inputs.push_back(dynamically_realigned_stack_field("dynamically_realigned_stack_reader",
+                                                       realigned_stack_entry, profile, stack_effects));
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph_batch = global_dfg->build_functions(inputs);
+    ASSERT_TRUE(graph_batch) << graph_batch.error().message;
+    ASSERT_EQ(graph_batch->size(), inputs.size());
+    std::vector<SemanticReportFunction> report_functions;
+    report_functions.reserve(inputs.size());
+    for (std::size_t index = 0U; index < inputs.size(); ++index) {
+        ASSERT_TRUE((*graph_batch)[index]);
+        report_functions.push_back(SemanticReportFunction{inputs[index], (*graph_batch)[index], {}});
+        const auto& graph = *(*graph_batch)[index];
+        ASSERT_EQ(graph.memory_accesses.size(), 1U);
+        const auto& access = graph.memory_accesses.front();
+        const bool expected_write = index == 1U || index == 3U || index == 4U;
+        const auto expected_width = index == 0U || index == 2U ? 8U : 4U;
+        const std::string_view expected_space = index == 2U || index == 3U ? "tls" : "ram";
+        EXPECT_EQ(access.is_write, expected_write);
+        EXPECT_EQ(access.size_bytes, expected_width);
+        ASSERT_TRUE(access.memory_space);
+        EXPECT_EQ(access.memory_space->name(), expected_space);
+    }
+
+    const auto model_result = semantic_service->build(*global_dfg, "stress-static-tls-stack-origins-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    ASSERT_EQ(model.fields.size(), inputs.size());
+
+    /// Resolves the single observed memory field owned by one fixture function.
+    /// @param function_key Function identity naming the exact local graph to inspect.
+    /// @return Field row for that graph's sole LOAD/STORE, or no value when the service omitted it.
+    const auto field_for_function = [&](const recode::core::FunctionKey& function_key)
+        -> const SemanticFieldObservation* {
+        const auto function = std::ranges::find(model.functions, function_key,
+                                                 &SemanticFunctionManifest::function);
+        if (function == model.functions.end())
+            return nullptr;
+        const auto function_index = static_cast<std::uint32_t>(function - model.functions.begin());
+        const auto field = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& candidate) {
+            return candidate.operation_occurrence < model.occurrences.size() &&
+                   model.occurrences[candidate.operation_occurrence].function_index == function_index;
+        });
+        return field == model.fields.end() ? nullptr : &*field;
+    };
+    const auto* global_read = field_for_function(inputs[0].function.key);
+    const auto* global_write = field_for_function(inputs[1].function.key);
+    const auto* tls_read = field_for_function(inputs[2].function.key);
+    const auto* tls_write = field_for_function(inputs[3].function.key);
+    const auto* stack_write = field_for_function(inputs[4].function.key);
+    const auto* stack_read = field_for_function(inputs[5].function.key);
+    const auto* realigned_stack_read = field_for_function(inputs[6].function.key);
+    ASSERT_NE(global_read, nullptr);
+    ASSERT_NE(global_write, nullptr);
+    ASSERT_NE(tls_read, nullptr);
+    ASSERT_NE(tls_write, nullptr);
+    ASSERT_NE(stack_write, nullptr);
+    ASSERT_NE(stack_read, nullptr);
+    ASSERT_NE(realigned_stack_read, nullptr);
+    EXPECT_EQ(global_read->byte_offset, 0);
+    EXPECT_EQ(global_write->byte_offset, 0);
+    EXPECT_EQ(tls_read->byte_offset, 0);
+    EXPECT_EQ(tls_write->byte_offset, 0);
+    EXPECT_EQ(stack_write->byte_offset, -0x20);
+    EXPECT_EQ(stack_read->byte_offset, -0x20);
+    EXPECT_EQ(realigned_stack_read->byte_offset, 0x20)
+        << "The exact displacement is relative to the aligned temporary base, not entry RSP.";
+
+    const auto global_group = global_read->owner_group;
+    const auto tls_group = tls_read->owner_group;
+    const auto stack_writer_group = stack_write->owner_group;
+    const auto stack_reader_group = stack_read->owner_group;
+    const auto realigned_stack_group = realigned_stack_read->owner_group;
+    EXPECT_EQ(global_write->owner_group, global_group)
+        << "Fields at one absolute process address aggregate across independent functions.";
+    EXPECT_EQ(tls_write->owner_group, tls_group)
+        << "Fields at one explicit TLS slot aggregate into its per-thread storage view.";
+    EXPECT_NE(global_group, tls_group)
+        << "Equal numeric offsets in `ram` and `tls` are different storage origins.";
+    EXPECT_NE(realigned_stack_group, global_group);
+    EXPECT_NE(realigned_stack_group, tls_group);
+    EXPECT_NE(stack_writer_group, stack_reader_group)
+        << "Equal entry-SP-relative slots in different activations are not one runtime stack object.";
+    EXPECT_NE(realigned_stack_group, stack_writer_group);
+    EXPECT_NE(realigned_stack_group, stack_reader_group);
+    EXPECT_TRUE(model.object_groups[realigned_stack_group].incomplete)
+        << "Dynamic alignment must preserve the local field view and expose the unresolved frame origin.";
+    EXPECT_TRUE(std::ranges::any_of(model.frontiers, [&](const SemanticFrontier& frontier) {
+        return frontier.reason == "opaque_address_root" && frontier.object_group == realigned_stack_group;
+    })) << "The aligned temporary base must not be silently rebased to entry RSP.";
+    ASSERT_LT(global_group, model.object_groups.size());
+    ASSERT_LT(tls_group, model.object_groups.size());
+    ASSERT_LT(stack_writer_group, model.object_groups.size());
+    ASSERT_LT(stack_reader_group, model.object_groups.size());
+    ASSERT_LT(realigned_stack_group, model.object_groups.size());
+    ASSERT_TRUE(model.object_groups[global_group].origin);
+    ASSERT_TRUE(model.object_groups[tls_group].origin);
+    ASSERT_TRUE(model.object_groups[stack_writer_group].origin);
+    ASSERT_TRUE(model.object_groups[stack_reader_group].origin);
+    const std::optional<Address> expected_global_origin_address{
+        Address{AddressSpaceId{"ram"}, global_base}};
+    const std::optional<Address> expected_tls_origin_address{
+        Address{AddressSpaceId{"tls"}, tls_base}};
+    EXPECT_EQ(model.object_groups[global_group].origin->kind,
+              SemanticObjectOriginKind::absolute_storage);
+    EXPECT_EQ(model.object_groups[global_group].origin->address,
+              expected_global_origin_address);
+    EXPECT_FALSE(model.object_groups[global_group].origin->function_scope);
+    EXPECT_EQ(model.object_groups[tls_group].origin->kind,
+              SemanticObjectOriginKind::thread_local_storage);
+    EXPECT_EQ(model.object_groups[tls_group].origin->address,
+              expected_tls_origin_address);
+    EXPECT_FALSE(model.object_groups[tls_group].origin->function_scope);
+    EXPECT_EQ(model.object_groups[stack_writer_group].origin->kind,
+              SemanticObjectOriginKind::stack_frame);
+    EXPECT_EQ(model.object_groups[stack_reader_group].origin->kind,
+              SemanticObjectOriginKind::stack_frame);
+    EXPECT_FALSE(model.object_groups[stack_writer_group].origin->address);
+    EXPECT_FALSE(model.object_groups[stack_reader_group].origin->address);
+    const auto stack_writer_function = std::ranges::find(
+        model.functions, inputs[4].function.key, &SemanticFunctionManifest::function);
+    const auto stack_reader_function = std::ranges::find(
+        model.functions, inputs[5].function.key, &SemanticFunctionManifest::function);
+    ASSERT_NE(stack_writer_function, model.functions.end());
+    ASSERT_NE(stack_reader_function, model.functions.end());
+    EXPECT_EQ(model.object_groups[stack_writer_group].origin->function_scope,
+              std::optional<std::uint32_t>{static_cast<std::uint32_t>(stack_writer_function - model.functions.begin())});
+    EXPECT_EQ(model.object_groups[stack_reader_group].origin->function_scope,
+              std::optional<std::uint32_t>{static_cast<std::uint32_t>(stack_reader_function - model.functions.begin())});
+    EXPECT_FALSE(model.object_groups[realigned_stack_group].origin)
+        << "An opaque aligned base must not receive an invented stack-frame origin.";
+    const auto origin_snapshot = semantic_service->encode_snapshot(model);
+    ASSERT_TRUE(origin_snapshot);
+    const auto restored_origin_model = semantic_service->decode_snapshot(*origin_snapshot);
+    ASSERT_TRUE(restored_origin_model);
+    EXPECT_EQ((*restored_origin_model)->object_groups[global_group].origin,
+              model.object_groups[global_group].origin);
+    EXPECT_EQ((*restored_origin_model)->object_groups[tls_group].origin,
+              model.object_groups[tls_group].origin);
+    EXPECT_EQ((*restored_origin_model)->object_groups[stack_writer_group].origin,
+              model.object_groups[stack_writer_group].origin);
+    EXPECT_EQ((*restored_origin_model)->object_groups[stack_reader_group].origin,
+              model.object_groups[stack_reader_group].origin);
+    EXPECT_FALSE((*restored_origin_model)->object_groups[realigned_stack_group].origin);
+    const auto global_group_view = semantic_service->get_group(model, global_group);
+    ASSERT_TRUE(global_group_view) << global_group_view.error().message;
+    EXPECT_EQ(global_group_view->origin, model.object_groups[global_group].origin)
+        << "Public clients must be able to query the persisted static-storage origin without scanning the model.";
+    const auto stack_group_view = semantic_service->get_group(model, stack_writer_group);
+    ASSERT_TRUE(stack_group_view) << stack_group_view.error().message;
+    EXPECT_EQ(stack_group_view->origin, model.object_groups[stack_writer_group].origin)
+        << "A function-scoped frame origin belongs in the bounded group view returned to clients.";
+    const auto schema_v13_snapshot = schema_v13_snapshot_from_v14(*origin_snapshot);
+    ASSERT_TRUE(schema_v13_snapshot)
+        << "The schema-v13 migration fixture must remove current memory-state facts while preserving v13 origins.";
+    const auto restored_v13_model = semantic_service->decode_snapshot(*schema_v13_snapshot);
+    ASSERT_TRUE(restored_v13_model) << restored_v13_model.error().message;
+    EXPECT_TRUE((*restored_v13_model)->memory_state_facts.empty())
+        << "Schema 13 predates point-specific memory-state facts and must not fabricate them during migration.";
+    EXPECT_EQ((*restored_v13_model)->object_groups[global_group].origin,
+              model.object_groups[global_group].origin)
+        << "Schema 13 includes the origin facts introduced in its own compatibility boundary.";
+    const auto schema_v12_snapshot = schema_v12_snapshot_from_v14(*origin_snapshot);
+    ASSERT_TRUE(schema_v12_snapshot)
+        << "The v13 object-origin contract must preserve a valid migration path to schema 12.";
+    const auto restored_v12_model = semantic_service->decode_snapshot(*schema_v12_snapshot);
+    ASSERT_TRUE(restored_v12_model) << restored_v12_model.error().message;
+    EXPECT_TRUE(std::ranges::all_of((*restored_v12_model)->object_groups,
+                                    [](const SemanticObjectGroup& group) { return !group.origin; }))
+        << "Schema 12 predates origin facts, so migration must leave origin knowledge absent.";
+    auto invalid_absolute_origin = model;
+    invalid_absolute_origin.object_groups[global_group].origin->address.reset();
+    EXPECT_FALSE(semantic_service->encode_snapshot(invalid_absolute_origin))
+        << "An absolute-storage origin is invalid without its address-space-qualified coordinate.";
+    auto invalid_stack_origin = model;
+    invalid_stack_origin.object_groups[stack_writer_group].origin->function_scope =
+        static_cast<std::uint32_t>(model.functions.size());
+    EXPECT_FALSE(semantic_service->encode_snapshot(invalid_stack_origin))
+        << "A stack-frame origin must name a function activation in this model generation.";
+    auto unknown_origin_kind = *origin_snapshot;
+    const auto first_origin = unknown_origin_kind.find("\"origin\":{");
+    ASSERT_NE(first_origin, std::string::npos);
+    const auto kind_property = unknown_origin_kind.find("\"kind\":", first_origin);
+    ASSERT_NE(kind_property, std::string::npos);
+    const auto kind_value = unknown_origin_kind.find_first_not_of(" \t", kind_property + 7U);
+    ASSERT_NE(kind_value, std::string::npos);
+    const auto kind_end = unknown_origin_kind.find_first_not_of("0123456789", kind_value);
+    ASSERT_NE(kind_end, std::string::npos);
+    unknown_origin_kind.replace(kind_value, kind_end - kind_value, "255");
+    EXPECT_FALSE(semantic_service->decode_snapshot(unknown_origin_kind))
+        << "A schema-v13 payload with an unknown origin kind is malformed, even when its JSON is otherwise valid.";
+    EXPECT_GE(model.object_groups[global_group].root_occurrences.size(), 2U);
+    EXPECT_GE(model.object_groups[tls_group].root_occurrences.size(), 2U);
+
+    const auto global_roots = model.object_groups[global_group].root_occurrences;
+    const auto tls_roots = model.object_groups[tls_group].root_occurrences;
+    const auto stack_writer_roots = model.object_groups[stack_writer_group].root_occurrences;
+    const auto stack_reader_roots = model.object_groups[stack_reader_group].root_occurrences;
+    const auto realigned_stack_roots = model.object_groups[realigned_stack_group].root_occurrences;
+    EXPECT_TRUE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::same_object &&
+               std::ranges::find(global_roots, relation.source_occurrence) != global_roots.end() &&
+               std::ranges::find(global_roots, relation.destination_occurrence) != global_roots.end() &&
+               model.occurrences[relation.source_occurrence].function_index !=
+                   model.occurrences[relation.destination_occurrence].function_index;
+    })) << "A process-wide static address is one object across functions.";
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::same_object &&
+               std::ranges::find(tls_roots, relation.source_occurrence) != tls_roots.end() &&
+               std::ranges::find(tls_roots, relation.destination_occurrence) != tls_roots.end() &&
+               model.occurrences[relation.source_occurrence].function_index !=
+                   model.occurrences[relation.destination_occurrence].function_index;
+    })) << "TLS slots share a layout view, but a thread-independent object identity is unavailable.";
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::same_object &&
+               ((std::ranges::find(global_roots, relation.source_occurrence) != global_roots.end() &&
+                 std::ranges::find(tls_roots, relation.destination_occurrence) != tls_roots.end()) ||
+                (std::ranges::find(tls_roots, relation.source_occurrence) != tls_roots.end() &&
+                 std::ranges::find(global_roots, relation.destination_occurrence) != global_roots.end()));
+    }));
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::same_object &&
+               ((std::ranges::find(global_roots, relation.source_occurrence) != global_roots.end() &&
+                 (std::ranges::find(stack_writer_roots, relation.destination_occurrence) != stack_writer_roots.end() ||
+                  std::ranges::find(stack_reader_roots, relation.destination_occurrence) != stack_reader_roots.end() ||
+                  std::ranges::find(realigned_stack_roots, relation.destination_occurrence) != realigned_stack_roots.end())) ||
+                (std::ranges::find(global_roots, relation.destination_occurrence) != global_roots.end() &&
+                 (std::ranges::find(stack_writer_roots, relation.source_occurrence) != stack_writer_roots.end() ||
+                  std::ranges::find(stack_reader_roots, relation.source_occurrence) != stack_reader_roots.end() ||
+                  std::ranges::find(realigned_stack_roots, relation.source_occurrence) != realigned_stack_roots.end())));
+    })) << "Stack-frame accesses must not be pulled into the global object's owner view.";
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::same_type &&
+               ((std::ranges::find(global_roots, relation.source_occurrence) != global_roots.end() &&
+                 std::ranges::find(tls_roots, relation.destination_occurrence) != tls_roots.end()) ||
+                (std::ranges::find(tls_roots, relation.source_occurrence) != tls_roots.end() &&
+                 std::ranges::find(global_roots, relation.destination_occurrence) != global_roots.end()));
+    })) << "A matching field signature does not establish SameType between global and TLS interpretations.";
+
+    std::vector<std::string> source_sketches{
+        "struct GlobalSlot { unsigned long long bits; };\n"
+        "unsigned long long read_global_slot(void) { return global_slot.bits; }",
+        "struct GlobalSlot { unsigned long long bits; };\n"
+        "void write_global_slot(void) { global_slot.bits = 0x2a; }",
+        "struct ThreadSlot { unsigned long long bits; };\n"
+        "unsigned long long read_tls_slot(void) { return tls_slot.bits; }",
+        "struct ThreadSlot { unsigned long long bits; };\n"
+        "void write_tls_slot(void) { tls_slot.bits = 0x2a; }",
+        "void write_stack_local(void) { unsigned int local_flags = 0x2a; }",
+        "unsigned int read_another_stack_activation(void) { unsigned int local_flags = 0; return local_flags; }",
+        "unsigned int read_realigned_stack_field(void) { uintptr_t aligned = align_down(current_rsp - 0x38, 16); return *(unsigned int *)(aligned + 0x20); }"};
+    for (std::size_t index = 0U; index < report_functions.size(); ++index)
+        report_functions[index].source_oracle = std::move(source_sketches[index]);
+    verify_semantic_reports(
+        *global_dfg, "SeparatesGlobalTlsAndStackStorageOrigins",
+        "The same numeric absolute address is accessed through process-wide memory and an explicit TLS address "
+        "space; matching frame-relative slots are accessed by two independent stack activations, and another stack "
+        "access follows a dynamically aligned temporary base. Storage-space and frame evidence control aggregation; "
+        "source sketches are explanatory oracles only.",
+        report_functions, model,
+        {"A process-global slot read and write share one static storage owner across functions.",
+         "A TLS slot read and write share one per-thread storage view, separate from process-global RAM.",
+         "Stack accesses retain entry-SP-relative provenance and remain separated across function activations.",
+         "A dynamically realigned stack read retains its +0x20 local view and an explicit opaque-origin frontier."},
+        {"The global and TLS views have compatible field offsets, but no source-level SameType or class relation is "
+         "proved from matching shapes."},
+        {"Equal numeric global/TLS addresses are not the same storage origin.",
+         "A frame-relative stack slot is not a heap object or the process-global configuration.",
+         "TLS layout aggregation does not prove one concrete object across threads.",
+         "Dynamic stack alignment is not an exact entry-SP-relative address and cannot be merged with other frames."});
+
+    const auto build_span = std::ranges::find_if(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.build";
+    });
+    ASSERT_NE(build_span, spans.spans().end());
+    EXPECT_TRUE(std::ranges::any_of(build_span->attributes, [](const telemetry::Field& field) {
+        return field.key == "class_recovery.memory_state_fact_count" &&
+               std::holds_alternative<std::int64_t>(field.value) &&
+               std::get<std::int64_t>(field.value) == 0;
+    }));
+}
+
+/// Verifies branch-history and current-state predicates name separate memory-read occurrences around a STORE.
+/// The two reads use the same object offset, so assertions on their exact SSA identities prevent one field epoch
+/// from being mistaken for an impossible `kind == 1 && kind == 2` constraint on one unchanged value.
+TEST(ClassRecoveryStress, KeepsHistoricalAndCurrentDiscriminatorEpochsSeparate) {
+    constexpr std::uint64_t entry = 0xA20700U;
+    telemetry::SpanCaptureScope spans;
+    auto input = memory_epoch_guard_fixture(entry);
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph_result = global_dfg->build_function(input);
+    ASSERT_TRUE(graph_result) << graph_result.error().message;
+    const auto graph = *graph_result;
+    ASSERT_FALSE(graph->cfg_incomplete);
+    ASSERT_EQ(graph->memory_accesses.size(), 5U);
+    const auto receiver = storage("register", 0x08U, 8U);
+    const auto discriminator = global_dfg->analyze_discriminator(
+        GlobalDfgObjectFamilyCandidate{input.function.key, receiver, 8, 0x18, graph->graph_version});
+    EXPECT_FALSE(discriminator.incomplete) << discriminator.incomplete_reason;
+    EXPECT_TRUE(std::ranges::any_of(discriminator.evidence, [](const GlobalDfgDiscriminatorEvidence& evidence) {
+        return evidence.kind == GlobalDfgDiscriminatorEvidenceKind::exact_reaching_store &&
+               evidence.discriminator_value == 2U && evidence.discriminator_offset == 0 &&
+               evidence.state_certainty == GlobalDfgProofState::must && evidence.state_alternatives_complete;
+    })) << "An exact post-STORE memory version should replace the stale LOAD as current-state evidence.";
+
+    const auto access_for_value = [&](const StorageLocation& value) -> const GlobalDfgMemoryAccess* {
+        const auto matched = std::ranges::find_if(graph->memory_accesses, [&](const GlobalDfgMemoryAccess& access) {
+            if (!access.content_value)
+                return false;
+            const auto graph_value = std::ranges::find(graph->values, *access.content_value, &GlobalDfgValue::id);
+            return graph_value != graph->values.end() && graph_value->storage == value;
+        });
+        return matched == graph->memory_accesses.end() ? nullptr : &*matched;
+    };
+    const auto* initial_access = access_for_value(storage("unique", entry + 0x108U, 4U));
+    const auto* first_payload_access = access_for_value(storage("unique", entry + 0x118U, 8U));
+    const auto* current_access = access_for_value(storage("unique", entry + 0x120U, 4U));
+    const auto* second_payload_access = access_for_value(storage("unique", entry + 0x130U, 8U));
+    ASSERT_NE(initial_access, nullptr);
+    ASSERT_NE(first_payload_access, nullptr);
+    ASSERT_NE(current_access, nullptr);
+    ASSERT_NE(second_payload_access, nullptr);
+    const auto write_access = std::ranges::find_if(graph->memory_accesses, [](const GlobalDfgMemoryAccess& access) {
+        return access.is_write;
+    });
+    ASSERT_NE(write_access, graph->memory_accesses.end());
+    EXPECT_EQ(initial_access->normalized_offset, std::optional<std::int64_t>{0});
+    EXPECT_EQ(write_access->normalized_offset, std::optional<std::int64_t>{0});
+    EXPECT_EQ(current_access->normalized_offset, std::optional<std::int64_t>{0});
+    EXPECT_EQ(first_payload_access->normalized_offset, std::optional<std::int64_t>{8});
+    EXPECT_EQ(second_payload_access->normalized_offset, std::optional<std::int64_t>{16});
+    EXPECT_EQ(write_access->size_bytes, 4U);
+
+    const auto model_result = semantic_service->build(*global_dfg, "stress-memory-epochs-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    /// Resolves one function-local value or operation ID to its generation-local semantic occurrence.
+    /// @param kind Value/operation namespace that keeps colliding graph IDs distinct.
+    /// @param local_id ID assigned by the exact graph installed for this fixture function.
+    /// @return Dense occurrence handle, or no value if model construction omitted the source node.
+    const auto model_occurrence = [&](SemanticNodeKind kind, GlobalDfgId local_id)
+        -> std::optional<std::uint32_t> {
+        const auto manifest = std::ranges::find(model.functions, input.function.key,
+                                                &SemanticFunctionManifest::function);
+        if (manifest == model.functions.end())
+            return std::nullopt;
+        const auto function_index = static_cast<std::uint32_t>(manifest - model.functions.begin());
+        const auto occurrence = std::ranges::find_if(model.occurrences, [&](const SemanticOccurrence& candidate) {
+            return candidate.function_index == function_index && candidate.kind == kind &&
+                   candidate.local_id == local_id;
+        });
+        if (occurrence == model.occurrences.end())
+            return std::nullopt;
+        return static_cast<std::uint32_t>(occurrence - model.occurrences.begin());
+    };
+    const auto occurrence_for_access = [&](const GlobalDfgMemoryAccess& access,
+                                           SemanticNodeKind kind) -> std::optional<std::uint32_t> {
+        const auto graph_index = kind == SemanticNodeKind::operation ? access.operation : *access.content_value;
+        return model_occurrence(kind, graph_index);
+    };
+    const auto initial_occurrence = occurrence_for_access(*initial_access, SemanticNodeKind::value);
+    const auto current_occurrence = occurrence_for_access(*current_access, SemanticNodeKind::value);
+    const auto first_payload_operation = occurrence_for_access(*first_payload_access, SemanticNodeKind::operation);
+    const auto second_payload_operation = occurrence_for_access(*second_payload_access, SemanticNodeKind::operation);
+    ASSERT_TRUE(initial_occurrence);
+    ASSERT_TRUE(current_occurrence);
+    ASSERT_TRUE(first_payload_operation);
+    ASSERT_TRUE(second_payload_operation);
+    EXPECT_NE(*initial_occurrence, *current_occurrence)
+        << "The two reads of the same field are distinct observations separated by a write to that field.";
+
+    const auto first_payload_field = std::ranges::find(model.fields, *first_payload_operation,
+                                                       &SemanticFieldObservation::operation_occurrence);
+    const auto second_payload_field = std::ranges::find(model.fields, *second_payload_operation,
+                                                        &SemanticFieldObservation::operation_occurrence);
+    ASSERT_NE(first_payload_field, model.fields.end());
+    ASSERT_NE(second_payload_field, model.fields.end());
+    EXPECT_EQ(first_payload_field->byte_offset, 8);
+    EXPECT_EQ(second_payload_field->byte_offset, 16);
+    ASSERT_LT(first_payload_field->context_id, model.contexts.size());
+    ASSERT_LT(second_payload_field->context_id, model.contexts.size());
+    const auto state_before_first_payload = std::ranges::find_if(
+        model.memory_state_facts, [&](const SemanticMemoryStateFact& fact) {
+            return fact.byte_offset == 0 && fact.access_operation_occurrence == *first_payload_operation;
+        });
+    const auto state_before_second_payload = std::ranges::find_if(
+        model.memory_state_facts, [&](const SemanticMemoryStateFact& fact) {
+            return fact.byte_offset == 0 && fact.access_operation_occurrence == *second_payload_operation;
+        });
+    ASSERT_NE(state_before_first_payload, model.memory_state_facts.end())
+        << "The first field access must carry the current tag established by the exact STORE.";
+    ASSERT_NE(state_before_second_payload, model.memory_state_facts.end())
+        << "The later field access must keep the same current-memory epoch separately from branch history.";
+    for (const auto* state : {&*state_before_first_payload, &*state_before_second_payload}) {
+        EXPECT_EQ(state->access_width_bytes, 4U);
+        EXPECT_TRUE(state->complete);
+        EXPECT_EQ(state->strength, SemanticEvidenceStrength::must);
+        ASSERT_FALSE(state->alternatives.empty());
+        EXPECT_TRUE(std::ranges::all_of(state->alternatives, [](const SemanticMemoryStateAlternative& alternative) {
+            return alternative.constant_value == std::optional<std::uint64_t>{2U};
+        }));
+    }
+    EXPECT_TRUE(std::ranges::none_of(model.frontiers, [](const SemanticFrontier& frontier) {
+        return frontier.reason == "stale_local_discriminator_evidence";
+    })) << "Exact current-state facts close this specific stale-load gap without hiding unresolved aliases.";
+
+    const auto queried_state = semantic_service->query_memory_state_facts(
+        model, first_payload_field->owner_group, *first_payload_operation);
+    ASSERT_TRUE(queried_state);
+    ASSERT_EQ(queried_state->total_count, 1U);
+    ASSERT_EQ(queried_state->rows.size(), 1U);
+    EXPECT_EQ(queried_state->rows.front().alternatives.front().constant_value,
+              std::optional<std::uint64_t>{2U});
+    const auto group_view = semantic_service->get_group(model, first_payload_field->owner_group);
+    ASSERT_TRUE(group_view);
+    EXPECT_TRUE(std::ranges::any_of(group_view->memory_state_facts.rows,
+                                    [&](const SemanticMemoryStateFact& fact) {
+        return fact.access_operation_occurrence == *first_payload_operation && fact.byte_offset == 0;
+    }));
+    const auto encoded_model = semantic_service->encode_snapshot(model);
+    ASSERT_TRUE(encoded_model);
+    const auto decoded_model = semantic_service->decode_snapshot(*encoded_model);
+    ASSERT_TRUE(decoded_model);
+    EXPECT_EQ((*decoded_model)->memory_state_facts, model.memory_state_facts);
+
+    const auto predicate_matches = [&](const SemanticGuardPredicate& predicate, std::uint32_t subject,
+                                       std::uint64_t constant) {
+        if (predicate.left_occurrence != subject || predicate.predicate != GlobalDfgPredicateOperator::equal ||
+            !predicate.right_occurrence)
+            return false;
+        const auto& right = model.occurrences[*predicate.right_occurrence];
+        const auto value = std::ranges::find(graph->values, right.local_id, &GlobalDfgValue::id);
+        return value != graph->values.end() && value->constant_value == constant;
+    };
+    const auto contains_predicate = [&](const SemanticContextFact& context, std::uint32_t subject,
+                                        std::uint64_t constant) {
+        return std::ranges::any_of(context.guard_alternatives, [&](const SemanticGuardAlternative& alternative) {
+            return std::ranges::any_of(alternative.predicates, [&](const SemanticGuardPredicate& predicate) {
+                return predicate_matches(predicate, subject, constant);
+            });
+        });
+    };
+    const auto& first_context = model.contexts[first_payload_field->context_id];
+    const auto& second_context = model.contexts[second_payload_field->context_id];
+    EXPECT_TRUE(contains_predicate(first_context, *initial_occurrence, 1U))
+        << "The first payload access remains qualified by the historical pre-STORE tag value.";
+    EXPECT_FALSE(contains_predicate(first_context, *current_occurrence, 2U))
+        << "A post-STORE observation cannot qualify an earlier payload access.";
+    EXPECT_TRUE(contains_predicate(second_context, *initial_occurrence, 1U))
+        << "The nested access retains the branch history that made the STORE path reachable.";
+    EXPECT_TRUE(contains_predicate(second_context, *current_occurrence, 2U))
+        << "The nested access uses a fresh LOAD after STORE for the current-state discriminator.";
+    EXPECT_FALSE(contains_predicate(second_context, *initial_occurrence, 2U));
+    EXPECT_FALSE(contains_predicate(second_context, *current_occurrence, 1U));
+
+    const std::vector<SemanticReportFunction> report_functions{{
+        input, graph,
+        "struct MutableTag { unsigned int kind; unsigned int pad; unsigned long long a; unsigned long long b; };\n"
+        "void epoch_guard(MutableTag *p) {\n"
+        "    unsigned int observed = p->kind;\n"
+        "    if (observed == 1) {\n"
+        "        p->kind = 2;\n"
+        "        observe64(p->a);\n"
+        "        if (p->kind == 2) observe64(p->b);\n"
+        "    }\n"
+        "}"}};
+    verify_semantic_reports(
+        *global_dfg, "HistoricalAndCurrentDiscriminatorEpochsRemainSeparate",
+        "A branch reads kind == 1, writes kind = 2, then accesses one field under historical branch reachability and "
+        "another under a new post-STORE read. Guard subjects must remain attached to their exact memory-read SSA values.",
+        report_functions, model,
+        {"The +0x08 access retains its historical pre-STORE kind LOAD equal to 1 and indexes the current kind=2 "
+         "value from the exact reaching STORE.",
+         "The +0x10 access retains the historical branch predicate, a distinct post-STORE kind LOAD equal to 2, "
+         "and the same current STORE-established memory value."},
+        {"The two discriminator comparisons refer to different memory-read occurrences and therefore different "
+         "observation epochs."},
+        {"The post-STORE kind value is substituted into the earlier branch-history predicate.",
+         "The access after the write is rejected by conjoining kind == 1 and kind == 2 on one value.",
+         "The old tag LOAD is reported as current memory state after an intervening STORE."});
+    const auto build_span = std::ranges::find_if(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.build";
+    });
+    ASSERT_NE(build_span, spans.spans().end());
+    const auto memory_state_count = std::ranges::find_if(
+        build_span->attributes, [](const telemetry::Field& field) {
+            return field.key == "class_recovery.memory_state_fact_count";
+        });
+    ASSERT_NE(memory_state_count, build_span->attributes.end());
+    EXPECT_EQ(std::get<std::int64_t>(memory_state_count->value),
+              static_cast<std::int64_t>(model.memory_state_facts.size()));
+    const auto state_query_span = std::ranges::find_if(
+        spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+            return span.name == "class_recovery.query_memory_state_facts";
+        });
+    ASSERT_NE(state_query_span, spans.spans().end());
+    EXPECT_TRUE(std::ranges::any_of(state_query_span->attributes, [](const telemetry::Field& field) {
+        return field.key == "class_recovery.memory_state_match_count" &&
+               std::holds_alternative<std::int64_t>(field.value) &&
+               std::get<std::int64_t>(field.value) == 1;
+    }));
+}
+
+/// Verifies a one-byte tag overwrite cannot be presented as a complete four-byte current discriminator fact.
+/// The earlier branch remains valid history, while the partial memory update leaves the current word unresolved.
+TEST(ClassRecoveryStress, PartialTagStoreKeepsCurrentDiscriminatorUncertain) {
+    constexpr std::uint64_t entry = 0xA20800U;
+    telemetry::SpanCaptureScope spans;
+    auto input = memory_epoch_guard_fixture(entry, 1U, true, 1U);
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph_result = global_dfg->build_function(input);
+    ASSERT_TRUE(graph_result) << graph_result.error().message;
+    const auto graph = *graph_result;
+    ASSERT_FALSE(graph->cfg_incomplete);
+    const auto partial_write = std::ranges::find_if(graph->memory_accesses, [](const auto& access) {
+        return access.is_write;
+    });
+    ASSERT_NE(partial_write, graph->memory_accesses.end());
+    EXPECT_EQ(partial_write->normalized_offset, std::optional<std::int64_t>{1});
+    EXPECT_EQ(partial_write->size_bytes, 1U);
+
+    const auto receiver = storage("register", 0x08U, 8U);
+    const auto discriminator = global_dfg->analyze_discriminator(
+        GlobalDfgObjectFamilyCandidate{input.function.key, receiver, 8, 0x18, graph->graph_version});
+    EXPECT_TRUE(discriminator.incomplete);
+    EXPECT_EQ(discriminator.incomplete_reason, "stale_local_discriminator_evidence");
+    EXPECT_FALSE(std::ranges::any_of(discriminator.evidence, [](const auto& evidence) {
+        return evidence.kind == GlobalDfgDiscriminatorEvidenceKind::exact_reaching_store;
+    })) << "A one-byte STORE cannot establish the full four-byte tag value by itself.";
+
+    const auto model_result = semantic_service->build(*global_dfg, "stress-partial-tag-store-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    EXPECT_FALSE(model.complete);
+    EXPECT_TRUE(std::ranges::any_of(model.frontiers, [](const SemanticFrontier& frontier) {
+        return frontier.reason == "stale_local_discriminator_evidence";
+    })) << "The semantic index must keep the affected current-state gap queryable.";
+    EXPECT_TRUE(model.memory_state_facts.empty())
+        << "No complete point-state row is warranted when only one byte of the tag has a known reaching write.";
+
+    const auto find_operation_occurrence = [&](GlobalDfgId operation_id) -> std::optional<std::uint32_t> {
+        const auto function = std::ranges::find(model.functions, input.function.key,
+                                                 &SemanticFunctionManifest::function);
+        if (function == model.functions.end())
+            return std::nullopt;
+        const auto function_index = static_cast<std::uint32_t>(function - model.functions.begin());
+        const auto occurrence = std::ranges::find_if(model.occurrences, [&](const SemanticOccurrence& row) {
+            return row.function_index == function_index && row.kind == SemanticNodeKind::operation &&
+                   row.local_id == operation_id;
+        });
+        return occurrence == model.occurrences.end()
+                   ? std::nullopt
+                   : std::optional<std::uint32_t>{static_cast<std::uint32_t>(occurrence - model.occurrences.begin())};
+    };
+    for (const auto expected_offset : {8, 16}) {
+        const auto access = std::ranges::find_if(graph->memory_accesses, [&](const auto& row) {
+            return !row.is_write && row.normalized_offset == expected_offset;
+        });
+        ASSERT_NE(access, graph->memory_accesses.end());
+        const auto operation_occurrence = find_operation_occurrence(access->operation);
+        ASSERT_TRUE(operation_occurrence);
+        EXPECT_FALSE(std::ranges::any_of(model.memory_state_facts, [&](const SemanticMemoryStateFact& state) {
+            return state.byte_offset == 0 && state.access_operation_occurrence == *operation_occurrence;
+        }));
+        EXPECT_TRUE(std::ranges::any_of(model.fields, [&](const SemanticFieldObservation& field) {
+            return field.byte_offset == expected_offset &&
+                   field.operation_occurrence == *operation_occurrence;
+        })) << "The machine-observed payload field remains indexed even though its current tag is uncertain.";
+    }
+    const std::vector<SemanticReportFunction> report_functions{{
+        input, graph,
+        "struct MutableTag { unsigned int kind; unsigned int pad; unsigned long long a; unsigned long long b; };\n"
+        "void partial_epoch(MutableTag *p) {\n"
+        "    unsigned int observed = p->kind;\n"
+        "    if (observed == 1) {\n"
+        "        write8((unsigned char *)&p->kind + 1, unknown_byte);\n"
+        "        observe64(p->a);\n"
+        "        if (p->kind == 2) observe64(p->b);\n"
+        "    }\n"
+        "}"}};
+    verify_semantic_reports(
+        *global_dfg, "PartialTagStoreKeepsCurrentDiscriminatorUncertain",
+        "An unknown one-byte write overlaps byte +1 of a four-byte discriminator after a historical kind == 1 branch. The analyzer must "
+        "retain both payload accesses, keep the old branch predicate, and leave the current tag state open.",
+        report_functions, model,
+        {"The +0x08 and +0x10 payload reads remain present as machine field observations.",
+         "The one-byte write is recorded at tag offset +0x01 with width 1 byte and leaves the full current tag unresolved."},
+        {"The partial STORE does not erase the historical branch fact or the payload memory observations."},
+        {"The unknown byte at tag offset +0x01 is reported as a complete four-byte kind value.",
+         "The unresolved overwritten byte is silently replaced with zero.",
+         "The partial write causes unrelated payload fields to disappear."});
+    const auto build_span = std::ranges::find_if(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.build";
+    });
+    ASSERT_NE(build_span, spans.spans().end());
+    EXPECT_TRUE(std::ranges::any_of(build_span->attributes, [](const telemetry::Field& field) {
+        return field.key == "class_recovery.memory_state_fact_count" &&
+               std::holds_alternative<std::int64_t>(field.value) &&
+               std::get<std::int64_t>(field.value) == 0;
+    }));
+}
+
+/// Verifies an opaque call invalidates current discriminator state without erasing the guard that reached it.
+/// The later fresh tag LOAD can still guard its own field, but it cannot recover the unknown memory effects of the call.
+TEST(ClassRecoveryStress, OpaqueCallKeepsHistoricalGuardAndLeavesCurrentTagOpen) {
+    constexpr std::uint64_t entry = 0xA20900U;
+    telemetry::SpanCaptureScope spans;
+    auto input = memory_epoch_guard_fixture(entry, 4U, false, 0U, true);
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph_result = global_dfg->build_function(input);
+    ASSERT_TRUE(graph_result) << graph_result.error().message;
+    const auto graph = *graph_result;
+    ASSERT_EQ(graph->call_boundaries.size(), 1U);
+    EXPECT_EQ(graph->call_boundaries.front().kind, GlobalDfgCallKind::direct);
+    EXPECT_EQ(graph->call_boundaries.front().direct_target, std::optional<std::uint64_t>{entry + 0x9000U});
+    EXPECT_EQ(graph->memory_accesses.size(), 5U);
+
+    const auto receiver = storage("register", 0x08U, 8U);
+    const auto discriminator = global_dfg->analyze_discriminator(
+        GlobalDfgObjectFamilyCandidate{input.function.key, receiver, 8, 0x18, graph->graph_version});
+    EXPECT_TRUE(discriminator.incomplete);
+    EXPECT_EQ(discriminator.incomplete_reason, "stale_local_discriminator_evidence");
+    EXPECT_TRUE(std::ranges::none_of(discriminator.evidence, [](const GlobalDfgDiscriminatorEvidence& evidence) {
+        return evidence.kind == GlobalDfgDiscriminatorEvidenceKind::exact_reaching_store;
+    })) << "An unresolved call effect must not be replaced by the pre-call exact STORE.";
+
+    const auto model_result = semantic_service->build(*global_dfg, "stress-opaque-call-memory-epoch-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    EXPECT_TRUE(model.memory_state_facts.empty());
+    EXPECT_TRUE(std::ranges::any_of(model.fields, [](const SemanticFieldObservation& field) {
+        return field.byte_offset == 0x08U && field.access_width_bytes == 8U;
+    })) << "The field observed under the old branch remains machine evidence even when its current tag is unknown.";
+    EXPECT_TRUE(std::ranges::any_of(model.fields, [](const SemanticFieldObservation& field) {
+        return field.byte_offset == 0x10U && field.access_width_bytes == 8U;
+    })) << "The fresh post-call tag test still guards its own field access.";
+    EXPECT_TRUE(std::ranges::any_of(model.frontiers, [](const SemanticFrontier& frontier) {
+        return frontier.reason == "stale_local_discriminator_evidence";
+    })) << "The model must expose why the old discriminator cannot establish current state after the call.";
+    const auto build_span = std::ranges::find_if(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.build";
+    });
+    ASSERT_NE(build_span, spans.spans().end());
+    EXPECT_TRUE(std::ranges::any_of(build_span->attributes, [](const telemetry::Field& field) {
+        return field.key == "class_recovery.memory_state_fact_count" &&
+               std::holds_alternative<std::int64_t>(field.value) &&
+               std::get<std::int64_t>(field.value) == 0;
+    }));
+
+    const auto graph_handle = global_dfg->get_local_graph(input.function.key);
+    ASSERT_TRUE(graph_handle) << graph_handle.error().message;
+    const std::vector<SemanticReportFunction> report_functions{{
+        input, *graph_handle,
+        "struct MutableTag { unsigned int kind; unsigned int pad; unsigned long long a; unsigned long long b; };\n"
+        "void epoch_guard_with_opaque_mutator(MutableTag *p) {\n"
+        "    unsigned int observed = p->kind;\n"
+        "    if (observed == 1) {\n"
+        "        p->kind = 2;\n"
+        "        opaque_mutator(p);\n"
+        "        observe64(p->a);\n"
+        "        if (p->kind == 2) observe64(p->b);\n"
+        "    }\n"
+        "}"}};
+    verify_semantic_reports(
+        *global_dfg, "OpaqueCallKeepsHistoricalGuardAndLeavesCurrentTagOpen",
+        "An opaque call occurs after the exact tag write and before two payload accesses. The first access retains the "
+        "branch history, while a new post-call tag LOAD can guard the second access; neither justifies treating the "
+        "pre-call STORE as the complete current state.",
+        report_functions, model,
+        {"Both payload accesses remain visible as machine observations.",
+         "The stale-state frontier identifies the opaque call as a boundary to current-tag proof."},
+        {"A post-call equality test retains its own discriminator observation and guard subject."},
+        {"The exact pre-call STORE is reported as the current tag value after an unresolved call.",
+         "The branch's earlier kind == 1 predicate is rewritten to describe post-call memory."});
+}
+
+/// Verifies a branch-dependent pointer alias preserves competing current-tag stores instead of selecting one.
+/// The `q = p` route is explicit Low P-code, while the independent entry value of q remains a possible alias.
+TEST(ClassRecoveryStress, ConditionalAliasRetainsCompetingTagStoreAlternatives) {
+    constexpr std::uint64_t entry = 0xA20B00U;
+    auto input = conditional_alias_tag_fixture(entry);
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph_result = global_dfg->build_function(input);
+    ASSERT_TRUE(graph_result) << graph_result.error().message;
+    const auto graph = *graph_result;
+    ASSERT_FALSE(graph->cfg_incomplete);
+    ASSERT_EQ(graph->memory_accesses.size(), 4U);
+    const auto object = storage("register", 0x08U, 8U);
+    const auto payload_access = std::ranges::find_if(graph->memory_accesses, [](const auto& access) {
+        return !access.is_write && access.normalized_base == storage("register", 0x08U, 8U) &&
+               access.normalized_offset == std::optional<std::int64_t>{8};
+    });
+    ASSERT_NE(payload_access, graph->memory_accesses.end());
+    const auto state = global_dfg->resolve_value_at(
+        input.function.key,
+        GlobalDfgProgramPoint{payload_access->operation, GlobalDfgPointPosition::before, graph->graph_version},
+        GlobalDfgLocation{storage("unique", 0U, 4U), true, AddressSpaceId{"ram"}, object, 0});
+    ASSERT_TRUE(state) << state.error().message;
+    EXPECT_TRUE(state->has_unresolved_remainder);
+    EXPECT_EQ(state->incomplete_reason, "may_alias_write");
+    const auto first_write = std::ranges::find_if(graph->memory_accesses, [](const auto& access) {
+        return access.is_write;
+    });
+    ASSERT_NE(first_write, graph->memory_accesses.end());
+    const auto second_write = std::ranges::find_if(graph->memory_accesses, [&](const auto& access) {
+        return access.is_write && access.operation != first_write->operation;
+    });
+    ASSERT_NE(second_write, graph->memory_accesses.end());
+    EXPECT_TRUE(std::ranges::any_of(state->alternatives, [](const auto& alternative) {
+        return alternative.value.constant_value == std::optional<std::uint64_t>{1U} &&
+               alternative.certainty == GlobalDfgProofState::may;
+    })) << "The first tag STORE survives only as one of the competing possible routes.";
+    std::string alternative_summary;
+    for (const auto& alternative : state->alternatives) {
+        if (!alternative_summary.empty())
+            alternative_summary.append("; ");
+        alternative_summary.append(alternative.value.constant_value
+                                       ? std::to_string(*alternative.value.constant_value)
+                                       : alternative.value.detail);
+        alternative_summary.append(" under ").append(alternative.guard);
+    }
+    EXPECT_TRUE(std::ranges::any_of(state->alternatives, [&](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::unknown &&
+               alternative.certainty == GlobalDfgProofState::may &&
+               std::ranges::any_of(alternative.provenance, [&](const GlobalDfgNodeRef& source) {
+                   return source.function == input.function.key && source.is_operation &&
+                          source.id == second_write->operation;
+               });
+    })) << "The possible alias kill must name the q STORE that opened this route. Resolved alternatives: "
+        << alternative_summary;
+
+    const auto discriminator = global_dfg->analyze_discriminator(
+        GlobalDfgObjectFamilyCandidate{input.function.key, object, 8, 0x18, graph->graph_version});
+    EXPECT_TRUE(discriminator.incomplete);
+    EXPECT_EQ(discriminator.incomplete_reason, "stale_local_discriminator_evidence");
+    EXPECT_TRUE(std::ranges::none_of(discriminator.evidence, [](const auto& evidence) {
+        return evidence.kind == GlobalDfgDiscriminatorEvidenceKind::exact_reaching_store &&
+               evidence.state_certainty == GlobalDfgProofState::must;
+    })) << "Different alias-guarded tag values cannot collapse to one exact current discriminator.";
+
+    const auto model_result = semantic_service->build(*global_dfg, "stress-conditional-alias-tag-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    EXPECT_TRUE(std::ranges::any_of(model.fields, [](const SemanticFieldObservation& field) {
+        return field.byte_offset == 0x08 && field.access_width_bytes == 8U;
+    })) << "An unresolved tag alias cannot erase the independently observed payload field.";
+    EXPECT_TRUE(std::ranges::any_of(model.frontiers, [](const SemanticFrontier& frontier) {
+        return frontier.reason == "stale_local_discriminator_evidence";
+    }));
+
+    const auto graph_handle = global_dfg->get_local_graph(input.function.key);
+    ASSERT_TRUE(graph_handle) << graph_handle.error().message;
+    const std::vector<SemanticReportFunction> report_functions{{
+        input, *graph_handle,
+        "struct AliasTag { unsigned int kind; unsigned int pad; unsigned long long payload; };\n"
+        "void conditional_alias_tag(AliasTag *p, AliasTag *q, bool alias) {\n"
+        "    p->kind = 1;\n"
+        "    if (p->kind == 1) {\n"
+        "        if (alias) q = p;\n"
+        "        q->kind = 2;\n"
+        "        observe64(p->payload);\n"
+        "    }\n"
+        "}"}};
+    verify_semantic_reports(
+        *global_dfg, "ConditionalAliasRetainsCompetingTagStoreAlternatives",
+        "An exact `p.kind = 1` write and historical equality branch precede a conditional `q = p`, then `q.kind = 2` "
+        "and a read through p. Current memory resolution must retain the older value only as a possible route and "
+        "attach q's STORE to an unresolved may-alias route rather than treating either write as a must-current "
+        "discriminator.",
+        report_functions, model,
+        {"The prior p.kind value is retained only as a may alternative; the later q STORE is attached to an explicit "
+         "may-alias Unknown route."},
+        {"The payload at +0x08 remains a machine-backed field observation under the historical branch."},
+        {"The q.store is assumed disjoint from p without proof.",
+         "The conditional q=p route is flattened into unconditional SameObject evidence.",
+         "Either competing tag value is presented as the unique must-current state."});
+}
+
+/// Verifies a small transfer-depth budget stops pointer-view propagation and leaves an actionable frontier.
+/// The field itself remains machine evidence; only the transitive pointer interpretation is intentionally bounded.
+TEST(ClassRecoveryStress, PointerPropagationDepthLimitProducesFrontier) {
+    constexpr std::uint64_t entry = 0x960000U;
+    const auto first_copy = storage("unique", entry + 0x100U, 8U);
+    const auto second_copy = storage("unique", entry + 0x108U, 8U);
+    const auto third_copy = storage("unique", entry + 0x110U, 8U);
+    const auto fourth_copy = storage("unique", entry + 0x118U, 8U);
+    const auto field_address = storage("unique", entry + 0x120U, 8U);
+    const auto field_value = storage("unique", entry + 0x128U, 4U);
+    auto input = function_input("bounded_pointer_transfer", "ram", entry, {
+        instruction("bounded_pointer_transfer", Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::copy, first_copy, {storage("register", 0x08U, 8U)}),
+            operation(PcodeOpcode::copy, second_copy, {first_copy}),
+            operation(PcodeOpcode::copy, third_copy, {second_copy}),
+            operation(PcodeOpcode::copy, fourth_copy, {third_copy}),
+            operation(PcodeOpcode::int_add, field_address, {fourth_copy, storage("const", 0x08U, 8U)}),
+            operation(PcodeOpcode::load, field_value,
+                      {storage("const", 1U, 8U), field_address}, memory_space("ram")),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    input.calling_convention_profile = **profile_result;
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph_result = global_dfg->build_function(input);
+    ASSERT_TRUE(graph_result) << graph_result.error().message;
+    const auto graph = *graph_result;
+    ClassRecoveryBuildPolicy policy;
+    policy.maximum_pointer_transfer_depth = 1U;
+    const auto model_result = semantic_service->build(*global_dfg, "stress-pointer-depth-limit-v1", policy);
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    EXPECT_FALSE(model.complete);
+    EXPECT_EQ(model.statistics.pointer_propagation_depth, 1U);
+    EXPECT_TRUE(std::ranges::any_of(model.frontiers, [](const SemanticFrontier& frontier) {
+        return frontier.reason == "pointer_transfer_depth" &&
+               frontier.explanation.find("configured transfer-depth limit") != std::string::npos;
+    })) << "A bounded pointer closure must report where further propagation stopped.";
+    EXPECT_TRUE(std::ranges::any_of(model.fields, [&](const SemanticFieldObservation& field) {
+        return !field.is_write && field.byte_offset == 0x08 && field.access_width_bytes == 4U &&
+               field.operation_occurrence < model.occurrences.size() &&
+               model.occurrences[field.operation_occurrence].function_index == 0U;
+    })) << "Depth limiting type propagation must not erase the raw +0x08 LOAD observation.";
+
+    const std::vector<SemanticReportFunction> report_functions{{
+        input, graph,
+        "struct Node { unsigned int value_0x08; };\n"
+        "unsigned int read_bounded(Node *node) { return node->value_0x08; }"}};
+    verify_semantic_reports(*global_dfg, "PointerPropagationDepthLimitProducesFrontier",
+                            "A configured pointer-transfer cap preserves local field evidence while explicitly "
+                            "marking the semantic pointer closure partial.",
+                            report_functions,
+                            model,
+                            {"The raw +0x08 four-byte field access remains indexed."},
+                            {},
+                            {"Pointer interpretations continue past the configured one-transfer limit."});
+}
+
+/// Verifies a loaded pointer field separates its storage owner from the pointee's later field observations.
+/// The Low P-code explicitly performs `child = LOAD(root + 0)` followed by `LOAD(child + 8)`; byte adjacency and
+/// dependency alone must not flatten the child's +0x08 field into the root object's address space.
+TEST(ClassRecoveryStress, LoadedPointerCreatesDistinctPointeeFieldOwner) {
+    constexpr std::uint64_t entry = 0x970000U;
+    const std::string name{"pointer_slot_child"};
+    const auto pointer_slot_address = storage("unique", entry + 0x100U, 8U);
+    const auto child_pointer = storage("unique", entry + 0x108U, 8U);
+    const auto child_field_address = storage("unique", entry + 0x110U, 8U);
+    const auto child_field_value = storage("unique", entry + 0x118U, 4U);
+    auto input = function_input(name, "ram", entry, {
+        instruction(name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::int_add, pointer_slot_address,
+                      {storage("register", 0x08U, 8U), storage("const", 0U, 8U)}),
+            operation(PcodeOpcode::load, child_pointer,
+                      {storage("const", 1U, 8U), pointer_slot_address}, memory_space("ram")),
+            operation(PcodeOpcode::int_add, child_field_address,
+                      {child_pointer, storage("const", 0x08U, 8U)}),
+            operation(PcodeOpcode::load, child_field_value,
+                      {storage("const", 1U, 8U), child_field_address}, memory_space("ram")),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph_result = global_dfg->build_function(input);
+    ASSERT_TRUE(graph_result) << graph_result.error().message;
+    const auto graph = *graph_result;
+    ASSERT_EQ(graph->memory_accesses.size(), 2U);
+    ASSERT_EQ(graph->memory_accesses[0].size_bytes, 8U);
+    ASSERT_EQ(graph->memory_accesses[1].size_bytes, 4U);
+    const auto pointer_value = std::ranges::find_if(graph->values, [&](const GlobalDfgValue& value) {
+        return value.storage == child_pointer;
+    });
+    ASSERT_NE(pointer_value, graph->values.end());
+    const auto child_address_operation = std::ranges::find_if(
+        graph->operations, [&](const GlobalDfgOperation& candidate) {
+            return candidate.low_pcode.opcode == PcodeOpcode::int_add &&
+                   candidate.low_pcode.output == child_field_address;
+        });
+    ASSERT_NE(child_address_operation, graph->operations.end());
+    ASSERT_TRUE(child_address_operation->output);
+    const auto pointer_route = global_dfg->forward_slice(GlobalDfgSliceOrigin{
+        input.function.key, pointer_value->id, false, graph->graph_version});
+    ASSERT_FALSE(pointer_route.incomplete) << pointer_route.incomplete_reason;
+    EXPECT_TRUE(std::ranges::any_of(pointer_route.edges, [&](const GlobalDfgSliceEdge& edge) {
+        return edge.dependency.id == pointer_value->id && edge.dependent.is_operation &&
+               edge.dependent.id == child_address_operation->id && edge.kind == GlobalDfgEdgeKind::value_def_use;
+    })) << "The loaded pointer must be consumed by the child-field address calculation.";
+    EXPECT_TRUE(std::ranges::any_of(pointer_route.edges, [&](const GlobalDfgSliceEdge& edge) {
+        return edge.dependency.id == *child_address_operation->output &&
+               edge.dependent.is_operation && edge.dependent.id == graph->memory_accesses[1].operation &&
+               edge.kind == GlobalDfgEdgeKind::address_dependence;
+    })) << "The derived child address must reach the second LOAD as an address dependency.";
+
+    const auto model_result = semantic_service->build(*global_dfg, "stress-pointer-slot-child-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    const auto pointer_slot = std::ranges::find_if(model.fields, [](const SemanticFieldObservation& field) {
+        return !field.is_write && field.byte_offset == 0 && field.access_width_bytes == 8U;
+    });
+    const auto child_field = std::ranges::find_if(model.fields, [](const SemanticFieldObservation& field) {
+        return !field.is_write && field.byte_offset == 8 && field.access_width_bytes == 4U;
+    });
+    ASSERT_NE(pointer_slot, model.fields.end()) << "The root's pointer slot is an observed 8-byte memory read.";
+    ASSERT_NE(child_field, model.fields.end()) << "The pointee's +0x08 member is a separate 4-byte read.";
+    EXPECT_NE(pointer_slot->owner_group, child_field->owner_group)
+        << "Loading the pointer crosses an object boundary; its pointee field belongs to a distinct owner view.";
+    ASSERT_TRUE(pointer_slot->content_occurrence)
+        << "The pointer-slot LOAD must retain the SSA value that supplies the pointee address.";
+    EXPECT_TRUE(std::ranges::any_of(model.object_groups, [&](const SemanticObjectGroup& group) {
+        return std::ranges::find(group.root_occurrences, *pointer_slot->content_occurrence) !=
+               group.root_occurrences.end();
+    })) << "The loaded pointer value should be queryable as the root of its own object view.";
+
+    const std::vector<SemanticReportFunction> report_functions{{
+        input, graph,
+        "struct Child { unsigned int value_0x08; };\n"
+        "struct Owner { Child *field_0x00; };\n"
+        "unsigned int read_child(Owner *owner) { return owner->field_0x00->value_0x08; }"}};
+    verify_semantic_reports(*global_dfg, "LoadedPointerCreatesDistinctPointeeFieldOwner",
+                            "A pointer slot and the object reached through its loaded contents produce distinct "
+                            "owner views and separate field-offset evidence.",
+                            report_functions, model,
+                            {"The 8-byte pointer load is owned by the root object at +0x00.",
+                             "The 4-byte scalar load is owned by the loaded pointee at +0x08."},
+                            {},
+                            {"The pointee's +0x08 field is a field in the root object."},
+                            {},
+                            {{input.function.key, pointer_value->id, false, graph->graph_version}},
+                            {"Forward traversal from the first LOAD result reaches the child-address calculation "
+                             "and then the second LOAD's address input."});
+}
+
+/// Verifies S1.4 keeps a returned pointee distinct from its parent and preserves conditional return alternatives.
+/// The fixture has three real functions: one returns `p->next`, one returns either `p` or `p->next`, and a caller
+/// dereferences both results. Matched call/return resolution must retain both alternatives without flattening the
+/// pointee's +0x08 field into the parent object's address space.
+TEST(ClassRecoveryStress, InterproceduralChildReturnsKeepPointeeViewsSeparate) {
+    constexpr std::uint64_t next_entry = 0x980100U;
+    constexpr std::uint64_t choose_entry = 0x980200U;
+    constexpr std::uint64_t caller_entry = 0x980300U;
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto rdx = storage("register", 0x10U, 8U);
+    const auto rax = storage("register", 0x00U, 8U);
+
+    /// Builds a direct call with a real interprocedural boundary and a continuing caller block.
+    /// @param function Caller function name used to scope the emitted instruction.
+    /// @param address Instruction address of the call operation.
+    /// @param target Callee entry address used by the direct target resolver.
+    /// @return One Low-P-code call instruction with explicit fallthrough control flow.
+    const auto direct_call = [&](std::string_view function, std::uint64_t address, std::uint64_t target) {
+        FlowInfo flow;
+        flow.kind = FlowKind::call;
+        flow.target = Address{AddressSpaceId{"ram"}, target};
+        flow.has_fallthrough = true;
+        return instruction(function, Address{AddressSpaceId{"ram"}, address},
+                           {operation(PcodeOpcode::call, std::nullopt, {storage("const", target, 8U)})},
+                           std::move(flow));
+    };
+
+    auto get_next = function_input("s1_4_get_next", "ram", next_entry, {
+        instruction("s1_4_get_next", Address{AddressSpaceId{"ram"}, next_entry}, {
+            operation(PcodeOpcode::int_add, storage("unique", next_entry + 0x100U, 8U),
+                      {rcx, storage("const", 0U, 8U)}),
+        }),
+        instruction("s1_4_get_next", Address{AddressSpaceId{"ram"}, next_entry + 1U}, {
+            operation(PcodeOpcode::load, storage("unique", next_entry + 0x108U, 8U),
+                      {storage("const", 1U, 8U), storage("unique", next_entry + 0x100U, 8U)},
+                      memory_space("ram")),
+        }),
+        instruction("s1_4_get_next", Address{AddressSpaceId{"ram"}, next_entry + 2U}, {
+            operation(PcodeOpcode::copy, rax, {storage("unique", next_entry + 0x108U, 8U)}),
+        }),
+        instruction("s1_4_get_next", Address{AddressSpaceId{"ram"}, next_entry + 3U}, {
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+
+    auto choose_next_or_self = function_input("s1_4_choose_next_or_self", "ram", choose_entry, {
+        instruction("s1_4_choose_next_or_self", Address{AddressSpaceId{"ram"}, choose_entry}, {
+            operation(PcodeOpcode::int_equal, storage("unique", choose_entry + 0x100U, 1U),
+                      {storage("register", 0x10U, 4U), storage("const", 1U, 4U)}),
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", choose_entry + 3U, 8U), storage("unique", choose_entry + 0x100U, 1U)}),
+        }, conditional_flow("ram", choose_entry + 3U)),
+        instruction("s1_4_choose_next_or_self", Address{AddressSpaceId{"ram"}, choose_entry + 1U}, {
+            operation(PcodeOpcode::copy, rax, {rcx}),
+            operation(PcodeOpcode::branch, std::nullopt, {storage("const", choose_entry + 4U, 8U)}),
+        }, branch_flow("ram", choose_entry + 4U)),
+        instruction("s1_4_choose_next_or_self", Address{AddressSpaceId{"ram"}, choose_entry + 3U}, {
+            operation(PcodeOpcode::int_add, storage("unique", choose_entry + 0x108U, 8U),
+                      {rcx, storage("const", 0U, 8U)}),
+            operation(PcodeOpcode::load, storage("unique", choose_entry + 0x110U, 8U),
+                      {storage("const", 1U, 8U), storage("unique", choose_entry + 0x108U, 8U)},
+                      memory_space("ram")),
+            operation(PcodeOpcode::copy, rax, {storage("unique", choose_entry + 0x110U, 8U)}),
+            operation(PcodeOpcode::branch, std::nullopt, {storage("const", choose_entry + 4U, 8U)}),
+        }, branch_flow("ram", choose_entry + 4U)),
+        instruction("s1_4_choose_next_or_self", Address{AddressSpaceId{"ram"}, choose_entry + 4U}, {
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+
+    auto caller = function_input("s1_4_child_return_caller", "ram", caller_entry, {
+        instruction("s1_4_child_return_caller", Address{AddressSpaceId{"ram"}, caller_entry}, {
+            operation(PcodeOpcode::copy, storage("register", 0x18U, 8U), {rcx}),
+            operation(PcodeOpcode::copy, storage("register", 0x30U, 8U), {rdx}),
+        }),
+        direct_call("s1_4_child_return_caller", caller_entry + 1U, next_entry),
+        instruction("s1_4_child_return_caller", Address{AddressSpaceId{"ram"}, caller_entry + 2U}, {
+            operation(PcodeOpcode::int_add, storage("unique", caller_entry + 0x100U, 8U),
+                      {rax, storage("const", 0x08U, 8U)}),
+        }),
+        instruction("s1_4_child_return_caller", Address{AddressSpaceId{"ram"}, caller_entry + 3U}, {
+            operation(PcodeOpcode::load, storage("unique", caller_entry + 0x108U, 4U),
+                      {storage("const", 1U, 8U), storage("unique", caller_entry + 0x100U, 8U)},
+                      memory_space("ram")),
+        }),
+        instruction("s1_4_child_return_caller", Address{AddressSpaceId{"ram"}, caller_entry + 4U}, {
+            operation(PcodeOpcode::copy, rcx, {storage("register", 0x18U, 8U)}),
+            operation(PcodeOpcode::copy, storage("register", 0x10U, 4U), {storage("register", 0x30U, 4U)}),
+        }),
+        direct_call("s1_4_child_return_caller", caller_entry + 5U, choose_entry),
+        instruction("s1_4_child_return_caller", Address{AddressSpaceId{"ram"}, caller_entry + 6U}, {
+            operation(PcodeOpcode::int_add, storage("unique", caller_entry + 0x110U, 8U),
+                      {rax, storage("const", 0x08U, 8U)}),
+        }),
+        instruction("s1_4_child_return_caller", Address{AddressSpaceId{"ram"}, caller_entry + 7U}, {
+            operation(PcodeOpcode::load, storage("unique", caller_entry + 0x118U, 4U),
+                      {storage("const", 1U, 8U), storage("unique", caller_entry + 0x110U, 8U)},
+                      memory_space("ram")),
+        }),
+        instruction("s1_4_child_return_caller", Address{AddressSpaceId{"ram"}, caller_entry + 8U}, {
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    get_next.calling_convention_profile = **profile_result;
+    choose_next_or_self.calling_convention_profile = **profile_result;
+    caller.calling_convention_profile = **profile_result;
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    const auto get_next_graph = global_dfg->build_function(get_next);
+    const auto choose_graph = global_dfg->build_function(choose_next_or_self);
+    const auto caller_graph = global_dfg->build_function(caller);
+    ASSERT_TRUE(get_next_graph) << get_next_graph.error().message;
+    ASSERT_TRUE(choose_graph) << choose_graph.error().message;
+    ASSERT_TRUE(caller_graph) << caller_graph.error().message;
+
+    /// Finds one static call boundary by its direct callee entry, keeping later queries callsite-specific.
+    /// @param graph Immutable local graph that owns the boundary list.
+    /// @param target Callee entry address to match.
+    /// @return Iterator to the matching boundary, or graph.call_boundaries.end() when absent.
+    const auto find_direct_call = [](const GlobalDfgLocalGraph& graph, std::uint64_t target) {
+        return std::ranges::find_if(graph.call_boundaries, [&](const GlobalDfgCallBoundary& call) {
+            return call.direct_target == target;
+        });
+    };
+    const auto direct_next_call = find_direct_call(**caller_graph, next_entry);
+    const auto conditional_call = find_direct_call(**caller_graph, choose_entry);
+    ASSERT_NE(direct_next_call, (*caller_graph)->call_boundaries.end());
+    ASSERT_NE(conditional_call, (*caller_graph)->call_boundaries.end());
+
+    const auto direct_return = global_dfg->resolve_call_output(
+        direct_next_call->id, GlobalDfgLocation{rax, false, {}});
+    const auto conditional_return = global_dfg->resolve_call_output(
+        conditional_call->id, GlobalDfgLocation{rax, false, {}});
+    ASSERT_TRUE(direct_return);
+    ASSERT_TRUE(conditional_return);
+    EXPECT_FALSE(direct_return->has_unresolved_remainder) << direct_return->incomplete_reason;
+    EXPECT_FALSE(conditional_return->has_unresolved_remainder) << conditional_return->incomplete_reason;
+    ASSERT_EQ(direct_return->alternatives.size(), 1U);
+    ASSERT_EQ(conditional_return->alternatives.size(), 2U)
+        << "The conditional callee's self and loaded-child return routes must remain separate.";
+    std::set<std::string> return_guards;
+    std::set<GlobalDfgId> return_values;
+    std::ostringstream return_diagnostics;
+    for (const auto& alternative : conditional_return->alternatives) {
+        ASSERT_TRUE(alternative.value.function);
+        EXPECT_EQ(*alternative.value.function, choose_next_or_self.function.key);
+        return_guards.insert(alternative.guard);
+        if (alternative.value.value_id)
+            return_values.insert(*alternative.value.value_id);
+        return_diagnostics << "guard=" << alternative.guard << ", value="
+                           << (alternative.value.value_id ? std::to_string(*alternative.value.value_id) : "none")
+                           << '\n';
+        if (!alternative.value.value_id)
+            continue;
+        const auto return_value = std::ranges::find((*choose_graph)->values, *alternative.value.value_id,
+                                                    &GlobalDfgValue::id);
+        ASSERT_NE(return_value, (*choose_graph)->values.end());
+        ASSERT_TRUE(return_value->defining_operation);
+        const auto return_operation = std::ranges::find((*choose_graph)->operations,
+                                                       *return_value->defining_operation,
+                                                       &GlobalDfgOperation::id);
+        ASSERT_NE(return_operation, (*choose_graph)->operations.end());
+        ASSERT_EQ(return_operation->low_pcode.opcode, PcodeOpcode::copy);
+        const bool returns_loaded_child = std::ranges::any_of(return_operation->inputs, [&](GlobalDfgId input_id) {
+            const auto input = std::ranges::find((*choose_graph)->values, input_id, &GlobalDfgValue::id);
+            if (input == (*choose_graph)->values.end() || !input->defining_operation)
+                return false;
+            const auto definition = std::ranges::find((*choose_graph)->operations, *input->defining_operation,
+                                                      &GlobalDfgOperation::id);
+            return definition != (*choose_graph)->operations.end() &&
+                   definition->low_pcode.opcode == PcodeOpcode::load;
+        });
+        const bool guard_selects_child = alternative.guard.find("==") != std::string::npos &&
+                                         alternative.guard.find("!=") == std::string::npos;
+        const bool guard_selects_self = alternative.guard.find("!=") != std::string::npos;
+        EXPECT_EQ(returns_loaded_child, guard_selects_child)
+            << "Each return value must keep the branch predicate attached to its actual source: "
+            << return_diagnostics.str();
+        EXPECT_TRUE(guard_selects_child || guard_selects_self)
+            << "An unresolved branch must not be presented as a concrete return alternative.";
+    }
+    ASSERT_EQ(return_guards.size(), 2U) << return_diagnostics.str();
+    EXPECT_EQ(return_values.size(), 2U)
+        << "Mutually exclusive `return p` and `return p->next` paths must not collapse to one value.";
+
+    const auto model_result = service->build(*global_dfg, "stress-s1-4-child-return-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    const auto parent_slot = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& field) {
+        return field.byte_offset == 0 && field.access_width_bytes == 8U &&
+               field.operation_occurrence < model.occurrences.size() &&
+               model.functions[model.occurrences[field.operation_occurrence].function_index].function ==
+                   get_next.function.key;
+    });
+    const auto returned_child_read = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& field) {
+        return !field.is_write && field.byte_offset == 0x08 && field.access_width_bytes == 4U &&
+               field.operation_occurrence < model.occurrences.size() &&
+               model.functions[model.occurrences[field.operation_occurrence].function_index].function ==
+                   caller.function.key;
+    });
+    ASSERT_NE(parent_slot, model.fields.end());
+    ASSERT_NE(returned_child_read, model.fields.end());
+    EXPECT_NE(parent_slot->owner_group, returned_child_read->owner_group)
+        << "The returned pointer's +0x08 payload belongs to the pointee view, not the parent's +0x00 slot owner.";
+    ASSERT_TRUE(parent_slot->content_occurrence);
+    EXPECT_TRUE(std::ranges::any_of(model.object_groups, [&](const SemanticObjectGroup& group) {
+        return group.id != parent_slot->owner_group &&
+               std::ranges::find(group.root_occurrences, *parent_slot->content_occurrence) !=
+                   group.root_occurrences.end();
+    })) << "The loaded `next` value must form a distinct pointee root view.";
+    const auto conditional_call_occurrence = std::ranges::find_if(
+        model.occurrences, [&](const SemanticOccurrence& occurrence) {
+            return occurrence.kind == SemanticNodeKind::operation &&
+                   model.functions[occurrence.function_index].function == caller.function.key &&
+                   occurrence.local_id == conditional_call->operation;
+        });
+    ASSERT_NE(conditional_call_occurrence, model.occurrences.end());
+    const auto conditional_call_occurrence_id = static_cast<std::uint32_t>(
+        conditional_call_occurrence - model.occurrences.begin());
+    std::set<std::uint32_t> conditional_return_contexts;
+    std::set<std::string> conditional_return_guards;
+    for (const auto& relation : model.relations)
+        if (relation.kind == SemanticRelationKind::call_return && relation.boundary_occurrence &&
+            *relation.boundary_occurrence == conditional_call_occurrence_id &&
+            relation.context_id != std::numeric_limits<std::uint32_t>::max()) {
+            conditional_return_contexts.insert(relation.context_id);
+            conditional_return_guards.insert(relation.guard);
+        }
+    EXPECT_EQ(conditional_return_contexts.size(), 2U)
+        << "Caller-side object views must retain separate context IDs for the two return alternatives.";
+    EXPECT_EQ(conditional_return_guards.size(), 2U)
+        << "The call-return relations must preserve both return guards at this exact callsite.";
+
+    std::vector<GlobalDfgSliceOrigin> traversal_origins;
+    std::vector<GlobalDfgValueFlowOrigin> value_flow_origins;
+    for (const auto& alternative : conditional_return->alternatives) {
+        ASSERT_TRUE(alternative.value.function);
+        ASSERT_TRUE(alternative.value.value_id);
+        ASSERT_TRUE(alternative.value.graph_version);
+        traversal_origins.push_back(GlobalDfgSliceOrigin{
+            *alternative.value.function, *alternative.value.value_id, false, alternative.value.graph_version});
+        value_flow_origins.push_back(GlobalDfgValueFlowOrigin{
+            *alternative.value.function, *alternative.value.value_id, *alternative.value.graph_version, {}});
+    }
+    const std::vector<SemanticReportFunction> report_functions{
+        {get_next, *get_next_graph,
+         "struct Node { Node *next; unsigned int value; };\n"
+         "Node *get_next(Node *p) { return p->next; }"},
+        {choose_next_or_self, *choose_graph,
+         "struct Node { Node *next; unsigned int value; };\n"
+         "Node *choose_next_or_self(Node *p, bool choose_next) {\n"
+         "    return choose_next ? p->next : p;\n"
+         "}"},
+        {caller, *caller_graph,
+         "struct Node { Node *next; unsigned int value; };\n"
+         "unsigned int inspect_children(Node *root, bool choose_next) {\n"
+         "    Node *child = get_next(root);\n"
+         "    observe(child->value);\n"
+         "    Node *selected = choose_next_or_self(root, choose_next);\n"
+         "    return selected->value;\n"
+         "}"}};
+    verify_semantic_reports(*global_dfg, "S1_4InterproceduralChildReturnViews",
+                            "A pointer field LOAD returns a child object through one function, while another "
+                            "function conditionally returns either its own input or that child. Caller fields stay "
+                            "attached to context-qualified object views.",
+                            report_functions, model,
+                            {"The `next` pointer slot is a field of the parent view at +0x00.",
+                             "The returned pointee's four-byte field read remains at +0x08 in a separate view.",
+                             "The conditional RAX result has two guarded source alternatives."},
+                            {"The two possible return owners have compatible observed +0x08 field use."},
+                            {"The returned child is the same object as the parent on every path.",
+                             "The conditional return alternatives are an unconditional ExactBits or SameObject fact."},
+                            std::move(value_flow_origins), std::move(traversal_origins));
+}
+
+/// Verifies comparisons and Boolean operators retain Boolean result evidence independently of operand types.
+/// The fixture uses raw Low P-code only: float and integer values enter separate comparisons, and their predicate
+/// results then feed Boolean operators. This catches accidental propagation of arithmetic operand kinds to outputs.
+TEST(ClassRecoveryStress, ScalarComparisonsProduceBooleanResultsAndTypedOperands) {
+    constexpr std::uint64_t entry = 0x9a0000U;
+    const std::string function_name{"scalar_type_evidence"};
+    const auto float_input = storage("register", 0x80U, 4U);
+    const auto integer_input = storage("register", 0x90U, 4U);
+    const auto float_predicate = storage("unique", entry + 0x100U, 1U);
+    const auto integer_sum = storage("unique", entry + 0x104U, 4U);
+    const auto integer_predicate = storage("unique", entry + 0x108U, 1U);
+    const auto combined_predicate = storage("unique", entry + 0x10cU, 1U);
+    const auto inverted_predicate = storage("unique", entry + 0x110U, 1U);
+    const auto converted_float = storage("unique", entry + 0x114U, 4U);
+    const auto converted_integer = storage("unique", entry + 0x118U, 4U);
+
+    // Keep the inputs distinct so their machine-use evidence cannot be inferred from storage aliasing.
+    auto input = function_input(function_name, "ram", entry, {
+        instruction(function_name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::float_equal, float_predicate,
+                      {float_input, storage("const", 0x3f800000U, 4U)}),
+            operation(PcodeOpcode::float_int_to_float, converted_float, {integer_input}),
+            operation(PcodeOpcode::float_trunc, converted_integer, {float_input}),
+            operation(PcodeOpcode::int_add, integer_sum,
+                      {integer_input, storage("const", 2U, 4U)}),
+            operation(PcodeOpcode::int_less, integer_predicate,
+                      {integer_sum, storage("const", 10U, 4U)}),
+            operation(PcodeOpcode::bool_xor, combined_predicate,
+                      {float_predicate, integer_predicate}),
+            operation(PcodeOpcode::bool_negate, inverted_predicate, {combined_predicate}),
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", entry + 2U, 8U), inverted_predicate}),
+        }, conditional_flow("ram", entry + 2U)),
+        instruction(function_name, Address{AddressSpaceId{"ram"}, entry + 1U}, {
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+        instruction(function_name, Address{AddressSpaceId{"ram"}, entry + 2U}, {
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    input.calling_convention_profile = **profile_result;
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph_result = global_dfg->build_function(input);
+    ASSERT_TRUE(graph_result) << graph_result.error().message;
+    const auto graph = *graph_result;
+    const auto model_result = semantic_service->build(*global_dfg, "scalar-type-evidence-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+
+    // Resolve the function's manifest row once; occurrence IDs are dense only within this exact model generation.
+    const auto manifest = std::ranges::find(model.functions, input.function.key,
+                                            &SemanticFunctionManifest::function);
+    ASSERT_NE(manifest, model.functions.end());
+    const auto function_index = static_cast<std::uint32_t>(manifest - model.functions.begin());
+    /// Checks whether one graph-local value has evidence of a requested interpretation in this function.
+    /// @param value_id Graph-local value ID whose durable occurrence is being inspected.
+    /// @param expected Type-use category that must appear on the mapped model occurrence.
+    /// @return True when the exact function/value occurrence has at least one matching evidence row.
+    const auto has_type = [&](GlobalDfgId value_id, SemanticTypeKind expected) {
+        const auto occurrence = std::ranges::find_if(model.occurrences, [&](const SemanticOccurrence& item) {
+            return item.function_index == function_index && item.kind == SemanticNodeKind::value &&
+                   item.local_id == value_id;
+        });
+        if (occurrence == model.occurrences.end())
+            return false;
+        const auto occurrence_id = static_cast<std::uint32_t>(occurrence - model.occurrences.begin());
+        return std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+            return evidence.subject_occurrence == occurrence_id && evidence.kind == expected;
+        });
+    };
+    /// Checks that one graph-local value has no evidence of an interpretation that would be a false result type.
+    /// @param value_id Graph-local value ID whose durable occurrence is being inspected.
+    /// @param forbidden Type-use category that must not appear on the mapped model occurrence.
+    /// @return True when the exact function/value occurrence has no matching evidence row.
+    const auto lacks_type = [&](GlobalDfgId value_id, SemanticTypeKind forbidden) {
+        const auto occurrence = std::ranges::find_if(model.occurrences, [&](const SemanticOccurrence& item) {
+            return item.function_index == function_index && item.kind == SemanticNodeKind::value &&
+                   item.local_id == value_id;
+        });
+        if (occurrence == model.occurrences.end())
+            return true;
+        const auto occurrence_id = static_cast<std::uint32_t>(occurrence - model.occurrences.begin());
+        return std::ranges::none_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+            return evidence.subject_occurrence == occurrence_id && evidence.kind == forbidden;
+        });
+    };
+
+    const auto float_comparison = std::ranges::find_if(graph->operations, [](const GlobalDfgOperation& operation) {
+        return operation.low_pcode.opcode == PcodeOpcode::float_equal;
+    });
+    const auto integer_addition = std::ranges::find_if(graph->operations, [](const GlobalDfgOperation& operation) {
+        return operation.low_pcode.opcode == PcodeOpcode::int_add;
+    });
+    const auto integer_to_float = std::ranges::find_if(graph->operations, [](const GlobalDfgOperation& operation) {
+        return operation.low_pcode.opcode == PcodeOpcode::float_int_to_float;
+    });
+    const auto float_to_integer = std::ranges::find_if(graph->operations, [](const GlobalDfgOperation& operation) {
+        return operation.low_pcode.opcode == PcodeOpcode::float_trunc;
+    });
+    const auto integer_comparison = std::ranges::find_if(graph->operations, [](const GlobalDfgOperation& operation) {
+        return operation.low_pcode.opcode == PcodeOpcode::int_less;
+    });
+    const auto boolean_xor = std::ranges::find_if(graph->operations, [](const GlobalDfgOperation& operation) {
+        return operation.low_pcode.opcode == PcodeOpcode::bool_xor;
+    });
+    const auto boolean_negate = std::ranges::find_if(graph->operations, [](const GlobalDfgOperation& operation) {
+        return operation.low_pcode.opcode == PcodeOpcode::bool_negate;
+    });
+    const auto conditional_branch = std::ranges::find_if(graph->operations, [](const GlobalDfgOperation& operation) {
+        return operation.low_pcode.opcode == PcodeOpcode::cbranch;
+    });
+    ASSERT_NE(float_comparison, graph->operations.end());
+    ASSERT_NE(integer_addition, graph->operations.end());
+    ASSERT_NE(integer_to_float, graph->operations.end());
+    ASSERT_NE(float_to_integer, graph->operations.end());
+    ASSERT_NE(integer_comparison, graph->operations.end());
+    ASSERT_NE(boolean_xor, graph->operations.end());
+    ASSERT_NE(boolean_negate, graph->operations.end());
+    ASSERT_NE(conditional_branch, graph->operations.end());
+    ASSERT_EQ(float_comparison->inputs.size(), 2U);
+    ASSERT_EQ(integer_addition->inputs.size(), 2U);
+    ASSERT_EQ(integer_to_float->inputs.size(), 1U);
+    ASSERT_EQ(float_to_integer->inputs.size(), 1U);
+    ASSERT_EQ(integer_comparison->inputs.size(), 2U);
+    ASSERT_EQ(boolean_xor->inputs.size(), 2U);
+    ASSERT_EQ(conditional_branch->inputs.size(), 2U);
+    ASSERT_TRUE(float_comparison->output);
+    ASSERT_TRUE(integer_addition->output);
+    ASSERT_TRUE(integer_to_float->output);
+    ASSERT_TRUE(float_to_integer->output);
+    ASSERT_TRUE(integer_comparison->output);
+    ASSERT_TRUE(boolean_xor->output);
+    ASSERT_TRUE(boolean_negate->output);
+
+    EXPECT_TRUE(has_type(float_comparison->inputs[0], SemanticTypeKind::floating_point));
+    EXPECT_TRUE(has_type(float_comparison->output.value(), SemanticTypeKind::boolean_value));
+    EXPECT_TRUE(lacks_type(float_comparison->output.value(), SemanticTypeKind::floating_point));
+    EXPECT_TRUE(has_type(integer_addition->inputs[0], SemanticTypeKind::integer));
+    EXPECT_TRUE(has_type(integer_addition->output.value(), SemanticTypeKind::integer));
+    EXPECT_TRUE(has_type(integer_comparison->output.value(), SemanticTypeKind::boolean_value));
+    EXPECT_TRUE(lacks_type(integer_comparison->output.value(), SemanticTypeKind::integer));
+    EXPECT_TRUE(has_type(integer_to_float->inputs[0], SemanticTypeKind::integer));
+    EXPECT_TRUE(has_type(integer_to_float->output.value(), SemanticTypeKind::floating_point));
+    EXPECT_TRUE(has_type(float_to_integer->inputs[0], SemanticTypeKind::floating_point));
+    EXPECT_TRUE(has_type(float_to_integer->output.value(), SemanticTypeKind::integer));
+    EXPECT_TRUE(has_type(boolean_xor->output.value(), SemanticTypeKind::boolean_value));
+    EXPECT_TRUE(has_type(boolean_negate->output.value(), SemanticTypeKind::boolean_value));
+    EXPECT_TRUE(has_type(conditional_branch->inputs[1], SemanticTypeKind::boolean_value));
+    EXPECT_EQ(model.rule_set_version, "program-semantic-model.rules.v14");
+
+    const auto encoded_model = semantic_service->encode_snapshot(model);
+    ASSERT_TRUE(encoded_model) << encoded_model.error().message;
+    const auto decoded_model = semantic_service->decode_snapshot(*encoded_model);
+    ASSERT_TRUE(decoded_model) << decoded_model.error().message;
+    EXPECT_TRUE(std::ranges::any_of((*decoded_model)->type_evidence, [](const SemanticTypeEvidence& evidence) {
+        return evidence.kind == SemanticTypeKind::boolean_value;
+    })) << "The appended Boolean evidence enum must survive the durable snapshot codec.";
+
+    const std::vector<SemanticReportFunction> report_functions{{
+        input, graph,
+        "bool scalar_type_evidence(float f, unsigned int x) {\n"
+        "    bool a = (f == 1.0f);\n"
+        "    float converted = (float)x;\n"
+        "    unsigned int truncated = (unsigned int)f;\n"
+        "    unsigned int sum = x + 2;\n"
+        "    bool b = (sum < 10);\n"
+        "    if (!(a ^ b)) return 0;\n"
+        "    return 0;\n"
+        "}"}};
+    verify_semantic_reports(*global_dfg, "ScalarComparisonsProduceBooleanResultsAndTypedOperands",
+                            "Floating and integer comparisons constrain their inputs independently from their Boolean "
+                            "results; Boolean XOR and negation preserve predicate use.",
+                            report_functions, model,
+                            {"FLOAT_EQUAL marks its non-constant operands as floating-point and its result as Boolean.",
+                             "FLOAT_INT_TO_FLOAT and FLOAT_TRUNC classify source and destination uses separately.",
+                             "INT_ADD marks its inputs and result as integer, while INT_LESS returns Boolean.",
+                             "Boolean operators and the CBRANCH condition retain Boolean evidence."},
+                            {},
+                            {"Comparison results are classified as floating-point or integer values."});
+}
+
+/// Verifies three adjacent, unaligned bit fields survive extraction, computation, INSERT composition, and STORE.
+/// The fixture uses one 16-bit container with logical spans [0,3), [3,10), and [10,16); it also captures the
+/// transparent route from the middle field through arithmetic into the replacement bits.
+TEST(ClassRecoveryStress, UnalignedBitFieldsKeepReadComputeAndWriteRanges) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t entry = 0x9b0000U;
+    const std::string function_name{"unaligned_bit_fields"};
+    const auto receiver = storage("register", 0x08U, 8U);
+    const auto field_address = storage("unique", entry + 0x100U, 8U);
+    const auto loaded_container = storage("unique", entry + 0x108U, 2U);
+    const auto field_three_bits = storage("unique", entry + 0x110U, 2U);
+    const auto updated_three_bits = storage("unique", entry + 0x112U, 2U);
+    const auto shifted_seven_bits = storage("unique", entry + 0x114U, 2U);
+    const auto field_seven_bits = storage("unique", entry + 0x116U, 2U);
+    const auto updated_seven_bits = storage("unique", entry + 0x118U, 2U);
+    const auto shifted_six_bits = storage("unique", entry + 0x11aU, 2U);
+    const auto field_six_bits = storage("unique", entry + 0x11cU, 2U);
+    const auto inserted_three_bits = storage("unique", entry + 0x120U, 2U);
+    const auto inserted_seven_bits = storage("unique", entry + 0x122U, 2U);
+    const auto recomposed_container = storage("unique", entry + 0x124U, 2U);
+
+    // Each right-shift and mask exposes one exact low-order logical field before its independent use.
+    auto input = function_input(function_name, "ram", entry, {
+        instruction(function_name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::int_add, field_address,
+                      {receiver, storage("const", 3U, 8U)}),
+            operation(PcodeOpcode::load, loaded_container,
+                      {storage("const", 1U, 8U), field_address}, memory_space("ram")),
+            operation(PcodeOpcode::int_and, field_three_bits,
+                      {loaded_container, storage("const", 0x7U, 2U)}),
+            operation(PcodeOpcode::int_add, updated_three_bits,
+                      {field_three_bits, storage("const", 1U, 2U)}),
+            operation(PcodeOpcode::int_right, shifted_seven_bits,
+                      {loaded_container, storage("const", 3U, 2U)}),
+            operation(PcodeOpcode::int_and, field_seven_bits,
+                      {shifted_seven_bits, storage("const", 0x7fU, 2U)}),
+            operation(PcodeOpcode::int_add, updated_seven_bits,
+                      {field_seven_bits, storage("const", 1U, 2U)}),
+            operation(PcodeOpcode::int_right, shifted_six_bits,
+                      {loaded_container, storage("const", 10U, 2U)}),
+            operation(PcodeOpcode::int_and, field_six_bits,
+                      {shifted_six_bits, storage("const", 0x3fU, 2U)}),
+            operation(PcodeOpcode::insert, inserted_three_bits,
+                      {loaded_container, updated_three_bits,
+                       storage("const", 0U, 4U), storage("const", 3U, 4U)}),
+            operation(PcodeOpcode::insert, inserted_seven_bits,
+                      {inserted_three_bits, updated_seven_bits,
+                       storage("const", 3U, 4U), storage("const", 7U, 4U)}),
+            operation(PcodeOpcode::insert, recomposed_container,
+                      {inserted_seven_bits, field_six_bits,
+                       storage("const", 10U, 4U), storage("const", 6U, 4U)}),
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), field_address, recomposed_container}, memory_space("ram")),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph_result = global_dfg->build_function(input);
+    ASSERT_TRUE(graph_result) << graph_result.error().message;
+    const auto graph = *graph_result;
+    const auto model_result = semantic_service->build(*global_dfg, "unaligned-bit-fields-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+
+    const auto* container = find_value(*graph, GlobalDfgValueKind::operation_output,
+                                       StorageLocation{"unique", entry + 0x108U, 2U});
+    const auto* shifted_middle = find_value(*graph, GlobalDfgValueKind::operation_output,
+                                            StorageLocation{"unique", entry + 0x114U, 2U});
+    const auto* middle_field = find_value(*graph, GlobalDfgValueKind::operation_output,
+                                          StorageLocation{"unique", entry + 0x116U, 2U});
+    const auto* updated_middle = find_value(*graph, GlobalDfgValueKind::operation_output,
+                                            StorageLocation{"unique", entry + 0x118U, 2U});
+    const auto* inserted_middle = find_value(*graph, GlobalDfgValueKind::operation_output,
+                                             StorageLocation{"unique", entry + 0x122U, 2U});
+    const auto* recomposed = find_value(*graph, GlobalDfgValueKind::operation_output,
+                                        StorageLocation{"unique", entry + 0x124U, 2U});
+    ASSERT_NE(container, nullptr);
+    ASSERT_NE(shifted_middle, nullptr);
+    ASSERT_NE(middle_field, nullptr);
+    ASSERT_NE(updated_middle, nullptr);
+    ASSERT_NE(inserted_middle, nullptr);
+    ASSERT_NE(recomposed, nullptr);
+
+    // The function has no caller or prior memory definition, so backward flow must stop at the explicit memory
+    // frontier. Forward flow is allowed to be partial at the enclosing function boundary, but it must retain the
+    // complete modeled bit route through computation, INSERT composition, and STORE.
+    const auto backward = global_dfg->backward_value_flow(GlobalDfgValueFlowOrigin{
+        input.function.key, middle_field->id, graph->graph_version, {{0U, 7U}}});
+    const auto forward = global_dfg->forward_value_flow(GlobalDfgValueFlowOrigin{
+        input.function.key, middle_field->id, graph->graph_version, {{0U, 7U}}});
+    EXPECT_TRUE(backward.incomplete);
+    EXPECT_EQ(backward.incomplete_reason, "unresolved_memory_content_range");
+    /// Matches one transparent transition by its exact endpoints, opcode, semantics, and bit-coordinate map.
+    /// @param flow Traversal result containing canonical source-to-destination transitions.
+    /// @param source Source SSA value ID expected on the transition.
+    /// @param destination Destination SSA value ID expected on the transition.
+    /// @param opcode Low P-code operation that witnesses the transition.
+    /// @param semantics Semantic mapping kind expected for the selected bits.
+    /// @param source_bits Exact source interval in least-significant-bit coordinates.
+    /// @param destination_bits Exact destination interval in least-significant-bit coordinates.
+    /// @return True when one returned transition preserves every expected route detail.
+    const auto has_flow_edge = [](const GlobalDfgValueFlowResult& flow, GlobalDfgId source,
+                                  GlobalDfgId destination, PcodeOpcode opcode,
+                                  GlobalDfgValueFlowSemantics semantics,
+                                  GlobalDfgBitRange source_bits, GlobalDfgBitRange destination_bits) {
+        return std::ranges::any_of(flow.transitions, [&](const GlobalDfgValueFlowTransition& transition) {
+            return transition.source && !transition.source->is_operation &&
+                   transition.source->id == source && !transition.destination.is_operation &&
+                   transition.destination.id == destination && transition.operation == opcode &&
+                   transition.semantics == semantics && transition.source_ranges.size() == 1U &&
+                   transition.destination_ranges.size() == 1U && transition.source_ranges.front() == source_bits &&
+                   transition.destination_ranges.front() == destination_bits;
+        });
+    };
+    EXPECT_TRUE(has_flow_edge(backward, container->id, shifted_middle->id,
+                              PcodeOpcode::int_right,
+                              GlobalDfgValueFlowSemantics::extraction_or_composition,
+                              {3U, 10U}, {0U, 7U}));
+    EXPECT_TRUE(forward.incomplete) << "The query reports its enclosing partial boundary instead of hiding it.";
+    EXPECT_FALSE(forward.incomplete_reason.empty());
+    EXPECT_TRUE(has_flow_edge(forward, middle_field->id, updated_middle->id, PcodeOpcode::int_add,
+                              GlobalDfgValueFlowSemantics::computed_dependency, {0U, 7U}, {0U, 16U}));
+    EXPECT_TRUE(has_flow_edge(forward, updated_middle->id, inserted_middle->id, PcodeOpcode::insert,
+                              GlobalDfgValueFlowSemantics::extraction_or_composition, {0U, 7U}, {3U, 10U}));
+    EXPECT_TRUE(has_flow_edge(forward, inserted_middle->id, recomposed->id, PcodeOpcode::insert,
+                              GlobalDfgValueFlowSemantics::extraction_or_composition, {3U, 10U}, {3U, 10U}));
+    EXPECT_TRUE(std::ranges::any_of(model.fields, [](const SemanticFieldObservation& field) {
+        return !field.is_write && field.byte_offset == 3 && field.access_width_bytes == 2U &&
+               field.logical_bits == SemanticBitRange{3U, 10U};
+    })) << "The shifted/masked seven-bit read must remain inside the 16-bit field at memory bits [3,10).";
+    EXPECT_TRUE(std::ranges::any_of(model.fields, [&](const SemanticFieldObservation& field) {
+        return !field.is_write && field.logical_bits == SemanticBitRange{3U, 10U} &&
+               field.content_occurrence && *field.content_occurrence < model.occurrences.size() &&
+               model.occurrences[*field.content_occurrence].local_id == middle_field->id;
+    })) << "The read projection must identify the masked seven-bit value, not the wider LOAD or shifted carrier.";
+    EXPECT_TRUE(std::ranges::any_of(model.fields, [](const SemanticFieldObservation& field) {
+        return field.is_write && field.byte_offset == 3 && field.access_width_bytes == 2U &&
+               field.logical_bits == SemanticBitRange{3U, 10U};
+    })) << "INSERT must retain the same unaligned destination bits in the two-byte STORE.";
+    EXPECT_TRUE(std::ranges::any_of(model.fields, [&](const SemanticFieldObservation& field) {
+        return field.is_write && field.logical_bits == SemanticBitRange{3U, 10U} &&
+               field.content_occurrence && *field.content_occurrence < model.occurrences.size() &&
+               model.occurrences[*field.content_occurrence].local_id == updated_middle->id;
+    })) << "The written seven-bit lane must point back to the incremented value inserted into it.";
+    for (const auto range : {SemanticBitRange{0U, 3U}, SemanticBitRange{3U, 10U},
+                             SemanticBitRange{10U, 16U}}) {
+        EXPECT_TRUE(std::ranges::any_of(model.fields, [&](const SemanticFieldObservation& field) {
+            return !field.is_write && field.byte_offset == 3 && field.logical_bits == range;
+        })) << "Missing read projection for bit range [" << range.begin_bit << ',' << range.end_bit << ").";
+        EXPECT_TRUE(std::ranges::any_of(model.fields, [&](const SemanticFieldObservation& field) {
+            return field.is_write && field.byte_offset == 3 && field.logical_bits == range;
+        })) << "Missing write projection for bit range [" << range.begin_bit << ',' << range.end_bit << ").";
+    }
+    EXPECT_TRUE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::computed_dependency &&
+               relation.source_occurrence < model.occurrences.size() &&
+               model.occurrences[relation.source_occurrence].local_id == middle_field->id &&
+               relation.destination_occurrence < model.occurrences.size() &&
+               model.occurrences[relation.destination_occurrence].local_id == updated_middle->id;
+    })) << "The +1 field update is influence, not an exact source-to-result copy.";
+    EXPECT_TRUE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::exact_bits &&
+               relation.transformation == SemanticTransformationKind::composition &&
+               relation.source_occurrence < model.occurrences.size() &&
+               model.occurrences[relation.source_occurrence].local_id == updated_middle->id &&
+               relation.destination_occurrence < model.occurrences.size() &&
+               model.occurrences[relation.destination_occurrence].local_id == inserted_middle->id &&
+               relation.source_bits == SemanticBitRange{0U, 7U} &&
+               relation.destination_bits == SemanticBitRange{3U, 10U};
+    })) << "The first INSERT maps the updated seven source bits to [3,10) exactly.";
+    EXPECT_TRUE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::exact_bits &&
+               relation.transformation == SemanticTransformationKind::composition &&
+               relation.source_occurrence < model.occurrences.size() &&
+               model.occurrences[relation.source_occurrence].local_id == inserted_middle->id &&
+               relation.destination_occurrence < model.occurrences.size() &&
+               model.occurrences[relation.destination_occurrence].local_id == recomposed->id &&
+               relation.source_bits == SemanticBitRange{3U, 10U} &&
+               relation.destination_bits == SemanticBitRange{3U, 10U};
+    })) << "The next INSERT preserves that field's location through the final container.";
+
+    const auto container_occurrence = std::ranges::find_if(model.occurrences, [&](const SemanticOccurrence& item) {
+        return item.kind == SemanticNodeKind::value && item.local_id == container->id;
+    });
+    ASSERT_NE(container_occurrence, model.occurrences.end());
+    const auto field_occurrence = std::ranges::find_if(model.occurrences, [&](const SemanticOccurrence& item) {
+        return item.kind == SemanticNodeKind::value && item.local_id == middle_field->id;
+    });
+    ASSERT_NE(field_occurrence, model.occurrences.end());
+    const std::vector<SemanticReportFunction> report_functions{{
+        input, graph,
+        "struct PackedFlags { unsigned short low:3; unsigned short mode:7; unsigned short tail:6; };\n"
+        "void update(PackedFlags *p) {\n"
+        "    p->low += 1;\n"
+        "    p->mode += 1;\n"
+        "    write_16_bits((addr)p + 3, compose(p->low, p->mode, p->tail));\n"
+        "}"}};
+    verify_semantic_reports(
+        *global_dfg, "UnalignedBitFieldsKeepReadComputeAndWriteRanges",
+        "One unaligned 16-bit memory container holds adjacent 3-, 7-, and 6-bit uses. The middle field is shifted, "
+        "masked, incremented, inserted back at bit offset three, and stored without widening its logical field span.",
+        report_functions, model,
+        {"Reads and writes retain logical ranges [0,3), [3,10), and [10,16) over the same two-byte access.",
+         "The seven-bit +1 is computed influence, while INSERT preserves its exact destination placement.",
+         "Read and write field rows point to the exact extracted and updated lane values, not a wide container."},
+        {"These spans are packed-field candidates supported by Low P-code, not proof of a source-language declaration."},
+        {"The middle field is aligned to a byte boundary.",
+         "The arithmetic update is an exact copy of the input field."},
+        {GlobalDfgValueFlowOrigin{input.function.key, container->id, graph->graph_version, {{0U, 16U}}},
+         GlobalDfgValueFlowOrigin{input.function.key, middle_field->id, graph->graph_version, {{0U, 7U}}},
+         GlobalDfgValueFlowOrigin{input.function.key, updated_middle->id, graph->graph_version, {{0U, 7U}}}},
+        {GlobalDfgSliceOrigin{input.function.key, middle_field->id, false, graph->graph_version}});
+
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "global_dfg.query.forward_value_flow";
+    })) << "The unaligned field must be analyzed through the transparent range-flow query.";
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "global_dfg.query.backward_value_flow";
+    })) << "Packed STORE lanes must be projected through the reverse transparent range-flow query.";
+}
+
+/// Verifies automatic semantic indexing and Global DFG traversal propagate one pointer through a ten-thousand-function direct-call relay.
+/// The test uses one batch publication so the fixture measures whole-program analysis, deep route identities, and
+/// bounded compatibility chains rather than repeatedly rebuilding cross-function indexes during setup.
+TEST(ClassRecoveryScale, TenThousandFunctionRelayUsesIterativePointerTransfer) {
+    constexpr std::size_t function_count = 10000U;
+    constexpr std::uint64_t first_entry = 0xa00000U;
+    constexpr std::uint64_t entry_stride = 0x10U;
+    constexpr std::size_t middle_index = function_count / 2U;
+    constexpr std::size_t leaf_index = function_count - 1U;
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    const auto profile = **profile_result;
+
+    std::vector<GlobalDfgFunctionInput> inputs;
+    inputs.reserve(function_count);
+    std::vector<GlobalDfgFunctionInput> report_inputs;
+    report_inputs.reserve(3U);
+    for (std::size_t index = 0U; index < function_count; ++index) {
+        const auto entry = first_entry + static_cast<std::uint64_t>(index) * entry_stride;
+        const auto name = "relay_" + std::to_string(index);
+        GlobalDfgFunctionInput input;
+        if (index == leaf_index) {
+            const auto address = storage("unique", entry + 0x100U, 8U);
+            const auto contents = storage("unique", entry + 0x108U, 4U);
+            input = function_input(name, "ram", entry, {
+                instruction(name, Address{AddressSpaceId{"ram"}, entry}, {
+                    operation(PcodeOpcode::int_add, address,
+                              {storage("register", 0x08U, 8U), storage("const", 0x10U, 8U)}),
+                    operation(PcodeOpcode::load, contents,
+                              {storage("const", 1U, 8U), address}, memory_space("ram")),
+                    operation(PcodeOpcode::copy, storage("register", 0U, 4U), {contents}),
+                    operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+                }, return_flow()),
+            });
+        } else {
+            const auto target = entry + entry_stride;
+            const auto forwarded_pointer = storage("unique", entry + 0x100U, 8U);
+            input = function_input(name, "ram", entry, {
+                one_operation_instruction(
+                    name, "ram", entry,
+                    operation(PcodeOpcode::copy, forwarded_pointer, {storage("register", 0x08U, 8U)})),
+                one_operation_instruction(
+                    name, "ram", entry + 1U,
+                    operation(PcodeOpcode::call, std::nullopt, {storage("const", target, 8U)}),
+                    FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, target}, std::nullopt, true, false}),
+                one_operation_instruction(
+                    name, "ram", entry + 2U,
+                    operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+            });
+        }
+        input.calling_convention_profile = profile;
+        if (index == 0U || index == middle_index || index == leaf_index)
+            report_inputs.push_back(input);
+        inputs.push_back(std::move(input));
+    }
+
+    telemetry::SpanCaptureScope spans;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph_batch = global_dfg->build_functions(inputs);
+    ASSERT_TRUE(graph_batch) << graph_batch.error().message;
+    ASSERT_EQ(graph_batch->size(), function_count);
+
+    std::vector<SemanticReportFunction> report_functions;
+    report_functions.reserve(3U);
+    for (const auto selected_index : std::array<std::size_t, 3U>{0U, middle_index, leaf_index}) {
+        const auto& graph = (*graph_batch)[selected_index];
+        ASSERT_TRUE(graph);
+        report_functions.push_back(SemanticReportFunction{
+            std::move(report_inputs[report_functions.size()]), graph,
+            selected_index == 0U ? "// First function: the incoming RCX pointer is forwarded by the direct call."
+            : selected_index == middle_index ? "// Middle function: no local pointer copy interrupts the call relay."
+                                             : "// Leaf function: read the four-byte field at receiver offset +0x10."});
+    }
+    inputs.clear();
+    inputs.shrink_to_fit();
+
+    ClassRecoveryBuildPolicy policy;
+    policy.maximum_pointer_depth = 4U;
+    policy.maximum_work_items = 2000000U;
+    policy.maximum_occurrences = 2000000U;
+    policy.query.maximum_visited_states = 1000000U;
+    const auto model_result = semantic_service->build(*global_dfg, "scale-ten-thousand-function-relay-v1", policy);
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    std::ostringstream frontier_summary;
+    frontier_summary << "functions=" << model.functions.size() << ", occurrences=" << model.occurrences.size()
+                     << ", relations=" << model.relations.size() << ", contexts=" << model.contexts.size()
+                     << ", object_groups=" << model.object_groups.size() << ", type_evidence="
+                     << model.type_evidence.size() << ", pointer_depth="
+                     << model.statistics.pointer_propagation_depth << "; ";
+    std::map<std::string, std::size_t, std::less<>> frontier_counts;
+    for (const auto& frontier : model.frontiers)
+        ++frontier_counts[frontier.reason];
+    for (const auto& [reason, count] : frontier_counts)
+        frontier_summary << reason << "=" << count << "; ";
+    for (const auto& span : spans.spans()) {
+        if (span.name != "class_recovery.type_constraints")
+            continue;
+        const auto pointer_states = std::ranges::find(span.attributes, "class_recovery.pointer_states",
+                                                       &telemetry::Field::key);
+        if (pointer_states != span.attributes.end() && std::holds_alternative<std::int64_t>(pointer_states->value))
+            frontier_summary << "propagated_states=" << std::get<std::int64_t>(pointer_states->value) << "; ";
+    }
+    for (const auto& frontier : model.frontiers | std::views::take(8U))
+        frontier_summary << "\n" << frontier.reason << ": " << frontier.explanation;
+    ASSERT_TRUE(model.complete) << "A fully installed direct-call relay must not produce an analysis frontier: "
+                                << frontier_summary.str();
+    EXPECT_EQ(model.statistics.functions_scanned, function_count);
+    EXPECT_EQ(model.fields.size(), 1U);
+    ASSERT_EQ(model.functions.size(), function_count);
+
+    const auto root_manifest = std::ranges::find_if(model.functions, [&](const SemanticFunctionManifest& function) {
+        return function.function.entry.offset == first_entry;
+    });
+    const auto leaf_manifest = std::ranges::find_if(model.functions, [&](const SemanticFunctionManifest& function) {
+        return function.function.entry.offset == first_entry + leaf_index * entry_stride;
+    });
+    ASSERT_NE(root_manifest, model.functions.end());
+    ASSERT_NE(leaf_manifest, model.functions.end());
+    const auto root_function_index = static_cast<std::uint32_t>(root_manifest - model.functions.begin());
+    const auto leaf_function_index = static_cast<std::uint32_t>(leaf_manifest - model.functions.begin());
+    const auto root_graph = (*graph_batch)[0U];
+    const auto leaf_graph = (*graph_batch)[leaf_index];
+    const auto root_value = std::ranges::find_if(root_graph->values, [](const GlobalDfgValue& value) {
+        return value.kind == GlobalDfgValueKind::local_entry &&
+               value.storage == StorageLocation{"register", 0x08U, 8U};
+    });
+    ASSERT_NE(root_value, root_graph->values.end());
+
+    // Traverse the real full-depth flow separately from the report's bounded overview so the acceptance gate proves
+    // both the semantic model's iterative propagation and the source DFG's exact parent-linked route reconstruction.
+    GlobalDfgQueryPolicy traversal_policy;
+    traversal_policy.maximum_call_depth = function_count + 1U;
+    traversal_policy.maximum_visited_states = 1000000U;
+    traversal_policy.maximum_materialized_call_chain_depth = 32U;
+    const auto traversal = global_dfg->forward_slice(
+        GlobalDfgSliceOrigin{root_graph->function, root_value->id, false, root_graph->graph_version},
+        traversal_policy);
+    // A caller-saved RCX value also asks the slice to resolve post-call state; that separate recursive return-effect
+    // query reaches the service's stack-safety cap, while the iterative argument-binding route reaches the leaf.
+    EXPECT_TRUE(traversal.incomplete);
+    EXPECT_EQ(traversal.incomplete_reason, "call_depth_or_cycle");
+    EXPECT_GE(std::ranges::count_if(traversal.edges, [](const GlobalDfgSliceEdge& edge) {
+                  return edge.kind == GlobalDfgEdgeKind::call_argument_binding;
+              }),
+              function_count - 1U)
+        << "Every relay boundary must remain reachable as a typed argument-binding edge.";
+    const auto deepest_context = std::ranges::max_element(
+        traversal.call_contexts, {}, &GlobalDfgSliceCallContext::depth);
+    ASSERT_NE(deepest_context, traversal.call_contexts.end());
+    ASSERT_EQ(deepest_context->depth, leaf_index)
+        << "The traversal must carry the selected call context through all 9,999 direct-call boundaries.";
+    const auto deepest_route = materialize_slice_call_context(traversal, deepest_context->id);
+    ASSERT_TRUE(deepest_route);
+    ASSERT_EQ(deepest_route->size(), leaf_index);
+    EXPECT_EQ(deepest_route->back(), deepest_context->call_site);
+    const auto deepest_binding = std::ranges::find_if(traversal.edges, [&](const GlobalDfgSliceEdge& edge) {
+        return edge.kind == GlobalDfgEdgeKind::call_argument_binding &&
+               edge.call_context_id == deepest_context->id;
+    });
+    ASSERT_NE(deepest_binding, traversal.edges.end());
+    EXPECT_TRUE(deepest_binding->call_chain_truncated);
+    EXPECT_TRUE(deepest_binding->call_chain.empty());
+    const auto leaf_load = std::ranges::find_if(leaf_graph->operations, [](const GlobalDfgOperation& operation) {
+        return operation.low_pcode.opcode == PcodeOpcode::load;
+    });
+    ASSERT_NE(leaf_load, leaf_graph->operations.end());
+    EXPECT_TRUE(std::ranges::any_of(traversal.nodes, [&](const GlobalDfgNodeRef& node) {
+        return node.function == leaf_graph->function && node.is_operation && node.id == leaf_load->id;
+    })) << "The root RCX value must reach the leaf's actual field LOAD, not stop at call-entry bindings.";
+
+    const auto root_entry = std::ranges::find_if(model.occurrences, [&](const SemanticOccurrence& occurrence) {
+        return occurrence.function_index == root_function_index && occurrence.kind == SemanticNodeKind::value &&
+               occurrence.local_id == root_value->id;
+    });
+    ASSERT_NE(root_entry, model.occurrences.end());
+    const auto root_entry_occurrence = static_cast<std::uint32_t>(root_entry - model.occurrences.begin());
+    EXPECT_TRUE(std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+        return evidence.subject_occurrence == root_entry_occurrence &&
+               evidence.kind == SemanticTypeKind::data_pointer && evidence.bit_width == 64U;
+    })) << "The pointer seed at the leaf must propagate backward through all exact call-argument transfers.";
+    EXPECT_GE(model.statistics.pointer_propagation_depth, leaf_index);
+
+    std::set<std::pair<std::uint64_t, std::uint64_t>> relay_edges;
+    for (const auto& relation : model.relations) {
+        if (relation.kind != SemanticRelationKind::call_argument ||
+            relation.source_occurrence >= model.occurrences.size() ||
+            relation.destination_occurrence >= model.occurrences.size())
+            continue;
+        const auto& source = model.occurrences[relation.source_occurrence];
+        const auto& destination = model.occurrences[relation.destination_occurrence];
+        if (source.function_index >= model.functions.size() || destination.function_index >= model.functions.size())
+            continue;
+        const auto source_entry = model.functions[source.function_index].function.entry.offset;
+        const auto destination_entry = model.functions[destination.function_index].function.entry.offset;
+        if (destination_entry == source_entry + entry_stride)
+            relay_edges.emplace(source_entry, destination_entry);
+    }
+    EXPECT_EQ(relay_edges.size(), function_count - 1U)
+        << "Each adjacent caller/callee pair must retain its own matched argument binding without cloning functions.";
+    ASSERT_EQ(model.fields.front().byte_offset, 0x10);
+    ASSERT_EQ(model.fields.front().access_width_bytes, 4U);
+    ASSERT_LT(model.fields.front().operation_occurrence, model.occurrences.size());
+    EXPECT_EQ(model.occurrences[model.fields.front().operation_occurrence].function_index, leaf_function_index);
+
+    const auto root_call = std::ranges::find_if(root_graph->call_boundaries, [&](const GlobalDfgCallBoundary& call) {
+        return call.direct_target == first_entry + entry_stride;
+    });
+    ASSERT_NE(root_call, root_graph->call_boundaries.end());
+    GlobalDfgQueryPolicy root_call_policy;
+    root_call_policy.expected_graph_version = root_graph->graph_version;
+    root_call_policy.expected_target_snapshot_version = model.target_snapshot_version;
+    const auto root_argument = global_dfg->resolve_call_input(
+        root_call->id, GlobalDfgLocation{StorageLocation{"register", 0x08U, 8U}, false, {}}, root_call_policy);
+    ASSERT_TRUE(root_argument);
+    EXPECT_FALSE(root_argument->has_unresolved_remainder) << root_argument->incomplete_reason;
+    ASSERT_EQ(root_argument->alternatives.size(), 1U);
+    EXPECT_EQ(root_argument->alternatives.front().value.function, root_graph->function);
+    EXPECT_EQ(root_argument->alternatives.front().value.kind, GlobalDfgValueKind::local_entry);
+    EXPECT_EQ(root_argument->alternatives.front().value.storage, root_value->storage);
+
+    const auto deep_route_observation =
+        "Dedicated 10,000-function forward traversal: states=" + std::to_string(traversal.visited_states) +
+        ", nodes=" + std::to_string(traversal.nodes.size()) + ", edges=" +
+        std::to_string(traversal.edges.size()) + ", interned call contexts=" +
+        std::to_string(traversal.call_contexts.size()) + ", deepest exact route=" +
+        std::to_string(deepest_context->depth) +
+        " call sites; the leaf LOAD is reached. The overall result is correctly marked partial because separate "
+        "caller-saved return-state expansion reaches call_depth_or_cycle.";
+    verify_semantic_reports(
+        *global_dfg, "TenThousandFunctionRelayUsesIterativePointerTransfer",
+        "A 10,000-function direct-call chain carries one Win64 RCX object pointer to a leaf field read. The model "
+        "must preserve every adjacent ABI binding, propagate the pointer interpretation to the root without host "
+        "recursion, and retain the leaf's +0x10 four-byte field.",
+        report_functions, model,
+        {"All 10,000 graph manifests are scanned in one model generation.",
+         "Exactly 9,999 adjacent call-argument relations connect the root to the leaf.",
+         "The root RCX entry is recognized as a 64-bit data pointer from the leaf field use.",
+         "Global DFG forward traversal reaches the leaf LOAD and reconstructs the 9,999-call route from compact context IDs.",
+         "The sole field observation belongs to the leaf at +0x10 with a four-byte access width."},
+        {},
+        {"The analyzer clones a local DFG per callsite.",
+         "The pointer-transfer closure stops at the nested pointer-field depth of four."},
+        {},
+        {{root_graph->function, root_value->id, false, root_graph->graph_version}},
+        {"The model relation scan forms a complete 9,999-edge call-argument chain; the raw resolver independently "
+         "checks the root edge maps the child's RCX formal to the root's real local-entry value.",
+         deep_route_observation},
+        128U);
+
+}
+
+/// Verifies the S1.16 negative oracle: identical measured shapes can be shared without asserting one nominal type.
+/// The test checks explicit Win64 machine accesses first, then pins each semantic field to its source P-code node;
+/// this prevents a report or recovered shape from passing by matching only aggregate field counts.
+TEST(ClassRecoveryStress, SameLayoutDifferentTypesRemainSeparateInterpretations) {
+    constexpr std::uint64_t left_entry = 0xA41000U;
+    constexpr std::uint64_t right_entry = 0xA41100U;
+    constexpr std::uint64_t field_read_ordinal = 1U;
+    const std::string left_name{"same_shape_left_reader"};
+    const std::string right_name{"same_shape_right_reader"};
+    auto left_input = same_shape_reader(left_name, left_entry);
+    auto right_input = same_shape_reader(right_name, right_entry);
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    const auto profile = **profile_result;
+    left_input.calling_convention_profile = profile;
+    right_input.calling_convention_profile = profile;
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto left_graph_result = global_dfg->build_function(left_input);
+    ASSERT_TRUE(left_graph_result) << left_graph_result.error().message;
+    const auto right_graph_result = global_dfg->build_function(right_input);
+    ASSERT_TRUE(right_graph_result) << right_graph_result.error().message;
+    const auto left_graph = *left_graph_result;
+    const auto right_graph = *right_graph_result;
+    std::vector<SemanticReportFunction> report_functions{
+        {left_input, left_graph,
+         "struct LeftRecord { unsigned char reserved[0x20]; unsigned int observed; };\n"
+         "unsigned int inspect_left(LeftRecord *p) { return p->observed; }"},
+        {right_input, right_graph,
+         "struct RightRecord { unsigned char reserved[0x20]; unsigned int observed; };\n"
+         "unsigned int inspect_right(RightRecord *p) { return p->observed; }"},
+    };
+
+    FixtureOracleManifest manifest;
+    manifest.case_id = "S1.16_same_layout_different_types";
+    manifest.abi_profile_id = profile.id;
+    manifest.pointer_width_bits = 64U;
+    manifest.machine_accesses = {
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{left_input.function.key, Address{AddressSpaceId{"ram"}, left_entry},
+                                   field_read_ordinal},
+            4U, false, 0x20},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{right_input.function.key, Address{AddressSpaceId{"ram"}, right_entry},
+                                   field_read_ordinal},
+            4U, false, 0x20},
+    };
+    manifest.fields = {
+        FixtureExpectedField{
+            FixtureOperationAnchor{left_input.function.key, Address{AddressSpaceId{"ram"}, left_entry},
+                                   field_read_ordinal},
+            0x20, 4U, std::nullopt, false, SemanticEvidenceStrength::must},
+        FixtureExpectedField{
+            FixtureOperationAnchor{right_input.function.key, Address{AddressSpaceId{"ram"}, right_entry},
+                                   field_read_ordinal},
+            0x20, 4U, std::nullopt, false, SemanticEvidenceStrength::must},
+    };
+
+    const auto find_receiver = [](const GlobalDfgLocalGraph& graph) -> const GlobalDfgValue* {
+        const auto found = std::ranges::find_if(graph.values, [](const GlobalDfgValue& value) {
+            return value.kind == GlobalDfgValueKind::local_entry &&
+                   value.storage == StorageLocation{"register", 0x08U, 8U};
+        });
+        return found == graph.values.end() ? nullptr : &*found;
+    };
+    const auto* left_receiver = find_receiver(*left_graph);
+    const auto* right_receiver = find_receiver(*right_graph);
+    ASSERT_NE(left_receiver, nullptr) << "The machine fixture must expose the actual first Win64 pointer slot.";
+    ASSERT_NE(right_receiver, nullptr);
+    manifest.relations = {
+        FixtureExpectedRelation{
+            FixtureNodeAnchor{left_input.function.key, SemanticNodeKind::value, left_receiver->id},
+            FixtureNodeAnchor{right_input.function.key, SemanticNodeKind::value, right_receiver->id},
+            SemanticRelationKind::same_type, FixtureOracleCertainty::must_not,
+            SemanticEvidenceStrength::must, true},
+        FixtureExpectedRelation{
+            FixtureNodeAnchor{left_input.function.key, SemanticNodeKind::value, left_receiver->id},
+            FixtureNodeAnchor{right_input.function.key, SemanticNodeKind::value, right_receiver->id},
+            SemanticRelationKind::same_object, FixtureOracleCertainty::must_not,
+            SemanticEvidenceStrength::must, true},
+    };
+
+    // Machine facts are a prerequisite: the independent oracle must confirm each exact four-byte read before the
+    // semantic model is allowed to claim a shared shape or reject nominal unification.
+    verify_fixture_machine_manifest(manifest, report_functions);
+    const auto model_result = semantic_service->build(*global_dfg, manifest.case_id);
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    verify_fixture_semantic_manifest(manifest, model, report_functions);
+
+    const auto field_for = [&](const FunctionKey& function) {
+        return std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& field) {
+            if (field.operation_occurrence >= model.occurrences.size())
+                return false;
+            const auto function_index = model.occurrences[field.operation_occurrence].function_index;
+            return function_index < model.functions.size() && model.functions[function_index].function == function;
+        });
+    };
+    const auto left_field = field_for(left_input.function.key);
+    const auto right_field = field_for(right_input.function.key);
+    ASSERT_NE(left_field, model.fields.end());
+    ASSERT_NE(right_field, model.fields.end());
+    ASSERT_NE(left_field->owner_group, right_field->owner_group)
+        << "Equal offsets and widths are structural compatibility evidence, not one runtime object.";
+    const auto& left_group = model.object_groups[left_field->owner_group];
+    const auto& right_group = model.object_groups[right_field->owner_group];
+    ASSERT_TRUE(left_group.observed_layout_shape);
+    ASSERT_TRUE(right_group.observed_layout_shape);
+    EXPECT_EQ(left_group.observed_layout_shape, right_group.observed_layout_shape)
+        << "The index should still expose the reusable measured shape for downstream class/type analysis.";
+    ASSERT_LT(*left_group.observed_layout_shape, model.observed_layout_shapes.size());
+    const auto& shared_shape = model.observed_layout_shapes[*left_group.observed_layout_shape];
+    EXPECT_EQ(shared_shape.fields.size(), 1U);
+    EXPECT_EQ(shared_shape.object_groups, (std::vector<std::uint32_t>{left_field->owner_group,
+                                                                      right_field->owner_group}));
+    EXPECT_EQ(shared_shape.support_field_indexes.size(), 2U);
+
+    verify_semantic_reports(
+        *global_dfg, "SameLayoutDifferentTypesRemainSeparateInterpretations",
+        "Two unrelated machine entry values have identical four-byte read layouts. The model may share their "
+        "observed-shape candidate, but it must preserve separate object views and avoid nominal type or allocation "
+        "equality without supporting evidence.",
+        report_functions, model,
+        {"The independent typed manifest confirms both Win64 readers perform a four-byte read at +0x20.",
+         "Each field row is tied to the exact Low P-code operation that produced the raw memory access.",
+         "Both object views share one deduplicated observed-layout shape with two provenance rows."},
+        {"A downstream analyzer may use the shared shape as compatibility evidence."},
+        {"Matching offsets and widths prove SameType.",
+         "Separate function-entry values prove SameObject."});
+}
+
+/// Verifies S3.5 preserves tagged-pointer masking as a computed transformation, never as exact pointer identity.
+/// The independent manifest anchors both memory operations and requires the pointee field to remain owned by the
+/// transformed pointer view rather than flattening its +0x10 displacement into the wrapper object.
+TEST(ClassRecoveryStress, TaggedPointerMaskKeepsBitMappingAndPointeeOwnerSeparate) {
+    constexpr std::uint64_t entry = 0xA42000U;
+    const std::string name{"tagged_pointer_reader"};
+    auto input = tagged_pointer_reader(name, entry);
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    const auto profile = **profile_result;
+    input.calling_convention_profile = profile;
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph_result = global_dfg->build_function(input);
+    ASSERT_TRUE(graph_result) << graph_result.error().message;
+    const auto graph = *graph_result;
+    std::vector<SemanticReportFunction> report_functions{{
+        input, graph,
+        "struct TaggedOwner { unsigned long long tagged_child; };\n"
+        "struct Child { unsigned int value_0x10; };\n"
+        "unsigned int read_tagged(TaggedOwner *p) {\n"
+        "    Child *child = (Child *)(p->tagged_child & ~0x7ULL);\n"
+        "    return child->value_0x10;\n"
+        "}"}};
+
+    FixtureOracleManifest manifest;
+    manifest.case_id = "S3.5_tagged_pointer_mask";
+    manifest.abi_profile_id = profile.id;
+    manifest.pointer_width_bits = 64U;
+    manifest.machine_accesses = {
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{input.function.key, Address{AddressSpaceId{"ram"}, entry}, 1U},
+            8U, false, 0},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{input.function.key, Address{AddressSpaceId{"ram"}, entry}, 4U},
+            4U, false, 0x10},
+    };
+    manifest.fields = {
+        FixtureExpectedField{
+            FixtureOperationAnchor{input.function.key, Address{AddressSpaceId{"ram"}, entry}, 1U},
+            0, 8U, std::nullopt, false, SemanticEvidenceStrength::must},
+        FixtureExpectedField{
+            FixtureOperationAnchor{input.function.key, Address{AddressSpaceId{"ram"}, entry}, 4U},
+            0x10, 4U, std::nullopt, false, SemanticEvidenceStrength::must},
+    };
+    manifest.frontiers = {
+        FixtureExpectedFrontier{"opaque_address_root", input.function.key},
+    };
+    const auto value_for_storage = [&](const StorageLocation& location) -> const GlobalDfgValue* {
+        const auto found = std::ranges::find_if(graph->values, [&](const GlobalDfgValue& candidate) {
+            return candidate.storage == location;
+        });
+        return found == graph->values.end() ? nullptr : &*found;
+    };
+    const auto* tagged_value = value_for_storage(storage("unique", entry + 0x108U, 8U));
+    const auto* untagged_value = value_for_storage(storage("unique", entry + 0x110U, 8U));
+    ASSERT_NE(tagged_value, nullptr);
+    ASSERT_NE(untagged_value, nullptr);
+    const FixtureNodeAnchor tagged_anchor{input.function.key, SemanticNodeKind::value, tagged_value->id};
+    const FixtureNodeAnchor untagged_anchor{input.function.key, SemanticNodeKind::value, untagged_value->id};
+    manifest.relations = {
+        FixtureExpectedRelation{tagged_anchor, untagged_anchor, SemanticRelationKind::exact_bits,
+                                FixtureOracleCertainty::must, SemanticEvidenceStrength::must, false,
+                                SemanticTransformationKind::mask, SemanticBitRange{3U, 64U},
+                                SemanticBitRange{3U, 64U}},
+        FixtureExpectedRelation{tagged_anchor, untagged_anchor, SemanticRelationKind::exact_bits,
+                                FixtureOracleCertainty::must_not, SemanticEvidenceStrength::must, false,
+                                std::nullopt, SemanticBitRange{0U, 64U}, SemanticBitRange{0U, 64U}},
+    };
+    verify_fixture_machine_manifest(manifest, report_functions);
+
+    const auto model_result = semantic_service->build(*global_dfg, manifest.case_id);
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    verify_fixture_semantic_manifest(manifest, model, report_functions);
+    const auto tagged_occurrence = fixture_occurrence(model, tagged_anchor);
+    const auto untagged_occurrence = fixture_occurrence(model, untagged_anchor);
+    ASSERT_TRUE(tagged_occurrence);
+    ASSERT_TRUE(untagged_occurrence);
+    const auto exact_identity = std::ranges::find_if(model.exact_value_groups, [&](const auto& group) {
+        return std::ranges::find(group.members, *tagged_occurrence) != group.members.end() &&
+               std::ranges::find(group.members, *untagged_occurrence) != group.members.end();
+    });
+    EXPECT_EQ(exact_identity, model.exact_value_groups.end())
+        << "Clearing tag bits must not union the raw and transformed pointer into one exact-value class.";
+
+    const auto slot_field = std::ranges::find_if(model.fields, [](const SemanticFieldObservation& field) {
+        return !field.is_write && field.byte_offset == 0 && field.access_width_bytes == 8U;
+    });
+    const auto pointee_field = std::ranges::find_if(model.fields, [](const SemanticFieldObservation& field) {
+        return !field.is_write && field.byte_offset == 0x10 && field.access_width_bytes == 4U;
+    });
+    ASSERT_NE(slot_field, model.fields.end());
+    ASSERT_NE(pointee_field, model.fields.end());
+    EXPECT_NE(slot_field->owner_group, pointee_field->owner_group)
+        << "The dereferenced child field is not an adjacent byte range in TaggedOwner.";
+    EXPECT_TRUE(std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+        return evidence.subject_occurrence == *untagged_occurrence &&
+               evidence.kind == SemanticTypeKind::data_pointer;
+    })) << "The transformed value may be used as a data pointer without claiming exact identity to tagged bits.";
+    EXPECT_FALSE(std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+        return evidence.subject_occurrence == *tagged_occurrence &&
+               evidence.kind == SemanticTypeKind::data_pointer;
+    })) << "The raw tagged bits must not inherit the dereferenced pointer role before normalization.";
+
+    verify_semantic_reports(
+        *global_dfg, "TaggedPointerMaskKeepsBitMappingAndPointeeOwnerSeparate",
+        "A tagged pointer is loaded from an owner slot, normalized by clearing three low bits, and dereferenced. "
+        "The index preserves the mask transformation and child owner while refusing to label the bitwise result as "
+        "an exact copy of the tagged input.",
+        report_functions,
+        model,
+        {"The tagged-pointer slot is an exact eight-byte read at +0x00.",
+         "The pointee payload is a separate four-byte read at +0x10 from the transformed pointer view.",
+         "The upper bits retain an exact range map while the full transform remains explicitly marked as a mask.",
+         "An opaque-address frontier keeps the exact child view while recording that its parent-object relation is unresolved."},
+        {"The mask may represent alignment-tag removal before dereference."},
+        {"Clearing tag bits is a full-width exact copy or exact-value identity.",
+         "The pointee's +0x10 read is a field at +0x10 in the wrapper object."},
+        {},
+        {{input.function.key, tagged_value->id, false, graph->graph_version}},
+        {"Forward provenance from the tagged LOAD reaches the mask operation, address calculation, and pointee LOAD."});
+}
+
+/// Verifies S3.5 keeps a signed relative offset as scalar data while treating the computed pointee as a separate view.
+/// The field displacement inside the pointee remains exact, but the relation from the encoded offset to that object
+/// is explicitly unresolved because the runtime-relative target is data-dependent.
+TEST(ClassRecoveryStress, RelativePointerKeepsEncodedOffsetAndPointeeViewSeparate) {
+    constexpr std::uint64_t entry = 0xA43000U;
+    const std::string name{"relative_pointer_reader"};
+    auto input = relative_pointer_reader(name, entry);
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    const auto profile = **profile_result;
+    input.calling_convention_profile = profile;
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph_result = global_dfg->build_function(input);
+    ASSERT_TRUE(graph_result) << graph_result.error().message;
+    const auto graph = *graph_result;
+    std::vector<SemanticReportFunction> report_functions{{
+        input, graph,
+        "struct RelativeOwner { int relative_child; };\n"
+        "struct RelativeChild { unsigned int payload_0x10; };\n"
+        "unsigned int read_relative(RelativeOwner *p) {\n"
+        "    int *relative = (int *)((char *)&p->relative_child + p->relative_child);\n"
+        "    return *(unsigned int *)((char *)relative + 0x10);\n"
+        "}"}};
+
+    FixtureOracleManifest manifest;
+    manifest.case_id = "S3.5_signed_relative_pointer";
+    manifest.abi_profile_id = profile.id;
+    manifest.pointer_width_bits = 64U;
+    manifest.machine_accesses = {
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{input.function.key, Address{AddressSpaceId{"ram"}, entry}, 1U},
+            4U, false, 0x08},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{input.function.key, Address{AddressSpaceId{"ram"}, entry}, 5U},
+            4U, false, std::nullopt},
+    };
+    manifest.fields = {
+        FixtureExpectedField{
+            FixtureOperationAnchor{input.function.key, Address{AddressSpaceId{"ram"}, entry}, 1U},
+            0x08, 4U, std::nullopt, false, SemanticEvidenceStrength::must},
+        FixtureExpectedField{
+            FixtureOperationAnchor{input.function.key, Address{AddressSpaceId{"ram"}, entry}, 5U},
+            0x10, 4U, std::nullopt, false, SemanticEvidenceStrength::must},
+    };
+    manifest.frontiers = {FixtureExpectedFrontier{"opaque_address_root", input.function.key}};
+    verify_fixture_machine_manifest(manifest, report_functions);
+    EXPECT_EQ(recode::services::global_dfg::report::report_category_for_name(
+                  "RelativePointerKeepsEncodedOffsetAndPointeeViewSeparate"),
+              "memory");
+
+    const auto model_result = semantic_service->build(*global_dfg, manifest.case_id);
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    verify_fixture_semantic_manifest(manifest, model, report_functions);
+    const auto value_at = [&](const StorageLocation& location) -> const GlobalDfgValue* {
+        const auto found = std::ranges::find_if(graph->values, [&](const GlobalDfgValue& candidate) {
+            return candidate.storage == location;
+        });
+        return found == graph->values.end() ? nullptr : &*found;
+    };
+    const auto* encoded_offset = value_at(storage("unique", entry + 0x108U, 4U));
+    const auto* computed_pointer = value_at(storage("unique", entry + 0x118U, 8U));
+    ASSERT_NE(encoded_offset, nullptr);
+    ASSERT_NE(computed_pointer, nullptr);
+    const auto encoded_occurrence = fixture_occurrence(
+        model, FixtureNodeAnchor{input.function.key, SemanticNodeKind::value, encoded_offset->id});
+    const auto pointer_occurrence = fixture_occurrence(
+        model, FixtureNodeAnchor{input.function.key, SemanticNodeKind::value, computed_pointer->id});
+    ASSERT_TRUE(encoded_occurrence);
+    ASSERT_TRUE(pointer_occurrence);
+    EXPECT_FALSE(std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+        return evidence.subject_occurrence == *encoded_occurrence &&
+               evidence.kind == SemanticTypeKind::data_pointer;
+    })) << "The four-byte relative displacement is an integer encoding, not a directly dereferenceable pointer.";
+    EXPECT_TRUE(std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+        return evidence.subject_occurrence == *pointer_occurrence &&
+               evidence.kind == SemanticTypeKind::data_pointer;
+    })) << "Address use identifies the computed relative target as a data pointer view.";
+    const auto owner_slot = std::ranges::find_if(model.fields, [](const SemanticFieldObservation& field) {
+        return !field.is_write && field.byte_offset == 0x08 && field.access_width_bytes == 4U;
+    });
+    const auto child_payload = std::ranges::find_if(model.fields, [](const SemanticFieldObservation& field) {
+        return !field.is_write && field.byte_offset == 0x10 && field.access_width_bytes == 4U;
+    });
+    ASSERT_NE(owner_slot, model.fields.end());
+    ASSERT_NE(child_payload, model.fields.end());
+    EXPECT_NE(owner_slot->owner_group, child_payload->owner_group)
+        << "A data-dependent relative target starts another object view instead of a huge parent offset.";
+
+    const auto sign_flow = global_dfg->forward_value_flow(GlobalDfgValueFlowOrigin{
+        input.function.key, encoded_offset->id, graph->graph_version, {{0U, 32U}}});
+    EXPECT_TRUE(std::ranges::any_of(sign_flow.transitions, [](const GlobalDfgValueFlowTransition& transition) {
+        return transition.operation == PcodeOpcode::int_sext &&
+               transition.semantics == GlobalDfgValueFlowSemantics::sign_replication;
+    })) << "Transparent flow must expose sign-bit replication without inventing a copied 64-bit pointer.";
+    const auto sign_extended = value_at(storage("unique", entry + 0x110U, 8U));
+    ASSERT_NE(sign_extended, nullptr);
+    const auto sign_bit_flow = global_dfg->backward_value_flow(GlobalDfgValueFlowOrigin{
+        input.function.key, sign_extended->id, graph->graph_version, {{32U, 64U}}});
+    EXPECT_TRUE(std::ranges::any_of(sign_bit_flow.transitions, [](const GlobalDfgValueFlowTransition& transition) {
+        return transition.operation == PcodeOpcode::int_sext &&
+               transition.semantics == GlobalDfgValueFlowSemantics::sign_replication &&
+               transition.source_ranges == std::vector<GlobalDfgBitRange>{{31U, 32U}} &&
+               transition.destination_ranges == std::vector<GlobalDfgBitRange>{{32U, 64U}};
+    })) << "Backward selection of the extension bits must return their exact sign-bit source.";
+
+    verify_semantic_reports(
+        *global_dfg, "RelativePointerKeepsEncodedOffsetAndPointeeViewSeparate",
+        "A signed 32-bit displacement is read from an object, extended, and combined with the displacement-field "
+        "address to form a data-dependent pointer. The child payload keeps its exact +0x10 offset within that "
+        "computed view.",
+        report_functions, model,
+        {"The encoded displacement remains a four-byte read at owner offset +0x08.",
+         "The computed relative pointer is used as an address and its payload read is +0x10 within that view.",
+         "Transparent value flow retains the signed-extension semantics from 32-bit input to 64-bit result."},
+        {"The relative target may refer to a nested structure whose complete layout is not visible here."},
+        {"The displacement value itself is a data pointer.",
+         "The pointee payload belongs to the RelativeOwner at an enormous displacement."},
+        {GlobalDfgValueFlowOrigin{input.function.key, encoded_offset->id, graph->graph_version, {{0U, 32U}}},
+         GlobalDfgValueFlowOrigin{input.function.key, sign_extended->id, graph->graph_version, {{32U, 64U}}}},
+        {{input.function.key, encoded_offset->id, false, graph->graph_version}},
+        {"The computed target remains an opaque view while its +0x10 child field is retained."});
+}
+
+/// Verifies S3.5 keeps a compressed handle as an integer index while preserving its affine pool lookup path.
+/// The model must represent the stride separately from the pointee field offset, preventing the encoded handle from
+/// becoming a misleading pointer or an inflated scalar field displacement.
+TEST(ClassRecoveryStress, CompressedHandleRemainsAnIndexedScalarBeforePoolDereference) {
+    constexpr std::uint64_t entry = 0xA44000U;
+    const std::string name{"compressed_handle_reader"};
+    auto input = compressed_handle_reader(name, entry);
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    const auto profile = **profile_result;
+    input.calling_convention_profile = profile;
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph_result = global_dfg->build_function(input);
+    ASSERT_TRUE(graph_result) << graph_result.error().message;
+    const auto graph = *graph_result;
+    std::vector<SemanticReportFunction> report_functions{{
+        input, graph,
+        "struct HandleOwner { unsigned int compressed_child; };\n"
+        "struct PoolEntry { unsigned char reserved[0x10]; unsigned int payload; };\n"
+        "unsigned int read_handle(HandleOwner *p, PoolEntry *pool) {\n"
+        "    unsigned int handle = p->compressed_child;\n"
+        "    return pool[handle].payload;\n"
+        "}"}};
+
+    FixtureOracleManifest manifest;
+    manifest.case_id = "S3.5_compressed_pool_handle";
+    manifest.abi_profile_id = profile.id;
+    manifest.pointer_width_bits = 64U;
+    manifest.machine_accesses = {
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{input.function.key, Address{AddressSpaceId{"ram"}, entry}, 1U},
+            4U, false, 0x08},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{input.function.key, Address{AddressSpaceId{"ram"}, entry}, 6U},
+            4U, false, std::nullopt},
+    };
+    manifest.fields = {
+        FixtureExpectedField{
+            FixtureOperationAnchor{input.function.key, Address{AddressSpaceId{"ram"}, entry}, 1U},
+            0x08, 4U, std::nullopt, false, SemanticEvidenceStrength::must},
+        FixtureExpectedField{
+            FixtureOperationAnchor{input.function.key, Address{AddressSpaceId{"ram"}, entry}, 6U},
+            0x10, 4U, std::nullopt, false, SemanticEvidenceStrength::must},
+    };
+    verify_fixture_machine_manifest(manifest, report_functions);
+    EXPECT_EQ(recode::services::global_dfg::report::report_category_for_name(
+                  "CompressedHandleRemainsAnIndexedScalarBeforePoolDereference"),
+              "memory");
+
+    const auto model_result = semantic_service->build(*global_dfg, manifest.case_id);
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    verify_fixture_semantic_manifest(manifest, model, report_functions);
+    const auto value_at = [&](const StorageLocation& location) -> const GlobalDfgValue* {
+        const auto found = std::ranges::find_if(graph->values, [&](const GlobalDfgValue& candidate) {
+            return candidate.storage == location;
+        });
+        return found == graph->values.end() ? nullptr : &*found;
+    };
+    const auto* raw_handle = value_at(storage("unique", entry + 0x108U, 4U));
+    ASSERT_NE(raw_handle, nullptr);
+    const auto raw_handle_occurrence = fixture_occurrence(
+        model, FixtureNodeAnchor{input.function.key, SemanticNodeKind::value, raw_handle->id});
+    ASSERT_TRUE(raw_handle_occurrence);
+    EXPECT_FALSE(std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+        return evidence.subject_occurrence == *raw_handle_occurrence &&
+               evidence.kind == SemanticTypeKind::data_pointer;
+    })) << "A 32-bit compressed handle remains an integer even though it contributes to address calculation.";
+
+    const auto child_field = std::ranges::find_if(model.fields, [](const SemanticFieldObservation& field) {
+        return !field.is_write && field.byte_offset == 0x10 && field.access_width_bytes == 4U;
+    });
+    const auto handle_field = std::ranges::find_if(model.fields, [](const SemanticFieldObservation& field) {
+        return !field.is_write && field.byte_offset == 0x08 && field.access_width_bytes == 4U;
+    });
+    ASSERT_NE(child_field, model.fields.end());
+    ASSERT_NE(handle_field, model.fields.end());
+    EXPECT_NE(child_field->owner_group, handle_field->owner_group)
+        << "The pool entry is not an inline byte range of the object that stores its compressed handle.";
+    ASSERT_FALSE(child_field->address_terms.empty());
+    EXPECT_TRUE(std::ranges::any_of(child_field->address_terms, [](const SemanticAddressIndexTerm& term) {
+        return term.stride_bytes == 0x10;
+    })) << "Sixteen-byte pool scaling remains an affine index term instead of a large fixed field offset.";
+
+    const auto handle_flow = global_dfg->forward_value_flow(GlobalDfgValueFlowOrigin{
+        input.function.key, raw_handle->id, graph->graph_version, {{0U, 32U}}});
+    EXPECT_TRUE(std::ranges::any_of(handle_flow.transitions, [](const GlobalDfgValueFlowTransition& transition) {
+        return transition.operation == PcodeOpcode::int_zext &&
+               transition.semantics == GlobalDfgValueFlowSemantics::exact_identity;
+    })) << "The low 32 bits survive zero extension with an exact range map.";
+    const auto* expanded_handle = value_at(storage("unique", entry + 0x110U, 8U));
+    ASSERT_NE(expanded_handle, nullptr);
+    const auto zero_fill_flow = global_dfg->backward_value_flow(GlobalDfgValueFlowOrigin{
+        input.function.key, expanded_handle->id, graph->graph_version, {{32U, 64U}}});
+    EXPECT_TRUE(std::ranges::any_of(zero_fill_flow.transitions, [](const GlobalDfgValueFlowTransition& transition) {
+        return transition.operation == PcodeOpcode::int_zext &&
+               transition.semantics == GlobalDfgValueFlowSemantics::constant_fill &&
+               transition.constant_bit_value == false &&
+               transition.destination_ranges == std::vector<GlobalDfgBitRange>{{32U, 64U}};
+    })) << "Backward selection of the upper extension bits must expose the zero-filled constant range.";
+
+    verify_semantic_reports(
+        *global_dfg, "CompressedHandleRemainsAnIndexedScalarBeforePoolDereference",
+        "A four-byte compressed handle is zero-extended, scaled by the fixed pool-entry stride, combined with a "
+        "separate pool base, and dereferenced at +0x10. The index retains the affine slot equation rather than "
+        "flattening the handle into a pointer or object displacement.",
+        report_functions, model,
+        {"The compressed handle is a four-byte read at owner offset +0x08.",
+         "The pool payload remains a four-byte read at entry offset +0x10 with a separate pool owner.",
+         "The sixteen-byte pool stride is retained as an affine address term."},
+        {"The source-level pool entry may have additional fields that are not observed by this function."},
+        {"The compressed handle is itself a proven data pointer.",
+         "The pool payload is an inline field of HandleOwner at an offset proportional to the handle value."},
+        {GlobalDfgValueFlowOrigin{input.function.key, raw_handle->id, graph->graph_version, {{0U, 32U}}},
+         GlobalDfgValueFlowOrigin{input.function.key, expanded_handle->id, graph->graph_version, {{32U, 64U}}}},
+        {{input.function.key, raw_handle->id, false, graph->graph_version}},
+        {"The handle-to-pool route preserves the scale as an index and the payload as a child field."});
+}
+
+/// Verifies S3.10 does not assume that an object receiver occupies the first ABI argument register.
+/// This fixture passes a scalar in RCX and the object pointer in RDX; the recovered field must follow RDX's exact
+/// entry binding, leaving the unused first slot without a fabricated object interpretation.
+TEST(ClassRecoveryStress, NonFirstAbiPointerArgumentOwnsItsFieldView) {
+    constexpr std::uint64_t entry = 0xA45000U;
+    const std::string name{"non_first_pointer_reader"};
+    auto input = non_first_pointer_reader(name, entry);
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    const auto profile = **profile_result;
+    input.calling_convention_profile = profile;
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph_result = global_dfg->build_function(input);
+    ASSERT_TRUE(graph_result) << graph_result.error().message;
+    const auto graph = *graph_result;
+    std::vector<SemanticReportFunction> report_functions{{
+        input, graph,
+        "struct Entity { unsigned int field_0x20; };\n"
+        "unsigned int read_member(unsigned long long mode, Entity *self) {\n"
+        "    return self->field_0x20;\n"
+        "}"}};
+
+    FixtureOracleManifest manifest;
+    manifest.case_id = "S3.10_non_first_pointer_argument";
+    manifest.abi_profile_id = profile.id;
+    manifest.pointer_argument_ordinal = 1U;
+    manifest.pointer_width_bits = 64U;
+    manifest.machine_accesses = {
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{input.function.key, Address{AddressSpaceId{"ram"}, entry}, 1U},
+            4U, false, 0x20},
+    };
+    manifest.fields = {
+        FixtureExpectedField{
+            FixtureOperationAnchor{input.function.key, Address{AddressSpaceId{"ram"}, entry}, 1U},
+            0x20, 4U, std::nullopt, false, SemanticEvidenceStrength::must},
+    };
+    verify_fixture_machine_manifest(manifest, report_functions);
+    EXPECT_EQ(recode::services::global_dfg::report::report_category_for_name(
+                  "NonFirstAbiPointerArgumentOwnsItsFieldView"),
+              "memory");
+
+    const auto model_result = semantic_service->build(*global_dfg, manifest.case_id);
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    verify_fixture_semantic_manifest(manifest, model, report_functions);
+    const auto value_at = [&](const StorageLocation& location) -> const GlobalDfgValue* {
+        const auto found = std::ranges::find_if(graph->values, [&](const GlobalDfgValue& candidate) {
+            return candidate.storage == location;
+        });
+        return found == graph->values.end() ? nullptr : &*found;
+    };
+    const auto* scalar_argument = value_at(storage("register", 0x08U, 8U));
+    const auto* object_argument = value_at(storage("register", 0x10U, 8U));
+    ASSERT_NE(object_argument, nullptr);
+    const auto object_occurrence = fixture_occurrence(
+        model, FixtureNodeAnchor{input.function.key, SemanticNodeKind::value, object_argument->id});
+    ASSERT_TRUE(object_occurrence);
+    EXPECT_TRUE(std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+        return evidence.subject_occurrence == *object_occurrence &&
+               evidence.kind == SemanticTypeKind::data_pointer;
+    })) << "The second ABI pointer slot must receive pointer-use evidence from its LOAD address role.";
+
+    const auto field = std::ranges::find_if(model.fields, [](const SemanticFieldObservation& candidate) {
+        return !candidate.is_write && candidate.byte_offset == 0x20 && candidate.access_width_bytes == 4U;
+    });
+    ASSERT_NE(field, model.fields.end());
+    ASSERT_LT(field->owner_group, model.object_groups.size());
+    const auto& owner = model.object_groups[field->owner_group];
+    EXPECT_TRUE(std::ranges::find(owner.root_occurrences, *object_occurrence) != owner.root_occurrences.end())
+        << "The field owner must retain the RDX entry value as its root provenance.";
+    if (scalar_argument) {
+        const auto scalar_occurrence = fixture_occurrence(
+            model, FixtureNodeAnchor{input.function.key, SemanticNodeKind::value, scalar_argument->id});
+        EXPECT_FALSE(scalar_occurrence && std::ranges::any_of(model.type_evidence,
+            [&](const SemanticTypeEvidence& evidence) {
+                return evidence.subject_occurrence == *scalar_occurrence &&
+                       evidence.kind == SemanticTypeKind::data_pointer;
+            })) << "An unused first-slot scalar is not promoted to the object pointer by position alone.";
+    }
+
+    verify_semantic_reports(
+        *global_dfg, "NonFirstAbiPointerArgumentOwnsItsFieldView",
+        "The Win64 call interface places a scalar in RCX and the object pointer in RDX. The machine access uses the "
+        "second argument as its base, so semantic ownership follows that exact ABI slot rather than a fixed this "
+        "register convention.",
+        report_functions, model,
+        {"The field is a four-byte read at +0x20 from the second ABI pointer argument.",
+         "The field owner's root provenance contains the RDX entry value."},
+        {"The source declaration's parameter names and member-function status are explanatory only."},
+        {"The first argument becomes an object pointer solely because it occupies RCX.",
+         "The RDX-owned +0x20 read is a field of an unrelated RCX-rooted object."},
+        {},
+        {{input.function.key, object_argument->id, false, graph->graph_version}},
+        {"The field address is derived from argument ordinal 1 (RDX) using the installed Win64 ABI profile."});
+}
+
+/// Verifies that the Win64 hidden structure-result port stays distinct from an explicit receiver port.
+/// The caller supplies its stack result buffer through RCX and its object pointer through RDX; the callee writes the
+/// returned object's field through RCX and observes a separate receiver field through RDX. Positive and negative
+/// call-binding assertions protect ABI port identity from source-level parameter naming or position guesses.
+TEST(ClassRecoveryStress, HiddenSretAndExplicitReceiverKeepAbiPortsSeparate) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t caller_entry = 0xA46000U;
+    constexpr std::uint64_t callee_entry = 0xA46100U;
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    const auto profile = **profile_result;
+    const auto effects = class_recovery_sret_effect_profile(profile);
+    auto caller = hidden_sret_receiver_caller(caller_entry, callee_entry, profile, effects);
+    auto callee = hidden_sret_receiver_callee(callee_entry, profile, effects);
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto callee_graph_result = global_dfg->build_function(callee);
+    ASSERT_TRUE(callee_graph_result) << callee_graph_result.error().message;
+    const auto caller_graph_result = global_dfg->build_function(caller);
+    ASSERT_TRUE(caller_graph_result) << caller_graph_result.error().message;
+    const auto callee_graph = *callee_graph_result;
+    const auto caller_graph = *caller_graph_result;
+    const std::vector<SemanticReportFunction> report_functions{
+        {caller, caller_graph,
+         "typedef struct Result {\n"
+         "    unsigned int reserved_00;\n"
+         "    unsigned int reserved_04;\n"
+         "    unsigned int payload;\n"
+         "} Result;\n\n"
+         "typedef struct Owner {\n"
+         "    unsigned char reserved[0x20];\n"
+         "    unsigned int field_0x20;\n"
+         "} Owner;\n\n"
+         "Result build_for_owner(Owner *owner);\n"
+         "unsigned long long exercise(Owner *owner) {\n"
+         "    Result result = build_for_owner(owner);\n"
+         "    return result.payload;\n"
+         "}"},
+        {callee, callee_graph,
+         "typedef struct Result {\n"
+         "    unsigned int reserved_00;\n"
+         "    unsigned int reserved_04;\n"
+         "    unsigned int payload;\n"
+         "} Result;\n\n"
+         "typedef struct Owner {\n"
+         "    unsigned char reserved[0x20];\n"
+         "    unsigned int field_0x20;\n"
+         "} Owner;\n\n"
+         "Result build_for_owner(Owner *owner) {\n"
+         "    Result result;\n"
+         "    result.payload = 0x2a;\n"
+         "    (void)owner->field_0x20;\n"
+         "    return result;\n"
+         "}"}};
+
+    FixtureOracleManifest manifest;
+    manifest.case_id = "S3.10_hidden_sret_and_explicit_receiver";
+    manifest.abi_profile_id = profile.id;
+    manifest.pointer_argument_ordinal = 0U;
+    manifest.pointer_width_bits = 64U;
+    manifest.machine_accesses = {
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{callee.function.key, Address{AddressSpaceId{"ram"}, callee_entry + 1U}, 0U},
+            4U, true, 0x08, 0U},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{callee.function.key, Address{AddressSpaceId{"ram"}, callee_entry + 3U}, 0U},
+            4U, false, 0x20, 1U},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{caller.function.key, Address{AddressSpaceId{"ram"}, caller_entry + 6U}, 0U},
+            4U, false, 0x28, std::nullopt, false},
+    };
+    manifest.fields = {
+        FixtureExpectedField{
+            FixtureOperationAnchor{callee.function.key, Address{AddressSpaceId{"ram"}, callee_entry + 1U}, 0U},
+            0x08, 4U, std::nullopt, true, SemanticEvidenceStrength::must},
+        FixtureExpectedField{
+            FixtureOperationAnchor{callee.function.key, Address{AddressSpaceId{"ram"}, callee_entry + 3U}, 0U},
+            0x20, 4U, std::nullopt, false, SemanticEvidenceStrength::must},
+        FixtureExpectedField{
+            FixtureOperationAnchor{caller.function.key, Address{AddressSpaceId{"ram"}, caller_entry + 6U}, 0U},
+            -0x10, 4U, std::nullopt, false, SemanticEvidenceStrength::may},
+    };
+    verify_fixture_machine_manifest(manifest, report_functions);
+    EXPECT_EQ(recode::services::global_dfg::report::report_category_for_name(
+                  "HiddenSretAndExplicitReceiverKeepAbiPortsSeparate"),
+              "abi");
+
+    const auto call = std::ranges::find_if(caller_graph->call_boundaries, [&](const auto& candidate) {
+        return candidate.direct_target == callee_entry;
+    });
+    ASSERT_NE(call, caller_graph->call_boundaries.end());
+    // The semantic scanner may rebase a post-call stack effect only when the local resolver returns one complete
+    // pre-call register candidate with no unknown paths. Its MAY certainty must remain attached to derived fields.
+    const auto stack_effect = std::ranges::find_if(caller_graph->values, [&](const GlobalDfgValue& value) {
+        return value.kind == GlobalDfgValueKind::call_effect && value.call_site == call->id &&
+               value.storage == std::optional<StorageLocation>{storage("register", 0x20U, 8U)};
+    });
+    ASSERT_NE(stack_effect, caller_graph->values.end());
+    auto stack_state_policy = GlobalDfgQueryPolicy{};
+    stack_state_policy.expected_graph_version = caller_graph->graph_version;
+    const auto pre_call_stack_pointer = global_dfg->resolve_value_at(
+        caller.function.key,
+        GlobalDfgProgramPoint{call->operation, GlobalDfgPointPosition::before, caller_graph->graph_version},
+        GlobalDfgLocation{storage("register", 0x20U, 8U), false, {}}, stack_state_policy);
+    ASSERT_TRUE(pre_call_stack_pointer) << pre_call_stack_pointer.error().message;
+    ASSERT_FALSE(pre_call_stack_pointer->has_unresolved_remainder)
+        << pre_call_stack_pointer->incomplete_reason;
+    ASSERT_EQ(pre_call_stack_pointer->alternatives.size(), 1U);
+    EXPECT_EQ(pre_call_stack_pointer->alternatives.front().certainty, GlobalDfgProofState::may);
+    ASSERT_TRUE(pre_call_stack_pointer->alternatives.front().value.value_id);
+    EXPECT_EQ(pre_call_stack_pointer->alternatives.front().value.storage, stack_effect->storage);
+    const auto sret_input = global_dfg->resolve_call_input(
+        call->id, GlobalDfgLocation{storage("register", 0x08U, 8U), false, {}});
+    const auto receiver_input = global_dfg->resolve_call_input(
+        call->id, GlobalDfgLocation{storage("register", 0x10U, 8U), false, {}});
+    ASSERT_TRUE(sret_input) << sret_input.error().message;
+    ASSERT_TRUE(receiver_input) << receiver_input.error().message;
+    ASSERT_FALSE(sret_input->has_unresolved_remainder) << sret_input->incomplete_reason;
+    ASSERT_FALSE(receiver_input->has_unresolved_remainder) << receiver_input->incomplete_reason;
+    ASSERT_EQ(sret_input->alternatives.size(), 1U);
+    ASSERT_EQ(receiver_input->alternatives.size(), 1U);
+    const auto& sret_actual = sret_input->alternatives.front().value;
+    const auto& receiver_actual = receiver_input->alternatives.front().value;
+    ASSERT_TRUE(sret_actual.function);
+    ASSERT_TRUE(sret_actual.value_id);
+    ASSERT_TRUE(receiver_actual.function);
+    ASSERT_TRUE(receiver_actual.value_id);
+    EXPECT_EQ(*sret_actual.function, caller.function.key);
+    EXPECT_EQ(*receiver_actual.function, caller.function.key);
+    EXPECT_NE(*sret_actual.value_id, *receiver_actual.value_id)
+        << "The result-buffer address and explicit receiver must be distinct caller machine values.";
+
+    // Resolve the ABI entry SSA values by full storage identity so similarly numbered value IDs cannot swap ports.
+    const auto find_formal = [&](std::uint64_t register_offset) -> const GlobalDfgValue* {
+        const auto found = std::ranges::find_if(callee_graph->values, [&](const GlobalDfgValue& candidate) {
+            return candidate.kind == GlobalDfgValueKind::local_entry && candidate.storage ==
+                   std::optional<StorageLocation>{storage("register", register_offset, 8U)};
+        });
+        return found == callee_graph->values.end() ? nullptr : &*found;
+    };
+    const auto* sret_formal = find_formal(0x08U);
+    const auto* receiver_formal = find_formal(0x10U);
+    ASSERT_NE(sret_formal, nullptr);
+    ASSERT_NE(receiver_formal, nullptr);
+    ASSERT_NE(sret_formal->id, receiver_formal->id);
+    // Preserve the resolver's conservative MAY proof and encode crossed ports as explicit negative oracle rows.
+    auto add_call_argument_expectation = [&](const GlobalDfgSymbolicValue& actual,
+                                             const GlobalDfgValue& formal,
+                                             FixtureOracleCertainty certainty) {
+        FixtureExpectedRelation relation;
+        relation.source = FixtureNodeAnchor{*actual.function, SemanticNodeKind::value, *actual.value_id};
+        relation.destination = FixtureNodeAnchor{callee.function.key, SemanticNodeKind::value, formal.id};
+        relation.kind = SemanticRelationKind::call_argument;
+        relation.certainty = certainty;
+        relation.strength = certainty == FixtureOracleCertainty::must
+            ? SemanticEvidenceStrength::must : SemanticEvidenceStrength::may;
+        relation.transformation = SemanticTransformationKind::call_argument;
+        manifest.relations.push_back(std::move(relation));
+    };
+    add_call_argument_expectation(sret_actual, *sret_formal, FixtureOracleCertainty::may);
+    add_call_argument_expectation(receiver_actual, *receiver_formal, FixtureOracleCertainty::may);
+    add_call_argument_expectation(sret_actual, *receiver_formal, FixtureOracleCertainty::must_not);
+    add_call_argument_expectation(receiver_actual, *sret_formal, FixtureOracleCertainty::must_not);
+
+    const auto model_result = semantic_service->build(*global_dfg, manifest.case_id);
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    verify_fixture_semantic_manifest(manifest, model, report_functions);
+    const auto stack_effect_occurrence = fixture_occurrence(
+        model, FixtureNodeAnchor{caller.function.key, SemanticNodeKind::value, stack_effect->id});
+    const auto pre_call_stack_occurrence = fixture_occurrence(
+        model, FixtureNodeAnchor{caller.function.key, SemanticNodeKind::value,
+                                 *pre_call_stack_pointer->alternatives.front().value.value_id});
+    const auto call_occurrence = fixture_occurrence(
+        model, FixtureNodeAnchor{caller.function.key, SemanticNodeKind::operation, call->operation});
+    ASSERT_TRUE(stack_effect_occurrence);
+    ASSERT_TRUE(pre_call_stack_occurrence);
+    ASSERT_TRUE(call_occurrence);
+    EXPECT_TRUE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::exact_bits &&
+               relation.source_occurrence == *pre_call_stack_occurrence &&
+               relation.destination_occurrence == *stack_effect_occurrence &&
+               relation.source_bits == std::optional<SemanticBitRange>{SemanticBitRange{0U, 64U}} &&
+               relation.destination_bits == std::optional<SemanticBitRange>{SemanticBitRange{0U, 64U}} &&
+               relation.boundary_occurrence == call_occurrence &&
+               relation.strength == SemanticEvidenceStrength::may &&
+               relation.transformation == SemanticTransformationKind::exact_identity;
+    })) << "A preserved RSP effect must retain an exact bit map and the resolver's MAY certainty.";
+    const auto sret_formal_occurrence = fixture_occurrence(
+        model, FixtureNodeAnchor{callee.function.key, SemanticNodeKind::value, sret_formal->id});
+    const auto receiver_formal_occurrence = fixture_occurrence(
+        model, FixtureNodeAnchor{callee.function.key, SemanticNodeKind::value, receiver_formal->id});
+    ASSERT_TRUE(sret_formal_occurrence);
+    ASSERT_TRUE(receiver_formal_occurrence);
+    const auto callee_store = std::ranges::find_if(callee_graph->operations, [&](const auto& candidate) {
+        return candidate.instruction_address.offset == callee_entry + 1U &&
+               candidate.low_pcode.opcode == PcodeOpcode::store;
+    });
+    const auto receiver_load = std::ranges::find_if(callee_graph->operations, [&](const auto& candidate) {
+        return candidate.instruction_address.offset == callee_entry + 3U &&
+               candidate.low_pcode.opcode == PcodeOpcode::load;
+    });
+    const auto caller_load = std::ranges::find_if(caller_graph->operations, [&](const auto& candidate) {
+        return candidate.instruction_address.offset == caller_entry + 6U &&
+               candidate.low_pcode.opcode == PcodeOpcode::load;
+    });
+    ASSERT_NE(callee_store, callee_graph->operations.end());
+    ASSERT_NE(receiver_load, callee_graph->operations.end());
+    ASSERT_NE(caller_load, caller_graph->operations.end());
+    const auto store_occurrence = fixture_occurrence(
+        model, FixtureNodeAnchor{callee.function.key, SemanticNodeKind::operation, callee_store->id});
+    const auto load_occurrence = fixture_occurrence(
+        model, FixtureNodeAnchor{callee.function.key, SemanticNodeKind::operation, receiver_load->id});
+    ASSERT_TRUE(store_occurrence);
+    ASSERT_TRUE(load_occurrence);
+    const auto stored_field = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& candidate) {
+        return candidate.operation_occurrence == *store_occurrence;
+    });
+    const auto receiver_field = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& candidate) {
+        return candidate.operation_occurrence == *load_occurrence;
+    });
+    const auto caller_load_occurrence = fixture_occurrence(
+        model, FixtureNodeAnchor{caller.function.key, SemanticNodeKind::operation, caller_load->id});
+    ASSERT_TRUE(caller_load_occurrence);
+    const auto caller_field = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& candidate) {
+        return candidate.operation_occurrence == *caller_load_occurrence && !candidate.projection_source_field;
+    });
+    ASSERT_NE(stored_field, model.fields.end());
+    ASSERT_NE(receiver_field, model.fields.end());
+    ASSERT_NE(caller_field, model.fields.end());
+    EXPECT_EQ(caller_field->byte_offset, -0x10);
+    EXPECT_EQ(caller_field->strength, SemanticEvidenceStrength::may);
+    const auto projected_sret_field = std::ranges::find_if(
+        model.fields, [&](const SemanticFieldObservation& candidate) {
+            return candidate.projection_source_field && candidate.projection_call_occurrence == call_occurrence &&
+                   candidate.operation_occurrence == *store_occurrence;
+        });
+    ASSERT_NE(projected_sret_field, model.fields.end());
+    EXPECT_EQ(projected_sret_field->byte_offset, -0x10);
+    EXPECT_EQ(projected_sret_field->owner_group, caller_field->owner_group)
+        << "The caller's stack-buffer read and projected callee write must describe one frame-relative object view.";
+    EXPECT_EQ(projected_sret_field->strength, SemanticEvidenceStrength::may);
+    EXPECT_NE(stored_field->owner_group, receiver_field->owner_group)
+        << "A hidden output object and the explicit input receiver must not become one owner group.";
+    ASSERT_LT(stored_field->owner_group, model.object_groups.size());
+    ASSERT_LT(receiver_field->owner_group, model.object_groups.size());
+    EXPECT_TRUE(std::ranges::find(model.object_groups[stored_field->owner_group].root_occurrences,
+                                  *sret_formal_occurrence) !=
+                model.object_groups[stored_field->owner_group].root_occurrences.end());
+    EXPECT_TRUE(std::ranges::find(model.object_groups[receiver_field->owner_group].root_occurrences,
+                                  *receiver_formal_occurrence) !=
+                model.object_groups[receiver_field->owner_group].root_occurrences.end());
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::same_object &&
+               ((relation.source_occurrence == *sret_formal_occurrence &&
+                 relation.destination_occurrence == *receiver_formal_occurrence) ||
+                (relation.source_occurrence == *receiver_formal_occurrence &&
+                 relation.destination_occurrence == *sret_formal_occurrence));
+    })) << "Distinct ABI ports do not prove that the returned object aliases the receiver.";
+
+    const auto callee_sret_origin = GlobalDfgSliceOrigin{
+        callee.function.key, sret_formal->id, false, callee_graph->graph_version};
+    const auto callee_receiver_origin = GlobalDfgSliceOrigin{
+        callee.function.key, receiver_formal->id, false, callee_graph->graph_version};
+    const auto sret_backward = global_dfg->backward_slice(callee_sret_origin);
+    const auto sret_forward = global_dfg->forward_slice(callee_sret_origin);
+    const auto receiver_backward = global_dfg->backward_slice(callee_receiver_origin);
+    const auto receiver_forward = global_dfg->forward_slice(callee_receiver_origin);
+    EXPECT_TRUE(std::ranges::any_of(sret_backward.edges, [](const GlobalDfgSliceEdge& edge) {
+        return edge.kind == GlobalDfgEdgeKind::call_argument_binding;
+    })) << "Backward traversal from the hidden result formal must find the caller's stack-buffer binding.";
+    EXPECT_TRUE(std::ranges::any_of(receiver_backward.edges, [](const GlobalDfgSliceEdge& edge) {
+        return edge.kind == GlobalDfgEdgeKind::call_argument_binding;
+    })) << "Backward traversal from the explicit receiver formal must find its distinct caller binding.";
+    EXPECT_TRUE(std::ranges::any_of(sret_forward.edges, [&](const GlobalDfgSliceEdge& edge) {
+        return edge.dependent.function == callee.function.key && edge.dependent.is_operation &&
+               edge.dependent.id == callee_store->id;
+    })) << "The hidden-result route must reach the callee STORE that materializes its field.";
+    EXPECT_TRUE(std::ranges::any_of(receiver_forward.edges, [&](const GlobalDfgSliceEdge& edge) {
+        return edge.dependent.function == callee.function.key && edge.dependent.is_operation &&
+               edge.dependent.id == receiver_load->id;
+    })) << "The explicit-receiver route must reach its RDX-rooted LOAD.";
+    const auto build_span = std::ranges::find_if(spans.spans(), [](const auto& span) {
+        return span.name == "class_recovery.build" && span.outcome == "ok";
+    });
+    EXPECT_NE(build_span, spans.spans().end())
+        << "The generation-level build boundary should emit a successful structured span.";
+    verify_semantic_reports(
+        *global_dfg, "HiddenSretAndExplicitReceiverKeepAbiPortsSeparate",
+        "The Win64 hidden structure-result pointer travels through RCX while the explicit Owner receiver travels "
+        "through RDX. The callee writes Result.payload through the hidden destination, reads Owner.field_0x20 "
+        "through the receiver, and mirrors the ABI destination in RAX. The source-level result remains a value "
+        "object; the raw RAX pointer is only the platform return convention.",
+        report_functions, model,
+        {"The RCX hidden-result binding owns a four-byte STORE at result offset +0x08.",
+         "The RDX explicit receiver binding owns a separate four-byte LOAD at owner offset +0x20.",
+         "The caller's post-call LOAD observes the same stack-buffer field at entry-RSP-0x10."},
+        {"The caller's RCX/RDX actual values bind to matching callee ABI ports as separate MAY call-argument facts.",
+         "Other Result and Owner fields are not observed by this fixture."},
+        {"The hidden result pointer is the explicit Owner receiver.",
+         "The returned object's +0x08 payload is a field of the input receiver.",
+         "The callee's RAX mirror proves that the source function returns a pointer."},
+        {},
+        {callee_sret_origin, callee_receiver_origin},
+        {"Backward and forward traversal from callee RCX and RDX must follow separate ABI bindings and reach the matching STORE or LOAD."});
+}
+
+} // namespace recode::services::class_recovery::stress_tests

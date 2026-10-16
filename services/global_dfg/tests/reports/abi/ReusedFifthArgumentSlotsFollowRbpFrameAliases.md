@@ -48,12 +48,12 @@ Register aliases below are fixture labels for exact byte ranges; calling-convent
 
 ### Interprocedural call input resolution
 
-These rows show demand-driven `resolve_call_input` results. A raw `LOAD` reads memory contents, so its stack/global bytes do not appear as local entry-storage rows in the input table; the local graph keeps the `LOAD` and its address dependencies, while this query shows the caller-side memory source when it can be proven. Potential stack and global locations are not eagerly materialized as persistent entry nodes.
+These rows show demand-driven `resolve_call_input` results for ABI-selected register arguments and stack slots consumed by real callee `LOAD` operations. Stack/global bytes remain memory reads in the local graph rather than fabricated entry registers; the query shows the caller-side source and the exact callee `LOAD` when that route is available. Potential locations are not eagerly materialized as persistent entry nodes.
 
 | Call site | Callee function | Requested callee location | Callee LOAD | Resolved value / guard | Caller STORE evidence | Result |
 |---|---|---|---|---|---|---|
-| first fifth-argument read | rbp_fifth_slot_reader | `stack:0x28:8` | M1 / rbp_fifth_slot_reader O3 LOAD | rbp_fifth_slot_caller SSA output V6 (`u_70:8`): local SSA value | rbp_fifth_slot_caller O5 STORE at [u_40:8] | complete |
-| second fifth-argument read | rbp_fifth_slot_reader | `stack:0x28:8` | M1 / rbp_fifth_slot_reader O3 LOAD | rbp_fifth_slot_caller SSA output V9 (`u_78:8`): local SSA value | rbp_fifth_slot_caller O10 STORE at [u_40:8] | complete |
+| first fifth-argument read | rbp_fifth_slot_reader | `stack:0x28:8` | M1 / rbp_fifth_slot_reader O3 LOAD | rbp_fifth_slot_caller SSA output V6 (`u_70:8`): local SSA value | rbp_fifth_slot_caller O5 STORE at [RBP - 0x20] | complete |
+| second fifth-argument read | rbp_fifth_slot_reader | `stack:0x28:8` | M1 / rbp_fifth_slot_reader O3 LOAD | rbp_fifth_slot_caller SSA output V9 (`u_78:8`): local SSA value | rbp_fifth_slot_caller O10 STORE at [RBP - 0x20] | complete |
 
 ## Function rbp_fifth_slot_caller
 
@@ -444,7 +444,7 @@ Each diagram starts at a selected register, unique-space, or constant-space valu
 
 #### Backward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3**; edges: **2**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3**; edges: **2**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -457,11 +457,12 @@ F0_O4 -->|value / def-use / must| F0_V14
 F0_V6 -->|value / def-use / must| F0_O4
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
 
 #### Forward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **15**; nodes: **11**; edges: **10**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **15**; nodes: **11**; edges: **10**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -492,13 +493,14 @@ F1_O5 -->|value / def-use / must / call chain rbp_fifth_slot_caller@ram:126976/g
 F1_O6 -->|value / def-use / must / call chain rbp_fifth_slot_caller@ram:126976/g:2/call:126981:0| F1_V6
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
 
 ### Traversal 2: rbp_fifth_slot_caller / V9 SSA output / u_78:8
 
 #### Backward traversal
 
-Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3**; edges: **2**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **complete**; reason: `none`; traversed states: **3**; nodes: **3**; edges: **2**; frontiers: **0**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -511,11 +513,12 @@ F0_O9 -->|value / def-use / must| F0_V17
 F0_V9 -->|value / def-use / must| F0_O9
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
 
 #### Forward traversal
 
-Completeness: **partial**; reason: `unknown_store_aliases`; traversed states: **15**; nodes: **11**; edges: **10**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `unknown_store_aliases`; traversed states: **15**; nodes: **11**; edges: **10**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -546,7 +549,9 @@ F1_O5 -->|value / def-use / must / call chain rbp_fifth_slot_caller@ram:126976/g
 F1_O6 -->|value / def-use / must / call chain rbp_fifth_slot_caller@ram:126976/g:2/call:126986:0| F1_V6
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V9_FORWARD_NOTE{{"Unresolved remainder: unknown_store_aliases"}}
-F0_V9 -.->|incomplete frontier| F0_V9_FORWARD_NOTE
+F0_V9_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unknown_store_aliases<br/>node: rbp_fifth_slot_reader / V6 SSA output<br/>register:0x0:8<br/>def O6<br/>guard: unknown<br/>certainty: unknown"}}
+F1_V6 -.->|incomplete frontier| F0_V9_FORWARD_FRONTIER_0
+classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
+class F0_V9_FORWARD_FRONTIER_0 traversalFrontier;
 ```
 
