@@ -87,6 +87,11 @@ The project uses environment variables. Keep this table up to date.
 - Run [`scripts/create_agent_worktree.bat`](scripts/create_agent_worktree.bat) with an optional name; without a name it selects the next available `worker-N` directory under `../../worktrees`. After creation, use the resulting paths and workspace metadata from the script rather than creating or reconstructing the worktree through Kilo Code.
 - When the user asks to remove a worktree for a task, agents **must** use [`scripts/remove_agent_worktree.bat`](scripts/remove_agent_worktree.bat) with the worktree name; do not remove the backend/frontend pair manually or through Kilo Code.
 
+## Frontend Change Completion
+
+- When an agent makes any changes in the frontend checkout, after implementing the feature or fix and running the relevant tests, the agent must verify that the checks pass and then launch the integrated frontend session with `pnpm run dev:extension:real:ready` from the frontend checkout. This command compiles the frontend and backend and opens the VS Code window, so the user can use the completed change without starting the session manually.
+- Treat a successful launch as part of finishing frontend work. If the command fails or cannot be left running in the environment, report the exact outcome and reason instead of claiming the launch completed.
+
 ## Runtime RPC Agent Access
 
 - To discover and control a running real or mock backend started by a VS Code extension host, use [`runtime/rpc/rpc-agent.bat`](runtime/rpc/rpc-agent.bat). This local script replaces an MCP integration for backend JSON-RPC access.
