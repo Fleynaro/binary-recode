@@ -158,7 +158,7 @@ enum class GlobalDfgEdgeKind : std::uint8_t {
     must_alias,
     /// An external, indirect, or otherwise incomplete relation remains unresolved.
     unknown_external,
-    /// A constant-address STORE outside a matched direct call edge may supply a LOAD in another function.
+    /// A local LOAD or STORE connects through a shared absolute-memory vertex to matching function graphs.
     global_memory_content,
 };
 
@@ -211,22 +211,46 @@ enum class GlobalDfgExitPolicy : std::uint8_t {
     all_reachable_paths_including_divergence,
 };
 
-/// References an operation or value in exactly one immutable function graph revision.
-struct GlobalDfgNodeRef final {
-    /// Function whose local graph owns the node.
-    FunctionKey function;
-    /// Body revision used when the node was built.
-    std::uint64_t graph_version{};
-    /// Function-local operation or value identity selected by is_operation.
-    GlobalDfgId id{};
-    /// Distinguishes an operation ID from a value ID that may have the same numeric spelling.
-    bool is_operation{};
+/// Identifies one absolute address range shared by global-memory operations across function graphs.
+struct GlobalDfgGlobalMemoryLocation final {
+    /// Address-space name used to keep equal offsets in different spaces distinct.
+    std::string memory_space;
+    /// Inclusive first byte of the global-memory region.
+    std::uint64_t start_address{};
+    /// Number of bytes represented by this shared memory vertex.
+    std::uint64_t size_bytes{};
 
-    /// Compares complete immutable node references for stable memory-component identity.
+    /// Compares canonical global-memory identities by address space and full byte range.
+    /// @param left First global-memory region.
+    /// @param right Second global-memory region.
+    /// @return True only when both regions identify the same address-space interval.
+    friend bool operator==(const GlobalDfgGlobalMemoryLocation&, const GlobalDfgGlobalMemoryLocation&) = default;
+};
+
+/// References either one function-local node or one shared absolute-memory vertex.
+struct GlobalDfgNodeRef final {
+    /// Function whose immutable local graph owns the node; unused for global-memory vertices.
+    FunctionKey function;
+    /// Body revision used when a function-local node was built; zero for global-memory vertices.
+    std::uint64_t graph_version{};
+    /// Function-local operation or value identity selected by is_operation; zero for global-memory vertices.
+    GlobalDfgId id{};
+    /// Distinguishes an operation ID from a value ID that may have the same numeric spelling; false for global nodes.
+    bool is_operation{};
+    /// Present only for a shared global-memory vertex; unset for function-local nodes.
+    std::optional<GlobalDfgGlobalMemoryLocation> global_memory_location;
+
+    /// Compares local nodes by owner/revision/ID and shared vertices only by their canonical memory range.
     /// @param left First owner/revision/node tuple.
     /// @param right Second owner/revision/node tuple.
     /// @return True only when both references identify the same graph node and category.
-    friend bool operator==(const GlobalDfgNodeRef&, const GlobalDfgNodeRef&) = default;
+    friend bool operator==(const GlobalDfgNodeRef& left, const GlobalDfgNodeRef& right) {
+        if (left.global_memory_location || right.global_memory_location)
+            return left.global_memory_location && right.global_memory_location &&
+                   *left.global_memory_location == *right.global_memory_location;
+        return left.function == right.function && left.graph_version == right.graph_version && left.id == right.id &&
+               left.is_operation == right.is_operation;
+    }
 };
 
 /// Records an ordered consumer of one SSA value.
@@ -609,9 +633,9 @@ struct GlobalDfgResolutionResult final {
     std::uint64_t target_snapshot_version{};
 };
 
-/// Identifies one node at which an interprocedural traversal begins.
+/// Identifies one local node or shared global-memory vertex at which traversal begins.
 struct GlobalDfgSliceOrigin final {
-    /// Function owning the operation or value where traversal starts.
+    /// Function owning the local operation or value where traversal starts; unused for a global-memory origin.
     FunctionKey function;
     /// Local operation or value identity selected by is_operation.
     GlobalDfgId node{};
@@ -619,6 +643,9 @@ struct GlobalDfgSliceOrigin final {
     bool is_operation{};
     /// Optional graph revision captured with node; stale references are rejected when supplied.
     std::optional<std::uint64_t> graph_version;
+    /// Optional global-memory vertex used to start at a shared absolute-address region directly; when set, the local
+    /// function, node, operation flag, and graph version fields are ignored.
+    std::optional<GlobalDfgGlobalMemoryLocation> global_memory_location;
 };
 
 /// Exposes one typed dependency discovered while traversing a bounded global slice.

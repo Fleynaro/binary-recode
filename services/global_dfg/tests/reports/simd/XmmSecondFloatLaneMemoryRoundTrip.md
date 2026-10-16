@@ -128,6 +128,13 @@ F0_V11 -->|preserved prior bits| F0_V10
 F0_O4 -->|writes XMM0_Db / newly written bits| F0_V10
 F0_O2 -->|writes XMM0 / preserved prior bits| F0_V11
 F0_O3 -->|writes XMM0_Db / newly written bits| F0_V11
+F0_GM_ram_8192_16{{"GLOBAL ram [0x2000, 0x2010&#41;"}}
+class F0_GM_ram_8192_16 globalMemory;
+F0_GM_ram_8192_16 -->|LOAD reads ram:0x2000 &#40;16 bytes&#41;| F0_O1
+F0_GM_ram_12288_16{{"GLOBAL ram [0x3000, 0x3010&#41;"}}
+class F0_GM_ram_12288_16 globalMemory;
+F0_O5 -->|STORE writes ram:0x3000 &#40;16 bytes&#41;| F0_GM_ram_12288_16
+classDef globalMemory fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 ```
 
 <details>

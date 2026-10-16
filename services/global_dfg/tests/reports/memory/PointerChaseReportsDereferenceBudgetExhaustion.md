@@ -123,6 +123,13 @@ F0_V7 -->|input 0| F0_O7
 F0_O6 -->|writes u_30:8 / input 1| F0_O7
 F0_O7 -->|writes u_38:4| F0_V5
 F0_V14 -->|input 0| F0_O8
+F0_GM_ram_16416_8{{"GLOBAL ram [0x4020, 0x4028&#41;"}}
+class F0_GM_ram_16416_8 globalMemory;
+F0_O2 -->|STORE writes ram:0x4020 &#40;8 bytes&#41;| F0_GM_ram_16416_8
+F0_GM_ram_20488_4{{"GLOBAL ram [0x5008, 0x500c&#41;"}}
+class F0_GM_ram_20488_4 globalMemory;
+F0_O3 -->|STORE writes ram:0x5008 &#40;4 bytes&#41;| F0_GM_ram_20488_4
+classDef globalMemory fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 ```
 
 <details>

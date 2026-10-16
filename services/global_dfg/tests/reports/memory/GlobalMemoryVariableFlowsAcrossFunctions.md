@@ -1,6 +1,6 @@
 # Global DFG Integration Report: GlobalMemoryVariableFlowsAcrossFunctions
 
-One function reads the eight-byte global at ram:0x600000. Two unrelated functions write overlapping ranges: writer A covers all eight bytes and writer B covers the upper four. A fourth function writes a disjoint global as a negative control, and an unreachable writer contains a dead STORE at the matching address. The cross-function routes are May edges because function execution order is not modeled.
+One function reads the eight-byte global at ram:0x600000. Two unrelated functions write overlapping ranges: writer A covers all eight bytes and writer B covers the upper four. A fourth function writes a disjoint global as a negative control, and an unreachable writer contains a dead STORE at the matching address. All overlapping accesses meet at one shared absolute-address DFG vertex; traversal can start from that vertex and continue into writer or reader function graphs. Routes are May edges because function order is not modeled.
 
 ## Call graph
 
@@ -51,12 +51,13 @@ Register aliases below are fixture labels for exact byte ranges; calling-convent
 
 ## Query observations
 
-- Backward traversal from global_reader's LOAD reaches both writer STORE operations through May edges.
+- Backward traversal from global_reader's LOAD reaches both writer STORE operations through the shared global-memory vertex.
 - Global writer A overlaps the full eight-byte read; global writer B overlaps only bytes [4,8).
 - A disjoint constant-address STORE does not enter the reader's global-memory slice.
 - A disconnected STORE remains visible in its local graph but does not enter the global-memory slice.
-- Forward traversal from either writer's stored value reaches the global reader LOAD.
-- Each cross-function edge carries the exact shared address range and reports global_memory_order_unknown.
+- Forward traversal from either writer's stored value passes through the shared node to the global reader LOAD.
+- Starting traversal at the shared global-memory node reaches both writer DFGs backward and the reader DFG forward.
+- Each access edge carries the exact intersecting byte range and reports global_memory_order_unknown.
 
 ## Function global_reader
 
@@ -115,6 +116,10 @@ F0_V4 -->|input 1| F0_O1
 F0_O1 -->|writes u_18020:8 / input 0| F0_O2
 F0_O2 -->|writes RAX| F0_V2
 F0_V5 -->|input 0| F0_O3
+F0_GM_ram_6291456_8{{"GLOBAL ram [0x600000, 0x600008&#41;"}}
+class F0_GM_ram_6291456_8 globalMemory;
+F0_GM_ram_6291456_8 -->|LOAD reads ram:0x600000 &#40;8 bytes&#41;| F0_O1
+classDef globalMemory fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -226,6 +231,10 @@ F1_V3 -->|input 0| F1_O2
 F1_V4 -->|input 1| F1_O2
 F1_O1 -->|writes u_18120:8 / input 2| F1_O2
 F1_V5 -->|input 0| F1_O3
+F1_GM_ram_6291456_8{{"GLOBAL ram [0x600000, 0x600008&#41;"}}
+class F1_GM_ram_6291456_8 globalMemory;
+F1_O2 -->|STORE writes ram:0x600000 &#40;8 bytes&#41;| F1_GM_ram_6291456_8
+classDef globalMemory fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -336,6 +345,10 @@ F2_V3 -->|input 0| F2_O2
 F2_V4 -->|input 1| F2_O2
 F2_O1 -->|writes u_18220:4 / input 2| F2_O2
 F2_V5 -->|input 0| F2_O3
+F2_GM_ram_6291460_4{{"GLOBAL ram [0x600004, 0x600008&#41;"}}
+class F2_GM_ram_6291460_4 globalMemory;
+F2_O2 -->|STORE writes ram:0x600004 &#40;4 bytes&#41;| F2_GM_ram_6291460_4
+classDef globalMemory fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -446,6 +459,10 @@ F3_V3 -->|input 0| F3_O2
 F3_V4 -->|input 1| F3_O2
 F3_O1 -->|writes u_18320:8 / input 2| F3_O2
 F3_V5 -->|input 0| F3_O3
+F3_GM_ram_6291520_8{{"GLOBAL ram [0x600040, 0x600048&#41;"}}
+class F3_GM_ram_6291520_8 globalMemory;
+F3_O2 -->|STORE writes ram:0x600040 &#40;8 bytes&#41;| F3_GM_ram_6291520_8
+classDef globalMemory fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -568,6 +585,10 @@ F4_V3 -->|input 1| F4_O2
 F4_V4 -->|input 2| F4_O2
 F4_V5 -->|input 0| F4_O3
 F4_V5 -->|input 0| F4_O4
+F4_GM_ram_6291456_8{{"GLOBAL ram [0x600000, 0x600008&#41;"}}
+class F4_GM_ram_6291456_8 globalMemory;
+F4_O2 -->|STORE writes ram:0x600000 &#40;8 bytes&#41;| F4_GM_ram_6291456_8
+classDef globalMemory fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -631,10 +652,12 @@ Each diagram starts at a selected register, unique-space, or constant-space valu
 
 #### Backward traversal
 
-Completeness: **partial**; reason: `global_memory_order_unknown`; traversed states: **16**; nodes: **16**; edges: **15**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `global_memory_order_unknown`; traversed states: **17**; nodes: **17**; edges: **16**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
+GlobalMemory_ram_6291456_8{{"GLOBAL MEMORY / ram [0x600000, 0x600008&#41; / 8 bytes"}}
+class GlobalMemory_ram_6291456_8 globalMemory;
 F0_V1(("global_reader / V1 SSA output<br/>u_18020:8<br/>def O1<br/>[TRAVERSAL ORIGIN]"))
 F0_V3(["global_reader / V3 constant<br/>0x1:8<br/>0x1"])
 F0_V4(["global_reader / V4 constant<br/>0x600000:8<br/>0x600000"])
@@ -651,6 +674,7 @@ F2_V3(["global_writer_B / V3 constant<br/>0x1:8<br/>0x1"])
 F2_V4(["global_writer_B / V4 constant<br/>0x600004:8<br/>0x600004"])
 F2_O1["global_writer_B / O1 COPY<br/>ram:0x18200<br/>writes u_18220:4<br/>inputs 0xaabbccdd:4"]
 F2_O2["global_writer_B / O2 STORE<br/>ram:0x18201<br/>inputs 0x1:8, 0x600004:8, u_18220:4"]
+F0_O1 -.->|global memory contents / may / unknown&#40;global_memory_execution_context&#41; / ram:0x600000 &#40;8 bytes&#41;| GlobalMemory_ram_6291456_8
 F0_O1 -->|value / def-use / must| F0_V3
 F0_O1 -->|address / must| F0_V4
 F0_V1 -->|value / def-use / must| F0_O1
@@ -659,15 +683,16 @@ F1_O1 -->|value / def-use / must / unknown&#40;global_memory_execution_context&#
 F1_O2 -->|value / def-use / must / unknown&#40;global_memory_execution_context&#41;| F1_V3
 F1_O2 -->|address / must / unknown&#40;global_memory_execution_context&#41;| F1_V4
 F1_V1 -->|value / def-use / must / unknown&#40;global_memory_execution_context&#41;| F1_O1
-F0_O1 -.->|global memory contents / may / unknown&#40;global_memory_execution_context&#41; / ram:0x600000 &#40;8 bytes&#41;| F1_O2
+GlobalMemory_ram_6291456_8 -.->|global memory contents / may / unknown&#40;global_memory_execution_context&#41; / ram:0x600000 &#40;8 bytes&#41;| F1_O2
 F2_O2 -->|value / def-use / must / unknown&#40;global_memory_execution_context&#41;| F2_V1
 F2_O1 -->|value / def-use / must / unknown&#40;global_memory_execution_context&#41;| F2_V2
 F2_O2 -->|value / def-use / must / unknown&#40;global_memory_execution_context&#41;| F2_V3
 F2_O2 -->|address / must / unknown&#40;global_memory_execution_context&#41;| F2_V4
 F2_V1 -->|value / def-use / must / unknown&#40;global_memory_execution_context&#41;| F2_O1
-F0_O1 -.->|global memory contents / may / unknown&#40;global_memory_execution_context&#41; / ram:0x600004 &#40;4 bytes&#41;| F2_O2
+GlobalMemory_ram_6291456_8 -.->|global memory contents / may / unknown&#40;global_memory_execution_context&#41; / ram:0x600004 &#40;4 bytes&#41;| F2_O2
 class F0_V1 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef globalMemory fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 F0_V1_BACKWARD_NOTE{{"Unresolved remainder: global_memory_order_unknown"}}
 F0_V1 -.->|incomplete frontier| F0_V1_BACKWARD_NOTE
 ```
@@ -706,23 +731,27 @@ classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222
 
 #### Forward traversal
 
-Completeness: **partial**; reason: `global_memory_order_unknown`; traversed states: **6**; nodes: **6**; edges: **5**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `global_memory_order_unknown`; traversed states: **7**; nodes: **7**; edges: **6**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
+GlobalMemory_ram_6291456_8{{"GLOBAL MEMORY / ram [0x600000, 0x600008&#41; / 8 bytes"}}
+class GlobalMemory_ram_6291456_8 globalMemory;
 F0_V1(["global_reader / V1 SSA output<br/>u_18020:8<br/>def O1"])
 F0_V2(["global_reader / V2 SSA output<br/>RAX<br/>def O2"])
 F0_O1["global_reader / O1 LOAD<br/>ram:0x18000<br/>writes u_18020:8<br/>inputs 0x1:8, 0x600000:8"]
 F0_O2["global_reader / O2 COPY<br/>ram:0x18001<br/>writes RAX<br/>inputs u_18020:8"]
 F1_V1(("global_writer_A / V1 SSA output<br/>u_18120:8<br/>def O1<br/>[TRAVERSAL ORIGIN]"))
 F1_O2["global_writer_A / O2 STORE<br/>ram:0x18101<br/>inputs 0x1:8, 0x600000:8, u_18120:8"]
+GlobalMemory_ram_6291456_8 -.->|global memory contents / may / unknown&#40;global_memory_execution_context&#41; / ram:0x600000 &#40;8 bytes&#41;| F0_O1
 F0_V1 -->|value / def-use / must / unknown&#40;global_memory_execution_context&#41;| F0_O2
 F0_O1 -->|value / def-use / must / unknown&#40;global_memory_execution_context&#41;| F0_V1
 F0_O2 -->|value / def-use / must / unknown&#40;global_memory_execution_context&#41;| F0_V2
 F1_V1 -->|value / def-use / must| F1_O2
-F1_O2 -.->|global memory contents / may / unknown&#40;global_memory_execution_context&#41; / ram:0x600000 &#40;8 bytes&#41;| F0_O1
+F1_O2 -.->|global memory contents / may / unknown&#40;global_memory_execution_context&#41; / ram:0x600000 &#40;8 bytes&#41;| GlobalMemory_ram_6291456_8
 class F1_V1 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef globalMemory fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 F1_V1_FORWARD_NOTE{{"Unresolved remainder: global_memory_order_unknown"}}
 F1_V1 -.->|incomplete frontier| F1_V1_FORWARD_NOTE
 ```
@@ -746,24 +775,90 @@ classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222
 
 #### Forward traversal
 
-Completeness: **partial**; reason: `global_memory_order_unknown`; traversed states: **6**; nodes: **6**; edges: **5**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `global_memory_order_unknown`; traversed states: **7**; nodes: **7**; edges: **6**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
+GlobalMemory_ram_6291456_8{{"GLOBAL MEMORY / ram [0x600000, 0x600008&#41; / 8 bytes"}}
+class GlobalMemory_ram_6291456_8 globalMemory;
 F0_V1(["global_reader / V1 SSA output<br/>u_18020:8<br/>def O1"])
 F0_V2(["global_reader / V2 SSA output<br/>RAX<br/>def O2"])
 F0_O1["global_reader / O1 LOAD<br/>ram:0x18000<br/>writes u_18020:8<br/>inputs 0x1:8, 0x600000:8"]
 F0_O2["global_reader / O2 COPY<br/>ram:0x18001<br/>writes RAX<br/>inputs u_18020:8"]
 F2_V1(("global_writer_B / V1 SSA output<br/>u_18220:4<br/>def O1<br/>[TRAVERSAL ORIGIN]"))
 F2_O2["global_writer_B / O2 STORE<br/>ram:0x18201<br/>inputs 0x1:8, 0x600004:8, u_18220:4"]
+GlobalMemory_ram_6291456_8 -.->|global memory contents / may / unknown&#40;global_memory_execution_context&#41; / ram:0x600000 &#40;8 bytes&#41;| F0_O1
 F0_V1 -->|value / def-use / must / unknown&#40;global_memory_execution_context&#41;| F0_O2
 F0_O1 -->|value / def-use / must / unknown&#40;global_memory_execution_context&#41;| F0_V1
 F0_O2 -->|value / def-use / must / unknown&#40;global_memory_execution_context&#41;| F0_V2
 F2_V1 -->|value / def-use / must| F2_O2
-F2_O2 -.->|global memory contents / may / unknown&#40;global_memory_execution_context&#41; / ram:0x600004 &#40;4 bytes&#41;| F0_O1
+F2_O2 -.->|global memory contents / may / unknown&#40;global_memory_execution_context&#41; / ram:0x600004 &#40;4 bytes&#41;| GlobalMemory_ram_6291456_8
 class F2_V1 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef globalMemory fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 F2_V1_FORWARD_NOTE{{"Unresolved remainder: global_memory_order_unknown"}}
 F2_V1 -.->|incomplete frontier| F2_V1_FORWARD_NOTE
+```
+
+### Traversal 4: GLOBAL MEMORY / ram:0x600000 / 8 bytes
+
+#### Backward traversal
+
+Completeness: **partial**; reason: `global_memory_order_unknown`; traversed states: **13**; nodes: **13**; edges: **12**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+
+```mermaid
+graph LR
+GlobalMemory_ram_6291456_8(("GLOBAL MEMORY / ram [0x600000, 0x600008&#41; / 8 bytes<br/>[TRAVERSAL ORIGIN]"))
+F1_V1(["global_writer_A / V1 SSA output<br/>u_18120:8<br/>def O1"])
+F1_V2(["global_writer_A / V2 constant<br/>0x1122334455667788:8<br/>0x1122334455667788"])
+F1_V3(["global_writer_A / V3 constant<br/>0x1:8<br/>0x1"])
+F1_V4(["global_writer_A / V4 constant<br/>0x600000:8<br/>0x600000"])
+F1_O1["global_writer_A / O1 COPY<br/>ram:0x18100<br/>writes u_18120:8<br/>inputs 0x1122334455667788:8"]
+F1_O2["global_writer_A / O2 STORE<br/>ram:0x18101<br/>inputs 0x1:8, 0x600000:8, u_18120:8"]
+F2_V1(["global_writer_B / V1 SSA output<br/>u_18220:4<br/>def O1"])
+F2_V2(["global_writer_B / V2 constant<br/>0xaabbccdd:4<br/>0xaabbccdd"])
+F2_V3(["global_writer_B / V3 constant<br/>0x1:8<br/>0x1"])
+F2_V4(["global_writer_B / V4 constant<br/>0x600004:8<br/>0x600004"])
+F2_O1["global_writer_B / O1 COPY<br/>ram:0x18200<br/>writes u_18220:4<br/>inputs 0xaabbccdd:4"]
+F2_O2["global_writer_B / O2 STORE<br/>ram:0x18201<br/>inputs 0x1:8, 0x600004:8, u_18220:4"]
+F1_O2 -->|value / def-use / must / unknown&#40;global_memory_execution_context&#41;| F1_V1
+F1_O1 -->|value / def-use / must / unknown&#40;global_memory_execution_context&#41;| F1_V2
+F1_O2 -->|value / def-use / must / unknown&#40;global_memory_execution_context&#41;| F1_V3
+F1_O2 -->|address / must / unknown&#40;global_memory_execution_context&#41;| F1_V4
+F1_V1 -->|value / def-use / must / unknown&#40;global_memory_execution_context&#41;| F1_O1
+GlobalMemory_ram_6291456_8 -.->|global memory contents / may / unknown&#40;global_memory_execution_context&#41; / ram:0x600000 &#40;8 bytes&#41;| F1_O2
+F2_O2 -->|value / def-use / must / unknown&#40;global_memory_execution_context&#41;| F2_V1
+F2_O1 -->|value / def-use / must / unknown&#40;global_memory_execution_context&#41;| F2_V2
+F2_O2 -->|value / def-use / must / unknown&#40;global_memory_execution_context&#41;| F2_V3
+F2_O2 -->|address / must / unknown&#40;global_memory_execution_context&#41;| F2_V4
+F2_V1 -->|value / def-use / must / unknown&#40;global_memory_execution_context&#41;| F2_O1
+GlobalMemory_ram_6291456_8 -.->|global memory contents / may / unknown&#40;global_memory_execution_context&#41; / ram:0x600004 &#40;4 bytes&#41;| F2_O2
+class GlobalMemory_ram_6291456_8 traversalOrigin;
+classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef globalMemory fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
+GlobalMemory_ram_6291456_8_BACKWARD_NOTE{{"Unresolved remainder: global_memory_order_unknown"}}
+GlobalMemory_ram_6291456_8 -.->|incomplete frontier| GlobalMemory_ram_6291456_8_BACKWARD_NOTE
+```
+
+#### Forward traversal
+
+Completeness: **partial**; reason: `global_memory_order_unknown`; traversed states: **5**; nodes: **5**; edges: **4**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+
+```mermaid
+graph LR
+GlobalMemory_ram_6291456_8(("GLOBAL MEMORY / ram [0x600000, 0x600008&#41; / 8 bytes<br/>[TRAVERSAL ORIGIN]"))
+F0_V1(["global_reader / V1 SSA output<br/>u_18020:8<br/>def O1"])
+F0_V2(["global_reader / V2 SSA output<br/>RAX<br/>def O2"])
+F0_O1["global_reader / O1 LOAD<br/>ram:0x18000<br/>writes u_18020:8<br/>inputs 0x1:8, 0x600000:8"]
+F0_O2["global_reader / O2 COPY<br/>ram:0x18001<br/>writes RAX<br/>inputs u_18020:8"]
+GlobalMemory_ram_6291456_8 -.->|global memory contents / may / unknown&#40;global_memory_execution_context&#41; / ram:0x600000 &#40;8 bytes&#41;| F0_O1
+F0_V1 -->|value / def-use / must / unknown&#40;global_memory_execution_context&#41;| F0_O2
+F0_O1 -->|value / def-use / must / unknown&#40;global_memory_execution_context&#41;| F0_V1
+F0_O2 -->|value / def-use / must / unknown&#40;global_memory_execution_context&#41;| F0_V2
+class GlobalMemory_ram_6291456_8 traversalOrigin;
+classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
+classDef globalMemory fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
+GlobalMemory_ram_6291456_8_FORWARD_NOTE{{"Unresolved remainder: global_memory_order_unknown"}}
+GlobalMemory_ram_6291456_8 -.->|incomplete frontier| GlobalMemory_ram_6291456_8_FORWARD_NOTE
 ```
 

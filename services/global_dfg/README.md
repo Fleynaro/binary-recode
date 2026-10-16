@@ -104,8 +104,10 @@ another return address. Local guards, caller contexts, and discriminator evidenc
 presenting guesses as exact facts.
 
 Backward and forward slices also use an interval index over reachable constant-address LOADs and STOREs from all
-installed function graphs. Overlapping accesses in unrelated functions are connected as `May` global-memory edges
-with the exact shared byte range; because function execution order is not inferred, these routes retain an
+installed function graphs. Overlapping accesses connect through a shared global-memory vertex whose address range is
+the transitive overlap component; each STORE-to-vertex or vertex-to-LOAD edge retains its exact intersecting bytes.
+Consumers can start a slice directly at a `GlobalDfgGlobalMemoryLocation` and walk backward into writers or forward
+into readers. Because function execution order is not inferred, these routes remain `May` and retain a
 `global_memory_order_unknown` partial frontier. Known direct caller/callee pairs keep their existing matched
 call-effect handling, and incomplete CFGs conservatively retain unproven blocks. This supports direct globals and
 fixed absolute memory locations, but does not claim alias coverage for symbolic pointers, dynamic addresses, or

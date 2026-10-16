@@ -436,9 +436,9 @@ TEST(GlobalDfgLowPcodeReports, OverlappingSubregisterWritesThroughLoopJoins) {
          "The report applies two explicit preserve-unwritten-bits rules and keeps their alternatives on the join PHI; no other register mapping is inferred."});
 }
 
-/// Verifies that a global LOAD fans in from two unrelated function-local STOREs through conservative byte-overlap edges.
+/// Verifies that global LOAD and STORE operations connect through one shared address-range node across functions.
 /// The fixture includes a disjoint global as a negative control; May certainty and the unknown-order frontier prevent
-/// the graph from claiming which writer executed last.
+/// the graph from claiming which writer executed last while both local and cross-function diagrams show the vertex.
 TEST(GlobalDfgLowPcodeReports, GlobalVariableReadConnectsToWritersAcrossFunctions) {
     constexpr std::uint64_t global_address = 0x600000U;
     constexpr std::uint64_t unrelated_address = 0x600040U;
@@ -539,27 +539,43 @@ TEST(GlobalDfgLowPcodeReports, GlobalVariableReadConnectsToWritersAcrossFunction
     const auto backward = service.backward_slice(reader_origin);
     ASSERT_TRUE(backward.incomplete);
     EXPECT_EQ(backward.incomplete_reason, "global_memory_order_unknown");
-    const auto global_edges = std::ranges::count(backward.edges, GlobalDfgEdgeKind::global_memory_content,
-                                                 &GlobalDfgSliceEdge::kind);
-    EXPECT_EQ(global_edges, 2U);
     const GlobalDfgNodeRef reader_load_ref{reader_input.function.key, (*reader_graph)->graph_version,
                                            reader_load->id, true};
     const auto writer_a_ref = GlobalDfgNodeRef{writer_a_input.function.key, (*writer_a_graph)->graph_version,
                                                writer_a_access->operation, true};
     const auto writer_b_ref = GlobalDfgNodeRef{writer_b_input.function.key, (*writer_b_graph)->graph_version,
                                                writer_b_access->operation, true};
+    const auto global_node = std::ranges::find_if(backward.nodes, [](const auto& node) {
+        return node.global_memory_location.has_value();
+    });
+    ASSERT_NE(global_node, backward.nodes.end());
+    EXPECT_EQ(*global_node->global_memory_location,
+              (GlobalDfgGlobalMemoryLocation{"ram", global_address, 8U}));
+    EXPECT_TRUE(std::ranges::all_of(backward.nodes, [&](const auto& node) {
+        return !node.global_memory_location || node.global_memory_location == global_node->global_memory_location;
+    })) << "Overlapping accesses with different widths must share their connected global memory region node.";
+    const auto global_edges = std::ranges::count(backward.edges, GlobalDfgEdgeKind::global_memory_content,
+                                                 &GlobalDfgSliceEdge::kind);
+    EXPECT_EQ(global_edges, 3U) << "The LOAD and both STOREs must attach to the shared global-memory vertex.";
     const auto writer_a_edge = std::ranges::find_if(backward.edges, [&](const auto& edge) {
         return edge.kind == GlobalDfgEdgeKind::global_memory_content && edge.dependency == writer_a_ref &&
-               edge.dependent == reader_load_ref;
+               edge.dependent.global_memory_location == global_node->global_memory_location;
     });
     const auto writer_b_edge = std::ranges::find_if(backward.edges, [&](const auto& edge) {
         return edge.kind == GlobalDfgEdgeKind::global_memory_content && edge.dependency == writer_b_ref &&
+               edge.dependent.global_memory_location == global_node->global_memory_location;
+    });
+    const auto reader_memory_edge = std::ranges::find_if(backward.edges, [&](const auto& edge) {
+        return edge.kind == GlobalDfgEdgeKind::global_memory_content &&
+               edge.dependency.global_memory_location == global_node->global_memory_location &&
                edge.dependent == reader_load_ref;
     });
     ASSERT_NE(writer_a_edge, backward.edges.end());
     ASSERT_NE(writer_b_edge, backward.edges.end());
+    ASSERT_NE(reader_memory_edge, backward.edges.end());
     EXPECT_EQ(writer_a_edge->certainty, GlobalDfgProofState::may);
     EXPECT_EQ(writer_b_edge->certainty, GlobalDfgProofState::may);
+    EXPECT_EQ(reader_memory_edge->certainty, GlobalDfgProofState::may);
     ASSERT_TRUE(writer_a_edge->global_memory_location);
     EXPECT_EQ(writer_a_edge->global_memory_location->storage,
               (StorageLocation{"const", global_address, 8U}));
@@ -582,14 +598,37 @@ TEST(GlobalDfgLowPcodeReports, GlobalVariableReadConnectsToWritersAcrossFunction
         writer_a_input.function.key, *writer_a_access->content_value, false, (*writer_a_graph)->graph_version});
     const auto writer_b_forward = service.forward_slice(GlobalDfgSliceOrigin{
         writer_b_input.function.key, *writer_b_access->content_value, false, (*writer_b_graph)->graph_version});
-    for (const auto* forward : {&writer_a_forward, &writer_b_forward}) {
+    const std::array forward_writers{std::pair{&writer_a_forward, &writer_a_ref},
+                                     std::pair{&writer_b_forward, &writer_b_ref}};
+    for (const auto& [forward, store_ref] : forward_writers) {
+        const auto memory_node = std::ranges::find_if(forward->nodes, [](const auto& node) {
+            return node.global_memory_location.has_value();
+        });
+        ASSERT_NE(memory_node, forward->nodes.end());
+        EXPECT_TRUE(std::ranges::any_of(forward->edges, [&](const auto& edge) {
+            return edge.kind == GlobalDfgEdgeKind::global_memory_content && edge.dependency == *store_ref &&
+                   edge.dependent.global_memory_location == memory_node->global_memory_location;
+        })) << "Forward STORE traversal must enter the shared global-memory vertex and leave it toward the LOAD.";
         EXPECT_TRUE(std::ranges::any_of(forward->edges, [&](const auto& edge) {
             return edge.kind == GlobalDfgEdgeKind::global_memory_content &&
+                   edge.dependency.global_memory_location == memory_node->global_memory_location &&
                    edge.dependent == reader_load_ref;
         }));
         EXPECT_TRUE(forward->incomplete);
         EXPECT_EQ(forward->incomplete_reason, "global_memory_order_unknown");
     }
+
+    GlobalDfgSliceOrigin global_memory_origin{};
+    global_memory_origin.global_memory_location =
+        GlobalDfgGlobalMemoryLocation{"ram", global_address, 8U};
+    const auto global_backward = service.backward_slice(global_memory_origin);
+    const auto global_forward = service.forward_slice(global_memory_origin);
+    EXPECT_TRUE(std::ranges::any_of(global_backward.edges, [&](const auto& edge) {
+        return edge.dependency == writer_a_ref || edge.dependency == writer_b_ref;
+    })) << "A traversal rooted directly at the global node must enter both writer DFGs.";
+    EXPECT_TRUE(std::ranges::any_of(global_forward.edges, [&](const auto& edge) {
+        return edge.dependent == reader_load_ref;
+    })) << "A traversal rooted directly at the global node must enter the reader DFG.";
 
     const auto encoded_snapshot = service.save_portable_snapshot();
     ASSERT_TRUE(encoded_snapshot);
@@ -606,7 +645,7 @@ TEST(GlobalDfgLowPcodeReports, GlobalVariableReadConnectsToWritersAcrossFunction
         (*restored_reader_graph)->graph_version});
     EXPECT_EQ(std::ranges::count(restored_backward.edges, GlobalDfgEdgeKind::global_memory_content,
                                  &GlobalDfgSliceEdge::kind),
-              2U) << "Snapshot reload must rebuild the cross-function interval index before queries resume.";
+              3U) << "Snapshot reload must rebuild the cross-function interval index and shared-node routes.";
 
     /// Checks the bounded edge-count attribute emitted by a slice that discovered global memory routes.
     /// @param span Completed telemetry record being inspected.
@@ -624,19 +663,28 @@ TEST(GlobalDfgLowPcodeReports, GlobalVariableReadConnectsToWritersAcrossFunction
     EXPECT_TRUE(std::ranges::any_of(spans.spans(), [&](const auto& span) {
         return span.name == "global_dfg.query.forward_slice" && has_global_edge_span(span, 1);
     }));
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const auto& span) {
+        const auto attribute = std::ranges::find(span.attributes, "recode.global_dfg.global_memory_node_count",
+                                                 &telemetry::Field::key);
+        return attribute != span.attributes.end() && std::holds_alternative<std::int64_t>(attribute->value) &&
+               std::get<std::int64_t>(attribute->value) > 0;
+    })) << "Slice spans must expose how many shared global-memory vertices they traversed.";
 
     const std::vector<GlobalDfgSliceOrigin> traversal_origins{
         reader_origin,
         GlobalDfgSliceOrigin{writer_a_input.function.key, *writer_a_access->content_value, false,
                              (*writer_a_graph)->graph_version},
         GlobalDfgSliceOrigin{writer_b_input.function.key, *writer_b_access->content_value, false,
-                             (*writer_b_graph)->graph_version}};
+                             (*writer_b_graph)->graph_version},
+        global_memory_origin};
     report::verify_function_report(
         service, "GlobalMemoryVariableFlowsAcrossFunctions",
         "One function reads the eight-byte global at ram:0x600000. Two unrelated functions write overlapping ranges: "
         "writer A covers all eight bytes and writer B covers the upper four. A fourth function writes a disjoint "
         "global as a negative control, and an unreachable writer contains a dead STORE at the matching address. "
-        "The cross-function routes are May edges because function execution order is not modeled.",
+        "All overlapping accesses meet at one shared absolute-address DFG vertex; traversal can start from that "
+        "vertex and continue into writer or reader function graphs. Routes are May edges because function order is "
+        "not modeled.",
         {{reader_input, *reader_graph, {{"register:0x0:8", "RAX"}},
           R"c(extern uint64_t shared_state;
 
@@ -671,12 +719,13 @@ dead:
 live:
     return;
 })c"}},
-        {"Backward traversal from global_reader's LOAD reaches both writer STORE operations through May edges.",
+        {"Backward traversal from global_reader's LOAD reaches both writer STORE operations through the shared global-memory vertex.",
          "Global writer A overlaps the full eight-byte read; global writer B overlaps only bytes [4,8).",
          "A disjoint constant-address STORE does not enter the reader's global-memory slice.",
          "A disconnected STORE remains visible in its local graph but does not enter the global-memory slice.",
-         "Forward traversal from either writer's stored value reaches the global reader LOAD.",
-         "Each cross-function edge carries the exact shared address range and reports global_memory_order_unknown."},
+         "Forward traversal from either writer's stored value passes through the shared node to the global reader LOAD.",
+         "Starting traversal at the shared global-memory node reaches both writer DFGs backward and the reader DFG forward.",
+         "Each access edge carries the exact intersecting byte range and reports global_memory_order_unknown."},
         false, {}, {}, traversal_origins);
 }
 

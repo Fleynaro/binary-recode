@@ -243,6 +243,11 @@ F1_V10 -->|input 1| F1_O5
 F1_O5 -->|writes u_28:4 / input 0| F1_O6
 F1_O6 -->|writes register:0x0:8| F1_V4
 F1_V11 -->|input 0| F1_O7
+F1_GM_ram_40992_4{{"GLOBAL ram [0xa020, 0xa024&#41;"}}
+class F1_GM_ram_40992_4 globalMemory;
+F1_O1 -->|STORE writes ram:0xa020 &#40;4 bytes&#41;| F1_GM_ram_40992_4
+F1_GM_ram_40992_4 -->|LOAD reads ram:0xa020 &#40;4 bytes&#41;| F1_O4
+classDef globalMemory fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -387,6 +392,11 @@ F2_V10 -->|input 1| F2_O5
 F2_O5 -->|writes u_28:4 / input 0| F2_O6
 F2_O6 -->|writes register:0x0:8| F2_V4
 F2_V11 -->|input 0| F2_O7
+F2_GM_ram_41248_4{{"GLOBAL ram [0xa120, 0xa124&#41;"}}
+class F2_GM_ram_41248_4 globalMemory;
+F2_O1 -->|STORE writes ram:0xa120 &#40;4 bytes&#41;| F2_GM_ram_41248_4
+F2_GM_ram_41248_4 -->|LOAD reads ram:0xa120 &#40;4 bytes&#41;| F2_O4
+classDef globalMemory fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -525,6 +535,11 @@ F3_V8 -->|input 1| F3_O4
 F3_O4 -->|writes u_28:4 / input 0| F3_O5
 F3_O5 -->|writes register:0x0:8| F3_V3
 F3_V9 -->|input 0| F3_O6
+F3_GM_ram_41504_4{{"GLOBAL ram [0xa220, 0xa224&#41;"}}
+class F3_GM_ram_41504_4 globalMemory;
+F3_O1 -->|STORE writes ram:0xa220 &#40;4 bytes&#41;| F3_GM_ram_41504_4
+F3_GM_ram_41504_4 -->|LOAD reads ram:0xa220 &#40;4 bytes&#41;| F3_O3
+classDef globalMemory fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 ```
 
 <details>

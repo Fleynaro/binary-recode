@@ -98,6 +98,10 @@ F0_V4 -->|input 0| F0_O2
 F0_V5 -->|input 1| F0_O2
 F0_O1 -->|writes u_520:1 / input 2| F0_O2
 F0_V6 -->|input 0| F0_O3
+F0_GM_ram_36864_1{{"GLOBAL ram [0x9000, 0x9001&#41;"}}
+class F0_GM_ram_36864_1 globalMemory;
+F0_O2 -->|STORE writes ram:0x9000 &#40;1 bytes&#41;| F0_GM_ram_36864_1
+classDef globalMemory fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 ```
 
 <details>

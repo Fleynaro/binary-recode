@@ -60,10 +60,13 @@ fragments, contextual tag filtering, persistence, scale, telemetry, and report o
   case includes both callee entry binding and returned call-effect flow; the diamond and
   loop cases assert that every selected PHI input reaches the backward graph. The global-variable case indexes a
   fixed `ram:0x600000` range across installed function graphs: one eight-byte LOAD fans backward into two overlapping
-  STOREs, the second STORE covers only the upper four bytes, and a disjoint STORE is excluded. Both traversal
-  directions retain May certainty, shared byte ranges, the unknown execution-order frontier, and a Mermaid report. A
-  matching STORE in an unreachable block remains in its local graph but is excluded from the indexed global flow;
-  portable snapshot reload is checked to rebuild the same cross-function index.
+  STOREs, the second STORE covers only the upper four bytes, and a disjoint STORE is excluded. The local function
+  diagrams render a shared-memory vertex next to each absolute LOAD/STORE, and the traversal diagrams connect writer
+  operations through one transitive-overlap region to the reader. Both traversal directions retain May certainty and
+  exact intersecting byte ranges; an additional pair of traversals starts directly from the shared region node and
+  walks into writer or reader functions. The unknown execution-order frontier remains explicit. A matching STORE in
+  an unreachable block remains in its local graph but is excluded from the indexed global flow; portable snapshot
+  reload is checked to rebuild the same cross-function index.
 - [global_dfg_bit_range_integration_tests.cppm](global_dfg_bit_range_integration_tests.cppm) is a separate integration
   module for operation-transparent range traversal. Its SIMD fixtures cover explicit little- and big-endian mapping
   from a 16-byte XMM STORE to a four-byte lane at offset `+4`, and verify that absent byte-order metadata leaves the

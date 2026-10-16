@@ -156,6 +156,10 @@ F0_V23 -->|input 0| F0_O14
 F0_V24 -->|input 1| F0_O14
 F0_O13 -->|writes u_318:2 / input 2| F0_O14
 F0_V25 -->|input 0| F0_O15
+F0_GM_ram_32768_2{{"GLOBAL ram [0x8000, 0x8002&#41;"}}
+class F0_GM_ram_32768_2 globalMemory;
+F0_O14 -->|STORE writes ram:0x8000 &#40;2 bytes&#41;| F0_GM_ram_32768_2
+classDef globalMemory fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 ```
 
 <details>

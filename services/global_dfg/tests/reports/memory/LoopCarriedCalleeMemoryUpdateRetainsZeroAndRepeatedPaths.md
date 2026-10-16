@@ -147,6 +147,11 @@ F0_V6 -->|input 1| F0_O7
 F0_O7 -->|writes u_40:4 / input 0| F0_O8
 F0_O8 -->|writes register:0x0:8| F0_V4
 F0_V12 -->|input 0| F0_O9
+F0_GM_ram_73728_4{{"GLOBAL ram [0x12000, 0x12004&#41;"}}
+class F0_GM_ram_73728_4 globalMemory;
+F0_O1 -->|STORE writes ram:0x12000 &#40;4 bytes&#41;| F0_GM_ram_73728_4
+F0_GM_ram_73728_4 -->|LOAD reads ram:0x12000 &#40;4 bytes&#41;| F0_O7
+classDef globalMemory fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 ```
 
 <details>

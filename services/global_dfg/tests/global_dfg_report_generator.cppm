@@ -132,6 +132,44 @@ struct GlobalDfgValueFlowReportObservation final {
     return result;
 }
 
+/// Resolves normalized constant-base accesses to a safe half-open absolute range for global-memory report nodes.
+/// @param access Low P-code LOAD or STORE metadata captured in its immutable local graph.
+/// @return Absolute byte range, or no value for symbolic bases, missing spaces, zero widths, or overflow.
+[[nodiscard]] std::optional<std::pair<std::uint64_t, std::uint64_t>> absolute_global_memory_range(
+    const recode::core::contracts::GlobalDfgMemoryAccess& access) {
+    if (!access.memory_space || !access.normalized_base || !access.normalized_offset ||
+        access.normalized_base->space.name() != "const" || access.size_bytes == 0U)
+        return std::nullopt;
+    auto start = access.normalized_base->offset;
+    const auto displacement = *access.normalized_offset;
+    if (displacement >= 0) {
+        const auto delta = static_cast<std::uint64_t>(displacement);
+        if (start > std::numeric_limits<std::uint64_t>::max() - delta)
+            return std::nullopt;
+        start += delta;
+    } else {
+        // Avoid negating INT64_MIN directly while preserving the exact signed displacement.
+        const auto delta = static_cast<std::uint64_t>(-(displacement + 1)) + 1U;
+        if (start < delta)
+            return std::nullopt;
+        start -= delta;
+    }
+    if (start > std::numeric_limits<std::uint64_t>::max() - access.size_bytes)
+        return std::nullopt;
+    return std::pair{start, start + access.size_bytes};
+}
+
+/// Converts address-space text into a stable Mermaid identifier component.
+/// @param value Original address-space name that may contain punctuation.
+/// @return Alphanumeric/underscore identifier component with no Mermaid grammar characters.
+[[nodiscard]] std::string mermaid_identifier_component(std::string_view value) {
+    std::string result;
+    result.reserve(value.size());
+    for (const auto character : value)
+        result.push_back(std::isalnum(static_cast<unsigned char>(character)) ? character : '_');
+    return result.empty() ? "memory" : result;
+}
+
 /// Finds malformed or parser-ambiguous flowchart edge-label lines in generated Mermaid fences.
 /// @param report Complete Markdown report whose Mermaid diagrams must keep link-label delimiters parseable.
 /// @return One-based source line number for the first edge label with a missing delimiter or raw shape delimiter;
@@ -891,6 +929,33 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
             output << source << " -->|" << edge_label << "| F" << function_index << "_V" << value.id << "\n";
         }
     }
+    // Absolute-address memory vertices make the shared location visible beside each local LOAD or STORE operation.
+    std::set<std::string> emitted_global_memory_nodes;
+    for (const auto& access : graph.memory_accesses) {
+        const auto interval = absolute_global_memory_range(access);
+        if (!interval || !access.memory_space)
+            continue;
+        const auto& [start, end] = *interval;
+        const auto space_id = mermaid_identifier_component(access.memory_space->name());
+        const auto memory_id = "F" + std::to_string(function_index) + "_GM_" + space_id + "_" +
+                               std::to_string(start) + "_" + std::to_string(end - start);
+        if (emitted_global_memory_nodes.insert(memory_id).second) {
+            const auto memory_label = "GLOBAL " + access.memory_space->name() + " [0x" +
+                                      std::format("{:x}", start) + ", 0x" + std::format("{:x}", end) + ")";
+            output << memory_id << "{{\"" << mermaid_label(memory_label) << "\"}}\n";
+            output << "class " << memory_id << " globalMemory;\n";
+        }
+        const auto operation_id = "F" + std::to_string(function_index) + "_O" + std::to_string(access.operation);
+        const auto edge_label = (access.is_write ? "STORE writes " : "LOAD reads ") +
+                                access.memory_space->name() + ":0x" + std::format("{:x}", start) + " (" +
+                                std::to_string(end - start) + " bytes)";
+        if (access.is_write)
+            output << operation_id << " -->|" << mermaid_label(edge_label, true) << "| " << memory_id << "\n";
+        else
+            output << memory_id << " -->|" << mermaid_label(edge_label, true) << "| " << operation_id << "\n";
+    }
+    if (!emitted_global_memory_nodes.empty())
+        output << "classDef globalMemory fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;\n";
     output << std::string(3, static_cast<char>(96)) << "\n\n";
     output << "<details>\n<summary>Local DFG operation table</summary>\n\n";
     output << "| Op | Block | Address + ordinal | Low P-code | SSA inputs | SSA output | Local guard | Guard precision |\n"
@@ -1074,6 +1139,11 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
 [[nodiscard]] std::string traversal_node_id(
     const recode::core::contracts::GlobalDfgNodeRef& node,
     std::span<const GlobalDfgReportFunction> functions) {
+    if (node.global_memory_location) {
+        const auto& location = *node.global_memory_location;
+        return "GlobalMemory_" + mermaid_identifier_component(location.memory_space) + "_" +
+               std::to_string(location.start_address) + "_" + std::to_string(location.size_bytes);
+    }
     for (std::size_t index = 0; index < functions.size(); ++index) {
         const auto& owner = functions[index];
         if (!owner.graph || owner.graph->function != node.function || owner.graph->graph_version != node.graph_version)
@@ -1098,6 +1168,13 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
     std::span<const GlobalDfgReportFunction> functions) {
     using recode::core::contracts::GlobalDfgOperation;
     using recode::core::contracts::GlobalDfgValue;
+    if (node.global_memory_location) {
+        const auto& location = *node.global_memory_location;
+        return "GLOBAL MEMORY / " + location.memory_space + " [0x" +
+               std::format("{:x}", location.start_address) + ", 0x" +
+               std::format("{:x}", location.start_address + location.size_bytes) + ") / " +
+               std::to_string(location.size_bytes) + " bytes";
+    }
     const auto* owner = find_report_function(functions, node.function, node.graph_version);
     if (!owner)
         return node.function.entity.value() + " / " + (node.is_operation ? "operation O" : "value V") +
@@ -1220,10 +1297,17 @@ void write_traversal_diagram(std::ostringstream& output, std::string_view headin
     for (const auto& node : nodes) {
         const auto id = traversal_node_id(node, functions);
         const auto raw_label = traversal_node_label(node, functions);
-        if (node.function == origin.function && node.graph_version == origin.graph_version.value_or(0U) &&
-            node.id == origin.node && node.is_operation == origin.is_operation)
+        const bool is_origin = origin.global_memory_location
+                                   ? node.global_memory_location == origin.global_memory_location
+                                   : node.function == origin.function &&
+                                         node.graph_version == origin.graph_version.value_or(0U) &&
+                                         node.id == origin.node && node.is_operation == origin.is_operation;
+        if (is_origin)
             output << id << "((\"" << mermaid_label(raw_label + "\n[TRAVERSAL ORIGIN]") << "\"))\n";
-        else if (node.is_operation)
+        else if (node.global_memory_location) {
+            output << id << "{{\"" << mermaid_label(raw_label) << "\"}}\n";
+            output << "class " << id << " globalMemory;\n";
+        } else if (node.is_operation)
             output << id << "[\"" << mermaid_label(raw_label) << "\"]\n";
         else
             output << id << "([\"" << mermaid_label(raw_label) << "\"])\n";
@@ -1257,12 +1341,16 @@ void write_traversal_diagram(std::ostringstream& output, std::string_view headin
         output << traversal_node_id(source, functions) << mermaid_edge << mermaid_label(label, true) << "| "
                << traversal_node_id(destination, functions) << "\n";
     }
-    const auto origin_id = traversal_node_id(
-        recode::core::contracts::GlobalDfgNodeRef{origin.function, origin.graph_version.value_or(0U), origin.node,
-                                                  origin.is_operation},
-        functions);
+    auto origin_reference = recode::core::contracts::GlobalDfgNodeRef{
+        origin.function, origin.graph_version.value_or(0U), origin.node, origin.is_operation};
+    origin_reference.global_memory_location = origin.global_memory_location;
+    const auto origin_id = traversal_node_id(origin_reference, functions);
     output << "class " << origin_id << " traversalOrigin;\n"
               "classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;\n";
+    if (std::ranges::any_of(nodes, [](const GlobalDfgNodeRef& node) {
+            return node.global_memory_location.has_value();
+        }))
+        output << "classDef globalMemory fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;\n";
     if (result.incomplete) {
         const auto note_id = origin_id + (forward ? "_FORWARD_NOTE" : "_BACKWARD_NOTE");
         output << note_id << "{{\"Unresolved remainder: " << mermaid_label(result.incomplete_reason)
@@ -1985,6 +2073,35 @@ export void verify_function_report(const recode::core::contracts::IGlobalDataFlo
     std::vector<GlobalDfgTraversalReportObservation> traversal_observations;
     traversal_observations.reserve(traversal_origins.size());
     for (const auto& origin : traversal_origins) {
+        if (origin.global_memory_location) {
+            // A shared memory origin has no single function owner, so validate it by its canonical address range.
+            const auto& location = *origin.global_memory_location;
+            GlobalDfgTraversalReportObservation observation;
+            observation.label = "GLOBAL MEMORY / " + location.memory_space + ":0x" +
+                                std::format("{:x}", location.start_address) + " / " +
+                                std::to_string(location.size_bytes) + " bytes";
+            observation.origin = origin;
+            observation.backward = service.backward_slice(origin);
+            observation.forward = service.forward_slice(origin);
+            auto expected_origin = recode::core::contracts::GlobalDfgNodeRef{};
+            expected_origin.global_memory_location = origin.global_memory_location;
+            for (const auto* result : {&observation.backward, &observation.forward}) {
+                EXPECT_TRUE(std::ranges::find(result->nodes, expected_origin) != result->nodes.end())
+                    << "Each global-memory traversal must retain its shared memory origin vertex.";
+                for (const auto& edge : result->edges) {
+                    EXPECT_TRUE(std::ranges::find(result->nodes, edge.dependency) != result->nodes.end())
+                        << "Every reported dependency endpoint must be part of the returned slice.";
+                    EXPECT_TRUE(std::ranges::find(result->nodes, edge.dependent) != result->nodes.end())
+                        << "Every reported consumer endpoint must be part of the returned slice.";
+                }
+            }
+            EXPECT_TRUE(!observation.backward.edges.empty() || observation.backward.incomplete)
+                << "Backward traversal from a global memory vertex must show writers or an explicit frontier.";
+            EXPECT_TRUE(!observation.forward.edges.empty() || observation.forward.incomplete)
+                << "Forward traversal from a global memory vertex must show readers or an explicit frontier.";
+            traversal_observations.push_back(std::move(observation));
+            continue;
+        }
         const auto owner_iterator = std::ranges::find_if(functions, [&](const auto& candidate) {
             return candidate.graph && candidate.graph->function == origin.function &&
                    (!origin.graph_version || candidate.graph->graph_version == *origin.graph_version);

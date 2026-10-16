@@ -413,8 +413,13 @@ flowchart LR
 
 Important edge categories include local def-use, exact PHI incoming edge, address dependence, memory contents, control
 dependence, call-argument binding, call effects/return continuation, possible or exact alias, and unknown external
-relations. The public vocabulary is [`GlobalDfgEdgeKind`](../../core/contracts/global_dfg.cppm#L135); slice records
-are [`GlobalDfgSliceEdge`](../../core/contracts/global_dfg.cppm#L615) and
+relations. Constant-address `LOAD` and `STORE` operations in unrelated functions pass through a shared
+`GlobalDfgGlobalMemoryLocation` vertex. Its range groups transitively overlapping accesses, while each incident edge
+keeps the exact intersecting bytes and May certainty. A `GlobalDfgSliceOrigin` can name that global-memory vertex
+directly: backward traversal reaches possible writers, and forward traversal reaches possible readers. Both preserve
+the unknown execution-order frontier because the service does not infer when unrelated functions execute. The public
+edge vocabulary is [`GlobalDfgEdgeKind`](../../core/contracts/global_dfg.cppm#L135); slice records are
+[`GlobalDfgSliceEdge`](../../core/contracts/global_dfg.cppm#L615) and
 [`GlobalDfgSliceResult`](../../core/contracts/global_dfg.cppm#L629).
 
 ### State and call-context matching
@@ -423,6 +428,8 @@ The traversal is an indexed worklist over normalized states, not a recursive wal
 one selected direction, each state carries the function, node or virtual entry storage, path guard, call depth,
 matched call frames, and (where needed) a concrete relay anchor. The visited key includes those context dimensions.
 That keeps two different callsites, targets, or guarded alternatives separate until their state really matches.
+Global-memory states additionally carry their shared byte range and the local function already represented on the
+incoming edge, so expansion does not invent same-function memory flow around the local memory resolver.
 
 When a forward slice crosses an argument boundary, the service resolves the callee entry storage using the caller's
 pre-call state. It checks that this value is actually the value at the call point, so a definition created after a

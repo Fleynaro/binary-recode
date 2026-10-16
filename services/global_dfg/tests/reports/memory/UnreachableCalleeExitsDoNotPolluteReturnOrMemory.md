@@ -112,6 +112,10 @@ F0_V7 -->|input 1| F0_O3
 F0_O3 -->|writes u_28:4 / input 0| F0_O4
 F0_O4 -->|writes RAX| F0_V4
 F0_V8 -->|input 0| F0_O5
+F0_GM_ram_36864_4{{"GLOBAL ram [0x9000, 0x9004&#41;"}}
+class F0_GM_ram_36864_4 globalMemory;
+F0_GM_ram_36864_4 -->|LOAD reads ram:0x9000 &#40;4 bytes&#41;| F0_O3
+classDef globalMemory fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 ```
 
 <details>
@@ -259,6 +263,11 @@ F1_V5 -->|input 0| F1_O6
 F1_V6 -->|input 1| F1_O6
 F1_V10 -->|input 2| F1_O6
 F1_V8 -->|input 0| F1_O7
+F1_GM_ram_36864_4{{"GLOBAL ram [0x9000, 0x9004&#41;"}}
+class F1_GM_ram_36864_4 globalMemory;
+F1_O3 -->|STORE writes ram:0x9000 &#40;4 bytes&#41;| F1_GM_ram_36864_4
+F1_O6 -->|STORE writes ram:0x9000 &#40;4 bytes&#41;| F1_GM_ram_36864_4
+classDef globalMemory fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 ```
 
 <details>

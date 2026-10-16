@@ -115,6 +115,19 @@ F0_V4 -->|input 0| F0_O5
 F0_V9 -->|input 1| F0_O5
 F0_O4 -->|writes XMM1_Db / input 2| F0_O5
 F0_V10 -->|input 0| F0_O6
+F0_GM_ram_20480_16{{"GLOBAL ram [0x5000, 0x5010&#41;"}}
+class F0_GM_ram_20480_16 globalMemory;
+F0_GM_ram_20480_16 -->|LOAD reads ram:0x5000 &#40;16 bytes&#41;| F0_O1
+F0_GM_ram_24576_16{{"GLOBAL ram [0x6000, 0x6010&#41;"}}
+class F0_GM_ram_24576_16 globalMemory;
+F0_O2 -->|STORE writes ram:0x6000 &#40;16 bytes&#41;| F0_GM_ram_24576_16
+F0_GM_ram_24580_4{{"GLOBAL ram [0x6004, 0x6008&#41;"}}
+class F0_GM_ram_24580_4 globalMemory;
+F0_GM_ram_24580_4 -->|LOAD reads ram:0x6004 &#40;4 bytes&#41;| F0_O3
+F0_GM_ram_28672_4{{"GLOBAL ram [0x7000, 0x7004&#41;"}}
+class F0_GM_ram_28672_4 globalMemory;
+F0_O5 -->|STORE writes ram:0x7000 &#40;4 bytes&#41;| F0_GM_ram_28672_4
+classDef globalMemory fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 ```
 
 <details>

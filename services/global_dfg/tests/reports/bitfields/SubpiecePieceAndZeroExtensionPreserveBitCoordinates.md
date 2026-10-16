@@ -121,6 +121,13 @@ F0_V8 -->|input 0| F0_O6
 F0_V10 -->|input 1| F0_O6
 F0_O4 -->|writes u_410:8 / input 2| F0_O6
 F0_V11 -->|input 0| F0_O7
+F0_GM_ram_36864_8{{"GLOBAL ram [0x9000, 0x9008&#41;"}}
+class F0_GM_ram_36864_8 globalMemory;
+F0_O5 -->|STORE writes ram:0x9000 &#40;8 bytes&#41;| F0_GM_ram_36864_8
+F0_GM_ram_36880_8{{"GLOBAL ram [0x9010, 0x9018&#41;"}}
+class F0_GM_ram_36880_8 globalMemory;
+F0_O6 -->|STORE writes ram:0x9010 &#40;8 bytes&#41;| F0_GM_ram_36880_8
+classDef globalMemory fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 ```
 
 <details>
