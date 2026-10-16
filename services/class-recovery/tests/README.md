@@ -56,6 +56,14 @@ documentation-only oracles and are never passed to the analyzer.
   unresolved external deallocator, and a Ped vptr at the reused address. It checks the current table slot and reaching
   STORE for every CALLIND, keeps incomplete target sets explicit after earlier calls, and splits the later field view
   when the callee's possible lifetime effect propagates through both wrappers.
+  `JoinsLifetimeHistoryByControlFlowRatherThanAddressOrder` adds a branch where only one predecessor crosses an
+  unresolved call and the lower-address merge block appears before the call block in the raw graph. The semantic view
+  is computed from reachable CFG predecessors, gives the post-merge access a separate lifetime key, marks it
+  incomplete, and records a `lifetime_history_join_is_ambiguous` frontier. Its semantic and raw graph reports include
+  forward and backward traversals from both field reads.
+  `MarksLoopCarriedLifetimeHistoryIncomplete` sends an opaque call around a self-loop while the same stable pointer is
+  read on both sides of the call. The finite static boundary set converges without unrolling iterations, and the
+  shared abstract view remains incomplete with an explicit lifetime-history frontier.
 - [class_recovery_stress_tests.cppm](class_recovery_stress_tests.cppm) verifies that edge-specific PHI alternatives
   retain two distinct object sources and two distinct contexts when both alternatives reach the same field offset.
   It rejects unsupported same-object and same-type conclusions, checks a loop-carried object pointer with a bounded

@@ -1387,6 +1387,339 @@ TEST(ClassRecoveryDispatchIntegration, SeparatesVptrPhasesAcrossDestructionAndAd
          "the local STOREs instead of reading that stale image value."});
 }
 
+/// Verifies lifetime history follows CFG paths when a conditional opaque call reaches a lower-address merge block.
+/// The fixture is laid out with the merge before the call block so a linear instruction scan would miss the effect.
+TEST(ClassRecoveryDispatchIntegration, JoinsLifetimeHistoryByControlFlowRatherThanAddressOrder) {
+    recode::runtime::telemetry::SpanCaptureScope spans;
+    recode::runtime::telemetry::DiagnosticCaptureScope logs;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    const auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    constexpr std::uint64_t entry = 0xd52000U;
+    constexpr std::uint64_t opaque_target = 0xf12000U;
+    const std::string function_name{"cfg_lifetime_history_join"};
+    const auto receiver = storage("register", 0x08U, 8U);
+    const auto before_address = storage("unique", entry + 0x100U, 8U);
+    const auto before_value = storage("unique", entry + 0x108U, 4U);
+    const auto condition = storage("unique", entry + 0x10cU, 1U);
+    const auto after_address = storage("unique", entry + 0x110U, 8U);
+    const auto after_value = storage("unique", entry + 0x118U, 4U);
+    const auto merge_address = entry + 0x10U;
+    const auto call_block_address = entry + 0x20U;
+    auto profiled_input = function_input(function_name, "ram", entry, {
+        instruction(function_name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::int_add, before_address, {receiver, storage("const", 0x20U, 8U)}),
+            operation(PcodeOpcode::load, before_value,
+                      {storage("const", 1U, 8U), before_address}, memory_space("ram")),
+            operation(PcodeOpcode::int_not_equal, condition,
+                      {storage("const", 1U, 1U), storage("const", 0U, 1U)}),
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", call_block_address, 8U), condition}),
+        }, conditional_flow("ram", call_block_address)),
+        one_operation_instruction(function_name, "ram", entry + 1U,
+            operation(PcodeOpcode::branch, std::nullopt, {storage("const", merge_address, 8U)}),
+            branch_flow("ram", merge_address)),
+        instruction(function_name, Address{AddressSpaceId{"ram"}, merge_address}, {
+            operation(PcodeOpcode::int_add, after_address, {receiver, storage("const", 0x20U, 8U)}),
+            operation(PcodeOpcode::load, after_value,
+                      {storage("const", 1U, 8U), after_address}, memory_space("ram")),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+        instruction(function_name, Address{AddressSpaceId{"ram"}, call_block_address}, {
+            operation(PcodeOpcode::call, std::nullopt,
+                      {storage("const", opaque_target, 8U), receiver}),
+            operation(PcodeOpcode::branch, std::nullopt, {storage("const", merge_address, 8U)}),
+        }, branch_flow("ram", merge_address)),
+    });
+    profiled_input.calling_convention_profile = **profile_result;
+    const auto graph = global_dfg->build_function(profiled_input);
+    ASSERT_TRUE(graph) << graph.error().message;
+
+    /// Finds one exact field LOAD by its instruction address without relying on generated local IDs.
+    /// @param address Instruction address that owns the expected LOAD operation.
+    /// @return Local operation ID or an empty value when the fixture lost its machine access.
+    /// @pre The graph was built from profiled_input and retains canonical Low P-code operations.
+    const auto load_operation_at = [&](std::uint64_t address) -> std::optional<GlobalDfgId> {
+        const auto operation_record = std::ranges::find_if((*graph)->operations, [&](const auto& candidate) {
+            return candidate.instruction_address.offset == address &&
+                   candidate.low_pcode.opcode == PcodeOpcode::load;
+        });
+        if (operation_record == (*graph)->operations.end())
+            return std::nullopt;
+        return operation_record->id;
+    };
+    const auto before_load = load_operation_at(entry);
+    const auto after_load = load_operation_at(merge_address);
+    const auto opaque_call = std::ranges::find_if((*graph)->call_boundaries, [&](const auto& boundary) {
+        const auto operation_record = std::ranges::find((*graph)->operations, boundary.operation,
+                                                        &GlobalDfgOperation::id);
+        return operation_record != (*graph)->operations.end() &&
+               operation_record->instruction_address.offset == call_block_address;
+    });
+    ASSERT_TRUE(before_load);
+    ASSERT_TRUE(after_load);
+    ASSERT_NE(opaque_call, (*graph)->call_boundaries.end());
+    const auto before_load_operation = std::ranges::find((*graph)->operations, *before_load,
+                                                         &GlobalDfgOperation::id);
+    const auto after_load_operation = std::ranges::find((*graph)->operations, *after_load,
+                                                        &GlobalDfgOperation::id);
+    const auto call_operation = std::ranges::find((*graph)->operations, opaque_call->operation,
+                                                  &GlobalDfgOperation::id);
+    ASSERT_NE(before_load_operation, (*graph)->operations.end());
+    ASSERT_NE(after_load_operation, (*graph)->operations.end());
+    ASSERT_NE(call_operation, (*graph)->operations.end());
+    EXPECT_LT(after_load_operation, call_operation)
+        << "The address-ordered graph intentionally lists the merge read before the opaque-call block.";
+
+    const auto model_result = service->build(*global_dfg, "cfg-lifetime-history-join-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    const auto before_occurrence = dispatch_model_occurrence(
+        model, profiled_input.function.key, SemanticNodeKind::operation, *before_load);
+    const auto after_occurrence = dispatch_model_occurrence(
+        model, profiled_input.function.key, SemanticNodeKind::operation, *after_load);
+    ASSERT_TRUE(before_occurrence);
+    ASSERT_TRUE(after_occurrence);
+
+    /// Locates the field evidence row associated with one exact LOAD operation occurrence.
+    /// @param occurrence Model occurrence ID of the LOAD operation.
+    /// @return Field observation iterator, or model.fields.end() when no layout evidence was produced.
+    /// @pre The occurrence comes from the current built model.
+    const auto field_for_operation = [&](std::uint32_t occurrence) {
+        return std::ranges::find(model.fields, occurrence, &SemanticFieldObservation::operation_occurrence);
+    };
+    const auto before_field = field_for_operation(*before_occurrence);
+    const auto after_field = field_for_operation(*after_occurrence);
+    ASSERT_NE(before_field, model.fields.end());
+    ASSERT_NE(after_field, model.fields.end());
+    EXPECT_EQ(before_field->byte_offset, 0x20);
+    EXPECT_EQ(after_field->byte_offset, 0x20);
+    EXPECT_NE(before_field->owner_group, after_field->owner_group)
+        << "The CFG path through the unresolved call must create a separate merged lifetime view.";
+    ASSERT_LT(after_field->owner_group, model.object_groups.size());
+    EXPECT_TRUE(model.object_groups[after_field->owner_group].incomplete)
+        << "One predecessor has crossed an opaque lifetime boundary and the other has not.";
+    EXPECT_TRUE(std::ranges::any_of(model.frontiers, [&](const SemanticFrontier& frontier) {
+        return frontier.reason == "lifetime_history_join_is_ambiguous" &&
+               frontier.occurrence == *after_occurrence && frontier.object_group == after_field->owner_group;
+    })) << "The merged observation must explain that predecessor lifetime histories disagree.";
+
+    /// Finds the value emitted by one memory LOAD while preserving the exact operation-to-value anchor.
+    /// @param operation_id Local ID of the memory LOAD operation.
+    /// @param selected_storage Expected output storage slice from the fixture.
+    /// @return Matching graph value or null when the LOAD output was not retained.
+    /// @pre operation_id identifies a LOAD in the current graph.
+    const auto load_value_for = [&](GlobalDfgId operation_id,
+                                    const StorageLocation& selected_storage) -> const GlobalDfgValue* {
+        const auto value = std::ranges::find_if((*graph)->values, [&](const GlobalDfgValue& candidate) {
+            return candidate.storage == selected_storage && candidate.defining_operation == operation_id;
+        });
+        return value == (*graph)->values.end() ? nullptr : &*value;
+    };
+    const auto* before_value_record = load_value_for(*before_load, before_value);
+    const auto* after_value_record = load_value_for(*after_load, after_value);
+    ASSERT_NE(before_value_record, nullptr);
+    ASSERT_NE(after_value_record, nullptr);
+
+    const auto build_span = std::ranges::find(spans.spans(), "class_recovery.build",
+                                               &recode::runtime::telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(build_span, spans.spans().end());
+    EXPECT_TRUE(std::ranges::any_of(build_span->attributes, [](const auto& attribute) {
+        return attribute.key == "class_recovery.possible_lifetime_boundary_count" &&
+               std::holds_alternative<std::int64_t>(attribute.value) &&
+               std::get<std::int64_t>(attribute.value) >= 1;
+    })) << "The possible external effect remains visible in aggregate build telemetry.";
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const auto& record) {
+        return record.component == "class_recovery" &&
+               std::ranges::any_of(record.fields, [](const auto& field) {
+                   return field.key == "possible_lifetime_boundary_count" &&
+                          std::holds_alternative<std::int64_t>(field.value) &&
+                          std::get<std::int64_t>(field.value) >= 1;
+               });
+    }));
+
+    const std::vector<SemanticReportFunction> report_functions{{
+        profiled_input, *graph,
+        "struct ReusedAddress { unsigned int value; };\n"
+        "void conditional_lifetime_path(ReusedAddress *p, bool release) {\n"
+        "    unsigned int before = p->value;\n"
+        "    if (release) external_deallocate(p);\n"
+        "    unsigned int after = p->value; // One incoming path crossed an opaque call.\n"
+        "}\n"}};
+    const std::vector<GlobalDfgSliceOrigin> traversal_origins{{
+        profiled_input.function.key, before_value_record->id, false, (*graph)->graph_version}, {
+        profiled_input.function.key, after_value_record->id, false, (*graph)->graph_version}};
+    verify_semantic_reports(
+        *global_dfg, "LifetimeHistoryUsesCfgNotAddressOrder",
+        "The merge block has a lower address than the conditional call block. Lifetime views must therefore follow "
+        "actual CFG predecessor histories rather than assigning epochs by the graph's address-ordered operation list.",
+        report_functions, model,
+        {"The pre-branch and post-merge field reads both use receiver displacement +0x20.",
+         "The unresolved direct call is reachable on one predecessor only, so the merged object view is incomplete."},
+        {"The after-read path may refer to replacement storage when the call path releases the original object."},
+        {"The post-merge access is the same complete runtime object on every predecessor."},
+        {}, traversal_origins,
+        {"The raw graph address order places the merge read before the call block; the semantic model must still "
+         "join the effect from the call predecessor and keep the post-merge field view separate."});
+}
+
+/// Verifies a lifetime-changing call in a loop converges to one explicitly incomplete abstract object view.
+/// Repeated dynamic visits reuse one static call-site identity, so the model must expose iteration uncertainty.
+TEST(ClassRecoveryDispatchIntegration, MarksLoopCarriedLifetimeHistoryIncomplete) {
+    recode::runtime::telemetry::SpanCaptureScope spans;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    const auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    constexpr std::uint64_t entry = 0xd53000U;
+    constexpr std::uint64_t opaque_target = 0xf13000U;
+    const std::string function_name{"loop_carried_lifetime_history"};
+    const auto receiver = storage("register", 0x08U, 8U);
+    const auto stable_pointer = storage("unique", entry + 0x100U, 8U);
+    const auto before_address = storage("unique", entry + 0x108U, 8U);
+    const auto before_value = storage("unique", entry + 0x110U, 4U);
+    const auto before_consumer = storage("unique", entry + 0x114U, 4U);
+    const auto after_address = storage("unique", entry + 0x118U, 8U);
+    const auto after_value = storage("unique", entry + 0x120U, 4U);
+    const auto repeat_condition = storage("unique", entry + 0x124U, 1U);
+    auto profiled_input = function_input(function_name, "ram", entry, {
+        instruction(function_name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::copy, stable_pointer, {receiver}),
+            operation(PcodeOpcode::int_add, before_address,
+                      {stable_pointer, storage("const", 0x20U, 8U)}),
+            operation(PcodeOpcode::load, before_value,
+                      {storage("const", 1U, 8U), before_address}, memory_space("ram")),
+            operation(PcodeOpcode::copy, before_consumer, {before_value}),
+            operation(PcodeOpcode::call, std::nullopt,
+                      {storage("const", opaque_target, 8U), receiver}),
+            operation(PcodeOpcode::int_add, after_address,
+                      {stable_pointer, storage("const", 0x20U, 8U)}),
+            operation(PcodeOpcode::load, after_value,
+                      {storage("const", 1U, 8U), after_address}, memory_space("ram")),
+            operation(PcodeOpcode::copy, storage("register", 0U, 4U), {after_value}),
+            operation(PcodeOpcode::int_not_equal, repeat_condition,
+                      {storage("const", 1U, 1U), storage("const", 0U, 1U)}),
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", entry, 8U), repeat_condition}),
+        }, conditional_flow("ram", entry)),
+        one_operation_instruction(function_name, "ram", entry + 1U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+    profiled_input.calling_convention_profile = **profile_result;
+    const auto graph = global_dfg->build_function(profiled_input);
+    ASSERT_TRUE(graph) << graph.error().message;
+    const auto loop_header = std::ranges::find_if((*graph)->blocks, [&](const GlobalDfgBlock& block) {
+        return std::ranges::find(block.instructions, Address{AddressSpaceId{"ram"}, entry}) !=
+               block.instructions.end();
+    });
+    ASSERT_NE(loop_header, (*graph)->blocks.end());
+    ASSERT_TRUE(loop_header->is_loop_header)
+        << "The fixture must contain a real CFG self-loop so the lifetime dataflow fixed point is exercised.";
+
+    /// Finds the memory LOAD that defines one fixture output slice without assuming its generated SSA identity.
+    /// @param output_storage Exact Low P-code output storage for the desired field read.
+    /// @return LOAD operation ID or an empty value when the graph does not preserve this access.
+    /// @pre output_storage is one of the two explicitly declared unique-space temporaries.
+    const auto load_for_storage = [&](const StorageLocation& output_storage) -> std::optional<GlobalDfgId> {
+        const auto value = std::ranges::find_if((*graph)->values, [&](const GlobalDfgValue& candidate) {
+            return candidate.storage == output_storage && candidate.defining_operation.has_value();
+        });
+        if (value == (*graph)->values.end())
+            return std::nullopt;
+        const auto operation_record = std::ranges::find((*graph)->operations, *value->defining_operation,
+                                                        &GlobalDfgOperation::id);
+        if (operation_record == (*graph)->operations.end() ||
+            operation_record->low_pcode.opcode != PcodeOpcode::load)
+            return std::nullopt;
+        return operation_record->id;
+    };
+    const auto before_load = load_for_storage(before_value);
+    const auto after_load = load_for_storage(after_value);
+    ASSERT_TRUE(before_load);
+    ASSERT_TRUE(after_load);
+    const auto model_result = service->build(*global_dfg, "loop-lifetime-history-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    const auto before_occurrence = dispatch_model_occurrence(
+        model, profiled_input.function.key, SemanticNodeKind::operation, *before_load);
+    const auto after_occurrence = dispatch_model_occurrence(
+        model, profiled_input.function.key, SemanticNodeKind::operation, *after_load);
+    ASSERT_TRUE(before_occurrence);
+    ASSERT_TRUE(after_occurrence);
+
+    /// Locates one field observation by its exact LOAD operation occurrence.
+    /// @param occurrence Model occurrence ID retained for the LOAD operation.
+    /// @return Matching field row or model.fields.end() when no row was inferred.
+    /// @pre occurrence belongs to the model generated from this loop fixture.
+    const auto field_for_operation = [&](std::uint32_t occurrence) {
+        return std::ranges::find(model.fields, occurrence, &SemanticFieldObservation::operation_occurrence);
+    };
+    const auto before_field = field_for_operation(*before_occurrence);
+    const auto after_field = field_for_operation(*after_occurrence);
+    ASSERT_NE(before_field, model.fields.end());
+    ASSERT_NE(after_field, model.fields.end());
+    EXPECT_EQ(before_field->byte_offset, 0x20);
+    EXPECT_EQ(after_field->byte_offset, 0x20);
+    EXPECT_EQ(before_field->owner_group, after_field->owner_group)
+        << "Repeated executions of one static boundary are summarized in a bounded loop object view.";
+    ASSERT_LT(after_field->owner_group, model.object_groups.size());
+    EXPECT_TRUE(model.object_groups[after_field->owner_group].incomplete)
+        << "The same call site may execute again on the back edge, so one exact dynamic lifetime is not proven.";
+    EXPECT_TRUE(std::ranges::any_of(model.frontiers, [&](const SemanticFrontier& frontier) {
+        return frontier.reason == "lifetime_history_join_is_ambiguous" &&
+               frontier.object_group == after_field->owner_group;
+    })) << "The loop abstraction must publish its lost lifetime-iteration precision.";
+
+    /// Finds one exact SSA result defined by a requested memory LOAD for report traversal origins.
+    /// @param selected_storage Storage slice assigned to the LOAD result.
+    /// @param operation_id Defining operation ID verified by load_for_storage.
+    /// @return Graph value whose stable local ID can seed a report traversal.
+    /// @pre The value was verified as a LOAD result in this graph.
+    const auto value_for_load = [&](const StorageLocation& selected_storage,
+                                    GlobalDfgId operation_id) -> const GlobalDfgValue* {
+        const auto value = std::ranges::find_if((*graph)->values, [&](const GlobalDfgValue& candidate) {
+            return candidate.storage == selected_storage && candidate.defining_operation == operation_id;
+        });
+        return value == (*graph)->values.end() ? nullptr : &*value;
+    };
+    const auto* before_value_record = value_for_load(before_value, *before_load);
+    const auto* after_value_record = value_for_load(after_value, *after_load);
+    ASSERT_NE(before_value_record, nullptr);
+    ASSERT_NE(after_value_record, nullptr);
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const auto& span) {
+        return span.name == "class_recovery.build";
+    }));
+
+    const std::vector<SemanticReportFunction> report_functions{{
+        profiled_input, *graph,
+        "struct ReusedAddress { unsigned int value; };\n"
+        "void repeated_lifetime(ReusedAddress *p) {\n"
+        "    do {\n"
+        "        unsigned int before = p->value;\n"
+        "        external_deallocate(p);\n"
+        "        unsigned int after = p->value;\n"
+        "    } while (repeat);\n"
+        "}\n"}};
+    const std::vector<GlobalDfgSliceOrigin> traversal_origins{{
+        profiled_input.function.key, before_value_record->id, false, (*graph)->graph_version}, {
+        profiled_input.function.key, after_value_record->id, false, (*graph)->graph_version}};
+    verify_semantic_reports(
+        *global_dfg, "LoopCarriedLifetimeHistoryRemainsIncomplete",
+        "The function entry contains a loop back edge and an unresolved deallocation call. A finite analysis must "
+        "converge without counting dynamic iterations and must keep the shared static view explicitly incomplete.",
+        report_functions, model,
+        {"Both LOAD operations observe the exact +0x20 field displacement from one stable pointer temporary.",
+         "The loop header is a real CFG cycle and the lifetime state reaches a finite fixed point."},
+        {"The static boundary can execute more than once, so different dynamic object lifetimes may share this view."},
+        {"One static loop-body field group proves one exact dynamic object instance."},
+        {}, traversal_origins,
+        {"Loop-carried lifetime uncertainty is retained as an explicit frontier instead of recursively expanding the "
+         "same call boundary for every possible iteration."});
+}
+
 /// Verifies an exact vbptr relocation cannot make an absent vbtable entry appear to be a known virtual-base offset.
 /// The field access remains visible for analysis, but no equal-address or subobject proof is allowed without bytes.
 TEST(ClassRecoveryDispatchIntegration, KeepsUnmappedVirtualBaseTableEntryUnresolved) {

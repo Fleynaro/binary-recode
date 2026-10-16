@@ -3189,7 +3189,9 @@ public:
         std::uint64_t resolved_table_subobject_relation_count{};
         std::map<std::tuple<std::uint32_t, Address, std::uint32_t>, std::uint32_t> read_fact_indexes;
         std::map<std::pair<std::uint32_t, GlobalDfgId>, std::uint32_t> lifetime_epoch_by_operation;
+        std::set<std::pair<std::uint32_t, GlobalDfgId>> lifetime_history_ambiguous_operations;
         std::set<std::tuple<std::uint32_t, std::uint32_t, GlobalDfgId>> emitted_lifetime_frontiers;
+        std::set<std::tuple<std::uint32_t, std::uint32_t, GlobalDfgId>> emitted_ambiguous_lifetime_frontiers;
         std::uint64_t possible_lifetime_boundary_count{};
         using FunctionEntryKey = std::pair<std::string, std::uint64_t>;
         std::map<FunctionEntryKey, std::vector<std::uint32_t>> function_indexes_by_entry;
@@ -3246,30 +3248,298 @@ public:
         }
 
         for (const auto& item : work) {
-            std::uint32_t epoch{};
-            for (const auto& operation : item.graph->operations) {
-                lifetime_epoch_by_operation.emplace(std::pair{item.function_index, operation.id}, epoch);
-                const auto boundary = std::ranges::find(item.graph->call_boundaries, operation.id,
-                                                         &GlobalDfgCallBoundary::operation);
-                if (boundary == item.graph->call_boundaries.end())
-                    continue;
-                bool may_end_object_lifetime = boundary->kind != GlobalDfgCallKind::direct ||
-                                               !boundary->direct_target;
+            const auto& graph = *item.graph;
+            std::map<GlobalDfgId, std::uint32_t> boundary_bits_by_operation;
+            for (const auto& boundary : graph.call_boundaries) {
+                bool may_end_object_lifetime = boundary.kind != GlobalDfgCallKind::direct ||
+                                               !boundary.direct_target;
                 if (!may_end_object_lifetime) {
                     const auto target = function_indexes_by_entry.find(
-                        {item.graph->function.entry.space.name(), *boundary->direct_target});
+                        {graph.function.entry.space.name(), *boundary.direct_target});
                     may_end_object_lifetime = target == function_indexes_by_entry.end() || target->second.size() != 1U ||
                         function_may_end_object_lifetime[target->second.front()];
                 }
-                // A call with local opaque effects is an epoch boundary too, even when its immediate target is known.
-                // Until a summary proves those effects cannot release or replace storage, later views stay separate.
-                if (may_end_object_lifetime) {
-                    ++epoch;
+                // A local call whose transitive effect is still open contributes its own bit so branch paths retain
+                // which static boundary they crossed, even when the block layout is unrelated to execution order.
+                if (may_end_object_lifetime && !boundary_bits_by_operation.contains(boundary.operation)) {
+                    boundary_bits_by_operation.emplace(
+                        boundary.operation, static_cast<std::uint32_t>(boundary_bits_by_operation.size()));
                     ++possible_lifetime_boundary_count;
                 }
             }
+
+            if (boundary_bits_by_operation.empty())
+                continue;
+
+            /// Stores one immutable internal node in the persistent set of lifetime-boundary sites.
+            /// @param left Child representing the lower half of the site's index range.
+            /// @param right Child representing the upper half of the site's index range.
+            /// @invariants Node zero is reserved for the empty set and node one is the set leaf.
+            struct LifetimeBoundarySetNode final {
+                /// Persistent root for the lower half of this tree range.
+                std::uint32_t left{};
+                /// Persistent root for the upper half of this tree range.
+                std::uint32_t right{};
+            };
+            std::vector<LifetimeBoundarySetNode> lifetime_set_nodes(2U);
+            std::map<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t>, std::uint32_t>
+                interned_lifetime_set_nodes;
+            std::map<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t>, std::uint32_t>
+                lifetime_set_union_cache;
+            std::uint32_t lifetime_set_depth{};
+            std::uint64_t lifetime_set_capacity{1U};
+            while (lifetime_set_capacity < boundary_bits_by_operation.size()) {
+                lifetime_set_capacity <<= 1U;
+                ++lifetime_set_depth;
+            }
+
+            /// Interns one non-empty persistent tree node so equal boundary sets share an identity.
+            /// @param depth Number of binary levels remaining below the current node.
+            /// @param left Canonical lower-half child identity.
+            /// @param right Canonical upper-half child identity.
+            /// @return Stable node identity local to this function's boundary-set arena.
+            /// @pre The children are valid nodes from lifetime_set_nodes.
+            const auto intern_lifetime_set_node = [&](std::uint32_t depth, std::uint32_t left,
+                                                       std::uint32_t right) {
+                if (left == 0U && right == 0U)
+                    return 0U;
+                const auto key = std::tuple{depth, left, right};
+                if (const auto found = interned_lifetime_set_nodes.find(key);
+                    found != interned_lifetime_set_nodes.end())
+                    return found->second;
+                const auto identity = static_cast<std::uint32_t>(lifetime_set_nodes.size());
+                lifetime_set_nodes.push_back(LifetimeBoundarySetNode{left, right});
+                interned_lifetime_set_nodes.emplace(key, identity);
+                return identity;
+            };
+
+            /// Adds one static call-site bit while sharing all unaffected persistent tree paths.
+            /// @param self Recursive helper used to descend to the boundary site's leaf.
+            /// @param root Existing set identity, or zero for the empty set.
+            /// @param bit Boundary-site ordinal assigned in this function.
+            /// @param depth Number of binary tree levels remaining at the current node.
+            /// @return Canonical set identity containing the requested boundary bit.
+            /// @pre bit is less than boundary_bits_by_operation.size().
+            const auto add_lifetime_boundary_bit = [&](auto&& self, std::uint32_t root,
+                                                        std::uint32_t bit, std::uint32_t depth) -> std::uint32_t {
+                if (depth == 0U)
+                    return 1U;
+                const auto left = root == 0U ? 0U : lifetime_set_nodes[root].left;
+                const auto right = root == 0U ? 0U : lifetime_set_nodes[root].right;
+                const auto lower_capacity = std::uint64_t{1U} << (depth - 1U);
+                if (bit < lower_capacity)
+                    return intern_lifetime_set_node(
+                        depth, self(self, left, bit, depth - 1U), right);
+                return intern_lifetime_set_node(
+                    depth, left, self(self, right,
+                                      static_cast<std::uint32_t>(bit - lower_capacity), depth - 1U));
+            };
+
+            /// Unions two canonical boundary sets, memoizing shared joins in loops and branch-heavy functions.
+            /// @param self Recursive helper used to merge corresponding child ranges.
+            /// @param left_root First persistent set identity.
+            /// @param right_root Second persistent set identity.
+            /// @param depth Number of binary tree levels remaining for these roots.
+            /// @return Canonical set identity containing every bit present in either input.
+            /// @pre Both roots were created in this function's arena at the specified depth.
+            const auto union_lifetime_boundary_sets = [&](auto&& self, std::uint32_t left_root,
+                                                          std::uint32_t right_root,
+                                                          std::uint32_t depth) -> std::uint32_t {
+                if (left_root == right_root)
+                    return left_root;
+                if (left_root == 0U)
+                    return right_root;
+                if (right_root == 0U)
+                    return left_root;
+                const auto ordered = std::minmax(left_root, right_root);
+                const auto key = std::tuple{depth, ordered.first, ordered.second};
+                if (const auto cached = lifetime_set_union_cache.find(key);
+                    cached != lifetime_set_union_cache.end())
+                    return cached->second;
+                if (depth == 0U)
+                    return 1U;
+                const auto result = intern_lifetime_set_node(
+                    depth,
+                    self(self, lifetime_set_nodes[left_root].left, lifetime_set_nodes[right_root].left,
+                         depth - 1U),
+                    self(self, lifetime_set_nodes[left_root].right, lifetime_set_nodes[right_root].right,
+                         depth - 1U));
+                lifetime_set_union_cache.emplace(key, result);
+                return result;
+            };
+
+            const auto block_count = graph.blocks.size();
+            std::map<GlobalDfgId, std::size_t> block_indexes;
+            for (std::size_t block_index = 0U; block_index < block_count; ++block_index)
+                block_indexes.emplace(graph.blocks[block_index].id, block_index);
+            std::vector<std::vector<std::size_t>> predecessor_indexes(block_count);
+            std::vector<std::vector<std::size_t>> successor_indexes(block_count);
+            for (const auto& edge : graph.cfg_edges) {
+                if (!edge.destination)
+                    continue;
+                const auto source = block_indexes.find(edge.source);
+                const auto destination = block_indexes.find(*edge.destination);
+                if (source == block_indexes.end() || destination == block_indexes.end())
+                    continue;
+                predecessor_indexes[destination->second].push_back(source->second);
+                successor_indexes[source->second].push_back(destination->second);
+            }
+            for (auto& predecessors : predecessor_indexes) {
+                std::ranges::sort(predecessors);
+                predecessors.erase(std::unique(predecessors.begin(), predecessors.end()), predecessors.end());
+            }
+            for (auto& successors : successor_indexes) {
+                std::ranges::sort(successors);
+                successors.erase(std::unique(successors.begin(), successors.end()), successors.end());
+            }
+
+            std::vector<bool> block_reachable(block_count, false);
+            std::deque<std::size_t> reachable_blocks_worklist;
+            for (std::size_t block_index = 0U; block_index < block_count; ++block_index) {
+                if (std::ranges::find(graph.blocks[block_index].instructions, graph.function.entry) ==
+                    graph.blocks[block_index].instructions.end())
+                    continue;
+                block_reachable[block_index] = true;
+                reachable_blocks_worklist.push_back(block_index);
+                break;
+            }
+            if (reachable_blocks_worklist.empty()) {
+                // Partial function snapshots may omit an explicit entry instruction; seed only CFG roots when known.
+                for (std::size_t block_index = 0U; block_index < block_count; ++block_index) {
+                    if (!predecessor_indexes[block_index].empty())
+                        continue;
+                    block_reachable[block_index] = true;
+                    reachable_blocks_worklist.push_back(block_index);
+                }
+                // A closed partial CFG has no visible root, so analyze its components conservatively as independent.
+                if (reachable_blocks_worklist.empty()) {
+                    for (std::size_t block_index = 0U; block_index < block_count; ++block_index) {
+                        block_reachable[block_index] = true;
+                        reachable_blocks_worklist.push_back(block_index);
+                    }
+                }
+            }
+            while (!reachable_blocks_worklist.empty()) {
+                const auto block_index = reachable_blocks_worklist.front();
+                reachable_blocks_worklist.pop_front();
+                for (const auto successor : successor_indexes[block_index]) {
+                    if (block_reachable[successor])
+                        continue;
+                    block_reachable[successor] = true;
+                    reachable_blocks_worklist.push_back(successor);
+                }
+            }
+
+            // Boundary sets form a finite monotone dataflow domain: each call site contributes one bit and joins
+            // only add bits. This makes loops converge without unrolling dynamic executions or growing host stacks.
+            std::vector<std::uint32_t> block_input_sets(block_count, 0U);
+            std::vector<std::uint32_t> block_output_sets(block_count, 0U);
+            std::deque<std::size_t> lifetime_blocks_worklist;
+            std::vector<bool> block_queued(block_count, false);
+            for (std::size_t block_index = 0U; block_index < block_count; ++block_index) {
+                if (!block_reachable[block_index])
+                    continue;
+                lifetime_blocks_worklist.push_back(block_index);
+                block_queued[block_index] = true;
+            }
+            while (!lifetime_blocks_worklist.empty()) {
+                const auto block_index = lifetime_blocks_worklist.front();
+                lifetime_blocks_worklist.pop_front();
+                block_queued[block_index] = false;
+                auto input_set = 0U;
+                for (const auto predecessor : predecessor_indexes[block_index]) {
+                    if (!block_reachable[predecessor])
+                        continue;
+                    input_set = union_lifetime_boundary_sets(
+                        union_lifetime_boundary_sets, input_set, block_output_sets[predecessor], lifetime_set_depth);
+                }
+                auto output_set = input_set;
+                for (const auto operation_id : graph.blocks[block_index].operations) {
+                    const auto boundary_bit = boundary_bits_by_operation.find(operation_id);
+                    if (boundary_bit != boundary_bits_by_operation.end())
+                        output_set = add_lifetime_boundary_bit(
+                            add_lifetime_boundary_bit, output_set, boundary_bit->second, lifetime_set_depth);
+                }
+                if (input_set == block_input_sets[block_index] && output_set == block_output_sets[block_index])
+                    continue;
+                block_input_sets[block_index] = input_set;
+                block_output_sets[block_index] = output_set;
+                for (const auto successor : successor_indexes[block_index]) {
+                    if (!block_reachable[successor] || block_queued[successor])
+                        continue;
+                    lifetime_blocks_worklist.push_back(successor);
+                    block_queued[successor] = true;
+                }
+            }
+
+            std::vector<bool> block_lifetime_history_ambiguous(block_count, false);
+            std::deque<std::size_t> ambiguous_blocks_worklist;
+            for (std::size_t block_index = 0U; block_index < block_count; ++block_index) {
+                if (!block_reachable[block_index])
+                    continue;
+                std::optional<std::uint32_t> first_predecessor_set;
+                std::size_t reachable_predecessor_count{};
+                bool any_predecessor_crossed_boundary{};
+                bool predecessor_sets_diverge{};
+                for (const auto predecessor : predecessor_indexes[block_index]) {
+                    if (!block_reachable[predecessor])
+                        continue;
+                    ++reachable_predecessor_count;
+                    any_predecessor_crossed_boundary = any_predecessor_crossed_boundary ||
+                                                       block_output_sets[predecessor] != 0U;
+                    if (!first_predecessor_set) {
+                        first_predecessor_set = block_output_sets[predecessor];
+                        continue;
+                    }
+                    if (*first_predecessor_set == block_output_sets[predecessor])
+                        continue;
+                    predecessor_sets_diverge = true;
+                }
+                const bool is_function_entry = std::ranges::find(
+                    graph.blocks[block_index].instructions, graph.function.entry) !=
+                    graph.blocks[block_index].instructions.end();
+                const bool entry_seed_diverges = is_function_entry && reachable_predecessor_count != 0U &&
+                                                 any_predecessor_crossed_boundary;
+                const bool branch_histories_are_ambiguous = any_predecessor_crossed_boundary &&
+                    (predecessor_sets_diverge || reachable_predecessor_count > 1U || entry_seed_diverges);
+                // A cyclic lifetime effect may execute on the back edge after the same static call-site bit is
+                // already present. Mark the loop view uncertain even though a finite set cannot count iterations.
+                const bool loop_lifetime_is_ambiguous = graph.blocks[block_index].is_loop_header &&
+                    (block_input_sets[block_index] != 0U || block_output_sets[block_index] != 0U);
+                if (branch_histories_are_ambiguous || loop_lifetime_is_ambiguous) {
+                    // The unioned epoch is a useful query view, not proof that one dynamic object reaches every path.
+                    block_lifetime_history_ambiguous[block_index] = true;
+                    ambiguous_blocks_worklist.push_back(block_index);
+                }
+            }
+            while (!ambiguous_blocks_worklist.empty()) {
+                const auto block_index = ambiguous_blocks_worklist.front();
+                ambiguous_blocks_worklist.pop_front();
+                for (const auto successor : successor_indexes[block_index]) {
+                    if (block_lifetime_history_ambiguous[successor])
+                        continue;
+                    block_lifetime_history_ambiguous[successor] = true;
+                    ambiguous_blocks_worklist.push_back(successor);
+                }
+            }
+
+            for (std::size_t block_index = 0U; block_index < block_count; ++block_index) {
+                auto operation_set = block_input_sets[block_index];
+                for (const auto operation_id : graph.blocks[block_index].operations) {
+                    // Zero is the implicit empty state, so only non-empty boundary sets need durable per-op entries.
+                    if (operation_set != 0U)
+                        lifetime_epoch_by_operation.emplace(std::pair{item.function_index, operation_id}, operation_set);
+                    if (block_lifetime_history_ambiguous[block_index])
+                        lifetime_history_ambiguous_operations.emplace(item.function_index, operation_id);
+                    if (const auto boundary_bit = boundary_bits_by_operation.find(operation_id);
+                        boundary_bit != boundary_bits_by_operation.end())
+                        operation_set = add_lifetime_boundary_bit(
+                            add_lifetime_boundary_bit, operation_set, boundary_bit->second, lifetime_set_depth);
+                }
+            }
+            // Operations absent from block membership keep the implicit empty epoch and remain queryable.
         }
-        std::map<std::pair<std::uint32_t, GlobalDfgId>, std::uint32_t> last_root_lifetime_epoch;
+        std::map<std::pair<std::uint32_t, GlobalDfgId>, std::uint32_t> first_root_lifetime_epoch;
         std::map<std::string, std::uint32_t, std::less<>> context_ids;
         std::map<ValueKey, std::uint32_t> field_for_memory_access;
         std::uint64_t address_adjustment_relation_count{};
@@ -3629,14 +3899,12 @@ public:
                     ? 0U : lifetime_epoch_position->second;
                 const auto root_key = std::tuple{item.function_index, lifetime_epoch, address.root_value};
                 bool root_crossed_lifetime_boundary{};
-                auto last_epoch = last_root_lifetime_epoch.find({item.function_index, address.root_value});
-                if (last_epoch == last_root_lifetime_epoch.end())
-                    last_root_lifetime_epoch.emplace(std::pair{item.function_index, address.root_value},
-                                                     lifetime_epoch);
-                else if (last_epoch->second < lifetime_epoch) {
-                    last_epoch->second = lifetime_epoch;
-                    root_crossed_lifetime_boundary = true;
-                }
+                const auto first_epoch = first_root_lifetime_epoch.find({item.function_index, address.root_value});
+                if (first_epoch == first_root_lifetime_epoch.end())
+                    first_root_lifetime_epoch.emplace(std::pair{item.function_index, address.root_value},
+                                                      lifetime_epoch);
+                else
+                    root_crossed_lifetime_boundary = first_epoch->second != lifetime_epoch;
                 auto object = object_groups_by_root.find(root_key);
                 if (object == object_groups_by_root.end()) {
                     const auto root_value = values.find(address.root_value);
@@ -3951,6 +4219,18 @@ public:
                         "A call with unresolved or transitive unknown effects separates repeated accesses to the "
                         "same root. The later address may "
                         "refer to a new lifetime, so prior object identity and vptr state are not carried forward."});
+                }
+                if (lifetime_history_ambiguous_operations.contains({item.function_index, access.operation}) &&
+                    emitted_ambiguous_lifetime_frontiers.insert(
+                        {item.function_index, lifetime_epoch, address.root_value}).second) {
+                    // A post-join union is a useful compact view, but distinct incoming boundary histories cannot
+                    // prove that one runtime object instance reaches every memory access in the merged region.
+                    model->complete = false;
+                    model->object_groups[object->second].incomplete = true;
+                    model->frontiers.push_back(SemanticFrontier{
+                        "lifetime_history_join_is_ambiguous", operation_occurrence->second, object->second,
+                        "The CFG merge combines paths with different possible lifetime-boundary histories. This "
+                        "field view keeps their observations queryable, but object-instance continuity is unknown."});
                 }
 
                 std::string guard{"unknown"};

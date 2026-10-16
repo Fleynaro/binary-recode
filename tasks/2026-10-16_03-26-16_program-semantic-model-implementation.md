@@ -2147,3 +2147,41 @@ This follow-up took about eleven minutes wall-clock. Roughly three minutes went 
 #### Final Outcome
 
 The known-local-wrapper case now propagates unresolved lifetime effects across two direct call edges, and the complete Class Recovery test/snapshot suite passes. The implementation goal remains active: CFG-sensitive lifetime versions, explicit effect contracts and inline lifetime-changing behavior, the remaining mandatory fixture matrix, durable graph-independent residency, and measured 200k-function scale are still open.
+### 2026-10-16 22:22 UTC - CFG-Sensitive Lifetime Histories and Loop Widening
+
+#### Execution Timeline
+
+- 22:22-22:43 UTC: Replaced address-ordered lifetime epochs with reachable-CFG dataflow, added a conditional opaque-call merge fixture and a loop-carried lifetime fixture, generated four paired reports, and completed full Class Recovery VERIFY.
+- The first focused build compiled successfully but the fixture searched for a LOAD at `merge + 1`; address calculation and LOAD share the merge instruction. The fixture anchor was corrected to the actual instruction address.
+- The first two-test REWRITE run passed the CFG-merge test but the loop report helper rejected forward traversal from unused LOAD outputs. Both results now have explicit COPY consumers, so reports show real forward value flow without weakening validation.
+
+#### Implementation Details
+
+- [class_recovery_service.cppm](../services/class-recovery/src/class_recovery_service.cppm) now assigns lifetime views from reachable CFG paths. Each possible lifetime-changing call site contributes an interned bit to a persistent binary set; blocks union predecessor sets to a finite fixed point. This keeps address layout out of path ordering and lets loop dataflow converge without execution unrolling. Functions without possible lifetime effects skip the CFG analysis, and empty epoch/uncertainty entries are implicit to limit per-operation storage.
+- Divergent predecessor histories, merges after any possible lifetime effect, and loop headers carrying lifetime effects taint their reachable suffix. Field observations in those regions remain queryable but their object group is incomplete and carries `lifetime_history_join_is_ambiguous`. The loop abstraction intentionally summarizes repeated visits to one static call site and does not count dynamic iterations.
+- [class_recovery_dispatch_integration_tests.cppm](../services/class-recovery/tests/class_recovery_dispatch_integration_tests.cppm) adds `JoinsLifetimeHistoryByControlFlowRatherThanAddressOrder`, where the lower-address merge precedes the call block in graph layout, and `MarksLoopCarriedLifetimeHistoryIncomplete`, where one call site is revisited on a self-loop. Both assert exact +0x20 field offsets, object-view completeness/identity behavior, and paired semantic/raw graph reports with forward and backward traversal origins.
+- [tests/README.md](../services/class-recovery/tests/README.md) describes the new CFG and loop scenarios. The paired snapshots are [LifetimeHistoryUsesCfgNotAddressOrder semantic model](../services/class-recovery/tests/reports/semantic_model/LifetimeHistoryUsesCfgNotAddressOrder.md), [raw graph](../services/class-recovery/tests/reports/global_dfg/control_flow/LifetimeHistoryUsesCfgNotAddressOrder.md), [LoopCarriedLifetimeHistoryRemainsIncomplete semantic model](../services/class-recovery/tests/reports/semantic_model/LoopCarriedLifetimeHistoryRemainsIncomplete.md), and [raw graph](../services/class-recovery/tests/reports/global_dfg/control_flow/LoopCarriedLifetimeHistoryRemainsIncomplete.md).
+
+#### Problems and Resolutions
+
+- The incorrect merge LOAD address was fixed in the fixture; the service compiled before the correction.
+- The loop fixture initially supplied no value consumers, so the report generator correctly rejected empty forward traversals. COPY operations now preserve concrete consumers, and both traversal directions are included in the snapshots.
+- Full-test logs contained 130,300 OpenTelemetry SDK warning events, summarized by the existing bounded handler during `TenThousandFunctionRelayUsesIterativePointerTransfer`. Tests still passed. `OTEL_EXPORTER_OTLP_ENDPOINT` was unset and a local listener existed on port 4318, but the SDK handler intentionally discards exporter message text; the precise warning cause remains unknown and is not attributed to this change.
+- The persistent boundary set is a finite static-site abstraction. Repeated executions of a lifetime-changing site do not receive separate per-iteration identities; the loop frontier explicitly records that lost precision. Full symbolic allocation/deallocation contracts remain open work.
+
+#### Validation
+
+- `.\build.bat class_recovery --test --gtest_filter=*JoinsLifetimeHistoryByControlFlowRatherThanAddressOrder* --snapshot-mode=rewrite`: first run failed only the fixture's `merge + 1` address lookup after successful compilation; corrected focused rerun passed (CTest 9.20 s, wrapper 24.5 s).
+- `.\build.bat class_recovery --test --gtest_filter=*JoinsLifetimeHistoryByControlFlowRatherThanAddressOrder* --snapshot-mode=verify`: passed after the CFG reachability/empty-state optimization (CTest 12.38 s, wrapper about 85.8 s including snapshot-mode reconfiguration and rebuild).
+- `.\build.bat class_recovery --test --gtest_filter=*JoinsLifetimeHistoryByControlFlowRatherThanAddressOrder:*MarksLoopCarriedLifetimeHistoryIncomplete --snapshot-mode=rewrite`: first run failed because the loop loads had no forward consumers; corrected rerun passed both tests and Mermaid validation (CTest 9.00 s, wrapper 23.84 s).
+- Final `.\build.bat class_recovery --test --gtest_filter=* --snapshot-mode=verify`: all 66 GoogleTests passed; the test log records 23.405 s in GoogleTest and CTest reports 36.74 s. Mermaid validation passed for 2,033 diagrams across 313 Markdown reports in 85.53 s. Total CTest time was 124.52 s; wrapper wall time was about 4.1 minutes, including snapshot-mode reconfiguration and module rebuild.
+- `git diff --check` passed with only expected LF-to-CRLF notices. The full project suite, formatters, and static analysis were not run.
+
+#### Performance and Process Reflection
+
+This milestone took about 21 minutes wall-clock. Code/fixture/report editing took an estimated eight minutes; source, contract, report, and test-log investigation took about four minutes; build and test waits consumed roughly nine minutes across six focused/full wrapper invocations. Two invocations exposed fixture-only failures and were retained in this record. Changing snapshot mode forced a broad module rebuild twice; after baselines exist, future iterations should stay in VERIFY and avoid that cost. The full Mermaid scan is now the longest final check at 85.53 seconds. No parallel-agent or worktree conflicts occurred.
+
+#### Final Outcome
+
+Lifetime boundaries now follow reachable CFG routes instead of operation address order. Conditional merges and loop-carried effects are represented as incomplete semantic views with explicit frontiers and visual reports. The complete Class Recovery VERIFY suite passes. This closes only CFG path joining for the current may-effect abstraction; explicit lifetime contracts, richer allocation/deallocation semantics, remaining design-plan fixture gates, durable graph eviction, and the 200k-function release audit remain outstanding.
+- Post-staging `git diff --cached --check` reports one extra blank line at EOF in each new raw-DFG baseline. Both match the verified generator output byte-for-byte; they are retained to keep snapshot VERIFY exact.
