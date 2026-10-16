@@ -1429,6 +1429,50 @@ struct StaticDispatchEvaluation final {
             result.values.insert(StaticDispatchScalar{*value.constant_value & *output_mask, std::nullopt});
             return result;
         }
+        if (value.kind == GlobalDfgValueKind::phi) {
+            if (remaining_depth == 0U) {
+                result.complete = false;
+                result.incomplete_reason = "static_dispatch_depth_budget";
+                return result;
+            }
+            if (!active.insert(value_id).second) {
+                result.complete = false;
+                result.incomplete_reason = "static_dispatch_expression_cycle";
+                return result;
+            }
+            const auto finish_phi = [&](StaticDispatchEvaluation finished) {
+                active.erase(value_id);
+                if (finished.complete)
+                    memoized.insert_or_assign(value_id, finished);
+                return finished;
+            };
+            // The canonical graph materializes control-flow joins as PHI values rather than keeping their
+            // MULTIEQUAL P-code operation. Union every incoming route and keep known candidates beside any
+            // unresolved cyclic route; dropping the known first-entry target would block productive feedback.
+            if (value.inputs.empty()) {
+                result.complete = false;
+                result.incomplete_reason = "static_dispatch_empty_phi";
+                return finish_phi(std::move(result));
+            }
+            for (const auto input_id : value.inputs) {
+                const auto alternative = evaluate(input_id, remaining_depth - 1U);
+                result.complete = result.complete && alternative.complete;
+                if (result.incomplete_reason.empty() && !alternative.complete)
+                    result.incomplete_reason = alternative.incomplete_reason;
+                result.reads.insert(result.reads.end(), alternative.reads.begin(), alternative.reads.end());
+                result.value_flow_edges.insert(result.value_flow_edges.end(),
+                                                alternative.value_flow_edges.begin(),
+                                                alternative.value_flow_edges.end());
+                result.values.insert(alternative.values.begin(), alternative.values.end());
+                if (result.values.size() > maximum_alternatives) {
+                    result.values.clear();
+                    result.complete = false;
+                    result.incomplete_reason = "static_dispatch_alternative_budget";
+                    break;
+                }
+            }
+            return finish_phi(std::move(result));
+        }
         if (!value.defining_operation) {
             result.complete = false;
             result.incomplete_reason = "static_dispatch_symbolic_input";

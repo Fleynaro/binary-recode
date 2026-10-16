@@ -2283,6 +2283,317 @@ TEST(ClassRecoveryDispatchIntegration, VtableDiscoveryUnlocksMoreDiscovery) {
          "and the receiver field route from B."});
 }
 
+/// Builds a caller that repeatedly invokes one indirect callsite using a writable dispatch slot. The initially
+/// preserving target replaces that slot with a mutator, so a later dynamic visit may change the discriminator.
+/// @param entry Caller entry used to qualify all local Low P-code values and operations.
+/// @param image_target_slot Read-only relocation slot that selects the initially preserving callee.
+/// @param feedback_target_slot Writable global slot populated by the first callee with the later mutator address.
+/// @param profile Established Microsoft x64 ABI used to bind the receiver at both indirect callsites.
+/// @return Caller function with an exact initial tag write, a historical guard, and one loop-carried CALLIND.
+/// @pre Both target slots are mapped before construction; the ABI maps the receiver to RCX and preserves RBX.
+/// @post The payload read remains after repeated calls under the historical pre-call guard.
+[[nodiscard]] GlobalDfgFunctionInput late_may_target_invalidation_driver(
+    std::uint64_t entry, std::uint64_t image_target_slot, std::uint64_t feedback_target_slot,
+    const AbiCallingConventionProfile& profile) {
+    const std::string name{"late_may_target_driver"};
+    const auto receiver = storage("register", 0x08U, 8U);
+    const auto iteration_register = storage("register", 0x18U, 8U);
+    const auto tag_address = storage("unique", entry + 0x100U, 8U);
+    const auto initial_tag = storage("unique", entry + 0x108U, 4U);
+    const auto initial_guard = storage("unique", entry + 0x10cU, 1U);
+    const auto saved_receiver = storage("unique", entry + 0x110U, 8U);
+    const auto initial_target = storage("register", 0x00U, 8U);
+    const auto repeat_condition = storage("unique", entry + 0x130U, 1U);
+    const auto incremented_iteration = storage("unique", entry + 0x138U, 8U);
+    const auto payload_address = storage("unique", entry + 0x140U, 8U);
+    const auto payload = storage("unique", entry + 0x148U, 4U);
+    auto input = function_input(name, "ram", entry, {
+        instruction(name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::int_add, tag_address, {receiver, storage("const", 0U, 8U)}),
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), tag_address, storage("const", 1U, 4U)}, memory_space("ram")),
+            operation(PcodeOpcode::load, initial_tag,
+                      {storage("const", 1U, 8U), tag_address}, memory_space("ram")),
+            operation(PcodeOpcode::int_equal, initial_guard,
+                      {initial_tag, storage("const", 1U, 4U)}),
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", entry + 3U, 8U), initial_guard}),
+        }, conditional_flow("ram", entry + 3U)),
+        one_operation_instruction(name, "ram", entry + 1U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 3U}, {
+            operation(PcodeOpcode::load, initial_target,
+                      {storage("const", 1U, 8U), storage("const", image_target_slot, 8U)}, memory_space("ram")),
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), storage("const", feedback_target_slot, 8U), initial_target},
+                      memory_space("ram")),
+            operation(PcodeOpcode::copy, saved_receiver, {receiver}),
+            operation(PcodeOpcode::copy, iteration_register, {storage("const", 0U, 8U)}),
+            operation(PcodeOpcode::branch, std::nullopt, {storage("const", entry + 4U, 8U)}),
+        }, branch_flow("ram", entry + 4U)),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 4U}, {
+            operation(PcodeOpcode::copy, receiver, {saved_receiver}),
+            operation(PcodeOpcode::call_ind, std::nullopt, {initial_target}),
+        }, recode::core::FlowInfo{recode::core::FlowKind::indirect_call, std::nullopt,
+                                  initial_target, true, false}),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 5U}, {
+            operation(PcodeOpcode::int_equal, repeat_condition,
+                      {iteration_register, storage("const", 0U, 8U)}),
+            operation(PcodeOpcode::int_add, incremented_iteration,
+                      {iteration_register, storage("const", 1U, 8U)}),
+            operation(PcodeOpcode::copy, iteration_register, {incremented_iteration}),
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", entry + 8U, 8U), repeat_condition}),
+        }, conditional_flow("ram", entry + 8U)),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 6U}, {
+            operation(PcodeOpcode::copy, receiver, {saved_receiver}),
+            operation(PcodeOpcode::int_add, payload_address, {receiver, storage("const", 8U, 8U)}),
+            operation(PcodeOpcode::load, payload,
+                      {storage("const", 1U, 8U), payload_address}, memory_space("ram")),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 8U}, {
+            operation(PcodeOpcode::load, initial_target,
+                      {storage("const", 1U, 8U), storage("const", feedback_target_slot, 8U)},
+                      memory_space("ram")),
+            operation(PcodeOpcode::branch, std::nullopt, {storage("const", entry + 4U, 8U)}),
+        }, branch_flow("ram", entry + 4U)),
+    });
+    input.calling_convention_profile = profile;
+    return input;
+}
+
+/// Builds the initially discovered callee that leaves the receiver untouched and installs a later mutator in a
+/// writable global dispatch slot.
+/// @param entry Callee entry that forms the first indirect target.
+/// @param feedback_target_slot Writable address read by each visit to the caller's one CALLIND.
+/// @param mutator_entry Address written into the global target slot for the next loop iteration.
+/// @param profile Established ABI profile used by the caller and both candidate function manifests.
+/// @return Low P-code that stores the mutator address to the global slot and returns without changing the receiver.
+/// @pre The caller reaches this body through an image relocation and the slot is visible to Global DFG memory queries.
+/// @post The loop-carried target load can resolve the mutator only after this body participates in overlay feedback.
+[[nodiscard]] GlobalDfgFunctionInput late_may_target_preserving_callee(
+    std::uint64_t entry, std::uint64_t feedback_target_slot, std::uint64_t mutator_entry,
+    const AbiCallingConventionProfile& profile) {
+    const std::string name{"late_may_target_preserving_A"};
+    auto input = function_input(name, "ram", entry, {
+        one_operation_instruction(name, "ram", entry,
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), storage("const", feedback_target_slot, 8U),
+                       storage("const", mutator_entry, 8U)}, memory_space("ram"))),
+        one_operation_instruction(name, "ram", entry + 1U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+    input.calling_convention_profile = profile;
+    return input;
+}
+
+/// Builds the later-discovered indirect target that changes the object's discriminator from one to two.
+/// @param entry Mutator entry that must be found by automatic feedback from the preserving callee's STORE.
+/// @param profile Established ABI profile mapping the object receiver to RCX.
+/// @return Low P-code storing the constant discriminator value two at receiver offset zero.
+/// @pre The caller restores the original receiver before the indirect call.
+/// @post The object field is observed as a machine write even though the indirect target set remains MAY/open.
+[[nodiscard]] GlobalDfgFunctionInput late_may_target_mutating_callee(
+    std::uint64_t entry, const AbiCallingConventionProfile& profile) {
+    const std::string name{"late_may_target_mutator_B"};
+    const auto receiver = storage("register", 0x08U, 8U);
+    const auto tag_address = storage("unique", entry + 0x100U, 8U);
+    auto input = function_input(name, "ram", entry, {
+        one_operation_instruction(name, "ram", entry,
+            operation(PcodeOpcode::int_add, tag_address, {receiver, storage("const", 0U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 1U,
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), tag_address, storage("const", 2U, 4U)}, memory_space("ram"))),
+        one_operation_instruction(name, "ram", entry + 2U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+    input.calling_convention_profile = profile;
+    return input;
+}
+
+/// Verifies that a mutator discovered in a later indirect-target feedback epoch does not leave stale must-state.
+/// The first target preserves the object but writes a second target into a shared slot; that second target changes
+/// the guarded tag before the payload read. Candidate targets and the historical guard remain visible, while the
+/// model must not certify the pre-call tag STORE as the current value.
+TEST(ClassRecoveryDispatchIntegration, NewMayTargetInvalidatesGuarantee) {
+    recode::runtime::telemetry::SpanCaptureScope spans;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    const auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    const auto& profile = **profile_result;
+
+    constexpr std::uint64_t driver_entry = 0xd63000U;
+    constexpr std::uint64_t preserving_entry = 0xd63100U;
+    constexpr std::uint64_t mutating_entry = 0xd63200U;
+    constexpr std::uint64_t image_target_slot = 0x8a0200U;
+    constexpr std::uint64_t feedback_target_slot = 0x8a0300U;
+    auto driver = late_may_target_invalidation_driver(
+        driver_entry, image_target_slot, feedback_target_slot, profile);
+    auto preserving = late_may_target_preserving_callee(
+        preserving_entry, feedback_target_slot, mutating_entry, profile);
+    auto mutating = late_may_target_mutating_callee(mutating_entry, profile);
+
+    const auto driver_graph = global_dfg->build_function(driver);
+    const auto preserving_graph = global_dfg->build_function(preserving);
+    const auto mutating_graph = global_dfg->build_function(mutating);
+    ASSERT_TRUE(driver_graph) << driver_graph.error().message;
+    ASSERT_TRUE(preserving_graph) << preserving_graph.error().message;
+    ASSERT_TRUE(mutating_graph) << mutating_graph.error().message;
+    ASSERT_EQ((*driver_graph)->call_boundaries.size(), 1U);
+    ASSERT_TRUE((*driver_graph)->call_boundaries.front().target_value);
+    const auto dispatch_phi = std::ranges::find(
+        (*driver_graph)->values, *(*driver_graph)->call_boundaries.front().target_value, &GlobalDfgValue::id);
+    ASSERT_NE(dispatch_phi, (*driver_graph)->values.end());
+    EXPECT_EQ(dispatch_phi->kind, GlobalDfgValueKind::phi)
+        << "The call target must be the canonical SSA PHI that joins the first visit and loop backedge.";
+    ASSERT_GE(dispatch_phi->inputs.size(), 2U);
+
+    const auto machine_revision = global_dfg->replace_machine_data(
+        {GlobalDfgMachineDataRegion{Address{AddressSpaceId{"ram"}, image_target_slot},
+                                    std::vector<std::uint8_t>(8U, 0U), true, false, false},
+         GlobalDfgMachineDataRegion{Address{AddressSpaceId{"ram"}, feedback_target_slot},
+                                    std::vector<std::uint8_t>(8U, 0U), false, false, false}},
+        {{Address{AddressSpaceId{"ram"}, image_target_slot}, 8U,
+          Address{AddressSpaceId{"ram"}, preserving_entry}, 0, GlobalDfgRelocationKind::absolute}});
+    ASSERT_TRUE(machine_revision) << machine_revision.error().message;
+
+    const auto model_result = service->build(*global_dfg, "late-may-target-invalidates-guarantee-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+
+    /// Locates the automatic target fact that corresponds to one caller CALLIND boundary.
+    /// @param call Boundary whose operation occurrence identifies its durable target row.
+    /// @return Matching target fact, or the target table's end iterator when none was produced.
+    /// @pre call belongs to the already-built driver graph and model was built from the same graph inventory.
+    const auto target_fact_for = [&](const GlobalDfgCallBoundary& call) {
+        const auto occurrence = dispatch_model_occurrence(
+            model, driver.function.key, SemanticNodeKind::operation, call.operation);
+        if (!occurrence)
+            return model.indirect_call_targets.end();
+        return std::ranges::find(model.indirect_call_targets, *occurrence,
+                                 &SemanticIndirectCallTargetFact::call_occurrence);
+    };
+    const auto dispatch_target = target_fact_for((*driver_graph)->call_boundaries.front());
+    ASSERT_NE(dispatch_target, model.indirect_call_targets.end());
+    ASSERT_EQ(dispatch_target->candidate_entries.size(), 2U);
+    EXPECT_TRUE(std::ranges::find(dispatch_target->candidate_entries,
+                                  Address{AddressSpaceId{"ram"}, preserving_entry}) !=
+                dispatch_target->candidate_entries.end())
+        << "The first loop visit uses the address copied from the exact read-only image relocation.";
+    EXPECT_TRUE(std::ranges::find(dispatch_target->candidate_entries,
+                                  Address{AddressSpaceId{"ram"}, mutating_entry}) !=
+                dispatch_target->candidate_entries.end())
+        << "A later dynamic visit to the same CALLIND is discovered from A's global STORE.";
+    EXPECT_TRUE(dispatch_target->residual_unknown)
+        << "The known candidates do not establish a closed effect set for repeated indirect dispatch.";
+    ASSERT_EQ(dispatch_target->candidate_function_indexes.size(), 2U);
+    EXPECT_TRUE(std::ranges::any_of(dispatch_target->candidate_function_indexes, [&](std::uint32_t index) {
+        return model.functions[index].function == preserving.function.key;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(dispatch_target->candidate_function_indexes, [&](std::uint32_t index) {
+        return model.functions[index].function == mutating.function.key;
+    }));
+
+    const auto payload_access = std::ranges::find_if((*driver_graph)->memory_accesses, [](const auto& access) {
+        return !access.is_write && access.normalized_offset == std::optional<std::int64_t>{8};
+    });
+    ASSERT_NE(payload_access, (*driver_graph)->memory_accesses.end());
+    const auto payload_operation = dispatch_model_occurrence(
+        model, driver.function.key, SemanticNodeKind::operation, payload_access->operation);
+    ASSERT_TRUE(payload_operation);
+    EXPECT_TRUE(std::ranges::any_of(model.fields, [&](const SemanticFieldObservation& field) {
+        return field.operation_occurrence == *payload_operation && field.byte_offset == 8 &&
+               field.access_width_bytes == 4U;
+    })) << "The payload remains a machine-observed field under the historical guard.";
+    EXPECT_FALSE(std::ranges::any_of(model.memory_state_facts, [&](const SemanticMemoryStateFact& state) {
+        return state.byte_offset == 0 && state.access_operation_occurrence == *payload_operation &&
+               state.complete && state.strength == SemanticEvidenceStrength::must;
+    })) << "The initial tag STORE cannot remain a must-current value after a newly discovered open mutator call.";
+    EXPECT_TRUE(std::ranges::any_of(model.frontiers, [&](const SemanticFrontier& frontier) {
+        return frontier.reason == "call_target_residual_unknown" &&
+               frontier.occurrence == std::optional<std::uint32_t>{dispatch_target->call_occurrence};
+    })) << "The model must retain an explicit open-effect frontier at this exact loop-carried callsite.";
+    EXPECT_FALSE(model.complete);
+
+    const auto mutator_store = std::ranges::find_if((*mutating_graph)->memory_accesses, [](const auto& access) {
+        return access.is_write && access.normalized_offset == std::optional<std::int64_t>{0} &&
+               access.size_bytes == 4U;
+    });
+    ASSERT_NE(mutator_store, (*mutating_graph)->memory_accesses.end());
+    const auto mutator_store_operation = dispatch_model_occurrence(
+        model, mutating.function.key, SemanticNodeKind::operation, mutator_store->operation);
+    ASSERT_TRUE(mutator_store_operation);
+    EXPECT_TRUE(std::ranges::any_of(model.fields, [&](const SemanticFieldObservation& field) {
+        return field.operation_occurrence == *mutator_store_operation && field.is_write &&
+               field.byte_offset == 0 && field.access_width_bytes == 4U;
+    })) << "The discovered callee's tag mutation remains an indexed write observation.";
+
+    const auto build_span = std::ranges::find(spans.spans(), "class_recovery.build",
+                                               &recode::runtime::telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(build_span, spans.spans().end());
+    const auto productive_rounds = std::ranges::find(
+        build_span->attributes, "class_recovery.static_dispatch_feedback_productive_round_count",
+        &recode::runtime::telemetry::Field::key);
+    ASSERT_NE(productive_rounds, build_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(productive_rounds->value));
+    EXPECT_GE(std::get<std::int64_t>(productive_rounds->value), 2);
+
+    ASSERT_TRUE(payload_access->content_value);
+    const auto guarded_tag_value = std::ranges::find_if((*driver_graph)->values, [&](const GlobalDfgValue& value) {
+        return value.storage == storage("unique", driver_entry + 0x108U, 4U) &&
+               value.defining_operation.has_value();
+    });
+    ASSERT_NE(guarded_tag_value, (*driver_graph)->values.end());
+    const std::vector<GlobalDfgSliceOrigin> traversal_origins{{
+        driver.function.key, guarded_tag_value->id, false, (*driver_graph)->graph_version}, {
+        driver.function.key, dispatch_phi->id, false, (*driver_graph)->graph_version}};
+    const std::vector<SemanticReportFunction> report_functions{
+        {driver, *driver_graph,
+         "struct MutableTag { unsigned int kind; unsigned int payload; };\n"
+         "void driver(MutableTag *object) {\n"
+         "    object->kind = 1;\n"
+         "    if (object->kind == 1) {\n"
+         "        void **dispatch_slot = (void **)0x8a0300;\n"
+         "        *dispatch_slot = *(void **)0x8a0200; // The image relocation initially selects A.\n"
+         "        do { ((void (*)(MutableTag *))*dispatch_slot)(object); } while (repeat_once);\n"
+         "        consume(object->payload);\n"
+         "    }\n"
+         "}"},
+        {preserving, *preserving_graph,
+         "void preserving_target(MutableTag *object) {\n"
+         "    feedback_slot = mutating_target;\n"
+         "}"},
+        {mutating, *mutating_graph,
+         "void mutating_target_B(MutableTag *object) {\n"
+         "    object->kind = 2;\n"
+         "}"}};
+    verify_semantic_reports(
+        *global_dfg, "NewMayTargetInvalidatesGuarantee",
+        "One CALLIND executes in a loop. Its writable target slot is initialized from an exact image relocation to "
+        "the preserving callee; that body writes the mutator address back to the slot. The canonical SSA PHI at the "
+        "loop header merges the initial RAX target with the target reloaded on the backedge, so the same static "
+        "callsite can reach the mutator on a later visit. The payload access remains visible under the historical "
+        "kind == 1 branch, while the target/effect remainder stays open.",
+        report_functions, model,
+        {"The CALLIND target is a canonical PHI value joining the exact first target and the loop-carried reload.",
+         "The one loop-carried CALLIND includes the initially selected preserving target and the later mutator.",
+         "The mutating candidate is discovered automatically from A's interprocedural global STORE.",
+         "The discovered B body writes the discriminator at +0x00/4, while the driver payload read remains at +0x08/4.",
+         "No complete MUST current-state fact promotes the pre-loop kind=1 STORE across the open mutating call."},
+        {"Known candidates remain MAY because the single loop-carried CALLIND retains residual unknown effects.",
+         "Historical branch context survives even though current discriminator state is unresolved."},
+        {"The first candidate's preservation is treated as universal after a later mutator is discovered at the same static callsite.",
+         "The tag STORE before dispatch is reported as complete current state after CALLIND.",
+         "The unresolved candidate/effect remainder causes the observed payload field to disappear."},
+        {}, traversal_origins,
+        {"The report traverses both the pre-call discriminator and the target PHI, then shows both discovered targets "
+         "for that one loop-carried callsite, B's tag STORE, the driver's guarded payload read, and the absence of a "
+         "must-current discriminator certificate after dispatch."});
+}
+
 /// Ensures the dedicated feedback-round budget cannot be disabled or exceed its hard safety ceiling.
 /// The service rejects malformed policy before taking a Global DFG inventory, so the empty service is sufficient to
 /// verify both boundary failures without introducing irrelevant graph facts.

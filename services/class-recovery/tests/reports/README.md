@@ -64,6 +64,11 @@ Markdown golden snapshot comparison.
   shows `kind == 1` from the pre-STORE LOAD separately from `kind == 2` read after the STORE. The +0x08 field retains
   only historical branch evidence; the nested +0x10 field carries both predicates on their distinct value
   occurrences. Its raw CFG and local memory chain are under [global_dfg/control_flow/](global_dfg/control_flow/).
+- [Late MAY-target invalidation report](semantic_model/NewMayTargetInvalidatesGuarantee.md) follows one loop-carried
+  CALLIND whose RAX PHI begins with an image-relocated preserving target and gains a mutator after the callee writes
+  the global slot. Both target candidates and residual uncertainty remain visible; the current memory table has no
+  must discriminator state after dispatch. The raw CFG and target-PHI traversal are under
+  [global_dfg/control_flow/](global_dfg/control_flow/).
 - [Hidden-sret ABI report](semantic_model/HiddenSretAndExplicitReceiverKeepAbiPortsSeparate.md) follows the caller's
   stack result buffer through RCX while tracing the explicit receiver through RDX, shows separate result/receiver
   field-owner groups, and retains MAY call-argument confidence. Its paired raw ABI graph report is under

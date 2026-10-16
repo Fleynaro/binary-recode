@@ -2296,3 +2296,71 @@ This milestone took about 15 minutes wall-clock (23:01-23:16 UTC). Source, fixtu
 #### Final Outcome
 
 Automatic static-dispatch discovery now iterates across bounded immutable overlay epochs so an earlier callee's memory effects can reveal later CALLIND targets. The new A-to-B scenario verifies target discovery, call input binding, a receiver-relative field, provenance reports, telemetry, and registry isolation. The complete Class Recovery test and Mermaid snapshot suite passes. The overall Program Semantic Model implementation goal remains active; target completeness proofs, broader P7 hierarchy/lifecycle cases, recursive solver gates, durable body eviction, the full mandatory fixture matrix, and scale/release auditing remain outstanding.- Staging review note: `git diff --cached --check` reports the raw Global DFG generated baseline's extra blank line at EOF. The baseline is left byte-identical to the report generator because snapshot VERIFY passed; no source-code whitespace errors were reported.
+## Milestone 2026-10-16 23:23 UTC — Audit the next may/must invalidation gate
+
+### Execution Timeline
+
+- 2026-10-16 23:23 UTC: Verified the worktree is clean after checkpoint `20a03667` and reviewed the design's mandatory `NewMayTargetInvalidatesGuarantee` case.
+- 2026-10-16 23:23 UTC: Compared the existing indirect-target feedback path with discriminator-state certification and the opaque-call regression test to identify a fixture that can prove the final model does not reuse stale must-state after automatic target discovery.
+
+### Implementation Details
+
+- No source changes have been made in this milestone yet. The target feedback loop currently keeps each discovered candidate set open (`residual_unknown=true`), evaluates all CALLIND sites against a pinned overlay epoch, and builds semantic facts only after discovery converges. Existing call-state coverage exercises opaque direct calls, but the mandatory late-May-target regression is still absent.
+- The candidate regression will be designed to include an initially preserving indirect callee, a later-discovered mutating callee, and a guarded field access after the newly discovered call. It must assert target discovery, retain a current-state uncertainty frontier, and ensure no complete must discriminator fact is emitted for the stale pre-call STORE.
+
+### Problems and Resolutions
+
+- The existing `VtableDiscoveryUnlocksMoreDiscovery` proves a second target can be discovered from a callee STORE, but does not test that a newly reached mutator prevents a prior must-state guarantee. The stress test `OpaqueCallKeepsHistoricalGuardAndLeavesCurrentTagOpen` covers an opaque direct call and therefore cannot substitute for late MAY-target feedback.
+- The design requires target-set closure only with a complete proof. Since current automatic feedback explicitly retains residual unknown, the fixture must check conservative model output rather than assume it can certify an exhaustive target set.
+
+### Validation
+
+- Read-only inspection only: `git status --short`, targeted `rg` searches, and source excerpts for the design gate, static dispatch feedback, memory-state contracts, and opaque-call regression.
+- No build or test command was run during this investigation-only substep.
+
+### Performance and Process Reflection
+
+- Investigation took approximately 5 minutes wall-clock. Commands completed in under one second each; no build or test wait occurred. Output was kept to relevant source ranges after one broad search was avoided. No parallel agents or worktree conflicts occurred.
+
+### Final Outcome
+
+- The implementation remains in progress. The next action is to add and validate the missing late-MAY-target invalidation scenario, or to select a narrower implementation gate if the current public model cannot express the required proof without adding a new contract.
+## Milestone 2026-10-16 23:41 UTC - Preserve loop-carried PHI alternatives in static dispatch
+
+### Execution Timeline
+
+- 2026-10-16 23:23-23:41 UTC: Implemented the mandatory `NewMayTargetInvalidatesGuarantee` regression around one static `CALLIND` revisited through a loop, then regenerated and reviewed its semantic-model and raw Global DFG Markdown snapshots.
+- 2026-10-16 23:39-23:40 UTC: Ran the complete Class Recovery CTest mode in snapshot `VERIFY`; the class-recovery GoogleTest executable and Mermaid report validator both passed.
+
+### Implementation Details
+
+- [class_recovery_service.cppm](../services/class-recovery/src/class_recovery_service.cppm) now evaluates canonical Global DFG `phi` values when resolving static dispatch targets. It recursively unions bounded incoming alternatives and carries reads, transparent-flow edges, and incompleteness alongside known alternatives. Cycle, depth, empty-PHI, and alternative-budget paths remain explicitly incomplete; a cyclic input therefore cannot erase a first-entry target or close the residual target set.
+- [class_recovery_dispatch_integration_tests.cppm](../services/class-recovery/tests/class_recovery_dispatch_integration_tests.cppm) adds a loop-carried one-callsite scenario: an image relocation initially selects preserving callee A; A writes mutator B's address into a writable global slot; the backedge reload joins the initial RAX target in a canonical PHI; and the same static call can then discover B. The test checks both candidates, residual uncertainty, B's tag write, the payload observation under historical branch evidence, absence of a complete MUST current-tag fact after dispatch, the exact call-target uncertainty frontier, productive feedback telemetry, and traversals from both the guarded tag and target PHI.
+- The paired snapshots are [semantic_model/NewMayTargetInvalidatesGuarantee.md](../services/class-recovery/tests/reports/semantic_model/NewMayTargetInvalidatesGuarantee.md) and [global_dfg/control_flow/NewMayTargetInvalidatesGuarantee.md](../services/class-recovery/tests/reports/global_dfg/control_flow/NewMayTargetInvalidatesGuarantee.md). The semantic target table lists A and B with `residual unknown = yes`; the memory-state table reports no exact current-state fact; the raw call graph shows both candidates plus the residual edge; and the Mermaid validator parses the generated diagrams.
+- Updated [service README](../services/class-recovery/README.md), [source README](../services/class-recovery/src/README.md), [test README](../services/class-recovery/tests/README.md), and [report README](../services/class-recovery/tests/reports/README.md) to document the PHI semantics and paired regression reports.
+
+### Problems and Resolutions
+
+- The first test compile used a nonexistent enum value for a memory load. The fixture was corrected to obtain the content value from the built memory-access record.
+- The first report traversal seeded a terminal payload load, so the forward graph had no useful successors. The report now also traverses the discriminator LOAD and the dispatch PHI, exposing the guard and loop-carried target flow.
+- A naive loop that loaded the shared target before the initial call fed an unresolved backedge into its own entry value and yielded no candidate. The fixture instead establishes the first target from a read-only image relocation, then uses the backedge reload as a separate PHI alternative.
+- An initial post-PHI assertion expected a stale-discriminator frontier name that the model does not emit. It was replaced with an assertion for the actual `call_target_residual_unknown` frontier attached to the exact CALLIND occurrence, which is the certificate required while the candidate/effect remainder is open.
+- An inspection command briefly ran from the worktree parent instead of the repository subdirectory and found no report files; it was rerun from the correct repository root. No files were changed by that command.
+
+### Validation
+
+- `.\build.bat class_recovery --test --snapshot-mode=verify` - passed. CTest reported `class_recovery_tests` passed and `class_recovery_mermaid_validation` passed (2/2, total test time 15.09 seconds). The wrapper completed configure/build/test in approximately 63.8 seconds; incremental C++ module compilation was included.
+- The filtered `NewMayTargetInvalidatesGuarantee` test was run repeatedly during fixture development, including after switching the fixture to a synthesized Global DFG RAX PHI; the final filtered run and its Mermaid validation passed before the unfiltered VERIFY run.
+- `git diff --check` and `git diff --cached --check` report only the raw Global DFG generated baseline extra blank line at EOF. The baseline remains byte-identical to generator output because snapshot VERIFY and Mermaid validation passed; source and documentation whitespace are checked separately. Snapshot mode was VERIFY, so checked-in report content was compared, including the newly created baselines on their first use.
+- Mermaid validation confirmed the paired report diagrams parse. Manual checks confirmed the target candidates, residual-unknown state, absent current-state guarantee, and the two traversal sections in the generated snapshots.
+
+### Performance and Process Reflection
+
+- This milestone took approximately 18 minutes wall-clock (23:23-23:41 UTC). Captured build/test command waits total approximately 6.2 minutes: one initial compile failure (~82 seconds), one traversal-report failure (~45 seconds), one naive-loop fixture failure (~29 seconds), one incomplete-frontier assertion failure (~71 seconds), two successful focused iterations (~40 seconds each), and the final full Class Recovery VERIFY run (~64 seconds). Editing, investigation, and report review took approximately 11.5 minutes by subtraction; estimates include short command gaps.
+- The final full module run configured CMake and checked vcpkg packages once, compiled the affected C++ modules, ran the single GoogleTest executable without a filter, and ran Mermaid validation. Repeated filtered runs were needed to converge on a realistic same-callsite loop fixture and verify its report. No full-project build/test was run because this change is scoped to Class Recovery and its directly generated report suite.
+- No parallel agents or worktree conflicts occurred. A narrow report query was used after one broad batched inspection exceeded the output budget. A similar case would be faster if the test fixture began with an exact first-entry target and the later target was introduced through a loop-carried reload from the outset.
+
+### Final Outcome
+
+- The late MAY-target feedback gate is implemented, its effect on must-state is covered, and the paired reports pass snapshot and Mermaid validation. The Class Recovery module test suite passes in VERIFY mode.
+- This is a checkpoint within the larger Program Semantic Model goal. The planned target-completeness proofs, remaining mandatory fixture matrix, recursive solver and summary gates, durable body eviction and reload behavior, compact-index scale validation, and release audit remain outstanding.

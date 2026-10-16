@@ -18,6 +18,8 @@ semantic model.
   relocations, then iterates immutable producer-owned candidate overlays while preserving residual unknown
   alternatives. A resolved callee's interprocedural memory effects can therefore expose another target in a later
   bounded feedback round without changing shared Global DFG target state.
+  Target expressions also follow canonical Global DFG PHI-value inputs, preserving known entry alternatives when
+  loop-carried routes remain cyclic or unresolved; those alternatives never close the residual target/effect set.
   CALLIND facts retain bounded value and memory operation edges with their must/may strength for offline explanation.
   Scalar type-use rules classify operation operands and outputs independently, including Boolean comparison results,
   Boolean operators, integer/float conversions, and the condition operand of CBRANCH.

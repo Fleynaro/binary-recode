@@ -35,6 +35,9 @@ telemetry, and the existing vcpkg-managed dependencies of those targets. It does
 the program. `maximum_static_dispatch_feedback_rounds` separately bounds immutable CALLIND overlay epochs, allowing
 an already discovered callee's memory effects to reveal further targets without publishing derived targets into the
 shared Global DFG registry. Long call relays therefore do not consume the budget intended for nested object paths.
+Static target evaluation follows both P-code MULTIEQUAL operations and canonical Global DFG PHI values, so a known
+first-entry target remains available while loop-carried inputs are still unresolved; productive feedback can then add
+new candidates without turning a partial target set into a closed effect guarantee.
 
 Exact signed pointer arithmetic remains in the model as `address_expression`. When both endpoints have a proven
 data-pointer interpretation, the model also emits a normalized `subobject` adjusted-view relation; a negative
