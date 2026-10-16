@@ -89,6 +89,7 @@ TEST(RuntimeRpcProtocol, MethodMetadataIsUniqueAndCoversDirectDispatcher) {
         std::string_view{"listing/edges"},
         std::string_view{"listing/info"},
         std::string_view{"listing/range"},
+        std::string_view{"listing/xrefs"},
         std::string_view{"listing/resolvePosition"},
         std::string_view{"listing/settings/get"},
         std::string_view{"listing/settings/set"},

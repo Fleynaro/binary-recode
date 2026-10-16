@@ -244,12 +244,14 @@ public:
         return {};
     }
 
-    /// Creates a lightweight reader that queries the current materialized reference rows on the store connection.
+    /// Creates a lightweight facade that opens a short-lived read-only connection for each live query.
     /// @return Shared query facade, or an empty pointer while the project store is closed.
     [[nodiscard]] std::shared_ptr<SqliteReferenceQuery> reference_query() const {
-        if (!connection_)
+        if (!connection_ || !project_)
             return {};
-        return std::make_shared<SqliteReferenceQuery>(connection_);
+        // Live reference reads use an isolated read-only connection so async listing work cannot collide with the
+        // projection's writer connection while it commits analyzer or listing events.
+        return std::make_shared<SqliteReferenceQuery>(path_);
     }
 
     /// Opens an immutable read transaction whose reference rows match one exact project revision.

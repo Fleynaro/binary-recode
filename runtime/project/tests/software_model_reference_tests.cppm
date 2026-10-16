@@ -203,6 +203,42 @@ TEST(SoftwareModelReferenceProjection, ListingFlowReferencesUpdateAndReplayDeter
     EXPECT_EQ(projection.references_from(call_source).size(), 1U);
 }
 
+/// Verifies a retained live-query facade opens current SQLite state without keeping a reader transaction across commits.
+TEST(SoftwareModelReferenceProjection, LiveQueryFacadeReadsCurrentRowsAcrossProjectionCommits) {
+    const auto project = core::ProjectId{"live-reference-reader-project"};
+    const auto ram = core::AddressSpaceId{"ram"};
+    const auto first_source = core::Address{ram, 0x7000U};
+    const auto second_source = core::Address{ram, 0x7100U};
+    const auto directory = reference_test_directory("live-reader");
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(directory / "projection.sqlite");
+    ASSERT_TRUE(projection_store->open(project));
+    projections::SoftwareModelProjection projection{project, projection_store};
+
+    const auto first_event = commit_envelope(
+        core::events::listing_state_changed(
+            project, make_listing(first_source, core::FlowKind::branch, core::Address{ram, 0x7200U}, false, 2U),
+            core::CorrelationId{"live-reader-first"}),
+        1U);
+    ASSERT_TRUE(persist_and_apply(*projection_store, projection, first_event));
+    const auto live_query = projection_store->reference_query();
+    ASSERT_NE(live_query, nullptr);
+    const auto first_page = live_query->page_from(first_source, 0U, 8U);
+    ASSERT_TRUE(first_page);
+    ASSERT_EQ(first_page->total_count, 1U);
+
+    // A long-lived facade must not retain the writer connection or a read transaction that would pin stale rows.
+    const auto second_event = commit_envelope(
+        core::events::listing_state_changed(
+            project, make_listing(second_source, core::FlowKind::call, core::Address{ram, 0x7300U}, true, 5U),
+            core::CorrelationId{"live-reader-second"}),
+        2U);
+    ASSERT_TRUE(persist_and_apply(*projection_store, projection, second_event));
+    const auto second_page = live_query->page_from(second_source, 0U, 8U);
+    ASSERT_TRUE(second_page);
+    ASSERT_EQ(second_page->total_count, 1U);
+    EXPECT_EQ(second_page->references.front().kind, core::ReferenceKind::unconditional_call);
+}
+
 /// Verifies schema-1 reference sets remain decodable with their original row identities and inferred metadata defaults.
 TEST(SoftwareModelReferenceEvents, SchemaOneRowsRetainLegacyIdentityAndDefaultLocationMetadata) {
     constexpr std::string_view scope{"legacy-resource"};

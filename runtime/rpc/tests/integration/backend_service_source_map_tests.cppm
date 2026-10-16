@@ -36,12 +36,13 @@ TEST_F(BackendServiceIntegrationTest, MarkersAndSettingsRoundTripThroughRpc) {
     const auto entry = first_instruction_entry();
     const auto entry_id = entry.at("id").string();
     const auto address = entry.at("address").string();
-    EXPECT_TRUE(service().handle("listing/bookmarks", object({})).array().empty());
+    // The suite shares one project for speed, so assert this operation's count delta instead of a globally empty set.
+    const auto bookmark_count_before = service().handle("listing/bookmarks", object({})).array().size();
     const auto bookmark = service().handle(
         "listing/bookmark/create",
         object({{"entryId", entry_id}, {"address", address}, {"color", "blue"}, {"comment", "Initial"}}));
     ASSERT_FALSE(bookmark.at("id").string().empty());
-    EXPECT_EQ(service().handle("listing/bookmarks", object({})).array().size(), 1U);
+    EXPECT_EQ(service().handle("listing/bookmarks", object({})).array().size(), bookmark_count_before + 1U);
     const auto updated =
         service().handle("listing/bookmark/update",
                          object({{"bookmarkId", bookmark.at("id")}, {"color", "purple"}, {"comment", "Updated"}}));
@@ -51,6 +52,7 @@ TEST_F(BackendServiceIntegrationTest, MarkersAndSettingsRoundTripThroughRpc) {
                   .at("bookmarkId")
                   .string(),
               bookmark.at("id").string());
+    EXPECT_EQ(service().handle("listing/bookmarks", object({})).array().size(), bookmark_count_before);
     expect_rpc_error(
         [&] {
             return service().handle(

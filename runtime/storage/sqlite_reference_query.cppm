@@ -5,11 +5,13 @@ export module recode.runtime.storage.sqlite_reference_query;
 
 import std;
 import recode.core;
+import recode.observability.telemetry;
 import recode.runtime.storage.sqlite_connection;
 
 namespace recode::runtime::storage::reference_query_detail {
 
 namespace core = recode::core;
+namespace telemetry = recode::observability::telemetry;
 
 /// Names every persisted reference payload column in the order consumed by `decode_reference`.
 [[nodiscard]] constexpr std::string_view reference_columns() noexcept {
@@ -261,26 +263,30 @@ export namespace recode::runtime::storage {
 
 namespace core = recode::core;
 
-/// Reads typed reference rows from a shared live connection or a pinned SQLite read transaction.
+/// Reads typed reference rows through short-lived live readers or a revision-pinned SQLite read transaction.
 /// The reader owns no reference payload index; every direction and batch is served by SQLite's composite indexes.
 class SqliteReferenceQuery final {
 public:
-    /// Binds one already-open project database connection to the reference query facade.
-    /// @param connection Shared SQLite connection owned by the project store or one immutable read snapshot.
+    /// Binds one already-open SQLite connection to an immutable reference snapshot.
+    /// @param connection Read-only connection whose transaction keeps the snapshot revision visible for its lifetime.
     explicit SqliteReferenceQuery(std::shared_ptr<SqliteConnection> connection) : connection_(std::move(connection)) {}
+
+    /// Creates a live query facade that opens one bounded read transaction for each operation.
+    /// @param path Filesystem path of the project's SQLite projection database.
+    explicit SqliteReferenceQuery(std::filesystem::path path) : path_(std::move(path)) {}
 
     /// Counts outgoing reference rows at one address without copying their payloads.
     /// @param source Exact source address whose outgoing rows are counted.
     /// @return Active row count, or the SQLite query error.
     [[nodiscard]] core::Result<std::size_t> count_from(const core::Address& source) const {
-        return count("source", source);
+        return with_reader([&](const SqliteReferenceQuery& reader) { return reader.count("source", source); });
     }
 
     /// Counts incoming reference rows at one address without copying their payloads.
     /// @param target Exact target address whose incoming rows are counted.
     /// @return Active row count, or the SQLite query error.
     [[nodiscard]] core::Result<std::size_t> count_to(const core::Address& target) const {
-        return count("target", target);
+        return with_reader([&](const SqliteReferenceQuery& reader) { return reader.count("target", target); });
     }
 
     /// Reads a bounded source-indexed page in event sequence and event payload order.
@@ -290,7 +296,8 @@ public:
     /// @return Stable total and the requested page, or an SQLite or row-decoding error.
     [[nodiscard]] core::Result<core::ReferencePage> page_from(const core::Address& source, std::size_t offset,
                                                               std::size_t limit) const {
-        return page("source", source, offset, limit);
+        return with_reader(
+            [&](const SqliteReferenceQuery& reader) { return reader.page("source", source, offset, limit); });
     }
 
     /// Reads a bounded target-indexed page in event sequence and event payload order.
@@ -300,7 +307,8 @@ public:
     /// @return Stable total and the requested page, or an SQLite or row-decoding error.
     [[nodiscard]] core::Result<core::ReferencePage> page_to(const core::Address& target, std::size_t offset,
                                                             std::size_t limit) const {
-        return page("target", target, offset, limit);
+        return with_reader(
+            [&](const SqliteReferenceQuery& reader) { return reader.page("target", target, offset, limit); });
     }
 
     /// Reads one bounded page for each requested destination using one windowed SQLite query.
@@ -310,7 +318,8 @@ public:
     /// @return Aligned pages and counts, or a validation, SQLite, or row-decoding error.
     [[nodiscard]] core::Result<std::vector<core::ReferencePage>>
     pages_to(std::span<const core::Address> targets, std::size_t offset, std::size_t limit) const {
-        return pages("target", targets, offset, limit);
+        return with_reader(
+            [&](const SqliteReferenceQuery& reader) { return reader.pages("target", targets, offset, limit); });
     }
 
     /// Reads one bounded page for each requested source using one windowed SQLite query.
@@ -320,10 +329,59 @@ public:
     /// @return Aligned pages and counts, or a validation, SQLite, or row-decoding error.
     [[nodiscard]] core::Result<std::vector<core::ReferencePage>>
     pages_from(std::span<const core::Address> sources, std::size_t offset, std::size_t limit) const {
-        return pages("source", sources, offset, limit);
+        return with_reader(
+            [&](const SqliteReferenceQuery& reader) { return reader.pages("source", sources, offset, limit); });
     }
 
 private:
+    /// Runs one logical lookup on an isolated live reader or an already-pinned immutable snapshot.
+    /// @param operation Query operation that consumes the reader only for the duration of this call.
+    /// @return Query result, or a connection, checkpoint, or transaction diagnostic.
+    /// @pre Pinned readers already own a read transaction; live readers acquire and release one here.
+    template <typename Operation>
+    [[nodiscard]] auto with_reader(Operation&& operation) const
+        -> std::invoke_result_t<Operation, const SqliteReferenceQuery&> {
+        using Result = std::invoke_result_t<Operation, const SqliteReferenceQuery&>;
+        telemetry::Span span{"storage.sqlite_reference_query", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.storage.sqlite.reference_reader.mode", connection_ ? "pinned" : "live_transaction");
+        if (connection_) {
+            // Immutable snapshots retain their checkpoint-pinned connection; live facades open per-call readers.
+            auto result = std::invoke(std::forward<Operation>(operation), *this);
+            if (!result) {
+                span.fail(result.error(), "pinned_query");
+                return result;
+            }
+            span.result("pinned_read");
+            return result;
+        }
+
+        auto connection = SqliteConnection::open_readonly(path_);
+        if (!connection) {
+            span.fail(connection.error(), "open_live_reader");
+            return Result{std::unexpected(connection.error())};
+        }
+        if (const auto begun = (*connection)->execute("BEGIN;"); !begun) {
+            span.fail(begun.error(), "begin_live_read");
+            return Result{std::unexpected(begun.error())};
+        }
+
+        // The temporary facade uses this connection directly so page totals and rows share the same transaction.
+        const SqliteReferenceQuery reader{*connection};
+        auto result = std::invoke(std::forward<Operation>(operation), reader);
+        if (!result) {
+            // Returning destroys the local connection, which rolls back the read transaction without retaining it.
+            span.fail(result.error(), "live_query");
+            return result;
+        }
+        if (const auto committed = (*connection)->execute("COMMIT;"); !committed) {
+            span.fail(committed.error(), "commit_live_read");
+            return Result{std::unexpected(committed.error())};
+        }
+        span.result("live_read");
+        return result;
+    }
+
     /// Runs one windowed indexed batch in either source or target direction.
     /// @param direction Either `source` or `target`, selected only by the typed public methods.
     /// @param addresses Addresses whose matching references are requested in input order.
@@ -453,8 +511,10 @@ private:
         return result;
     }
 
-    /// Shared SQLite connection; a pinned reader keeps a read transaction open for its complete lifetime.
+    /// Read-only connection retained only by immutable snapshots that must keep historical rows visible.
     std::shared_ptr<SqliteConnection> connection_;
+    /// Database path used to open isolated live readers without sharing the projection writer connection.
+    std::filesystem::path path_;
 };
 
 } // namespace recode::runtime::storage

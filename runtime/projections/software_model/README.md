@@ -30,8 +30,9 @@ keeping the event-backed rows and synchronization owned by the parent
   the exact query key in the token. Listing events materialize direct call/jump
   references into the same table as analyzer data/scalar references, while
   ordinary sequential flow stays implicit unless a user explicitly records a
-  fallthrough relation. Pinned project snapshots hold an SQLite read transaction
-  whose checkpoint matches the captured software-model revision.
+  fallthrough relation. Live reference reads use a short read-only transaction
+  separate from the projection writer. Pinned project snapshots hold an SQLite
+  read transaction whose checkpoint matches the captured software-model revision.
   Complete promoted legacy profiles also commit one scoped replacement event
   for analyzer-discovered data/scalar/stack/external references. Its producer
   fingerprint binds the loaded PE/Sleigh inputs and effective complete profile;
