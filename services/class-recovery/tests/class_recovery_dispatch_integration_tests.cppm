@@ -1872,4 +1872,169 @@ TEST(ClassRecoveryDispatchIntegration, KeepsUnmappedVirtualBaseTableEntryUnresol
     }));
 }
 
+/// Verifies that a trusted exact-address summary controls only lifetime-history splitting for an external call.
+/// The identical Low P-code body is analyzed twice so the test can distinguish a proven no-end summary from a
+/// possible lifetime-ending effect while keeping unknown memory effects outside this narrow contract.
+TEST(ClassRecoveryDispatchIntegration, AppliesExternalLifetimeEffectContracts) {
+    recode::runtime::telemetry::SpanCaptureScope spans;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    constexpr std::uint64_t entry = 0xd54000U;
+    constexpr std::uint64_t external_target = 0xf14000U;
+    const std::string function_name{"external_lifetime_contract_reader"};
+    const auto receiver = storage("register", 0x08U, 8U);
+    const auto stable_pointer = storage("unique", entry + 0xf8U, 8U);
+    const auto before_address = storage("unique", entry + 0x100U, 8U);
+    const auto before_value = storage("unique", entry + 0x108U, 4U);
+    const auto before_consumer = storage("unique", entry + 0x10cU, 4U);
+    const auto after_address = storage("unique", entry + 0x110U, 8U);
+    const auto after_value = storage("unique", entry + 0x118U, 4U);
+    const auto after_consumer = storage("unique", entry + 0x11cU, 4U);
+    auto input = function_input(function_name, "ram", entry, {
+        instruction(function_name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::copy, stable_pointer, {receiver}),
+            operation(PcodeOpcode::int_add, before_address,
+                      {stable_pointer, storage("const", 0x20U, 8U)}),
+            operation(PcodeOpcode::load, before_value,
+                      {storage("const", 1U, 8U), before_address}, memory_space("ram")),
+            operation(PcodeOpcode::copy, before_consumer, {before_value}),
+            operation(PcodeOpcode::call, std::nullopt,
+                      {storage("const", external_target, 8U), receiver}),
+            operation(PcodeOpcode::int_add, after_address,
+                      {stable_pointer, storage("const", 0x20U, 8U)}),
+            operation(PcodeOpcode::load, after_value,
+                      {storage("const", 1U, 8U), after_address}, memory_space("ram")),
+            operation(PcodeOpcode::copy, after_consumer, {after_value}),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+    const auto graph = global_dfg->build_function(input);
+    ASSERT_TRUE(graph) << graph.error().message;
+
+    /// Returns the semantic field row created by one known Low P-code LOAD destination.
+    /// @param model Model built from input using one external lifetime contract.
+    /// @param load_output Storage assigned to the selected LOAD result.
+    /// @return Field row for that LOAD, or no value when address ownership was not recovered.
+    /// @pre model was built from the graph and the LOAD output is an exact SSA value in that graph.
+    const auto field_for_load = [&](const ProgramSemanticModel& model,
+                                    const StorageLocation& load_output) -> const SemanticFieldObservation* {
+        const auto value = std::ranges::find_if((*graph)->values, [&](const GlobalDfgValue& candidate) {
+            return candidate.storage == load_output && candidate.defining_operation.has_value();
+        });
+        if (value == (*graph)->values.end())
+            return nullptr;
+        const auto operation_occurrence = dispatch_model_occurrence(
+            model, input.function.key, SemanticNodeKind::operation, *value->defining_operation);
+        if (!operation_occurrence)
+            return nullptr;
+        const auto field = std::ranges::find(model.fields, *operation_occurrence,
+                                             &SemanticFieldObservation::operation_occurrence);
+        return field == model.fields.end() ? nullptr : &*field;
+    };
+
+    ClassRecoveryBuildPolicy no_end_policy;
+    no_end_policy.external_lifetime_effect_contracts.push_back(SemanticExternalLifetimeEffectContract{
+        "external.reader.no-object-lifetime-change.v1",
+        Address{AddressSpaceId{"ram"}, external_target}, false});
+    const auto no_end_model = service->build(*global_dfg, "external-lifetime-contract-no-end-v1", no_end_policy);
+    ASSERT_TRUE(no_end_model) << no_end_model.error().message;
+    ASSERT_EQ((*no_end_model)->external_lifetime_effect_contracts.size(), 1U);
+    const auto* no_end_before = field_for_load(**no_end_model, before_value);
+    const auto* no_end_after = field_for_load(**no_end_model, after_value);
+    ASSERT_NE(no_end_before, nullptr);
+    ASSERT_NE(no_end_after, nullptr);
+    EXPECT_EQ(no_end_before->byte_offset, 0x20);
+    EXPECT_EQ(no_end_after->byte_offset, 0x20);
+    EXPECT_EQ(no_end_before->owner_group, no_end_after->owner_group)
+        << "A complete no-lifetime-change contract keeps the same object view across this external call.";
+    EXPECT_EQ((*no_end_model)->statistics.functions_scanned, 1U);
+
+    ClassRecoveryBuildPolicy may_end_policy;
+    may_end_policy.external_lifetime_effect_contracts.push_back(SemanticExternalLifetimeEffectContract{
+        "external.reader.may-end-object-lifetime.v1",
+        Address{AddressSpaceId{"ram"}, external_target}, true});
+    const auto may_end_model = service->build(*global_dfg, "external-lifetime-contract-may-end-v1", may_end_policy);
+    ASSERT_TRUE(may_end_model) << may_end_model.error().message;
+    ASSERT_EQ((*may_end_model)->external_lifetime_effect_contracts.size(), 1U);
+    const auto* may_end_before = field_for_load(**may_end_model, before_value);
+    const auto* may_end_after = field_for_load(**may_end_model, after_value);
+    ASSERT_NE(may_end_before, nullptr);
+    ASSERT_NE(may_end_after, nullptr);
+    EXPECT_EQ(may_end_before->byte_offset, 0x20);
+    EXPECT_EQ(may_end_after->byte_offset, 0x20);
+    EXPECT_NE(may_end_before->owner_group, may_end_after->owner_group)
+        << "An explicit possible-ending effect starts a distinct lifetime view.";
+    ASSERT_LT(may_end_after->owner_group, (*may_end_model)->object_groups.size());
+    EXPECT_TRUE((*may_end_model)->object_groups[may_end_after->owner_group].incomplete);
+    EXPECT_TRUE(std::ranges::any_of((*may_end_model)->frontiers, [&](const SemanticFrontier& frontier) {
+        return frontier.reason == "object_lifetime_may_have_changed" &&
+               frontier.object_group == may_end_after->owner_group;
+    })) << "The new view explains that the trusted external summary permits an object lifetime end.";
+
+    const auto encoded = service->encode_snapshot(**may_end_model);
+    ASSERT_TRUE(encoded) << encoded.error().message;
+    EXPECT_NE(encoded->find("\"schema\":15"), std::string::npos);
+    const auto decoded = service->decode_snapshot(*encoded);
+    ASSERT_TRUE(decoded) << decoded.error().message;
+    ASSERT_EQ((*decoded)->external_lifetime_effect_contracts.size(), 1U);
+    EXPECT_EQ((*decoded)->external_lifetime_effect_contracts.front(),
+              (*may_end_model)->external_lifetime_effect_contracts.front());
+    EXPECT_EQ((*decoded)->model_id, (*may_end_model)->model_id);
+    EXPECT_NE((*no_end_model)->model_id, (*may_end_model)->model_id)
+        << "Different trusted effect inputs must produce different durable model identities.";
+    const auto build_spans = std::ranges::count_if(spans.spans(), [](const auto& span) {
+        return span.name == "class_recovery.build";
+    });
+    EXPECT_EQ(build_spans, 2U);
+    EXPECT_TRUE(std::ranges::all_of(spans.spans(), [](const auto& span) {
+        if (span.name != "class_recovery.build")
+            return true;
+        return std::ranges::any_of(span.attributes, [](const auto& attribute) {
+            return attribute.key == "class_recovery.external_lifetime_contract_count" &&
+                   std::holds_alternative<std::int64_t>(attribute.value) &&
+                   std::get<std::int64_t>(attribute.value) == 1;
+        });
+    })) << "The request span records the bounded count of explicitly supplied lifetime contracts.";
+
+    const std::vector<SemanticReportFunction> report_functions{{
+        input, *graph,
+        "struct fx_Object { unsigned int value; };\n"
+        "void inspect_external_call(fx_Object *p) {\n"
+        "    unsigned int before = p->value;\n"
+        "    external_call(p); // The external body is unavailable; only its narrow effect contract is supplied.\n"
+        "    unsigned int after = p->value;\n"
+        "}\n"}};
+    const auto raw_before_value = std::ranges::find_if((*graph)->values, [&](const GlobalDfgValue& candidate) {
+        return candidate.storage == before_value;
+    });
+    const auto raw_after_value = std::ranges::find_if((*graph)->values, [&](const GlobalDfgValue& candidate) {
+        return candidate.storage == after_value;
+    });
+    ASSERT_NE(raw_before_value, (*graph)->values.end());
+    ASSERT_NE(raw_after_value, (*graph)->values.end());
+    const std::vector<GlobalDfgSliceOrigin> origins{{
+        input.function.key, raw_before_value->id, false, (*graph)->graph_version}, {
+        input.function.key, raw_after_value->id, false, (*graph)->graph_version}};
+    verify_semantic_reports(
+        *global_dfg, "ExternalLifetimeContractDeclaresNoEnd",
+        "An exact-address external effect contract states that the call cannot end an existing object lifetime. The "
+        "semantic view remains continuous while unrelated unknown memory effects stay outside this contract.",
+        report_functions, **no_end_model,
+        {"Both +0x20 reads share one candidate object view under the explicit no-end contract."},
+        {"The external call can still have unmodeled memory effects because the contract covers lifetime only."},
+        {"The contract proves allocation behavior, memory contents, a source class name, or a function prototype."},
+        {}, origins,
+        {"The report compares two builds of identical Low P-code under distinct exact-address lifetime summaries."});
+    verify_semantic_reports(
+        *global_dfg, "ExternalLifetimeContractAllowsLifetimeEnd",
+        "The same external target has a complete summary that permits lifetime termination. The following field "
+        "access receives a separate incomplete view and an explicit boundary frontier.",
+        report_functions, **may_end_model,
+        {"The call site starts a possible lifetime boundary and the later +0x20 read belongs to a new view."},
+        {"The second view may refer to replacement storage at the same runtime address."},
+        {"The address reuse proves the pre-call and post-call observations belong to one live object."},
+        {}, origins,
+        {"The external lifetime summary is preserved in the durable model manifest and changes its content identity."});
+}
+
 } // namespace recode::services::class_recovery::dispatch_tests

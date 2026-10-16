@@ -535,6 +535,18 @@ private:
             identity.integer(std::to_underlying(edge.strength));
         }
     }
+    // A supplied effect statement is part of the semantic input even when its target has no installed graph body.
+    // Empty policy vectors contribute no bytes so models built before this optional contract existed keep identity.
+    if (!model.external_lifetime_effect_contracts.empty()) {
+        identity.component("external-lifetime-effect-contracts.v1");
+        identity.integer(model.external_lifetime_effect_contracts.size());
+        for (const auto& contract : model.external_lifetime_effect_contracts) {
+            identity.component(contract.contract_id);
+            identity.component(contract.target_entry.space.name());
+            identity.integer(contract.target_entry.offset);
+            identity.integer(contract.may_end_any_object_lifetime ? 1U : 0U);
+        }
+    }
     const auto append_range = [&](const std::optional<SemanticBitRange>& range) {
         if (!range) {
             identity.integer(0U);
@@ -2525,6 +2537,8 @@ public:
                              telemetry::SpanKind::internal, "class_recovery"};
         span.attribute("class_recovery.program_identity_present", !program_identity.empty());
         span.attribute("class_recovery.maximum_functions", static_cast<std::int64_t>(policy.maximum_functions));
+        span.attribute("class_recovery.external_lifetime_contract_count",
+                       static_cast<std::int64_t>(policy.external_lifetime_effect_contracts.size()));
         if (program_identity.empty() || policy.maximum_functions == 0U || policy.maximum_occurrences == 0U ||
             policy.maximum_field_observations == 0U || policy.maximum_value_flow_queries == 0U ||
             policy.maximum_work_items == 0U || policy.maximum_pointer_depth == 0U ||
@@ -2536,6 +2550,30 @@ public:
             span.fail(error, "validate_request");
             telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery", "validate_request", error);
             return std::unexpected(error);
+        }
+        if (policy.external_lifetime_effect_contracts.size() > semantic_external_lifetime_contract_limit) {
+            const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                           "External lifetime-effect contracts exceed the configured contract limit");
+            span.fail(error, "external_lifetime_contract_budget");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery",
+                                      "validate_external_lifetime_contracts", error);
+            return std::unexpected(error);
+        }
+        std::map<Address, const SemanticExternalLifetimeEffectContract*> external_lifetime_contracts_by_target;
+        std::set<std::string, std::less<>> external_lifetime_contract_ids;
+        for (const auto& contract : policy.external_lifetime_effect_contracts) {
+            if (contract.contract_id.empty() || contract.contract_id.size() > 256U ||
+                contract.target_entry.space.name().empty() ||
+                !external_lifetime_contract_ids.insert(contract.contract_id).second ||
+                !external_lifetime_contracts_by_target.emplace(contract.target_entry, &contract).second) {
+                const auto error = Error::make(
+                    DiagnosticCode::invalid_argument,
+                    "External lifetime-effect contracts require unique IDs, exact addresses, and one row per target");
+                span.fail(error, "invalid_external_lifetime_contract");
+                telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery",
+                                          "validate_external_lifetime_contracts", error);
+                return std::unexpected(error);
+            }
         }
         if (policy.is_cancelled && policy.is_cancelled()) {
             const auto error = Error::make(DiagnosticCode::cancelled,
@@ -2658,6 +2696,11 @@ public:
 
         auto model = std::make_shared<ProgramSemanticModel>();
         model->program_identity = std::string{program_identity};
+        model->external_lifetime_effect_contracts = policy.external_lifetime_effect_contracts;
+        std::ranges::sort(model->external_lifetime_effect_contracts, [](const auto& left, const auto& right) {
+            return std::tuple{left.target_entry.space.name(), left.target_entry.offset, left.contract_id} <
+                   std::tuple{right.target_entry.space.name(), right.target_entry.offset, right.contract_id};
+        });
         model->target_snapshot_version = inventory.target_snapshot_version;
         model->machine_data_snapshot_version = inventory.machine_data_snapshot_version;
         // Start with a closed-world result; every omitted body, unresolved source, or bounded query clears this flag.
@@ -3210,12 +3253,24 @@ public:
                 }
                 const auto target = function_indexes_by_entry.find(
                     {item.graph->function.entry.space.name(), *boundary.direct_target});
-                if (target == function_indexes_by_entry.end() || target->second.size() != 1U) {
-                    // Missing or address-ambiguous bodies leave the direct call's transitive effects open.
-                    function_may_end_object_lifetime[item.function_index] = true;
+                if (target != function_indexes_by_entry.end() && target->second.size() == 1U) {
+                    local_direct_callees[item.function_index].push_back(target->second.front());
                     continue;
                 }
-                local_direct_callees[item.function_index].push_back(target->second.front());
+                // An exact contract can close only the lifetime-effect dimension of a missing external body; it does
+                // not resolve the target's other machine-state effects or make the Global DFG call non-opaque.
+                if (target == function_indexes_by_entry.end()) {
+                    const auto contract = external_lifetime_contracts_by_target.find(
+                        Address{item.graph->function.entry.space, *boundary.direct_target});
+                    if (contract != external_lifetime_contracts_by_target.end()) {
+                        function_may_end_object_lifetime[item.function_index] =
+                            function_may_end_object_lifetime[item.function_index] ||
+                            contract->second->may_end_any_object_lifetime;
+                        continue;
+                    }
+                }
+                // Missing uncontracted or address-ambiguous bodies leave the direct call's effects open.
+                function_may_end_object_lifetime[item.function_index] = true;
             }
         }
 
@@ -3256,8 +3311,17 @@ public:
                 if (!may_end_object_lifetime) {
                     const auto target = function_indexes_by_entry.find(
                         {graph.function.entry.space.name(), *boundary.direct_target});
-                    may_end_object_lifetime = target == function_indexes_by_entry.end() || target->second.size() != 1U ||
-                        function_may_end_object_lifetime[target->second.front()];
+                    if (target != function_indexes_by_entry.end() && target->second.size() == 1U) {
+                        may_end_object_lifetime = function_may_end_object_lifetime[target->second.front()];
+                    } else if (target == function_indexes_by_entry.end()) {
+                        // Use the same exact external summary as the transitive prepass; absent summaries remain open.
+                        const auto contract = external_lifetime_contracts_by_target.find(
+                            Address{graph.function.entry.space, *boundary.direct_target});
+                        may_end_object_lifetime = contract == external_lifetime_contracts_by_target.end()
+                            ? true : contract->second->may_end_any_object_lifetime;
+                    } else {
+                        may_end_object_lifetime = true;
+                    }
                 }
                 // A local call whose transitive effect is still open contributes its own bit so branch paths retain
                 // which static boundary they crossed, even when the block layout is unrelated to execution order.
@@ -6361,7 +6425,7 @@ public:
         telemetry::log_required(
             model->complete ? telemetry::Severity::info : telemetry::Severity::warning, "class_recovery",
             model->complete ? "Program Semantic Model build completed" : "Program Semantic Model build has frontiers",
-            std::array<telemetry::Field, 21>{
+            std::array<telemetry::Field, 22>{
                 telemetry::Field{"function_count", static_cast<std::int64_t>(model->statistics.functions_scanned)},
                 telemetry::Field{"field_count", static_cast<std::int64_t>(model->fields.size())},
                 telemetry::Field{"object_group_count", static_cast<std::int64_t>(model->object_groups.size())},
@@ -6399,7 +6463,9 @@ public:
                 telemetry::Field{"table_backed_subobject_relation_count",
                                  static_cast<std::int64_t>(resolved_table_subobject_relation_count)},
                 telemetry::Field{"possible_lifetime_boundary_count",
-                                 static_cast<std::int64_t>(possible_lifetime_boundary_count)}});
+                                 static_cast<std::int64_t>(possible_lifetime_boundary_count)},
+                telemetry::Field{"external_lifetime_contract_count",
+                                 static_cast<std::int64_t>(model->external_lifetime_effect_contracts.size())}});
         return std::shared_ptr<const ProgramSemanticModel>{std::move(model)};
     }
 

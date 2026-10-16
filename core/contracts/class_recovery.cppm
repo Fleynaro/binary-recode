@@ -711,6 +711,26 @@ struct SemanticModelStatistics final {
     std::uint64_t pointer_propagation_depth{};
 };
 
+/// Declares one trusted external function's complete effect on existing object lifetimes.
+/// A contract is intentionally narrow: it does not describe allocation, memory reads/writes, exceptions, or return
+/// values. Absence means the effect is unknown; presence replaces only the lifetime-effect uncertainty for this
+/// exact target address. Function names and source-language types are never used as matching keys.
+struct SemanticExternalLifetimeEffectContract final {
+    /// Stable provider-owned identity for the versioned effect statement.
+    std::string contract_id;
+    /// Exact code address that identifies the external target in the current machine image.
+    Address target_entry;
+    /// True when the call may end the lifetime of one or more existing objects reachable by the analyzed program.
+    bool may_end_any_object_lifetime{};
+
+    /// Compares the full provider statement so contracts can be canonicalized and checked for duplicates.
+    friend bool operator==(const SemanticExternalLifetimeEffectContract&,
+                           const SemanticExternalLifetimeEffectContract&) = default;
+};
+
+/// Bounds trusted external lifetime summaries so malformed clients cannot inflate build or snapshot state.
+inline constexpr std::size_t semantic_external_lifetime_contract_limit{65536U};
+
 /// Owns the compact queryable semantic result for one coherent Global DFG input generation.
 struct ProgramSemanticModel final {
     /// Content-addressed identity of this model and its rule/policy version.
@@ -761,6 +781,8 @@ struct ProgramSemanticModel final {
     std::uint64_t machine_data_snapshot_version{};
     /// Versioned analyzer rule vocabulary used to create this model's derived relations.
     std::string rule_set_version{"program-semantic-model.rules.v14"};
+    /// Canonically ordered external lifetime summaries that were part of this model's explicit analysis inputs.
+    std::vector<SemanticExternalLifetimeEffectContract> external_lifetime_effect_contracts;
 };
 
 /// Rebuilds deterministic compact query postings after model construction or snapshot reload.
@@ -880,6 +902,8 @@ struct ClassRecoveryBuildPolicy final {
     std::uint32_t maximum_address_expression_depth{64U};
     /// Base interprocedural query budgets; build pins coherent graph and target revisions on every query.
     GlobalDfgQueryPolicy query;
+    /// Complete lifetime-effect summaries for exact external code addresses; other external effects remain unknown.
+    std::vector<SemanticExternalLifetimeEffectContract> external_lifetime_effect_contracts;
     /// True to return a partial model with explicit frontiers when a work budget is reached.
     bool allow_partial_results{true};
     /// Optional cancellation check invoked between graph and fixed-point stages.

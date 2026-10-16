@@ -2185,3 +2185,45 @@ This milestone took about 21 minutes wall-clock. Code/fixture/report editing too
 
 Lifetime boundaries now follow reachable CFG routes instead of operation address order. Conditional merges and loop-carried effects are represented as incomplete semantic views with explicit frontiers and visual reports. The complete Class Recovery VERIFY suite passes. This closes only CFG path joining for the current may-effect abstraction; explicit lifetime contracts, richer allocation/deallocation semantics, remaining design-plan fixture gates, durable graph eviction, and the 200k-function release audit remain outstanding.
 - Post-staging `git diff --cached --check` reports one extra blank line at EOF in each new raw-DFG baseline. Both match the verified generator output byte-for-byte; they are retained to keep snapshot VERIFY exact.
+### 2026-10-16 22:48-22:57 UTC - Explicit External Lifetime-Effect Contracts
+
+#### Execution Timeline
+
+- 22:48 UTC: Confirmed the preceding CFG-lifetime checkpoint commit (`beba6c2e`) and a clean worktree; reviewed P2-P9 and the stress-fixture requirements to select the next bounded design gate.
+- 22:49-22:52 UTC: Added the external lifetime-effect contract to the public PSM build policy, lifetime summary solver, stable model identity, telemetry, schema-v15 persistence, model validation, and report renderer. Added a dispatch fixture that builds the same Low P-code under no-end and may-end contracts, plus duplicate-target rejection coverage.
+- 22:52 UTC: An initial compile-only `build.bat class_recovery` invocation failed because this wrapper's class-recovery mode unconditionally names the test executable while BUILD_TESTING was disabled. Re-ran through the supported `--test` workflow.
+- 22:53 UTC: First focused REWRITE run compiled, then exposed a fixture error: the second field address used volatile RCX after CALL, so it did not refer to the same SSA pointer. Preserved the incoming pointer in a unique SSA copy and reran.
+- 22:54 UTC: Focused REWRITE passed and generated the four semantic/raw report snapshots. Reviewed the no-end and may-end field ownership, frontier, and report manifest.
+- 22:55-22:56 UTC: Focused VERIFY and full Class Recovery VERIFY both passed; the final complete check took 20.19 seconds at the wrapper, with all 68 GoogleTests and Mermaid validation passing.
+
+#### Implementation Details
+
+- [class_recovery.cppm](../core/contracts/class_recovery.cppm) adds `SemanticExternalLifetimeEffectContract` and a bounded build-policy list. Each trusted row is keyed by exact code address and provider-owned version ID; presence means the narrow lifetime statement is complete, while absence stays unknown.
+- [class_recovery_service.cppm](../services/class-recovery/src/class_recovery_service.cppm) validates IDs, addresses, duplicate targets, and the input bound; stores a canonical copy in the immutable model; hashes nonempty contract sets into model identity; propagates the lifetime-only summary through local direct-call wrappers; and records a bounded count on the build span and required lifecycle log. A no-end summary does not make the call target known or suppress other unknown memory effects.
+- [semantic_snapshot_codec.cppm](../services/class-recovery/src/semantic_snapshot_codec.cppm) writes schema 15, reads schemas 2-15, validates canonical contract rows, and migrates earlier snapshots with an empty contract set.
+- [class_recovery_dispatch_integration_tests.cppm](../services/class-recovery/tests/class_recovery_dispatch_integration_tests.cppm) verifies shared object view for a no-end contract, separate incomplete view and frontier for a may-end contract, schema round trip and model-identity difference, and the build-span contract count. [class_recovery_tests.cppm](../services/class-recovery/tests/class_recovery_tests.cppm) rejects duplicate target contracts and updates current-schema migration fixtures.
+- Added paired generated reports: [no-end semantic model](../services/class-recovery/tests/reports/semantic_model/ExternalLifetimeContractDeclaresNoEnd.md), [may-end semantic model](../services/class-recovery/tests/reports/semantic_model/ExternalLifetimeContractAllowsLifetimeEnd.md), and the corresponding raw DFG reports under [control_flow](../services/class-recovery/tests/reports/global_dfg/control_flow/).
+- Updated [service README](../services/class-recovery/src/README.md) and [test README](../services/class-recovery/tests/README.md) for schema 15 and the new contract scenario.
+
+#### Problems and Resolutions
+
+- The first fixture incorrectly reused RCX after an opaque call. Since the ABI call effect replaces that volatile register value, the post-call field was rooted at a different SSA value independent of the new contract. Saving the original pointer before the call corrected the test so both accesses use the same root.
+- The compile-only wrapper invocation failed with `ninja: error: unknown target 'class_recovery_tests'` because tests were not configured. The repository-prescribed `build.bat class_recovery --test ...` workflow reconfigured BUILD_TESTING and compiled successfully.
+- The contracts cover only whether a target may end any existing reachable object's lifetime. They do not yet specify per-argument destruction, fresh allocations, alias-scoped memory reads/writes, exceptions, or return effects. The Global DFG call remains opaque for those dimensions.
+
+#### Validation
+
+- ` .\\build.bat class_recovery`: failed in 7.80 seconds at target selection because the test target was absent with BUILD_TESTING disabled; no C++ compilation ran.
+- ` .\\build.bat class_recovery --test --gtest_filter=ClassRecoveryDispatchIntegration.AppliesExternalLifetimeEffectContracts:ClassRecoveryServiceTest.RejectsDuplicateExternalLifetimeEffectTargets --snapshot-mode=rewrite`: initial run compiled and failed three semantic assertions due to the fixture's RCX reuse; CTest took 32.79 seconds before Mermaid completed. This was a fixture defect, not a service failure.
+- Same focused REWRITE command after preserving the SSA pointer: passed; CTest took 9.44 seconds and wrapper wall time was 25.79 seconds. Both contract scenarios produced the expected view split/no-split, exact +0x20 offsets, snapshot identity, telemetry, and report content.
+- Same focused command with `--snapshot-mode=verify`: passed; CTest took 11.60 seconds; wrapper wall time was about 68.1 seconds, mostly snapshot-mode reconfiguration and dependent module recompilation.
+- Final ` .\\build.bat class_recovery --test --gtest_filter=* --snapshot-mode=verify`: passed all 68 GoogleTests from 16 suites (8.689 seconds in GoogleTest; 8.73 seconds in its CTest entry) and Mermaid validation (2,069 diagrams across 321 Markdown reports, 8.85 seconds). Total CTest time was 17.61 seconds; wrapper wall time was 20.19 seconds.
+- `git diff --check` passed; only Git's expected LF-to-CRLF notices appeared. No formatter, static analysis, or full-project test suite was run.
+
+#### Performance and Process Reflection
+
+This milestone took about nine minutes wall-clock. Roughly four minutes went to contract design, implementation, fixture/report review, and schema migration updates; about one minute was investigation; around four minutes were command/build/test waits including two purposeful failed iterations. The focused no-end/may-end fixture is fast (0.11 seconds GoogleTest) and its Mermaid scan took 11.19 seconds after cache warm-up. Snapshot-mode reconfiguration forced one 68-second wrapper run; leaving VERIFY configured before the final suite kept the broad validation at 20.19 seconds. No worktree or parallel-agent conflicts occurred. A reusable schema-downgrade helper reduced migration churn; future contract families should follow that pattern and add contract semantics in bounded dimensions rather than overloading one global effect bit.
+
+#### Final Outcome
+
+Exact-address external lifetime summaries are now accepted, validated, included in model identity, persisted in schema 15, reflected in span/log telemetry, and used by lifetime-history partitioning. Both positive and negative behavior have semantic and raw DFG report snapshots, and the complete focused service suite passes. This is one completed lifetime-effect input capability, not completion of PSM: argument-scoped effects, allocator/return semantics, G06/G07/G10, durable graph-body eviction, the broader S1-S3 and M0-M21 matrix, composed stress gates, and release-scale auditing remain open.- Final post-review ` .\\build.bat class_recovery --test --gtest_filter=ClassRecoveryDispatchIntegration.AppliesExternalLifetimeEffectContracts --snapshot-mode=verify`: passed; the fixture ran in 0.11 seconds, Mermaid parsed the report set in 10.59 seconds, and CTest took 10.74 seconds. Wrapper wall time was 88.5 seconds because CMake reconfiguration rebuilt dependent module test units. This rerun includes the final service-source cleanup and explanatory comments.

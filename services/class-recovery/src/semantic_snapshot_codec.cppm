@@ -45,13 +45,20 @@ using Json = nlohmann::json;
 /// @param model Immutable semantic relations and their dense source references.
 /// @return Complete JSON value without graph bodies, pointers, or process-local graph versions.
 [[nodiscard]] Json encode_model_value(const ProgramSemanticModel& model) {
-    Json root{{"schema", 14U},
+    Json root{{"schema", 15U},
               {"model_id", model.model_id},
               {"program_identity", model.program_identity},
               {"complete", model.complete},
               {"target_snapshot_version", model.target_snapshot_version},
               {"machine_data_snapshot_version", model.machine_data_snapshot_version},
               {"rule_set_version", model.rule_set_version}};
+    auto& lifetime_contracts = root["external_lifetime_effect_contracts"] = Json::array();
+    for (const auto& contract : model.external_lifetime_effect_contracts)
+        lifetime_contracts.push_back(Json{{"id", contract.contract_id},
+                                          {"space", contract.target_entry.space.name()},
+                                          {"entry", contract.target_entry.offset},
+                                          {"may_end_any_object_lifetime",
+                                           contract.may_end_any_object_lifetime}});
     auto& functions = root["functions"] = Json::array();
     for (const auto& function : model.functions)
         functions.push_back(Json{{"key", encode_function_key(function.function)},
@@ -370,6 +377,26 @@ using Json = nlohmann::json;
 /// @param model Parsed model whose cross-table references must be checked.
 /// @return Success when every generation-local handle resolves inside this model.
 [[nodiscard]] Result<void> validate_model_handles(const ProgramSemanticModel& model) {
+    if (model.external_lifetime_effect_contracts.size() > semantic_external_lifetime_contract_limit)
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Semantic snapshot exceeds the external lifetime contract limit"));
+    std::optional<std::tuple<std::string, std::uint64_t, std::string>> previous_lifetime_contract;
+    std::set<std::string, std::less<>> lifetime_contract_ids;
+    std::set<std::pair<std::string, std::uint64_t>> lifetime_contract_targets;
+    for (const auto& contract : model.external_lifetime_effect_contracts) {
+        const auto current = std::tuple{contract.target_entry.space.name(), contract.target_entry.offset,
+                                        contract.contract_id};
+        if (contract.contract_id.empty() || contract.contract_id.size() > 256U ||
+            contract.target_entry.space.name().empty() ||
+            (previous_lifetime_contract && *previous_lifetime_contract >= current) ||
+            !lifetime_contract_ids.insert(contract.contract_id).second ||
+            !lifetime_contract_targets.emplace(contract.target_entry.space.name(), contract.target_entry.offset)
+                 .second)
+            return std::unexpected(Error::make(
+                DiagnosticCode::invalid_argument,
+                "Semantic snapshot contains duplicate, invalid, or non-canonical lifetime contracts"));
+        previous_lifetime_contract = current;
+    }
     for (const auto& occurrence : model.occurrences) {
         if (occurrence.function_index >= model.functions.size())
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
@@ -875,7 +902,7 @@ using Json = nlohmann::json;
                                   root.value("schema", 0U) != 8U && root.value("schema", 0U) != 9U &&
                                   root.value("schema", 0U) != 10U && root.value("schema", 0U) != 11U &&
                                   root.value("schema", 0U) != 12U && root.value("schema", 0U) != 13U &&
-                                  root.value("schema", 0U) != 14U))
+                                  root.value("schema", 0U) != 14U && root.value("schema", 0U) != 15U))
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Semantic snapshot schema is missing or unsupported"));
     try {
@@ -891,6 +918,16 @@ using Json = nlohmann::json;
         if (model.model_id.empty() || model.program_identity.empty() || model.rule_set_version.empty())
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Semantic snapshot identities must not be empty"));
+        if (schema >= 15U) {
+            // Earlier generations had no trusted external lifetime input table and therefore migrate it as empty.
+            for (const auto& row : root.at("external_lifetime_effect_contracts")) {
+                model.external_lifetime_effect_contracts.push_back(SemanticExternalLifetimeEffectContract{
+                    row.at("id").get<std::string>(),
+                    recode::core::Address{recode::core::AddressSpaceId{row.at("space").get<std::string>()},
+                                          row.at("entry").get<std::uint64_t>()},
+                    row.at("may_end_any_object_lifetime").get<bool>()});
+            }
+        }
 
         for (const auto& row : root.at("functions")) {
             const auto& key = row.at("key");

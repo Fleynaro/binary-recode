@@ -15,7 +15,7 @@ documentation-only oracles and are never passed to the analyzer.
   grouping, field observations, function-scoped typed discriminator guards, packed XMM lanes, paged
   group/relation/explanation queries, relocation-backed CALLIND discovery and target retraction, constructor-written
   vptr precedence over a conflicting initial image, durable STORE-to-LOAD dispatch paths, reversible client
-  `SameType` and field-layout hypotheses, schema-v14 snapshot round trips plus schema-v13 memory-state and schema-v12 origin migrations, route-structured guard snapshots, report
+  `SameType` and field-layout hypotheses, schema-v15 snapshot round trips plus schema-v13 memory-state and schema-v12 origin migrations, route-structured guard snapshots, report
   snapshots, and telemetry. Its guard-route case distinguishes OR across routes from AND within a route, and checks
   current-schema round trips, schema-v7 migration without fabricating later guard facts, and aggregate span counters for
   mapped routes, atoms, incomplete alternatives, and masked operands. A masked-guard case maps chained constant masks
@@ -64,6 +64,10 @@ documentation-only oracles and are never passed to the analyzer.
   `MarksLoopCarriedLifetimeHistoryIncomplete` sends an opaque call around a self-loop while the same stable pointer is
   read on both sides of the call. The finite static boundary set converges without unrolling iterations, and the
   shared abstract view remains incomplete with an explicit lifetime-history frontier.
+  `AppliesExternalLifetimeEffectContracts` builds the same graph with exact-address external summaries that forbid
+  or permit lifetime termination, verifies the resulting shared versus split field views and boundary frontier,
+  round-trips the contract through schema-v15 persistence, checks span attributes, and emits paired semantic/raw
+  reports for both interpretations. Duplicate target summaries are rejected before analysis.
 - [class_recovery_stress_tests.cppm](class_recovery_stress_tests.cppm) verifies that edge-specific PHI alternatives
   retain two distinct object sources and two distinct contexts when both alternatives reach the same field offset.
   It rejects unsupported same-object and same-type conclusions, checks a loop-carried object pointer with a bounded
