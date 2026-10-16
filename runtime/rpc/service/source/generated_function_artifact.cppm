@@ -24,6 +24,8 @@ struct GeneratedFunctionArtifact final {
     JsonValue::Array high_pcode_operations;
     /// The high p-code values associated with this generated function artifact.
     JsonValue::Array high_pcode_values;
+    /// Recovered HighSymbol locals with source types and each mapped stack or register storage piece.
+    JsonValue::Array high_pcode_local_variables;
     /// Stable local IDs paired with native mapped storage for names lacking selectable High-Pcode markup.
     std::map<std::string, recode::core::VariableDescription> local_symbol_bindings;
     /// The high p-code instructions associated with this generated function artifact.

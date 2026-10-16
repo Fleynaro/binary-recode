@@ -657,11 +657,10 @@ public:
         }
     }
 
-    /// Decompiles one candidate by durable identity and keeps that identity in the source response.
-    /// @param params JSON-RPC parameter object containing `candidateId`.
-    /// @return Candidate-specific C, High P-Code, control-flow text, status, and pinned revision.
-    /// @throws RpcError when the project/candidate is unavailable, the worker fails, or the decompiler returns a
-    /// different body identity.
+    /// Returns one function's native High P-Code graph with exact local storage and stable function identity.
+    /// @param params JSON-RPC object containing `functionId` and an optional `mode` selector.
+    /// @return Function-specific C, High P-Code values, recovered local storage, control-flow data, and source revision.
+    /// @throws RpcError when the function or mode is invalid, the project/function is unavailable, or graph generation fails.
     [[nodiscard]] JsonValue high_pcode_get(const JsonValue& params) const {
         telemetry::Span span{"high_pcode.graph.get", telemetry::current_operation_id(), telemetry::SpanKind::internal,
                              "decompiler"};
@@ -727,6 +726,12 @@ public:
                     throw;
                 }
             }
+
+            // Keep source symbols beside SSA values in either graph mode; this includes recovered arrays that do
+            // not emit a selectable Clang variable token and therefore cannot be reconstructed from values alone.
+            graph.object().emplace("localVariables", artifact.high_pcode_local_variables);
+            span.attribute("recode.high_pcode.local_variable_count",
+                           static_cast<std::int64_t>(artifact.high_pcode_local_variables.size()));
 
             span.attribute("recode.high_pcode.output_operation_count",
                            static_cast<std::int64_t>(graph.at("operations").array().size()));

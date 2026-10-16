@@ -1023,6 +1023,13 @@ public:
                         target, source_text, signature, generated_source_text_context());
                 },
             .type_name = [this](std::string_view type_id) { return type_name_for_id(type_id); },
+            .register_name = [this](std::string_view space, std::uint64_t offset, std::uint32_t size) {
+                // A missing project context can only occur while a stale artifact is being assembled; leave the
+                // optional name absent so the client can retain the raw storage coordinates for diagnostics.
+                if (!context_.project_state.facade)
+                    return std::string{};
+                return context_.project_state.facade->register_name(space, offset, size);
+            },
             .called_functions = [this](const auto& target) { return called_functions(target); },
             .function_source_relative_path =
                 [](const auto& target, std::string_view extension) {

@@ -50,6 +50,8 @@ struct GeneratedFunctionArtifactBuildContext final {
         render_function_declaration;
     /// Callback that resolves a data-type identity to its source-language name.
     std::function<std::string(std::string_view)> type_name;
+    /// Callback that resolves a register-space coordinate to the language-defined register name, or empty when unknown.
+    std::function<std::string(std::string_view, std::uint64_t, std::uint32_t)> register_name;
     /// Callback that returns functions directly called by the supplied function.
     std::function<std::vector<const core::FunctionSnapshot*>(const core::FunctionSnapshot&)> called_functions;
     /// Callback that builds a project-relative path for generated function source.
@@ -68,10 +70,12 @@ struct GeneratedFunctionArtifactBuildContext final {
 /// Converts one completed native decompilation into the immutable generated source and mapping artifact.
 class GeneratedFunctionArtifactBuilder final {
 public:
-    /// Builds generated text, P-Code DTOs, source mappings, and symbol entries without owning cache or project state.
+    /// Builds generated text, P-Code DTOs, recovered local-variable storage, source mappings, and symbol entries.
     /// @param function Function identity or snapshot to process.
     /// @param decompilation Decompilation result used to build the generated function artifact.
-    /// @param context Operation context carrying cancellation and logical identity into this work.
+    /// @param context Operation context carrying identity, type/register resolution, and project-owned source mappings.
+    /// @return Immutable generated source, P-Code, storage, and navigation data for one function revision.
+    /// @throws std::exception when artifact construction or a required context callback fails.
     [[nodiscard]] static GeneratedFunctionArtifact build(const core::FunctionSnapshot& function,
                                                          const core::Decompilation& decompilation,
                                                          const GeneratedFunctionArtifactBuildContext& context) {
@@ -119,6 +123,16 @@ public:
         const auto data_objects = context.data_objects;
         std::map<std::uint32_t, std::string> value_labels;
         std::map<std::uint32_t, std::vector<std::string>> value_uses;
+        // Reuse each exact language-register lookup because many SSA values share the same physical register range.
+        std::map<std::tuple<std::string, std::uint64_t, std::uint32_t>, std::string> register_names;
+        const auto register_name_for = [&](std::string_view space, std::uint64_t offset,
+                                           std::uint32_t size) -> const std::string& {
+            const auto key = std::tuple{std::string{space}, offset, size};
+            const auto [entry, inserted] = register_names.try_emplace(key);
+            if (inserted && context.register_name)
+                entry->second = context.register_name(space, offset, size);
+            return entry->second;
+        };
         for (const auto& varnode : result->varnode_provenance)
             value_labels.emplace(varnode.create_index, high_pcode_value_label(varnode));
         for (const auto& operation : result->pcode_provenance)
@@ -259,6 +273,13 @@ public:
                 if (display_type)
                     value.emplace("displayType", *display_type);
             }
+            if (varnode.space == "register") {
+                // Resolve physical storage through the loaded language so the UI never mistakes an address-space
+                // offset for a user-facing register name.
+                const auto& name = register_name_for(varnode.space, varnode.offset, varnode.size);
+                if (!name.empty())
+                    value.emplace("registerName", name);
+            }
             if (varnode.defining_op)
                 value.emplace("definingOperationId", high_pcode_operation_id(*varnode.defining_op));
             artifact.high_pcode_values.emplace_back(JsonValue{std::move(value)});
@@ -272,6 +293,35 @@ public:
             current_local_names.insert_or_assign(symbol_id, symbol_name);
             context.local_symbol_names.insert_or_assign(symbol_id, symbol_name);
             artifact.local_symbol_bindings.insert_or_assign(symbol_id, variable);
+            JsonValue::Array storage_pieces;
+            for (const auto& location : variable.storage.pieces) {
+                const auto space = std::string(location.space.name());
+                auto storage = object({{"space", space},
+                                       {"offset", address_string(location.offset)},
+                                       {"size", static_cast<std::int64_t>(location.size)}});
+                if (space == "register") {
+                    // Variable storage and SSA values use the same language register map and exact byte width.
+                    const auto& register_name = register_name_for(space, location.offset, location.size);
+                    if (!register_name.empty())
+                        storage.object().emplace("registerName", register_name);
+                }
+                storage_pieces.push_back(std::move(storage));
+            }
+            auto type_id = variable.type.value();
+            if (const auto selected_type = effective_local_type_overrides.find(symbol_id);
+                selected_type != effective_local_type_overrides.end())
+                type_id = selected_type->second;
+            else if (const auto direct_type_override = context.local_type_overrides.find(symbol_id);
+                     direct_type_override != context.local_type_overrides.end())
+                type_id = direct_type_override->second;
+            auto local = object({{"id", symbol_id},
+                                 {"name", symbol_name},
+                                 {"typeId", type_id},
+                                 {"displayType", context.type_name(type_id)},
+                                 {"storage", std::move(storage_pieces)}});
+            if (variable.first_use_address)
+                local.object().emplace("firstUseAddress", address_string(*variable.first_use_address));
+            artifact.high_pcode_local_variables.push_back(std::move(local));
             // Exact recovered identities let declaration-only arrays keep their chosen type across another decompile.
             if (const auto selected_type = context.local_type_overrides.find(symbol_id);
                 selected_type != context.local_type_overrides.end())
