@@ -117,6 +117,11 @@ if /I "%MODE%"=="replay" (
     set "TEST_FILTER=^architecture_replay_tests$"
     goto mode_selected
 )
+if /I "%MODE%"=="storage_scaling" (
+    set "BUILD_TARGET=recode_storage_scale_fixture recode_storage_scale_benchmark storage_scale_fixture_tests"
+    set "TEST_FILTER=^storage_scale_fixture_tests$"
+    goto mode_selected
+)
 if /I "%MODE%"=="bindings" (
     set "BUILD_TARGET=recode_cpp_bindings"
     set "TEST_FILTER=^$"
@@ -426,6 +431,7 @@ if errorlevel 1 exit /b 1
 if "%RUN_TESTS%"=="0" (
     if /I "%MODE%"=="hello" set "BUILD_TARGET=hello_service"
     if /I "%MODE%"=="core" set "BUILD_TARGET=recode_core"
+    if /I "%MODE%"=="storage_scaling" set "BUILD_TARGET=recode_storage_scale_fixture recode_storage_scale_benchmark"
     if /I "%MODE%"=="runtime" set "BUILD_TARGET=recode_runtime"
     if /I "%MODE%"=="observability" set "BUILD_TARGET=recode_observability"
     if /I "%MODE%"=="patch" set "BUILD_TARGET=recode_patch_sdk"

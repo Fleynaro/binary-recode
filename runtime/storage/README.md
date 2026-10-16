@@ -1,6 +1,6 @@
 # Runtime Storage
 
-See [Project events and SQLite projection](EVENTS_AND_SQLITE_PROJECTION.md) for the event registry, generator paths, reducer mapping, SQLite tables, replay flow, and schema limits.
+See [Project events and SQLite projection](EVENTS_AND_SQLITE_PROJECTION.md) for the event registry, generator paths, reducer mapping, SQLite tables, replay flow, and schema limits. [Storage scaling baseline](STORAGE_BASELINE.md) records the field-preservation matrix, current query routes, baseline runner, and T00 correctness oracles.
 
 Storage is an implementation detail behind [`../../core/contracts/projection.cppm`](../../core/contracts/projection.cppm).
 

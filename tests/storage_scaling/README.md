@@ -1,0 +1,55 @@
+# Storage Scaling Fixtures and Baseline Runner
+
+This directory owns a deterministic synthetic event generator, its fast correctness tests, and a standalone backend
+storage benchmark. The workload creates `ListingStateChanged` events across four address spaces, direct calls with
+repeatable hot and cold targets, and optional `FunctionStateChanged` events. It requests each event by ordinal, so the
+runner builds bounded batches instead of retaining a full generated workload in memory.
+
+## Contents
+
+- [`fixture_generator.cppm`](fixture_generator.cppm) exports `StorageScaleFixture`, which makes stable listing and
+  function event drafts and computes expected call-reference counters.
+- [`windows_metrics.cppm`](windows_metrics.cppm) contains the small Win32/PSAPI boundary for process working-set and
+  host memory measurements, keeping those headers out of the benchmark translation unit.
+- [`fixture_tests.cppm`](fixture_tests.cppm) checks same-seed payload stability, seed sensitivity, address-space
+  variation, and expected event/reference counters.
+- [`benchmark_main.cpp`](benchmark_main.cpp) commits through `ProjectionCoordinator`, measures log reopen and fresh
+  replay, validates projected row/reference totals, samples exact-address queries, and writes JSON measurements under
+  the build tree. SQLite `dbstat` provides per-table/index page bytes. The runner exits non-zero when any integrity or
+  count check fails.
+- [`CMakeLists.txt`](CMakeLists.txt) builds the fixture library, standalone benchmark, and CTest fixture suite.
+
+## Build, dependencies, and tests
+
+The parent test directory is [`../CMakeLists.txt`](../CMakeLists.txt), which is included from the root
+[`../../CMakeLists.txt`](../../CMakeLists.txt). The fixture depends on `ReCode::Core`; the benchmark also links
+`ReCode::Runtime` and Windows `Psapi`; fixture tests use the project's GoogleTest dependency. Build configuration and
+vcpkg dependencies are inherited from the repository root and [`../../build.bat`](../../build.bat);
+[`build.bat`](build.bat) selects the focused benchmark and fixture-test targets.
+
+The deterministic generator checks run as part of the backend test suite:
+
+```powershell
+..\..\build.bat storage_scaling --test
+```
+
+The benchmark is deliberately not registered with CTest. Run it explicitly after building the `all` mode:
+
+```powershell
+..\..\build\tests\storage_scaling\recode_storage_scale_benchmark.exe --seed=20261016 --instructions=10000
+..\..\build\tests\storage_scaling\recode_storage_scale_benchmark.exe --seed=20261016 --instructions=100000 --functions=10000 --timeout-seconds=1800
+```
+
+The runner also accepts 1,000,000 instructions and 10,000,000 instructions with 200,000 functions. Those stress sizes
+are intentionally opt-in and should use a timeout sized for the current implementation; they do not affect normal
+correctness-test duration. Each completed run retains its generated project and `metrics.json` under
+`build/test-reports/storage-scaling/` for inspection. Measurements describe the current source revision and hardware;
+they do not claim any roadmap target has been met.
+
+## Navigation
+
+- Parent test module: [`../README.md`](../README.md).
+- Backend integration and PE oracle: [`../integration/README.md`](../integration/README.md).
+- Replay tests: [`../replay/README.md`](../replay/README.md).
+- Runtime persistence tests: [`../../runtime/tests/README.md`](../../runtime/tests/README.md).
+- Storage behavior inventory: [`../../runtime/storage/EVENTS_AND_SQLITE_PROJECTION.md`](../../runtime/storage/EVENTS_AND_SQLITE_PROJECTION.md).

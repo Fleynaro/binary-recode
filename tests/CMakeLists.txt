@@ -1,2 +1,3 @@
 add_subdirectory(integration)
 add_subdirectory(replay)
+add_subdirectory(storage_scaling)
