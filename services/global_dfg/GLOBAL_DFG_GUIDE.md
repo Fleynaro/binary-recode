@@ -521,8 +521,9 @@ transit wrapper never materializes a local RCX entry node.
 
 `find_contexts_of_access` understands a bounded subset of same-object equality/inequality tag conditions, reports
 compatible/incompatible/unknown caller contexts, and does not rewrite the callee's local guard. General Boolean
-reasoning is outside its current scope. `analyze_discriminator` is intentionally lower-level evidence; the separate
-[class recovery analyzer](CLASS_RECOVERY.md) aggregates field evidence and decides how to group object layouts.
+reasoning is outside its current scope. `analyze_discriminator` is intentionally lower-level evidence. A test-only
+[simple class-recovery example](tests/simple_class_recovery/README.md) demonstrates how a client may combine that
+evidence with graph queries; it is not part of the Global DFG production API.
 
 ## Using the API
 
@@ -681,8 +682,8 @@ The tests are executable examples of service use and report their graph/traversa
 
 The report generator is [global_dfg_report_generator.cppm](tests/global_dfg_report_generator.cppm). Each ordinary
 integration report contains the per-function Low P-code and DFG/CFG views, a call graph, resolver evidence, and
-selected forward/backward Mermaid slices. The larger type-oriented analyzer has an additional class-recovery report;
-see [CLASS_RECOVERY.md](CLASS_RECOVERY.md).
+selected forward/backward Mermaid slices. The test-only applied class-recovery example has separate graph and layout
+reports under [its report category](tests/simple_class_recovery/reports/class_recovery/).
 
 ## Source map
 

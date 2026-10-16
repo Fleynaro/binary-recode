@@ -1,20 +1,21 @@
-// Module purpose: This module turns immutable Global DFG memory, address-expression, and discriminator facts into
-// auditable class-like layouts. It follows pointer-derived addresses and bounded caller contexts, preserves every
-// access observation, and only groups variants or nested targets when machine evidence supports the relationship.
-export module recode.service.global_dfg.class_recovery;
+// Module purpose: This test-only applied example turns immutable Global DFG memory, address-expression, and
+// discriminator facts into auditable class-like layouts. It follows pointer-derived addresses and bounded caller
+// contexts, preserving evidence and uncertainty to demonstrate how clients can build analyses on Global DFG.
+export module global_dfg.simple_class_recovery;
 
 import std;
 import recode.core.contracts.global_dfg;
-import recode.core.contracts.global_dfg_class_recovery;
+import global_dfg.simple_class_recovery.contracts;
 import recode.core.diagnostics;
 import recode.core.pcode_opcode;
 import recode.core.storage_location;
 import recode.runtime.telemetry;
 
-namespace recode::services::global_dfg::class_recovery_detail {
+namespace recode::services::global_dfg::simple_class_recovery::detail {
 
 using namespace recode::core;
 using namespace recode::core::contracts;
+using namespace recode::services::global_dfg::simple_class_recovery;
 namespace telemetry = recode::runtime::telemetry;
 
 /// Returns the graph value with one stable local identity.
@@ -469,9 +470,9 @@ aggregate_fields(std::span<const GlobalDfgClassFieldEvidence> evidence) {
     return fields;
 }
 
-} // namespace recode::services::global_dfg::class_recovery_detail
+} // namespace recode::services::global_dfg::simple_class_recovery::detail
 
-export namespace recode::services::global_dfg {
+export namespace recode::services::global_dfg::simple_class_recovery {
 
 /// Recovers generic class-like layouts from bounded Global DFG memory and call-context evidence.
 /// The referenced graph service must outlive this analyzer; its public query contract is the only graph dependency.
@@ -488,20 +489,21 @@ public:
     /// @return Machine-derived recovered layouts, raw evidence, and any bounded incompleteness.
     /// @errors Returns invalid_argument for malformed candidates/budgets and the originating graph diagnostic when a
     /// requested graph cannot be loaded.
-    [[nodiscard]] recode::core::Result<recode::core::contracts::GlobalDfgClassRecoveryResult> recover(
-        std::span<const recode::core::contracts::GlobalDfgClassRecoveryCandidate> candidates,
-        recode::core::contracts::GlobalDfgClassRecoveryPolicy policy = {}) const {
+    [[nodiscard]] recode::core::Result<GlobalDfgClassRecoveryResult> recover(
+        std::span<const GlobalDfgClassRecoveryCandidate> candidates,
+        GlobalDfgClassRecoveryPolicy policy = {}) const {
         using namespace recode::core;
         using namespace recode::core::contracts;
+        using namespace recode::services::global_dfg::simple_class_recovery;
         namespace telemetry = recode::runtime::telemetry;
-        using class_recovery_detail::add_incomplete_reason;
-        using class_recovery_detail::aggregate_fields;
-        using class_recovery_detail::depends_on_candidate;
-        using class_recovery_detail::direct_call_forwards_bound_pointer_input;
-        using class_recovery_detail::direct_call_source_for_value;
-        using class_recovery_detail::find_operation;
-        using class_recovery_detail::find_value;
-        using class_recovery_detail::resolve_address;
+        using detail::add_incomplete_reason;
+        using detail::aggregate_fields;
+        using detail::depends_on_candidate;
+        using detail::direct_call_forwards_bound_pointer_input;
+        using detail::direct_call_source_for_value;
+        using detail::find_operation;
+        using detail::find_value;
+        using detail::resolve_address;
 
         telemetry::Span span{"global_dfg.class_recovery.run", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "global_dfg"};
@@ -682,7 +684,7 @@ public:
                                                    policy.maximum_pointer_depth, visited, 0U);
                 if ((!expression || !expression->rooted) && access.normalized_base &&
                     *access.normalized_base == candidate.base_storage && access.normalized_offset)
-                    expression = class_recovery_detail::AddressExpression{true, *access.normalized_offset};
+                    expression = detail::AddressExpression{true, *access.normalized_offset};
                 if (!expression || !expression->rooted) {
                     std::unordered_set<GlobalDfgId> dependency_path;
                     if (depends_on_candidate(graph, *access.address_value, candidate.base_storage, dependency_path, 0U))
@@ -949,7 +951,7 @@ public:
         std::map<NestedShapeKey, std::set<std::string>> families_by_identity;
         for (const auto& [family_path, nested_evidence] : evidence_by_nested_layout) {
             auto fields = aggregate_fields(nested_evidence);
-            std::string identity = "shape:" + class_recovery_detail::nested_shape_key(fields);
+            std::string identity = "shape:" + detail::nested_shape_key(fields);
             if (!family_path.second.empty()) {
                 const auto constructor = constructor_targets_by_pointer_field.find(
                     FamilyOffsetKey{family_path.first, family_path.second.front()});
@@ -1088,4 +1090,4 @@ private:
     const recode::core::contracts::IGlobalDataFlowService* service_{};
 };
 
-} // namespace recode::services::global_dfg
+} // namespace recode::services::global_dfg::simple_class_recovery

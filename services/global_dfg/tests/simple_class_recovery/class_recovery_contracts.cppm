@@ -1,14 +1,17 @@
-// Module purpose: This module defines the portable evidence and layout results produced by the Global DFG class
-// recovery layer. It keeps machine-backed field observations, discriminator contexts, nested pointer paths, and
-// bounded uncertainty separate from any source-language type names or ABI-specific object model.
-export module recode.core.contracts.global_dfg_class_recovery;
+// Module purpose: This test-only module defines the data exchanged by the simple class-recovery example.
+// It keeps machine-backed field observations, discriminator contexts, nested pointer paths, and bounded uncertainty
+// separate from source-language names while remaining outside the reusable Core contract aggregate.
+export module global_dfg.simple_class_recovery.contracts;
 
 import std;
 import recode.core.function;
 import recode.core.storage_location;
 import recode.core.contracts.global_dfg;
 
-export namespace recode::core::contracts {
+export namespace recode::services::global_dfg::simple_class_recovery {
+
+using namespace recode::core;
+using namespace recode::core::contracts;
 
 /// Names one candidate object family and its exact local machine base without asserting a recovered class name.
 struct GlobalDfgClassRecoveryCandidate final {
@@ -140,4 +143,4 @@ struct GlobalDfgClassRecoveryResult final {
     std::uint64_t target_snapshot_version{};
 };
 
-} // namespace recode::core::contracts
+} // namespace recode::services::global_dfg::simple_class_recovery

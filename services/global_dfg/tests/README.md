@@ -14,8 +14,8 @@ fragments, contextual tag filtering, persistence, scale, telemetry, and report o
   traversal, plus a range-preserving argument/return path through one direct call. The remaining proposed
   multi-call/path-correlation, decoder-shaped contained-unique, overlapping-memory, and recursive-range cases are
   still follow-up coverage rather than proven support.
-- [CMakeLists.txt](CMakeLists.txt) creates global_dfg_tests, links the service and GoogleTest, and supplies generated
-  and checked-in report roots.
+- [CMakeLists.txt](CMakeLists.txt) creates global_dfg_tests, links the service and GoogleTest, and supplies separate
+  generated and checked-in report roots for the ordinary suite and applied examples.
 - [global_dfg_tests.cppm](global_dfg_tests.cppm) covers the portable core contract and service/query behaviors.
   Focused cases cover body-edit target-overlay invalidation, pointer chasing, caller/callee overlap fragments, input
   May/Must transfer, SP-relative stack memory, call-effect barriers, recursive input and preservation-summary
@@ -91,11 +91,13 @@ fragments, contextual tag filtering, persistence, scale, telemetry, and report o
   Each fixture asserts resolver behavior and emits CFG/DFG and two-way traversal diagrams.
 - [global_dfg_test_support.cppm](global_dfg_test_support.cppm) centralizes the deterministic complete Microsoft x64
   ABI profile and its exact report aliases so profile-driven fixtures use one shared register map.
-- [class_recovery_integration_tests.cppm](class_recovery_integration_tests.cppm) builds one large, independent Low P-code fixture for the class-recovery analyzer. Its source-model oracle covers two tagged hierarchies, two untagged structures, a shared nested pointee layout, caller-provided discriminator guards, a fifth stack pointer argument, parameter and return relays, bounded implicit recursion, and indexed field access. It verifies recovered offsets, widths, variant ownership, nested pointer relationships, array stride, traversal provenance, completion status, and analyzer telemetry. The test generates and compares both [InterproceduralClassRecoveryGlobalDfg.md](reports/class_recovery/InterproceduralClassRecoveryGlobalDfg.md), rendered by `verify_function_report`, and [InterproceduralClassRecovery.md](reports/class_recovery/InterproceduralClassRecovery.md), which compares every required source-model field against analyzer evidence.
-- [class_recovery_boundary_integration_tests.cppm](class_recovery_boundary_integration_tests.cppm) adds two analyzer
-  boundaries: a self-link overwritten before dereference, and incompatible nested layouts reached through one opaque
-  allocator target. Each case checks recovered field paths or widths against an independent source oracle and emits
-  both an ordinary DFG traversal report and a class-recovery evidence/layout report.
+- [simple_class_recovery/](simple_class_recovery/) is a test-only applied analysis example. It owns the illustrative
+  analyzer and its local value records, plus a large Low P-code fixture covering two tagged hierarchies, untagged
+  objects, shared nested pointees, caller guards, a fifth stack pointer argument, parameter/return relays, bounded
+  recursion, and indexed fields. Its boundary fixtures cover overwritten self-links and incompatible nested layouts
+  reached through one opaque allocator. Assertions compare recovered ranges with independent source-layout oracles,
+  check telemetry, and generate both ordinary DFG/CFG/traversal reports and class-focused evidence reports; none of
+  this implementation or its records is built into `ReCode::GlobalDfg` or Core's public contracts.
 - [global_dfg_report_generator.cppm](global_dfg_report_generator.cppm) implements verify_function_report, which
   renders each fixture's commented C source sketch immediately before its Low P-code, plus complete graph data,
   Mermaid CFG/DFG views, call boundaries, guards, selected resolution traces, and a graph-only Mermaid section for
@@ -112,12 +114,14 @@ fragments, contextual tag filtering, persistence, scale, telemetry, and report o
   residual unknown edge. Local DFG diagrams collapse ordinary operation-output
   storage vertices into direct, destination-labeled edges while retaining explicit PHI and register-composition
   vertices.
-- [reports/](reports/) stores deterministic Markdown goldens grouped into `abi/`, `bitfields/`, `class_recovery/`,
+- [reports/](reports/) stores deterministic Global DFG Markdown goldens grouped into `abi/`, `bitfields/`,
   `control_flow/`, `interprocedural/`, `memory/`, `performance/`, and `simd/`; generated copies use the same category
-  under `build/test-reports/global_dfg/`. Report filenames remain stable, while category selection is centralized in
+  under `build/test-reports/global_dfg/`. The applied class-recovery example owns separate goldens under
+  [simple_class_recovery/reports/](simple_class_recovery/reports/) and generated copies under
+  `build/test-reports/simple_class_recovery/`. Report category selection is centralized in
   `report_category_for_name` in the generator module.
 - [../../../tests/report_snapshots.cppm](../../../tests/report_snapshots.cppm) supplies the shared VERIFY/REWRITE policy
-  used by both ordinary DFG and class-recovery reports. The owning test target links `ReCode::TestReportSnapshots`.
+  used by ordinary DFG and applied-example reports. The owning test target links `ReCode::TestReportSnapshots`.
 - Parent build and module registration are in [../CMakeLists.txt](../CMakeLists.txt). Tests use the existing
   ReCode::Core, ReCode::RuntimeTelemetry, GoogleTest, and ReCode::GlobalDfg dependencies.
 

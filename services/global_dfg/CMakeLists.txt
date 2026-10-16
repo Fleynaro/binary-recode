@@ -10,7 +10,6 @@ target_sources(recode_global_dfg
             src/global_dfg_builder.cppm
             src/global_dfg_snapshot_codec.cppm
             src/global_dfg_service.cppm
-            src/class_recovery.cppm
 )
 target_compile_features(recode_global_dfg PUBLIC cxx_std_23)
 target_link_libraries(recode_global_dfg PUBLIC ReCode::Core ReCode::RuntimeTelemetry ReCode::Std

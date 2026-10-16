@@ -5,7 +5,6 @@ for build-tree outputs, so a failed snapshot comparison maps directly to its rev
 
 - [`abi/`](abi/) contains calling-convention, register, and stack-argument cases.
 - [`bitfields/`](bitfields/) contains packed-mask, subpiece extraction, piece composition, and unaligned bit-range cases.
-- [`class_recovery/`](class_recovery/) contains class-recovery and discriminator evidence reports.
 - [`control_flow/`](control_flow/) contains CFG-focused fixtures such as PHI diamonds and irreducible flow.
 - [`interprocedural/`](interprocedural/) contains call, return, recursion, and cross-function transit cases.
 - [`memory/`](memory/) contains pointer, memory-fragment, alias, and out-parameter cases.
@@ -13,4 +12,5 @@ for build-tree outputs, so a failed snapshot comparison maps directly to its rev
 - [`simd/`](simd/) contains vector-lane and wide-to-narrow memory projection cases.
 
 Generated copies live under `build/test-reports/global_dfg/<category>/`. Semantic reports are compared as complete
-Markdown snapshots; timing output remains build-only and is not a golden.
+Markdown snapshots; timing output remains build-only and is not a golden. The applied class-recovery example owns a
+separate report set under [`../simple_class_recovery/reports/class_recovery/`](../simple_class_recovery/reports/class_recovery/).

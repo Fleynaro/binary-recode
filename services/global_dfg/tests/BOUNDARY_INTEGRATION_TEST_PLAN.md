@@ -131,9 +131,9 @@ p and q are distinct machine roots. Include a caller that supplies different con
 
 **Traversal:** start at the loaded link and final loaded field. Backward traversal reaches the later q STORE and q binding; the self initialization must not be the sole must producer. The class report displays the owner path and evidence provenance beside the recovered offset.
 
-**Coverage gap:** [current self-reference assertions](class_recovery_integration_tests.cppm#L1797) cover initialization and dereference while the self relation stays intact. They do not overwrite that relation before the dereference.
+**Coverage gap:** [current self-reference assertions](simple_class_recovery/class_recovery_integration_tests.cppm#L1797) cover initialization and dereference while the self relation stays intact. They do not overwrite that relation before the dereference.
 
-**Source observation:** [self-pointer evidence collection](../src/class_recovery.cppm#L653) records the relation by family/field; [self-pointer rebasing](../src/class_recovery.cppm#L702) later uses it across collected evidence. The proposal specifically tests its lifetime and ownership assumptions.
+**Source observation:** [self-pointer evidence collection](simple_class_recovery/class_recovery.cppm#L653) records the relation by family/field; [self-pointer rebasing](simple_class_recovery/class_recovery.cppm#L702) later uses it across collected evidence. The proposal specifically tests its lifetime and ownership assumptions.
 
 ## BT-05: One Callee Writes RAX on One Exit and Preserves It on Another
 
@@ -239,7 +239,7 @@ This case includes an aggregation-policy requirement; if the present result mode
 
 **Coverage gap:** the current large class-recovery fixture intentionally calls one genuine shared `XXX` constructor to join compatible partial field observations. It has no negative control where sharing a pointer-producing helper is insufficient evidence.
 
-**Source observation:** [direct call-target extraction](../src/class_recovery.cppm#L51), [pointer-field identity collection](../src/class_recovery.cppm#L653), and [constructor-based aggregation](../src/class_recovery.cppm#L824) are the relevant assumption boundaries.
+**Source observation:** [direct call-target extraction](simple_class_recovery/class_recovery.cppm#L51), [pointer-field identity collection](simple_class_recovery/class_recovery.cppm#L653), and [constructor-based aggregation](simple_class_recovery/class_recovery.cppm#L824) are the relevant assumption boundaries.
 
 ## BT-10: A Callee Updates Memory Inside a Loop
 
@@ -273,7 +273,7 @@ Use one real loop back edge, a count input, and one complete helper. Count zero 
 
 ## Implementation and Report Workflow
 
-Implement the eight graph/service cases as a small new integration module beside [global_dfg_integration_tests.cppm](global_dfg_integration_tests.cppm), and the two recovery cases in a separate class-recovery boundary integration module. Reuse [global_dfg_test_support.cppm](global_dfg_test_support.cppm) and the ordinary [report generator](global_dfg_report_generator.cppm). Keep helpers narrow so an unexpected origin can be traced to one fixture operation.
+Implement the eight graph/service cases as a small new integration module beside [global_dfg_integration_tests.cppm](global_dfg_integration_tests.cppm), and the two recovery cases in the applied-example module at [simple_class_recovery/class_recovery_boundary_integration_tests.cppm](simple_class_recovery/class_recovery_boundary_integration_tests.cppm). Reuse [global_dfg_test_support.cppm](global_dfg_test_support.cppm) and the ordinary [report generator](global_dfg_report_generator.cppm). Keep helpers narrow so an unexpected origin can be traced to one fixture operation.
 
 Begin with BT-02 and BT-04, which target concrete source assumptions, then BT-01 and BT-03, which protect everyday caller state. BT-09 needs an explicit ambiguity policy before an exact source-type equality assertion is added. The remaining cases stress preservation, stack/frame transforms, and bounded memory recurrence.
 

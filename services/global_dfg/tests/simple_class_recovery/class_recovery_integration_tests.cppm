@@ -5,11 +5,11 @@ module;
 
 #include <gtest/gtest.h>
 
-export module global_dfg.class_recovery_integration_tests;
+export module global_dfg.simple_class_recovery.integration_tests;
 
 import std;
 import recode.core.contracts.global_dfg;
-import recode.core.contracts.global_dfg_class_recovery;
+import global_dfg.simple_class_recovery.contracts;
 import recode.core.flow;
 import recode.core.instruction;
 import recode.core.pcode;
@@ -17,7 +17,7 @@ import recode.core.pcode_opcode;
 import recode.core.storage_location;
 import recode.runtime.telemetry;
 import recode.service.global_dfg;
-import recode.service.global_dfg.class_recovery;
+import global_dfg.simple_class_recovery;
 import recode.test_report_snapshots;
 import global_dfg.report_generator;
 import global_dfg.test_support;
@@ -26,6 +26,7 @@ namespace recode::services::global_dfg::tests {
 
 using namespace recode::core;
 using namespace recode::core::contracts;
+using namespace recode::services::global_dfg::simple_class_recovery;
 namespace telemetry = recode::runtime::telemetry;
 namespace report = recode::services::global_dfg::report;
 
@@ -1245,8 +1246,9 @@ struct ClassRecoveryPathObservation final {
 void verify_class_recovery_report(std::string_view name, std::string_view contents, bool update_golden = false) {
     const auto category = std::filesystem::path{report::report_category_for_name(name)};
     const auto report_name = std::string{name} + ".md";
-    const auto generated_path = std::filesystem::path{RECODE_GLOBAL_DFG_REPORT_PATH} / category / report_name;
-    const auto golden_path = std::filesystem::path{RECODE_GLOBAL_DFG_GOLDEN_REPORT_PATH} / category / report_name;
+    const auto generated_path = std::filesystem::path{RECODE_SIMPLE_CLASS_RECOVERY_REPORT_PATH} / category / report_name;
+    const auto golden_path =
+        std::filesystem::path{RECODE_SIMPLE_CLASS_RECOVERY_GOLDEN_REPORT_PATH} / category / report_name;
     // CMake chooses VERIFY or REWRITE centrally so individual tests cannot silently update a baseline.
     static_cast<void>(update_golden);
     const auto comparison = recode::tests::report_snapshots::verify_or_rewrite(generated_path, golden_path, contents);
@@ -2335,7 +2337,9 @@ unsigned long long recursive_C(Node *self);
          "Backward and forward slices show the fifth-argument route through the caller STORE, CALL, and callee LOAD.",
          "The return relay contains no artificial RAX self-copy in its middle function.",
          "Recursive output resolution retains the zero-counter base case within bounded query work."},
-        false, context_observations, call_input_observations, traversal_origins, true);
+        false, context_observations, call_input_observations, traversal_origins, true, {},
+        report::GlobalDfgReportRoots{std::filesystem::path{RECODE_SIMPLE_CLASS_RECOVERY_REPORT_PATH},
+                                     std::filesystem::path{RECODE_SIMPLE_CLASS_RECOVERY_GOLDEN_REPORT_PATH}});
 
     // The class-focused view renders layouts and oracle accuracy separately from the graph inventory above.
     auto recovery_report = render_class_recovery_report(recovered, source_model, comparisons, extra_recovered_ranges,

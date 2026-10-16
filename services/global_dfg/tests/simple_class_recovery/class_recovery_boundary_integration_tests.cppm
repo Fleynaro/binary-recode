@@ -6,12 +6,12 @@ module;
 
 #include <gtest/gtest.h>
 
-export module global_dfg.class_recovery_boundary_integration_tests;
+export module global_dfg.simple_class_recovery.boundary_integration_tests;
 
 import std;
 import recode.core.address;
 import recode.core.contracts.global_dfg;
-import recode.core.contracts.global_dfg_class_recovery;
+import global_dfg.simple_class_recovery.contracts;
 import recode.core.flow;
 import recode.core.instruction;
 import recode.core.pcode;
@@ -19,7 +19,7 @@ import recode.core.pcode_opcode;
 import recode.core.storage_location;
 import recode.runtime.telemetry;
 import recode.service.global_dfg;
-import recode.service.global_dfg.class_recovery;
+import global_dfg.simple_class_recovery;
 import recode.test_report_snapshots;
 import global_dfg.report_generator;
 import global_dfg.test_support;
@@ -28,6 +28,7 @@ namespace recode::services::global_dfg::tests {
 
 using namespace recode::core;
 using namespace recode::core::contracts;
+using namespace recode::services::global_dfg::simple_class_recovery;
 namespace report = recode::services::global_dfg::report;
 namespace telemetry = recode::runtime::telemetry;
 
@@ -205,8 +206,9 @@ void verify_recovery_boundary_report(std::string_view name, std::string_view sou
     const auto report_text = output.str();
     const auto category = std::filesystem::path{report::report_category_for_name(name)};
     const auto report_name = std::string{name} + ".md";
-    const auto generated_path = std::filesystem::path{RECODE_GLOBAL_DFG_REPORT_PATH} / category / report_name;
-    const auto snapshot_path = std::filesystem::path{RECODE_GLOBAL_DFG_GOLDEN_REPORT_PATH} / category / report_name;
+    const auto generated_path = std::filesystem::path{RECODE_SIMPLE_CLASS_RECOVERY_REPORT_PATH} / category / report_name;
+    const auto snapshot_path =
+        std::filesystem::path{RECODE_SIMPLE_CLASS_RECOVERY_GOLDEN_REPORT_PATH} / category / report_name;
     const auto snapshot = recode::tests::report_snapshots::verify_or_rewrite(generated_path, snapshot_path, report_text);
     EXPECT_TRUE(snapshot.success) << snapshot.message;
 }
@@ -430,7 +432,10 @@ TEST(GlobalDfgClassRecoveryBoundary, OverwrittenSelfLinkKeepsDistinctObjectProve
 })c"}},
         {"The later STORE, rather than the earlier self-link, supplies the pointer used by the +0x50 read."}, false,
         {}, {}, {{method.function.key, linked_value->id, false, (*method_graph)->graph_version},
-                 {method.function.key, nested_data_value->id, false, (*method_graph)->graph_version}});
+                 {method.function.key, nested_data_value->id, false, (*method_graph)->graph_version}},
+        false, {},
+        report::GlobalDfgReportRoots{std::filesystem::path{RECODE_SIMPLE_CLASS_RECOVERY_REPORT_PATH},
+                                     std::filesystem::path{RECODE_SIMPLE_CLASS_RECOVERY_GOLDEN_REPORT_PATH}});
     verify_recovery_boundary_report(
         "OverwrittenSelfLinkKeepsDistinctObjectProvenanceClassRecovery",
         "struct Object {\n"
@@ -674,7 +679,10 @@ TEST(GlobalDfgClassRecoveryBoundary, CommonAllocatorDoesNotEstablishNestedTypeId
          "The recovered target identities stay separate unless machine evidence proves a shared object constructor."},
         false, {}, {},
         {{small.function.key, small_field_value->id, false, (*small_graph)->graph_version},
-         {large.function.key, large_field_value->id, false, (*large_graph)->graph_version}});
+         {large.function.key, large_field_value->id, false, (*large_graph)->graph_version}},
+        false, {},
+        report::GlobalDfgReportRoots{std::filesystem::path{RECODE_SIMPLE_CLASS_RECOVERY_REPORT_PATH},
+                                     std::filesystem::path{RECODE_SIMPLE_CLASS_RECOVERY_GOLDEN_REPORT_PATH}});
 }
 
 } // namespace recode::services::global_dfg::tests

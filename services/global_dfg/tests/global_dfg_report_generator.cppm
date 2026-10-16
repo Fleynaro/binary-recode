@@ -77,6 +77,16 @@ struct GlobalDfgValueFlowReportObservation final {
     recode::core::contracts::GlobalDfgValueFlowResult forward;
 };
 
+/// Supplies non-default roots when an applied Global DFG example owns its own report baselines.
+/// @field generated_root Build-tree location receiving the newly rendered Markdown reports.
+/// @field golden_root Source-tree location containing reviewed report snapshots.
+struct GlobalDfgReportRoots final {
+    /// Root directory under which generated report category folders are created.
+    std::filesystem::path generated_root;
+    /// Root directory under which checked-in report category folders are compared.
+    std::filesystem::path golden_root;
+};
+
 /// Escapes Markdown table syntax while keeping each row on one physical line.
 /// @param value Arbitrary fixture text to place in a Markdown table cell.
 /// @return Escaped one-line cell text.
@@ -2147,6 +2157,7 @@ export [[nodiscard]] std::string_view report_category_for_name(std::string_view 
 /// @param traversal_origins Optional data values selected by the owning fixture; automatic selection is used when empty.
 /// @param trim_terminal_blank_line True to remove one extra terminal Markdown blank line for a new standalone golden.
 /// @param value_flow_origins Explicit value/range selections rendered as operation-transparent route diagrams.
+/// @param report_roots Optional per-example report roots; defaults to the Global DFG suite's shared roots.
 /// @return No value; GoogleTest records write, read, or full-text comparison failures.
 export void verify_function_report(const recode::core::contracts::IGlobalDataFlowService& service,
                                    std::string test_name, std::string description,
@@ -2156,7 +2167,8 @@ export void verify_function_report(const recode::core::contracts::IGlobalDataFlo
                                    std::vector<GlobalDfgCallInputReportObservation> call_input_observations = {},
                                    std::vector<recode::core::contracts::GlobalDfgSliceOrigin> traversal_origins = {},
                                    bool trim_terminal_blank_line = false,
-                                   std::vector<recode::core::contracts::GlobalDfgValueFlowOrigin> value_flow_origins = {}) {
+                                   std::vector<recode::core::contracts::GlobalDfgValueFlowOrigin> value_flow_origins = {},
+                                   std::optional<GlobalDfgReportRoots> report_roots = std::nullopt) {
     ASSERT_FALSE(test_name.empty());
     ASSERT_FALSE(functions.empty());
     ASSERT_TRUE(std::ranges::all_of(functions, [](const auto& function) {
@@ -2517,8 +2529,13 @@ export void verify_function_report(const recode::core::contracts::IGlobalDataFlo
         << "At least one operation result must expose its destination on a DFG edge.";
     const auto category = std::filesystem::path{report_category_for_name(test_name)};
     const auto report_name = test_name + ".md";
-    const auto generated_path = std::filesystem::path{RECODE_GLOBAL_DFG_REPORT_PATH} / category / report_name;
-    const auto golden_path = std::filesystem::path{RECODE_GLOBAL_DFG_GOLDEN_REPORT_PATH} / category / report_name;
+    // Applied examples share this renderer while keeping their baselines beside the example-owned tests.
+    const auto generated_root = report_roots ? report_roots->generated_root
+                                             : std::filesystem::path{RECODE_GLOBAL_DFG_REPORT_PATH};
+    const auto golden_root = report_roots ? report_roots->golden_root
+                                          : std::filesystem::path{RECODE_GLOBAL_DFG_GOLDEN_REPORT_PATH};
+    const auto generated_path = generated_root / category / report_name;
+    const auto golden_path = golden_root / category / report_name;
     // CMake chooses VERIFY or REWRITE centrally so individual tests cannot silently update a baseline.
     static_cast<void>(update_golden);
     const auto comparison = recode::tests::report_snapshots::verify_or_rewrite(generated_path, golden_path, generated);
@@ -2538,10 +2555,12 @@ export namespace recode::services::global_dfg::report {
     };
     if (contains("performance"))
         return "performance";
-    if (contains("ClassRecovery") || contains("Discriminator") || contains("GuardedVehicle") ||
-        contains("NestedTagContexts") || contains("CommonAllocatorDoesNotEstablishNestedTypeIdentity") ||
+    if (contains("ClassRecovery") || contains("CommonAllocatorDoesNotEstablishNestedTypeIdentity") ||
         contains("OverwrittenSelfLinkKeepsDistinctObjectProvenance"))
         return "class_recovery";
+    // These graph-only tag-context fixtures belong to the ordinary interprocedural report set.
+    if (contains("Discriminator") || contains("GuardedVehicle") || contains("NestedTagContexts"))
+        return "interprocedural";
     if (contains("CallReturn") || contains("AcrossCall"))
         return "interprocedural";
     if (contains("Xmm") || contains("SIMD") || contains("Simd"))
