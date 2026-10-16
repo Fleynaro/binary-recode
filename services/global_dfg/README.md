@@ -103,6 +103,14 @@ Normal calls account for the configured return-address width when mapping a stac
 another return address. Local guards, caller contexts, and discriminator evidence preserve uncertainty instead of
 presenting guesses as exact facts.
 
+Backward and forward slices also use an interval index over reachable constant-address LOADs and STOREs from all
+installed function graphs. Overlapping accesses in unrelated functions are connected as `May` global-memory edges
+with the exact shared byte range; because function execution order is not inferred, these routes retain an
+`global_memory_order_unknown` partial frontier. Known direct caller/callee pairs keep their existing matched
+call-effect handling, and incomplete CFGs conservatively retain unproven blocks. This supports direct globals and
+fixed absolute memory locations, but does not claim alias coverage for symbolic pointers, dynamic addresses, or
+arbitrary interprocedural MemorySSA.
+
 `GlobalDfgClassRecoveryAnalyzer` consumes immutable local graphs and interprocedural discriminator queries to recover
 generic byte-range layouts from pointer-based LOAD/STORE evidence. It follows bounded pointer chains, constant field
 displacements, and scaled array indexes; it separates exact tag variants, links nested targets when their pointer path

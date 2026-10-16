@@ -1151,6 +1151,8 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
         return "address";
     case GlobalDfgEdgeKind::memory_content:
         return "memory contents";
+    case GlobalDfgEdgeKind::global_memory_content:
+        return "global memory contents";
     case GlobalDfgEdgeKind::control_dependence:
         return "control";
     case GlobalDfgEdgeKind::call_argument_binding:
@@ -1241,6 +1243,13 @@ void write_traversal_diagram(std::ostringstream& output, std::string_view headin
                     label += " -> ";
                 label += edge.call_chain[index];
             }
+        }
+        if (edge.global_memory_location) {
+            const auto& location = *edge.global_memory_location;
+            label += " / ";
+            label += location.memory_space ? location.memory_space->name() : std::string{"memory"};
+            label += ":0x" + std::format("{:x}", location.storage.offset);
+            label += " (" + std::to_string(location.storage.size) + " bytes)";
         }
         const auto mermaid_edge = edge.certainty == recode::core::contracts::GlobalDfgProofState::must
                                       ? " -->|"

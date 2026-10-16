@@ -326,10 +326,10 @@ uint32_t out_parameter_disjoint(void) { uint32_t p = 10; set_field(q); return p 
 
 | Address | Ordinal | Operation | Output | Inputs |
 |---|---:|---|---|---|
-| ram:0x1c300 | 0 | STORE | — | 0x1:8, 0xa020:8, 0xa:4 |
+| ram:0x1c300 | 0 | STORE | — | 0x1:8, 0xa120:8, 0xa:4 |
 | ram:0x1c301 | 0 | COPY | RCX_pointer | 0xb000:8 |
 | ram:0x1c302 | 0 | CALL | — | 0x1c100:8 |
-| ram:0x1c303 | 0 | LOAD | u_20:4 | 0x1:8, 0xa020:8 |
+| ram:0x1c303 | 0 | LOAD | u_20:4 | 0x1:8, 0xa120:8 |
 | ram:0x1c304 | 0 | INT_ADD | u_28:4 | u_20:4, 0x1:4 |
 | ram:0x1c305 | 0 | COPY | register:0x0:8 | u_28:4 |
 | ram:0x1c306 | 0 | RETURN | — | 0x0:8 |
@@ -361,7 +361,7 @@ flowchart LR
 F2_V1["V1 SSA output\nRCX_pointer"]
 F2_V4["V4 SSA output\nregister:0x0:8"]
 F2_V5["V5 constant\n0x1:8\n0x1"]
-F2_V6["V6 constant\n0xa020:8\n0xa020"]
+F2_V6["V6 constant\n0xa120:8\n0xa120"]
 F2_V7["V7 constant\n0xa:4\n0xa"]
 F2_V8["V8 constant\n0xb000:8\n0xb000"]
 F2_V9["V9 constant\n0x1c100:8\n0x1c100"]
@@ -415,7 +415,7 @@ F2_V11 -->|input 0| F2_O7
 | V3 | SSA output | u_28:4 | O5 | — |  | yes |
 | V4 | SSA output | register:0x0:8 | O6 | — |  | yes |
 | V5 | constant | 0x1:8 | — | 0x1 |  | yes |
-| V6 | constant | 0xa020:8 | — | 0xa020 |  | yes |
+| V6 | constant | 0xa120:8 | — | 0xa120 |  | yes |
 | V7 | constant | 0xa:4 | — | 0xa |  | yes |
 | V8 | constant | 0xb000:8 | — | 0xb000 |  | yes |
 | V9 | constant | 0x1c100:8 | — | 0x1c100 |  | yes |
@@ -470,9 +470,9 @@ uint32_t out_parameter_unknown_alias(uint32_t *q) { uint32_t p = 10; set_field(q
 
 | Address | Ordinal | Operation | Output | Inputs |
 |---|---:|---|---|---|
-| ram:0x1c400 | 0 | STORE | — | 0x1:8, 0xa020:8, 0xa:4 |
+| ram:0x1c400 | 0 | STORE | — | 0x1:8, 0xa220:8, 0xa:4 |
 | ram:0x1c401 | 0 | CALL | — | 0x1c100:8 |
-| ram:0x1c402 | 0 | LOAD | u_20:4 | 0x1:8, 0xa020:8 |
+| ram:0x1c402 | 0 | LOAD | u_20:4 | 0x1:8, 0xa220:8 |
 | ram:0x1c403 | 0 | INT_ADD | u_28:4 | u_20:4, 0x1:4 |
 | ram:0x1c404 | 0 | COPY | register:0x0:8 | u_28:4 |
 | ram:0x1c405 | 0 | RETURN | — | 0x0:8 |
@@ -503,7 +503,7 @@ F3_B1 -->|e2 unconditional / in-slot 0| F3_B2
 flowchart LR
 F3_V3["V3 SSA output\nregister:0x0:8"]
 F3_V4["V4 constant\n0x1:8\n0x1"]
-F3_V5["V5 constant\n0xa020:8\n0xa020"]
+F3_V5["V5 constant\n0xa220:8\n0xa220"]
 F3_V6["V6 constant\n0xa:4\n0xa"]
 F3_V7["V7 constant\n0x1c100:8\n0x1c100"]
 F3_V8["V8 constant\n0x1:4\n0x1"]
@@ -551,7 +551,7 @@ F3_V9 -->|input 0| F3_O6
 | V2 | SSA output | u_28:4 | O4 | — |  | yes |
 | V3 | SSA output | register:0x0:8 | O5 | — |  | yes |
 | V4 | constant | 0x1:8 | — | 0x1 |  | yes |
-| V5 | constant | 0xa020:8 | — | 0xa020 |  | yes |
+| V5 | constant | 0xa220:8 | — | 0xa220 |  | yes |
 | V6 | constant | 0xa:4 | — | 0xa |  | yes |
 | V7 | constant | 0x1c100:8 | — | 0x1c100 |  | yes |
 | V8 | constant | 0x1:4 | — | 0x1 |  | yes |
@@ -650,13 +650,13 @@ graph LR
 F2_V2(["out_parameter_disjoint / V2 SSA output<br/>u_20:4<br/>def O4"])
 F2_V3(("out_parameter_disjoint / V3 SSA output<br/>u_28:4<br/>def O5<br/>[TRAVERSAL ORIGIN]"))
 F2_V5(["out_parameter_disjoint / V5 constant<br/>0x1:8<br/>0x1"])
-F2_V6(["out_parameter_disjoint / V6 constant<br/>0xa020:8<br/>0xa020"])
+F2_V6(["out_parameter_disjoint / V6 constant<br/>0xa120:8<br/>0xa120"])
 F2_V7(["out_parameter_disjoint / V7 constant<br/>0xa:4<br/>0xa"])
 F2_V9(["out_parameter_disjoint / V9 constant<br/>0x1c100:8<br/>0x1c100"])
 F2_V10(["out_parameter_disjoint / V10 constant<br/>0x1:4<br/>0x1"])
-F2_O1["out_parameter_disjoint / O1 STORE<br/>ram:0x1c300<br/>inputs 0x1:8, 0xa020:8, 0xa:4"]
+F2_O1["out_parameter_disjoint / O1 STORE<br/>ram:0x1c300<br/>inputs 0x1:8, 0xa120:8, 0xa:4"]
 F2_O3["out_parameter_disjoint / O3 CALL<br/>ram:0x1c302<br/>inputs 0x1c100:8"]
-F2_O4["out_parameter_disjoint / O4 LOAD<br/>ram:0x1c303<br/>writes u_20:4<br/>inputs 0x1:8, 0xa020:8"]
+F2_O4["out_parameter_disjoint / O4 LOAD<br/>ram:0x1c303<br/>writes u_20:4<br/>inputs 0x1:8, 0xa120:8"]
 F2_O5["out_parameter_disjoint / O5 INT_ADD<br/>ram:0x1c304<br/>writes u_28:4<br/>inputs u_20:4, 0x1:4"]
 F2_O5 -->|value / def-use / must| F2_V2
 F2_O1 -->|value / def-use / must| F2_V5

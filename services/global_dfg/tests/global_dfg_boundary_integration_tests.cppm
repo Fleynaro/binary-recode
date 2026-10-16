@@ -425,16 +425,25 @@ TEST(GlobalDfgBoundaryIntegration, OutParameterWritesRespectKnownAndUnknownAlias
     constexpr std::uint64_t object_p = 0xa000U;
     constexpr std::uint64_t object_q = 0xb000U;
     constexpr std::uint64_t field_p = object_p + 0x20U;
+    constexpr std::uint64_t disjoint_local_field = field_p + 0x100U;
+    constexpr std::uint64_t unknown_local_field = field_p + 0x200U;
     const auto receiver = storage("register", 0x08U, 8U);
     const auto loaded = storage("unique", 0x20U, 4U);
     const auto arithmetic = storage("unique", 0x28U, 4U);
     const auto rax = storage("register", 0x00U, 8U);
     const auto setter = build_pointer_setter(setter_entry, receiver);
-    const auto build_caller = [&](std::string name, std::uint64_t entry, std::optional<std::uint64_t> pointer) {
+    /// Builds one source-function context with a unique simulated local address and an optional setter argument.
+    /// @param name Function identity used by its graph and report.
+    /// @param entry Entry address used to produce deterministic Low P-code locations.
+    /// @param pointer Optional absolute address placed in RCX before the setter call; absence models an unknown input.
+    /// @param local_field Address used only for this caller's local test object, separate from pointer's target.
+    /// @return Portable Low P-code function input for the initialized local, call, and observed value.
+    const auto build_caller = [&](std::string name, std::uint64_t entry, std::optional<std::uint64_t> pointer,
+                                  std::uint64_t local_field) {
         std::vector<Instruction> instructions;
         instructions.push_back(one_operation_instruction(name, "ram", entry,
             operation(PcodeOpcode::store, std::nullopt,
-                      {storage("const", 1U), storage("const", field_p, 8U), storage("const", 10U, 4U)},
+                      {storage("const", 1U), storage("const", local_field, 8U), storage("const", 10U, 4U)},
                       memory_space("ram"))));
         if (pointer)
             instructions.push_back(one_operation_instruction(name, "ram", entry + 1U,
@@ -443,7 +452,7 @@ TEST(GlobalDfgBoundaryIntegration, OutParameterWritesRespectKnownAndUnknownAlias
         instructions.push_back(call_instruction(name, call_address, setter_entry));
         instructions.push_back(one_operation_instruction(name, "ram", call_address + 1U,
             operation(PcodeOpcode::load, loaded,
-                      {storage("const", 1U), storage("const", field_p, 8U)}, memory_space("ram"))));
+                      {storage("const", 1U), storage("const", local_field, 8U)}, memory_space("ram"))));
         instructions.push_back(one_operation_instruction(name, "ram", call_address + 2U,
             operation(PcodeOpcode::int_add, arithmetic, {loaded, storage("const", 1U, 4U)})));
         instructions.push_back(one_operation_instruction(name, "ram", call_address + 3U,
@@ -451,9 +460,9 @@ TEST(GlobalDfgBoundaryIntegration, OutParameterWritesRespectKnownAndUnknownAlias
         instructions.push_back(return_instruction(name, call_address + 4U));
         return function_input(std::move(name), "ram", entry, std::move(instructions));
     };
-    const auto alias = build_caller("out_parameter_alias", alias_entry, object_p);
-    const auto disjoint = build_caller("out_parameter_disjoint", disjoint_entry, object_q);
-    const auto unknown = build_caller("out_parameter_unknown_alias", unknown_entry, std::nullopt);
+    const auto alias = build_caller("out_parameter_alias", alias_entry, object_p, field_p);
+    const auto disjoint = build_caller("out_parameter_disjoint", disjoint_entry, object_q, disjoint_local_field);
+    const auto unknown = build_caller("out_parameter_unknown_alias", unknown_entry, std::nullopt, unknown_local_field);
 
     telemetry::SpanCaptureScope spans;
     GlobalDataFlowService service;
@@ -470,10 +479,14 @@ TEST(GlobalDfgBoundaryIntegration, OutParameterWritesRespectKnownAndUnknownAlias
     ASSERT_NE(alias_call, nullptr);
     ASSERT_NE(disjoint_call, nullptr);
     ASSERT_NE(unknown_call, nullptr);
-    const GlobalDfgLocation p_contents{storage("const", field_p, 4U), true, AddressSpaceId{"ram"}};
-    const auto alias_effect = service.resolve_call_output(alias_call->id, p_contents);
-    const auto disjoint_effect = service.resolve_call_output(disjoint_call->id, p_contents);
-    const auto unknown_effect = service.resolve_call_output(unknown_call->id, p_contents);
+    const GlobalDfgLocation alias_contents{storage("const", field_p, 4U), true, AddressSpaceId{"ram"}};
+    const GlobalDfgLocation disjoint_contents{storage("const", disjoint_local_field, 4U), true,
+                                              AddressSpaceId{"ram"}};
+    const GlobalDfgLocation unknown_contents{storage("const", unknown_local_field, 4U), true,
+                                             AddressSpaceId{"ram"}};
+    const auto alias_effect = service.resolve_call_output(alias_call->id, alias_contents);
+    const auto disjoint_effect = service.resolve_call_output(disjoint_call->id, disjoint_contents);
+    const auto unknown_effect = service.resolve_call_output(unknown_call->id, unknown_contents);
     ASSERT_TRUE(alias_effect);
     ASSERT_TRUE(disjoint_effect);
     ASSERT_TRUE(unknown_effect);
@@ -496,10 +509,10 @@ TEST(GlobalDfgBoundaryIntegration, OutParameterWritesRespectKnownAndUnknownAlias
     ASSERT_NE(disjoint_load, (*disjoint_graph)->operations.end());
     const auto alias_after = service.resolve_value_at(
         alias.function.key, GlobalDfgProgramPoint{alias_load->id, GlobalDfgPointPosition::before,
-                                                  (*alias_graph)->graph_version}, p_contents);
+                                                  (*alias_graph)->graph_version}, alias_contents);
     const auto disjoint_after = service.resolve_value_at(
         disjoint.function.key, GlobalDfgProgramPoint{disjoint_load->id, GlobalDfgPointPosition::before,
-                                                     (*disjoint_graph)->graph_version}, p_contents);
+                                                     (*disjoint_graph)->graph_version}, disjoint_contents);
     ASSERT_TRUE(alias_after);
     ASSERT_TRUE(disjoint_after);
     EXPECT_TRUE(has_constant(*alias_after, 42U));

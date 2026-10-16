@@ -158,6 +158,8 @@ enum class GlobalDfgEdgeKind : std::uint8_t {
     must_alias,
     /// An external, indirect, or otherwise incomplete relation remains unresolved.
     unknown_external,
+    /// A constant-address STORE outside a matched direct call edge may supply a LOAD in another function.
+    global_memory_content,
 };
 
 /// Reports the strength of a conservative local or interprocedural input-use fact.
@@ -634,6 +636,8 @@ struct GlobalDfgSliceEdge final {
     GlobalDfgProofState certainty{GlobalDfgProofState::unknown};
     /// Exact outer-to-inner static call-site route that selected this edge; empty for a local-only dependency.
     std::vector<GlobalDfgCallSiteId> call_chain;
+    /// Exact overlapping absolute memory range for a cross-function global-memory dependency.
+    std::optional<GlobalDfgLocation> global_memory_location;
 };
 
 /// Reports graph nodes reached by a bounded global backward or forward dependency traversal.

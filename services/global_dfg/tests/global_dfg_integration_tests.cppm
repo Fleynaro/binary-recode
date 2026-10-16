@@ -436,6 +436,250 @@ TEST(GlobalDfgLowPcodeReports, OverlappingSubregisterWritesThroughLoopJoins) {
          "The report applies two explicit preserve-unwritten-bits rules and keeps their alternatives on the join PHI; no other register mapping is inferred."});
 }
 
+/// Verifies that a global LOAD fans in from two unrelated function-local STOREs through conservative byte-overlap edges.
+/// The fixture includes a disjoint global as a negative control; May certainty and the unknown-order frontier prevent
+/// the graph from claiming which writer executed last.
+TEST(GlobalDfgLowPcodeReports, GlobalVariableReadConnectsToWritersAcrossFunctions) {
+    constexpr std::uint64_t global_address = 0x600000U;
+    constexpr std::uint64_t unrelated_address = 0x600040U;
+    constexpr std::uint64_t reader_entry = 0x18000U;
+    constexpr std::uint64_t writer_a_entry = 0x18100U;
+    constexpr std::uint64_t writer_b_entry = 0x18200U;
+    constexpr std::uint64_t unrelated_writer_entry = 0x18300U;
+    constexpr std::uint64_t unreachable_writer_entry = 0x18400U;
+    const auto global_address_value = storage("const", global_address, 8U);
+
+    LowPcodeFixture reader_fixture{"global_reader", reader_entry};
+    const auto loaded_global = storage("unique", reader_entry + 0x20U, 8U);
+    reader_fixture.emit(operation(PcodeOpcode::load, loaded_global,
+                                  {storage("const", 1U), global_address_value}, memory_space("ram")));
+    reader_fixture.emit(operation(PcodeOpcode::copy, storage("register", 0U, 8U), {loaded_global}));
+    reader_fixture.return_from_function();
+    const auto reader_input = reader_fixture.finish();
+
+    /// Builds one fixed-address STORE fixture while preserving equal operation shapes across writer widths.
+    /// @param name Function identity used by its graph and report.
+    /// @param entry Entry address used to produce deterministic Low P-code locations.
+    /// @param address Absolute RAM address written by this function.
+    /// @param value Constant content copied into the STORE source.
+    /// @param width Byte width of the source value and memory write.
+    /// @return Portable Low P-code function input with one constant STORE and a normal return.
+    const auto make_writer = [](std::string name, std::uint64_t entry, std::uint64_t address,
+                                std::uint64_t value, std::uint32_t width) {
+        LowPcodeFixture fixture{std::move(name), entry};
+        const auto source = storage("unique", entry + 0x20U, width);
+        fixture.emit(operation(PcodeOpcode::copy, source, {storage("const", value, width)}));
+        fixture.emit(operation(PcodeOpcode::store, std::nullopt,
+                               {storage("const", 1U), storage("const", address, 8U), source},
+                               memory_space("ram")));
+        fixture.return_from_function();
+        return fixture.finish();
+    };
+    const auto writer_a_input = make_writer("global_writer_A", writer_a_entry, global_address,
+                                            0x1122334455667788U, 8U);
+    const auto writer_b_input = make_writer("global_writer_B", writer_b_entry, global_address + 4U,
+                                            0xaabbccddU, 4U);
+    const auto unrelated_writer_input = make_writer("unrelated_global_writer", unrelated_writer_entry,
+                                                     unrelated_address, 0x8877665544332211U, 8U);
+    LowPcodeFixture unreachable_writer_fixture{"unreachable_global_writer", unreachable_writer_entry};
+    unreachable_writer_fixture.branch("live");
+    unreachable_writer_fixture.label("dead");
+    unreachable_writer_fixture.emit(operation(
+        PcodeOpcode::store, std::nullopt,
+        {storage("const", 1U), storage("const", global_address, 8U), storage("const", 0xdeadU, 8U)},
+        memory_space("ram")));
+    unreachable_writer_fixture.return_from_function();
+    unreachable_writer_fixture.label("live");
+    unreachable_writer_fixture.return_from_function();
+    const auto unreachable_writer_input = unreachable_writer_fixture.finish();
+
+    GlobalDataFlowService service;
+    const auto reader_graph = service.build_function(reader_input);
+    ASSERT_TRUE(reader_graph);
+    const auto writer_a_graph = service.build_function(writer_a_input);
+    ASSERT_TRUE(writer_a_graph);
+    const auto writer_b_graph = service.build_function(writer_b_input);
+    ASSERT_TRUE(writer_b_graph);
+    const auto unrelated_writer_graph = service.build_function(unrelated_writer_input);
+    ASSERT_TRUE(unrelated_writer_graph);
+    const auto unreachable_writer_graph = service.build_function(unreachable_writer_input);
+    ASSERT_TRUE(unreachable_writer_graph);
+
+    const auto reader_load = std::ranges::find_if((*reader_graph)->operations, [](const auto& candidate) {
+        return candidate.low_pcode.opcode == PcodeOpcode::load && candidate.memory_access.has_value();
+    });
+    ASSERT_NE(reader_load, (*reader_graph)->operations.end());
+    const auto reader_access = std::ranges::find_if((*reader_graph)->memory_accesses, [&](const auto& candidate) {
+        return candidate.operation == reader_load->id && !candidate.is_write;
+    });
+    ASSERT_NE(reader_access, (*reader_graph)->memory_accesses.end());
+    ASSERT_TRUE(reader_access->content_value);
+    EXPECT_EQ(reader_access->normalized_base,
+              std::optional<StorageLocation>{storage("const", global_address)});
+    EXPECT_EQ(reader_access->normalized_offset, 0);
+    EXPECT_EQ(reader_access->size_bytes, 8U);
+    ASSERT_TRUE(reader_access->memory_space);
+    EXPECT_EQ(reader_access->memory_space->name(), "ram");
+
+    const auto writer_a_access = std::ranges::find_if((*writer_a_graph)->memory_accesses,
+                                                       [](const auto& candidate) { return candidate.is_write; });
+    const auto writer_b_access = std::ranges::find_if((*writer_b_graph)->memory_accesses,
+                                                       [](const auto& candidate) { return candidate.is_write; });
+    const auto unrelated_access = std::ranges::find_if((*unrelated_writer_graph)->memory_accesses,
+                                                         [](const auto& candidate) { return candidate.is_write; });
+    ASSERT_NE(writer_a_access, (*writer_a_graph)->memory_accesses.end());
+    ASSERT_NE(writer_b_access, (*writer_b_graph)->memory_accesses.end());
+    ASSERT_NE(unrelated_access, (*unrelated_writer_graph)->memory_accesses.end());
+    ASSERT_TRUE(writer_a_access->content_value);
+    ASSERT_TRUE(writer_b_access->content_value);
+
+    telemetry::SpanCaptureScope spans;
+    const GlobalDfgSliceOrigin reader_origin{reader_input.function.key, *reader_access->content_value, false,
+                                             (*reader_graph)->graph_version};
+    const auto backward = service.backward_slice(reader_origin);
+    ASSERT_TRUE(backward.incomplete);
+    EXPECT_EQ(backward.incomplete_reason, "global_memory_order_unknown");
+    const auto global_edges = std::ranges::count(backward.edges, GlobalDfgEdgeKind::global_memory_content,
+                                                 &GlobalDfgSliceEdge::kind);
+    EXPECT_EQ(global_edges, 2U);
+    const GlobalDfgNodeRef reader_load_ref{reader_input.function.key, (*reader_graph)->graph_version,
+                                           reader_load->id, true};
+    const auto writer_a_ref = GlobalDfgNodeRef{writer_a_input.function.key, (*writer_a_graph)->graph_version,
+                                               writer_a_access->operation, true};
+    const auto writer_b_ref = GlobalDfgNodeRef{writer_b_input.function.key, (*writer_b_graph)->graph_version,
+                                               writer_b_access->operation, true};
+    const auto writer_a_edge = std::ranges::find_if(backward.edges, [&](const auto& edge) {
+        return edge.kind == GlobalDfgEdgeKind::global_memory_content && edge.dependency == writer_a_ref &&
+               edge.dependent == reader_load_ref;
+    });
+    const auto writer_b_edge = std::ranges::find_if(backward.edges, [&](const auto& edge) {
+        return edge.kind == GlobalDfgEdgeKind::global_memory_content && edge.dependency == writer_b_ref &&
+               edge.dependent == reader_load_ref;
+    });
+    ASSERT_NE(writer_a_edge, backward.edges.end());
+    ASSERT_NE(writer_b_edge, backward.edges.end());
+    EXPECT_EQ(writer_a_edge->certainty, GlobalDfgProofState::may);
+    EXPECT_EQ(writer_b_edge->certainty, GlobalDfgProofState::may);
+    ASSERT_TRUE(writer_a_edge->global_memory_location);
+    EXPECT_EQ(writer_a_edge->global_memory_location->storage,
+              (StorageLocation{"const", global_address, 8U}));
+    ASSERT_TRUE(writer_b_edge->global_memory_location);
+    EXPECT_EQ(writer_b_edge->global_memory_location->storage,
+              (StorageLocation{"const", global_address + 4U, 4U}));
+    EXPECT_FALSE(std::ranges::any_of(backward.nodes, [&](const auto& node) {
+        return node.function == unrelated_writer_input.function.key;
+    })) << "A disjoint absolute address must not become a false global-memory source.";
+    EXPECT_FALSE(std::ranges::any_of(backward.nodes, [&](const auto& node) {
+        return node.function == unreachable_writer_input.function.key;
+    })) << "A disconnected STORE must not become a global-memory source just because its address overlaps.";
+    EXPECT_EQ(std::ranges::count_if(backward.alternatives, [&](const auto& alternative) {
+                  return std::ranges::find(alternative.provenance, writer_a_ref) != alternative.provenance.end() ||
+                         std::ranges::find(alternative.provenance, writer_b_ref) != alternative.provenance.end();
+              }),
+              2U) << "Both may-reaching writes must retain their writer provenance as separate alternatives.";
+
+    const auto writer_a_forward = service.forward_slice(GlobalDfgSliceOrigin{
+        writer_a_input.function.key, *writer_a_access->content_value, false, (*writer_a_graph)->graph_version});
+    const auto writer_b_forward = service.forward_slice(GlobalDfgSliceOrigin{
+        writer_b_input.function.key, *writer_b_access->content_value, false, (*writer_b_graph)->graph_version});
+    for (const auto* forward : {&writer_a_forward, &writer_b_forward}) {
+        EXPECT_TRUE(std::ranges::any_of(forward->edges, [&](const auto& edge) {
+            return edge.kind == GlobalDfgEdgeKind::global_memory_content &&
+                   edge.dependent == reader_load_ref;
+        }));
+        EXPECT_TRUE(forward->incomplete);
+        EXPECT_EQ(forward->incomplete_reason, "global_memory_order_unknown");
+    }
+
+    const auto encoded_snapshot = service.save_portable_snapshot();
+    ASSERT_TRUE(encoded_snapshot);
+    GlobalDataFlowService restored_service;
+    ASSERT_TRUE(restored_service.load_portable_snapshot(*encoded_snapshot));
+    const auto restored_reader_graph = restored_service.get_local_graph(reader_input.function.key);
+    ASSERT_TRUE(restored_reader_graph);
+    const auto restored_reader_access = std::ranges::find_if(
+        (*restored_reader_graph)->memory_accesses, [](const auto& candidate) { return !candidate.is_write; });
+    ASSERT_NE(restored_reader_access, (*restored_reader_graph)->memory_accesses.end());
+    ASSERT_TRUE(restored_reader_access->content_value);
+    const auto restored_backward = restored_service.backward_slice(GlobalDfgSliceOrigin{
+        reader_input.function.key, *restored_reader_access->content_value, false,
+        (*restored_reader_graph)->graph_version});
+    EXPECT_EQ(std::ranges::count(restored_backward.edges, GlobalDfgEdgeKind::global_memory_content,
+                                 &GlobalDfgSliceEdge::kind),
+              2U) << "Snapshot reload must rebuild the cross-function interval index before queries resume.";
+
+    /// Checks the bounded edge-count attribute emitted by a slice that discovered global memory routes.
+    /// @param span Completed telemetry record being inspected.
+    /// @param minimum Smallest accepted number of cross-function global-memory edges.
+    /// @return True when the span carries an integer count at least as large as minimum.
+    const auto has_global_edge_span = [](const telemetry::CapturedSpanRecord& span, std::int64_t minimum) {
+        const auto attribute = std::ranges::find(span.attributes, "recode.global_dfg.global_memory_edge_count",
+                                                 &telemetry::Field::key);
+        return attribute != span.attributes.end() && std::holds_alternative<std::int64_t>(attribute->value) &&
+               std::get<std::int64_t>(attribute->value) >= minimum;
+    };
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [&](const auto& span) {
+        return span.name == "global_dfg.query.backward_slice" && has_global_edge_span(span, 2);
+    }));
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [&](const auto& span) {
+        return span.name == "global_dfg.query.forward_slice" && has_global_edge_span(span, 1);
+    }));
+
+    const std::vector<GlobalDfgSliceOrigin> traversal_origins{
+        reader_origin,
+        GlobalDfgSliceOrigin{writer_a_input.function.key, *writer_a_access->content_value, false,
+                             (*writer_a_graph)->graph_version},
+        GlobalDfgSliceOrigin{writer_b_input.function.key, *writer_b_access->content_value, false,
+                             (*writer_b_graph)->graph_version}};
+    report::verify_function_report(
+        service, "GlobalMemoryVariableFlowsAcrossFunctions",
+        "One function reads the eight-byte global at ram:0x600000. Two unrelated functions write overlapping ranges: "
+        "writer A covers all eight bytes and writer B covers the upper four. A fourth function writes a disjoint "
+        "global as a negative control, and an unreachable writer contains a dead STORE at the matching address. "
+        "The cross-function routes are May edges because function execution order is not modeled.",
+        {{reader_input, *reader_graph, {{"register:0x0:8", "RAX"}},
+          R"c(extern uint64_t shared_state;
+
+uint64_t global_reader(void) {
+    return shared_state;
+})c"},
+         {writer_a_input, *writer_a_graph, {},
+          R"c(extern uint64_t shared_state;
+
+void global_writer_A(void) {
+    shared_state = UINT64_C(0x1122334455667788);
+})c"},
+         {writer_b_input, *writer_b_graph, {},
+          R"c(extern uint64_t shared_state;
+
+void global_writer_B(void) {
+    ((uint32_t *)&shared_state)[1] = UINT32_C(0xaabbccdd);
+})c"},
+         {unrelated_writer_input, *unrelated_writer_graph, {},
+          R"c(extern uint64_t unrelated_state;
+
+void unrelated_global_writer(void) {
+    unrelated_state = UINT64_C(0x8877665544332211);
+})c"},
+         {unreachable_writer_input, *unreachable_writer_graph, {},
+          R"c(extern uint64_t shared_state;
+
+void unreachable_global_writer(void) {
+    goto live;
+dead:
+    shared_state = UINT64_C(0xdead);
+live:
+    return;
+})c"}},
+        {"Backward traversal from global_reader's LOAD reaches both writer STORE operations through May edges.",
+         "Global writer A overlaps the full eight-byte read; global writer B overlaps only bytes [4,8).",
+         "A disjoint constant-address STORE does not enter the reader's global-memory slice.",
+         "A disconnected STORE remains visible in its local graph but does not enter the global-memory slice.",
+         "Forward traversal from either writer's stored value reaches the global reader LOAD.",
+         "Each cross-function edge carries the exact shared address range and reports global_memory_order_unknown."},
+        false, {}, {}, traversal_origins);
+}
+
 /// Verifies that a transit-only register remains implicit in the middle function and resolves across A -> B -> C.
 /// The report renders all three immutable local graphs separately and records the backward provenance query.
 TEST(GlobalDfgLowPcodeReports, TransitRegisterAcrossThreeFunctions) {
