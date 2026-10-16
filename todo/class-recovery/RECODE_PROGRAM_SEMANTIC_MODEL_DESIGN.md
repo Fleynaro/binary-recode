@@ -1,0 +1,1310 @@
+# Program Semantic Model over Global DFG
+
+**Status:** implementation plan; no production implementation is included in this change.
+
+**Owning service:** services/class-recovery.
+
+**Design date:** 2026-10-16 UTC.
+
+**Primary input:** a coherent Global DFG program view, including its machine-data capabilities.
+
+**Primary result:** an immutable, compact Program Semantic Model with query indexes.
+
+**Required corpus:** [the supplied stress-fixture specification](RECODE_CLASS_RECOVERY_STRESS_FIXTURE_PLAN.md).
+
+**Navigation:** [repository gaps](#2-current-repository-foundation-and-concrete-gaps) ·
+[result model](#4-result-model-and-client-view) ·
+[discovery](#6-automatic-starting-points-and-complete-coverage) ·
+[contexts](#7-context-guards-and-temporal-state) ·
+[memory and packed fields](#8-addresses-memory-arrays-and-packed-fields) ·
+[type inference](#9-type-solving-nested-layouts-and-class-family-projection) ·
+[virtual calls](#10-virtual-dispatch-and-the-evolving-call-graph) ·
+[fixed point](#11-rule-execution-fixed-points-and-recursion) ·
+[compact storage](#14-compact-storage-and-200000-function-scale) ·
+[mandatory tests](#17-mandatory-attachment-coverage-matrix) ·
+[delivery gates](#20-implementation-milestones-and-acceptance-gates).
+
+## 1. Objective and principal decisions
+
+Build a reusable semantic analysis layer for the binary-lifting pipeline. It must discover values and objects from machine use, connect related occurrences across isolated function DFGs, retain contextual alternatives, recover supported scalar/pointer/layout information, and propagate explicitly assigned semantic tags. Class recovery is one projection of this layer.
+
+Use **Program Semantic Model**, abbreviated **PSM**, for the result. Its persisted lookup structures are the **semantic index**. This distinguishes the analysis result from a single map or a physically merged DFG.
+
+The service must support arbitrary input programs by producing justified information and explicit uncertainty. Perfect recovery of every erased source declaration from every binary is not an achievable correctness contract. Success means preserving the supported observations, proving only justified relations, explaining unresolved parts, and recovering the full observable layouts in the required fixtures.
+
+### 1.1 Decisions
+
+1. Keep Global DFG authoritative for machine operations, SSA/CFG, bit transformations, and matched call/return movement. PSM stores relations and references, not another full machine graph.
+2. Discover starting points automatically from a complete paged program inventory. Use deterministic promising seeds, then cover the remaining values. Production analysis must not depend on random selection or caller-provided object candidates.
+3. Separate exact value-bit identity, runtime-object relationships, type constraints, and semantic-tag propagation. A single union-find over all connected values would be unsound.
+4. Represent context as interned typed predicates, call bindings, object state, and memory/lifetime versions. One static node can have several contextual interpretations.
+5. Use a finite worklist of facts and rule dependencies. New types, field slots, points-to facts, and call targets wake affected rules until a fixed point or an explicit budget frontier.
+6. Resolve indirect calls inside an **analysis-owned Global DFG query session**. Automatically discovered targets become visible to the authoritative resolver without mutating the shared default target registry.
+7. Distinguish may facts from must guarantees. An open target/alias set cannot justify a universal preservation or type claim.
+8. Treat field layout as observations and candidate interpretations with byte/bit spans. Preserve overlap, computed support, alternative owners, and source-language ambiguity.
+9. Use immutable build generations. Rebuild PSM from scratch after changed inputs; live deletion/retraction machinery is not required for the first implementation.
+10. Store dense handles, shared dictionaries, sorted postings, and interned proof structures. Graphs can be leased and evicted independently of the semantic result.
+
+### 1.2 Request-to-design map
+
+| Requirement | Planned mechanism |
+|---|---|
+| Group related nodes across functions | Contextual value groups, polymorphic boundary bindings, type-relation graph |
+| Start from Global DFG alone | Automatic inventory scan and dependency-driven discovery; no family ID or object-root input |
+| COPY values | Exact range equivalence plus compatible interpretation constraints |
+| Globals assigned from several places | Memory slots, versions, and may transfer relations; no timeless equality of all writers |
+| Caller type=1/type=2 joins | Disjunction of subject-bound contexts with separate invocation bindings |
+| Constructor discriminator/vptr writes | State transfer through versioned memory and call effects |
+| Scalar predicates | Typed bit-vector/float predicates on the same value or object field |
+| Nested pointer types | Field-slot type variables and separate dereference paths |
+| Base and derived boundaries | Contextual shared views, subobject transforms, and evidence-qualified hierarchy candidates |
+| Arrays | Canonical affine address expressions with independent index terms |
+| Packed/SIMD fields | Transparent bit-range mappings and logical-use observations |
+| Virtual calls that reveal more flow | Session target overlay and repeated dependency solving |
+| Semantic tag Ammo | Tag assignment to semantic subjects and policy-defined propagation relations |
+| Stable node-to-result lookup | Durable source anchors plus generation-qualified dense lookup tables |
+| About 200,000 functions | Paged source manifests, bounded graph leases, spillable fact tables and parametric summaries |
+| Rebuilds acceptable | Atomic whole-model rebuilds and fresh-run mutation comparisons |
+| Required stress fixture | Complete S1/S2/S3 and M0-M21 traceability in section 17 |
+
+### 1.3 Explicit scope for the first production service
+
+- Standalone C++23 service, Core contracts, deterministic snapshot codec, focused tests, reports, and telemetry.
+- No dependence on services/decompiler or the test-only simple_class_recovery analyzer.
+- No automatic runtime registration, RPC endpoint, project mutation, or persisted user-event writes in this implementation sequence. Those can consume the completed contracts later.
+- Machine profiles, decoded memory image/relocations, and optional explicit external effect contracts are legitimate inputs. Source class names, PDB/DWARF types, source prototypes, fixture labels, and expected owner groups are not analysis inputs.
+- A missing machine capability produces Unknown; it is not replaced by a guessed ABI, memory image, constructor, or call edge.
+
+## 2. Current repository foundation and concrete gaps
+
+### 2.1 Inspected foundation
+
+| Area | Current source | Implication |
+|---|---|---|
+| Graph/query contracts | [core/contracts/global_dfg.cppm](../../core/contracts/global_dfg.cppm) | Local SSA/CFG, memory facts, call boundaries, typed bit-range semantics already exist |
+| Query implementation | [global_dfg_service.cppm](../../services/global_dfg/src/global_dfg_service.cppm) | Reuse resolver logic and indexes; avoid an independent boundary engine |
+| Canonical graph construction | [global_dfg_builder.cppm](../../services/global_dfg/src/global_dfg_builder.cppm) | Original instruction address and P-code ordinal are available as anchors |
+| Portable source snapshot | [global_dfg_snapshot_codec.cppm](../../services/global_dfg/src/global_dfg_snapshot_codec.cppm) | Rebuild input exists; local graph revisions remain process allocated |
+| Transparent value flow | [Global DFG README](../../services/global_dfg/README.md) and [bit-range tests](../../services/global_dfg/tests/global_dfg_bit_range_integration_tests.cppm) | Reuse extraction, composition, arithmetic influence, memory fragments, call paths and uncertainty |
+| Existing example | [simple_class_recovery](../../services/global_dfg/tests/simple_class_recovery/README.md) | Reuse independent oracles/report scenarios; do not inherit nominated family/root requirements |
+| Condition vocabulary | [condition_expression.cppm](../../core/domain/condition_expression.cppm) | Typed comparisons, Boolean DAGs, width and memory observations exist, but current anchoring/imports involve the older high-P-code/hypothesis model |
+| Type relations | [type_relations.cppm](../../core/domain/type_relations.cppm) | Existing distinction between value/pointer/pointee interpretation and scoped SameType is valuable |
+| Field/aggregate proposals | [struct_field.cppm](../../core/domain/struct_field.cppm), [type_aggregate.cppm](../../core/domain/type_aggregate.cppm) | Preserve observation versus declaration, conditional support and explicit union interpretation |
+| Selected type descriptors | [data_type.cppm](../../core/domain/data_type.cppm) | Final descriptors already have bit offsets/sizes; do not use selected descriptors as the inference lattice |
+| Machine memory access | [memory_provider.cppm](../../core/contracts/memory_provider.cppm) | Reuse checked byte reads, adding snapshot/region/relocation metadata at the program-view boundary |
+| Golden reports | [report_snapshots.cppm](../../tests/report_snapshots.cppm), [Global DFG renderer](../../services/global_dfg/tests/global_dfg_report_generator.cppm) | Reuse VERIFY/REWRITE and canonical graph visualization |
+
+### 2.2 Required Global DFG changes
+
+These are requirements for the implementation, not descriptions of existing APIs.
+
+| ID | Gap observed in current source | Required extension and gate |
+|---|---|---|
+| G01 | GlobalDfgNodeRef includes process-local graph_version and local IDs; revisions come from an atomic counter | Durable anchor catalog, node-kind-safe reference resolution, content/schema fingerprints; cross-process rebuild tests |
+| G02 | Inventory returns a vector of shared_ptr graph handles and the service retains all graphs and source inputs | Paged metadata inventory and bounded graph repository leases; retain compact cross-function directories without pinning bodies |
+| G03 | Target updates modify service-wide target sets; snapshots contain no object-conditioned target alternatives | Analysis-owned query session with context-qualified overlay, target provenance and independent epoch |
+| G04 | Guards and transition guards are strings; discriminator matcher recognizes a limited rendered equality/inequality subset | Structured guard references with typed comparisons and stable subjects; strings become presentation only |
+| G05 | Whole slices return vectors; repeated client traversal can revisit the same dependency cones | Bounded adjacency/transition cursor and batch roots; reusable continuation/context state; keep existing materialized APIs |
+| G06 | Value-specific recursive call/effect queries are bounded; no shared recursive value/memory summary lattice | Iterative boundary solving with matched callsite summaries; raw mode remains available as differential reference |
+| G07 | Memory fragments are strongest for exact constant-address cases; no general symbolic points-to analysis | Versioned symbolic memory hooks using PSM abstract addresses/alias results; explicit may clobbers and byte/bit fragment mapping |
+| G08 | Static image bytes, section permissions, relocations, TLS and image revision are not in the Global DFG program view | Read-only program-data capability, backed by existing memory provider; absent data stays unknown |
+| G09 | Results generally expose a first incomplete_reason | Structured frontier records by node/context/range, with stable reasons and bounded paging; retain first-reason compatibility |
+| G10 | Existing control/ABI model cannot prove every exceptional transfer or machine alias rule | Explicit exceptional/noreturn continuation and profile capabilities; unsupported paths remain incomplete |
+
+G01-G05 and G08 are architectural prerequisites for a durable whole-program model. G06/G07/G10 must land before the associated advanced fixture gates are declared complete. An initial useful model may precede them but must expose the exact missing capability.
+
+G05 must return contextual flow endpoints, not only bare node IDs: source node/range plus call binding, predicate and memory-state handles. A transition also identifies its destination context and boundary substitution. Otherwise two invocations of one static callee can collide when a client reconstructs paths from the returned node list. Existing materialized results remain available for compatibility.
+
+### 2.3 Baseline bookkeeping
+
+The attachment records an older example baseline of 28 functions, 11 layouts, 47 accesses, 20/20 matched fields, and 82 visited states. The current checked-in [class report](../../services/global_dfg/tests/simple_class_recovery/reports/class_recovery/InterproceduralClassRecovery.md) still reports 11 layouts, 47 accesses and 20/20 fields, but now records 134 visited states and 26 transparent-flow queries. Preserve the current source fixture and full goldens; investigate/report this metric drift during baseline capture rather than silently asserting the old work counter.
+
+The existing [packed example](../../services/global_dfg/tests/simple_class_recovery/reports/class_recovery/PackedStructBitFieldClassRecovery.md) is another regression input. Its source oracle and successful observable ranges must survive, while production discovery must work without its nominated root/family.
+
+Legacy V0 supplies family candidates and uses constructor-like helper relations. Preserve that legacy test unchanged, but do not force the automatic service to prove the same nominal grouping/count from less information. An identity-returning function with no other evidence can also be a generic identity helper. If a shared nested source type is not identifiable from V0 machine evidence, retain its compatible/shared-layout hypothesis and all field observations; author a separate extension with real connecting evidence for a MUST type-equality expectation. Do not leak the old family IDs into the new engine.
+
+## 3. Four relations that must remain distinct
+
+### 3.1 Machine value identity
+
+ExactBits connects equal selected bits under a recorded context. Whole-value group compression requires full-width identity, compatible representation, and the same applicability context. COPY and equal-width transparent identity commonly produce it.
+
+Extraction, composition, sign replication, inversion and literal fill retain explicit mappings. A source slice and its shifted destination are not a whole-value equality class. ComputedDependency records influence only.
+
+The precision enum alone is insufficient to create ExactBits: an exactly modeled inversion or sign replication is still a different transformation. Check semantics, selected ranges, context and representation together. Test these combinations explicitly against the current Global DFG contract.
+
+Equal pointer bits can establish the same addressed location at the same lifetime and subobject origin when both interpretations are proven valid data pointers. This does not equate the pointer representation with the loaded pointee.
+
+### 3.2 Runtime object and address relationships
+
+Track SameObject, MayAlias, Disjoint, SubobjectAt, PointsTo, Contains and lifetime/epoch relations separately. A linked list contains many runtime instances of one possible recursive type. A secondary-base pointer and a complete-object pointer may share an allocation but differ in bits and field-relative origin.
+
+### 3.3 Type constraints
+
+Types belong to **interpretation occurrences**, not directly to unqualified bit-equivalence components. A copied address can be viewed as integer bits, opaque pointer and structured pointer in different uses.
+
+Use a constraint graph with equality only when justified, assignability/subtyping views where justified, unions of alternatives, recursive type variables, pointer targets and field slots. Same layout is similarity evidence. A shared helper creates a common use requirement, not unconditional equality of its callers' concrete types.
+
+### 3.4 Semantic tag relations
+
+Tags identify domain meaning such as Ammo or Distance. They may cross an approved computed operation without claiming equal bits or equal objects. Propagation policy depends on operand role and inferred type interpretation.
+
+| Transfer | ExactBits | Type handling | Tag handling |
+|---|---|---|---|
+| a = COPY b | Full/slice equality when modeled | Propagate compatible constraints; preserve casts/alternative interpretations | Same semantic subject when valid under context |
+| a = integer_add b, 1 | No | Numeric result constraint and arithmetic relation | Ammo may propagate to a; literal 1 is not automatically Ammo |
+| a = pointer_add b, 0x10 | No | Subobject/address transform | Owner tag can remain a path annotation; destination is not the same semantic field |
+| x = LOAD p | No equality of p and x | p is address use; x is contents with independent type variable | Tags move via the addressed field slot, not through address-role edges |
+| PHI(a,b) | Alternative-specific relation | Union/use compatibility; preserve edge occurrence | Conditional alternatives; no unconditional tag leakage |
+| global = a; global = b | Store transfers at their epochs | Slot type constraints can accumulate alternatives | Contextual slot tags; no equality between a and b |
+| CALL/RETURN | Under exact binding/return evidence | Instantiate function type variables for this invocation | Preserve matched context and operand roles |
+| Same shape at two roots | No | Optional shape similarity hypothesis | No automatic tag union |
+
+**Compression rule:** union-find is an internal optimization for proven unconditional ExactBits classes within a compatible context partition. It is never the complete semantic model and never the only representation of provisional SameType.
+
+## 4. Result model and client view
+
+### 4.1 Conceptual architecture
+
+```mermaid
+flowchart TD
+    A["Paged Global DFG program snapshot"]
+    B["Automatic observation extraction"]
+    C["Interned facts and proof references"]
+    D["Context and memory state"]
+    E["Type and object constraints"]
+    F["Session call target evidence"]
+    G["Worklist and recursive boundary solver"]
+    H["Immutable Program Semantic Model"]
+    I["Node lookup and contextual group views"]
+    J["Type and class layout projection"]
+    K["Semantic tag projection"]
+    A --> B --> C
+    C --> D --> G
+    C --> E --> G
+    G --> F
+    F --> A
+    G --> H
+    H --> I
+    H --> J
+    H --> K
+```
+
+The A/F feedback edge changes the session's virtual call relations, not the canonical local graphs. Each outer round pins an overlay epoch.
+
+### 4.2 Core records
+
+| Record | Contents and responsibility |
+|---|---|
+| ProgramManifest | Program identity, target facts, function/data manifests, schemas, solver/rule versions, policy |
+| StableNodeRef | Durable local/global identity; see section 5 |
+| Occurrence | Node/range/interpretation binding, or a synthetic semantic subject with machine provenance |
+| ValueGroup | Exact compatible value-bit component; member postings and relational links |
+| SemanticDomain | Policy-qualified meaning projection over related occurrences, including approved computed quantity updates; it does not assert equal bits |
+| ContextView | Context-qualified binding of an occurrence/group to abstract objects, type variables and facts |
+| TypeVariable | Constraint subject with scalar/pointer/function/aggregate alternatives and explanations |
+| AbstractObject | Allocation/entry/global/TLS/stack/subobject origin and lifetime abstraction, without claiming one concrete runtime instance |
+| ObjectPath | Interned sequence of address displacement, array selection, subobject rebase and dereference steps |
+| FieldSlot | Owner type view, relative address expression, byte span, optional logical bit span and contextual applicability |
+| Observation | Immutable reference to an actual access/use/branch/store/call, with width, role and machine guard |
+| Relation | ExactBits, type compatibility/equality, points-to, subobject, assignment, computed influence, or conditional alternative |
+| StateFact | Known/ranged/tag/vptr value at a memory epoch and program point, separate from historical observations |
+| TargetEvidence | Callsite, target address, receiver/table/slot context, exhaustiveness proof and support references |
+| Derivation | Rule version, conclusion, canonical AND premises; independent derivations are OR supports |
+| Frontier | Unresolved dependency, affected range/context, reason and responsible source refs |
+| TagAssignment | Tag, semantic subject, scope/context, authority and propagation policy |
+
+All public persistent records use stable identities or generation-qualified numeric handles, never raw graph pointers. One static Observation is stored once; many contexts reference it through compact binding rows.
+
+### 4.3 What a group query returns
+
+An arbitrary machine node does not always have one unconditional group/type. Provide:
+
+- lookup_node: resolve a durable node to its occurrence handles or return a stale/missing diagnostic.
+- get_node_views: paged context/range/interpretation bindings for that node.
+- get_group: exact members, relation adjacency, type candidates, contextual fields, tags, frontiers and proof references.
+- query_fields/query_layouts: contextual layout candidates with access spans and selected scalar/pointee constraints.
+- query_relations/explain: positive support, conflicts, ambiguity and unresolved dependencies.
+
+A convenience get_node_view may return a combined display view, but it must preserve alternatives and say whether a context filter was supplied. Never select an arbitrary caller's group as the callee entry's global meaning.
+
+For the user's a=b+1 quantity example, a and b can participate in one SemanticDomain while remaining different ValueGroups. Node lookup exposes both handles, so an Ammo assignment is shared through the semantic domain without pretending the values or pointers are identical.
+
+“Self-contained group” means its semantic content is queryable from PSM without loading original DFG bodies. Field details, normalized addresses, contexts, candidate types, tags and proof summaries are included. Detailed original operations can be loaded through stable provenance references when needed.
+
+### 4.4 Type-expression vocabulary
+
+Start with UnknownBits(width), IntegerUse(width, signed/unsigned evidence), FloatUse(format), BooleanUse, VectorView(lanes), DataPointer(address space, target), CodePointer(signature constraints), Array(element, stride, bounds evidence), Aggregate(field views), Alternative, and RecursiveRef.
+
+Track machine width independently of source type width. Signed and unsigned uses may coexist. Reinterpretation between integer and float is not numeric conversion. Avoid an unstructured “confidence percentage”; expose exact/may/hypothesis/unknown status and premise kinds.
+
+## 5. Durable identities and reproducible builds
+
+### 5.1 Identity hierarchy
+
+1. ProgramImageId: content-addressed image/module set plus target architecture identity; module-relative addresses survive ASLR.
+2. FunctionAnchor: image/module + address space + entry RVA + body ownership discriminator when overlapping entries exist. Names and EntityId strings are not the only identity.
+3. FunctionContentId: canonical Low P-code body, decoded control successor occurrences, byte order, ABI/effect profile, architecture/lifter/schema versions.
+4. OperationAnchor: function anchor/content + instruction-relative address + original P-code ordinal + original/synthetic kind + canonical operation fingerprint.
+5. ValueAnchor: definition operation + output port/slice; entry value = function/storage slice; constant occurrence = use/operand role plus exact bits; PHI = stable block/storage join anchor; call effect = call anchor/location/effect role.
+6. EdgeAnchor: source/target anchors plus exact outgoing and incoming occurrence ordinals. Parallel CFG edges remain distinct.
+7. GlobalStorageAnchor: module/space/relative interval, or TLS/frame/lifetime-qualified storage identity.
+
+Function content includes target-independent local body facts; inferred target overlay content belongs to the session manifest. Changing only targets must not require a new local DFG.
+
+### 5.2 Hashes and synthetic nodes
+
+- Use a versioned canonical binary encoding with length framing, deterministic operand order and explicit widths/spaces.
+- Use a reviewed stable digest implementation already available through project dependencies. Never std::hash or pointer addresses.
+- Persist enough canonical identity data to detect/reject a digest collision.
+- Do not recursively hash PHI input values into themselves. Use nonrecursive join anchors and keep their incoming-edge manifest as independently validated content.
+- Never confuse value ID 18 with operation ID 18. Node kind is mandatory in every key and comparison.
+- An ID is stable for the same semantic input generation. It need not survive a body or ABI change; changed inputs must not silently bind old provenance.
+- Relocated binaries are compared by a remapping/isomorphism test. Different image content IDs are not required to have identical hashes.
+
+### 5.3 Dense lookup
+
+The persisted per-function identity directory maps local ordinal/kind to stable anchors; PSM maps those ordinals to occurrence/group bindings. Intern function/program digests once. Do not repeat 256-bit hashes and FunctionKey strings in every field or support row.
+
+Generation-qualified handles prevent reuse after reload. Validate function content/schema/policy against the manifest before resolving a provenance reference. Missing bodies can still have unresolved target anchors without fabricated local values.
+
+## 6. Automatic starting points and complete coverage
+
+### 6.1 Deterministic discovery
+
+Scan function metadata and then lease bodies in stable function order. Collect:
+
+1. LOAD/STORE address and content operands, including globals, stack/TLS and wide accesses.
+2. CALLIND targets, call boundaries, demanded entry/return locations, pointer-carrying arguments and results.
+3. FLOAT operations, integer comparisons, extensions/truncations, vector/lane uses and conversions.
+4. Branch predicates and their exact controlled edges.
+5. Pointer-like constant/relative address constructions and object-producing memory reads.
+6. Remaining SSA definitions and entries to guarantee scalar/isolated-node coverage.
+
+Priority affects time to useful evidence, not final coverage. Do not discard “uninteresting” nodes permanently. A node with no useful facts still has an explicit unknown interpretation and a node lookup result.
+
+### 6.2 Backward dependencies and forward consequences
+
+For a promising use, request unresolved inputs backward. Schedule newly available definitions and then propagate consequences forward. Use a work key containing node/bit demand, interpretation role, context signature, memory state and session epoch, not just a visited node ID.
+
+Visited prevents duplicate work only for unchanged abstract state. If new support, a different context, or a larger type/points-to alternative set reaches the same node, the rule must run again on that delta.
+
+The graph is **not generally a DAG**: loop PHIs, interprocedural recursion, memory relationships and semantic recursive types introduce cycles. Some SCCs have no external root. Build/process SCCs iteratively and seed them with their local machine observations and unknown entry facts; never wait forever for a root.
+
+### 6.3 Coverage accounting
+
+The result records functions enumerated/scanned/unavailable, operations covered, occurrences mapped, frontiers, and reasons for budget skips. There are two independent scopes:
+
+- inventory coverage: all supplied machine graphs, including disconnected functions;
+- invocation reachability: which contextual paths are supported from supplied entry/address facts.
+
+Scanning a disconnected function can reveal local field-use requirements. It cannot prove that the function executes or that every caller has its locally imagined concrete type.
+
+## 7. Context, guards, and temporal state
+
+### 7.1 Context representation
+
+Intern a Boolean DAG of typed atoms. An atom references a stable value occurrence or object path plus memory epoch, exact comparison opcode/domain/width, and constant/other observation. Float predicates preserve unordered/NaN semantics; integer predicates preserve bitwidth, signedness and wraparound.
+
+A ContextView contains references to:
+
+- local path guard;
+- imported caller guard and call-binding substitution;
+- object/field subject mapping;
+- current state facts and lifetime epoch;
+- exact/widened/unknown precision;
+- residual unknown alternatives and external-entry openness.
+
+Hash-cons common formula structure. Never store one rendered guard string or a full copied call chain per node.
+
+### 7.2 Aggregation at a shared callee
+
+For Y calling X under subject.kind@e=1 and Z calling X under subject.kind@e=2:
+
+    X entry view =
+        Bind(actual_Y, formal_X, callsite_Y) under kind@e=1
+        OR Bind(actual_Z, formal_X, callsite_Z) under kind@e=2
+
+Retain both invocation bindings. A scalar summary may report kind in {1,2} only for these covered calls. An unknown third caller adds an unconstrained alternative. Do not conjoin 1 and 2 or treat the observed set as an exhaustive whole-program type universe.
+
+Local facts and imported facts are conjoined within one invocation; different invocations/PHI incoming edge occurrences are joined by alternatives. Shared static observations are referenced, not duplicated for every caller.
+
+### 7.3 Object relevance
+
+Project a predicate into an object's refined view only if its compared value maps to that object or one of its fields. A guard on q.kind does not refine p.kind without a same-object/path proof.
+
+Keep the full machine reachability guard as provenance when relevant to whether an access occurs. Unrelated predicates are not turned into discriminator facts. Scalar predicates such as x < 5 refine x's own interpretation.
+
+### 7.4 Historical versus current facts
+
+Separate branch history from current memory state:
+
+    load p.kind at epoch0; branch observed==1
+    store p.kind=2 at epoch1
+    access p.payload
+
+The access may carry history(kind@epoch0=1) and current(kind@epoch1=2). This is feasible. Unknown/may-alias writes and opaque calls invalidate must-current state for affected ranges, while historical access/assignment observations remain.
+
+Model STORE state as an explicit transfer. Strong update needs a singleton abstract location, exact covered bytes and justified execution/lifetime. Otherwise weakly update alternatives. Record partial overlap kills and known bits for bit writes.
+
+### 7.5 Bounds and approximation
+
+Use finite constant sets, intervals/congruences where sound for bit-vectors, and bounded predicate DAGs. When widening joins, replace dropped distinctions with a conservative overapproximation and a frontier reason. Never drop a path and retain an exact flag.
+
+No mandatory SMT dependency in the first implementation. Implement typed constant/equality/range/mask contradiction checks with tests; unsupported predicates remain Unknown. A later optional solver must have bounded queries and differential soundness coverage.
+
+## 8. Addresses, memory, arrays, and packed fields
+
+### 8.1 Canonical address form
+
+Represent:
+
+    base object or region
+    + signed constant displacement
+    + sum(index term * signed byte stride)
+    + optional table-derived symbolic displacement
+
+Each term retains its machine width and overflow/extension evidence. Dereference is a separate ObjectPath step, not another additive term.
+
+Normalize COPY, proven arithmetic identities and strength reductions only under their bit-vector semantics. A wrapped/truncated pointer, tagged pointer, relative pointer and compressed handle have explicit transforms. Do not silently equate them with ordinary pointer bits.
+
+### 8.2 Owner, field slot, contents and pointee
+
+For p->field_0x10->field_0x4:
+
+- parent owns the pointer slot at +0x10;
+- the LOAD produces a pointer-valued content occurrence;
+- PointsTo leads to a separate abstract object/type variable;
+- the nested owner has the +0x4 field.
+
+If another proven compatible parent view uses field_0x10->field_0x8, the nested slot type can accumulate +0x4 and +0x8. The outer +0x10 is not an inner field; do not add the offsets into a fictitious parent +0x14/+0x18 access.
+
+Parent-type equality alone does not prove every value ever stored in its pointer slot has one concrete dynamic type. A polymorphic/void*/union slot retains alternative pointee views and contextual writes.
+
+For p+0x10 without a pointer LOAD, retain SubobjectAt(+0x10), not PointsTo. Rebase callee field offsets reversibly. Embedded-by-value source nesting is a candidate unless stronger evidence distinguishes it from a flat byte region.
+
+### 8.3 Memory dependence
+
+Provide sparse versioned memory-def/use/phi links and alias-aware clobber queries. Reuse Global DFG's existing ordered memory chain and fragment mechanics; extend them through the session memory interface rather than clone every STORE-to-LOAD pair.
+
+Start with region/origin-sensitive points-to sets, field-sensitive constant/affine offsets, escape facts and demand-driven alias queries. Unknown pointer sources share a conservative external region; do not declare them disjoint by different SSA names.
+
+Seed abstract regions from explicit image/TLS/frame/lifetime facts and trusted allocation effects. Entry pointers use symbolic object parameters, not automatically distinct allocations. A pointer LOAD creates a slot-content variable; stores, matched calls/returns and image data add possible pointees. Unmodeled returns add Unknown, rather than a guessed fresh heap object.
+
+Use inclusion constraints for points-to propagation. Alias queries compare possible regions, offsets, spans and epochs: proven disjoint image intervals or exact nonoverlapping ranges can be NoAlias; shared unknown regions are MayAlias. SameType never implies SameObject or NoAlias. Do not apply source-language strict-aliasing assumptions to type-unsafe machine code.
+
+Interprocedural summaries express read/write/escape/return relations over symbolic inputs. Unknown calls retain memory havoc where they may alias. Concurrency, volatile/atomic operations and externally mutable globals require open state; read-only image initialization is not a current value proof for writable memory.
+
+### 8.4 Arrays
+
+Store one canonical field-family expression with independent indices and strides. Preserve exact accessed subspans and index predicates. Distinguish:
+
+- array of structs: element base plus field-relative offset;
+- multidimensional arrays: independent row/column terms;
+- structure of arrays: separate pointer slots and pointee arrays;
+- pool slots: region/lifetime/index objects, not one huge struct.
+
+Stride alone does not prove element size or allocation length. Guards can provide access bounds; source array declaration bounds require stronger evidence. Normalize shifted or strength-reduced index expressions only with valid arithmetic proof.
+
+### 8.5 Transparent bit-range analysis
+
+Use Global DFG forward_value_flow/backward_value_flow and session cursors. Clients consume semantic mappings/roles/precision, not a second recognizer for SUBPIECE, PIECE, masks, shifts or lane P-code.
+
+For each relevant container LOAD/STORE:
+
+1. Keep its physical byte span as an Observation.
+2. Demand ranges at meaningful scalar uses, field assignments, comparisons, pointer/call uses and observed slice boundaries; do not rely solely on terminal graph values.
+3. Compose source/destination bit maps through exact transitions, separating zero/sign fill and inversion semantics.
+4. Carry computed dependencies with conservative support; they can connect a field update to its old contents without proving bit equality.
+5. Project value bits onto memory bytes only with explicit byte order and fragment/address mapping.
+6. Retain preserved/unknown bits and physical store coverage separately from actual logical modification.
+7. Intern range maps and witness references; never allocate a full dataflow node per individual bit.
+
+Example:
+
+    LOAD16 object+0x20
+        field A: bits [0,3)
+        field B: bits [3,10), crossing a byte boundary
+        field C: bits [10,16)
+    B := (B + 1) modulo 128
+    STORE16 recomposed container
+
+PSM records one physical read/write pair, exact extraction relations, a computed B update, and full-container coverage. It must not report INT_ADD as an exact copy. Merely preserving some bits is machine transfer evidence; it does not prove a separately declared source member.
+
+Mandatory variants include LOAD128/STORE128 structure copy followed by LOAD32, XMM sublanes, scattered recomposition, big-endian mapping, unknown endianness, unaligned byte-packed members, adjacent 3/7-bit fields, cross-byte/word fields, overlapping interpretations, variable selectors, sign extension and partial architectural writes.
+
+Do not modify a fixture by adding artificial self-COPY operations or sinks solely to make a range discoverable. Pure recomposition-only segments remain recorded as range transfers/possible field interpretations, with source-member uncertainty explicit.
+
+## 9. Type solving, nested layouts, and class-family projection
+
+### 9.1 Constraint generation
+
+Use machine operation classes to add type-use constraints: floating arithmetic, integer arithmetic, compare domains, pointer addressing, data/code dereferences and call signatures. Type reconstruction legitimately interprets operation usage; transparent range traversal remains the shared source of bit movement.
+
+Use a subtype/assignability constraint representation with read/write field capabilities and polymorphic function variables. Do not encode every assignment as type equality. Recursive types are regular graphs referencing type variables, not infinitely expanded trees.
+
+Concretely, maintain a type variable's lower alternatives and upper use requirements. A constraint alpha <= beta propagates lower alternatives of alpha toward beta and upper requirements of beta toward alpha. Watchers process only newly added bounds. A conflict is retained as alternative/reinterpretation/unknown evidence; it does not erase raw machine facts.
+
+Generate structured constraints:
+
+- STORE value type <= slot contents interpretation; slot read interpretation <= requirements of its consumers.
+- Actual argument <= instantiated formal use requirement; instantiated return interpretation <= call-result use requirement.
+- Readonly pointer/read capability is covariant in its target requirement; write capability is contravariant. A mutable field with both capabilities cannot use readonly covariance as an equality proof.
+- Aggregate view constraints decompose only on justified corresponding owner slots and compatible contexts/byte spans.
+- Numeric operations constrain widths/domains and operand roles; they do not equate nominal types or attach the same semantic tag to every operand.
+- PHI alternatives form a union view with edge guards. They do not create equality constraints between the incoming values.
+
+Hash-cons type constructors and solve their recursive SCCs as regular constraint graphs. Canonicalize/factor equal structural expressions without calling them the same source class. Generalize symbolic formal variables in summaries and instantiate use constraints for each call binding; do not copy the callee's complete graph.
+
+This bounded lower/upper constraint solver is the implementation baseline. Evaluate algebraic-subtyping techniques in P5 on the specified polymorphic/read-write/recursive corpus before selecting optimizations; adopting a paper's name is not a substitute for an executable constraint specification.
+
+Scalar width/signedness, semantic tag and exact value identity remain separate dimensions. A union/bit reinterpretation can explain incompatible uses; a conflicting type interpretation does not justify deleting machine observations.
+
+### 9.2 SameType and field propagation
+
+The initial discovery creates independent origin/type variables. Evidence can relate them:
+
+- exact pointer transit preserves a compatible pointer interpretation within its invocation;
+- repeated field-slot use in one proven owner type view relates the slot's value-type variable;
+- explicit supported type equality permits transporting compatible field constraints;
+- independently known constructor/table/subobject relations contribute conditional type-family evidence;
+- array element accesses relate element type views while retaining distinct abstract instances.
+
+Do not infer equality from common offsets, a generic helper, one common virtual implementation, or an allocation address reused in another lifetime.
+
+Transported fields retain original supports and applicability. Two independent supporting accesses produce one field candidate with two supports, not two source fields.
+
+Unresolved-owner observations are retained against their symbolic address subject. A new owner/type/slot relation wakes their binding rules and aggregates the old observations under the new justified views; it does not require losing and re-extracting the original LOAD/STORE.
+
+### 9.3 Nested rule example
+
+    SameOwnerTypeView(P1, P2, context C)
+    FieldSlot(P1, +0x10, pointer value T1, C)
+    FieldSlot(P2, +0x10, pointer value T2, C)
+        => compatible slot interpretation for T1/T2
+        => combine justified pointee constraints under their alternative contexts
+        => discover more nested fields and wake dependent type rules
+
+A stronger exact pointee-type equality is a separate conclusion requiring its own premises. If P1 is Vehicle and P2 is Ped with incompatible slot semantics after the common prefix, this rule cannot fire on an unconditional combined owner view.
+
+Mutable slots impose write/read compatibility in both directions; a readonly shared view may admit covariance. Do not infer source-language pointer covariance or inheritance from a one-way read requirement alone.
+
+### 9.4 Hierarchy and boundary interpretation
+
+Build a projection with:
+
+- common observed layout requirements;
+- context-qualified variant views, using discriminator values or table identities;
+- subobject-at-offset relationships;
+- base/derived construction phase hypotheses;
+- multiple/virtual base evidence where machine data resolves it;
+- explicit alternative explanations such as tagged union, packet layout or callback table.
+
+“Observed common prefix” is an extent of justified shared accesses. It is not the exact end of a source base class. Unaccessed bytes, padding, dead fields and allocation extent remain unknown. A largest observed offset plus width is only a lower bound on required accessible extent.
+
+Do not label discriminator variants as proven C++ inheritance. Even a vptr/table shape can be implemented by C callback tables. A supported hierarchy candidate must expose the additional construction, adjustment, ABI/RTTI or behavioral evidence and its uncertainty.
+
+### 9.5 Selection versus discovery
+
+PSM retains candidates and constraints. A materializer may produce an auditable selected type/layout projection for clients, including generic names when original names are unavailable. Selection must not erase conflicts, alternative byte interpretations, unknown size, or provenance from the underlying model.
+
+The fixture scorer compares machine-supported fields/types/relations, not whether a generated ID happens to contain Vehicle or Entity.
+
+### 9.6 Evidence threshold for joining type views
+
+Use three distinct outcomes:
+
+1. **Proven compatible identity interpretation:** the same defined machine value is carried through exact compatible uses, or an explicit supported SameType premise applies in this context. Field constraints can be transported with the proof.
+2. **Shared structural requirement:** the same callee/template/slot operation can accept several actual types. Factor its requirements once and instantiate them for each binding; do not equate concrete caller types.
+3. **Possible common source type:** matching layouts, repeated constructor-shaped behavior or related tables suggest a hypothesis. It remains a relation with uncertainty, not an irreversible group union.
+
+A function body, unique code address, repeated vtable slot or same allocation site alone is not a source-type equality certificate. One allocator can serve many types, one constructor implementation can be folded, and one abstract allocation site represents many runtime instances.
+
+The inference engine must show which threshold justified every transported field. Unknown user-visible names or exact C++ class boundaries do not prevent the PSM from exposing a useful generic recursive aggregate with conditional variants.
+
+## 10. Virtual dispatch and the evolving call graph
+
+### 10.1 Machine evidence needed
+
+Recognize the relational shape:
+
+    object address
+      -> LOAD vfptr or callback-table pointer
+      -> table address plus slot displacement
+      -> LOAD code pointer
+      -> CALLIND using that target and a bound receiver
+
+Use current object state and read-only image bytes/relocations to evaluate possible table contents. The two LOADs have different owners: instance versus table. A table slot never becomes a receiver field at the slot's displacement.
+
+A DFG-only interface cannot recover unrepresented static table bytes. Therefore the Global DFG read view must expose checked machine-data reads. The analyzer still receives one Global DFG program view; source names or externally nominated vtable lists are not required. If bytes/relocations are missing, report possible dispatch with an unknown target.
+
+### 10.2 Analysis-owned target overlay
+
+Open a query session with:
+
+- pinned source-graph/data/ABI manifest;
+- base caller/callee relationships and externally supplied target evidence;
+- analysis target rows indexed by durable call anchor;
+- context/receiver/table/state-qualified target alternatives;
+- reverse caller links for the active session epoch;
+- explicit residual-target/external-effect alternatives;
+- rule/support references and independent target completeness proofs.
+
+Discovery automatically submits TargetEvidence to the session. Traversal through that session sees the new relation immediately in the next stable epoch. Public users do not need to call update_call_targets manually.
+
+Refactor the existing resolver to read a query environment for targets and machine facts. Do not temporarily mutate/restore the default GlobalDataFlowService, clone all local graphs, or implement CALL/RETURN traversal again in class-recovery.
+
+The union of a callsite's possible targets is useful for scheduling. Actual transfer relations remain context-qualified: VT_A under receiver/context A must not indiscriminately use a target justified only by VT_B under context B.
+
+### 10.3 Completeness and pending bodies
+
+An exact closed target set requires a proof that all possible target-expression values are covered under that context, table bytes are valid at that state, and no unmodeled alias/store/external path remains.
+
+- Known candidate plus residual unknown is open.
+- Missing target body is a pending address and an unknown effect, even if the code address is known.
+- Budget overflow is open, not a silently truncated exhaustive list.
+- A writable table is interpreted through its current memory version, not frozen initial image bytes.
+- A candidate target can remain May when an abstract path is spurious; it cannot support a Must conclusion by itself.
+- BRANCHIND with modeled local CFG successors is not CALLIND. Tail calls reuse the caller continuation instead of pushing a false return frame.
+- Callback/event/registry edges require an explicit supported environment relation; opaque registration does not create an immediate ordinary call.
+
+Observing discriminator=1 and VT_A together in one constructor does not establish a universal discriminator-to-vtable law. That correlation can guide a candidate hypothesis, but other objects, later writes or external construction remain possible. Exact dispatch requires same-subject/current-state evidence or a separately supported invariant; a type-family guess cannot close an unknown target set.
+
+### 10.4 Construction, destruction, and ABI details
+
+Retain table assignment chronology and lifecycle phase. A constructor installing Base then Derived tables is not evidence of two simultaneous live classes. Destruction/deallocation terminates current state; address reuse starts a new lifetime abstraction.
+
+Support multiple vfptrs and reversible receiver adjustments. For secondary_this=complete+0x10, a thunk subtracting 0x10 reaches the complete object; its field +0x20 is secondary-relative +0x10. These are SubobjectAt/AddressTransform relations, never ExactBits.
+
+For the mandatory virtual diamond:
+
+    left vbptr location  = complete + 0x08
+    right vbptr location = complete + 0x20
+    left table delta     = signed +0x38
+    right table delta    = signed +0x20
+    both shared bases    = complete + 0x40
+    shared base field    = complete + 0x48
+
+Use actual signed table contents and explicit origin conventions. Unknown/negative/swapped displacements remain supported symbolic cases. ABI recognition is a plug-in over machine evidence with separate MSVC-like and Itanium schemas; it must not hard-code one layout into the generic engine.
+
+Covariant return adjustments use matched caller continuations and preserve null-guard behavior. RTTI can strengthen a hypothesis when schema-validated; it is optional evidence, not an assumed field at every table[-1].
+
+## 11. Rule execution, fixed points, and recursion
+
+### 11.1 Fact engine
+
+Use a typed rule engine with interned relation tables and indexed watchers. A rule declares input relation kinds, output kinds, interpretation domain, precision effect and stable version. Evaluate only new tuples or changed abstract states.
+
+Illustrative rules:
+
+| Rule | Premises | Conclusion |
+|---|---|---|
+| Exact transfer | Proven full-range identity, compatible occurrence context | ExactBits relation and compatible type-use transfer |
+| Address use | Memory access plus normalized address | DataPointer use and owner-relative AccessObservation |
+| Contents use | LOAD/STORE content occurrence | Field-slot read/write type constraints |
+| Range use | Transparent mapping plus selected payload use | Logical range observation and field interpretation candidate |
+| Guard refinement | Same subject/path/epoch plus typed predicate | Conditional value/object view |
+| State store | Exact/weak write, alias and path facts | New current-state alternatives |
+| Pointee propagation | Supported slot interpretation plus dereference | Nested type constraints without flattening owners |
+| Call binding | Target alternative plus authoritative boundary resolution | Contextual formal/actual and return bindings |
+| Table dispatch | Table value, slot mapping, memory contents and target use | Session TargetEvidence |
+| Shared layout | Compatible owner views plus supported fields | Common observed requirements and variant alternatives |
+| Tag transfer | Tag assignment plus approved typed relation | Derived contextual tag annotation |
+
+Store canonical AND-premise derivations. Independent derivations are OR alternatives. Observations are grounded in machine facts; derived facts need a finite proof path back to grounded facts. A cycle alone cannot justify a new type/target.
+
+When the last external support for a propagated SCC fact disappears across a fresh build, only that unsupported consequence disappears. Raw local access observations inside still-installed functions remain; lack of invocation reachability does not erase the machine instructions.
+
+### 11.2 Solver strata and the may/must trap
+
+New targets or alias alternatives can invalidate a previous universal preservation claim. A naïve “facts only grow, so all conclusions are permanent” implementation is wrong.
+
+Use these strata:
+
+1. **Ground facts:** immutable machine observations, explicit profile facts, checked image bytes and supported user constraints.
+2. **May closure:** possible flow, abstract addresses/points-to, candidate targets, escapes and read/write effects. Unknown remains an alternative where the candidate universe is open.
+3. **Certification:** recompute must-current state, preservation, exact bindings and exhaustiveness against the complete may snapshot of this epoch.
+4. **Interpretation:** solve contextual type/layout/tag consequences using the appropriate precision.
+
+When a new target or may effect appears, advance the session epoch, invalidate dependent certifications, and recompute their strata. Do not put provisional must claims into irreversible union-find components.
+
+May evidence can conservatively retain extra possibilities. A narrowing optimization must not become proof by silently removing unsupported alternatives. If it removes possibilities, its certificate and dependencies must be explicit and the affected certification stratum rerun.
+
+Only publish after the strata agree on a fixed point, or publish an explicitly partial immutable model if policy allows budget exhaustion. A timeout/cancel does not expose half-built state.
+
+### 11.3 Worklist outline
+
+    acquire coherent program view
+    enumerate functions and ground observations in stable order
+    create type/occurrence subjects from use, not oracle families
+    enqueue ground fact deltas
+    repeat:
+        solve may relations and pending boundary demands
+        submit newly justified target evidence to session
+        if may closure or target epoch changed:
+            invalidate dependent certifications
+            certify state and boundary guarantees conservatively
+        propagate type, field, context and tag constraints
+        enqueue consequences and newly enabled machine demands
+    until no eligible delta remains
+    verify proof grounding, reference closure and conservative frontiers
+    canonicalize dense handles, serialize and atomically publish
+
+Maintain explicit pending dependencies so “not yet analyzed” is distinct from “proved absent”. Missing data never becomes a negative type fact.
+
+### 11.4 Recursion and summaries
+
+Use iterative SCC processing for call/memory/value dependencies. Do not recurse on the host stack along a 10,000-function chain.
+
+First implement a raw traversal/reference mode for small fixtures. Then derive **FunctionTransferSummary** templates from Global DFG:
+
+- symbolic demanded entry ports, return ports and memory paths;
+- exact/possible transfer maps and typed constraints;
+- guards parameterized by subject bindings;
+- callsite-matched continuation relations;
+- read/write/escape and unknown effects;
+- source witness references and dependency fingerprints.
+
+Summaries are generated accelerators, not prerequisites supplied by another analysis or a second semantic DFG. Raw and accelerated analysis must produce the same canonical evidence on complete small cases.
+
+Instantiate type variables and object bindings at call contexts without cloning every callee-local value. Generic identity/utility functions remain polymorphic. Repeated calls to the same static callee do not merge actual arguments or return along each other's continuations.
+
+Context abstraction bounds explicit call strings and object paths. Matched summary edges preserve caller/return pairing after recursive depth is abstracted. Widening adds Unknown where distinctions are lost.
+
+### 11.5 Termination argument
+
+The configured abstract domain must be finite:
+
+- finite input node/edge/byte anchors;
+- bounded context equivalence classes and pointer-path vocabulary;
+- finite candidate addresses from the manifest, with Unknown for unbounded dynamic computation;
+- finite selected bit intervals/affine terms under policy;
+- bounded type constructors with recursive references;
+- bounded state constant sets/interval partitions and predicate DAGs.
+
+Each may round inserts a new canonical tuple or advances an abstract state; duplicate insertion is a no-op. Certifications are recomputed only when their declared input version changes. Widening order is deterministic. At the configured bound, stop with a scoped frontier instead of spinning or pretending convergence.
+
+Parallel extraction, when added, merges facts in canonical batches. Arrival order must not decide which contexts survive widening or which type becomes a representative.
+
+## 12. Semantic tags
+
+### 12.1 Assignment scope
+
+Support explicit assignments to a type subject, field slot, exact value group, scalar semantic domain, or contextual occurrence. The API must distinguish these scopes.
+
+Example:
+
+    assign Ammo to the quantity read from weapon.ammo
+    exact copies and matched returns inherit Ammo
+    integer quantity + literal 1 inherits Ammo under NumericQuantity policy
+    the literal, comparison Boolean and address operands do not inherit Ammo
+
+For a 128-bit load containing several fields, tagging one selected 7-bit occurrence must not tag unrelated lanes or the full container.
+
+### 12.2 Propagation policies
+
+Provide reviewed policies, not an unconditional traversal:
+
+- ExactValue: exact whole/slice movement with compatible interpretation.
+- NumericQuantity: approved same-domain arithmetic operands/results, with units and role checks.
+- TypeWide: attach to compatible type views and their occurrences.
+- FieldRole: attach to accesses of one contextual slot.
+- ExplicitOnly: stop at transformations unless another assignment is given.
+
+Addition of two independently tagged quantities requires domain compatibility. Multiplication/division can change units; two unrelated integer operands are not automatically one semantic domain. Pointer arithmetic and dereferences preserve their explicit address/slot/contents roles.
+
+Derived tags retain source assignments and relation proofs. Conflicting tags can coexist under disjoint contexts; overlapping conflicts are queryable diagnostics, not silent last-writer-wins.
+
+### 12.3 Model and tag overlay
+
+Keep immutable machine/type PSM separate from an immutable TagOverlay derived from assignments. Tags can be added to a completed model without rebuilding Global DFG. Tag closure may be cached/materialized with model, assignment and policy fingerprints.
+
+SemanticDomain membership can be a factored/paged projection of approved meaning relations. It is derived under a declared policy and type/context constraints, rather than globally merging every numeric dependency. Uncertain domain links produce conditional/may tags and remain distinguishable from unconditional membership.
+
+An ordinary node query joins its context views with the chosen tag overlay. It does not write a tag into every original P-code node or append millions of project events.
+
+## 13. Contracts, modules, and dependency ownership
+
+### 13.1 Public API shape
+
+Names below are planned, not current symbols:
+
+| Contract | Required behavior |
+|---|---|
+| IClassRecoveryService::build | Input Global DFG program view plus policy and optional explicit constraints; no candidate roots/family IDs |
+| BuildPolicy | Budgets, interpretation capabilities, deterministic scheduling, partial-result policy and cancellation |
+| ProgramSemanticSnapshot | Immutable model ID, source manifest, statistics, completeness and compact model handle |
+| find_node_views | StableNodeRef, optional context/range filter, paging; returns every supported interpretation |
+| get_group/get_type/query_fields | Immutable view with supports, context alternatives and unknown frontiers |
+| query_dispatch | Contextual targets, table/slot evidence, pending bodies and residual completeness |
+| explain | Bounded proof paths and unmet prerequisites for a requested relation/field/tag |
+| build_tag_overlay | Explicit assignments and reviewed propagation policy over one model generation |
+| encode/decode_snapshot | Versioned durable semantic arrays; reject stale/corrupt references |
+| ISemanticArtifactStore | Injected checked staging/spill/page I/O with cancellation and byte limits; separate from project events/SQLite |
+
+Build returns typed errors for malformed input, stale snapshots, unsupported mandatory capabilities, I/O/resource exhaustion and cancellation. Unsupported local semantics can yield an incomplete model when policy explicitly permits it. Count/offset arithmetic and serialized bounds must be checked.
+
+### 13.2 Proposed file layout
+
+Create the service only during implementation. This documentation task does not create placeholder code.
+
+    core/contracts/class_recovery.cppm              public aggregate interface
+    core/contracts/class_recovery/README.md
+    core/contracts/class_recovery/semantic_identity.cppm
+    core/contracts/class_recovery/semantic_model.cppm
+    core/contracts/class_recovery/semantic_query.cppm
+    core/contracts/class_recovery/semantic_policy.cppm
+    core/contracts/class_recovery/semantic_storage.cppm
+    services/class-recovery/README.md
+    services/class-recovery/CMakeLists.txt
+    services/class-recovery/build.bat
+    services/class-recovery/src/README.md
+    services/class-recovery/src/class_recovery_service.cppm
+    services/class-recovery/src/program_semantic_model.cppm
+    services/class-recovery/src/source_graph_adapter.cppm
+    services/class-recovery/src/semantic_fact_store.cppm
+    services/class-recovery/src/semantic_rule_engine.cppm
+    services/class-recovery/src/semantic_context_store.cppm
+    services/class-recovery/src/semantic_memory_analysis.cppm
+    services/class-recovery/src/type_constraint_solver.cppm
+    services/class-recovery/src/field_layout_analysis.cppm
+    services/class-recovery/src/virtual_dispatch_analysis.cppm
+    services/class-recovery/src/semantic_tag_projection.cppm
+    services/class-recovery/src/semantic_snapshot_codec.cppm
+    services/class-recovery/tests/README.md
+    services/class-recovery/tests/CMakeLists.txt
+    services/class-recovery/tests/fixtures/README.md
+    services/class-recovery/tests/reports/README.md
+    services/class-recovery/tests/... separate unit/integration modules
+
+Keep each primary class in its own cppm module. Contracts contain DTOs/handles and interfaces, not graph pointers or runtime storage dependencies. Use module names with class_recovery even though the requested directory uses class-recovery.
+
+Add ReCode::ClassRecovery and a focused build.bat class_recovery mode. Use existing vcpkg dependencies first. Do not introduce a new SAT/SMT, graph or database dependency without a measured need and a separate dependency review.
+
+### 13.3 Existing Core vocabulary
+
+Reuse stable SubjectRef, type-level distinctions and canonical condition concepts. Extract/adapt the type-independent Boolean vocabulary so Global DFG/PSM do not import decompiler-owned graph semantics through an existing condition module.
+
+Existing StructField proposals express nonnegative byte ranges; PSM must additionally retain signed subobject offsets, affine arrays, bit ranges, memory epochs and alternate interpretations. A later projection into Core hypotheses needs a versioned extension/adapter, not truncation of this information.
+
+Do not persist every raw PSM observation as a heavyweight hypothesis/event JSON object. Services return data/proposals; runtime remains responsible for storage and commit ordering. A future project adapter can export selected type/field/tag conclusions with stable supports.
+
+Spill files and large array pages use an injected artifact-store capability. The standalone tests can supply a filesystem implementation; the service must not hard-code project paths, write events.log, or own SQLite commit ordering. Its codec and immutable publication protocol remain usable independently of runtime integration.
+
+### 13.4 Source coherence and publication
+
+Pin graph/data/base-target manifests for a build. Session overlays are isolated from external mutation. If a source cannot be pinned, detect revision drift and reject/restart the build with a typed diagnostic; do not combine two binary revisions.
+
+Write a staging model and validate its references/checksums before publication. Cancellation, disk-full and serialization failure leave the previous published generation available. PSM rebuilds do not overwrite source graph provenance or user assignments.
+
+## 14. Compact storage and 200,000-function scale
+
+### 14.1 Source-graph repository
+
+Replace all-bodies-pinned semantic enumeration with:
+
+- paged function manifest containing identity, body digest, call/memory summary directories and repository locator;
+- scoped GraphLease for bounded resident body access;
+- canonical input/body storage independent of the PSM generation;
+- LRU or clock cache with an explicit byte budget;
+- compact callsite/entry/global-interval directories using stable refs, not shared_ptr ownership;
+- cursor cancellation and short lock scopes so long analysis does not hold the service publication lock.
+
+Eviction unloads data, not a function from the program. It must not call remove_function, destroy call targets, or change the snapshot identity. get_local_graph compatibility can use a lease-backed shared handle, but whole-program inventory must not pin every body.
+
+### 14.2 Semantic representation
+
+- Dense 32-bit handles where counts fit; checked segmented/64-bit representation when they do not.
+- Separate tables for strings, function identities, ranges, affine expressions, predicate nodes, contexts and proof recipes.
+- Columnar/sorted relation tables and CSR-style adjacency; compressed postings for node/group membership.
+- One static observation per source operation/range/role, with separate contextual bindings.
+- Shared proof DAGs/recipes; do not copy full provenance paths into every row.
+- Context templates and argument substitutions; do not materialize the Cartesian product of callers, guards and type alternatives.
+- Store only explicit type constraints and recursive references, not repeatedly expanded type trees.
+- Spill sorted fact batches and indexes to temporary files under a configurable working-memory budget.
+- Read groups/types/fields without loading DFG bodies. Load source operations only for detailed provenance rendering.
+
+Do not over-deduplicate: two distinct LOAD instructions are independent supports even if all offsets and widths match. Deduplicate their field shape, context formula and normalization data while retaining both source anchors.
+
+### 14.3 Sizing example, not a performance claim
+
+200,000 functions at 500 relevant value occurrences each imply 100 million occurrences. A 4-byte node-to-group column alone is about 400 MB; an 8-byte binding is about 800 MB. Another 16-32 bytes per occurrence would add 1.6-3.2 GB before contexts, fields and proofs.
+
+Therefore “compact groups” alone do not solve the memory requirement. The implementation needs disk-backed lookup/arrays, sparse split-range/context rows, bounded active working sets, and realistic measurements of fact/context density. Function count is not a sufficient size metric.
+
+Track separate resident memory budgets for graph cache, active solver state, output pages, and transient serialization. Disk growth has its own limit. Exhaustion yields a scoped partial result or an error; it cannot be reported as a completed complete model.
+
+### 14.4 Query cost and adversarial behavior
+
+Node lookup should be a per-function dense-directory lookup plus paged binding access. Group/field/tag queries should pay for the requested result page and needed proof expansion, rather than rescan functions.
+
+No claim of unconditional linear time: alias sets, subtype constraints, recursive contexts and indirect targets can explode. Avoid pairwise all-types shape comparison and STORE-to-every-LOAD materialization. Bound difficult domains with explicit Unknown and report the exact approximation.
+
+Measure source bytes, model bytes, bytes per occurrence/observation/context, peak RSS, graph leases/cache misses, spill volume, relation insertions, duplicate hits and worklist revisits. Keep machine-dependent durations and RSS out of golden Markdown.
+
+### 14.5 Persistence and reload
+
+Use a versioned binary/array format for large PSM snapshots, with a small manifest and optional diagnostic JSON export. Store offsets/lengths/checksums, schemas, source content hashes, rule/policy versions and table dependencies.
+
+Validate before publication: out-of-range handles, truncated arrays, duplicate conflicting IDs, invalid bit spans, noncanonical guards, unexpected cycles and stale function/data fingerprints must fail cleanly. mmap is an optimization, not a correctness requirement.
+
+Stable semantic IDs are generated from canonical subject/meaning/context keys; numeric array handles are generation-local. Equivalent input order produces the same canonical content. Old references cannot bind to recycled numeric handles after reload.
+
+## 15. Rebuild policy and attachment interpretation
+
+The user's request authorizes a plan now and accepts rebuilding the semantic model from scratch. The attachment supplies mandatory future fixture coverage, not authorization to begin implementation in this task.
+
+| Attachment item | Binding interpretation for this plan |
+|---|---|
+| S1, S2, S3, canonical mini-fixtures and required variants | All remain required; no family is silently dropped |
+| Original baseline preservation | Preserve current source/oracle/goldens and explicitly reconcile historical counters |
+| Incremental live split/retraction and affected-only PSM recomputation | Deferred optimization; every changed input may trigger a new complete PSM build |
+| M0-M21 outcomes and disappearing support | Required on fresh builds; stale target/field/context/tag support must disappear from the new model |
+| Zero local SSA rebuilds for a target-only change | Required for unchanged Global DFG bodies, even when PSM is fully rebuilt |
+| Mutation-order and cold-build equivalence | Required canonical final-content checks; two runs alone do not replace an independent semantic oracle |
+| Manually installed target stages | Permitted for isolated DFG-boundary tests; production automatic-dispatch fixtures must derive targets from dataflow/table bytes |
+| No FunctionSummary prerequisite | Raw traversal path lands first; internally derived summaries later require differential equality |
+| Illustrative MULTIEQUAL and post-call placeholders in section 11 | Author actual Low P-code and decoded CFG; let the builder create SSA PHIs/call effects. Do not inject oracle SSA or a fake post-call opcode |
+| Example update-report flag | Use the repository's shared VERIFY/REWRITE CMake mode, not a second snapshot system |
+
+Full rebuild simplifies source deletion and group splitting between generations. It does not remove the need for call/alias certification invalidation within one build as new facts are discovered.
+
+## 16. Test strategy beyond the attached fixture
+
+### 16.1 Unit contracts
+
+| Suite | Meaningful assertions |
+|---|---|
+| StableReference | Same inputs across process/reload/order map identically; op/value ID collision; PHI cycle anchors; body/ABI/data changes reject stale references; checked hash collision |
+| FactStore | Exact tuple dedup, independent supports retained, canonical serialization, handle overflow, spill/reload equivalence |
+| ExactValueGroups | COPY full/slice identity; casts and subrange mappings retain interpretations; computed relation never unions groups |
+| TypeConstraints | Scalar domains, pointer/data/code distinction, read/write variance, polymorphic helper instantiation, recursive types, ambiguity and conflicts |
+| ContextStore | OR across callers, AND within a path, exact PHI edge occurrence, unrelated subject rejection, unknown third caller |
+| PredicateSemantics | Signed/unsigned widths, float unordered/NaN, truncation, masks, contradictory same-epoch predicates, feasible different-epoch predicates |
+| MemoryState | Strong/weak updates, byte overlap, unknown call havoc, no-alias preservation, loop joins, volatile/atomic/open external state |
+| AddressPaths | Signed constant/affine normalization, multi-index terms, pointer LOAD versus subobject addition, symbolic virtual-base deltas |
+| RangeEvidence | Bit maps, endianness, sign/zero fill, inversion, computed influence, preserve versus update, multiple consumers and nonterminal uses |
+| DispatchSession | Independent sessions, contextual target filters, residual Unknown, pending body, target/data fingerprint, default service unchanged |
+| Worklist | New state at visited node is processed; duplicate delta is not; rootless SCC; external support required for cyclic proof |
+| SemanticTags | Ammo through approved arithmetic/returns; no literal/Boolean/address contamination; disjoint contexts; conflicting tags; field bit-slice scope |
+| SnapshotCodec | Corrupt/truncated/out-of-range data, canonical order, schema migration/rejection, cancellation and atomic publication |
+| PagingAndEviction | Group queries without graph bodies, provenance reload, lease lifetime, deterministic paged inventory, cold cache equivalence |
+
+### 16.2 Additional integration tests specific to the requested model
+
+1. **DiscoversAllSubjectsWithoutCandidates:** only Global DFG program input; first machine input is scalar, receiver is later/stack input, hidden sret uses RCX, and unrelated/disconnected functions exist. Assert coverage and correct owners.
+2. **CopiesDoNotEraseInterpretation:** one bit pattern used as integer, data pointer and float reinterpretation; exact movement does not force one selected source type.
+3. **GlobalAssignmentsKeepWriterAlternatives:** two functions write different pointer/scalar sources to a global; a third reads it. The slot view aggregates types/tags while writers remain distinct values and lifetimes.
+4. **GenericHelperPreservesIndependentInstances:** two unrelated same-shaped objects pass through one return relay; fields remain context-specific and no object/type union follows from the helper alone.
+5. **CallerContextsJoinWithoutCrossProduct:** type=1/type=2 plus unknown caller; later nested branches must preserve predicate correlation instead of inventing every combination.
+6. **NestedSlotTypeReachesClosure:** two related owner views reveal +0x4 and +0x8 on the same compatible pointer-slot type; conflicting discriminator variant of that slot remains separate.
+7. **PackedFieldsSurviveRealConsumers:** 3/7/6-bit fields feed arithmetic, branch, call, and recomposition uses without artificial self-COPY or terminal sinks. Observe extraction ranges even when intermediate values have consumers.
+8. **PreservedBitsAreNotDeclaredFields:** a mask only preserves bits during a wide store; retain transfer/coverage evidence without a Must source-member declaration.
+9. **WideStructCopyConnectsNarrowField:** LOAD128/STORE128 and 8-byte copies followed by four-byte reads; exact field source maps and computed lane modifications remain distinct, including an interprocedural copy.
+10. **TagAmmoAcrossProgram:** tag one quantity; verify exact copies, two matched return callsites, global-slot use and approved +1 update. Pointer offsets, control results, constants and other packed fields must remain untagged.
+11. **VtableDiscoveryUnlocksMoreDiscovery:** constructor state resolves CALLIND A; A stores a nested pointer/table that resolves CALLIND B; B reveals a new field/type relation. Assert multiple productive rounds and no manual target updates.
+12. **NewMayTargetInvalidatesGuarantee:** begin with a preserving candidate and then discover a mutating candidate; final state must not retain the earlier must-tag/vptr preservation certificate.
+13. **RepeatedReturnContextsStayDistinct:** identity and scalar x+1 helper called twice with different actuals and discriminators; assert separate returns and tags, including recursion/tail relay.
+14. **DataOnlyRevisionChangesDispatch:** table bytes/relocations change with code fixed; fresh PSM changes targets/adjustments and unchanged local DFG content IDs remain unchanged.
+15. **NodeLookupExplainsEveryOccurrence:** query interior register/unique/const nodes, virtual transit ports and selected bit ranges; return multiple contextual views where needed and explicit unknown for uninferred scalars.
+16. **EvictedSourceGraphsRetainSemanticQueries:** serialize model, evict all nonleased bodies, query fields/types/tags, then resolve provenance by reloading exact content.
+17. **BudgetAndCancelRemainHonest:** force independent context/alias/range/type/target budgets and cancellation; every lost distinction has a frontier, previous published model remains valid.
+
+### 16.3 Independent correctness checks
+
+- Machine preconditions precede recovery assertions: raw operations/widths, CFG/PHI slots, decoded call boundaries, profile rules, and table bytes.
+- Compare exact observed accesses and owner/path/epoch/context/bit maps, not only layout count.
+- MUST observations/relations must be present with adequate precision; MUST NOT relations must be absent as proven claims. MAY source interpretations are scored and explained.
+- A slow bounded reference evaluator for small synthetic inputs checks call matching, memory fragments, guard projection and range composition independently of optimized summary tables.
+- Verify raw versus accelerated canonical evidence when neither mode hits a budget. When one is partial, compare common sound facts and report the limit instead of declaring equality after deleting uncertainty.
+- Metamorphic tests rename oracle labels, reorder installation, relocate addresses with updated relocs, duplicate code at another address, vary extraction order and disable debug-type inputs.
+- Running the same analyzer twice proves determinism, not semantic correctness. Retain independent expected machine manifests and negative oracles.
+
+## 17. Mandatory attachment coverage matrix
+
+The detailed source declarations, bodies and variants remain in [the original specification](RECODE_CLASS_RECOVERY_STRESS_FIXTURE_PLAN.md). This matrix assigns implementation obligations. Every named family's required variants are included, even where a row summarizes them.
+
+### 17.1 S1: static flow, memory and scalar types
+
+| Case | Required positive result | Required negative/uncertainty result |
+|---|---|---|
+| S1.1 | Exact pointer return relay and separate +0x10/+0x18/+0x08 access provenance | No source prototype dependency; no return-address-as-value inference |
+| S1.2 | Two calls share callee code but keep their argument/return bindings; scalar x+1 variant | No cross-callsite returns or a==b union |
+| S1.3 | PHI/SELECT alternatives, duplicate incoming edge occurrences and loop fixed point | No object union; bounded cycle handling |
+| S1.4 | Pointer slot and separate child owner; conditional return alternatives | No parent/child flattening or unconditional identity |
+| S1.5 | kind=1/kind=2/unknown caller contexts at one static access | No conjunction of exclusive tags or closed-world type set |
+| S1.6 | Constructor state across blocks, conditional overwrite and no-clobber call contracts | Unknown/may-alias calls remove current-state proof |
+| S1.7 | Inequalities, signed/unsigned/range/mask predicates and subject identity | No !=1 as variant1, unrelated q guard, or infeasible same-epoch access |
+| S1.8 | Conditional packet/tagged-union layout candidates | No unsupported C++ inheritance/vptr declaration |
+| S1.9 | Reversible embedded subobject offset and separate pointer dereference path | No equal pointer bits or forced source nesting from addition alone |
+| S1.10 | Two/three-level pointer paths, null alternatives, recursive link type | No one runtime object for a list; bounded depth and cycles |
+| S1.11 | AoS, 2D grid and SOA equations, strength-reduced indices and guard bounds | No SOA/AoS merge, invented bounds or parent-relative inner-field mistake |
+| S1.12 | Unaligned packed byte spans, overlapping reads, bitfields and alternative views | Wide access cannot erase small fields or prove a source union |
+| S1.13 | Integer/float/vector/pointer use constraints and downstream pointee fields | No every-64-bit-load pointer, fixed signed declaration or invented vec4 |
+| S1.14 | Partial register profiles, XMM, fifth stack input and hidden sret variants | No high-bit preservation on EAX zero extension; no RCX-is-this assumption |
+| S1.15 | Distinct global/TLS/stack origins, stack lifetimes, spills and escaping addresses | No merge by shape or stack spills as heap fields |
+| S1.16 | Distinct same-shaped Account/Car source origins and generic helper bindings | No proved SameType from shape, helper or PHI |
+
+### 17.2 S2: virtual dispatch and inheritance mechanisms
+
+| Case | Required positive result | Required negative/uncertainty result |
+|---|---|---|
+| S2.1 | Independent source oracle and explicit canonical object/table images | Oracle names/types are excluded from analyzer input |
+| S2.2 | Base→derived vfptr chronology; slot loads; automatically resolved update targets | No exhaustive target set before proof or simultaneous base/derived live type |
+| S2.3 | Returned pointer reaches vfptr/CALLIND through two correctly matched calls | No cross-receiver or cross-return contamination |
+| S2.4 | Function-pointer table candidate and dispatch evidence | Callback table is not proven compiler C++ vtable |
+| S2.5 | Separate table/slot/function identities with shared implementation | Shared code does not merge source types/tables |
+| S2.6 | Primary/secondary vfptrs, this-0x10 thunk and complete-object health+0x20 | Subobject transform is not ExactBits or a separate allocation |
+| S2.7 | Covariant adjusted return to the correct caller; null-preserving thunk | No wrong origin or unconditional arithmetic on null |
+| S2.8 | Shared virtual-base address via signed vbtable data; all declared order/offset/unknown variants | No duplicated shared base or hard-coded universal ABI |
+| S2.9 | Virtual destructor evidence, ordered vptr changes and lifetime end | No live type after destruction/deallocation or stale address-reuse state |
+| S2.10 | Table[-1] metadata provenance and distinct optional MSVC/Itanium schemas | No arbitrary data treated as RTTI; RTTI absence remains open |
+| S2.11 | Equivalent field observations from direct/indirect/inlined lowering | No invented virtual call for an inlined body; dead fields not demanded |
+
+### 17.3 S3: adversarial paths
+
+| Case | Required positive result | Required negative/uncertainty result |
+|---|---|---|
+| S3.1 | T0-T6 target changes on fixed local graphs; fresh model reflects each stage | No stale target-only support; open residual cannot prove must current tag |
+| S3.2 | Shared handler implementation with distinct callback and table-slot receiver paths | No Task/Entity union or scalar callback-as-vfptr proof |
+| S3.3 | Unknown opaque registry; explicit supported callback relation when supplied | No immediate callback execution or every-context binding |
+| S3.4 | Pool index/lifetime epochs and competing vptr interpretations | Reused address does not prove Vehicle==Ped |
+| S3.5 | Tagged, relative and compressed pointer transforms with roles | No raw tagged bits as ordinary pointer or huge false field offset |
+| S3.6 | Data-table pointer, code slot and instance base distinguished | No vtable slot offset as instance field |
+| S3.7 | BRANCHIND local CFG versus CALLIND; matched tail continuation | No jump-table-as-vtable or false tail return frame |
+| S3.8 | Explicit normal/exceptional/noreturn paths and unsupported-transfer frontier | No post-noreturn reachability or stale opaque-unwind guard |
+| S3.9 | Conditional aliases and 1/2/4-byte overlap kills; volatile/atomic variants | No unjustified known last tag under may alias |
+| S3.10 | Non-first self, hidden sret and explicit ABI port usage | Result-buffer fields cannot be assigned to self |
+| S3.11 | Known table plus external/corrupt alternative | No exhaustive Vehicle target set after unknown overwrite |
+| S3.12 | Branch history epoch0 and current field epoch1 | No impossible same-epoch conjunction or rejected valid path |
+| S3.13 | Externally constructed dispatch shape with unknown table | No invented constructor/table or no-virtual-type conclusion |
+| S3.14 | Separate clone/inlined/wrapper provenance; connected field-shape dedup | No source-method or runtime-object equality from code similarity |
+
+### 17.4 Canonical Low P-code gates
+
+Author real inputs for all release-gate cases, not only source sketches:
+
+- section 11.1: two actual LOADs and CALLIND, declared receiver/return profile, initially unresolved target;
+- section 11.2: signed secondary receiver adjustment and correct complete-object field;
+- section 11.3: LOAD32 signed displacement, INT_SEXT, correct vbptr-location origin;
+- section 11.4: raw branch definitions and real builder-generated PHI with edge occurrences;
+- section 11.5: exact STORE chronology and opaque-call clobber;
+- section 11.6: addresses, P-code ordinals, widths/spaces, call effects, profiles and independent machine oracles for every scenario.
+
+### 17.5 M0-M21 under the full-rebuild policy
+
+Each stage builds a fresh PSM and compares it with independent expected facts plus a repeat fresh build. Keep the unchanged source graph repository reusable. “Remove” below describes absence of support in the next generation; it does not require live deletion from a published model.
+
+| Stage | Input change | Required new-generation result |
+|---|---|---|
+| M0 | Baseline program | Preserved observable baseline and original goldens |
+| M1 | Virtual family and table data | New machine/table/field observations without oracle leakage |
+| M2 | Unresolved dispatcher | Shape and unknown target frontier |
+| M3 | Vehicle only plus residual | Conditional Vehicle facts; still open |
+| M4 | Add Ped | Both contextual targets; zero unchanged local SSA rebuilds |
+| M5 | Remove Vehicle | Unique Vehicle route/support absent; independent raw facts retained |
+| M6 | Restore from different callsite | Correct new continuation/context; old site not reused |
+| M7 | Add second receiver | Separate objects and invocation bindings |
+| M8 | Add kind=3 caller | Added context alternative and shared-callee view |
+| M9 | ==1 becomes !=1 | Correct negation; obsolete refinement absent |
+| M10 | Insert unknown call | Branch history remains; current tag proof weakens |
+| M11 | Replace field +0x20 with +0x38 | Removed unique support and new range; independent +0x20 survives |
+| M12 | Remove one supporting LOAD | Remaining support keeps the candidate; exact support set updated |
+| M13 | Remove final grounded SCC source | No cyclic self-supported phantom conclusion |
+| M14 | Thunk delta -0x10 becomes -0x18 | Rebased owner fields and provenance change |
+| M15 | Data-only vbtable change | New symbolic/shared-base result; unchanged bodies retained |
+| M16 | Remove destructor target | Weaker destructor/hierarchy evidence |
+| M17 | Install/remove pending body | Pending edge resolves/reopens without stale node handles |
+| M18 | Add/remove explicit user type/field constraint | Rebuilt projections reflect active inputs; no source-graph mutation |
+| M19 | Cancel staging build | Previous complete generation remains queryable |
+| M20 | Serialize/reload | Same canonical facts; stale/corrupt references rejected |
+| M21 | Different valid mutation/installation order | Same final canonical model, guards, supports and unknown status |
+
+Live incremental-versus-cold comparison becomes a future optimization test if incremental PSM maintenance is implemented. It is not an initial release gate. All semantic support deletion and uncertainty outcomes above are release gates.
+
+### 17.6 Scale and compiler lanes
+
+| Case | Required workload/check |
+|---|---|
+| L1 | 10k-function relay chain; no host recursion overflow; matched outputs |
+| L2 | 100k callsites into one polymorphic helper; no graph-per-invocation clone |
+| L3 | 10k virtual targets; bounded/paged targets and explicit residual on overflow |
+| L4 | 5k functions with three targets and unknown residual; conservative bounded propagation |
+| L5 | 2k mutually recursive functions; convergence and removal of final grounded input across rebuild |
+| L6 | 100k independent same-shaped types; no global false union or pairwise shape explosion |
+| L7 | 1M repeated accesses; shared shapes with distinct compact operation provenance |
+| L8 | Pointer depth 1..100 and cycles; explicit path budget/frontier |
+| L9 | 1k guards with 2..64 discriminator alternatives; interned formulas and widening |
+| L10 | Hot callsite mutation with 99% unchanged source graphs; zero unchanged DFG rebuilds; full PSM rescan is allowed |
+| L11 | At least 200k function manifests with measured representative occurrence/access density, bounded graph residency and model query/reload checks |
+
+Use small analogues in normal CI and full workloads in an explicit release/nightly lane. Large tests must be run before declaring scale support; synthetic function count without realistic node/fact counts is insufficient.
+
+Supplement canonical tests with real MSVC x64 /Od and /O2, then /GL, RTTI/exception variants and clang-cl where available. Add ELF/Itanium Clang/GCC lanes on the corresponding CI, with x86-32/ARM64 portability lanes separately scoped. Compiler/debug data may create the scoring oracle but must not be passed into recovery.
+
+Assert surviving machine semantics rather than identical P-code sequences. Sample 1-3 suitable open-source complex C++ binaries after synthetic gates pass, scoring field/owner precision, false type merges, dispatch coverage, memory and unresolved reasons. Do not require proprietary binaries for CI.
+
+## 18. Fixture harness and Markdown reporting
+
+### 18.1 Test organization
+
+Keep independent fixture families and a composed mega-fixture. Proposed modules:
+
+- semantic_identity_tests.cppm;
+- semantic_rule_engine_tests.cppm;
+- semantic_context_tests.cppm;
+- semantic_memory_tests.cppm;
+- type_constraint_tests.cppm;
+- semantic_tag_tests.cppm;
+- class_recovery_static_integration_tests.cppm;
+- class_recovery_packed_integration_tests.cppm;
+- class_recovery_virtual_integration_tests.cppm;
+- class_recovery_inheritance_integration_tests.cppm;
+- class_recovery_negative_integration_tests.cppm;
+- class_recovery_snapshot_sequence_tests.cppm;
+- class_recovery_mega_integration_tests.cppm;
+- class_recovery_scale_tests.cppm.
+
+The mega test assembles all required mechanisms into one program, with no nominated candidate roots. It must show that target discovery and field/type consequences feed one another, then compare the result with the independent machine oracle. Isolation tests remain authoritative for failure localization.
+
+The harness owns canonical Low P-code, explicit decoded CFG/profiles, image bytes/relocations, baseline target facts, mutation snapshots and independent expectations. It must never pass expected class families, source labels or field declarations to the analyzer.
+
+### 18.2 Two views per integration scenario
+
+1. **Machine report:** reuse global_dfg_report_generator.cppm for actual input Low P-code, per-function CFG/DFG, call relations, and selected forward/backward transparent traversals.
+2. **Semantic report:** new thin renderer over PSM queries for groups/views, field/type evidence, guards/state epochs, dispatch rounds, hierarchy candidates, tags and oracle comparisons.
+
+Use semantic categories under services/class-recovery/tests/reports:
+
+    baseline/  values/  contexts/  memory/  packed/
+    virtual/   inheritance/  tags/  negative/  snapshots/  mega/
+
+Generate corresponding build-tree artifacts through the shared snapshot utility. VERIFY is default; REWRITE is deliberate after review. Do not edit generated goldens by hand to conceal a logic error.
+
+### 18.3 Required report content
+
+- Full readable source-oracle structs/function bodies, explicitly excluded from analysis.
+- Target ABI, pointer width, byte order, capability/unknown summary and scenario ID.
+- Actual source P-code and image bytes/relocations used by each scenario.
+- Exact source operation/edge/call anchors and graph/data/session revisions.
+- Physical accesses, normalized owner paths/affine terms, widths and selected logical bit spans.
+- Context alternatives, predicate subject and memory epoch; historical and current state shown separately.
+- Compact group/type relations with distinct labels/styles for ExactBits, SubobjectAt, PointsTo, type compatibility and computed support.
+- Vptr/table/slot chains, pending and known targets, residual unknown, and productive analysis rounds.
+- MUST/MAY/MUST NOT oracle results with wrong-owner exclusions and source support.
+- Byte/bit layout with overlap, unknown gaps, inferred scalar/pointee types and evidence-qualified hierarchy diagrams.
+- Semantic tag assignments and propagation routes, with stopping/conflict reasons.
+- Snapshot-sequence support/target/context changes and cold-build comparison.
+- Frontiers attached to the affected values/ranges/contexts; never only one unexplained global partial flag.
+- Algorithm counts in deterministic goldens; timings/RSS/cache measurements linked from separate build artifacts.
+
+Put DFG/transparent traversal diagrams in a dedicated section at the **end** of the reports. Draw every returned branch for the bounded selection; show omitted scope/frontiers explicitly. Do not add a separate inventory table of traversal nodes. Tables for actual accesses, type fields and oracle comparisons are still useful.
+
+### 18.4 Rendering correctness
+
+Centralize Mermaid label/ID escaping and numeric bit-interval formatting. Use exact mappings as solid edges and computed/conservative/unknown relations as dotted edges. Direction must match the selected traversal while bit coordinates remain labelled source-to-destination.
+
+Add parser/render validation for generated Mermaid blocks with a pinned test-tool version, in addition to existing unsafe-label checks. A string assertion that the file lacks the words “Parse error” is not a parser test.
+
+A mega report is a navigable index with bounded per-mechanism diagrams and links to complete family reports. Do not render a 100k-node graph as one unreadable diagram or hide excluded branches without a marker.
+
+Review each scenario against machine inputs before approving REWRITE. In particular verify nested owner offsets, vbptr origin, endian bit coordinates, STORE coverage versus actual modification, call-return matching and predicate epochs.
+
+## 19. Observability and explanation
+
+### 19.1 Spans
+
+Use existing shared telemetry at meaningful boundaries:
+
+    class_recovery.build
+    class_recovery.inventory
+    class_recovery.extract_batch
+    class_recovery.solve_epoch
+    class_recovery.solve_scc
+    class_recovery.memory
+    class_recovery.type_constraints
+    class_recovery.dispatch
+    class_recovery.range_analysis
+    class_recovery.project_layouts
+    class_recovery.project_tags
+    class_recovery.compact
+    class_recovery.serialize
+    class_recovery.publish
+    class_recovery.query
+    class_recovery.explain
+
+Record bounded counts/categories: graph and data snapshot IDs in trace attributes, rule version, functions/occurrences/facts, newly inserted/duplicate tuples, contexts widened, targets known/open/pending, invalidated certifications, SCC revisits, alias/range frontier counts, lease/cache/spill counters and outcome.
+
+Do not create a span or indexed log label for every node/edge/guard. Detailed source IDs can be sampled log fields or returned by explain, without high-cardinality indexing. No raw binary contents or full requests in telemetry.
+
+### 19.2 Logs and diagnostic queries
+
+INFO: build start, stage transitions, productive fixed-point rounds, publication summary.
+
+DEBUG/TRACE: bounded sampled rule outcomes and specific frontier/certificate explanations.
+
+WARN: requested coverage lost to a budget or unsupported mandatory precision.
+
+ERROR: stale/corrupt snapshot, invalid input, serialization/I/O failure.
+
+Explain must answer “why was this field not recovered?” using recorded unmet prerequisites/frontiers: unknown owner, unresolved call, alias kill, unsupported mapping, unrelated predicate subject, missing bytes, dead/unreachable path, ambiguous interpretation or exhausted budget.
+
+Test span presence, bounded attributes, operation/trace correlation, cancellation/error outcomes and the consistency of explain reasons with model completeness. Log volume at scale is a tested budget.
+
+## 20. Implementation milestones and acceptance gates
+
+Each milestone is a reviewable implementation unit with comments, in-place README updates, focused build/tests and reviewed golden reports. Checkboxes below describe future work; creating this plan does not mark features complete.
+
+### P0 — Freeze inputs and build the independent harness
+
+- [ ] Preserve current baseline and packed example inputs/goldens; reconcile historical counters explicitly.
+- [ ] Import the mandatory S1/S2/S3/M/L manifest and define typed expected accesses/relations/frontiers.
+- [ ] Author machine-only fixture helpers with actual CFG/profile/image data and no leaked candidate groups.
+- [ ] Establish independent prerequisite checks and an initial raw-mode oracle.
+
+**Gate:** existing baseline passes unchanged; harness can prove raw virtual dispatcher, PHI occurrence and signed-vbtable examples independently of recovery.
+
+### P1 — Contracts and durable source identities
+
+- [ ] Add Core PSM identities, model/query/policy contracts and service build registration.
+- [ ] Implement G01 canonical anchors and node-kind-safe source lookup.
+- [ ] Specify source/data/profile/rule/policy manifest and cancellation/error contracts.
+
+**Gate:** across-process/order/reload identity tests pass; stale references reject and PHI cycles do not recurse in hashing.
+
+### P2 — Coherent Global DFG sessions and program access
+
+- [ ] Implement G02/G03/G05/G08 interfaces: paged metadata, bounded leases, target environment, machine data and cursors.
+- [ ] Add typed guard output G04 without breaking existing text-report compatibility.
+- [ ] Keep shared default query behavior unchanged; separate overlay epoch and residual completeness.
+
+**Gate:** two analysis sessions can disagree on contextual targets without changing source SSA/default registry; raw traversal yields correct matched bindings and checked table reads.
+
+### P3 — Automatic observations and value relations
+
+- [ ] Complete deterministic seed scan plus fallback coverage.
+- [ ] Add fact store, exact range/whole-value relations, use-role observations and pending dependencies.
+- [ ] Expose node lookup for unknown and interior values.
+
+**Gate:** no nominated candidates; COPY/CAST/PHI/global negative tests and op/value ID collision tests pass.
+
+### P4 — Context and symbolic memory
+
+- [ ] Implement object paths, affine expressions, abstract regions and points-to/escape constraints.
+- [ ] Add typed guard projection, epoch/lifetime state, strong/weak update and clobber logic G07.
+- [ ] Cover nested versus inline objects, arrays, globals/TLS/stack and unknown calls.
+
+**Gate:** S1.3-S1.12/S1.15 and S3.4/S3.9/S3.12 positive/negative machine contracts pass with explicit uncertainty where required.
+
+### P5 — Scalar, pointer and recursive type constraints
+
+- [ ] Implement type-use lattice/constraints, read/write capabilities, alternatives and regular recursive types.
+- [ ] Add polymorphic call bindings and conditional field-slot propagation.
+- [ ] Preserve compatible views without unifying all shared-helper callers.
+
+**Gate:** scalar/float/code/data pointer, same-shape decoy and nested closure tests pass; no false equality through PHI or generic functions.
+
+### P6 — Packed/SIMD logical fields
+
+- [ ] Integrate transparent range cursors and multi-consumer demand propagation.
+- [ ] Preserve byte overlap, endian projection, logical-use evidence, computed updates and store coverage.
+- [ ] Add packed and wide-copy semantic reports.
+
+**Gate:** full observable packed layouts recovered; no computed exact-copy claim, artificial sink requirement, erased overlap or unrelated-lane tag propagation.
+
+### P7 — Dispatch feedback and hierarchy evidence
+
+- [ ] Implement table/slot target discovery, context-qualified target proofs and productive overlay rounds.
+- [ ] Add construction/destruction lifecycle and multiple/virtual base/covariant-return relations.
+- [ ] Implement ABI-specific optional table metadata schemas; preserve callback/union alternatives.
+
+**Gate:** all S2 and relevant S3 virtual cases pass, including automatic two-step target discovery and data-only vbtable revision.
+
+### P8 — Recursive boundary solver and acceleration
+
+- [ ] Implement G06 iterative call/value/memory SCC solving and matched continuation summaries.
+- [ ] Differential-test raw versus generated summaries.
+- [ ] Add deterministic widening/certification invalidation and no cyclic self-support.
+- [ ] Add explicit exceptional/noreturn capability G10 and conservative unsupported transfers.
+
+**Gate:** 10k relay, repeated return callsites, indirect recursion and exception/tail negatives pass without host stack growth or context contamination.
+
+### P9 — Layout and semantic tag projections
+
+- [ ] Produce field/type/hierarchy candidate views with complete supports and unknown extents.
+- [ ] Add scoped semantic assignments and reviewed arithmetic/tag policies.
+- [ ] Implement explain for included and missing results.
+
+**Gate:** Ammo and nested/variant tag tests pass; hierarchy assertions have evidence tiers rather than source-name matching.
+
+### P10 — Compact persistence and graph eviction
+
+- [ ] Complete spillable fact/context/proof tables, generation-qualified node indexes and deterministic compaction.
+- [ ] Serialize/reload model independently of source-body residency; implement atomic publication.
+- [ ] Validate malformed/stale inputs and memory/disk budget outcomes.
+
+**Gate:** same semantic queries after all idle graph bodies are evicted; exact provenance reload works; cancellation/disk errors preserve previous generation.
+
+### P11 — Complete mandatory stress program and snapshot sequence
+
+- [ ] Finish every S1/S2/S3 variant, all canonical mini-fixtures, M0-M21 outcomes and composed mega program.
+- [ ] Generate both reports for each scenario with source oracles, actual P-code and all required route checks.
+- [ ] Add real MSVC compiler-lowering track and configured cross-platform ABI lanes.
+
+**Gate:** MUST/MUST NOT contracts pass for all supported machine cases; intrinsically ambiguous cases return specified MAY/Unknown. All goldens and Mermaid blocks verify.
+
+### P12 — Scale and release audit
+
+- [ ] Run full L1-L11 workloads and the 200k-function tier with measured representative density.
+- [ ] Record working set, model size, worklist growth, query latency and bounded conservative degradation.
+- [ ] Run the real-program smoke/scoring tier and audit false object/type merges.
+- [ ] Review all reports against independent machine expectations and document remaining unsupported capabilities.
+
+**Gate:** no graph cloning per invocation, no target-only SSA rebuilds, no silent budget loss, reproducible model content and verified scoped partial results. Scale claims include measured node/fact counts and machine profile, not only function count.
+
+### 20.1 Validation workflow during implementation
+
+Use the new focused wrapper mode and GoogleTest filters for the changed feature. Run directly affected Global DFG tests when its contracts/resolver change. Do not use build.bat all as an iteration loop.
+
+Golden workflow:
+
+    build.bat class_recovery --test --gtest_filter=<affected cases>
+    inspect generated-vs-golden differences and machine oracle
+    build.bat class_recovery --test --gtest_filter=<affected cases> --snapshot-mode=rewrite
+    build.bat class_recovery --test --gtest_filter=<affected cases> --snapshot-mode=verify
+
+The exact class_recovery mode is to be added in P1. This planning task does not run it or claim these tests already exist.
+
+At release, run the complete service suite, directly dependent Global DFG cases, required compiler lane, large scale tier and report parser validation. Builds/tests receive finite timeouts/cancellation support and recorded durations.
+
+## 21. Risks, limits, and explicit non-shortcuts
+
+| Risk | Design response and required evidence |
+|---|---|
+| Source type information was erased | Preserve compatible interpretations and evidence tiers; no universal perfect-recovery promise |
+| Object identity confused with type equality | Separate relations, lifetimes and context views; repeated-call/linked-list/decoy negatives |
+| Single helper merges unrelated types | Polymorphic summaries and invocation bindings |
+| Growing targets break must facts | May closure/certification strata with explicit dependency epochs |
+| Alias analysis misses a mutation | Unknown external regions, weak updates, byte overlap and explicit effect limits |
+| Context explosion | Factored templates, bounded predicate/context domains and scoped Unknown |
+| Whole-model compactness still consumes GB | Byte-accounted memory/disk budgets, spillable tables and realistic 100M-occurrence sizing |
+| Runtime graph eviction breaks provenance | Durable anchor directories and separate immutable body repository |
+| Packed fields collapse into whole-word types | Physical-span/logical-range distinction and use-driven transparent flow |
+| Same shape or vtable code is treated as inheritance | Distinct table/function/type identities and independent hierarchy evidence |
+| Circular rules fabricate proof | Grounded support closure and SCC no-self-support validation |
+| Same engine twice appears to prove correctness | Independent machine oracles and small reference evaluators |
+| Report looks plausible but routes are wrong | Exact anchor/range/context assertions, real Mermaid parsing and report review |
+| Concurrent/mutable/self-modifying code | Model capabilities and epochs; preserve external unknown rather than static closed-world claims |
+
+No fixture-specific addresses, names, offsets, discriminator literals or class-count recipes in production rules. No decompiler source AST/type oracle as an input. No timeless merge of every writer to a global. No pointer/contents conflation. No target count interpreted as target exhaustiveness. No complete source layout inferred from unobserved gaps.
+
+## 22. Research basis and decision rationale
+
+The following are supporting primary sources, not dependencies or promises to port another analyzer.
+
+- The realizable-path formulation in [Reps, Sagiv and Horwitz, Interprocedural Dataflow Analysis via Graph Reachability](https://research.cs.wisc.edu/wpis/papers/diku-tr94-14.pdf) motivates preserving matched calls and returns. Its finite/distributive assumptions are restrictive; the full PSM with alias/type/context reasoning is not claimed to be one IFDS problem or to inherit its polynomial bound.
+- [Noonan, Loginov and Cok, Polymorphic Type Inference for Machine Code](https://arxiv.org/abs/1603.05495) motivates recursive types, polymorphism and subtyping for erased binary types. This plan uses those requirements to reject global type unification through generic helpers.
+- [Smith, BinSub](https://arxiv.org/abs/2409.01841) motivates evaluating algebraic subtype constraints as the type-solver foundation. The proposed implementation must demonstrate its own correctness and scale; the paper's benchmark results are not predictions for this repository.
+- [LLVM MemorySSA](https://www.llvm.org/docs/MemorySSA.html) motivates sparse versioned memory dependencies and alias-aware clobber walking. LLVM's documented MemorySSA is intraprocedural; the session-based interprocedural memory/context integration here is a separate project design.
+
+The recommended implementation is a typed evidence/constraint model with context-sensitive views and sparse relational fixed points. It satisfies the requested “groups” use case while preserving the distinctions needed for trustworthy class recovery, scalar types and semantic tags.
