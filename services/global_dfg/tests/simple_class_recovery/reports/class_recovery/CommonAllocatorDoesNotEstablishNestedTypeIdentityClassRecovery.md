@@ -55,7 +55,7 @@ void *opaque_raw_allocator(size_t byte_count);
 ## Recovery status
 
 - Incomplete: **no**
-- Visited states: **8**
+- Visited states: **20**
 - Target snapshot revision: **3**
 - Incomplete reasons: **none**
 

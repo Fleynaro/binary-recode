@@ -2,7 +2,8 @@
 
 This directory contains a test-only analysis client built on the public Global DFG service. It demonstrates how local
 memory facts, interprocedural discriminator queries, bounded address reasoning, and evidence aggregation can support
-a small class-like layout recovery experiment. The analyzer is intentionally not part of `ReCode::GlobalDfg`, is not
+a small class-like layout recovery experiment, including packed bitfields derived from Transparent value-flow routes.
+The analyzer is intentionally not part of `ReCode::GlobalDfg`, is not
 exported through Core contracts, and does not define the production type-recovery direction for the project.
 
 ## Contents
@@ -11,10 +12,16 @@ exported through Core contracts, and does not define the production type-recover
 - [class_recovery_contracts.cppm](class_recovery_contracts.cppm) defines example-local candidate, policy, evidence, and
   recovered-layout records. This module is compiled only by the test target.
 - [class_recovery_integration_tests.cppm](class_recovery_integration_tests.cppm) owns the large Low P-code program,
-  independent source-layout oracle, traversal assertions, telemetry assertions, and the two primary report views.
+  packed-structure fixture, independent source-layout oracles, traversal assertions, telemetry assertions, and report
+  renderers for both ordinary graph behavior and recovered byte/bit layouts.
 - [class_recovery_boundary_integration_tests.cppm](class_recovery_boundary_integration_tests.cppm) covers overwritten
   self-pointer provenance and incompatible nested layouts reached through one allocator.
 - [CLASS_RECOVERY.md](CLASS_RECOVERY.md) documents the sample algorithm, evidence model, precision limits, and reports.
+- [reports/class_recovery/PackedStructBitFieldClassRecovery.md](reports/class_recovery/PackedStructBitFieldClassRecovery.md)
+  compares the three recovered ranges `[0,3)`, `[3,10)`, and `[10,16)` against the fixture-only packed declaration
+  and visualizes their exact extraction and computed update routes.
+- [reports/class_recovery/PackedStructBitFieldClassRecoveryGlobalDfg.md](reports/class_recovery/PackedStructBitFieldClassRecoveryGlobalDfg.md)
+  shows the full two-byte LOAD/STORE graph plus forward extraction and backward update value-flow diagrams.
 - [reports/class_recovery/](reports/class_recovery/) contains the checked-in class and companion DFG snapshots owned
   by this example.
 - [../README.md](../README.md) describes the complete Global DFG service test suite and its ordinary reports.

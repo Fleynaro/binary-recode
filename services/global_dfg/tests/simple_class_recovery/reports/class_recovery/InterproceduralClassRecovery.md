@@ -8,13 +8,18 @@ The analyzer sees only Low P-code and Global DFG records. Generic recovered iden
 |---|---:|
 | Recovered type-like layouts | 11 |
 | Retained memory-access evidence | 47 |
-| Visited graph/query states | 82 |
+| Recovered logical bit fields | 0 |
+| Transparent value-flow queries | 26 |
+| Value-flow transitions examined | 26 |
+| Visited graph/query states | 134 |
 | Coherent target snapshot | 28 |
 | Completeness | complete |
 | Oracle fields matched | 20 / 20 |
 | Extra recovered ranges | 0 |
 
 No recovery budget or modeling limit was reported.
+
+Packed-field value-flow analysis: partial. Reasons: `packed_value_flow:unmodeled_dependency_relation`, `packed_value_flow:unsupported_value_transfer`, `packed_value_flow_incomplete`
 
 ## Independent source-model oracle
 

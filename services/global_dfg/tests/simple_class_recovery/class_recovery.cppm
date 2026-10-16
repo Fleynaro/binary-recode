@@ -435,6 +435,17 @@ void add_incomplete_reason(GlobalDfgClassRecoveryResult& result, std::string rea
         result.incomplete_reasons.push_back(std::move(reason));
 }
 
+/// Records a partial packed-field pass without changing the completeness of byte-layout recovery.
+/// @param result Mutable recovery result whose value-flow boundary is being described.
+/// @param reason Stable value-flow or query-budget reason code.
+/// @return No value; the reason is retained once and the packed-field status becomes partial.
+void add_bit_field_incomplete_reason(GlobalDfgClassRecoveryResult& result, std::string reason) {
+    result.bit_field_analysis_incomplete = true;
+    if (std::ranges::find(result.bit_field_incomplete_reasons, reason) ==
+        result.bit_field_incomplete_reasons.end())
+        result.bit_field_incomplete_reasons.push_back(std::move(reason));
+}
+
 /// Groups retained evidence rows by byte range while preserving read/write and variant counts.
 /// @param evidence Access observations belonging to one candidate layout.
 /// @return Deterministically ordered aggregate field ranges.
@@ -470,12 +481,246 @@ aggregate_fields(std::span<const GlobalDfgClassFieldEvidence> evidence) {
     return fields;
 }
 
+/// Describes one terminal logical value and the exact bits it selects from a packed memory container.
+struct PackedBitSelection final {
+    /// SSA value whose downstream exact consumers no longer perform another range-only transformation.
+    GlobalDfgId selected_value{};
+    /// Bit interval in the original LOAD result, not in an intermediate shifted or masked value.
+    GlobalDfgBitRange bit_range;
+    /// Exact transitions along the selected path, retaining operation witnesses for reports and audits.
+    std::vector<GlobalDfgValueFlowTransition> route;
+};
+
+/// Returns whether a semantic edge proves a payload range map suitable for layout inference.
+/// @param transition Candidate Global DFG transition returned by transparent value-flow traversal.
+/// @param graph Immutable graph whose local values define this packed-memory query.
+/// @return True only for local payload transitions with exact supported bit mapping and value endpoints.
+[[nodiscard]] bool is_exact_local_payload_transition(const GlobalDfgValueFlowTransition& transition,
+                                                     const GlobalDfgLocalGraph& graph) {
+    if (!transition.source || transition.source->is_operation ||
+        transition.source->function != graph.function ||
+        transition.source->graph_version != graph.graph_version ||
+        transition.destination.function != graph.function ||
+        transition.destination.graph_version != graph.graph_version ||
+        transition.role != GlobalDfgValueFlowRole::payload ||
+        transition.precision != GlobalDfgValueFlowPrecision::exact_mapping)
+        return false;
+    // Computed support and unknown semantics can describe influence, but they do not prove a field bit position.
+    return transition.semantics == GlobalDfgValueFlowSemantics::exact_identity ||
+           transition.semantics == GlobalDfgValueFlowSemantics::extraction_or_composition ||
+           transition.semantics == GlobalDfgValueFlowSemantics::inversion;
+}
+
+/// Adds a bit interval while coalescing duplicates and overlap without changing half-open coordinates.
+/// @param ranges Existing normalized value-bit intervals.
+/// @param added New nonempty interval to insert.
+/// @return No value; ranges remain sorted and disjoint after insertion.
+void merge_bit_range(std::vector<GlobalDfgBitRange>& ranges, GlobalDfgBitRange added) {
+    if (added.begin_bit >= added.end_bit)
+        return;
+    ranges.push_back(added);
+    std::ranges::sort(ranges, [](const auto& left, const auto& right) {
+        return std::tie(left.begin_bit, left.end_bit) < std::tie(right.begin_bit, right.end_bit);
+    });
+    std::vector<GlobalDfgBitRange> merged;
+    merged.reserve(ranges.size());
+    for (const auto& range : ranges) {
+        if (!merged.empty() && range.begin_bit <= merged.back().end_bit)
+            merged.back().end_bit = std::max(merged.back().end_bit, range.end_bit);
+        else
+            merged.push_back(range);
+    }
+    ranges = std::move(merged);
+}
+
+/// Maps demanded destination intervals backward through one exact piecewise bit-range transition.
+/// @param transition Exact semantic relation being traversed toward its source.
+/// @param demanded Destination intervals currently known to contribute to a selected value.
+/// @return Source intervals whose bits map one-to-one to the demanded destination bits.
+[[nodiscard]] std::vector<GlobalDfgBitRange> map_exact_ranges_backward(
+    const GlobalDfgValueFlowTransition& transition, std::span<const GlobalDfgBitRange> demanded) {
+    std::vector<GlobalDfgBitRange> mapped;
+    if (transition.source_ranges.empty() ||
+        transition.source_ranges.size() != transition.destination_ranges.size())
+        return mapped;
+    for (std::size_t mapping_index = 0U; mapping_index < transition.source_ranges.size(); ++mapping_index) {
+        const auto& source = transition.source_ranges[mapping_index];
+        const auto& destination = transition.destination_ranges[mapping_index];
+        const auto source_width = source.end_bit - source.begin_bit;
+        const auto destination_width = destination.end_bit - destination.begin_bit;
+        // Repetition and widening require different semantics and must not be flattened into a field offset.
+        if (source_width != destination_width)
+            continue;
+        for (const auto& selected : demanded) {
+            const auto begin = std::max(selected.begin_bit, destination.begin_bit);
+            const auto end = std::min(selected.end_bit, destination.end_bit);
+            if (begin >= end)
+                continue;
+            const auto source_begin = source.begin_bit + (begin - destination.begin_bit);
+            merge_bit_range(mapped, GlobalDfgBitRange{source_begin, source_begin + (end - begin)});
+        }
+    }
+    return mapped;
+}
+
+/// Finds terminal exact bit selections that originate in one fixed-width memory LOAD result.
+/// @param graph Immutable local graph that owns every returned transition endpoint.
+/// @param container_value SSA value produced by the packed storage LOAD.
+/// @param flow Complete or partial forward value-flow result rooted at the container value.
+/// @return Exact bit selections at the outer edge of extraction/composition paths; computed paths are excluded.
+[[nodiscard]] std::vector<PackedBitSelection> find_terminal_packed_bit_selections(
+    const GlobalDfgLocalGraph& graph, GlobalDfgId container_value,
+    const GlobalDfgValueFlowResult& flow) {
+    using LocalNodeKey = std::pair<GlobalDfgId, bool>;
+    const auto node_key = [](const GlobalDfgNodeRef& node) -> LocalNodeKey {
+        return {node.id, node.is_operation};
+    };
+    std::vector<std::size_t> exact_transition_indices;
+    std::map<LocalNodeKey, std::vector<std::size_t>> incoming;
+    std::set<LocalNodeKey> exact_consumers;
+    std::unordered_set<GlobalDfgId> stored_container_values;
+    for (const auto& access : graph.memory_accesses)
+        if (access.is_write && access.content_value && access.size_bytes > 0U)
+            stored_container_values.insert(*access.content_value);
+    for (std::size_t index = 0U; index < flow.transitions.size(); ++index) {
+        const auto& transition = flow.transitions[index];
+        if (!is_exact_local_payload_transition(transition, graph))
+            continue;
+        exact_transition_indices.push_back(index);
+        incoming[node_key(transition.destination)].push_back(index);
+        exact_consumers.insert(node_key(*transition.source));
+    }
+
+    std::vector<PackedBitSelection> selections;
+    std::unordered_set<GlobalDfgId> inspected_terminal_values;
+    for (const auto& node : flow.nodes) {
+        const auto terminal_id = node.id;
+        if (node.is_operation || node.function != graph.function ||
+            node.graph_version != graph.graph_version || !inspected_terminal_values.insert(terminal_id).second)
+            continue;
+        if (terminal_id == container_value || exact_consumers.contains(node_key(node)) ||
+            stored_container_values.contains(terminal_id))
+            continue;
+        const auto terminal_value = find_value(graph, terminal_id);
+        const auto terminal_edges = incoming.find(node_key(node));
+        if (terminal_value == graph.values.end() || !terminal_value->storage ||
+            terminal_edges == incoming.end())
+            continue;
+
+        std::vector<GlobalDfgBitRange> initial_demand;
+        for (const auto edge_index : terminal_edges->second)
+            for (const auto& range : flow.transitions[edge_index].destination_ranges)
+                merge_bit_range(initial_demand, range);
+        if (initial_demand.empty())
+            continue;
+
+        struct PendingRange final {
+            /// Local SSA value whose demanded bits are propagated toward the memory container.
+            GlobalDfgId value{};
+            /// Node kind keeps an operation identity distinct from an SSA value with the same numeric ID.
+            bool is_operation{};
+            /// Demanded half-open bits in that value's local coordinates.
+            GlobalDfgBitRange range;
+        };
+        std::deque<PendingRange> pending;
+        for (const auto& range : initial_demand)
+            pending.push_back(PendingRange{terminal_id, false, range});
+        std::set<std::tuple<GlobalDfgId, bool, std::uint32_t, std::uint32_t>> visited;
+        std::vector<GlobalDfgBitRange> container_ranges;
+        std::vector<std::size_t> route_indices;
+        while (!pending.empty()) {
+            const auto current = pending.front();
+            pending.pop_front();
+            if (!visited.emplace(current.value, current.is_operation, current.range.begin_bit,
+                                 current.range.end_bit).second)
+                continue;
+            const auto parents = incoming.find(LocalNodeKey{current.value, current.is_operation});
+            if (parents == incoming.end())
+                continue;
+            const std::array<GlobalDfgBitRange, 1U> demanded{current.range};
+            for (const auto edge_index : parents->second) {
+                const auto& transition = flow.transitions[edge_index];
+                const auto mapped = map_exact_ranges_backward(transition, demanded);
+                if (mapped.empty())
+                    continue;
+                route_indices.push_back(edge_index);
+                const auto source_key = node_key(*transition.source);
+                if (source_key == LocalNodeKey{container_value, false}) {
+                    for (const auto& range : mapped)
+                        merge_bit_range(container_ranges, range);
+                    continue;
+                }
+                for (const auto& range : mapped)
+                    pending.push_back(PendingRange{transition.source->id, transition.source->is_operation, range});
+            }
+        }
+
+        const auto container = find_value(graph, container_value);
+        if (container == graph.values.end() || !container->storage ||
+            container->storage->size > std::numeric_limits<std::uint32_t>::max() / 8U)
+            continue;
+        const auto container_width = container->storage->size * 8U;
+        for (const auto& range : container_ranges) {
+            // A full-width copy describes the container, not a packed logical member within that container.
+            if (range.begin_bit >= range.end_bit || range.end_bit > container_width ||
+                (range.begin_bit == 0U && range.end_bit == container_width))
+                continue;
+            std::vector<GlobalDfgValueFlowTransition> route;
+            for (const auto edge_index : exact_transition_indices)
+                if (std::ranges::find(route_indices, edge_index) != route_indices.end())
+                    route.push_back(flow.transitions[edge_index]);
+            selections.push_back(PackedBitSelection{terminal_id, range, std::move(route)});
+        }
+    }
+    std::ranges::sort(selections, [](const auto& left, const auto& right) {
+        return std::tie(left.bit_range.begin_bit, left.bit_range.end_bit, left.selected_value) <
+               std::tie(right.bit_range.begin_bit, right.bit_range.end_bit, right.selected_value);
+    });
+    selections.erase(std::unique(selections.begin(), selections.end(), [](const auto& left, const auto& right) {
+                         return left.bit_range == right.bit_range;
+                     }), selections.end());
+    return selections;
+}
+
+/// Aggregates exact packed-field observations by containing byte range and logical bit interval.
+/// @param evidence Machine observations from one recovered candidate layout.
+/// @return Stable map keyed by physical offset/width and logical half-open bit range.
+[[nodiscard]] std::map<std::tuple<std::int64_t, std::uint32_t, std::uint32_t, std::uint32_t>,
+                        GlobalDfgRecoveredBitField>
+aggregate_bit_fields(std::span<const GlobalDfgClassBitFieldEvidence> evidence) {
+    std::map<std::tuple<std::int64_t, std::uint32_t, std::uint32_t, std::uint32_t>, GlobalDfgRecoveredBitField> fields;
+    for (const auto& observation : evidence) {
+        const auto key = std::tuple{observation.field_offset, observation.storage_width_bytes,
+                                    observation.bit_range.begin_bit, observation.bit_range.end_bit};
+        auto& field = fields[key];
+        field.offset = observation.field_offset;
+        field.storage_width_bytes = observation.storage_width_bytes;
+        field.bit_range = observation.bit_range;
+        ++field.evidence_count;
+        if (observation.is_write)
+            ++field.write_count;
+        else
+            ++field.read_count;
+        field.discriminator_values.insert(field.discriminator_values.end(), observation.discriminator_values.begin(),
+                                          observation.discriminator_values.end());
+    }
+    for (auto& [key, field] : fields) {
+        static_cast<void>(key);
+        std::ranges::sort(field.discriminator_values);
+        const auto unique_end = std::ranges::unique(field.discriminator_values).begin();
+        field.discriminator_values.erase(unique_end, field.discriminator_values.end());
+    }
+    return fields;
+}
+
 } // namespace recode::services::global_dfg::simple_class_recovery::detail
 
 export namespace recode::services::global_dfg::simple_class_recovery {
 
 /// Recovers generic class-like layouts from bounded Global DFG memory and call-context evidence.
-/// The referenced graph service must outlive this analyzer; its public query contract is the only graph dependency.
+/// It also consumes exact Transparent bit-range value-flow paths to infer logical packed fields without decoding
+/// P-code opcodes itself. The referenced graph service must outlive this analyzer; its public query contract is the
+/// only graph dependency.
 class GlobalDfgClassRecoveryAnalyzer final {
 public:
     /// Binds this analyzer to one project-local Global DFG service.
@@ -483,9 +728,9 @@ public:
     explicit GlobalDfgClassRecoveryAnalyzer(
         const recode::core::contracts::IGlobalDataFlowService& service) noexcept : service_(&service) {}
 
-    /// Collects pointer-based access evidence, applies bounded same-block constructor tags, and aggregates variants.
+    /// Collects pointer-based access and transparent packed-bit evidence, applies constructor tags, and aggregates layouts.
     /// @param candidates Candidate receiver roots and opaque family grouping keys supplied by the caller.
-    /// @param policy Explicit candidate, evidence, pointer-depth, and nested query budgets.
+    /// @param policy Explicit candidate, evidence, value-flow query, pointer-depth, and nested query budgets.
     /// @return Machine-derived recovered layouts, raw evidence, and any bounded incompleteness.
     /// @errors Returns invalid_argument for malformed candidates/budgets and the originating graph diagnostic when a
     /// requested graph cannot be loaded.
@@ -497,10 +742,13 @@ public:
         using namespace recode::services::global_dfg::simple_class_recovery;
         namespace telemetry = recode::runtime::telemetry;
         using detail::add_incomplete_reason;
+        using detail::add_bit_field_incomplete_reason;
+        using detail::aggregate_bit_fields;
         using detail::aggregate_fields;
         using detail::depends_on_candidate;
         using detail::direct_call_forwards_bound_pointer_input;
         using detail::direct_call_source_for_value;
+        using detail::find_terminal_packed_bit_selections;
         using detail::find_operation;
         using detail::find_value;
         using detail::resolve_address;
@@ -510,7 +758,7 @@ public:
         GlobalDfgClassRecoveryResult result;
         if (candidates.empty() || candidates.size() > policy.maximum_candidates ||
             policy.maximum_candidates == 0U || policy.maximum_evidence == 0U ||
-            policy.maximum_pointer_depth == 0U) {
+            policy.maximum_pointer_depth == 0U || policy.maximum_value_flow_queries == 0U) {
             const auto error = Error::make(DiagnosticCode::invalid_argument,
                                            "Class recovery request has invalid candidates or work limits",
                                            "Supply one or more bounded candidate graphs and positive evidence limits.");
@@ -521,8 +769,10 @@ public:
         }
 
         std::map<std::string, std::vector<GlobalDfgClassFieldEvidence>> evidence_by_family;
+        std::map<std::string, std::vector<GlobalDfgClassBitFieldEvidence>> bit_field_evidence_by_family;
         using NestedLayoutKey = std::pair<std::string, std::vector<std::int64_t>>;
         std::map<NestedLayoutKey, std::vector<GlobalDfgClassFieldEvidence>> evidence_by_nested_layout;
+        std::map<NestedLayoutKey, std::vector<GlobalDfgClassBitFieldEvidence>> bit_field_evidence_by_nested_layout;
         using FamilyOffsetKey = std::pair<std::string, std::int64_t>;
         std::map<FamilyOffsetKey, std::set<std::uint64_t>> constructor_targets_by_pointer_field;
         std::map<FamilyOffsetKey, std::set<std::uint64_t>> self_pointer_tags_by_field;
@@ -533,6 +783,7 @@ public:
         std::uint64_t expected_target_snapshot = 0U;
         bool have_target_snapshot = false;
         std::size_t scanned_accesses = 0U;
+        std::size_t value_flow_queries = 0U;
 
         /// Retains one coherent graph/query revision so family discriminator facts are known before any field scan.
         struct CandidateFacts final {
@@ -798,6 +1049,175 @@ public:
                     if (!proves_self_pointer)
                         fields_with_nonself_pointer_stores.insert(key);
                 }
+                if (!access.is_write && access.content_value) {
+                    if (value_flow_queries >= policy.maximum_value_flow_queries) {
+                        add_bit_field_incomplete_reason(result, "class_recovery_value_flow_budget");
+                    } else {
+                        const auto loaded_value = find_value(graph, *access.content_value);
+                        if (loaded_value != graph.values.end() && loaded_value->storage &&
+                            loaded_value->storage->size == access.size_bytes) {
+                            telemetry::Span bit_range_span{"global_dfg.class_recovery.bit_range_query",
+                                                           telemetry::current_operation_id(),
+                                                           telemetry::SpanKind::internal, "global_dfg"};
+                            bit_range_span.attribute("recode.global_dfg.graph_version",
+                                                     static_cast<std::int64_t>(graph.graph_version));
+                            bit_range_span.attribute("recode.global_dfg.recovery.container_width_bytes",
+                                                     static_cast<std::int64_t>(access.size_bytes));
+                            bit_range_span.attribute("recode.global_dfg.recovery.memory_access_id",
+                                                     static_cast<std::int64_t>(access.id));
+                            auto flow_policy = GlobalDfgValueFlowPolicy{};
+                            flow_policy.query = policy.query;
+                            flow_policy.query.expected_graph_version = graph.graph_version;
+                            if (have_target_snapshot)
+                                flow_policy.query.expected_target_snapshot_version = expected_target_snapshot;
+                            const auto flow = service_->forward_value_flow(
+                                GlobalDfgValueFlowOrigin{graph.function, *access.content_value,
+                                                         graph.graph_version, {}},
+                                flow_policy);
+                            ++value_flow_queries;
+                            result.value_flow_query_count = value_flow_queries;
+                            result.value_flow_transition_count += flow.transitions.size();
+                            result.visited_states += flow.visited_states;
+                            bit_range_span.attribute("recode.global_dfg.value_flow.transition_count",
+                                                     static_cast<std::int64_t>(flow.transitions.size()));
+                            bit_range_span.attribute("recode.global_dfg.value_flow.visited_states",
+                                                     static_cast<std::int64_t>(flow.visited_states));
+                            bit_range_span.attribute("recode.global_dfg.value_flow.incomplete", flow.incomplete);
+                            bit_range_span.attribute("recode.global_dfg.value_flow.incomplete_reason",
+                                                     flow.incomplete_reason);
+                            const auto selections = find_terminal_packed_bit_selections(
+                                graph, *access.content_value, flow);
+                            bit_range_span.attribute("recode.global_dfg.recovery.packed_field_count",
+                                                     static_cast<std::int64_t>(selections.size()));
+                            bit_range_span.result(flow.incomplete ? "partial" : "ok");
+                            if (flow.incomplete) {
+                                add_bit_field_incomplete_reason(result, "packed_value_flow_incomplete");
+                                if (!flow.incomplete_reason.empty())
+                                    add_bit_field_incomplete_reason(
+                                        result, "packed_value_flow:" + flow.incomplete_reason);
+                            }
+                            for (const auto& selection : selections) {
+                                GlobalDfgClassBitFieldEvidence bit_evidence;
+                                bit_evidence.family_id = candidate.family_id;
+                                bit_evidence.function = graph.function;
+                                bit_evidence.graph_version = graph.graph_version;
+                                bit_evidence.memory_access = access.id;
+                                bit_evidence.container_value = *access.content_value;
+                                bit_evidence.selected_value = selection.selected_value;
+                                bit_evidence.field_offset = field_offset;
+                                bit_evidence.storage_width_bytes = access.size_bytes;
+                                bit_evidence.bit_range = selection.bit_range;
+                                bit_evidence.pointer_chain = evidence.pointer_chain;
+                                bit_evidence.discriminator_values = evidence.discriminator_values;
+                                bit_evidence.value_flow_route = selection.route;
+                                bit_field_evidence_by_family[candidate.family_id].push_back(bit_evidence);
+                                result.bit_field_evidence.push_back(std::move(bit_evidence));
+                            }
+                            telemetry::log(telemetry::Severity::debug, "global_dfg",
+                                           "Packed field ranges derived from transparent value flow",
+                                           std::array{
+                                               telemetry::Field{"recode.global_dfg.value_flow.transition_count",
+                                                                static_cast<std::int64_t>(flow.transitions.size())},
+                                               telemetry::Field{"recode.global_dfg.recovery.packed_field_count",
+                                                                static_cast<std::int64_t>(selections.size())},
+                                               telemetry::Field{"recode.global_dfg.value_flow.incomplete",
+                                                                flow.incomplete}});
+                        }
+                    }
+                }
+                if (access.is_write && access.content_value) {
+                    const auto content = find_value(graph, *access.content_value);
+                    const auto previous_fields = bit_field_evidence_by_family.find(candidate.family_id);
+                    if (content != graph.values.end() && content->storage &&
+                        content->storage->size == access.size_bytes &&
+                        previous_fields != bit_field_evidence_by_family.end()) {
+                        std::vector<GlobalDfgBitRange> covered_ranges;
+                        for (const auto& previous : previous_fields->second)
+                            if (!previous.is_write && previous.function == graph.function &&
+                                previous.graph_version == graph.graph_version &&
+                                previous.field_offset == field_offset &&
+                                previous.storage_width_bytes == access.size_bytes &&
+                                previous.pointer_chain == evidence.pointer_chain &&
+                                previous.discriminator_values == evidence.discriminator_values)
+                                // Adjacent fields can share one container but remain separate logical members.
+                                // Merge only duplicate observations here; joining touching ranges would erase
+                                // the field boundary before the STORE coverage query is issued.
+                                if (std::ranges::find(covered_ranges, previous.bit_range) == covered_ranges.end())
+                                    covered_ranges.push_back(previous.bit_range);
+                        std::ranges::sort(covered_ranges, {}, &GlobalDfgBitRange::begin_bit);
+                        for (const auto range : covered_ranges) {
+                            if (value_flow_queries >= policy.maximum_value_flow_queries) {
+                                add_bit_field_incomplete_reason(result, "class_recovery_value_flow_budget");
+                                break;
+                            }
+                            telemetry::Span write_flow_span{"global_dfg.class_recovery.bit_range_write_query",
+                                                            telemetry::current_operation_id(),
+                                                            telemetry::SpanKind::internal, "global_dfg"};
+                            write_flow_span.attribute("recode.global_dfg.graph_version",
+                                                      static_cast<std::int64_t>(graph.graph_version));
+                            write_flow_span.attribute("recode.global_dfg.recovery.memory_access_id",
+                                                      static_cast<std::int64_t>(access.id));
+                            write_flow_span.attribute("recode.global_dfg.recovery.storage_width_bytes",
+                                                      static_cast<std::int64_t>(access.size_bytes));
+                            write_flow_span.attribute("recode.global_dfg.recovery.bit_range_begin",
+                                                      static_cast<std::int64_t>(range.begin_bit));
+                            write_flow_span.attribute("recode.global_dfg.recovery.bit_range_end",
+                                                      static_cast<std::int64_t>(range.end_bit));
+                            auto flow_policy = GlobalDfgValueFlowPolicy{};
+                            flow_policy.query = policy.query;
+                            flow_policy.query.expected_graph_version = graph.graph_version;
+                            if (have_target_snapshot)
+                                flow_policy.query.expected_target_snapshot_version = expected_target_snapshot;
+                            const auto flow = service_->backward_value_flow(
+                                GlobalDfgValueFlowOrigin{graph.function, *access.content_value,
+                                                         graph.graph_version, {range}},
+                                flow_policy);
+                            ++value_flow_queries;
+                            result.value_flow_query_count = value_flow_queries;
+                            result.value_flow_transition_count += flow.transitions.size();
+                            result.visited_states += flow.visited_states;
+                            write_flow_span.attribute("recode.global_dfg.value_flow.transition_count",
+                                                      static_cast<std::int64_t>(flow.transitions.size()));
+                            write_flow_span.attribute("recode.global_dfg.value_flow.incomplete", flow.incomplete);
+                            write_flow_span.attribute("recode.global_dfg.value_flow.incomplete_reason",
+                                                      flow.incomplete_reason);
+                            write_flow_span.result(flow.incomplete ? "partial" : "ok");
+                            if (flow.incomplete) {
+                                add_bit_field_incomplete_reason(result, "packed_value_flow_incomplete");
+                                if (!flow.incomplete_reason.empty())
+                                    add_bit_field_incomplete_reason(
+                                        result, "packed_value_flow:" + flow.incomplete_reason);
+                            }
+                            GlobalDfgClassBitFieldEvidence write_evidence;
+                            write_evidence.family_id = candidate.family_id;
+                            write_evidence.function = graph.function;
+                            write_evidence.graph_version = graph.graph_version;
+                            write_evidence.memory_access = access.id;
+                            write_evidence.container_value = *access.content_value;
+                            write_evidence.selected_value = *access.content_value;
+                            write_evidence.field_offset = field_offset;
+                            write_evidence.storage_width_bytes = access.size_bytes;
+                            write_evidence.bit_range = range;
+                            write_evidence.is_write = true;
+                            write_evidence.pointer_chain = evidence.pointer_chain;
+                            write_evidence.discriminator_values = evidence.discriminator_values;
+                            write_evidence.value_flow_route = flow.transitions;
+                            bit_field_evidence_by_family[candidate.family_id].push_back(write_evidence);
+                            result.bit_field_evidence.push_back(std::move(write_evidence));
+                            telemetry::log(telemetry::Severity::debug, "global_dfg",
+                                           "Packed field range is covered by a container STORE",
+                                           std::array{
+                                               telemetry::Field{"recode.global_dfg.value_flow.transition_count",
+                                                                static_cast<std::int64_t>(flow.transitions.size())},
+                                               telemetry::Field{"recode.global_dfg.recovery.bit_range_begin",
+                                                                static_cast<std::int64_t>(range.begin_bit)},
+                                               telemetry::Field{"recode.global_dfg.recovery.bit_range_end",
+                                                                static_cast<std::int64_t>(range.end_bit)},
+                                               telemetry::Field{"recode.global_dfg.value_flow.incomplete",
+                                                                flow.incomplete}});
+                        }
+                    }
+                }
                 evidence_by_family[candidate.family_id].push_back(evidence);
                 result.evidence.push_back(std::move(evidence));
                 // Only a complete, exact write of a discriminator value already observed in this family can start
@@ -818,6 +1238,8 @@ public:
             }
             field_span.attribute("recode.global_dfg.recovery.collected_evidence_count",
                                  static_cast<std::int64_t>(result.evidence.size() - evidence_count_before_candidate));
+            field_span.attribute("recode.global_dfg.recovery.collected_bit_field_count",
+                                 static_cast<std::int64_t>(result.bit_field_evidence.size()));
             field_span.result(result.incomplete ? "partial" : "ok");
         }
 
@@ -870,12 +1292,25 @@ public:
             for (const auto& evidence : family_evidence)
                 if (!evidence.pointer_chain.empty())
                     evidence_by_nested_layout[NestedLayoutKey{family_id, evidence.pointer_chain}].push_back(evidence);
+        for (const auto& [family_id, family_evidence] : bit_field_evidence_by_family)
+            for (const auto& evidence : family_evidence)
+                if (!evidence.pointer_chain.empty())
+                    bit_field_evidence_by_nested_layout[NestedLayoutKey{family_id, evidence.pointer_chain}]
+                        .push_back(evidence);
 
         telemetry::Span aggregation_span{"global_dfg.class_recovery.aggregate",
                                          telemetry::current_operation_id(),
                                          telemetry::SpanKind::internal, "global_dfg"};
         aggregation_span.attribute("recode.global_dfg.recovery.input_evidence_count",
                                    static_cast<std::int64_t>(result.evidence.size()));
+        aggregation_span.attribute("recode.global_dfg.recovery.input_bit_field_evidence_count",
+                                   static_cast<std::int64_t>(result.bit_field_evidence.size()));
+        aggregation_span.attribute("recode.global_dfg.recovery.value_flow_query_count",
+                                   static_cast<std::int64_t>(result.value_flow_query_count));
+        aggregation_span.attribute("recode.global_dfg.recovery.bit_field_analysis_incomplete",
+                                   result.bit_field_analysis_incomplete);
+        aggregation_span.attribute("recode.global_dfg.value_flow.transition_count",
+                                   static_cast<std::int64_t>(result.value_flow_transition_count));
         // Build each root family from exact byte ranges, then split only fields with one same-object tag value.
         for (auto& [family_id, family_evidence] : evidence_by_family) {
             std::vector<GlobalDfgClassFieldEvidence> root_evidence;
@@ -938,6 +1373,40 @@ public:
                 if (!used_by_variant)
                     base.fields.push_back(field);
             }
+            std::vector<GlobalDfgClassBitFieldEvidence> root_bit_evidence;
+            if (const auto found = bit_field_evidence_by_family.find(family_id);
+                found != bit_field_evidence_by_family.end())
+                std::ranges::copy_if(found->second, std::back_inserter(root_bit_evidence),
+                                     [](const auto& item) { return item.pointer_chain.empty(); });
+            auto bit_fields = aggregate_bit_fields(root_bit_evidence);
+            for (auto& [range, field] : bit_fields) {
+                const auto& [offset, width, bit_begin, bit_end] = range;
+                static_cast<void>(width);
+                static_cast<void>(bit_begin);
+                static_cast<void>(bit_end);
+                std::vector<const GlobalDfgClassBitFieldEvidence*> matching;
+                for (const auto& observation : root_bit_evidence)
+                    if (observation.field_offset == offset &&
+                        observation.storage_width_bytes == field.storage_width_bytes &&
+                        observation.bit_range == field.bit_range)
+                        matching.push_back(&observation);
+                const bool has_untagged_use = std::ranges::any_of(matching, [](const auto* observation) {
+                    return observation->discriminator_values.empty();
+                });
+                const bool shared_across_variants = field.discriminator_values.size() > 1U;
+                const bool has_one_variant_tag = field.discriminator_values.size() == 1U && !has_untagged_use &&
+                                                  !shared_across_variants;
+                bool used_by_variant = false;
+                if (has_variant_split && has_one_variant_tag) {
+                    const auto variant = variants.find(field.discriminator_values.front());
+                    if (variant != variants.end()) {
+                        variant->second.bit_fields.push_back(field);
+                        used_by_variant = true;
+                    }
+                }
+                if (!used_by_variant)
+                    base.bit_fields.push_back(field);
+            }
             result.types.push_back(std::move(base));
             for (auto& [tag, variant] : variants) {
                 static_cast<void>(tag);
@@ -984,6 +1453,17 @@ public:
             for (const auto& [range, field] : fields) {
                 static_cast<void>(range);
                 nested.fields.push_back(field);
+            }
+            std::vector<GlobalDfgClassBitFieldEvidence> merged_bit_evidence;
+            for (const auto& family_path : family_paths) {
+                const auto found = bit_field_evidence_by_nested_layout.find(family_path);
+                if (found != bit_field_evidence_by_nested_layout.end())
+                    merged_bit_evidence.insert(merged_bit_evidence.end(), found->second.begin(), found->second.end());
+            }
+            const auto nested_bit_fields = aggregate_bit_fields(merged_bit_evidence);
+            for (const auto& [range, field] : nested_bit_fields) {
+                static_cast<void>(range);
+                nested.bit_fields.push_back(field);
             }
             if (signature.second.starts_with("constructor:") && families.size() > 1U)
                 ++constructor_linked_nested_target_count;
@@ -1036,6 +1516,7 @@ public:
         }
 
         std::ranges::sort(result.incomplete_reasons);
+        std::ranges::sort(result.bit_field_incomplete_reasons);
         std::ranges::sort(result.types, {}, &GlobalDfgRecoveredType::type_id);
         std::ranges::sort(result.evidence, [](const auto& left, const auto& right) {
             return std::tuple{left.family_id, left.pointer_chain, left.field_offset, left.access_width_bytes,
@@ -1043,18 +1524,36 @@ public:
                    std::tuple{right.family_id, right.pointer_chain, right.field_offset, right.access_width_bytes,
                               right.function.entity.value(), right.operation, right.is_write};
         });
+        std::ranges::sort(result.bit_field_evidence, [](const auto& left, const auto& right) {
+            return std::tuple{left.family_id, left.pointer_chain, left.field_offset,
+                              left.bit_range.begin_bit, left.bit_range.end_bit,
+                              left.function.entity.value(), left.is_write, left.selected_value} <
+                   std::tuple{right.family_id, right.pointer_chain, right.field_offset,
+                              right.bit_range.begin_bit, right.bit_range.end_bit,
+                              right.function.entity.value(), right.is_write, right.selected_value};
+        });
         aggregation_span.attribute("recode.global_dfg.recovery.output_type_count",
                                    static_cast<std::int64_t>(result.types.size()));
         aggregation_span.attribute("recode.global_dfg.recovery.constructor_linked_nested_target_count",
                                    static_cast<std::int64_t>(constructor_linked_nested_target_count));
         aggregation_span.attribute("recode.global_dfg.recovery.output_evidence_count",
                                    static_cast<std::int64_t>(result.evidence.size()));
+        aggregation_span.attribute("recode.global_dfg.recovery.output_bit_field_count",
+                                   static_cast<std::int64_t>(result.bit_field_evidence.size()));
         aggregation_span.attribute("recode.global_dfg.recovery.incomplete", result.incomplete);
         aggregation_span.result(result.incomplete ? "partial" : "ok");
         span.attribute("recode.global_dfg.recovery.candidate_count",
                        static_cast<std::int64_t>(candidates.size()));
         span.attribute("recode.global_dfg.recovery.evidence_count",
                        static_cast<std::int64_t>(result.evidence.size()));
+        span.attribute("recode.global_dfg.recovery.bit_field_evidence_count",
+                       static_cast<std::int64_t>(result.bit_field_evidence.size()));
+        span.attribute("recode.global_dfg.recovery.bit_field_analysis_incomplete",
+                       result.bit_field_analysis_incomplete);
+        span.attribute("recode.global_dfg.recovery.value_flow_query_count",
+                       static_cast<std::int64_t>(result.value_flow_query_count));
+        span.attribute("recode.global_dfg.value_flow.transition_count",
+                       static_cast<std::int64_t>(result.value_flow_transition_count));
         span.attribute("recode.global_dfg.recovery.type_count",
                        static_cast<std::int64_t>(result.types.size()));
         span.attribute("recode.global_dfg.recovery.visited_states",
@@ -1071,6 +1570,12 @@ public:
                                              static_cast<std::int64_t>(candidates.size())},
                            telemetry::Field{"recode.global_dfg.recovery.evidence_count",
                                              static_cast<std::int64_t>(result.evidence.size())},
+                           telemetry::Field{"recode.global_dfg.recovery.bit_field_evidence_count",
+                                             static_cast<std::int64_t>(result.bit_field_evidence.size())},
+                           telemetry::Field{"recode.global_dfg.recovery.value_flow_query_count",
+                                             static_cast<std::int64_t>(result.value_flow_query_count)},
+                           telemetry::Field{"recode.global_dfg.recovery.bit_field_analysis_incomplete",
+                                             result.bit_field_analysis_incomplete},
                            telemetry::Field{"recode.global_dfg.recovery.type_count",
                                              static_cast<std::int64_t>(result.types.size())},
                            telemetry::Field{"recode.global_dfg.recovery.incomplete", result.incomplete}});
@@ -1082,6 +1587,17 @@ public:
                                                                    result.incomplete_reasons.size())},
                                                telemetry::Field{"recode.global_dfg.recovery.evidence_count",
                                                                static_cast<std::int64_t>(result.evidence.size())}});
+        if (result.bit_field_analysis_incomplete)
+            telemetry::log_required(telemetry::Severity::warning, "global_dfg",
+                                    "Packed field recovery retained a partial value-flow boundary",
+                                    std::array{telemetry::Field{
+                                                   "recode.global_dfg.recovery.bit_field_incomplete_reason_count",
+                                                   static_cast<std::int64_t>(
+                                                       result.bit_field_incomplete_reasons.size())},
+                                               telemetry::Field{
+                                                   "recode.global_dfg.recovery.bit_field_evidence_count",
+                                                   static_cast<std::int64_t>(
+                                                       result.bit_field_evidence.size())}});
         return result;
     }
 

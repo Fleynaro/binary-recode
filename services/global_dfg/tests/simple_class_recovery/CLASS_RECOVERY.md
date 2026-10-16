@@ -4,9 +4,9 @@ This document describes a test-only class-like layout recovery example built on 
 
 ## What the analyzer recovers
 
-`GlobalDfgClassRecoveryAnalyzer` turns pointer-based Low P-code memory accesses into generic byte-range layouts. It can retain field offsets and widths, read/write counts, array strides, discriminator values, pointer paths, and provenance. It can group exact discriminator variants and link some nested pointer targets.
+`GlobalDfgClassRecoveryAnalyzer` turns pointer-based Low P-code memory accesses into generic byte-range layouts. It can retain field offsets and widths, exact logical bit ranges inside wider memory containers, read/write counts, array strides, discriminator values, pointer paths, and provenance. It can group exact discriminator variants and link some nested pointer targets.
 
-It does not infer names such as `Vehicle`, member names, source types, or C++ inheritance. Those names appear only in the integration test's independent source-model oracle. The analyzer receives caller-selected candidate roots and opaque family IDs; it does not search the whole program to discover object candidates by itself.
+It does not infer names such as `Vehicle`, bit-field member names, source types, or C++ inheritance. Those names appear only in the integration test's independent source-model oracle. The analyzer receives caller-selected candidate roots and opaque family IDs; it does not search the whole program to discover object candidates by itself.
 
 This is a test-only applied example. Its implementation is [`class_recovery.cppm`](class_recovery.cppm#L478), and its local request/result records live in [`class_recovery_contracts.cppm`](class_recovery_contracts.cppm#L14), outside the Core contract aggregate. It consumes the discriminator and caller-context query from the production Global DFG contract in [`global_dfg.cppm`](../../../../core/contracts/global_dfg.cppm#L707).
 
@@ -22,12 +22,14 @@ flowchart TD
     D["Collect discriminator facts across all candidates"]
     E["Scan candidate graph LOAD and STORE accesses"]
     F["Resolve address expression to root, offset, pointer path, or array stride"]
-    G["Attach local guard, tag, and provenance evidence"]
-    H["Rebase reads through proven self pointers"]
-    I["Aggregate root fields and split exact tag variants"]
-    J["Group nested layouts by pointer path and identity evidence"]
-    K["Return layouts, raw evidence, revisions, and incompleteness"]
-    A --> B --> C --> D --> E --> F --> G --> H --> I --> J --> K
+    G["Query transparent value flow from each rooted LOAD result"]
+    H["Compose only exact payload bit-range mappings"]
+    I["Attach local guard, tag, and operation provenance"]
+    J["Rebase reads through proven self pointers"]
+    K["Aggregate byte fields, packed ranges, and tag variants"]
+    L["Group nested layouts by pointer path and identity evidence"]
+    M["Return layouts, raw evidence, revisions, and incompleteness"]
+    A --> B --> C --> D --> E --> F --> G --> H --> I --> J --> K --> L --> M
 ```
 
 The candidate prepass and field scan live in [`recover`](class_recovery.cppm#L491). Discriminator facts are gathered before scanning candidate fields at [`class_recovery.cppm`](class_recovery.cppm#L582) and [`class_recovery.cppm`](class_recovery.cppm#L611). This pins each query to the loaded graph revision and checks that candidates use one call-target snapshot; a changed target snapshot is retained as incompleteness.
@@ -44,7 +46,7 @@ Each [`GlobalDfgClassRecoveryCandidate`](class_recovery_contracts.cppm#L14) name
 
 For example, the integration fixture supplies several graph roots under `family-entity`, each using the receiver pointer and a range beginning at `0` and ending at `0x80`. It separately supplies `family-actor`, `family-camera`, and other candidate keys. The analyzer does not decide that two differently keyed roots are one object family.
 
-The request policy bounds candidate count, retained/scanned memory evidence, and pointer-load depth. Its nested `GlobalDfgQueryPolicy` bounds the call-context queries. The contract defaults are documented in [`class_recovery_contracts.cppm`](class_recovery_contracts.cppm#L30).
+The request policy bounds candidate count, retained/scanned memory evidence, pointer-load depth, and transparent value-flow query count. Its nested `GlobalDfgQueryPolicy` bounds each contextual and value-flow traversal. The contract defaults are documented in [`class_recovery_contracts.cppm`](class_recovery_contracts.cppm#L30).
 
 ### Turning a memory address into a field path
 
@@ -99,7 +101,17 @@ In the checked-in report, the base carries the fields at `0x0`, `0x8`, and `0x10
 
 Raw observations are retained individually with function and graph revision, memory-access and operation IDs, root-relative offset, width, read/write kind, pointer chain, local guard, tags, index/stride, and provenance. The example result deliberately returns both these rows and aggregate layouts so its reports can audit why a layout exists ([`GlobalDfgClassRecoveryResult`](class_recovery_contracts.cppm#L120)).
 
-Field aggregation groups only exact `(offset, width, indexed, stride)` tuples. It counts reads and writes and unions observed discriminator values. Thus accesses at the same offset but different widths stay separate. It does not infer signedness, semantic type, packing rules, bitfields, or a source member name. The exact grouping is implemented in [`aggregate_fields`](class_recovery.cppm#L442); root and variant assignment starts in [`class_recovery.cppm`](class_recovery.cppm#L877).
+Byte-field aggregation groups only exact `(offset, width, indexed, stride)` tuples. It counts reads and writes and unions observed discriminator values. Thus accesses at the same offset but different widths stay separate. It does not infer signedness, semantic type, or a source member name. The exact grouping is implemented in [`aggregate_fields`](class_recovery.cppm#L442); root and variant assignment starts in [`class_recovery.cppm`](class_recovery.cppm#L877).
+
+### Packed fields through Transparent bit-range value flow
+
+For each candidate-rooted `LOAD` with a materialized content value, recovery asks `IGlobalDataFlowService::forward_value_flow` for the whole loaded value. It does not decode `SUBPIECE`, shifts, masks, `PIECE`, lane operations, or other transformation opcodes to guess member boundaries. Instead, it follows the service's returned semantic transitions, composes their half-open source/destination ranges, and retains a candidate only when a complete path from the load to a selected value consists of exact payload mappings. Computed dependencies, conservative support, address/selector/control edges, and unresolved mappings cannot prove a logical field range.
+
+The output distinguishes the physical byte access from its inferred logical members. For example, [`PackedStructBitFieldClassRecovery.md`](reports/class_recovery/PackedStructBitFieldClassRecovery.md) shows one two-byte access at object offset `0x20` containing `[0,3)`, `[3,10)`, and `[10,16)`. The seven-bit middle field starts at bit 3 and crosses the byte boundary. The exact routes retain `INT_RIGHT` and `INT_AND` as transformation witnesses. The analyzer names fields generically; `enabled`, `mode`, and `generation` appear only in the independent oracle column.
+
+Values that are directly stored as a full container are not themselves treated as terminal logical fields. A range becomes a logical member only when an exact extraction route reaches a selected value; merely preserving bits through a full-container recomposition is insufficient. The fixture reads and increments all three logical ranges, and the recovery report compares the complete `[0,16)` partition against the independent oracle. The ordinary DFG report still shows the complete store and backward value-flow routes. If traversal reaches an unsupported relation, exact fields already proven by returned transitions are retained, while the result separately marks packed-field analysis partial with its reason (`unmodeled_dependency_relation` in this fixture). The byte-layout completeness flag stays independent because that frontier limits only the optional bitfield pass. Partial bit evidence is not a claim that every path was analyzed.
+
+The collection, exact range composition, and aggregate records are implemented in [`class_recovery.cppm`](class_recovery.cppm#L474), and their test-only contracts are in [`class_recovery_contracts.cppm`](class_recovery_contracts.cppm#L90). The focused integration test asserts all three recovered ranges, the two-byte physical accesses, the `INT_RIGHT` mappings, conservative arithmetic boundaries, telemetry, and both reports in [`class_recovery_integration_tests.cppm`](class_recovery_integration_tests.cppm#L2746).
 
 ## Nested pointers and object identity
 
@@ -132,7 +144,8 @@ The large integration fixture builds only portable Low P-code inputs and Global 
 5. Nested reads and writes at `XXX+0x20` and `XXX+0x24` populate that target's generic layout.
 6. The Camera access `base + 0x40 + index * 4` records an indexed field base and four-byte element stride.
 7. The fifth Microsoft x64 argument demonstrates that a pointer may arrive in the callee's incoming stack slot and still be used as a candidate root after the caller's STORE and callee's LOAD are resolved.
-8. Parameter relays, return relays, and a bounded recursive call cycle appear in the companion DFG/traversal report. Those query checks validate Global DFG behavior; class recovery itself scans supplied local graph accesses and uses targeted discriminator and constructor-identity queries rather than performing a general whole-program value traversal for every field.
+8. The packed-flags method loads a 16-bit object container, reads adjacent 3-bit and unaligned 7-bit ranges, updates the latter, and stores the recomposed word. Recovery asks Transparent value flow to prove the subranges without hand-decoding mask/shift operators.
+9. Parameter relays, return relays, and a bounded recursive call cycle appear in the companion DFG/traversal report. Those query checks validate interprocedural Global DFG behavior; class recovery performs bounded value-flow queries only for candidate-rooted loads rather than searching every program value.
 
 The class test compares every required source-model range and checks that there are no extra recovered ranges. It writes two distinct views: the ordinary CFG/DFG report through `verify_function_report`, and the class-specific layouts/evidence report through `render_class_recovery_report` ([generation and assertions](class_recovery_integration_tests.cppm#L958), [fixture and report verification](class_recovery_integration_tests.cppm#L2326)). The checked-in [class recovery report](reports/class_recovery/InterproceduralClassRecovery.md) includes the oracle, recovered relationship diagram, layouts, raw accesses, array equations, interprocedural contexts, stack argument binding, traversal paths, and match results. The ordinary graph report is [`InterproceduralClassRecoveryGlobalDfg.md`](reports/class_recovery/InterproceduralClassRecoveryGlobalDfg.md).
 
@@ -159,6 +172,8 @@ Use the reports together:
 
 - [`InterproceduralClassRecoveryGlobalDfg.md`](reports/class_recovery/InterproceduralClassRecoveryGlobalDfg.md) shows local graph construction, CFG/DFG and call relationships, selected query traces, and traversal graphs.
 - [`InterproceduralClassRecovery.md`](reports/class_recovery/InterproceduralClassRecovery.md) focuses on generic recovered layouts, machine evidence, discriminator contexts, nested pointer links, and comparison with the independent source-model oracle.
+- [`PackedStructBitFieldClassRecoveryGlobalDfg.md`](reports/class_recovery/PackedStructBitFieldClassRecoveryGlobalDfg.md) visualizes the packed container's forward and backward transparent bit-range routes, including the computed update boundary.
+- [`PackedStructBitFieldClassRecovery.md`](reports/class_recovery/PackedStructBitFieldClassRecovery.md) compares the generic recovered bit ranges with the independent packed-layout oracle and draws each exact field route.
 - The two class-recovery boundary reports show cases where an intuitive link would be unsound: an overwritten self pointer and one allocator target feeding incompatible nested layouts.
 
 The class-specific report is therefore the best place to inspect *which* byte ranges recovery found and *why* they were grouped. The Global DFG report is the best place to inspect the local and interprocedural graph facts behind those observations.

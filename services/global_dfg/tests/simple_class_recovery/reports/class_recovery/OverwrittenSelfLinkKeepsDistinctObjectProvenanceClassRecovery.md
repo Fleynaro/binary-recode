@@ -41,7 +41,7 @@ uint32_t overwrite_link_method(Object *p, Other *q);
 ## Recovery status
 
 - Incomplete: **no**
-- Visited states: **10**
+- Visited states: **16**
 - Target snapshot revision: **3**
 - Incomplete reasons: **none**
 

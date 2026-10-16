@@ -40,6 +40,20 @@ struct ClassRecoveryXxxLayoutOracle {
     std::uint32_t field_0x24{};
 };
 
+/// Compiled oracle for three adjacent logical members that fill one 16-bit packed storage unit.
+struct ClassRecoveryPackedFlagsLayoutOracle final {
+    /// Reserved object prefix placing the packed unit at byte offset 0x20.
+    std::uint8_t reserved[0x20U]{};
+    /// Three-bit low flag occupying container bits [0,3) on the fixture's little-endian target.
+    std::uint16_t enabled : 3U;
+    /// Seven-bit mode beginning at bit three and crossing the byte boundary at bit eight.
+    std::uint16_t mode : 7U;
+    /// Six-bit generation value occupying the high end of the same container.
+    std::uint16_t generation : 6U;
+};
+
+static_assert(sizeof(ClassRecoveryPackedFlagsLayoutOracle) == 0x22U);
+
 /// Compiled layout counterpart for the Entity declarations printed in the independent source-model report.
 /// The typed oracle makes the target compiler's inherited-member offsets observable to the integration test.
 struct ClassRecoveryEntityLayoutOracle {
@@ -843,6 +857,137 @@ struct ClassRecoveryPathObservation final {
     return found == type.fields.end() ? nullptr : &*found;
 }
 
+/// Finds one exact packed logical range in a recovered layout.
+/// @param type Recovered object or nested-pointer layout owning the bit fields.
+/// @param offset Byte displacement of the physical storage container.
+/// @param storage_width_bytes Physical container width in bytes.
+/// @param begin_bit Inclusive least-significant-bit index expected by the oracle.
+/// @param end_bit Exclusive least-significant-bit index expected by the oracle.
+/// @return Exact recovered range or null when the analyzer did not prove it.
+[[nodiscard]] const GlobalDfgRecoveredBitField* recovered_bit_field(
+    const GlobalDfgRecoveredType& type, std::int64_t offset, std::uint32_t storage_width_bytes,
+    std::uint32_t begin_bit, std::uint32_t end_bit) {
+    const auto found = std::ranges::find_if(type.bit_fields, [&](const auto& field) {
+        return field.offset == offset && field.storage_width_bytes == storage_width_bytes &&
+               field.bit_range == GlobalDfgBitRange{begin_bit, end_bit};
+    });
+    return found == type.bit_fields.end() ? nullptr : &*found;
+}
+
+/// Escapes potentially structural Mermaid characters while preserving their rendered spelling in a label.
+/// @param value Source or destination bit-range text used in a quoted node or edge label.
+/// @return Mermaid-safe text with shape delimiters encoded as visible HTML entities.
+[[nodiscard]] std::string mermaid_bit_label(std::string_view value) {
+    std::string escaped;
+    for (const char character : value) {
+        switch (character) {
+            case '&': escaped += "&amp;"; break;
+            case '"': escaped += "&quot;"; break;
+            case '[': escaped += "&#91;"; break;
+            case ']': escaped += "&#93;"; break;
+            case '(': escaped += "&#40;"; break;
+            case ')': escaped += "&#41;"; break;
+            case '|': escaped += "&#124;"; break;
+            case '\n':
+            case '\r': escaped += "<br/>"; break;
+            default: escaped.push_back(character); break;
+        }
+    }
+    return escaped;
+}
+
+/// Formats one half-open bit interval in least-significant-bit coordinates.
+/// @param range Exact interval returned by the transparent value-flow service.
+/// @return Human-readable interval using the service's canonical half-open notation.
+[[nodiscard]] std::string bit_range_text(GlobalDfgBitRange range) {
+    return "[" + std::to_string(range.begin_bit) + "," + std::to_string(range.end_bit) + ")";
+}
+
+/// Names the semantic interpretation of one transition without changing the service's precision claim.
+/// @param semantics Public transformation category returned by Transparent value-flow traversal.
+/// @return Stable readable label suitable for the fixture's Markdown evidence.
+[[nodiscard]] std::string_view value_flow_semantics_text(GlobalDfgValueFlowSemantics semantics) noexcept {
+    switch (semantics) {
+        case GlobalDfgValueFlowSemantics::exact_identity: return "exact identity";
+        case GlobalDfgValueFlowSemantics::extraction_or_composition: return "extract or compose";
+        case GlobalDfgValueFlowSemantics::inversion: return "inversion";
+        case GlobalDfgValueFlowSemantics::sign_replication: return "sign replication";
+        case GlobalDfgValueFlowSemantics::constant_fill: return "constant fill";
+        case GlobalDfgValueFlowSemantics::computed_dependency: return "computed dependency";
+        case GlobalDfgValueFlowSemantics::unresolved_dependency: return "unresolved dependency";
+    }
+    return "unknown relation";
+}
+
+/// Names range certainty separately from a transformation's semantic category.
+/// @param precision Public precision contract returned for one value-flow transition.
+/// @return Stable exact, conservative, or unresolved label for report readers.
+[[nodiscard]] std::string_view value_flow_precision_text(GlobalDfgValueFlowPrecision precision) noexcept {
+    switch (precision) {
+        case GlobalDfgValueFlowPrecision::exact_mapping: return "exact mapping";
+        case GlobalDfgValueFlowPrecision::conservative_support: return "conservative support";
+        case GlobalDfgValueFlowPrecision::unresolved: return "unresolved range";
+    }
+    return "unknown precision";
+}
+
+/// Renders only the exact transition path retained with one recovered packed field.
+/// @param evidence Packed field evidence containing service-returned range transitions and operation witnesses.
+/// @return Mermaid flowchart with source and destination bit coordinates on each semantic edge.
+[[nodiscard]] std::string render_packed_bitfield_route(const GlobalDfgClassBitFieldEvidence& evidence,
+                                                       const GlobalDfgLocalGraph& graph) {
+    std::vector<GlobalDfgNodeRef> nodes;
+    for (const auto& transition : evidence.value_flow_route) {
+        if (transition.source && std::ranges::find(nodes, *transition.source) == nodes.end())
+            nodes.push_back(*transition.source);
+        if (std::ranges::find(nodes, transition.destination) == nodes.end())
+            nodes.push_back(transition.destination);
+    }
+    const auto node_name = [&](const GlobalDfgNodeRef& node) {
+        if (node.id == evidence.container_value && !node.is_operation)
+            return std::string{evidence.is_write ? "stored container / " : "loaded container / "} +
+                   std::to_string(evidence.storage_width_bytes * 8U) + " bits";
+        auto name = std::string{node.is_operation ? "O" : "V"} + std::to_string(node.id);
+        if (!node.is_operation) {
+            const auto value = std::ranges::find(graph.values, node.id, &GlobalDfgValue::id);
+            if (value != graph.values.end() && value->storage)
+                name += " / " + value->storage->space.name() + ":0x" +
+                        std::format("{:x}", value->storage->offset) + ":" +
+                        std::to_string(value->storage->size);
+        }
+        return name;
+    };
+    std::ostringstream output;
+    output << "flowchart LR\n";
+    for (std::size_t index = 0U; index < nodes.size(); ++index) {
+        output << "N" << index << "[\"" << mermaid_bit_label(node_name(nodes[index])) << "\"]\n";
+    }
+    for (const auto& transition : evidence.value_flow_route) {
+        if (!transition.source)
+            continue;
+        const auto source = static_cast<std::size_t>(std::ranges::find(nodes, *transition.source) - nodes.begin());
+        const auto destination = static_cast<std::size_t>(
+            std::ranges::find(nodes, transition.destination) - nodes.begin());
+        const auto pair_count = std::min(transition.source_ranges.size(), transition.destination_ranges.size());
+        for (std::size_t range_index = 0U; range_index < pair_count; ++range_index) {
+            const auto label = std::string{value_flow_semantics_text(transition.semantics)} + " / " +
+                               bit_range_text(transition.source_ranges[range_index]) + " to " +
+                               bit_range_text(transition.destination_ranges[range_index]) + " / " +
+                               std::string{pcode_opcode_name(transition.operation)} + " / " +
+                               std::string{value_flow_precision_text(transition.precision)} + " / guard " +
+                               transition.guard;
+            // Dashed styling keeps computed support visually distinct from an exact bit-for-bit mapping.
+            const bool exact_mapping = transition.precision == GlobalDfgValueFlowPrecision::exact_mapping &&
+                                       transition.semantics != GlobalDfgValueFlowSemantics::computed_dependency;
+            output << "N" << source << (exact_mapping ? " -->|" : " -.->|") << mermaid_bit_label(label) << "| N"
+                   << destination << "\n";
+        }
+    }
+    if (evidence.value_flow_route.empty())
+        output << "Empty[\"No exact bit-range route returned\"]\n";
+    return output.str();
+}
+
 /// Escapes Markdown table syntax and line breaks in evidence strings.
 /// @param value Arbitrary function, guard, or type identity.
 /// @return One-line Markdown table cell.
@@ -970,6 +1115,9 @@ struct ClassRecoveryPathObservation final {
            << "## Analysis summary\n\n| Measure | Result |\n|---|---:|\n"
            << "| Recovered type-like layouts | " << result.types.size() << " |\n"
            << "| Retained memory-access evidence | " << result.evidence.size() << " |\n"
+           << "| Recovered logical bit fields | " << result.bit_field_evidence.size() << " |\n"
+           << "| Transparent value-flow queries | " << result.value_flow_query_count << " |\n"
+           << "| Value-flow transitions examined | " << result.value_flow_transition_count << " |\n"
            << "| Visited graph/query states | " << result.visited_states << " |\n"
            << "| Coherent target snapshot | " << result.target_snapshot_version << " |\n"
            << "| Completeness | " << (result.incomplete ? "partial" : "complete") << " |\n"
@@ -988,6 +1136,17 @@ struct ClassRecoveryPathObservation final {
         }
         output << ".\n\n";
     }
+    output << "Packed-field value-flow analysis: "
+           << (result.bit_field_analysis_incomplete ? "partial" : "complete") << ".";
+    if (!result.bit_field_incomplete_reasons.empty()) {
+        output << " Reasons: ";
+        for (std::size_t index = 0U; index < result.bit_field_incomplete_reasons.size(); ++index) {
+            if (index != 0U)
+                output << ", ";
+            output << '`' << markdown_cell(result.bit_field_incomplete_reasons[index]) << '`';
+        }
+    }
+    output << "\n\n";
     output << "## Independent source-model oracle\n\n"
            << "The declarations below explain the fixture only; they are never parsed by the analyzer.\n\n"
            << "The XXX constructor returns its incoming instance address and performs no field writes. Entity and "
@@ -1058,6 +1217,19 @@ struct ClassRecoveryPathObservation final {
             if (field.pointer_target_type_id)
                 output << "\nPointer target for " << offset_text(field.offset) << ": "
                        << markdown_cell(*field.pointer_target_type_id) << ".\n";
+        }
+        if (!type.bit_fields.empty()) {
+            output << "\n#### Logical bit fields from transparent value flow\n\n"
+                      "Each row is a logical range inside the physical byte container above. Ranges use the "
+                      "service's least-significant-bit coordinates; computed dependencies are excluded from exact "
+                      "field mapping.\n\n"
+                   << "| Container offset | Bytes read | Logical bit range | Reads | Writes | Tags |\n"
+                      "|---:|---:|---:|---:|---:|---|\n";
+            for (const auto& bit_field : type.bit_fields)
+                output << "| " << offset_text(bit_field.offset) << " | " << bit_field.storage_width_bytes << " | `"
+                       << bit_range_text(bit_field.bit_range) << "` | " << bit_field.read_count << " | "
+                       << bit_field.write_count << " | " << discriminator_text(bit_field.discriminator_values)
+                       << " |\n";
         }
         output << "\n";
     }
@@ -1238,6 +1410,98 @@ struct ClassRecoveryPathObservation final {
     return report;
 }
 
+/// Renders a focused packed-layout report with machine-derived bit ranges beside the independent source oracle.
+/// @param type Recovered type-like layout containing the packed storage field.
+/// @param result Complete recovery result whose raw bit evidence and flow routes remain auditable.
+/// @param oracle_source Commented packed declaration used only to verify the expected field positions.
+/// @param source_names Oracle field names keyed by exact expected bit range; names never enter analysis.
+/// @return Deterministic Markdown that distinguishes physical byte accesses from logical bit-field layout.
+[[nodiscard]] std::string render_packed_bitfield_recovery_report(
+    const GlobalDfgRecoveredType& type, const GlobalDfgClassRecoveryResult& result,
+    std::string_view oracle_source,
+    const std::map<std::pair<std::uint32_t, std::uint32_t>, std::string>& source_names,
+    const GlobalDfgLocalGraph& graph) {
+    const std::string fence(3U, static_cast<char>(96));
+    std::ostringstream output;
+    output << "# Packed-Structure Class-Recovery Report\n\n"
+           << "The analyzer receives only Low P-code and public Global DFG queries. The byte access below remains a "
+              "two-byte storage unit; recovered members are half-open value-bit intervals from exact transparent "
+              "read routes, numbered from the least-significant bit. Source names come only from the independent oracle.\n\n"
+           << "## Recovery summary\n\n| Measure | Result |\n|---|---:|\n"
+           << "| Recovered layout | " << markdown_cell(type.type_id) << " |\n"
+           << "| Physical access evidence | " << result.evidence.size() << " |\n"
+           << "| Logical bit-field evidence | " << result.bit_field_evidence.size() << " |\n"
+           << "| Transparent value-flow queries | " << result.value_flow_query_count << " |\n"
+           << "| Semantic transitions examined | " << result.value_flow_transition_count << " |\n"
+           << "| Byte-layout recovery incomplete | " << (result.incomplete ? "yes" : "no") << " |\n"
+           << "| Packed-field value flow partial | " << (result.bit_field_analysis_incomplete ? "yes" : "no")
+           << " |\n\n"
+           << "Packed-field value-flow reasons: ";
+    if (result.bit_field_incomplete_reasons.empty())
+        output << "none.\n\n";
+    else {
+        for (std::size_t index = 0U; index < result.bit_field_incomplete_reasons.size(); ++index) {
+            if (index != 0U)
+                output << ", ";
+            output << '`' << markdown_cell(result.bit_field_incomplete_reasons[index]) << '`';
+        }
+        output << ". Partial traversals retain exact reads and any store routes returned below.\n\n";
+    }
+    output
+           << "## Independent packed-layout oracle\n\n"
+           << "This declaration documents the fixture's expected layout; it is never parsed by recovery.\n\n"
+           << fence << "cpp\n" << oracle_source << "\n" << fence << "\n\n"
+           << "## Physical storage and recovered logical members\n\n"
+           << "The Low P-code reads and writes the complete 16-bit container at object offset `0x20`. Transparent "
+              "flow selects three adjacent fields inside that same container: the seven-bit member begins at bit 3 "
+              "and crosses the byte boundary, while the six-bit generation member occupies the high bits. A write "
+              "count means a full-width container STORE physically covered the bit interval; the route separately "
+              "shows whether the selected field was copied or computed.\n\n"
+           << "| Object byte offset | Container bytes | Recovered field | Container bits | Reads | Writes | Oracle member | Result |\n"
+              "|---:|---:|---|---:|---:|---:|---|---|\n";
+    for (const auto& field : type.bit_fields) {
+        const auto source_name = source_names.find({field.bit_range.begin_bit, field.bit_range.end_bit});
+        const auto logical_name = "field_bits_" + std::to_string(field.bit_range.begin_bit) + "_" +
+                                  std::to_string(field.bit_range.end_bit);
+        output << "| " << offset_text(field.offset) << " | " << field.storage_width_bytes << " bytes | `"
+               << logical_name << "` | `" << bit_range_text(field.bit_range) << "` | " << field.read_count << " | "
+               << field.write_count << " | "
+               << (source_name == source_names.end() ? "no oracle member" : source_name->second) << " | "
+               << (source_name == source_names.end() ? "EXTRA" : "MATCH") << " |\n";
+    }
+    if (type.bit_fields.empty())
+        output << "| none | none | no packed field recovered | none | 0 | 0 | enabled and mode | MISSING |\n";
+    output << "\n## Transparent value-flow routes\n\n"
+           << "Read edges below use only exact payload mappings to establish field boundaries. Solid arrows show "
+              "exact mappings; dotted arrows show computed, conservative, or unresolved dependencies. Container-write "
+              "routes explain how updated bits reach the STORE but never turn computed support into an exact copy. "
+              "P-code operations appear as witnesses.\n\n";
+    for (const auto& field : type.bit_fields) {
+        output << "### Field at object +" << offset_text(field.offset) << " bits `"
+               << bit_range_text(field.bit_range) << "`\n\n";
+        const auto matching_routes = std::ranges::find_if(result.bit_field_evidence, [&](const auto& evidence) {
+            return evidence.field_offset == field.offset && evidence.storage_width_bytes == field.storage_width_bytes &&
+                   evidence.bit_range == field.bit_range;
+        });
+        if (matching_routes == result.bit_field_evidence.end()) {
+            output << "No retained route evidence.\n\n";
+            continue;
+        }
+        for (const auto& evidence : result.bit_field_evidence) {
+            if (evidence.field_offset != field.offset ||
+                evidence.storage_width_bytes != field.storage_width_bytes || evidence.bit_range != field.bit_range)
+                continue;
+            output << "#### " << (evidence.is_write ? "Container STORE coverage" : "Read extraction") << "\n\n"
+                   << "Physical access: **" << evidence.storage_width_bytes << " bytes** from `"
+                   << evidence.function.entity.value() << "`, memory access `O" << evidence.memory_access
+                   << "`. Value-flow origin: `V" << evidence.container_value << "`; transitions: "
+                   << evidence.value_flow_route.size() << ".\n\n"
+                   << fence << "mermaid\n" << render_packed_bitfield_route(evidence, graph) << fence << "\n\n";
+        }
+    }
+    return output.str();
+}
+
 /// Writes generated report bytes and compares them with a checked-in golden.
 /// @param name Stable report filename stem.
 /// @param contents Complete deterministic Markdown to write and compare.
@@ -1269,6 +1533,60 @@ void verify_class_recovery_report(std::string_view name, std::string_view conten
     emit_field_store(fixture, receiver, 8, 8U, entry + 0x40U, 0x22U);
     fixture.return_from_function();
     return fixture.finish();
+}
+
+/// Builds one packed-structure method that extracts all three adjacent bit fields, updates the unaligned mode and
+/// high generation fields, and stores the recomposed two-byte container. Exact byte order is attached to the
+/// snapshot so low-bit placement is reviewable rather than guessed from P-code alone.
+/// @param entry Function entry address used by the graph identity and report.
+/// @param receiver Storage slice containing the candidate object pointer.
+/// @return Low P-code snapshot for 3-bit, 7-bit, and 6-bit fields filling one 16-bit container.
+[[nodiscard]] GlobalDfgFunctionInput build_packed_flags_method(std::uint64_t entry, StorageLocation receiver) {
+    ClassRecoveryFixture fixture{"packed_flags_update", entry};
+    const auto loaded = emit_field_load(fixture, receiver, 0x20, 2U, entry + 0x10U);
+    const auto enabled = storage("unique", entry + 0x30U, 2U);
+    const auto shifted_mode = storage("unique", entry + 0x32U, 2U);
+    const auto mode = storage("unique", entry + 0x34U, 2U);
+    const auto incremented_mode = storage("unique", entry + 0x36U, 2U);
+    const auto wrapped_mode = storage("unique", entry + 0x38U, 2U);
+    const auto shifted_back = storage("unique", entry + 0x3aU, 2U);
+    const auto shifted_generation = storage("unique", entry + 0x40U, 2U);
+    const auto generation = storage("unique", entry + 0x42U, 2U);
+    const auto incremented_generation = storage("unique", entry + 0x44U, 2U);
+    const auto wrapped_generation = storage("unique", entry + 0x46U, 2U);
+    const auto shifted_generation_back = storage("unique", entry + 0x50U, 2U);
+    const auto preserved_enabled = storage("unique", entry + 0x3cU, 2U);
+    const auto recomposed_mode = storage("unique", entry + 0x52U, 2U);
+    const auto recomposed = storage("unique", entry + 0x54U, 2U);
+    fixture.emit(operation(PcodeOpcode::int_and, enabled, {loaded, storage("const", 0x7U, 2U)}));
+    fixture.emit(operation(PcodeOpcode::int_right, shifted_mode, {loaded, storage("const", 3U, 2U)}));
+    fixture.emit(operation(PcodeOpcode::int_and, mode, {shifted_mode, storage("const", 0x7fU, 2U)}));
+    fixture.emit(operation(PcodeOpcode::int_add, incremented_mode, {mode, storage("const", 1U, 2U)}));
+    fixture.emit(operation(PcodeOpcode::int_and, wrapped_mode,
+                           {incremented_mode, storage("const", 0x7fU, 2U)}));
+    fixture.emit(operation(PcodeOpcode::int_left, shifted_back,
+                           {wrapped_mode, storage("const", 3U, 2U)}));
+    fixture.emit(operation(PcodeOpcode::int_right, shifted_generation,
+                           {loaded, storage("const", 10U, 2U)}));
+    fixture.emit(operation(PcodeOpcode::int_and, generation,
+                           {shifted_generation, storage("const", 0x3fU, 2U)}));
+    fixture.emit(operation(PcodeOpcode::int_add, incremented_generation,
+                           {generation, storage("const", 1U, 2U)}));
+    fixture.emit(operation(PcodeOpcode::int_and, wrapped_generation,
+                           {incremented_generation, storage("const", 0x3fU, 2U)}));
+    fixture.emit(operation(PcodeOpcode::int_left, shifted_generation_back,
+                           {wrapped_generation, storage("const", 10U, 2U)}));
+    fixture.emit(operation(PcodeOpcode::int_and, preserved_enabled,
+                           {loaded, storage("const", 0x7U, 2U)}));
+    fixture.emit(operation(PcodeOpcode::int_or, recomposed_mode, {preserved_enabled, shifted_back}));
+    fixture.emit(operation(PcodeOpcode::int_or, recomposed, {recomposed_mode, shifted_generation_back}));
+    emit_field_store_value(fixture, receiver, 0x20, 2U, entry + 0x60U, recomposed);
+    // The method returns the observed low field so its exact extraction has a meaningful external use.
+    fixture.emit(operation(PcodeOpcode::copy, storage("register", 0x00U, 2U), {enabled}));
+    fixture.return_from_function();
+    auto input = fixture.finish();
+    input.memory_big_endian = false;
+    return input;
 }
 
 /// Builds the final relay edge in the recursive call cycle.
@@ -1304,6 +1622,24 @@ void verify_class_recovery_report(std::string_view name, std::string_view conten
         return R"c(XXX *xxx_constructor(XXX *self) {
     // Return the instance address without writing either XXX data field.
     return self;
+})c";
+    if (name == "packed_flags_update")
+        return R"c(struct PackedFlags {
+    unsigned short enabled : 3;
+    unsigned short mode : 7;
+    unsigned short generation : 6;
+};
+
+unsigned short packed_flags_update(PackedFlags *p) {
+    unsigned short raw = load_2_bytes((char *)p + 0x20);
+    unsigned short enabled = raw & 0x7;
+    unsigned short mode = (raw >> 3) & 0x7f;
+    unsigned short generation = (raw >> 10) & 0x3f;
+    unsigned short next_mode = (mode + 1) & 0x7f;
+    unsigned short next_generation = (generation + 1) & 0x3f;
+    unsigned short updated = enabled | (next_mode << 3) | (next_generation << 10);
+    store_2_bytes((char *)p + 0x20, updated);
+    return enabled;
 })c";
     if (name == "entity_constructor")
         return R"c(Entity *entity_constructor(Entity *self, XXX *nested) {
@@ -2433,6 +2769,234 @@ unsigned long long recursive_C(Node *self);
                std::holds_alternative<std::int64_t>(attribute.value) &&
                std::get<std::int64_t>(attribute.value) > 0;
     })) << "Aggregation telemetry must show that the shared XXX target was linked from constructor identity.";
+}
+
+/// Verifies that class recovery identifies all adjacent packed members from transparent range flow while preserving
+/// the physical two-byte LOAD/STORE and refusing to label arithmetic support as an exact copy.
+TEST(GlobalDfgClassRecovery, RecoversUnalignedPackedBitFieldsThroughTransparentValueFlow) {
+    constexpr std::uint64_t packed_entry = 0x60000U;
+    const auto receiver = storage("register", 0x08U, 8U);
+    ClassRecoveryPackedFlagsLayoutOracle oracle{};
+    EXPECT_EQ(class_layout_member_offset(oracle, oracle.reserved), 0);
+    EXPECT_EQ(sizeof(oracle), 0x22U);
+    // Confirm the host compiler's bitfield allocation order matches the little-endian bytes in the Low P-code fixture.
+    oracle.enabled = 0x5U;
+    oracle.mode = 0x35U;
+    oracle.generation = 0x2dU;
+    const auto oracle_bytes = std::bit_cast<std::array<std::uint8_t, sizeof(oracle)>>(oracle);
+    const auto expected_word = static_cast<std::uint16_t>(0x5U | (0x35U << 3U) | (0x2dU << 10U));
+    EXPECT_EQ(oracle_bytes[0x20U], static_cast<std::uint8_t>(expected_word & 0xffU));
+    EXPECT_EQ(oracle_bytes[0x21U], static_cast<std::uint8_t>((expected_word >> 8U) & 0xffU));
+
+    telemetry::SpanCaptureScope span_capture;
+    auto input = build_packed_flags_method(packed_entry, receiver);
+    ASSERT_FALSE(input.memory_big_endian.value_or(true));
+    GlobalDataFlowService service;
+    const auto built = service.build_function(input);
+    ASSERT_TRUE(built) << (built ? "" : built.error().message);
+    const auto& graph = **built;
+    const auto packed_load = find_access(graph, 0x20, false);
+    const auto packed_store = find_access(graph, 0x20, true);
+    ASSERT_NE(packed_load, graph.memory_accesses.end());
+    ASSERT_NE(packed_store, graph.memory_accesses.end());
+    ASSERT_EQ(packed_load->size_bytes, 2U);
+    ASSERT_EQ(packed_store->size_bytes, 2U);
+    ASSERT_TRUE(packed_load->content_value);
+    ASSERT_TRUE(packed_store->content_value);
+    const GlobalDfgValueFlowOrigin loaded_container{graph.function, *packed_load->content_value,
+                                                    graph.graph_version, {{0U, 16U}}};
+    const auto forward = service.forward_value_flow(loaded_container);
+    EXPECT_TRUE(forward.incomplete);
+    EXPECT_EQ(forward.incomplete_reason, "unmodeled_dependency_relation")
+        << "The update's merged STORE route is partial, but exact extraction alternatives remain usable.";
+
+    GlobalDfgClassRecoveryPolicy policy;
+    policy.maximum_value_flow_queries = 16U;
+    GlobalDfgClassRecoveryAnalyzer analyzer{service};
+    const std::array candidates{recovery_candidate("family-packed-flags", input, receiver, 0x22,
+                                                    graph.graph_version)};
+    const auto recovered_result = analyzer.recover(candidates, policy);
+    ASSERT_TRUE(recovered_result) << (recovered_result ? "" : recovered_result.error().message);
+    const auto& recovered = *recovered_result;
+    std::ostringstream recovery_reasons;
+    for (const auto& reason : recovered.bit_field_incomplete_reasons)
+        recovery_reasons << reason << ' ';
+    EXPECT_FALSE(recovered.incomplete)
+        << "A partial packed-field query must not invalidate complete byte-layout evidence.";
+    EXPECT_TRUE(recovered.bit_field_analysis_incomplete)
+        << "The unsupported recomposed STORE relation limits bit-field completeness only.";
+    EXPECT_NE(std::ranges::find(recovered.bit_field_incomplete_reasons,
+                                "packed_value_flow:unmodeled_dependency_relation"),
+              recovered.bit_field_incomplete_reasons.end()) << recovery_reasons.str();
+    EXPECT_EQ(recovered.value_flow_query_count, 4U)
+        << "One LOAD query and one backward STORE query for each recovered packed range are expected.";
+    const auto* layout = recovered_type(recovered, "recovered:family-packed-flags");
+    ASSERT_NE(layout, nullptr);
+    std::ostringstream recovered_ranges;
+    for (const auto& field : layout->bit_fields)
+        recovered_ranges << bit_range_text(field.bit_range) << ' ';
+    ASSERT_EQ(layout->bit_fields.size(), 3U) << recovered_ranges.str()
+        << "The independent read sites must recover every logical member inside one 16-bit storage unit.";
+    const auto* enabled = recovered_bit_field(*layout, 0x20, 2U, 0U, 3U);
+    const auto* mode = recovered_bit_field(*layout, 0x20, 2U, 3U, 10U);
+    const auto* generation = recovered_bit_field(*layout, 0x20, 2U, 10U, 16U);
+    ASSERT_NE(enabled, nullptr) << "The low three bits form the first field.";
+    ASSERT_NE(mode, nullptr) << "The seven-bit field starts at bit 3 and crosses the byte boundary.";
+    ASSERT_NE(generation, nullptr) << "The upper six bits form a separately observed packed field.";
+    EXPECT_EQ(enabled->read_count, 1U);
+    EXPECT_EQ(mode->read_count, 1U);
+    EXPECT_EQ(generation->read_count, 1U);
+    EXPECT_EQ(enabled->write_count, 1U);
+    EXPECT_EQ(mode->write_count, 1U)
+        << "The full-width STORE covers this bit range, even though the report does not claim a narrow STORE.";
+    EXPECT_EQ(generation->write_count, 1U);
+    EXPECT_TRUE(std::ranges::all_of(layout->bit_fields, [](const auto& field) {
+        return field.bit_range.begin_bit < field.bit_range.end_bit && field.bit_range.end_bit <= 16U;
+    })) << "Recovered ranges must stay within the physical 16-bit container.";
+    EXPECT_EQ(enabled->bit_range, (GlobalDfgBitRange{0U, 3U}));
+    EXPECT_EQ(mode->bit_range, (GlobalDfgBitRange{3U, 10U}));
+    EXPECT_EQ(generation->bit_range, (GlobalDfgBitRange{10U, 16U}));
+
+    const auto has_exact_range = [&](GlobalDfgBitRange source, GlobalDfgBitRange destination) {
+        return std::ranges::any_of(forward.transitions, [&](const auto& transition) {
+            if (transition.precision != GlobalDfgValueFlowPrecision::exact_mapping ||
+                transition.semantics == GlobalDfgValueFlowSemantics::computed_dependency)
+                return false;
+            return std::ranges::find(transition.source_ranges, source) != transition.source_ranges.end() &&
+                   std::ranges::find(transition.destination_ranges, destination) !=
+                       transition.destination_ranges.end();
+        });
+    };
+    EXPECT_TRUE(has_exact_range({0U, 3U}, {0U, 3U}));
+    EXPECT_TRUE(has_exact_range({10U, 16U}, {0U, 6U}));
+    const auto shift_definition = std::ranges::find_if(graph.operations, [&](const auto& operation) {
+        return operation.low_pcode.opcode == PcodeOpcode::int_right &&
+               operation.low_pcode.inputs.size() == 2U && operation.low_pcode.inputs[1].space.name() == "const" &&
+               operation.low_pcode.inputs[1].offset == 3U;
+    });
+    ASSERT_NE(shift_definition, graph.operations.end());
+    ASSERT_TRUE(shift_definition->output);
+    EXPECT_TRUE(std::ranges::any_of(forward.transitions, [&](const auto& transition) {
+        return transition.operation == PcodeOpcode::int_right && transition.source &&
+               transition.source->id == *packed_load->content_value &&
+               transition.destination.id == *shift_definition->output &&
+               transition.source_ranges == std::vector<GlobalDfgBitRange>{{3U, 16U}} &&
+               transition.destination_ranges == std::vector<GlobalDfgBitRange>{{0U, 13U}} &&
+               transition.precision == GlobalDfgValueFlowPrecision::exact_mapping &&
+               transition.semantics == GlobalDfgValueFlowSemantics::extraction_or_composition;
+    })) << "The selected seven-bit range composes the shift map with the following mask map.";
+    const auto generation_shift_definition = std::ranges::find_if(graph.operations, [&](const auto& operation) {
+        return operation.low_pcode.opcode == PcodeOpcode::int_right &&
+               operation.low_pcode.inputs.size() == 2U && operation.low_pcode.inputs[1].space.name() == "const" &&
+               operation.low_pcode.inputs[1].offset == 10U;
+    });
+    ASSERT_NE(generation_shift_definition, graph.operations.end());
+    ASSERT_TRUE(generation_shift_definition->output);
+    EXPECT_TRUE(std::ranges::any_of(forward.transitions, [&](const auto& transition) {
+        return transition.operation == PcodeOpcode::int_right && transition.source &&
+               transition.source->id == *packed_load->content_value &&
+               transition.destination.id == *generation_shift_definition->output &&
+               transition.source_ranges == std::vector<GlobalDfgBitRange>{{10U, 16U}} &&
+               transition.destination_ranges == std::vector<GlobalDfgBitRange>{{0U, 6U}} &&
+               transition.precision == GlobalDfgValueFlowPrecision::exact_mapping &&
+               transition.semantics == GlobalDfgValueFlowSemantics::extraction_or_composition;
+    })) << "The high packed field is proven from source bits [10,16) by its exact right-shift map.";
+    const auto backward_update = service.backward_value_flow(
+        GlobalDfgValueFlowOrigin{graph.function, *packed_store->content_value, graph.graph_version, {{3U, 10U}}});
+    EXPECT_TRUE(std::ranges::any_of(backward_update.transitions, [](const auto& transition) {
+        return transition.semantics == GlobalDfgValueFlowSemantics::computed_dependency &&
+               transition.precision == GlobalDfgValueFlowPrecision::conservative_support;
+    })) << "The incremented mode reaches the packed output as computed support, not bitwise equality.";
+    EXPECT_FALSE(std::ranges::any_of(backward_update.transitions, [](const auto& transition) {
+        return transition.semantics == GlobalDfgValueFlowSemantics::computed_dependency &&
+               transition.precision == GlobalDfgValueFlowPrecision::exact_mapping;
+    }));
+    const auto backward_generation = service.backward_value_flow(
+        GlobalDfgValueFlowOrigin{graph.function, *packed_store->content_value, graph.graph_version, {{10U, 16U}}});
+    EXPECT_TRUE(std::ranges::any_of(backward_generation.transitions, [](const auto& transition) {
+        return transition.semantics == GlobalDfgValueFlowSemantics::computed_dependency &&
+               transition.precision == GlobalDfgValueFlowPrecision::conservative_support &&
+               transition.operation == PcodeOpcode::int_add;
+    })) << "The generation update is a computed dependency too, never an exact bitwise copy.";
+
+    const auto load_evidence = std::ranges::find_if(recovered.bit_field_evidence, [&](const auto& evidence) {
+        return evidence.memory_access == packed_load->id && !evidence.is_write &&
+               evidence.bit_range == GlobalDfgBitRange{3U, 10U};
+    });
+    ASSERT_NE(load_evidence, recovered.bit_field_evidence.end());
+    EXPECT_FALSE(load_evidence->value_flow_route.empty());
+    EXPECT_TRUE(std::ranges::all_of(load_evidence->value_flow_route, [](const auto& transition) {
+        return transition.precision == GlobalDfgValueFlowPrecision::exact_mapping &&
+               transition.semantics != GlobalDfgValueFlowSemantics::computed_dependency;
+    })) << "Only exact range routes may support a recovered field boundary.";
+    const auto enabled_evidence = std::ranges::find_if(recovered.bit_field_evidence, [&](const auto& evidence) {
+        return evidence.memory_access == packed_load->id && !evidence.is_write &&
+               evidence.bit_range == GlobalDfgBitRange{0U, 3U};
+    });
+    ASSERT_NE(enabled_evidence, recovered.bit_field_evidence.end());
+    EXPECT_EQ(enabled_evidence->value_flow_route.size(), 2U)
+        << "The low field route is only LOAD-to-mask-to-return, with no unrelated operation/value ID collisions.";
+    std::set<PcodeOpcode> enabled_route_operations;
+    for (const auto& transition : enabled_evidence->value_flow_route)
+        enabled_route_operations.insert(transition.operation);
+    EXPECT_EQ(enabled_route_operations, (std::set<PcodeOpcode>{PcodeOpcode::copy, PcodeOpcode::int_and}));
+    EXPECT_TRUE(std::ranges::any_of(span_capture.spans(), [](const auto& span) {
+        return span.name == "global_dfg.class_recovery.bit_range_query" &&
+               std::ranges::any_of(span.attributes, [](const auto& attribute) {
+                   return attribute.key == "recode.global_dfg.recovery.packed_field_count" &&
+                          std::holds_alternative<std::int64_t>(attribute.value) &&
+                          std::get<std::int64_t>(attribute.value) == 3;
+               });
+    })) << "The analyzer records the returned packed-field count on its dedicated query span.";
+
+    const std::map<std::pair<std::uint32_t, std::uint32_t>, std::string> oracle_names{
+        {{0U, 3U}, "enabled"}, {{3U, 10U}, "mode"}, {{10U, 16U}, "generation"}};
+    const std::string oracle_source =
+        "struct PackedFlags {\n"
+        "    unsigned short enabled : 3;\n"
+        "    unsigned short mode : 7;\n"
+        "    unsigned short generation : 6;\n"
+        "};\n\n"
+        "struct PackedFlagsOwner {\n"
+        "    unsigned char reserved_prefix[0x20];\n"
+        "    PackedFlags flags; // one 16-bit storage unit\n"
+        "};";
+    auto class_report = render_packed_bitfield_recovery_report(*layout, recovered, oracle_source,
+                                                               oracle_names, graph);
+    EXPECT_NE(class_report.find("| 0x20 | 2 bytes | `field_bits_0_3` | `[0,3)` | 1 | 1 | enabled | MATCH |"),
+              std::string::npos);
+    EXPECT_NE(class_report.find("| 0x20 | 2 bytes | `field_bits_3_10` | `[3,10)` | 1 | 1 | mode | MATCH |"),
+              std::string::npos);
+    EXPECT_NE(class_report.find("| 0x20 | 2 bytes | `field_bits_10_16` | `[10,16)` | 1 | 1 | generation | MATCH |"),
+              std::string::npos);
+    EXPECT_NE(class_report.find("INT_RIGHT"), std::string::npos);
+    EXPECT_NE(class_report.find("exact mapping"), std::string::npos);
+    EXPECT_NE(class_report.find("Container STORE coverage"), std::string::npos);
+    EXPECT_NE(class_report.find("computed dependency"), std::string::npos)
+        << "The store route must make the updated seven-bit field's computed path visible.";
+    EXPECT_NE(class_report.find("conservative support"), std::string::npos);
+    EXPECT_NE(class_report.find("-.->|computed dependency"), std::string::npos)
+        << "Conservative arithmetic must be rendered as a dotted Mermaid edge.";
+    EXPECT_EQ(class_report.find("Parse error"), std::string::npos);
+    verify_class_recovery_report("PackedStructBitFieldClassRecovery", class_report);
+
+    report::verify_function_report(
+        service, "PackedStructBitFieldClassRecoveryGlobalDfg",
+        "One 16-bit packed container is loaded from object offset 0x20, split into three adjacent fields of "
+        "three, seven, and six bits, updated through mask/shift/composition operations, and stored back as a full "
+        "two-byte value. Transparent value-flow routes expose exact extraction and computed update semantics.",
+        {report::GlobalDfgReportFunction{input, *built, {{"register:0x8:8", "RCX"}},
+                                          source_sketch(input.function.name)}},
+        {"The memory fact is a two-byte LOAD/STORE at object offset 0x20; the analyzer does not invent narrow byte accesses.",
+         "The low field occupies loaded bits [0,3); the following field occupies unaligned bits [3,10).",
+         "The upper generation field occupies bits [10,16), so the three recovered fields partition the full word.",
+         "Computed increment dependencies for mode and generation remain conservative and are never labeled exact copies."},
+        false, {}, {}, {}, true,
+        {loaded_container,
+         GlobalDfgValueFlowOrigin{graph.function, *packed_store->content_value, graph.graph_version, {{3U, 10U}}},
+         GlobalDfgValueFlowOrigin{graph.function, *packed_store->content_value, graph.graph_version, {{10U, 16U}}}},
+        report::GlobalDfgReportRoots{std::filesystem::path{RECODE_SIMPLE_CLASS_RECOVERY_REPORT_PATH},
+                                     std::filesystem::path{RECODE_SIMPLE_CLASS_RECOVERY_GOLDEN_REPORT_PATH}});
 }
 
 } // namespace recode::services::global_dfg::tests

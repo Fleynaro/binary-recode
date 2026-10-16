@@ -39,6 +39,8 @@ struct GlobalDfgClassRecoveryPolicy final {
     std::size_t maximum_evidence{16384U};
     /// Maximum number of pointer-valued LOADs followed while deriving a nested object path.
     std::size_t maximum_pointer_depth{8U};
+    /// Maximum number of transparent value-flow roots inspected while recovering packed logical fields.
+    std::size_t maximum_value_flow_queries{4096U};
 };
 
 /// Preserves one pointer-based field read or write together with its graph and context provenance.
@@ -79,6 +81,54 @@ struct GlobalDfgClassFieldEvidence final {
     GlobalDfgNodeRef operation_reference;
     /// Bounded service provenance that explains discriminator and pointer-chain relationships.
     std::vector<GlobalDfgNodeRef> provenance;
+};
+
+/// Preserves one logical bit field inferred by exact transparent flow from a memory-loaded container.
+struct GlobalDfgClassBitFieldEvidence final {
+    /// Candidate family grouping key supplied with the recovery request.
+    std::string family_id;
+    /// Function whose immutable graph owns both the container load and the selected value-flow route.
+    FunctionKey function;
+    /// Graph revision that owns every local node in this observation.
+    std::uint64_t graph_version{};
+    /// Memory access whose exact byte range contains the packed storage unit.
+    GlobalDfgId memory_access{};
+    /// SSA content value of the loaded or stored container used as the value-flow origin.
+    GlobalDfgId container_value{};
+    /// SSA value at the selected end of the read extraction or write update route.
+    GlobalDfgId selected_value{};
+    /// Byte displacement of the packed storage unit inside the containing object.
+    std::int64_t field_offset{};
+    /// Physical access width; this remains distinct from the logical field bit width.
+    std::uint32_t storage_width_bytes{};
+    /// Half-open least-significant-bit interval selected inside the physical storage unit.
+    GlobalDfgBitRange bit_range;
+    /// True when this evidence is a full-container STORE that physically covers the logical field range.
+    bool is_write{};
+    /// Pointer-field offsets crossed from the candidate root to the object owning the container.
+    std::vector<std::int64_t> pointer_chain;
+    /// Distinct discriminator values whose same-object paths reach this packed field.
+    std::vector<std::uint64_t> discriminator_values;
+    /// Function-qualified transitions for this read extraction or STORE update query; computed edges remain explicit.
+    std::vector<GlobalDfgValueFlowTransition> value_flow_route;
+};
+
+/// Aggregates one logical bit range observed inside a physical packed storage unit.
+struct GlobalDfgRecoveredBitField final {
+    /// Relative byte offset of the containing storage unit in the recovered layout.
+    std::int64_t offset{};
+    /// Width in bytes of the physical memory access that contains the field.
+    std::uint32_t storage_width_bytes{};
+    /// Half-open least-significant-bit range of the logical field within the container.
+    GlobalDfgBitRange bit_range;
+    /// Number of exact read-range observations and full-container STORE coverage observations for this range.
+    std::size_t evidence_count{};
+    /// Number of observations derived from a memory read of this range.
+    std::size_t read_count{};
+    /// Number of observations derived from a memory write of this range.
+    std::size_t write_count{};
+    /// Distinct discriminator values under which the field was observed.
+    std::vector<std::uint64_t> discriminator_values;
 };
 
 /// Aggregates byte ranges observed in one recovered object or nested pointed-to layout.
@@ -125,6 +175,8 @@ struct GlobalDfgRecoveredType final {
     std::vector<std::string> contributing_families;
     /// Deterministically ordered field ranges retained for this layout.
     std::vector<GlobalDfgRecoveredField> fields;
+    /// Logical fields recovered from exact bit-range flows within wider memory containers.
+    std::vector<GlobalDfgRecoveredBitField> bit_fields;
 };
 
 /// Returns aggregate field evidence while exposing any bounded or unresolved portions of the analysis.
@@ -133,14 +185,24 @@ struct GlobalDfgClassRecoveryResult final {
     std::vector<GlobalDfgRecoveredType> types;
     /// Raw access observations retained for audit, oracle comparison, and detailed reports.
     std::vector<GlobalDfgClassFieldEvidence> evidence;
+    /// Raw packed-field observations with their complete semantic value-flow routes.
+    std::vector<GlobalDfgClassBitFieldEvidence> bit_field_evidence;
     /// True when a missing graph, context, access, or configured budget may hide further class fields.
     bool incomplete{};
     /// Stable bounded reason codes explaining each incomplete portion of the recovery.
     std::vector<std::string> incomplete_reasons;
+    /// True when a packed-field value-flow query had a frontier that may hide additional logical bit ranges.
+    bool bit_field_analysis_incomplete{};
+    /// Stable value-flow reason codes kept separate from byte-layout incompleteness.
+    std::vector<std::string> bit_field_incomplete_reasons;
     /// Number of graph accesses and contextual query states examined by the analyzer.
     std::size_t visited_states{};
     /// Coherent call-target snapshot revision used by all interprocedural evidence queries.
     std::uint64_t target_snapshot_version{};
+    /// Number of transparent value-flow queries used to identify packed fields.
+    std::size_t value_flow_query_count{};
+    /// Number of semantic transitions examined across packed-field queries.
+    std::size_t value_flow_transition_count{};
 };
 
 } // namespace recode::services::global_dfg::simple_class_recovery
