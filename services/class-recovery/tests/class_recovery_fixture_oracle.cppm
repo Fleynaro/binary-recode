@@ -10,9 +10,11 @@ export module recode.service.class_recovery.fixture_oracle;
 import std;
 import recode.core.abi_calling_convention;
 import recode.core.address;
+import recode.core.address_space;
 import recode.core.contracts.class_recovery;
 import recode.core.contracts.global_dfg;
 import recode.core.function;
+import recode.core.pcode_opcode;
 import recode.service.class_recovery.tests;
 
 export namespace recode::services::class_recovery::tests::fixture_oracle {
@@ -66,6 +68,10 @@ struct FixtureExpectedMachineAccess final {
     std::optional<std::uint32_t> pointer_argument_ordinal;
     /// False for accesses rooted in a local object or other non-argument storage rather than an ABI pointer port.
     bool verify_abi_pointer_argument{true};
+    /// Optional exact opcode requirement; absent keeps existing access-only manifests source-compatible.
+    std::optional<recode::core::PcodeOpcode> opcode;
+    /// Optional memory-space requirement when address-space identity is part of the machine precondition.
+    std::optional<recode::core::AddressSpaceId> memory_space;
 };
 
 /// States one required semantic field observation independently of the generated report.
@@ -156,21 +162,30 @@ struct FixtureOracleManifest final {
 /// Validates the fixture's ABI and exact raw memory accesses before semantic expectations are interpreted.
 /// @param manifest Independent typed expectations for this scenario.
 /// @param functions Machine graphs built solely from Low P-code, CFG facts, and declared ABI profiles.
-/// @return No value; GoogleTest assertions identify the first missing machine prerequisite.
-void verify_fixture_machine_manifest(
+/// @return GoogleTest success only when every raw prerequisite is present; callers must assert this result before
+///         constructing or checking the semantic model so a failed machine oracle cannot be silently bypassed.
+[[nodiscard]] ::testing::AssertionResult verify_fixture_machine_manifest(
     const FixtureOracleManifest& manifest, std::span<const SemanticReportFunction> functions) {
-    ASSERT_FALSE(manifest.case_id.empty());
-    ASSERT_FALSE(manifest.abi_profile_id.empty());
-    ASSERT_NE(manifest.pointer_width_bits, 0U);
+    if (manifest.case_id.empty())
+        return ::testing::AssertionFailure() << "Fixture machine manifest needs a stable case identifier.";
+    if (manifest.abi_profile_id.empty())
+        return ::testing::AssertionFailure() << "Fixture machine manifest needs an explicit ABI profile ID.";
+    if (manifest.pointer_width_bits == 0U)
+        return ::testing::AssertionFailure() << "Fixture machine manifest needs a nonzero pointer width.";
     for (const auto& expected : manifest.machine_accesses) {
         const auto function = std::ranges::find_if(functions, [&](const SemanticReportFunction& candidate) {
             return candidate.input.function.key == expected.operation.function;
         });
-        ASSERT_NE(function, functions.end()) << "Machine manifest names an absent function graph.";
-        ASSERT_NE(function->graph, nullptr);
-        ASSERT_TRUE(function->graph->calling_convention_profile)
-            << "The machine precondition requires an explicit ABI profile.";
-        EXPECT_EQ(function->graph->calling_convention_profile->id, manifest.abi_profile_id);
+        if (function == functions.end())
+            return ::testing::AssertionFailure() << "Machine manifest names an absent function graph.";
+        if (function->graph == nullptr)
+            return ::testing::AssertionFailure() << "Machine manifest function has no raw Global DFG graph.";
+        if (!function->graph->calling_convention_profile)
+            return ::testing::AssertionFailure() << "The machine precondition requires an explicit ABI profile.";
+        if (function->graph->calling_convention_profile->id != manifest.abi_profile_id)
+            return ::testing::AssertionFailure() << "Raw graph ABI profile "
+                                                 << function->graph->calling_convention_profile->id
+                                                 << " differs from expected " << manifest.abi_profile_id << ".";
         // Stack-local or absolute-memory observations still need raw validation but have no argument ordinal to assert.
         if (expected.verify_abi_pointer_argument) {
             const auto argument_ordinal = expected.pointer_argument_ordinal.value_or(
@@ -181,26 +196,47 @@ void verify_fixture_machine_manifest(
                     return slot.ordinal == argument_ordinal &&
                            slot.value_class == recode::core::AbiValueClass::integer_or_pointer;
                 });
-            ASSERT_NE(pointer_slot, function->graph->calling_convention_profile->argument_register_slots.end());
-            EXPECT_EQ(pointer_slot->storage.size * 8U, manifest.pointer_width_bits)
-                << "Machine access uses ABI pointer argument ordinal " << argument_ordinal << ".";
+            if (pointer_slot == function->graph->calling_convention_profile->argument_register_slots.end())
+                return ::testing::AssertionFailure() << "ABI pointer argument ordinal " << argument_ordinal
+                                                     << " is absent from the declared profile.";
+            if (pointer_slot->storage.size * 8U != manifest.pointer_width_bits)
+                return ::testing::AssertionFailure() << "ABI pointer argument ordinal " << argument_ordinal
+                                                     << " has " << pointer_slot->storage.size * 8U
+                                                     << " bits; expected " << manifest.pointer_width_bits << ".";
         }
 
         const auto operation = std::ranges::find_if(function->graph->operations, [&](const auto& candidate) {
             return candidate.instruction_address == expected.operation.instruction_address &&
                    candidate.pcode_ordinal == expected.operation.pcode_ordinal;
         });
-        ASSERT_NE(operation, function->graph->operations.end())
-            << "The expected source operation is absent from the actual Low P-code graph.";
-        ASSERT_TRUE(operation->memory_access)
-            << "The expected source operation must retain a raw memory-access record.";
+        if (operation == function->graph->operations.end())
+            return ::testing::AssertionFailure()
+                   << "The expected source operation is absent from the actual Low P-code graph.";
+        if (expected.opcode && operation->low_pcode.opcode != *expected.opcode)
+            return ::testing::AssertionFailure() << "Raw Low P-code opcode does not match the machine oracle.";
+        if (!operation->memory_access)
+            return ::testing::AssertionFailure()
+                   << "The expected source operation must retain a raw memory-access record.";
         const auto access = std::ranges::find(function->graph->memory_accesses, *operation->memory_access,
                                              &GlobalDfgMemoryAccess::id);
-        ASSERT_NE(access, function->graph->memory_accesses.end());
-        EXPECT_EQ(access->size_bytes, expected.width_bytes);
-        EXPECT_EQ(access->is_write, expected.is_write);
-        EXPECT_EQ(access->normalized_offset, expected.normalized_offset);
+        if (access == function->graph->memory_accesses.end())
+            return ::testing::AssertionFailure() << "The raw memory-access ID is absent from its owning graph.";
+        if (access->size_bytes != expected.width_bytes)
+            return ::testing::AssertionFailure() << "Raw access width is " << access->size_bytes
+                                                 << " bytes; expected " << expected.width_bytes << ".";
+        if (access->is_write != expected.is_write)
+            return ::testing::AssertionFailure() << "Raw access write flag does not match the machine oracle.";
+        if (expected.memory_space && access->memory_space != expected.memory_space)
+            return ::testing::AssertionFailure() << "Raw access memory space does not match the machine oracle.";
+        if (access->normalized_offset != expected.normalized_offset)
+            return ::testing::AssertionFailure()
+                   << "Raw receiver-relative offset does not match the machine oracle (expected "
+                   << (expected.normalized_offset ? std::to_string(*expected.normalized_offset) : "unresolved")
+                   << ", observed "
+                   << (access->normalized_offset ? std::to_string(*access->normalized_offset) : "unresolved")
+                   << ").";
     }
+    return ::testing::AssertionSuccess();
 }
 
 /// Checks required and forbidden semantic facts against exact operations and value/operation anchors.

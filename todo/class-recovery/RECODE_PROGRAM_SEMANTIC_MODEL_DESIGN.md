@@ -1192,12 +1192,14 @@ Each milestone is a reviewable implementation unit with comments, in-place READM
 
 ### P0 — Freeze inputs and build the independent harness
 
-- [ ] Preserve current baseline and packed example inputs/goldens; reconcile historical counters explicitly.
+- [x] Preserve current baseline and packed example inputs/goldens; reconcile historical counters explicitly.
 - [ ] Import the mandatory S1/S2/S3/M/L manifest and define typed expected accesses/relations/frontiers.
 - [ ] Author machine-only fixture helpers with actual CFG/profile/image data and no leaked candidate groups.
-- [ ] Establish independent prerequisite checks and an initial raw-mode oracle.
+- [x] Establish independent prerequisite checks and an initial raw-mode oracle.
 
 **Gate:** existing baseline passes unchanged; harness can prove raw virtual dispatcher, PHI occurrence and signed-vbtable examples independently of recovery.
+
+2026-10-18 progress: both preserved simple-class baseline/golden tests pass unchanged. Independent raw checks now prove the PHI input-to-CFG-edge occurrence mapping, the vtable LOAD-to-CALLIND path from image relocation bytes, and signed vbtable bytes plus `LOAD -> INT_SEXT -> address calculation`. The broader mandatory S1/S2/S3/M/L coverage catalog and typed expectations for every listed case remain open.
 
 ### P1 — Contracts and durable source identities
 

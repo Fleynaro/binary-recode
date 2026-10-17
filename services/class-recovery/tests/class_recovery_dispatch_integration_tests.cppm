@@ -19,6 +19,7 @@ import recode.core.pcode_opcode;
 import recode.core.storage_location;
 import recode.runtime.telemetry;
 import recode.service.class_recovery;
+import recode.service.class_recovery.fixture_oracle;
 import recode.service.class_recovery.tests;
 import recode.service.global_dfg;
 import global_dfg.test_support;
@@ -33,6 +34,7 @@ using recode::core::PcodeOpcode;
 using recode::core::StorageLocation;
 using recode::services::class_recovery::tests::SemanticReportFunction;
 using recode::services::class_recovery::tests::verify_semantic_reports;
+using namespace recode::services::class_recovery::tests::fixture_oracle;
 using recode::services::global_dfg::tests::branch_flow;
 using recode::services::global_dfg::tests::conditional_flow;
 using recode::services::global_dfg::tests::function_input;
@@ -340,6 +342,8 @@ TEST(ClassRecoveryDispatchIntegration, PreservesNullOnCovariantSecondaryBaseRetu
 /// Verifies two vbptr/vbtable routes resolve to one shared virtual-base address without equating the intermediate
 /// left and right base views, then dispatches through the shared base's image-backed vptr to a method that reads its
 /// field. Exact signed displacements and function pointers come from installed image facts, not source declarations.
+/// Proves the source Low P-code and signed table bytes independently before classifying the shared virtual base.
+/// The raw checks prevent a plausible semantic layout from masking an incorrect pointer chain or unsigned delta.
 TEST(ClassRecoveryDispatchIntegration, ResolvesTwoVbtableRoutesToOneVirtualBaseView) {
     recode::runtime::telemetry::SpanCaptureScope spans;
     recode::runtime::telemetry::DiagnosticCaptureScope logs;
@@ -489,6 +493,215 @@ TEST(ClassRecoveryDispatchIntegration, ResolvesTwoVbtableRoutesToOneVirtualBaseV
     const auto image_revision = global_dfg->replace_machine_data(machine_data_regions, machine_data_relocations);
     ASSERT_TRUE(image_revision) << image_revision.error().message;
 
+    // Validate the loader-provided bytes and relocations directly through Global DFG before asking semantic recovery
+    // to interpret the table-driven pointer arithmetic as a shared virtual-base view.
+    const auto read_vbtable_entry = [&](std::uint64_t address) {
+        return global_dfg->read_machine_data(
+            Address{AddressSpaceId{"ram"}, address}, 4U, GlobalDfgMachineDataReadPolicy{4096U, *image_revision});
+    };
+    const auto left_entry_bytes = read_vbtable_entry(left_vbtable + 4U);
+    const auto right_entry_bytes = read_vbtable_entry(right_vbtable + 4U);
+    const auto object_vbptr_bytes = global_dfg->read_machine_data(
+        Address{AddressSpaceId{"ram"}, object_address + 0x08U}, 8U,
+        GlobalDfgMachineDataReadPolicy{4096U, *image_revision});
+    const auto virtual_method_slot_bytes = global_dfg->read_machine_data(
+        Address{AddressSpaceId{"ram"}, virtual_base_vtable}, 8U,
+        GlobalDfgMachineDataReadPolicy{4096U, *image_revision});
+    ASSERT_TRUE(left_entry_bytes) << left_entry_bytes.error().message;
+    ASSERT_TRUE(right_entry_bytes) << right_entry_bytes.error().message;
+    ASSERT_TRUE(object_vbptr_bytes) << object_vbptr_bytes.error().message;
+    ASSERT_TRUE(virtual_method_slot_bytes) << virtual_method_slot_bytes.error().message;
+    ASSERT_TRUE(left_entry_bytes->complete);
+    ASSERT_TRUE(right_entry_bytes->complete);
+    ASSERT_TRUE(object_vbptr_bytes->complete);
+    ASSERT_TRUE(virtual_method_slot_bytes->complete);
+    ASSERT_EQ(left_entry_bytes->chunks.size(), 1U);
+    ASSERT_EQ(right_entry_bytes->chunks.size(), 1U);
+    ASSERT_EQ(object_vbptr_bytes->chunks.size(), 1U);
+    ASSERT_EQ(virtual_method_slot_bytes->chunks.size(), 1U);
+    EXPECT_EQ(left_entry_bytes->chunks.front().bytes, (std::vector<std::uint8_t>{0x38U, 0x00U, 0x00U, 0x00U}));
+    EXPECT_EQ(right_entry_bytes->chunks.front().bytes, (std::vector<std::uint8_t>{0xe8U, 0xffU, 0xffU, 0xffU}))
+        << "The second route carries the exact little-endian two's-complement encoding of -0x18.";
+    ASSERT_TRUE(left_entry_bytes->chunks.front().memory_big_endian.has_value());
+    EXPECT_FALSE(*left_entry_bytes->chunks.front().memory_big_endian);
+    ASSERT_EQ(object_vbptr_bytes->relocations.size(), 1U);
+    ASSERT_TRUE(object_vbptr_bytes->relocations.front().target.has_value());
+    EXPECT_EQ(object_vbptr_bytes->relocations.front().place,
+              (Address{AddressSpaceId{"ram"}, object_address + 0x08U}));
+    EXPECT_EQ(*object_vbptr_bytes->relocations.front().target, (Address{AddressSpaceId{"ram"}, left_vbtable}));
+    ASSERT_EQ(virtual_method_slot_bytes->relocations.size(), 1U);
+    ASSERT_TRUE(virtual_method_slot_bytes->relocations.front().target.has_value());
+    EXPECT_EQ(virtual_method_slot_bytes->relocations.front().place,
+              (Address{AddressSpaceId{"ram"}, virtual_base_vtable}));
+    EXPECT_EQ(*virtual_method_slot_bytes->relocations.front().target,
+              (Address{AddressSpaceId{"ram"}, virtual_base_method_entry}));
+
+    const auto operation_at = [&](std::uint32_t ordinal) {
+        return std::ranges::find_if((*graph)->operations, [&](const GlobalDfgOperation& candidate) {
+            return candidate.instruction_address == Address{AddressSpaceId{"ram"}, entry} &&
+                   candidate.pcode_ordinal == ordinal;
+        });
+    };
+    const auto left_delta_load = operation_at(5U);
+    const auto left_sign_extend = operation_at(6U);
+    const auto left_virtual_base_add = operation_at(7U);
+    const auto right_delta_load = operation_at(15U);
+    const auto right_sign_extend = operation_at(16U);
+    const auto right_virtual_base_add = operation_at(17U);
+    const auto virtual_base_vptr_address = operation_at(20U);
+    const auto virtual_base_vptr_load = operation_at(21U);
+    const auto virtual_method_slot_address = operation_at(22U);
+    const auto virtual_method_slot_load = operation_at(23U);
+    const auto virtual_method_call = operation_at(25U);
+    ASSERT_NE(left_delta_load, (*graph)->operations.end());
+    ASSERT_NE(left_sign_extend, (*graph)->operations.end());
+    ASSERT_NE(left_virtual_base_add, (*graph)->operations.end());
+    ASSERT_NE(right_delta_load, (*graph)->operations.end());
+    ASSERT_NE(right_sign_extend, (*graph)->operations.end());
+    ASSERT_NE(right_virtual_base_add, (*graph)->operations.end());
+    ASSERT_NE(virtual_base_vptr_address, (*graph)->operations.end());
+    ASSERT_NE(virtual_base_vptr_load, (*graph)->operations.end());
+    ASSERT_NE(virtual_method_slot_address, (*graph)->operations.end());
+    ASSERT_NE(virtual_method_slot_load, (*graph)->operations.end());
+    ASSERT_NE(virtual_method_call, (*graph)->operations.end());
+    EXPECT_EQ(left_delta_load->low_pcode.opcode, PcodeOpcode::load);
+    EXPECT_EQ(right_delta_load->low_pcode.opcode, PcodeOpcode::load);
+    EXPECT_EQ(left_sign_extend->low_pcode.opcode, PcodeOpcode::int_sext);
+    EXPECT_EQ(right_sign_extend->low_pcode.opcode, PcodeOpcode::int_sext);
+    EXPECT_EQ(left_virtual_base_add->low_pcode.opcode, PcodeOpcode::int_add);
+    EXPECT_EQ(right_virtual_base_add->low_pcode.opcode, PcodeOpcode::int_add);
+    EXPECT_EQ(virtual_base_vptr_address->low_pcode.opcode, PcodeOpcode::int_add);
+    EXPECT_EQ(virtual_base_vptr_load->low_pcode.opcode, PcodeOpcode::load);
+    EXPECT_EQ(virtual_method_slot_address->low_pcode.opcode, PcodeOpcode::int_add);
+    EXPECT_EQ(virtual_method_slot_load->low_pcode.opcode, PcodeOpcode::load);
+    EXPECT_EQ(virtual_method_call->low_pcode.opcode, PcodeOpcode::call_ind);
+    ASSERT_EQ((*graph)->call_boundaries.size(), 1U);
+    EXPECT_EQ((*graph)->call_boundaries.front().operation, virtual_method_call->id);
+
+    const auto access_for = [&](const GlobalDfgOperation& operation) {
+        EXPECT_TRUE(operation.memory_access.has_value());
+        return operation.memory_access
+                   ? std::ranges::find((*graph)->memory_accesses, *operation.memory_access,
+                                       &GlobalDfgMemoryAccess::id)
+                   : (*graph)->memory_accesses.end();
+    };
+    const auto left_delta_access = access_for(*left_delta_load);
+    const auto right_delta_access = access_for(*right_delta_load);
+    ASSERT_NE(left_delta_access, (*graph)->memory_accesses.end());
+    ASSERT_NE(right_delta_access, (*graph)->memory_accesses.end());
+    EXPECT_EQ(left_delta_access->size_bytes, 4U);
+    EXPECT_EQ(right_delta_access->size_bytes, 4U);
+    EXPECT_FALSE(left_delta_access->is_write);
+    EXPECT_FALSE(right_delta_access->is_write);
+
+    const auto delta_value = [&](const StorageLocation& selected) {
+        return std::ranges::find_if((*graph)->values, [&](const GlobalDfgValue& candidate) {
+            return candidate.storage == selected && candidate.defining_operation.has_value();
+        });
+    };
+    const auto left_delta_value = delta_value(left_delta32);
+    const auto left_extended_value = delta_value(left_delta64);
+    const auto right_delta_value = delta_value(right_delta32);
+    const auto right_extended_value = delta_value(right_delta64);
+    const auto left_vbptr_value = delta_value(left_vbptr_slot);
+    const auto right_vbptr_value = delta_value(right_vbptr_slot);
+    const auto left_virtual_base_value = delta_value(left_vbase);
+    const auto right_virtual_base_value = delta_value(right_vbase);
+    const auto complete_pointer_machine_value = delta_value(complete_pointer);
+    const auto right_base_machine_value = delta_value(right_base);
+    const auto virtual_method_value = delta_value(virtual_base_method);
+    ASSERT_NE(left_delta_value, (*graph)->values.end());
+    ASSERT_NE(left_extended_value, (*graph)->values.end());
+    ASSERT_NE(right_delta_value, (*graph)->values.end());
+    ASSERT_NE(right_extended_value, (*graph)->values.end());
+    ASSERT_NE(left_vbptr_value, (*graph)->values.end());
+    ASSERT_NE(right_vbptr_value, (*graph)->values.end());
+    ASSERT_NE(left_virtual_base_value, (*graph)->values.end());
+    ASSERT_NE(right_virtual_base_value, (*graph)->values.end());
+    ASSERT_NE(complete_pointer_machine_value, (*graph)->values.end());
+    ASSERT_NE(right_base_machine_value, (*graph)->values.end());
+    ASSERT_NE(virtual_method_value, (*graph)->values.end());
+    ASSERT_TRUE(left_delta_value->storage.has_value());
+    ASSERT_TRUE(left_extended_value->storage.has_value());
+    ASSERT_TRUE(right_delta_value->storage.has_value());
+    ASSERT_TRUE(right_extended_value->storage.has_value());
+    EXPECT_EQ(left_delta_value->storage->size, 4U);
+    EXPECT_EQ(left_extended_value->storage->size, 8U);
+    EXPECT_EQ(right_delta_value->storage->size, 4U);
+    EXPECT_EQ(right_extended_value->storage->size, 8U);
+    EXPECT_EQ(left_delta_load->output, left_delta_value->id);
+    EXPECT_EQ(right_delta_load->output, right_delta_value->id);
+    EXPECT_EQ(left_sign_extend->inputs, (std::vector<GlobalDfgId>{left_delta_value->id}));
+    EXPECT_EQ(right_sign_extend->inputs, (std::vector<GlobalDfgId>{right_delta_value->id}));
+    EXPECT_EQ(left_sign_extend->output, left_extended_value->id);
+    EXPECT_EQ(right_sign_extend->output, right_extended_value->id);
+    EXPECT_EQ(left_virtual_base_add->output, left_virtual_base_value->id);
+    EXPECT_EQ(right_virtual_base_add->output, right_virtual_base_value->id);
+    EXPECT_EQ(left_virtual_base_add->inputs,
+              (std::vector<GlobalDfgId>{left_vbptr_value->id, left_extended_value->id}));
+    EXPECT_EQ(right_virtual_base_add->inputs,
+              (std::vector<GlobalDfgId>{right_vbptr_value->id, right_extended_value->id}));
+    EXPECT_EQ((*graph)->call_boundaries.front().target_value,
+              std::optional<GlobalDfgId>{virtual_method_value->id});
+    EXPECT_EQ(virtual_method_call->inputs, (std::vector<GlobalDfgId>{virtual_method_value->id}));
+    const auto zero_constant = std::ranges::find_if((*graph)->values, [](const GlobalDfgValue& candidate) {
+        return candidate.kind == GlobalDfgValueKind::constant && candidate.constant_value == 0U &&
+               candidate.storage == StorageLocation{"const", 0U, 8U};
+    });
+    ASSERT_NE(zero_constant, (*graph)->values.end());
+    ASSERT_TRUE(virtual_base_vptr_address->output.has_value());
+    ASSERT_TRUE(virtual_base_vptr_load->output.has_value());
+    ASSERT_TRUE(virtual_method_slot_address->output.has_value());
+    // LOAD keeps its memory-space selector as input zero, so the address-producing value is the last operand.
+    ASSERT_EQ(virtual_base_vptr_load->inputs.size(), 2U);
+    EXPECT_EQ(virtual_base_vptr_load->inputs.back(), *virtual_base_vptr_address->output);
+    EXPECT_EQ(virtual_base_vptr_address->inputs,
+              (std::vector<GlobalDfgId>{left_virtual_base_value->id, zero_constant->id}));
+    EXPECT_EQ(virtual_method_slot_address->inputs,
+              (std::vector<GlobalDfgId>{*virtual_base_vptr_load->output,
+                                        zero_constant->id}));
+    ASSERT_EQ(virtual_method_slot_load->inputs.size(), 2U);
+    EXPECT_EQ(virtual_method_slot_load->inputs.back(), *virtual_method_slot_address->output);
+    EXPECT_EQ(virtual_method_slot_load->output, std::optional<GlobalDfgId>{virtual_method_value->id});
+    ASSERT_TRUE(virtual_base_vptr_load->memory_access.has_value());
+    const auto virtual_base_vptr_access = std::ranges::find(
+        (*graph)->memory_accesses, *virtual_base_vptr_load->memory_access, &GlobalDfgMemoryAccess::id);
+    ASSERT_NE(virtual_base_vptr_access, (*graph)->memory_accesses.end());
+    EXPECT_EQ(virtual_base_vptr_access->size_bytes, 8U);
+    EXPECT_FALSE(virtual_base_vptr_access->is_write);
+    ASSERT_TRUE(virtual_method_slot_load->memory_access.has_value());
+    const auto virtual_method_slot_access = std::ranges::find(
+        (*graph)->memory_accesses, *virtual_method_slot_load->memory_access, &GlobalDfgMemoryAccess::id);
+    ASSERT_NE(virtual_method_slot_access, (*graph)->memory_accesses.end());
+    EXPECT_EQ(virtual_method_slot_access->size_bytes, 8U);
+    EXPECT_FALSE(virtual_method_slot_access->is_write);
+
+    FixtureOracleManifest machine_manifest;
+    machine_manifest.case_id = "signed-vbtable-shared-virtual-base";
+    machine_manifest.abi_profile_id = profile.id;
+    machine_manifest.pointer_width_bits = 64U;
+    machine_manifest.machine_accesses = {
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{input.function.key, Address{AddressSpaceId{"ram"}, entry}, 5U},
+            4U, false, 0x04, std::nullopt, false, PcodeOpcode::load, AddressSpaceId{"ram"}},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{input.function.key, Address{AddressSpaceId{"ram"}, entry}, 15U},
+            4U, false, 0x04, std::nullopt, false, PcodeOpcode::load, AddressSpaceId{"ram"}},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{input.function.key, Address{AddressSpaceId{"ram"}, entry}, 9U},
+            4U, false, std::nullopt, std::nullopt, false, PcodeOpcode::load, AddressSpaceId{"ram"}},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{input.function.key, Address{AddressSpaceId{"ram"}, entry}, 19U},
+            4U, true, std::nullopt, std::nullopt, false, PcodeOpcode::store, AddressSpaceId{"ram"}},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{virtual_base_method_input.function.key,
+                                   Address{AddressSpaceId{"ram"}, virtual_base_method_entry}, 1U},
+            4U, false, 0x08, 0U, true, PcodeOpcode::load, AddressSpaceId{"ram"}},
+    };
+    const std::vector<SemanticReportFunction> raw_machine_functions{
+        {input, *graph, {}}, {virtual_base_method_input, *virtual_base_method_graph, {}}};
+    ASSERT_TRUE(verify_fixture_machine_manifest(machine_manifest, raw_machine_functions));
+
     // Find the SSA definition for one fixture location so assertions address the canonical DFG value, not a label.
     const auto find_output = [&](const StorageLocation& selected) -> const GlobalDfgValue* {
         const auto value = std::ranges::find_if((*graph)->values, [&](const GlobalDfgValue& candidate) {
@@ -515,6 +728,28 @@ TEST(ClassRecoveryDispatchIntegration, ResolvesTwoVbtableRoutesToOneVirtualBaseV
     ASSERT_TRUE(model_result) << model_result.error().message;
     const auto& model = **model_result;
     EXPECT_EQ(model.machine_data_snapshot_version, *image_revision);
+
+    machine_manifest.fields = {
+        FixtureExpectedField{
+            FixtureOperationAnchor{virtual_base_method_input.function.key,
+                                   Address{AddressSpaceId{"ram"}, virtual_base_method_entry}, 1U},
+            0x08, 4U, std::nullopt, false, SemanticEvidenceStrength::must},
+    };
+    machine_manifest.relations = {
+        FixtureExpectedRelation{
+            FixtureNodeAnchor{input.function.key, SemanticNodeKind::value, left_virtual_base_value->id},
+            FixtureNodeAnchor{input.function.key, SemanticNodeKind::value, right_virtual_base_value->id},
+            SemanticRelationKind::same_object, FixtureOracleCertainty::must,
+            SemanticEvidenceStrength::must, true},
+        FixtureExpectedRelation{
+            FixtureNodeAnchor{input.function.key, SemanticNodeKind::value, complete_pointer_machine_value->id},
+            FixtureNodeAnchor{input.function.key, SemanticNodeKind::value, right_base_machine_value->id},
+            SemanticRelationKind::same_object, FixtureOracleCertainty::must_not},
+    };
+    machine_manifest.frontiers = {
+        FixtureExpectedFrontier{"call_target_residual_unknown", input.function.key},
+    };
+    verify_fixture_semantic_manifest(machine_manifest, model, raw_machine_functions);
 
     const auto left_vbase_occurrence = dispatch_model_occurrence(
         model, input.function.key, SemanticNodeKind::value, left_vbase_value->id);
@@ -2142,10 +2377,107 @@ TEST(ClassRecoveryDispatchIntegration, VtableDiscoveryUnlocksMoreDiscovery) {
           Address{AddressSpaceId{"ram"}, writer_entry}, 0, GlobalDfgRelocationKind::absolute}});
     ASSERT_TRUE(image_revision) << image_revision.error().message;
 
+    // Read image bytes and relocation provenance directly before semantic recovery adds any target candidates.
+    // The immutable image slot names A; the writable shared slot is mapped but initially contains no target.
+    const auto first_slot_read = global_dfg->read_machine_data(
+        Address{AddressSpaceId{"ram"}, image_target_slot}, 8U,
+        GlobalDfgMachineDataReadPolicy{4096U, *image_revision});
+    const auto second_slot_read = global_dfg->read_machine_data(
+        Address{AddressSpaceId{"ram"}, shared_target_slot}, 8U,
+        GlobalDfgMachineDataReadPolicy{4096U, *image_revision});
+    ASSERT_TRUE(first_slot_read) << first_slot_read.error().message;
+    ASSERT_TRUE(second_slot_read) << second_slot_read.error().message;
+    ASSERT_TRUE(first_slot_read->complete);
+    ASSERT_TRUE(second_slot_read->complete);
+    ASSERT_EQ(first_slot_read->chunks.size(), 1U);
+    ASSERT_EQ(second_slot_read->chunks.size(), 1U);
+    EXPECT_TRUE(first_slot_read->chunks.front().read_only);
+    EXPECT_FALSE(second_slot_read->chunks.front().read_only);
+    ASSERT_EQ(first_slot_read->relocations.size(), 1U);
+    ASSERT_TRUE(first_slot_read->relocations.front().target.has_value());
+    EXPECT_EQ(*first_slot_read->relocations.front().target, (Address{AddressSpaceId{"ram"}, writer_entry}));
+    EXPECT_EQ(first_slot_read->relocations.front().place,
+              (Address{AddressSpaceId{"ram"}, image_target_slot}));
+    EXPECT_EQ(first_slot_read->relocations.front().width_bytes, 8U);
+    EXPECT_EQ(second_slot_read->relocations.size(), 0U);
+    EXPECT_EQ(second_slot_read->chunks.front().bytes, (std::vector<std::uint8_t>(8U, 0U)));
+
+    // Independently establish the raw Low P-code route: each absolute slot LOAD supplies the target operand of one
+    // unresolved CALLIND, while the target body contains the exact receiver-relative field access.
+    const auto driver_operation_at = [&](std::uint64_t address, std::uint32_t ordinal) {
+        return std::ranges::find_if((*driver_graph)->operations, [&](const GlobalDfgOperation& candidate) {
+            return candidate.instruction_address == Address{AddressSpaceId{"ram"}, address} &&
+                   candidate.pcode_ordinal == ordinal;
+        });
+    };
+    const auto first_load = driver_operation_at(driver_entry, 1U);
+    const auto first_call = driver_operation_at(driver_entry + 1U, 0U);
+    const auto second_load = driver_operation_at(driver_entry + 2U, 1U);
+    const auto second_call = driver_operation_at(driver_entry + 3U, 0U);
+    ASSERT_NE(first_load, (*driver_graph)->operations.end());
+    ASSERT_NE(first_call, (*driver_graph)->operations.end());
+    ASSERT_NE(second_load, (*driver_graph)->operations.end());
+    ASSERT_NE(second_call, (*driver_graph)->operations.end());
+    EXPECT_EQ(first_load->low_pcode.opcode, PcodeOpcode::load);
+    EXPECT_EQ(second_load->low_pcode.opcode, PcodeOpcode::load);
+    EXPECT_EQ(first_call->low_pcode.opcode, PcodeOpcode::call_ind);
+    EXPECT_EQ(second_call->low_pcode.opcode, PcodeOpcode::call_ind);
+    EXPECT_EQ((*driver_graph)->call_boundaries[0].operation, first_call->id);
+    EXPECT_EQ((*driver_graph)->call_boundaries[1].operation, second_call->id);
+    EXPECT_TRUE((*driver_graph)->call_boundaries[0].residual_unknown_target);
+    EXPECT_TRUE((*driver_graph)->call_boundaries[1].residual_unknown_target);
+    const auto first_target_value = std::ranges::find_if((*driver_graph)->values, [&](const GlobalDfgValue& value) {
+        return value.storage == first_target && value.defining_operation == first_load->id;
+    });
+    const auto second_target_value = std::ranges::find_if((*driver_graph)->values, [&](const GlobalDfgValue& value) {
+        return value.storage == second_target && value.defining_operation == second_load->id;
+    });
+    ASSERT_NE(first_target_value, (*driver_graph)->values.end());
+    ASSERT_NE(second_target_value, (*driver_graph)->values.end());
+    EXPECT_EQ(first_call->inputs, (std::vector<GlobalDfgId>{first_target_value->id}));
+    EXPECT_EQ(second_call->inputs, (std::vector<GlobalDfgId>{second_target_value->id}));
+    ASSERT_EQ((*reader_graph)->memory_accesses.size(), 1U);
+    EXPECT_EQ((*reader_graph)->memory_accesses.front().size_bytes, 4U);
+    EXPECT_FALSE((*reader_graph)->memory_accesses.front().is_write);
+    EXPECT_EQ((*reader_graph)->memory_accesses.front().normalized_offset, 0x20);
+
+    FixtureOracleManifest machine_manifest;
+    machine_manifest.case_id = "two-stage-indirect-target-feedback";
+    machine_manifest.abi_profile_id = profile.id;
+    machine_manifest.pointer_width_bits = 64U;
+    machine_manifest.machine_accesses = {
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{driver.function.key, Address{AddressSpaceId{"ram"}, driver_entry}, 1U},
+            8U, false, 0, std::nullopt, false, PcodeOpcode::load, AddressSpaceId{"ram"}},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{driver.function.key, Address{AddressSpaceId{"ram"}, driver_entry + 2U}, 1U},
+            8U, false, 0, std::nullopt, false, PcodeOpcode::load, AddressSpaceId{"ram"}},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{writer.function.key, Address{AddressSpaceId{"ram"}, writer_entry}, 0U},
+            8U, true, 0, std::nullopt, false, PcodeOpcode::store, AddressSpaceId{"ram"}},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{reader.function.key,
+                                   Address{AddressSpaceId{"ram"}, reader_entry + 1U}, 0U},
+            4U, false, 0x20, 0U, true, PcodeOpcode::load, AddressSpaceId{"ram"}},
+    };
+    const std::vector<SemanticReportFunction> raw_machine_functions{
+        {driver, *driver_graph, {}}, {writer, *writer_graph, {}}, {reader, *reader_graph, {}}};
+    ASSERT_TRUE(verify_fixture_machine_manifest(machine_manifest, raw_machine_functions));
+
     const auto model_result = service->build(*global_dfg, "vtable-feedback-two-step-v1");
     ASSERT_TRUE(model_result) << model_result.error().message;
     const auto& model = **model_result;
     ASSERT_EQ(model.indirect_call_targets.size(), 2U);
+    machine_manifest.fields = {
+        FixtureExpectedField{
+            FixtureOperationAnchor{reader.function.key,
+                                   Address{AddressSpaceId{"ram"}, reader_entry + 1U}, 0U},
+            0x20, 4U, std::nullopt, false, SemanticEvidenceStrength::must},
+    };
+    machine_manifest.frontiers = {
+        FixtureExpectedFrontier{"call_target_residual_unknown", driver.function.key},
+    };
+    verify_fixture_semantic_manifest(machine_manifest, model, raw_machine_functions);
 
     /// Locates the target fact by its source CALLIND operation's stable model occurrence.
     /// @param call Low-P-code call boundary whose target is being verified.

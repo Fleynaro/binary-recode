@@ -8,9 +8,9 @@ documentation-only oracles and are never passed to the analyzer.
 
 - [CMakeLists.txt](CMakeLists.txt) builds and registers class_recovery_tests with CTest.
 - [class_recovery_fixture_oracle.cppm](class_recovery_fixture_oracle.cppm) provides reusable typed expectations for
-  exact Low P-code operations, ABI pointer width, field ranges, relations, and explicit unresolved frontiers. It checks
-  machine prerequisites before accepting semantic-model evidence and never supplies fixture type names as analyzer
-  inputs.
+  exact Low P-code operations, ABI pointer width, field ranges, relations, and explicit unresolved frontiers. Its raw
+  validation returns an assertion result that each fixture must check before semantic construction, and can constrain
+  both the exact Low P-code opcode and memory address space. It never supplies fixture type names as analyzer inputs.
 - [class_recovery_tests.cppm](class_recovery_tests.cppm) covers stable identities, automatic discovery, value
   grouping, field observations, function-scoped typed discriminator guards, packed XMM lanes, paged
   group/relation/explanation queries, relocation-backed CALLIND discovery and target retraction, constructor-written
@@ -67,11 +67,18 @@ documentation-only oracles and are never passed to the analyzer.
   covariant pointer return through a secondary-base thunk. The non-null path receives the `+0x10` view adjustment,
   the null path reaches the merge unchanged, and the caller's `+0x08` field read is traced from the thunk result.
   It also installs two independent vbptr relocations and signed i32 vbtable entries whose `+0x38` and `-0x18`
-  adjustments resolve to one virtual-base address, then changes only one table entry to prove the new model splits the
-  views while the prior immutable model stays intact. A missing external table entry retains the exact local field
+  adjustments resolve to one virtual-base address. Before semantic construction, the raw oracle reads both encoded
+  table entries, checks their signed little-endian bytes, and pins each four-byte LOAD to its exact Low P-code ordinal;
+  the same case proves that each displacement is sign-extended before address arithmetic. It then changes only one
+  table entry to prove the new model splits the views while the prior immutable model stays intact. A missing external table entry retains the exact local field
   `+0x08` while leaving its pointer origin and relation to the complete object unresolved. These cases assert image
   read provenance, field ownership, same-object and subobject relations, frontiers, and build telemetry; each emits a
-  semantic-model report and a paired raw Global DFG report with backward and forward traversals. The S2.9 phase case
+  semantic-model report and a paired raw Global DFG report with backward and forward traversals. The same raw stage
+  also checks the vptr and method-slot relocations and the final LOAD-to-CALLIND operand path. The
+  `VtableDiscoveryUnlocksMoreDiscovery` scenario separately proves the initial image relocation, initially empty
+  writable slot, raw CALLIND operands, and reader field access before accepting later semantic feedback rounds. The
+  PHI-owner stress case validates each raw SSA input against its exact CFG edge occurrence before asserting prohibited
+  SameObject/SameType claims. The S2.9 phase case
   orders base/derived vptr stores, derived/base destructor-slot calls, a two-function direct-call wrapper chain to an
   unresolved external deallocator, and a Ped vptr at the reused address. It checks the current table slot and reaching
   STORE for every CALLIND, keeps incomplete target sets explicit after earlier calls, and splits the later field view

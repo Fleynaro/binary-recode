@@ -8,5 +8,7 @@ instruction flow and canonical Low P-code submitted to Global DFG.
 - [Fixture tests](../class_recovery_tests.cppm) build machine facts without supplying object-family labels or roots.
 - The stress suite's typed fixture manifest separates raw machine preconditions from required/prohibited semantic
   relations and explicit unresolved frontiers; it anchors each expected access to its actual Low P-code instruction
-  address and ordinal.
+  address and ordinal, and can additionally require the exact Low P-code opcode and address space. Raw validation
+  returns a `testing::AssertionResult`; callers assert it before building the semantic model, so missing machine
+  evidence stops the scenario at the prerequisite boundary.
 - [Test directory](../README.md) describes coverage, report generation, and focused execution.

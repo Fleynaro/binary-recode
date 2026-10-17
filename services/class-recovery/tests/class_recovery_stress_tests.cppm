@@ -53,6 +53,18 @@ using recode::services::global_dfg::tests::return_flow;
 using recode::services::global_dfg::tests::branch_flow;
 using recode::services::global_dfg::tests::storage;
 
+/// Confirms raw-oracle validation returns a failure value that the owning test can assert before semantic analysis.
+/// An empty case ID is rejected before the validator attempts to inspect graphs or build recovered evidence.
+TEST(ClassRecoveryFixtureOracle, ReturnsMalformedManifestFailureToTheOwningTest) {
+    FixtureOracleManifest manifest;
+    manifest.abi_profile_id = "test-abi";
+    manifest.pointer_width_bits = 64U;
+    const auto result = verify_fixture_machine_manifest(
+        manifest, std::span<const SemanticReportFunction>{});
+    EXPECT_FALSE(result);
+    EXPECT_NE(std::string_view{result.message()}.find("case identifier"), std::string_view::npos);
+}
+
 /// Builds one read or write against an absolute process or TLS storage address without inventing a receiver ABI role.
 /// @param name Fixture function label used only to identify this local machine graph in assertions and reports.
 /// @param entry Unique code entry that scopes the operation and temporary identities.
@@ -1046,7 +1058,7 @@ TEST(ClassRecoveryStress, UnknownCfgAlternativesKeepFieldEvidenceUncertain) {
         "    // The indirect jump may select this block or a separate return block.\n"
         "    return object->value_0x10;\n"
         "}"}};
-    verify_fixture_machine_manifest(manifest, report_functions);
+    ASSERT_TRUE(verify_fixture_machine_manifest(manifest, report_functions));
 
     const auto model_result = semantic_service->build(*global_dfg, "unknown-cfg-field-evidence-v1");
     ASSERT_TRUE(model_result) << model_result.error().message;
@@ -2385,12 +2397,71 @@ TEST(ClassRecoveryStress, PhiEdgeAlternativesDoNotMergeObjects) {
     ASSERT_EQ(phi->phi_incoming_edges.size(), 2U)
         << "Each branch occurrence must retain the exact CFG edge that supplies its PHI input.";
     EXPECT_NE(phi->phi_incoming_edges[0], phi->phi_incoming_edges[1]);
+    const auto phi_address_value = find_value(
+        **graph, GlobalDfgValueKind::operation_output, storage("unique", entry + 0x110U, 8U));
+    ASSERT_NE(phi_address_value, nullptr);
+    ASSERT_TRUE(phi_address_value->defining_operation.has_value());
+    const auto phi_address_operation = std::ranges::find(
+        (*graph)->operations, *phi_address_value->defining_operation, &GlobalDfgOperation::id);
+    ASSERT_NE(phi_address_operation, (*graph)->operations.end());
+    ASSERT_EQ(phi_address_operation->low_pcode.opcode, PcodeOpcode::int_add);
+    ASSERT_EQ(phi_address_operation->inputs.size(), 2U);
+    EXPECT_EQ(phi_address_operation->inputs.front(), phi->id)
+        << "The actual address calculation after the join must consume the PHI value.";
+    const auto phi_field_load = std::ranges::find_if((*graph)->operations, [&](const GlobalDfgOperation& operation) {
+        return operation.instruction_address == Address{AddressSpaceId{"ram"}, entry + 3U} &&
+               operation.pcode_ordinal == 1U;
+    });
+    ASSERT_NE(phi_field_load, (*graph)->operations.end());
+    ASSERT_EQ(phi_field_load->low_pcode.opcode, PcodeOpcode::load);
+    ASSERT_TRUE(phi_field_load->memory_access.has_value());
+    const auto phi_field_access = std::ranges::find(
+        (*graph)->memory_accesses, *phi_field_load->memory_access, &GlobalDfgMemoryAccess::id);
+    ASSERT_NE(phi_field_access, (*graph)->memory_accesses.end());
+    EXPECT_EQ(phi_field_access->size_bytes, 4U);
+    EXPECT_FALSE(phi_field_access->is_write);
+    EXPECT_EQ(phi_field_access->normalized_offset, 0x08);
+    EXPECT_EQ(phi_field_access->address_value, phi_address_value->id);
+
+    // The incoming PHI slots are matched to CFG edge occurrences, not merely to a set of predecessor blocks.
+    std::set<GlobalDfgId> phi_edge_sources;
+    for (std::size_t slot = 0U; slot < phi->phi_incoming_edges.size(); ++slot) {
+        const auto edge = std::ranges::find((*graph)->cfg_edges, phi->phi_incoming_edges[slot],
+                                            &GlobalDfgCfgEdge::id);
+        ASSERT_NE(edge, (*graph)->cfg_edges.end());
+        EXPECT_EQ(edge->destination, phi_address_operation->parent_block);
+        EXPECT_EQ(edge->incoming_ordinal, std::optional<std::uint32_t>{static_cast<std::uint32_t>(slot)});
+        EXPECT_NE(edge->source, phi_address_operation->parent_block);
+        const auto incoming_value = std::ranges::find((*graph)->values, phi->inputs[slot], &GlobalDfgValue::id);
+        ASSERT_NE(incoming_value, (*graph)->values.end());
+        ASSERT_TRUE(incoming_value->defining_operation.has_value());
+        const auto incoming_copy = std::ranges::find(
+            (*graph)->operations, *incoming_value->defining_operation, &GlobalDfgOperation::id);
+        ASSERT_NE(incoming_copy, (*graph)->operations.end());
+        EXPECT_EQ(incoming_copy->parent_block, edge->source)
+            << "Each PHI source must be paired with the branch block that owns its incoming edge occurrence.";
+        phi_edge_sources.insert(edge->source);
+    }
+    EXPECT_EQ(phi_edge_sources.size(), 2U)
+        << "The branch-local copies must enter the join from two separately retained source blocks.";
     const auto first_input = find_value(**graph, GlobalDfgValueKind::local_entry,
                                         storage("register", 0x08U, 8U));
     const auto second_input = find_value(**graph, GlobalDfgValueKind::local_entry,
                                          storage("register", 0x10U, 8U));
     ASSERT_NE(first_input, nullptr);
     ASSERT_NE(second_input, nullptr);
+
+    FixtureOracleManifest phi_oracle_manifest;
+    phi_oracle_manifest.case_id = "phi-edge-alternative-owner-views";
+    phi_oracle_manifest.abi_profile_id = (**profile_result).id;
+    phi_oracle_manifest.pointer_width_bits = 64U;
+    phi_oracle_manifest.machine_accesses = {
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{input.function.key, Address{AddressSpaceId{"ram"}, entry + 3U}, 1U},
+            4U, false, 0x08, 0U, true, PcodeOpcode::load, AddressSpaceId{"ram"}},
+    };
+    const std::vector<SemanticReportFunction> raw_machine_functions{{input, *graph, {}}};
+    ASSERT_TRUE(verify_fixture_machine_manifest(phi_oracle_manifest, raw_machine_functions));
 
     const auto model_result = semantic_service->build(*global_dfg, "stress-phi-owner-v1");
     ASSERT_TRUE(model_result) << model_result.error().message;
@@ -2415,6 +2486,23 @@ TEST(ClassRecoveryStress, PhiEdgeAlternativesDoNotMergeObjects) {
     const auto phi_index = static_cast<std::uint32_t>(phi_occurrence - model.occurrences.begin());
     const auto first_index = static_cast<std::uint32_t>(first_occurrence - model.occurrences.begin());
     const auto second_index = static_cast<std::uint32_t>(second_occurrence - model.occurrences.begin());
+
+    phi_oracle_manifest.fields = {
+        FixtureExpectedField{
+            FixtureOperationAnchor{input.function.key, Address{AddressSpaceId{"ram"}, entry + 3U}, 1U},
+            0x08, 4U, std::nullopt, false, SemanticEvidenceStrength::must},
+    };
+    phi_oracle_manifest.relations = {
+        FixtureExpectedRelation{
+            FixtureNodeAnchor{input.function.key, SemanticNodeKind::value, first_input->id},
+            FixtureNodeAnchor{input.function.key, SemanticNodeKind::value, second_input->id},
+            SemanticRelationKind::same_object, FixtureOracleCertainty::must_not},
+        FixtureExpectedRelation{
+            FixtureNodeAnchor{input.function.key, SemanticNodeKind::value, first_input->id},
+            FixtureNodeAnchor{input.function.key, SemanticNodeKind::value, second_input->id},
+            SemanticRelationKind::same_type, FixtureOracleCertainty::must_not},
+    };
+    verify_fixture_semantic_manifest(phi_oracle_manifest, model, raw_machine_functions);
 
     std::set<std::uint32_t> incoming_contexts;
     std::set<GlobalDfgId> incoming_source_ids;
@@ -5044,7 +5132,7 @@ TEST(ClassRecoveryStress, SameLayoutDifferentTypesRemainSeparateInterpretations)
 
     // Machine facts are a prerequisite: the independent oracle must confirm each exact four-byte read before the
     // semantic model is allowed to claim a shared shape or reject nominal unification.
-    verify_fixture_machine_manifest(manifest, report_functions);
+    ASSERT_TRUE(verify_fixture_machine_manifest(manifest, report_functions));
     const auto model_result = semantic_service->build(*global_dfg, manifest.case_id);
     ASSERT_TRUE(model_result) << model_result.error().message;
     const auto& model = **model_result;
@@ -5162,7 +5250,7 @@ TEST(ClassRecoveryStress, TaggedPointerMaskKeepsBitMappingAndPointeeOwnerSeparat
                                 FixtureOracleCertainty::must_not, SemanticEvidenceStrength::must, false,
                                 std::nullopt, SemanticBitRange{0U, 64U}, SemanticBitRange{0U, 64U}},
     };
-    verify_fixture_machine_manifest(manifest, report_functions);
+    ASSERT_TRUE(verify_fixture_machine_manifest(manifest, report_functions));
 
     const auto model_result = semantic_service->build(*global_dfg, manifest.case_id);
     ASSERT_TRUE(model_result) << model_result.error().message;
@@ -5265,7 +5353,7 @@ TEST(ClassRecoveryStress, RelativePointerKeepsEncodedOffsetAndPointeeViewSeparat
             0x10, 4U, std::nullopt, false, SemanticEvidenceStrength::must},
     };
     manifest.frontiers = {FixtureExpectedFrontier{"opaque_address_root", input.function.key}};
-    verify_fixture_machine_manifest(manifest, report_functions);
+    ASSERT_TRUE(verify_fixture_machine_manifest(manifest, report_functions));
     EXPECT_EQ(recode::services::global_dfg::report::report_category_for_name(
                   "RelativePointerKeepsEncodedOffsetAndPointeeViewSeparate"),
               "memory");
@@ -5391,7 +5479,7 @@ TEST(ClassRecoveryStress, CompressedHandleRemainsAnIndexedScalarBeforePoolDerefe
             FixtureOperationAnchor{input.function.key, Address{AddressSpaceId{"ram"}, entry}, 6U},
             0x10, 4U, std::nullopt, false, SemanticEvidenceStrength::must},
     };
-    verify_fixture_machine_manifest(manifest, report_functions);
+    ASSERT_TRUE(verify_fixture_machine_manifest(manifest, report_functions));
     EXPECT_EQ(recode::services::global_dfg::report::report_category_for_name(
                   "CompressedHandleRemainsAnIndexedScalarBeforePoolDereference"),
               "memory");
@@ -5506,7 +5594,7 @@ TEST(ClassRecoveryStress, NonFirstAbiPointerArgumentOwnsItsFieldView) {
             FixtureOperationAnchor{input.function.key, Address{AddressSpaceId{"ram"}, entry}, 1U},
             0x20, 4U, std::nullopt, false, SemanticEvidenceStrength::must},
     };
-    verify_fixture_machine_manifest(manifest, report_functions);
+    ASSERT_TRUE(verify_fixture_machine_manifest(manifest, report_functions));
     EXPECT_EQ(recode::services::global_dfg::report::report_category_for_name(
                   "NonFirstAbiPointerArgumentOwnsItsFieldView"),
               "memory");
@@ -5650,7 +5738,7 @@ TEST(ClassRecoveryStress, HiddenSretAndExplicitReceiverKeepAbiPortsSeparate) {
             FixtureOperationAnchor{caller.function.key, Address{AddressSpaceId{"ram"}, caller_entry + 6U}, 0U},
             -0x10, 4U, std::nullopt, false, SemanticEvidenceStrength::may},
     };
-    verify_fixture_machine_manifest(manifest, report_functions);
+    ASSERT_TRUE(verify_fixture_machine_manifest(manifest, report_functions));
     EXPECT_EQ(recode::services::global_dfg::report::report_category_for_name(
                   "HiddenSretAndExplicitReceiverKeepAbiPortsSeparate"),
               "abi");
