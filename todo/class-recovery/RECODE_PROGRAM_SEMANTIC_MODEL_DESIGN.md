@@ -111,6 +111,16 @@ These are requirements for the implementation, not descriptions of existing APIs
 | G09 | Results generally expose a first incomplete_reason | Structured frontier records by node/context/range, with stable reasons and bounded paging; retain first-reason compatibility |
 | G10 | Existing control/ABI model cannot prove every exceptional transfer or machine alias rule | Explicit exceptional/noreturn continuation and profile capabilities; unsupported paths remain incomplete |
 
+#### G06 implementation progress — 2026-10-17
+
+The Global DFG service now solves complete no-write recursive call closures with an iterative descending memory-space
+summary and resolves exact direct CALL/RETURN register-relay chains iteratively with one matched frame per call site.
+The query policy retains a recursive reference mode for differential checks. A 10,000-function relay test verifies
+stack-safe return resolution and distinct continuations for two root call sites; an ungrounded relay cycle remains
+Unknown. This is a conservative subset, not completion of G06: general value-producing recursive SCCs, branch- and
+indirect-call return summaries, shared value/memory SCC lattices, certification invalidation, and broader differential
+coverage remain open. P8 must not be marked complete until those cases and the exception/tail-transfer negatives pass.
+
 G01-G05 and G08 are architectural prerequisites for a durable whole-program model. G06/G07/G10 must land before the associated advanced fixture gates are declared complete. An initial useful model may precede them but must expose the exact missing capability.
 
 G05 must return contextual flow endpoints, not only bare node IDs: source node/range plus call binding, predicate and memory-state handles. A transition also identifies its destination context and boundary substitution. Otherwise two invocations of one static callee can collide when a client reconstructs paths from the returned node list. Existing materialized results remain available for compatibility.

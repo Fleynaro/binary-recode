@@ -245,7 +245,7 @@ From 05:58 to 06:11 UTC, roughly 13 minutes elapsed. Four build/test wrapper run
 ### Current outcome
 
 The cross-function global pointer-slot scenario now verifies both the machine-level Global DFG route and semantic may-provenance without conflating the slot address with its pointee. The full current `class_recovery` suite passes. The overall implementation goal remains active: most fixture-plan cases, service/Global DFG architecture gates, mutation replay, memory eviction, and 200k-function scale validation are not yet complete.
-Report command transcription correction: the wrapper commands above were executed as ` .\build.bat ` (without the leading space). The literal `\u005c` in the earlier ASCII-only append is a transcription artifact and was not part of the shell command.
+Report command transcription correction: the wrapper commands above were executed as `.\build.bat ` (without the leading space). The literal `\u005c` in the earlier ASCII-only append is a transcription artifact and was not part of the shell command.
 ## Execution update - 2026-10-16 06:21 UTC
 
 ### Timeline and implementation
@@ -275,7 +275,7 @@ From 06:11 to 06:21 UTC, approximately ten minutes elapsed. About 2.5 minutes we
 
 The tested global-memory route preserves competing may writers, reports its open execution-order frontier, and has bounded spans/logs. Pointer-transfer depth is now a real enforced budget independent from address-expression recursion. The full design remains incomplete: required S1/S2/S3 matrix, mutation replay M0-M21, multi-stratum solver, paged/evictable Global DFG storage, and the 200k-function release gate remain outstanding.
 
-Command transcription note: as in the previous update, the literal `\u005c` sequence in the first command bullets represents the single PowerShell path separator; the actual command used was ` .\build.bat ` without the leading space.
+Command transcription note: as in the previous update, the literal `\u005c` sequence in the first command bullets represents the single PowerShell path separator; the actual command used was `.\build.bat ` without the leading space.
 ## Execution update - 2026-10-16 06:41 UTC
 
 ### Timeline and implementation
@@ -289,7 +289,7 @@ Fixed strength convergence in `services/class-recovery/src/class_recovery_servic
 
 ### Validation
 
-- ` .\build.bat class_recovery --test --gtest_filter=ClassRecoveryTagIntegration.StrongerAlternativeProofReachesDownstreamBindings --snapshot-mode=verify ` passed (about 33 seconds including CMake/vcpkg checks, module rebuild, and focused CTest).
+- `.\build.bat class_recovery --test --gtest_filter=ClassRecoveryTagIntegration.StrongerAlternativeProofReachesDownstreamBindings --snapshot-mode=verify ` passed (about 33 seconds including CMake/vcpkg checks, module rebuild, and focused CTest).
 - The test checks an intentionally weaker edge is processed before the stronger alternative, then asserts the downstream result is MUST. A broader `class_recovery` VERIFY run is still required after this edit.
 - No formatter, static analysis, or unrelated/full-project test suite was run.
 
@@ -320,9 +320,9 @@ Extended the Markdown report path to apply one query policy to call-graph render
 
 ### Validation
 
-- ` .\build.bat global_dfg --test --gtest_filter=GlobalDfgCallBoundary.* --snapshot-mode=verify ` passed (about 69 seconds including module rebuild).
-- ` .\build.bat global_dfg --test --gtest_filter=GlobalDfgCallBoundary.QueryTargetOverlaysAreIsolatedAndRevisionPinned --snapshot-mode=verify ` failed once in 18 seconds on the producer-only residual bug; after the fix the same focused test passed (2 seconds incremental). One intervening wrapper process exceeded the 30-second return window; its result handle was not retained, so the command was rerun synchronously and passed.
-- ` .\build.bat class_recovery --test --gtest_filter=ClassRecoveryStaticDispatchIntegration.DiscoversAndRetractsRelocationBackedVirtualTargets:ClassRecoveryStaticDispatchIntegration.ResolvesCallindThroughLocallyStoredVptr --snapshot-mode=verify ` built and executed both cases (about 38 seconds); after query-aware report rendering, both implementation assertions passed but seven reviewed report snapshots differ as expected. The VERIFY failure is not yet resolved; inspected diffs show expected session target edges, traversal routes, changed target revisions, and wording. Refresh and VERIFY remain required.
+- `.\build.bat global_dfg --test --gtest_filter=GlobalDfgCallBoundary.* --snapshot-mode=verify ` passed (about 69 seconds including module rebuild).
+- `.\build.bat global_dfg --test --gtest_filter=GlobalDfgCallBoundary.QueryTargetOverlaysAreIsolatedAndRevisionPinned --snapshot-mode=verify ` failed once in 18 seconds on the producer-only residual bug; after the fix the same focused test passed (2 seconds incremental). One intervening wrapper process exceeded the 30-second return window; its result handle was not retained, so the command was rerun synchronously and passed.
+- `.\build.bat class_recovery --test --gtest_filter=ClassRecoveryStaticDispatchIntegration.DiscoversAndRetractsRelocationBackedVirtualTargets:ClassRecoveryStaticDispatchIntegration.ResolvesCallindThroughLocallyStoredVptr --snapshot-mode=verify ` built and executed both cases (about 38 seconds); after query-aware report rendering, both implementation assertions passed but seven reviewed report snapshots differ as expected. The VERIFY failure is not yet resolved; inspected diffs show expected session target edges, traversal routes, changed target revisions, and wording. Refresh and VERIFY remain required.
 - A subsequent class-recovery attempt exposed two compile errors, both fixed. The latest focused run built and executed both tests (about 20 seconds); only expected snapshot comparisons failed.
 - No formatter, static analysis, or full-project tests were run.
 
@@ -348,9 +348,9 @@ Rechecked the analysis-owned Global DFG query overlay after the prior report cha
 
 ### Validation
 
-- ` .\build.bat global_dfg --test --gtest_filter=GlobalDfgCallBoundary.QueryTargetOverlaysAreIsolatedAndRevisionPinned --snapshot-mode=verify ` passed (2.1 seconds; test itself 0.04 seconds).
-- ` .\build.bat class_recovery --test --snapshot-mode=verify ` first completed build and test execution in 21.0 seconds but failed 13 stale snapshot comparisons; after review, `--snapshot-mode=rewrite` passed in 34.8 seconds and the subsequent VERIFY passed in 34.0 seconds.
-- ` .\build.bat global_dfg --test --snapshot-mode=verify ` first completed in 44.5 seconds and failed nine stale report comparisons; after review, `--snapshot-mode=rewrite` passed in 49.5 seconds and the subsequent VERIFY passed in 50.6 seconds. The Global DFG executable ran 136 cases; the final CTest target passed.
+- `.\build.bat global_dfg --test --gtest_filter=GlobalDfgCallBoundary.QueryTargetOverlaysAreIsolatedAndRevisionPinned --snapshot-mode=verify ` passed (2.1 seconds; test itself 0.04 seconds).
+- `.\build.bat class_recovery --test --snapshot-mode=verify ` first completed build and test execution in 21.0 seconds but failed 13 stale snapshot comparisons; after review, `--snapshot-mode=rewrite` passed in 34.8 seconds and the subsequent VERIFY passed in 34.0 seconds.
+- `.\build.bat global_dfg --test --snapshot-mode=verify ` first completed in 44.5 seconds and failed nine stale report comparisons; after review, `--snapshot-mode=rewrite` passed in 49.5 seconds and the subsequent VERIFY passed in 50.6 seconds. The Global DFG executable ran 136 cases; the final CTest target passed.
 - The previous focused Global DFG call-boundary suite and class-recovery static-dispatch checks remain recorded in the 07:03 update.
 - No formatter, static analysis, or unrelated/full-project suite was run.
 
@@ -377,9 +377,9 @@ Expanded `QueryTargetOverlaysAreIsolatedAndRevisionPinned` to exercise both malf
 
 ### Validation
 
-- ` .\build.bat global_dfg --test --gtest_filter=GlobalDfgCallBoundary.QueryTargetOverlaysAreIsolatedAndRevisionPinned --snapshot-mode=verify ` passed after the API-boundary change (16.6 seconds, including recompiling Global DFG and its test module).
-- ` .\build.bat global_dfg --test --snapshot-mode=verify ` passed the full Global DFG target (6.3 seconds wall clock; 136 GoogleTests, 4.38 seconds executable time).
-- ` .\build.bat class_recovery --test --snapshot-mode=verify ` passed the full class-recovery target (36.4 seconds including recompilation; all registered GoogleTests and snapshots passed).
+- `.\build.bat global_dfg --test --gtest_filter=GlobalDfgCallBoundary.QueryTargetOverlaysAreIsolatedAndRevisionPinned --snapshot-mode=verify ` passed after the API-boundary change (16.6 seconds, including recompiling Global DFG and its test module).
+- `.\build.bat global_dfg --test --snapshot-mode=verify ` passed the full Global DFG target (6.3 seconds wall clock; 136 GoogleTests, 4.38 seconds executable time).
+- `.\build.bat class_recovery --test --snapshot-mode=verify ` passed the full class-recovery target (36.4 seconds including recompilation; all registered GoogleTests and snapshots passed).
 - `git diff --check` and comment review are still pending for the final end-of-task audit. No formatter or static-analysis tool was run.
 
 ### Performance and process reflection
@@ -1820,8 +1820,8 @@ The schema-v13 origin codec now enforces the same structural invariants when cre
 
 ### Validation
 
-- ` .\build.bat class_recovery --test --gtest_filter=ClassRecoveryStress.KeepsHistoricalAndCurrentDiscriminatorEpochsSeparate --snapshot-mode=rewrite`: passed the focused C++ test and Mermaid validation (CTest 7.31 s); the dependent Global DFG and Class Recovery modules were rebuilt, total command about 86 s.
-- ` .\build.bat class_recovery --test --gtest_filter=ClassRecoveryStress.KeepsHistoricalAndCurrentDiscriminatorEpochsSeparate:ClassRecoveryStress.SeparatesStaticTlsAndStackStorageOrigins --snapshot-mode=rewrite`: passed both focused C++ cases and Mermaid validation (CTest 7.13 s); total command about 60 s.
+- `.\build.bat class_recovery --test --gtest_filter=ClassRecoveryStress.KeepsHistoricalAndCurrentDiscriminatorEpochsSeparate --snapshot-mode=rewrite`: passed the focused C++ test and Mermaid validation (CTest 7.31 s); the dependent Global DFG and Class Recovery modules were rebuilt, total command about 86 s.
+- `.\build.bat class_recovery --test --gtest_filter=ClassRecoveryStress.KeepsHistoricalAndCurrentDiscriminatorEpochsSeparate:ClassRecoveryStress.SeparatesStaticTlsAndStackStorageOrigins --snapshot-mode=rewrite`: passed both focused C++ cases and Mermaid validation (CTest 7.13 s); total command about 60 s.
 - The focused schema-v14 golden now reports the exact current `kind = 2` at the payload accesses, preserves the historical `kind == 1` route, and reports zero unresolved frontiers.
 - Full Class Recovery VERIFY is pending after refreshing all reports for the new rules v14/model identity v12 output. No formatting, tidy, or unrelated full-project checks were run.
 
@@ -1856,9 +1856,9 @@ S3.12 now records distinct branch-history and current-memory epochs and the dura
 
 ### Validation
 
-- ` .\build.bat global_dfg --test --gtest_filter=GlobalDfgDiscriminator.ExactStoreReplacementEstablishesCurrentTagAtLocalAccess:GlobalDfgDiscriminator.UnknownStoreValueKeepsCurrentTagFrontierOpen:GlobalDfgDiscriminator.ReassignedObjectRegisterDoesNotProveSameObject --snapshot-mode=verify`: selected tests passed; CTest 0.39 s; wrapper completed in approximately 55 s including mode reconfiguration and rebuild.
-- ` .\build.bat class_recovery --test --snapshot-mode=rewrite`: final run passed all 58 GoogleTests and Mermaid validation; CTest 17.05 s, total wrapper approximately 68 s. An earlier run failed the six stale format assertions and is recorded above.
-- ` .\build.bat class_recovery --test --snapshot-mode=verify`: passed all 58 GoogleTests and Mermaid validation; CTest 16.40 s, total wrapper approximately 69 s due snapshot-mode reconfiguration and rebuild.
+- `.\build.bat global_dfg --test --gtest_filter=GlobalDfgDiscriminator.ExactStoreReplacementEstablishesCurrentTagAtLocalAccess:GlobalDfgDiscriminator.UnknownStoreValueKeepsCurrentTagFrontierOpen:GlobalDfgDiscriminator.ReassignedObjectRegisterDoesNotProveSameObject --snapshot-mode=verify`: selected tests passed; CTest 0.39 s; wrapper completed in approximately 55 s including mode reconfiguration and rebuild.
+- `.\build.bat class_recovery --test --snapshot-mode=rewrite`: final run passed all 58 GoogleTests and Mermaid validation; CTest 17.05 s, total wrapper approximately 68 s. An earlier run failed the six stale format assertions and is recorded above.
+- `.\build.bat class_recovery --test --snapshot-mode=verify`: passed all 58 GoogleTests and Mermaid validation; CTest 16.40 s, total wrapper approximately 69 s due snapshot-mode reconfiguration and rebuild.
 - No full-project build/test suite or formatter/static-analysis tool was run.
 
 ### Performance and Process Reflection
@@ -2283,10 +2283,10 @@ Exact-address external lifetime summaries are now accepted, validated, included 
 
 #### Validation
 
-- ` .\build.bat class_recovery --test --gtest_filter=ClassRecoveryDispatchIntegration.VtableDiscoveryUnlocksMoreDiscovery --snapshot-mode=rewrite`: the first invocation failed at compile after 74.8 seconds due to occurrence/namespace API mistakes; a second compile attempt failed after 14.8 seconds due to GoogleTest macro parsing and a bad counter reference; a third invocation compiled but failed report traversal validation after 57.0 seconds because the selected LOAD had no consumer. These were fixture/compiler issues, not service runtime failures.
+- `.\build.bat class_recovery --test --gtest_filter=ClassRecoveryDispatchIntegration.VtableDiscoveryUnlocksMoreDiscovery --snapshot-mode=rewrite`: the first invocation failed at compile after 74.8 seconds due to occurrence/namespace API mistakes; a second compile attempt failed after 14.8 seconds due to GoogleTest macro parsing and a bad counter reference; a third invocation compiled but failed report traversal validation after 57.0 seconds because the selected LOAD had no consumer. These were fixture/compiler issues, not service runtime failures.
 - Corrected focused REWRITE passed after 21.1 seconds total. The updated focused REWRITE with receiver-binding, telemetry, policy-bound checks passed after 63.2 seconds total; its GoogleTest and Mermaid CTest entries passed in 12.49 seconds combined.
-- ` .\build.bat class_recovery --test --gtest_filter=ClassRecoveryStaticDispatchIntegration.*:ClassRecoveryDispatchIntegration.* --snapshot-mode=verify`: all selected cases passed; CTest took 8.48 seconds and the wrapper took about 60 seconds including reconfiguration and dependent module rebuild.
-- ` .\build.bat class_recovery --test --gtest_filter=* --snapshot-mode=verify`: final build and full Class Recovery suite passed; the final wrapper run took 77.7 seconds, CTest 15.04 seconds, 70 GoogleTests across 16 suites took 7.01 seconds, and Mermaid validation parsed 2,097 diagrams across 325 Markdown reports in 8.00 seconds.
+- `.\build.bat class_recovery --test --gtest_filter=ClassRecoveryStaticDispatchIntegration.*:ClassRecoveryDispatchIntegration.* --snapshot-mode=verify`: all selected cases passed; CTest took 8.48 seconds and the wrapper took about 60 seconds including reconfiguration and dependent module rebuild.
+- `.\build.bat class_recovery --test --gtest_filter=* --snapshot-mode=verify`: final build and full Class Recovery suite passed; the final wrapper run took 77.7 seconds, CTest 15.04 seconds, 70 GoogleTests across 16 suites took 7.01 seconds, and Mermaid validation parsed 2,097 diagrams across 325 Markdown reports in 8.00 seconds.
 - `git diff --check`: passed; Git printed expected LF-to-CRLF working-copy notices only. No formatter, static-analysis tool, Global DFG source change, or full-project test suite was run.
 
 #### Performance and Process Reflection
@@ -2706,3 +2706,71 @@ Extend the G06 recursive summary work beyond input-use and register preservation
 - Regression coverage now checks positive mutual recursion under a shallow call-depth bound, a recursive writer that must remain Unknown, cache reuse, and proof invalidation when the root target changes to the writing SCC.
 - Final relevant suites pass: full Global DFG CTest target and both Class Recovery CTest targets, including Mermaid validation.
 - This is a conservative memory-space summary: any relevant STORE blocks the shortcut, even when a range-specific alias proof could show it is disjoint. Recursive return-value/memory-fragment summaries, matched continuation solving, and raw-versus-generated differential coverage remain open in G06/P8; the overall Program Semantic Model goal is therefore still in progress.
+### Milestone 2026-10-17 14:31 UTC - Continue G06 with recursive return boundaries
+
+#### Task Statement
+Continue implementing G06/P8 after the recursive memory-preservation checkpoint. Inspect the current return-value resolver and P8 gate, then add a bounded, iterative return-summary capability with exact call-site continuation matching where it can be proven. Preserve existing guards, target alternatives, provenance, budgets, exception/tail behavior, and conservative Unknown for cycles without grounded values. Add focused tests, instrumentation, documentation, and run the affected Global DFG and dependent Class Recovery suites before committing the next stable checkpoint.
+
+#### Execution Timeline
+- 14:31 UTC: Confirmed clean tree at checkpoint `6d164841`, reviewed P8 requirements, return-exit resolution, and existing recursive return integration coverage. The next implementation slice is under investigation.
+
+#### Implementation Details
+- At the 14:31 UTC milestone start, no source changes had been made yet; implementation is recorded in the closeout section below.
+
+#### Problems and Resolutions
+- The remaining P8 return-summary requirement is broader than the memory no-write fixed point: call results can depend on ABI bindings, guarded exits, nested calls, local SSA values, and exact continuation call sites. Implementation scope is being selected against the current resolver to avoid inventing ungrounded cyclic values.
+
+#### Validation
+- At the 14:31 UTC milestone start, validation had not run because implementation had not started; final outcomes are recorded in the closeout section below.
+
+#### Performance and Process Reflection
+- Investigation began at 14:31 UTC. Build, test, and edit time for this milestone will be recorded at closeout.
+
+#### Final Outcome
+- At the 14:31 UTC milestone start, work was in progress. The preceding memory-summary milestone was complete and committed as `6d164841`.
+### Milestone closeout 2026-10-17 15:05 UTC — iterative return-relay summaries
+
+#### Task Statement
+Continue the active Program Semantic Model implementation by improving Global DFG return resolution for exact transit functions. Implement bounded iterative handling that preserves call-site/target matching, guards, provenance, uncertainty, and recursion budgets; compare against the recursive reference where applicable; add cycle and long-chain coverage plus telemetry and documentation; verify generated reports; run focused Global DFG and dependent Class Recovery tests; then preserve the result as a commit and continue the broader plan.
+
+#### Execution Timeline
+- 14:31 UTC: Started the return-resolution milestone from clean checkpoint `6d164841` and reviewed the P8/G06 requirements and resolver call-depth propagation.
+- 14:35-14:42 UTC: Added the public resolution-mode policy, strict exact-relay proof, iterative matched-frame summary, target guards/provenance, cycle handling, bounded guard rendering, and aggregate telemetry. Added a 10,000-relay test and pure-cycle negative case.
+- 14:43-14:50 UTC: First focused run exposed a preserved-register regression, three report counter changes, and an undersized depth limit in the new long-chain test. Updated the proof to reject ABI-preserved storage and charged the same two resolver frames per relay as the recursive path.
+- 14:51 UTC: Confirmed the generated-versus-baseline reports differed only in visited-state counters; node/edge counts, Mermaid diagrams, values, completeness, and frontiers were identical. Rewrote the three affected baselines in targeted REWRITE mode.
+- 14:52-14:54 UTC: Returned CMake snapshot mode to VERIFY and passed the focused regression selection.
+- 14:54-14:55 UTC: Full Global DFG suite passed.
+- 14:55-15:05 UTC: Built and passed the new standalone Class Recovery target and its Mermaid validation target; reviewed implementation/docs/report changes and ran `git diff --check`.
+
+#### Implementation Details
+- Added `GlobalDfgReturnResolutionMode` to [global_dfg.cppm](../../core/contracts/global_dfg.cppm). Iterative summaries are the default; `recursive_reference` remains selectable for differential checks.
+- Added a strict proof for direct, unconditional, complete two-operation CALL/RETURN relay graphs and a loop-based frame matcher in [global_dfg_service.cppm](../../services/global_dfg/src/global_dfg_service.cppm). Each frame retains its exact call site and target; unresolved relay cycles emit Unknown without cyclic self-support. The frame unwind preserves provenance and target guards, and compacts only oversized strings for already-proven direct targets.
+- The proof rejects ABI-preserved register slices so a local same-named register write cannot replace the caller's preserved value. Depth accounting charges the same two explicit resolver frames for every relay as the existing recursive path.
+- Added a 10,000-function stack-safety/repeated-root-call-site stress case and an ungrounded-cycle negative case in [global_dfg_integration_tests.cppm](../../services/global_dfg/tests/global_dfg_integration_tests.cppm). Existing three-function return coverage also compares iterative output to the recursive reference.
+- Updated the three changed report baselines under [Global DFG reports](../../services/global_dfg/tests/reports/interprocedural/) and [Class Recovery reports](../../services/global_dfg/tests/simple_class_recovery/reports/class_recovery/). Only work-counter values changed.
+- Documented the implemented subset and remaining G06 boundaries in the [Global DFG README](../../services/global_dfg/README.md), [test README](../../services/global_dfg/tests/README.md), and [PSM design plan](../../todo/class-recovery/RECODE_PROGRAM_SEMANTIC_MODEL_DESIGN.md).
+
+#### Problems and Resolutions
+- The first focused run showed that the shortcut treated an ABI-preserved RCX slice as a relay result. The summary now declines any queried range covered by the established machine effect profile's preserved-storage set; the recursive preservation regression passes.
+- The initial stress policy allowed only one depth unit per relay, while the established resolver increments depth at both callee-exit and nested-call frames. The test now allows `2 * relay_count + 2`, and the solver uses equivalent bounded accounting.
+- Three VERIFY failures initially appeared as report diffs. Complete line comparison showed only visited-state counters changed (Transit: 31→29 and 24→22; implicit recursion: 85→56; class recovery: 20→12). All graph structure, path edges, values, completeness, and frontier counts remained equal, so the corresponding three golden files were regenerated and then verified.
+- The 10,000-function graph-build stress case triggers many bounded OpenTelemetry SDK exporter diagnostics in this environment when output is shown. It completes in under two seconds in the filtered CTest run and passes; CTest suppresses successful test output. No production telemetry behavior was changed for the fixture.
+
+#### Validation
+- Failed command, first attempt: `.\build.bat global_dfg --test --snapshot-mode=verify --gtest_filter=GlobalDfgCallBoundary.RecursiveStorageSummaryConvergesAndInvalidatesOnTargetChange:GlobalDfgLowPcodeReports.TransitRegisterAcrossThreeFunctions:GlobalDfgLowPcodeReports.ImplicitRecursionAcrossThreeFunctionsWithParameterAndReturn:GlobalDfgClassRecovery.ReconstructsInterproceduralLayoutsFromLowPcode:GlobalDfgReturnRelaySummaries.*:GlobalDfgLowPcodeReports.TransitiveRaxReturnAcrossThreeFunctions`. Wall time was about 68 seconds including module rebuild; CTest took 3.06 seconds. It caught the preserved-register bug, expected report work-counter diffs, and the test's insufficient depth budget.
+- Failed command, second attempt after the code fix: same focused selection; wall time about 28 seconds including the incremental build, CTest 1.97 seconds. Four of seven selected cases passed; the remaining three were only the known VERIFY baseline mismatches described above.
+- Passed rewrite command: `.\build.bat global_dfg --test --snapshot-mode=rewrite --gtest_filter=GlobalDfgLowPcodeReports.TransitRegisterAcrossThreeFunctions:GlobalDfgLowPcodeReports.ImplicitRecursionAcrossThreeFunctionsWithParameterAndReturn:GlobalDfgClassRecovery.ReconstructsInterproceduralLayoutsFromLowPcode`. Wall time about 84 seconds due snapshot-mode reconfiguration and dependent module rebuild; CTest 0.17 seconds.
+- Passed focused VERIFY command with the six relevant filter patterns selected: wall time about 64 seconds due switching the CMake cache back to VERIFY and rebuilding dependent module interfaces; CTest 2.05 seconds.
+- Passed full `.\build.bat global_dfg --test --snapshot-mode=verify`: wall time 13.3 seconds, `global_dfg_tests` passed in 10.77 seconds.
+- Passed full `.\build.bat class_recovery --test --snapshot-mode=verify`: wall time about 114 seconds including first build of this feature target; `class_recovery_tests` passed in 10.28 seconds and `class_recovery_mermaid_validation` passed in 34.03 seconds.
+- `git diff --check` passed. No formatting or static-analysis tools were run, as repository instructions prohibit them unless requested. No full-project suite was run; validation stayed on the changed Global DFG service and its Class Recovery consumer.
+
+#### Performance and Process Reflection
+- Wall-clock duration for this milestone was approximately 34 minutes (14:31–15:05 UTC). About 6 minutes were spent in build/test waits, about 22 minutes in resolver inspection and implementation, and about 6 minutes in report comparison, documentation, and review; these are estimates from timestamps and tool durations.
+- The focused test/build command ran three times (two failures and one pass after snapshot rewrite); total build/test wall time was about 156 seconds, of which roughly 7 seconds were CTest execution. The full Global DFG command ran once (13 seconds total; 10.77 seconds tests). The Class Recovery command ran once (114 seconds total; 44.36 seconds tests). Switching VERIFY/REWRITE snapshot cache mode caused two broad dependent-module rebuilds totaling about 148 seconds; this was expected from the wrapper's documented reconfiguration behavior.
+- The initial failure cost about 68 seconds and exposed three separate issues before the next edit. Comparing every report line before regenerating baselines avoided overwriting unrelated snapshots. No package downloads, worktree conflicts, rebases, or parallel-agent coordination occurred.
+- A more efficient future loop is to finalize the stress policy and ABI-preservation negative case before the first module build, then use one targeted rewrite and one final focused verify. For a dedicated report-only update, a test runner that overrides snapshot mode without rebuilding all C++ modules would reduce reconfiguration time.
+
+#### Final Outcome
+- This G06 slice is implemented and committed after successful focused validation: exact direct register CALL/RETURN relays resolve iteratively with matched call-site frames, bounded call/state budgets, guards, provenance, no unsupported-cycle self-support, and OTel instrumentation. The 10,000-relay test completes without host-stack growth; all selected reports verify.
+- General recursive value-producing SCCs, branch/indirect return summaries, unified value/memory fixed-point solving, certification invalidation, and broader differential cases remain open. This is not completion of the overall PSM goal; continue with the remaining plan gates.

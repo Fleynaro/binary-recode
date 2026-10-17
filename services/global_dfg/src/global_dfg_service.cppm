@@ -8023,6 +8023,280 @@ private:
         return result;
     }
 
+    /// Finds the only call that can supply a function's return register when the local body is a proven relay.
+    /// @param graph Immutable candidate callee whose post-call state may be returned unchanged.
+    /// @param location Register slice requested by the caller; memory results are intentionally excluded.
+    /// @return The local CALL boundary only when every local operation and CFG fact proves a single relay path.
+    /// @post Rejection leaves the general resolver responsible for all branches, effects, tails, and unknown routes.
+    [[nodiscard]] const GlobalDfgCallBoundary* proven_return_relay_locked(
+        const GlobalDfgLocalGraph& graph, const GlobalDfgLocation& location) const {
+        if (location.memory_contents || location.storage.space.name() != "register" || graph.cfg_incomplete ||
+            graph.has_unmodeled_control_flow || !graph.dominance_complete || !graph.post_dominance_complete ||
+            graph.blocks.size() != 2U || graph.operations.size() != 2U || graph.call_boundaries.size() != 1U)
+            return nullptr;
+
+        if (graph.calling_convention_profile &&
+            !convention_register_effect(*graph.calling_convention_profile, location.storage).first)
+            return nullptr;
+
+        // Machine-level preservation is stronger than a same-named local register write: this relay cannot
+        // manufacture an output for a storage slice that its own established ABI says is preserved.
+        if (graph.effect_profile && graph.effect_profile->convention_is_established &&
+            std::ranges::any_of(graph.effect_profile->preserved_storage, [&](const StorageLocation& preserved_slice) {
+                return storage_covers(preserved_slice, location.storage);
+            }))
+            return nullptr;
+
+        const auto source = source_inputs_.find(function_key(graph.function));
+        if ((source != source_inputs_.end() && source->second.function.no_return) ||
+            known_no_return_entry_keys_.contains(function_entry_key(graph.function.entry.space.name(),
+                                                                    graph.function.entry.offset)))
+            return nullptr;
+
+        const auto& call_operation = graph.operations.front();
+        const auto& return_operation = graph.operations.back();
+        const auto& boundary = graph.call_boundaries.front();
+        const auto call_block = std::ranges::find(graph.blocks, boundary.block, &GlobalDfgBlock::id);
+        const auto return_block = std::ranges::find_if(graph.blocks, [&](const auto& candidate) {
+            return std::ranges::find(candidate.operations, return_operation.id) != candidate.operations.end();
+        });
+        if (call_block == graph.blocks.end() || return_block == graph.blocks.end() || call_block == return_block ||
+            call_block->operations.size() != 1U || call_block->operations.front() != call_operation.id ||
+            call_block->successors.size() != 1U || return_block->operations.size() != 1U ||
+            return_block->operations.front() != return_operation.id || !return_block->successors.empty() ||
+            (call_operation.low_pcode.opcode != PcodeOpcode::call &&
+             call_operation.low_pcode.opcode != PcodeOpcode::call_ind) ||
+            return_operation.low_pcode.opcode != PcodeOpcode::return_op ||
+            boundary.operation != call_operation.id ||
+            boundary.kind != GlobalDfgCallKind::direct || !boundary.direct_target)
+            return nullptr;
+
+        const auto normal_return_edge = std::ranges::find_if(graph.cfg_edges, [&](const auto& edge) {
+            return edge.source == call_block->id && edge.destination == return_block->id &&
+                   edge.predicate == GlobalDfgEdgePredicate::unconditional && edge.guard_expression == "true" &&
+                   edge.transfer_kind == GlobalDfgControlTransferKind::normal;
+        });
+        if (normal_return_edge == graph.cfg_edges.end())
+            return nullptr;
+
+        const auto call_guard = graph.operation_guards.find(call_operation.id);
+        const auto return_guard = graph.operation_guards.find(return_operation.id);
+        if (call_guard == graph.operation_guards.end() || return_guard == graph.operation_guards.end() ||
+            !call_guard->second.complete || !return_guard->second.complete ||
+            call_guard->second.expression != "true" || return_guard->second.expression != "true")
+            return nullptr;
+        return &boundary;
+    }
+
+    /// Resolves a complete chain of exact call/return relays without recursive host-stack growth.
+    /// @param call Initial caller boundary whose output is requested.
+    /// @param location Register slice returned through the relay chain.
+    /// @param policy Public query budgets and selected reference/summary mode.
+    /// @param active_calls Ancestor call sites that must still participate in cycle detection.
+    /// @param call_depth Explicit route depth already consumed by an enclosing query.
+    /// @return A resolved result when at least one exact relay was summarized; no value asks the raw resolver to run.
+    /// @post Every summarized continuation is tied to its exact caller boundary, target, guard, and provenance.
+    [[nodiscard]] std::optional<GlobalDfgResolutionResult> resolve_return_relay_chain_locked(
+        const LocatedCall& call, const GlobalDfgLocation& location, const GlobalDfgQueryPolicy& policy,
+        const std::set<std::string>& active_calls, std::size_t call_depth) const {
+        if (!call.graph || !call.boundary || location.memory_contents ||
+            location.storage.space.name() != "register" || call_depth >= policy.maximum_call_depth ||
+            policy.maximum_visited_states == 0U)
+            return std::nullopt;
+
+        const auto [initial_targets, initial_residual, initial_target_version] =
+            target_keys_locked(call.boundary->id, *call.boundary, &policy);
+        static_cast<void>(initial_target_version);
+        if (initial_targets.size() != 1U || initial_residual)
+            return std::nullopt;
+        auto target = functions_.find(initial_targets.front());
+        if (target == functions_.end())
+            return std::nullopt;
+        const auto* first_relay = proven_return_relay_locked(*target->second, location);
+        if (!first_relay)
+            return std::nullopt;
+
+        /// One exact caller boundary and target identity form a matched continuation frame during iterative unwind.
+        struct ReturnRelayFrame final {
+            /// Call boundary whose continuation resumes after the summarized target returns.
+            LocatedCall continuation;
+            /// Sole exhaustive target selected at this exact boundary.
+            std::string target_key;
+        };
+        std::vector<ReturnRelayFrame> frames;
+        frames.push_back(ReturnRelayFrame{call, initial_targets.front()});
+        std::set<std::string> visited_call_sites{call.boundary->id};
+        LocatedCall current = locate_call_locked(first_relay->id);
+        std::size_t work_states = 1U;
+        bool guard_route_compacted{};
+
+        telemetry::Span span{"global_dfg.solve_return_relay_chain", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "global_dfg"};
+        span.attribute("recode.global_dfg.return_relay.storage_space",
+                       bounded_telemetry_label(location.storage.space.name()));
+        span.attribute("recode.global_dfg.return_relay.storage_size",
+                       static_cast<std::int64_t>(location.storage.size));
+
+        /// Adds a summarized outer route to every candidate while retaining inner-to-outer value provenance order.
+        /// @param result Leaf result or an explicitly constructed unresolved summary result.
+        /// @return The result with exact relay target guards, operation references, and bounded work accounting.
+        const auto unwind_frames = [&](GlobalDfgResolutionResult result) {
+            constexpr std::size_t maximum_rendered_guard_bytes = 512U;
+            std::size_t rendered_target_guard_bytes{};
+            bool target_route_exceeds_render_budget{};
+            for (auto frame = frames.rbegin(); frame != frames.rend(); ++frame) {
+                const auto target_guard_bytes = std::string_view{"target()"}.size() + frame->target_key.size();
+                const auto separator_bytes = rendered_target_guard_bytes == 0U ? 0U : 4U;
+                if (target_guard_bytes > maximum_rendered_guard_bytes ||
+                    separator_bytes > maximum_rendered_guard_bytes -
+                                          std::min(target_guard_bytes, maximum_rendered_guard_bytes) ||
+                    rendered_target_guard_bytes > maximum_rendered_guard_bytes -
+                                                      std::min(maximum_rendered_guard_bytes,
+                                                               target_guard_bytes + separator_bytes)) {
+                    target_route_exceeds_render_budget = true;
+                    break;
+                }
+                rendered_target_guard_bytes += target_guard_bytes + separator_bytes;
+            }
+            // Exact direct targets are tautological selection facts; when their rendering exceeds the guard cap,
+            // graph-qualified call provenance retains the entire route without emitting an incomplete guard string.
+            std::vector<bool> compact_guard_routes;
+            compact_guard_routes.reserve(result.alternatives.size());
+            for (const auto& alternative : result.alternatives) {
+                const auto leaf_guard_bytes = alternative.guard == "true" ? 0U : alternative.guard.size() + 4U;
+                const bool compact_this_guard = target_route_exceeds_render_budget ||
+                    leaf_guard_bytes > maximum_rendered_guard_bytes ||
+                    rendered_target_guard_bytes > maximum_rendered_guard_bytes -
+                                                      std::min(maximum_rendered_guard_bytes, leaf_guard_bytes);
+                compact_guard_routes.push_back(compact_this_guard);
+                guard_route_compacted = guard_route_compacted || compact_this_guard;
+            }
+            for (auto frame = frames.rbegin(); frame != frames.rend(); ++frame) {
+                for (std::size_t index = 0U; index < result.alternatives.size(); ++index) {
+                    auto& alternative = result.alternatives[index];
+                    if (!compact_guard_routes[index]) {
+                        const auto target_guard = "target(" + frame->target_key + ")";
+                        alternative.guard = alternative.guard == "true"
+                                                ? target_guard
+                                                : conjoin_guard_expressions(target_guard + " && " + alternative.guard);
+                    }
+                    alternative.provenance.push_back(GlobalDfgNodeRef{
+                        frame->continuation.graph->function, frame->continuation.graph->graph_version,
+                        frame->continuation.boundary->operation, true});
+                }
+            }
+            const auto remaining_states = policy.maximum_visited_states -
+                                          std::min(work_states, policy.maximum_visited_states);
+            result.visited_states = work_states + std::min(result.visited_states, remaining_states);
+            result.target_snapshot_version = target_snapshot_version_;
+            return result;
+        };
+
+        /// Emits one guarded Unknown when a chain ends in a cycle or explicit summary budget frontier.
+        /// @param reason Stable bounded category describing why no terminating leaf was followed.
+        /// @param detail Short user-facing explanation retained on the Unknown value.
+        /// @return Partial result carrying the route already proven by the iterative frames.
+        const auto unresolved_chain = [&](std::string reason, std::string detail) {
+            GlobalDfgResolutionResult result;
+            result.graph_version = call.graph->graph_version;
+            result.target_snapshot_version = target_snapshot_version_;
+            result.has_unresolved_remainder = true;
+            result.incomplete_reason = std::move(reason);
+            auto alternative = unknown_alternative(call.graph->function, location.storage, std::move(detail));
+            alternative.guard = "true";
+            append_alternative(result, std::move(alternative));
+            return unwind_frames(std::move(result));
+        };
+
+        /// Completes the summary span and returns its structured result after one aggregate log record.
+        /// @param result Fully unwound summary result.
+        /// @param outcome Stable low-cardinality outcome label.
+        /// @return The summary result as an engaged optional, signaling that the raw outer resolver must not repeat it.
+        const auto finish = [&](GlobalDfgResolutionResult result, std::string_view outcome)
+            -> std::optional<GlobalDfgResolutionResult> {
+            span.attribute("recode.global_dfg.return_relay.frame_count",
+                           static_cast<std::int64_t>(frames.size()));
+            span.attribute("recode.global_dfg.return_relay.work_states", static_cast<std::int64_t>(work_states));
+            span.attribute("recode.global_dfg.return_relay.guard_route_compacted", guard_route_compacted);
+            span.attribute("recode.global_dfg.return_relay.outcome", outcome);
+            span.attribute("recode.global_dfg.return_relay.incomplete_reason", result.incomplete_reason);
+            span.result(result.has_unresolved_remainder ? "partial" : "ok");
+            telemetry::log(result.has_unresolved_remainder ? telemetry::Severity::warning
+                                                           : telemetry::Severity::debug,
+                           "global_dfg", "Iterative matched return-relay summary completed",
+                           std::array{telemetry::Field{"recode.global_dfg.return_relay.frame_count",
+                                                       static_cast<std::int64_t>(frames.size())},
+                                      telemetry::Field{"recode.global_dfg.return_relay.work_states",
+                                                       static_cast<std::int64_t>(work_states)},
+                                      telemetry::Field{"recode.global_dfg.return_relay.outcome",
+                                                       std::string{outcome}},
+                                      telemetry::Field{"recode.global_dfg.result_category",
+                                                       result.incomplete_reason.empty() ? "complete"
+                                                                                        : result.incomplete_reason}});
+            return std::optional<GlobalDfgResolutionResult>{std::move(result)};
+        };
+
+        while (true) {
+            if (!current.graph || !current.boundary)
+                return finish(unresolved_chain("return_relay_continuation_unavailable",
+                                               "a proven relay call boundary lost its graph owner"), "owner_unavailable");
+
+            if (visited_call_sites.contains(current.boundary->id) ||
+                active_calls.contains(current.boundary->id))
+                return finish(unresolved_chain("return_summary_cycle_without_grounded_exit",
+                                               "a return-only relay cycle has no grounded exit value"), "cycle");
+
+            // Entering the first relay adds one callee-exit frame and one nested call frame. Every further relay
+            // adds the same two explicit recursive frames, so the iterative summary must spend an equivalent budget.
+            const auto depth_base = std::min(call_depth, policy.maximum_call_depth);
+            const auto remaining_depth_budget = policy.maximum_call_depth - depth_base;
+            const auto relay_depth = frames.size() > remaining_depth_budget / 2U
+                                         ? remaining_depth_budget
+                                         : frames.size() * 2U;
+            const auto consumed_depth = depth_base + relay_depth;
+            if (consumed_depth >= policy.maximum_call_depth)
+                return finish(unresolved_chain("call_depth_budget",
+                                               "return-relay summary reached the configured call-depth budget"),
+                              "call_depth_budget");
+            if (work_states >= policy.maximum_visited_states)
+                return finish(unresolved_chain("visited_state_budget",
+                                               "return-relay summary reached the configured visited-state budget"),
+                              "visited_state_budget");
+
+            const auto [targets, residual, target_version] =
+                target_keys_locked(current.boundary->id, *current.boundary, &policy);
+            static_cast<void>(target_version);
+            if (targets.size() == 1U && !residual) {
+                const auto candidate = functions_.find(targets.front());
+                if (candidate != functions_.end()) {
+                    if (const auto* nested_relay = proven_return_relay_locked(*candidate->second, location)) {
+                        visited_call_sites.insert(current.boundary->id);
+                        frames.push_back(ReturnRelayFrame{current, targets.front()});
+                        ++work_states;
+                        current = locate_call_locked(nested_relay->id);
+                        continue;
+                    }
+                }
+            }
+
+            const auto remaining_states = policy.maximum_visited_states - work_states;
+            if (remaining_states == 0U)
+                return finish(unresolved_chain("visited_state_budget",
+                                               "no work budget remains for the first non-relay return target"),
+                              "visited_state_budget");
+            auto leaf_policy = policy;
+            leaf_policy.maximum_visited_states = remaining_states;
+            leaf_policy.maximum_call_depth = policy.maximum_call_depth - consumed_depth;
+            leaf_policy.return_resolution_mode = GlobalDfgReturnResolutionMode::recursive_reference;
+            auto leaf_active_calls = active_calls;
+            for (const auto& frame : frames)
+                leaf_active_calls.insert(frame.continuation.boundary->id);
+            leaf_active_calls.insert(current.boundary->id);
+            auto leaf = resolve_call_output_locked(current, location, leaf_policy, leaf_active_calls, 0U);
+            return finish(unwind_frames(std::move(leaf)), "resolved_leaf");
+        }
+    }
+
     /// Produces call-output alternatives from the current target-set snapshot and established preservation facts.
     /// @param call Exact call boundary and immutable caller graph.
     /// @param location Caller storage slice requested after the operation.
@@ -8038,6 +8312,10 @@ private:
             result.has_unresolved_remainder = true;
             result.incomplete_reason = "missing_call_owner";
             return result;
+        }
+        if (policy.return_resolution_mode == GlobalDfgReturnResolutionMode::iterative_relay_summaries) {
+            if (auto relay_result = resolve_return_relay_chain_locked(call, location, policy, active_calls, call_depth))
+                return std::move(*relay_result);
         }
         const auto [target_keys, residual, target_version] =
             target_keys_locked(call.boundary->id, *call.boundary, &policy);

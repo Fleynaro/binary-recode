@@ -119,6 +119,13 @@ over the complete reachable callee closure. A recursive component with complete 
 effects in the queried P-code memory space can return the caller's pre-call bytes without unrolling its cycle. A local
 STORE, volatile access, unresolved target, non-returning function, incomplete CFG, or opaque effect prevents that
 shortcut; the ordinary memory resolver keeps its prior conservative behavior.
+For register returns, an exact direct-call chain whose callee bodies each contain only one unconditional `CALL` and
+one `RETURN` is summarized iteratively. Each frame retains its exact call-site and target identity, so repeated
+invocations of a shared relay do not share continuations; the configured call-depth and state budgets still bound the
+walk. A `recursive_reference` query mode keeps the established resolver available for differential checks. Branches,
+indirect targets, tail transfers, ABI mismatches, incomplete control flow, and effectful bodies stay on the general
+conservative resolver. A 10,000-relay fixture checks stack-safe traversal, and a pure relay cycle without a producer
+returns `Unknown` rather than supporting itself.
 `forward_slice_many` and `backward_slice_many` accept multiple roots and run them through one worklist and one
 context-sensitive visited set. They return the same union of per-root dependencies while avoiding repeated visits to
 shared cones; their common state budget and target snapshot apply to the whole batch. Existing single-root methods
@@ -177,7 +184,8 @@ does not create a new existential may-use fact, while missing bodies, residual t
 remain `Unknown`. Register-preservation summaries use a finite descending worklist over reachable call targets, so
 recursive components without a clobber converge to preservation while one clobber invalidates its callers; completed
 facts use a bounded cache keyed by the transitive graph and target revision closure. Value-specific return and memory
-effect queries still use bounded recursive expansion rather than a general register-value/MemorySSA summary lattice.
+effect queries still use bounded recursive expansion rather than a general register-value/MemorySSA summary lattice,
+except for the proven single-call/single-return relay route described above and the iterative no-write memory closure.
 For a requested non-preserved register, call-output resolution inspects the callee's modeled exit states and can
 return a nested call's concrete value even when a transit function has no local read or copy of that register; its
 slice path uses the transit CALL operation instead of inventing an SSA definition. Unwritten or uncertain exit paths
@@ -240,10 +248,11 @@ This service implements the scoped acceptance gates below; broader binary-liftin
   dotted unresolved route. Dynamic selector mappings remain conservative, and unequal-width call-effect ranges
   without a reviewed ABI bit map remain unresolved rather than exact.
 - Effective input-use and register-preservation summaries have finite worklists and revision-keyed caches. A shared
-  SCC domain for value-specific register outputs and MemorySSA is still absent, so recursive value/effect queries
-  return explicit Unknown at their depth/cycle boundary. Nested recursive summaries stop at a stack-safe depth of 256,
-  while explicit slices can follow deeper parent-linked routes. Backward and forward slices pair call frames, but this
-  is not a universal matched-return engine for every query family.
+  SCC domain for general value-specific register outputs and MemorySSA is still absent, so unsupported recursive
+  value/effect queries return explicit Unknown at their depth/cycle boundary. Exact direct CALL/RETURN register relays
+  use the iterative matched-continuation summary and are tested at 10,000 functions; all other recursive call-summary
+  expansion retains its stack-safe ceiling of 256. Explicit slices can follow deeper parent-linked routes. Backward
+  and forward slices pair call frames, but this is not yet a universal matched-return engine for every query family.
 - Context search traverses nested caller chains and filters the tested equality/inequality tag cases. It does not solve
   general Boolean formulas, prove arbitrary memory stability, or compute cyclic contexts to a symbolic fixed point.
 - Snapshot reload and a one-million combined-node query benchmark are covered. The benchmark also exercises a

@@ -458,7 +458,7 @@ N1 -->|argument binding| N2
 
 ### Implicit recursion with an explicit zero-counter exit
 
-Query status: **resolve_call_output partial: call_depth_or_cycle; visited states 20; zero-counter alternative retained**.
+Query status: **resolve_call_output partial: call_depth_or_cycle; visited states 12; zero-counter alternative retained**.
 
 ```mermaid
 flowchart LR

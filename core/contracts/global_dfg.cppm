@@ -278,6 +278,14 @@ enum class GlobalDfgExitPolicy : std::uint8_t {
     all_reachable_paths_including_divergence,
 };
 
+/// Selects whether exact return-only relays use an iterative matched-continuation summary or the recursive reference.
+enum class GlobalDfgReturnResolutionMode : std::uint8_t {
+    /// Iteratively summarize proven single-call/single-return relay functions without consuming the host stack.
+    iterative_relay_summaries,
+    /// Resolve return paths through the established recursive algorithm for differential checks and diagnosis.
+    recursive_reference,
+};
+
 /// Identifies one absolute address range shared by global-memory operations across function graphs.
 struct GlobalDfgGlobalMemoryLocation final {
     /// Address-space name used to keep equal offsets in different spaces distinct.
@@ -688,6 +696,8 @@ struct GlobalDfgQueryPolicy final {
     std::shared_ptr<const GlobalDfgQueryAnalysisTargetOverlay> analysis_target_overlay;
     /// Execution boundary used to interpret local/effective input-use proof states.
     GlobalDfgExitPolicy exit_policy{GlobalDfgExitPolicy::all_reachable_paths_including_divergence};
+    /// Return-value route implementation; this controls only exact relay acceleration and leaves other summaries intact.
+    GlobalDfgReturnResolutionMode return_resolution_mode{GlobalDfgReturnResolutionMode::iterative_relay_summaries};
 };
 
 /// Describes a local or global symbolic value without requiring graph pointer identity.
