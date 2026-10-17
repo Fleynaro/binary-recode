@@ -7,7 +7,7 @@ One CALLIND executes in a loop. Its writable target slot is initialized from an 
 | Item | Value |
 |---|---|
 | Program identity | `late-may-target-invalidates-guarantee-v1` |
-| Model identity | `psm-model-sha256-v12-fc8d8aa944839632352f2715feae84fa575f7acd6f8ecf500e82278338f2f946` |
+| Model identity | `psm-model-sha256-v12-8412463fa2945bdd60c1b88aa0f16ddc3b9de99a87655af18c0528f52049762d` |
 | Rule set | `program-semantic-model.rules.v14` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 1 |
@@ -28,10 +28,10 @@ This section records bounded local reaching-store and image evidence used to eva
 |---|---|---|---:|---|---|
 | F2/O13 | late_may_target_mutator_B, late_may_target_preserving_A | `ram:0xd63100`, `ram:0xd63200` | 2 | yes | no |
 
-| Read | CALLIND expression | Address | Width | Mapped | Permissions | Relocation | Resolution |
-|---|---|---|---:|---:|---|---|---|
-| F2/O7 | F2/O13 | `ram:0x8a0200` | 8 bytes | 8 / 8 bytes | read-only, non-executable | absolute | absolute relocation |
-| F2/O22 | F2/O13 | `ram:0x8a0300` | 8 bytes | 8 / 8 bytes | not read-only, non-executable | none | unresolved |
+| Read | CALLIND expression | Address | Width | Mapped | Permissions | Relocation | Content digest | Resolution |
+|---|---|---|---:|---:|---|---|---|---|
+| F2/O7 | F2/O13 | `ram:0x8a0200` | 8 bytes | 8 / 8 bytes | read-only, non-executable | absolute | `sha256:b3a1ec626030...` | absolute relocation |
+| F2/O22 | F2/O13 | `ram:0x8a0300` | 8 bytes | 8 / 8 bytes | not read-only, non-executable | none | `sha256:4e460a456bcf...` | unresolved |
 
 ```mermaid
 flowchart LR

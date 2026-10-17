@@ -7,7 +7,7 @@ The exact vtable-slot relocation now names method B. Rebuilding the semantic mod
 | Item | Value |
 |---|---|
 | Program identity | `relocation-virtual-dispatch-fixture-v1` |
-| Model identity | `psm-model-sha256-v12-97b9164e1c622673c208d585508c851cae1333c9258c205947e17385264227c1` |
+| Model identity | `psm-model-sha256-v12-54fb528d8e5c42469a99600d836d4e329c8c73ca000c6de29657a684a7e34dc2` |
 | Rule set | `program-semantic-model.rules.v14` |
 | Global DFG target epoch | 6 |
 | Global DFG machine-data epoch | 2 |
@@ -29,12 +29,12 @@ This section records bounded local reaching-store and image evidence used to eva
 | F2/O4 | relocation_virtual_method_B | `ram:0xa30000` | 3 | yes | yes |
 | F3/O6 | relocation_virtual_method_B | `ram:0xa30000` | 6 | yes | yes |
 
-| Read | CALLIND expression | Address | Width | Mapped | Permissions | Relocation | Resolution |
-|---|---|---|---:|---:|---|---|---|
-| F2/O1 | F2/O4 | `ram:0xa00000` | 8 bytes | 8 / 8 bytes | read-only, non-executable | absolute | absolute relocation |
-| F2/O3 | F2/O4 | `ram:0xa00108` | 8 bytes | 8 / 8 bytes | read-only, non-executable | absolute | absolute relocation |
-| F3/O1 | F3/O6 | `ram:0xa00200` | 8 bytes | 8 / 8 bytes | read-only, non-executable | absolute | absolute relocation |
-| F3/O3 | F3/O6 | `ram:0xa00308` | 4 bytes | 4 / 4 bytes | read-only, non-executable | relative-to-place | place-relative relocation |
+| Read | CALLIND expression | Address | Width | Mapped | Permissions | Relocation | Content digest | Resolution |
+|---|---|---|---:|---:|---|---|---|---|
+| F2/O1 | F2/O4 | `ram:0xa00000` | 8 bytes | 8 / 8 bytes | read-only, non-executable | absolute | `sha256:d84a7245a149...` | absolute relocation |
+| F2/O3 | F2/O4 | `ram:0xa00108` | 8 bytes | 8 / 8 bytes | read-only, non-executable | absolute | `sha256:f6e2636ec3b5...` | absolute relocation |
+| F3/O1 | F3/O6 | `ram:0xa00200` | 8 bytes | 8 / 8 bytes | read-only, non-executable | absolute | `sha256:c2409cd9f520...` | absolute relocation |
+| F3/O3 | F3/O6 | `ram:0xa00308` | 4 bytes | 4 / 4 bytes | read-only, non-executable | relative-to-place | `sha256:daab06402c8f...` | place-relative relocation |
 
 ```mermaid
 flowchart LR

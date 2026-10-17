@@ -617,6 +617,9 @@ struct SemanticMachineDataReadFact final {
     std::optional<GlobalDfgRelocationKind> relocation_kind;
     /// Interpretation selected for this individual read.
     SemanticMachineDataReadResolution resolution{SemanticMachineDataReadResolution::unresolved};
+    /// Stable digest of the exact returned bytes, chunk map, permissions, byte order, and relocations; absent if the
+    /// revision-pinned read failed before returning a result. The raw machine bytes are deliberately not retained.
+    std::optional<std::string> image_content_id;
 };
 
 /// Classifies one edge inside an indirect-call target's bounded local provenance route.

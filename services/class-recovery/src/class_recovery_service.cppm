@@ -458,6 +458,60 @@ private:
     std::uint64_t chunk_count_{};
 };
 
+/// Computes content provenance for one bounded image read without retaining its bytes in the semantic model.
+/// @param read Exact revision-pinned chunks and relocation records returned by Global DFG.
+/// @return Versioned SHA-256 digest over the request, byte coverage, chunk bytes and metadata, and relocations.
+/// @post Equal machine-image evidence produces the same digest regardless of process-local image revision.
+[[nodiscard]] std::string make_machine_data_read_content_id(
+    const GlobalDfgMachineDataReadResult& read) {
+    StableIdentityAccumulator identity;
+    identity.component("recode.program_semantic_model.machine_data_read.v1");
+    identity.component(read.start.space.name());
+    identity.integer(read.start.offset);
+    identity.integer(read.requested_size);
+    identity.integer(read.mapped_byte_count);
+    identity.integer(read.complete ? 1U : 0U);
+    identity.integer(read.chunks.size());
+    for (const auto& chunk : read.chunks) {
+        identity.integer(chunk.request_offset);
+        identity.integer(chunk.bytes.size());
+        if (!chunk.bytes.empty()) {
+            const auto* bytes = reinterpret_cast<const char*>(chunk.bytes.data());
+            identity.append(std::string_view{bytes, chunk.bytes.size()});
+        }
+        identity.integer(chunk.read_only ? 1U : 0U);
+        identity.integer(chunk.executable ? 1U : 0U);
+        identity.integer(chunk.memory_big_endian ? (*chunk.memory_big_endian ? 2U : 1U) : 0U);
+    }
+
+    // The provider promises address ordered relocations for a read, but sorting here keeps identity canonical even
+    // if another conforming provider chooses a different enumeration order for overlapping relocation records.
+    auto relocations = read.relocations;
+    const auto relocation_key = [](const GlobalDfgMachineDataRelocation& relocation) {
+        return std::tuple{relocation.place.space.name(), relocation.place.offset, relocation.width_bytes,
+                          std::to_underlying(relocation.kind), relocation.target.has_value(),
+                          relocation.target ? relocation.target->space.name() : std::string{},
+                          relocation.target ? relocation.target->offset : 0U, relocation.addend};
+    };
+    std::ranges::sort(relocations, [&](const auto& left, const auto& right) {
+        return relocation_key(left) < relocation_key(right);
+    });
+    identity.integer(relocations.size());
+    for (const auto& relocation : relocations) {
+        identity.component(relocation.place.space.name());
+        identity.integer(relocation.place.offset);
+        identity.integer(relocation.width_bytes);
+        identity.integer(std::to_underlying(relocation.kind));
+        identity.integer(relocation.target.has_value() ? 1U : 0U);
+        if (relocation.target) {
+            identity.component(relocation.target->space.name());
+            identity.integer(relocation.target->offset);
+        }
+        identity.component(std::to_string(relocation.addend));
+    }
+    return "psm-image-read-sha256-v1-" + identity.finish();
+}
+
 /// Hashes every reproducibility-relevant build-policy field while omitting callbacks and pinned runtime revisions.
 /// @param policy Captured policy snapshot whose numerical limits and proof modes must be stable across reload.
 /// @return Versioned digest used to detect malformed or stale policy metadata in a semantic snapshot.
@@ -589,6 +643,19 @@ private:
         identity.integer(read.executable ? 1U : 0U);
         identity.integer(read.relocation_kind ? std::to_underlying(*read.relocation_kind) + 1U : 0U);
         identity.integer(std::to_underlying(read.resolution));
+    }
+    if (std::ranges::any_of(model.machine_data_reads, [](const SemanticMachineDataReadFact& read) {
+            return read.image_content_id.has_value();
+        })) {
+        // Keep older snapshots with no image-content provenance on their prior semantic identity while making all
+        // newly observed machine bytes and relocation expressions part of the reproducibility boundary.
+        identity.component("machine-data-read-content.v1");
+        identity.integer(model.machine_data_reads.size());
+        for (const auto& read : model.machine_data_reads) {
+            identity.integer(read.image_content_id.has_value() ? 1U : 0U);
+            if (read.image_content_id)
+                identity.component(*read.image_content_id);
+        }
     }
     identity.integer(model.indirect_call_targets.size());
     for (const auto& target : model.indirect_call_targets) {
@@ -1376,6 +1443,8 @@ struct StaticDispatchReadTrace final {
     std::optional<GlobalDfgRelocationKind> relocation_kind;
     /// Interpretation result exposed in the semantic model.
     SemanticMachineDataReadResolution resolution{SemanticMachineDataReadResolution::unresolved};
+    /// Digest of returned image evidence, absent when the bounded read failed before returning bytes or relocations.
+    std::optional<std::string> image_content_id;
 };
 
 /// Contains known scalar alternatives plus explicit incompleteness from unsupported paths.
@@ -1767,6 +1836,7 @@ struct StaticDispatchEvaluation final {
                     result.reads.push_back(std::move(trace));
                     continue;
                 }
+                trace.image_content_id = make_machine_data_read_content_id(*read);
                 trace.mapped_byte_count = read->mapped_byte_count;
                 bool every_byte_read_only = true;
                 bool any_mapped_chunk = false;
@@ -3749,7 +3819,8 @@ public:
                 const auto index = static_cast<std::uint32_t>(model->machine_data_reads.size());
                 model->machine_data_reads.push_back(SemanticMachineDataReadFact{
                     load_occurrence->second, read.address, read.width_bytes, read.mapped_byte_count,
-                    read.read_only, read.executable, read.relocation_kind, read.resolution});
+                    read.read_only, read.executable, read.relocation_kind, read.resolution,
+                    read.image_content_id});
                 read_fact_indexes.emplace(key, index);
             }
         };
@@ -5436,7 +5507,8 @@ public:
                             const auto read_index = static_cast<std::uint32_t>(model->machine_data_reads.size());
                             model->machine_data_reads.push_back(SemanticMachineDataReadFact{
                                 load_occurrence->second, read.address, read.width_bytes, read.mapped_byte_count,
-                                read.read_only, read.executable, read.relocation_kind, read.resolution});
+                                read.read_only, read.executable, read.relocation_kind, read.resolution,
+                                read.image_content_id});
                             read_fact = read_fact_indexes.emplace(read_key, read_index).first;
                         }
                         target_fact.image_read_indexes.push_back(read_fact->second);

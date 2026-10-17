@@ -7,7 +7,7 @@ An exact vbptr relocation points to an external address, but no bytes for its si
 | Item | Value |
 |---|---|
 | Program identity | `unmapped-vbtable-entry-v1` |
-| Model identity | `psm-model-sha256-v12-162334b6b79cf00ff34478ab9034cd14e6985128226efd0ca7c19b092ad8e5d8` |
+| Model identity | `psm-model-sha256-v12-ebf5135cf1761e8d85f58cce6c62cd07ab551562db16daf9640dcaa08516db27` |
 | Rule set | `program-semantic-model.rules.v14` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
@@ -37,10 +37,10 @@ These bytes and relocation formulas were installed in the shared Global DFG imag
 These rows show exact machine-image bytes consumed by bounded address/value evaluation. Read-only permissions and relocation formulas describe the captured image and do not prove runtime immutability.
 
 
-| Read | Value expression | Address | Width | Mapped | Permissions | Relocation | Resolution |
-|---|---|---|---:|---:|---|---|---|
-| F0/O3 | bounded local expression | `ram:0x830008` | 8 bytes | 8 / 8 bytes | read-only, non-executable | absolute | absolute relocation |
-| F0/O5 | bounded local expression | `ram:0x870004` | 4 bytes | 0 / 4 bytes | not read-only, non-executable | none | unresolved |
+| Read | Value expression | Address | Width | Mapped | Permissions | Relocation | Content digest | Resolution |
+|---|---|---|---:|---:|---|---|---|---|
+| F0/O3 | bounded local expression | `ram:0x830008` | 8 bytes | 8 / 8 bytes | read-only, non-executable | absolute | `sha256:2c6514c447d7...` | absolute relocation |
+| F0/O5 | bounded local expression | `ram:0x870004` | 4 bytes | 0 / 4 bytes | not read-only, non-executable | none | `sha256:2b34da021dcf...` | unresolved |
 ## Function unmapped_vbtable_entry_stays_symbolic
 
 Entry: `ram:0xd40000`; graph revision: 1; operations: 10; values: 14.

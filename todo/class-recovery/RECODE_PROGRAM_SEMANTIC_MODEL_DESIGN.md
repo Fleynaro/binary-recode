@@ -1205,6 +1205,7 @@ Each milestone is a reviewable implementation unit with comments, in-place READM
 - [x] Provide deterministic function/content digests and node-kind-qualified lookup for the current content-qualified local-node references (G01 baseline).
 - [ ] Complete the durable anchor hierarchy with module/image-relative function anchors, explicit operation/value/PHI/edge/global-storage anchors, and retained collision-verification material.
 - [x] Persist deterministic build limits and query modes with a validated policy digest in schema v16; omit cancellation callbacks and process-local revision preconditions.
+- [x] Persist a stable digest for each successful static-image read, including returned chunk bytes and relocation metadata, without storing raw image bytes (schema v17).
 - [ ] Complete the source/image/data/profile/rule manifest with explicit architecture and module mapping, independently inspectable profile facts, and source/data content identities.
 - [x] Define and test cancellation and typed build/query error outcomes without publishing a cancelled staging generation.
 

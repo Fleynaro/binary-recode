@@ -28,8 +28,8 @@ This section records bounded local reaching-store and image evidence used to eva
 |---|---|---|---:|---|---|
 | F0/O2 | late_body_field_target | `ram:0x92a000` | 1 | yes | yes |
 
-| Read | CALLIND expression | Address | Width | Mapped | Permissions | Relocation | Resolution |
-|---|---|---|---:|---:|---|---|---|
+| Read | CALLIND expression | Address | Width | Mapped | Permissions | Relocation | Content digest | Resolution |
+|---|---|---|---:|---:|---|---|---|---|
 
 ```mermaid
 flowchart LR

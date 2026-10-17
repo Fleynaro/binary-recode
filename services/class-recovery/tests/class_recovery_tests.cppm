@@ -566,10 +566,10 @@ export [[nodiscard]] std::string render_semantic_model_report(
                    << (target.expression_resolution_complete ? "yes" : "no") << " |\n";
         }
         output << (model.indirect_call_targets.empty()
-                       ? "\n| Read | Value expression | Address | Width | Mapped | Permissions | Relocation | Resolution |\n"
-                         "|---|---|---|---:|---:|---|---|---|\n"
-                       : "\n| Read | CALLIND expression | Address | Width | Mapped | Permissions | Relocation | Resolution |\n"
-                         "|---|---|---|---:|---:|---|---|---|\n");
+                       ? "\n| Read | Value expression | Address | Width | Mapped | Permissions | Relocation | Content digest | Resolution |\n"
+                         "|---|---|---|---:|---:|---|---|---|---|\n"
+                       : "\n| Read | CALLIND expression | Address | Width | Mapped | Permissions | Relocation | Content digest | Resolution |\n"
+                         "|---|---|---|---:|---:|---|---|---|---|\n");
         for (const auto& read : model.machine_data_reads) {
             if (read.load_occurrence >= model.occurrences.size())
                 continue;
@@ -604,6 +604,13 @@ export [[nodiscard]] std::string render_semantic_model_report(
                 }
             } else {
                 output << "none";
+            }
+            output << " | ";
+            if (read.image_content_id) {
+                constexpr std::string_view digest_prefix{"psm-image-read-sha256-v1-"};
+                output << "`sha256:" << read.image_content_id->substr(digest_prefix.size(), 12U) << "...`";
+            } else {
+                output << "-";
             }
             output << " | " << resolution_name(read.resolution) << " |\n";
         }
@@ -2027,41 +2034,54 @@ export void verify_semantic_reports(
     return true;
 }
 
-/// Removes only the build-policy manifest to construct the schema-v15 compatibility boundary.
-/// @param snapshot Deterministic schema-v16 JSON emitted by the production semantic snapshot encoder.
-/// @return Schema-v15 bytes with all preexisting facts retained, or no value if the current shape is stale.
-export [[nodiscard]] std::optional<std::string> schema_v15_snapshot_from_v16(std::string snapshot) {
-    if (snapshot.find("\"schema\":16") == std::string::npos ||
-        !erase_json_property(snapshot, "build_policy_manifest"))
+/// Removes machine-data content identities to construct the immediately preceding schema-v16 boundary.
+/// @param snapshot Deterministic schema-v17 JSON emitted by the production semantic snapshot encoder.
+/// @return Schema-v16 bytes with all prior fields retained, or no value when the source shape is stale.
+export [[nodiscard]] std::optional<std::string> schema_v16_snapshot_from_v17(std::string snapshot) {
+    if (snapshot.find("\"schema\":17") == std::string::npos ||
+        !erase_json_property(snapshot, "image_content_id"))
         return std::nullopt;
-    const auto marker = snapshot.find("\"schema\":16");
+    const auto marker = snapshot.find("\"schema\":17");
     if (marker == std::string::npos)
         return std::nullopt;
-    snapshot.replace(marker, std::string_view{"\"schema\":16"}.size(), "\"schema\":15");
+    snapshot.replace(marker, std::string_view{"\"schema\":17"}.size(), "\"schema\":16");
     return snapshot;
+}
+/// Removes the schema-v16 build-policy field to construct the schema-v15 compatibility boundary.
+/// @param snapshot Deterministic schema-v17 JSON emitted by the production semantic snapshot encoder.
+/// @return Schema-v15 bytes with all older semantic facts retained, or no value if conversion is unsafe.
+export [[nodiscard]] std::optional<std::string> schema_v15_snapshot_from_v17(std::string snapshot) {
+    auto schema_v16 = schema_v16_snapshot_from_v17(std::move(snapshot));
+    if (!schema_v16 || !erase_json_property(*schema_v16, "build_policy_manifest"))
+        return std::nullopt;
+    const auto marker = schema_v16->find("\"schema\":16");
+    if (marker == std::string::npos)
+        return std::nullopt;
+    schema_v16->replace(marker, std::string_view{"\"schema\":16"}.size(), "\"schema\":15");
+    return schema_v16;
 }
 
 /// Downgrades the current memory-state schema to v13, whose object views carried origins but no point-state facts.
-/// @param snapshot Deterministic schema-v16 JSON emitted by the production semantic snapshot encoder.
+/// @param snapshot Deterministic schema-v17 JSON emitted by the production semantic snapshot encoder.
 /// @return Compatible schema-v13 bytes without memory-state facts, or no value if the source schema is stale.
-export [[nodiscard]] std::optional<std::string> schema_v13_snapshot_from_v16(std::string snapshot) {
-    if (snapshot.find("\"schema\":16") == std::string::npos ||
-        !erase_json_property(snapshot, "build_policy_manifest") ||
-        !erase_json_property(snapshot, "external_lifetime_effect_contracts") ||
-        !erase_json_property(snapshot, "memory_state_facts"))
+export [[nodiscard]] std::optional<std::string> schema_v13_snapshot_from_v17(std::string snapshot) {
+    auto schema_v16 = schema_v16_snapshot_from_v17(std::move(snapshot));
+    if (!schema_v16 || !erase_json_property(*schema_v16, "build_policy_manifest") ||
+        !erase_json_property(*schema_v16, "external_lifetime_effect_contracts") ||
+        !erase_json_property(*schema_v16, "memory_state_facts"))
         return std::nullopt;
-    const auto marker = snapshot.find("\"schema\":16");
+    const auto marker = schema_v16->find("\"schema\":16");
     if (marker == std::string::npos)
         return std::nullopt;
-    snapshot.replace(marker, std::string_view{"\"schema\":16"}.size(), "\"schema\":13");
-    return snapshot;
+    schema_v16->replace(marker, std::string_view{"\"schema\":16"}.size(), "\"schema\":13");
+    return schema_v16;
 }
 
 /// Downgrades the current schema to v12, whose object views carried no origin or memory-state facts.
-/// @param snapshot Deterministic schema-v16 JSON emitted by the production semantic snapshot encoder.
+/// @param snapshot Deterministic schema-v17 JSON emitted by the production semantic snapshot encoder.
 /// @return Compatible schema-v12 bytes without v13/v14 facts, or no value if the source schema is stale.
-export [[nodiscard]] std::optional<std::string> schema_v12_snapshot_from_v16(std::string snapshot) {
-    auto schema_v13 = schema_v13_snapshot_from_v16(std::move(snapshot));
+export [[nodiscard]] std::optional<std::string> schema_v12_snapshot_from_v17(std::string snapshot) {
+    auto schema_v13 = schema_v13_snapshot_from_v17(std::move(snapshot));
     if (!schema_v13 || !erase_json_property(*schema_v13, "origin"))
         return std::nullopt;
     const auto marker = schema_v13->find("\"schema\":13");
@@ -2072,10 +2092,10 @@ export [[nodiscard]] std::optional<std::string> schema_v12_snapshot_from_v16(std
 }
 
 /// Produces a valid schema-v7 snapshot by removing fields introduced after that compatibility boundary.
-/// @param snapshot Deterministic schema-v16 JSON emitted by the production semantic snapshot encoder.
+/// @param snapshot Deterministic schema-v17 JSON emitted by the production semantic snapshot encoder.
 /// @return A compatible schema-v7 JSON value, or no value if the current encoding shape changed unexpectedly.
-[[nodiscard]] std::optional<std::string> schema_v7_snapshot_from_v16(std::string snapshot) {
-    const auto schema_v12 = schema_v12_snapshot_from_v16(std::move(snapshot));
+[[nodiscard]] std::optional<std::string> schema_v7_snapshot_from_v17(std::string snapshot) {
+    const auto schema_v12 = schema_v12_snapshot_from_v17(std::move(snapshot));
     if (!schema_v12)
         return std::nullopt;
     snapshot = *schema_v12;
@@ -2171,10 +2191,10 @@ export [[nodiscard]] std::optional<std::string> schema_v12_snapshot_from_v16(std
 }
 
 /// Downgrades a current snapshot to schema v10 while preserving all facts that schema v10 understood.
-/// @param snapshot Deterministic schema-v16 JSON emitted by the production encoder.
+/// @param snapshot Deterministic schema-v17 JSON emitted by the production encoder.
 /// @return Valid schema-v10 JSON with schema-v11/v12 additions removed, or no value on shape mismatch.
-[[nodiscard]] std::optional<std::string> schema_v10_snapshot_from_v16(std::string snapshot) {
-    const auto schema_v12 = schema_v12_snapshot_from_v16(std::move(snapshot));
+[[nodiscard]] std::optional<std::string> schema_v10_snapshot_from_v17(std::string snapshot) {
+    const auto schema_v12 = schema_v12_snapshot_from_v17(std::move(snapshot));
     if (!schema_v12)
         return std::nullopt;
     snapshot = *schema_v12;
@@ -2218,10 +2238,10 @@ export [[nodiscard]] std::optional<std::string> schema_v12_snapshot_from_v16(std
 }
 
 /// Produces a schema-v11 snapshot by removing only the v12 observed-layout shape tables and object references.
-/// @param snapshot Deterministic schema-v16 JSON emitted by the production semantic snapshot encoder.
+/// @param snapshot Deterministic schema-v17 JSON emitted by the production semantic snapshot encoder.
 /// @return Valid schema-v11 JSON retaining all earlier projections, or no value when the encoding shape changed.
-[[nodiscard]] std::optional<std::string> schema_v11_snapshot_from_v16(std::string snapshot) {
-    const auto schema_v12 = schema_v12_snapshot_from_v16(std::move(snapshot));
+[[nodiscard]] std::optional<std::string> schema_v11_snapshot_from_v17(std::string snapshot) {
+    const auto schema_v12 = schema_v12_snapshot_from_v17(std::move(snapshot));
     if (!schema_v12)
         return std::nullopt;
     snapshot = *schema_v12;
@@ -2467,7 +2487,7 @@ TEST(ClassRecoveryServiceTest, BuildsAndRoundTripsAnEmptyProgram) {
     // Older durable models called this pointer-transfer metric fixed-point rounds; keep them readable after the
     // contract corrects the name without pretending their stored count came from a global solver.
     auto legacy_schema = *encoded;
-    const auto schema_v12 = schema_v12_snapshot_from_v16(std::move(legacy_schema));
+    const auto schema_v12 = schema_v12_snapshot_from_v17(std::move(legacy_schema));
     ASSERT_TRUE(schema_v12);
     legacy_schema = *schema_v12;
     const auto schema_marker = legacy_schema.find("\"schema\":12");
@@ -2606,7 +2626,7 @@ TEST(ClassRecoveryHypothesisTest, ReplacesAndRemovesSameTypeAndFieldLayoutHypoth
 
     const auto encoded = service->encode_snapshot(**applied);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":16"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":17"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->model_id, (*applied)->model_id);
@@ -2715,7 +2735,7 @@ TEST(ClassRecoverySnapshotTest, PreservesContextAndBitRangeOnStructuredFrontiers
     EXPECT_EQ(restored.bit_range->begin_bit, 3U);
     EXPECT_EQ(restored.bit_range->end_bit, 10U);
 
-    auto prior_schema_result = schema_v12_snapshot_from_v16(*encoded);
+    auto prior_schema_result = schema_v12_snapshot_from_v17(*encoded);
     ASSERT_TRUE(prior_schema_result);
     auto prior_schema = *prior_schema_result;
     const auto schema_marker = prior_schema.find("\"schema\":12");
@@ -2961,7 +2981,7 @@ TEST(ClassRecoverySnapshotTest, PersistsAndValidatesBuildPolicyManifest) {
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":16"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":17"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     ASSERT_TRUE((*decoded)->build_policy_manifest);
@@ -2997,7 +3017,7 @@ TEST(ClassRecoverySnapshotTest, PersistsAndValidatesBuildPolicyManifest) {
     EXPECT_EQ(rejected_encoding.error().code, recode::core::DiagnosticCode::invalid_argument)
         << "In-memory policy edits must be caught before publishing a snapshot.";
 
-    const auto prior_schema = schema_v15_snapshot_from_v16(*encoded);
+    const auto prior_schema = schema_v15_snapshot_from_v17(*encoded);
     ASSERT_TRUE(prior_schema);
     const auto migrated = service->decode_snapshot(*prior_schema);
     ASSERT_TRUE(migrated) << migrated.error().message;
@@ -3291,15 +3311,15 @@ TEST(ClassRecoveryGuardContextIntegration, KeepsTypedDiscriminatorAtomsFunctionS
     EXPECT_EQ(reloaded.guard_alternatives.front().predicates.front().controlling_edge,
               reloaded.typed_predicates.front().controlling_edge);
 
-    EXPECT_NE(encoded->find("\"schema\":16"), std::string::npos);
-    const auto schema_v12 = schema_v12_snapshot_from_v16(*encoded);
+    EXPECT_NE(encoded->find("\"schema\":17"), std::string::npos);
+    const auto schema_v12 = schema_v12_snapshot_from_v17(*encoded);
     ASSERT_TRUE(schema_v12);
     const auto decoded_v12 = service->decode_snapshot(*schema_v12);
     ASSERT_TRUE(decoded_v12) << decoded_v12.error().message;
     EXPECT_TRUE(std::ranges::all_of((*decoded_v12)->object_groups, [](const SemanticObjectGroup& group) {
         return !group.origin;
     })) << "Schema 12 predates durable storage-origin facts, so decoding cannot fabricate them.";
-    const auto schema_v11 = schema_v11_snapshot_from_v16(*encoded);
+    const auto schema_v11 = schema_v11_snapshot_from_v17(*encoded);
     ASSERT_TRUE(schema_v11);
     const auto decoded_v11 = service->decode_snapshot(*schema_v11);
     ASSERT_TRUE(decoded_v11) << decoded_v11.error().message;
@@ -3307,7 +3327,7 @@ TEST(ClassRecoveryGuardContextIntegration, KeepsTypedDiscriminatorAtomsFunctionS
     EXPECT_TRUE(std::ranges::all_of((*decoded_v11)->object_groups, [](const SemanticObjectGroup& group) {
         return !group.observed_layout_shape;
     })) << "Schema 11 reload keeps field evidence but does not fabricate shape candidates.";
-    const auto legacy_snapshot = schema_v7_snapshot_from_v16(*encoded);
+    const auto legacy_snapshot = schema_v7_snapshot_from_v17(*encoded);
     ASSERT_TRUE(legacy_snapshot)
         << "The fixture must remove schema-v8 routes, schema-v9/v10 scalar facts, schema-v11 projections, and schema-v12 layout shapes before it is labelled schema 7.";
     EXPECT_EQ(legacy_snapshot->find("\"guard_alternatives\":"), std::string::npos);
@@ -3541,7 +3561,7 @@ TEST(ClassRecoveryGuardContextIntegration, RetainsMaskedGuardOperandAndConstantM
 
     const auto encoded = service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":16"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":17"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     const auto& restored = (*decoded)->contexts[field->context_id];
@@ -3676,7 +3696,7 @@ TEST(ClassRecoveryAddressExpressionIntegration, ReplacingThunkDeltaRebasesFields
 
     const auto before_snapshot = service->encode_snapshot(*before_model);
     ASSERT_TRUE(before_snapshot) << before_snapshot.error().message;
-    EXPECT_NE(before_snapshot->find("\"schema\":16"), std::string::npos);
+    EXPECT_NE(before_snapshot->find("\"schema\":17"), std::string::npos);
     const auto before_decoded = service->decode_snapshot(*before_snapshot);
     ASSERT_TRUE(before_decoded) << before_decoded.error().message;
     EXPECT_EQ((*before_decoded)->model_id, before_model->model_id)
@@ -3687,7 +3707,7 @@ TEST(ClassRecoveryAddressExpressionIntegration, ReplacingThunkDeltaRebasesFields
     EXPECT_TRUE(std::ranges::any_of((*before_decoded)->relations, [](const SemanticRelationFact& row) {
         return row.kind == SemanticRelationKind::subobject && row.byte_displacement == 0x10;
     })) << "The durable snapshot also retains its normalized positive adjusted-view relation.";
-    const auto legacy_snapshot = schema_v7_snapshot_from_v16(*before_snapshot);
+    const auto legacy_snapshot = schema_v7_snapshot_from_v17(*before_snapshot);
     ASSERT_TRUE(legacy_snapshot);
     EXPECT_EQ(legacy_snapshot->find("byte_displacement"), std::string::npos);
     const auto legacy_model = service->decode_snapshot(*legacy_snapshot);
@@ -3982,7 +4002,7 @@ TEST(ClassRecoveryAddressExpressionIntegration, ComposesAdjustorDeltaAcrossCallA
 
     const auto before_snapshot = service->encode_snapshot(*before_model);
     ASSERT_TRUE(before_snapshot) << before_snapshot.error().message;
-    EXPECT_NE(before_snapshot->find("\"schema\":16"), std::string::npos);
+    EXPECT_NE(before_snapshot->find("\"schema\":17"), std::string::npos);
     const auto before_decoded = service->decode_snapshot(*before_snapshot);
     ASSERT_TRUE(before_decoded) << before_decoded.error().message;
     EXPECT_TRUE(std::ranges::any_of((*before_decoded)->fields, [&](const auto& field) {
@@ -3991,7 +4011,7 @@ TEST(ClassRecoveryAddressExpressionIntegration, ComposesAdjustorDeltaAcrossCallA
                field.projection_actual_occurrence == before_argument->source_occurrence &&
                field.projection_byte_displacement == -0x10;
     })) << "Schema 11 persists the source row, callsite, and exact rebasing delta.";
-    const auto schema_v10 = schema_v10_snapshot_from_v16(*before_snapshot);
+    const auto schema_v10 = schema_v10_snapshot_from_v17(*before_snapshot);
     ASSERT_TRUE(schema_v10);
     const auto decoded_v10 = service->decode_snapshot(*schema_v10);
     ASSERT_TRUE(decoded_v10) << decoded_v10.error().message;
@@ -4209,8 +4229,8 @@ TEST(ClassRecoveryGuardContextIntegration, PreservesSignedUnsignedOrderingAndFal
     }));
 }
 
-/// Verifies absolute and place-relative CALLIND targets are discovered from vptr/table relocations, exposed in
-/// queryable provenance, rejected for writable image tables, and replaced without changing canonical caller graphs.
+/// Verifies absolute and place-relative CALLIND targets are discovered from vptr/table relocations, that read-content
+/// provenance is revision-independent but changes with backing bytes, and that writable tables remain unresolved.
 TEST(ClassRecoveryStaticDispatchIntegration, DiscoversAndRetractsRelocationBackedVirtualTargets) {
     telemetry::SpanCaptureScope spans;
     telemetry::DiagnosticCaptureScope logs;
@@ -4362,9 +4382,14 @@ TEST(ClassRecoveryStaticDispatchIntegration, DiscoversAndRetractsRelocationBacke
     /// @param target Entry address written by the absolute vtable-slot relocation.
     /// @param relative_target Entry address encoded by the place-relative vtable-slot relocation.
     /// @param read_only Whether the fixture image marks the entire region non-writable.
+    /// @param relocation_placeholder_byte Byte retained underneath the relocation but ignored for target evaluation.
     /// @return New image epoch, or a fixture setup error reported by Global DFG.
-    const auto publish_image = [&](std::uint64_t target, std::uint64_t relative_target, bool read_only) {
+    const auto publish_image = [&](const auto& target_dfg, std::uint64_t target,
+                                   std::uint64_t relative_target, bool read_only,
+                                   std::uint8_t relocation_placeholder_byte) {
         std::vector<std::uint8_t> bytes(0x310U, 0U);
+        // The loader's relocation expression, not its placeholder bytes, determines these pointer values.
+        bytes.front() = relocation_placeholder_byte;
         GlobalDfgMachineDataRegion region{
             recode::core::Address{recode::core::AddressSpaceId{"ram"}, image_object},
             std::move(bytes), read_only, false, false};
@@ -4382,7 +4407,7 @@ TEST(ClassRecoveryStaticDispatchIntegration, DiscoversAndRetractsRelocationBacke
              recode::core::Address{recode::core::AddressSpaceId{"ram"}, relative_target}, 0,
              GlobalDfgRelocationKind::relative_to_place},
         };
-        return global_dfg->replace_machine_data({std::move(region)}, std::move(relocations));
+        return target_dfg->replace_machine_data({std::move(region)}, std::move(relocations));
     };
 
     const auto caller = make_caller();
@@ -4404,7 +4429,7 @@ TEST(ClassRecoveryStaticDispatchIntegration, DiscoversAndRetractsRelocationBacke
     const auto call_site_id = (*caller_graph)->call_boundaries.front().id;
     const auto original_caller_graph = *caller_graph;
 
-    const auto first_image_revision = publish_image(first_method_entry, second_method_entry, true);
+    const auto first_image_revision = publish_image(global_dfg, first_method_entry, second_method_entry, true, 0U);
     ASSERT_TRUE(first_image_revision) << first_image_revision.error().message;
     const auto first_model_result = service->build(*global_dfg, "relocation-virtual-dispatch-fixture-v1");
     ASSERT_TRUE(first_model_result) << first_model_result.error().message;
@@ -4444,6 +4469,8 @@ TEST(ClassRecoveryStaticDispatchIntegration, DiscoversAndRetractsRelocationBacke
     for (const auto& image_read : first_model.machine_data_reads) {
         EXPECT_TRUE(image_read.width_bytes == 8U || image_read.width_bytes == 4U);
         EXPECT_EQ(image_read.mapped_byte_count, image_read.width_bytes);
+        ASSERT_TRUE(image_read.image_content_id);
+        EXPECT_TRUE(image_read.image_content_id->starts_with("psm-image-read-sha256-v1-"));
         EXPECT_TRUE(image_read.read_only);
         EXPECT_FALSE(image_read.executable);
         if (image_read.address.offset == relative_image_method_slot) {
@@ -4498,8 +4525,32 @@ TEST(ClassRecoveryStaticDispatchIntegration, DiscoversAndRetractsRelocationBacke
     ASSERT_TRUE(decoded) << decoded.error().message;
     ASSERT_EQ((*decoded)->indirect_call_targets.size(), 2U);
     ASSERT_EQ((*decoded)->machine_data_reads.size(), 4U);
+    for (std::size_t read_index = 0; read_index < first_model.machine_data_reads.size(); ++read_index)
+        EXPECT_EQ((*decoded)->machine_data_reads[read_index].image_content_id,
+                  first_model.machine_data_reads[read_index].image_content_id);
     EXPECT_EQ((*decoded)->indirect_call_targets.front().candidate_entries.front().offset,
               first_method_entry);
+
+    const auto schema_v16_snapshot = schema_v16_snapshot_from_v17(*encoded);
+    ASSERT_TRUE(schema_v16_snapshot);
+    const auto schema_v16_model = service->decode_snapshot(*schema_v16_snapshot);
+    ASSERT_TRUE(schema_v16_model) << schema_v16_model.error().message;
+    ASSERT_EQ((*schema_v16_model)->machine_data_reads.size(), first_model.machine_data_reads.size());
+    EXPECT_TRUE(std::ranges::all_of((*schema_v16_model)->machine_data_reads, [](const auto& read) {
+        return !read.image_content_id;
+    })) << "Schema v16 predates image-byte identities, so migration must not fabricate them.";
+
+    auto malformed_image_identity = *encoded;
+    const auto image_identity_marker = malformed_image_identity.find(
+        "\"image_content_id\":\"psm-image-read-sha256-v1-");
+    ASSERT_NE(image_identity_marker, std::string::npos);
+    const auto image_identity_start = image_identity_marker +
+        std::string_view{"\"image_content_id\":\"psm-image-read-sha256-v1-"}.size();
+    malformed_image_identity.replace(image_identity_start, 64U, "not-a-sha256-digest");
+    const auto rejected_image_identity = service->decode_snapshot(malformed_image_identity);
+    ASSERT_FALSE(rejected_image_identity);
+    EXPECT_EQ(rejected_image_identity.error().code, recode::core::DiagnosticCode::invalid_argument)
+        << "Malformed image provenance must be rejected before a model can expose the read fact.";
 
     const std::vector<SemanticReportFunction> report_functions{
         {caller, *caller_graph,
@@ -4531,7 +4582,54 @@ TEST(ClassRecoveryStaticDispatchIntegration, DiscoversAndRetractsRelocationBacke
                             {"The vtable slot is not reported as a field of the receiver object.",
                              "An unselected installed method B is not included in the call-site target candidates."});
 
-    const auto second_image_revision = publish_image(second_method_entry, second_method_entry, true);
+    // Use an independent Global DFG instance so these provenance-only image revisions cannot change report epochs
+    // for the original fixture. Installing identical inputs twice proves revision numbers are not hashed.
+    auto provenance_dfg = recode::services::global_dfg::make_global_dfg_service();
+    for (const auto* input : {&caller, &relative_caller, &first_method, &second_method}) {
+        const auto graph = provenance_dfg->build_function(*input);
+        ASSERT_TRUE(graph) << graph.error().message;
+    }
+    const auto first_provenance_revision = publish_image(
+        provenance_dfg, first_method_entry, second_method_entry, true, 0U);
+    ASSERT_TRUE(first_provenance_revision) << first_provenance_revision.error().message;
+    const auto same_image_revision = publish_image(
+        provenance_dfg, first_method_entry, second_method_entry, true, 0U);
+    ASSERT_TRUE(same_image_revision) << same_image_revision.error().message;
+    EXPECT_NE(*same_image_revision, *first_provenance_revision);
+    const auto same_image_result = service->build(*provenance_dfg, "relocation-virtual-dispatch-fixture-v1");
+    ASSERT_TRUE(same_image_result) << same_image_result.error().message;
+    const auto& same_image_model = **same_image_result;
+    EXPECT_EQ(same_image_model.model_id, first_model.model_id)
+        << "Machine-data revisions are ephemeral; identical bytes, permissions, and relocations share provenance.";
+    ASSERT_EQ(same_image_model.machine_data_reads.size(), first_model.machine_data_reads.size());
+    for (std::size_t read_index = 0; read_index < first_model.machine_data_reads.size(); ++read_index)
+        EXPECT_EQ(same_image_model.machine_data_reads[read_index].image_content_id,
+                  first_model.machine_data_reads[read_index].image_content_id);
+
+    // Mutating only relocation placeholder bytes must change content provenance while the target remains exact.
+    const auto changed_placeholder_revision = publish_image(
+        provenance_dfg, first_method_entry, second_method_entry, true, 0x5aU);
+    ASSERT_TRUE(changed_placeholder_revision) << changed_placeholder_revision.error().message;
+    const auto changed_placeholder_result = service->build(
+        *provenance_dfg, "relocation-virtual-dispatch-fixture-v1");
+    ASSERT_TRUE(changed_placeholder_result) << changed_placeholder_result.error().message;
+    const auto& changed_placeholder = **changed_placeholder_result;
+    EXPECT_NE(changed_placeholder.model_id, first_model.model_id);
+    const auto original_object_read = std::ranges::find_if(first_model.machine_data_reads, [&](const auto& read) {
+        return read.address.offset == image_object;
+    });
+    const auto changed_object_read = std::ranges::find_if(changed_placeholder.machine_data_reads, [&](const auto& read) {
+        return read.address.offset == image_object;
+    });
+    ASSERT_NE(original_object_read, first_model.machine_data_reads.end());
+    ASSERT_NE(changed_object_read, changed_placeholder.machine_data_reads.end());
+    EXPECT_NE(original_object_read->image_content_id, changed_object_read->image_content_id);
+    const auto* unchanged_target = find_target_for(changed_placeholder, caller.function.key);
+    ASSERT_NE(unchanged_target, nullptr);
+    ASSERT_EQ(unchanged_target->candidate_entries.size(), 1U);
+    EXPECT_EQ(unchanged_target->candidate_entries.front().offset, first_method_entry);
+
+    const auto second_image_revision = publish_image(global_dfg, second_method_entry, second_method_entry, true, 0U);
     ASSERT_TRUE(second_image_revision) << second_image_revision.error().message;
     const auto second_model_result = service->build(*global_dfg, "relocation-virtual-dispatch-fixture-v1");
     ASSERT_TRUE(second_model_result) << second_model_result.error().message;
@@ -4563,7 +4661,7 @@ TEST(ClassRecoveryStaticDispatchIntegration, DiscoversAndRetractsRelocationBacke
     EXPECT_TRUE(retracted_snapshot->targets.residual_unknown)
         << "The shared default view stays unknown across independent PSM builds.";
 
-    const auto writable_image_revision = publish_image(second_method_entry, second_method_entry, false);
+    const auto writable_image_revision = publish_image(global_dfg, second_method_entry, second_method_entry, false, 0U);
     ASSERT_TRUE(writable_image_revision) << writable_image_revision.error().message;
     const auto writable_model_result = service->build(
         *global_dfg, "relocation-virtual-dispatch-fixture-v1");

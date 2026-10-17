@@ -7,7 +7,7 @@ The same object address receives base and derived vptr stores, dispatches the de
 | Item | Value |
 |---|---|
 | Program identity | `ordered-vptr-lifetimes-v1` |
-| Model identity | `psm-model-sha256-v12-059c6f5b36e5acf93afdeccdc8112a77eab7d42849a1e29c74b6b8d6560875bf` |
+| Model identity | `psm-model-sha256-v12-22a783e33762dce4fd11252c36570c0aabd7d233095c4ba0bbe1b8281466eccf` |
 | Rule set | `program-semantic-model.rules.v14` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
@@ -54,12 +54,12 @@ This section records bounded local reaching-store and image evidence used to eva
 | F7/O20 | entity_virtual_destructor | `ram:0xd51100` | 4 | yes | no |
 | F7/O32 | ped_virtual_query | `ram:0xd51400` | 4 | yes | no |
 
-| Read | CALLIND expression | Address | Width | Mapped | Permissions | Relocation | Resolution |
-|---|---|---|---:|---:|---|---|---|
-| F7/O6 | F7/O8 | `ram:0x880208` | 8 bytes | 8 / 8 bytes | read-only, non-executable | absolute | absolute relocation |
-| F7/O12 | F7/O14 | `ram:0x880200` | 8 bytes | 8 / 8 bytes | read-only, non-executable | absolute | absolute relocation |
-| F7/O18 | F7/O20 | `ram:0x880100` | 8 bytes | 8 / 8 bytes | read-only, non-executable | absolute | absolute relocation |
-| F7/O30 | F7/O32 | `ram:0x880308` | 8 bytes | 8 / 8 bytes | read-only, non-executable | absolute | absolute relocation |
+| Read | CALLIND expression | Address | Width | Mapped | Permissions | Relocation | Content digest | Resolution |
+|---|---|---|---:|---:|---|---|---|---|
+| F7/O6 | F7/O8 | `ram:0x880208` | 8 bytes | 8 / 8 bytes | read-only, non-executable | absolute | `sha256:f9fcf19e8432...` | absolute relocation |
+| F7/O12 | F7/O14 | `ram:0x880200` | 8 bytes | 8 / 8 bytes | read-only, non-executable | absolute | `sha256:968ecf6e2b80...` | absolute relocation |
+| F7/O18 | F7/O20 | `ram:0x880100` | 8 bytes | 8 / 8 bytes | read-only, non-executable | absolute | `sha256:171e97e5b68a...` | absolute relocation |
+| F7/O30 | F7/O32 | `ram:0x880308` | 8 bytes | 8 / 8 bytes | read-only, non-executable | absolute | `sha256:424a6a3b3307...` | absolute relocation |
 
 ```mermaid
 flowchart LR

@@ -25,6 +25,19 @@ namespace snapshot_detail {
 
 using Json = nlohmann::json;
 
+/// Checks the bounded textual envelope used for machine-data content digests.
+/// @param value Persisted digest identifier copied from a read fact.
+/// @return True only for the current version prefix and a full lowercase SHA-256 hex payload.
+[[nodiscard]] bool valid_machine_data_content_id(std::string_view value) {
+    constexpr std::string_view prefix{"psm-image-read-sha256-v1-"};
+    if (!value.starts_with(prefix) || value.size() != prefix.size() + 64U)
+        return false;
+    const auto digest = value.substr(prefix.size());
+    return std::ranges::all_of(digest, [](char character) {
+        return (character >= '0' && character <= '9') || (character >= 'a' && character <= 'f');
+    });
+}
+
 /// Encodes a function key as address-space-qualified bytes rather than display text.
 /// @param key Stable project function key retained in the model manifest.
 /// @return JSON object with entity, entry-space name, and entry offset.
@@ -107,7 +120,7 @@ using Json = nlohmann::json;
 /// @param model Immutable semantic relations and their dense source references.
 /// @return Complete JSON value without graph bodies, pointers, or process-local graph versions.
 [[nodiscard]] Json encode_model_value(const ProgramSemanticModel& model) {
-    Json root{{"schema", 16U},
+    Json root{{"schema", 17U},
               {"model_id", model.model_id},
               {"program_identity", model.program_identity},
               {"complete", model.complete},
@@ -286,7 +299,8 @@ using Json = nlohmann::json;
             {"relocation_kind", read.relocation_kind
                                      ? Json(std::to_underlying(*read.relocation_kind))
                                      : Json(nullptr)},
-            {"resolution", std::to_underlying(read.resolution)}});
+            {"resolution", std::to_underlying(read.resolution)},
+            {"image_content_id", read.image_content_id ? Json(*read.image_content_id) : Json(nullptr)}});
 
     auto& indirect_targets = root["indirect_call_targets"] = Json::array();
     for (const auto& target : model.indirect_call_targets) {
@@ -819,7 +833,8 @@ using Json = nlohmann::json;
              std::to_underlying(*read.relocation_kind) >
                  std::to_underlying(GlobalDfgRelocationKind::unknown)) ||
             std::to_underlying(read.resolution) >
-                std::to_underlying(SemanticMachineDataReadResolution::relative_to_place_relocation))
+                std::to_underlying(SemanticMachineDataReadResolution::relative_to_place_relocation) ||
+            (read.image_content_id && !valid_machine_data_content_id(*read.image_content_id)))
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Machine-data evidence contains an invalid source, range, or enum"));
         if (read.resolution == SemanticMachineDataReadResolution::read_only_bytes &&
@@ -968,7 +983,7 @@ using Json = nlohmann::json;
                                   root.value("schema", 0U) != 10U && root.value("schema", 0U) != 11U &&
                                   root.value("schema", 0U) != 12U && root.value("schema", 0U) != 13U &&
                                   root.value("schema", 0U) != 14U && root.value("schema", 0U) != 15U &&
-                                  root.value("schema", 0U) != 16U))
+                                  root.value("schema", 0U) != 16U && root.value("schema", 0U) != 17U))
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Semantic snapshot schema is missing or unsupported"));
     try {
@@ -1275,6 +1290,20 @@ using Json = nlohmann::json;
                                                            "Machine-data read has an unknown relocation formula"));
                     relocation_kind = static_cast<GlobalDfgRelocationKind>(raw_kind);
                 }
+                std::optional<std::string> image_content_id;
+                if (schema >= 17U) {
+                    if (!row.contains("image_content_id"))
+                        return std::unexpected(Error::make(
+                            DiagnosticCode::invalid_argument,
+                            "Schema-v17 machine-data reads require an image-content identity field"));
+                    if (!row.at("image_content_id").is_null())
+                        image_content_id = row.at("image_content_id").get<std::string>();
+                    if (resolution != std::to_underlying(SemanticMachineDataReadResolution::unresolved) &&
+                        !image_content_id)
+                        return std::unexpected(Error::make(
+                            DiagnosticCode::invalid_argument,
+                            "Resolved schema-v17 machine-data reads require their source-content identity"));
+                }
                 model.machine_data_reads.push_back(SemanticMachineDataReadFact{
                     row.at("load_occurrence").get<std::uint32_t>(),
                     recode::core::Address{
@@ -1285,7 +1314,8 @@ using Json = nlohmann::json;
                     row.at("read_only").get<bool>(),
                     row.at("executable").get<bool>(),
                     relocation_kind,
-                    static_cast<SemanticMachineDataReadResolution>(resolution)});
+                    static_cast<SemanticMachineDataReadResolution>(resolution),
+                    std::move(image_content_id)});
             }
             for (const auto& row : root.at("indirect_call_targets")) {
                 SemanticIndirectCallTargetFact target;

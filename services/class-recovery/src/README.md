@@ -37,23 +37,24 @@ semantic model.
   original observation, actual argument occurrence, callsite, context, and weakest certainty. Guarded, computed,
   affine-indexed, cyclic, and ambiguous routes are not projected by this bounded rule and remain visible as local
   callee evidence for later solver stages.
-- [semantic_snapshot_codec.cppm](semantic_snapshot_codec.cppm) writes deterministic schema-v16 value-only model
-  generations and reads schemas v2-v16 independently of source graph residency. Snapshots include persisted
+- [semantic_snapshot_codec.cppm](semantic_snapshot_codec.cppm) writes deterministic schema-v17 value-only model
+  generations and reads schemas v2-v17 independently of source graph residency. Snapshots include persisted
   address-space-qualified absolute/TLS and activation-scoped stack-frame origins, complete local
   guard paths (conjunctions within a route, disjunctions across routes), reversible client-hypothesis provenance,
-  compact machine-read and indirect-target evidence, and operation-level dispatch routes; the service rebuilds
+  compact machine-read and indirect-target evidence, per-read static-image content digests without raw bytes, and
+  operation-level dispatch routes; the service rebuilds
   transient query postings after reload.
 - The build span and required lifecycle log include aggregate typed-guard route, atom, incomplete-route, masked-
   operand, exact address-adjustment, pointer-call prepass, and rebased field-view counts. These stage metrics make path widening, receiver
   rebasing, and mask projection visible without per-operation logs. Static-dispatch feedback rounds, productive rounds,
   and target-expression evaluations are also bounded aggregate telemetry fields.
 - Build policy may include exact-address external lifetime-effect contracts. These contracts are content-qualified in
-  schema-v16 snapshots and can state that an external target does or does not end existing object lifetimes; memory,
+  schema-v17 snapshots and can state that an external target does or does not end existing object lifetimes; memory,
   allocation, exception, and return effects remain outside this narrow capability.
 - Typed guard projection recognizes bounded width-preserving COPY/CAST and constant INT_AND chains. It records the
   original compared SSA value and composed operand mask, so a packed discriminator is not reduced to an anonymous
   temporary; masks, signed address deltas, and callsite-qualified field projections participate in the v9 model
-  identity v12 and schema-v16 snapshot validation.
+  identity v12 and schema-v17 snapshot validation.
 - [Parent service documentation](../README.md) explains the public responsibilities and focused build.
 - [Core contracts](../../../core/contracts/class_recovery.cppm) define the value-only result and caller API.
 - [Global DFG source](../../global_dfg/src/README.md) documents the graph builder, query service, and snapshot codec

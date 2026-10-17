@@ -7,7 +7,7 @@ The same relocation formulas are present in a writable image region. The analyze
 | Item | Value |
 |---|---|
 | Program identity | `relocation-virtual-dispatch-fixture-v1` |
-| Model identity | `psm-model-sha256-v12-3c63e8972cff32a798c9555488a2d767d3c4155b588d0dfa9bc7617dd5ec442b` |
+| Model identity | `psm-model-sha256-v12-8b3b60256334201db3dec14f5213c672a010081c0e84c82e550e68d0ae9b56af` |
 | Rule set | `program-semantic-model.rules.v14` |
 | Global DFG target epoch | 7 |
 | Global DFG machine-data epoch | 3 |
@@ -29,10 +29,10 @@ This section records bounded local reaching-store and image evidence used to eva
 | F2/O4 | - | - | 3 | yes | no |
 | F3/O6 | - | - | 6 | yes | no |
 
-| Read | CALLIND expression | Address | Width | Mapped | Permissions | Relocation | Resolution |
-|---|---|---|---:|---:|---|---|---|
-| F2/O1 | F2/O4 | `ram:0xa00000` | 8 bytes | 8 / 8 bytes | not read-only, non-executable | absolute | unresolved |
-| F3/O1 | F3/O6 | `ram:0xa00200` | 8 bytes | 8 / 8 bytes | not read-only, non-executable | absolute | unresolved |
+| Read | CALLIND expression | Address | Width | Mapped | Permissions | Relocation | Content digest | Resolution |
+|---|---|---|---:|---:|---|---|---|---|
+| F2/O1 | F2/O4 | `ram:0xa00000` | 8 bytes | 8 / 8 bytes | not read-only, non-executable | absolute | `sha256:2d322543610e...` | unresolved |
+| F3/O1 | F3/O6 | `ram:0xa00200` | 8 bytes | 8 / 8 bytes | not read-only, non-executable | absolute | `sha256:7cb793fdb3d2...` | unresolved |
 
 ```mermaid
 flowchart LR

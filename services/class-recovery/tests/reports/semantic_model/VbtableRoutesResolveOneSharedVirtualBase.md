@@ -7,7 +7,7 @@ A virtual-inheritance diamond has two distinct base views whose vbptr/vbtable ro
 | Item | Value |
 |---|---|
 | Program identity | `vbtable-diamond-shared-virtual-base-v1` |
-| Model identity | `psm-model-sha256-v12-93ebe2cbbc9884463cd3dae5c9b30998111d5589de89590fb4746524f326702d` |
+| Model identity | `psm-model-sha256-v12-cd0383a9d946c586ccdfb7696000d9790da81bdc229eab3cf6e4a49138201d67` |
 | Rule set | `program-semantic-model.rules.v14` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
@@ -52,14 +52,14 @@ This section records bounded local reaching-store and image evidence used to eva
 |---|---|---|---:|---|---|
 | F0/O26 | virtual_base_shared_value | `ram:0xd31000` | 14 | yes | yes |
 
-| Read | CALLIND expression | Address | Width | Mapped | Permissions | Relocation | Resolution |
-|---|---|---|---:|---:|---|---|---|
-| F0/O4 | F0/O26 | `ram:0x820008` | 8 bytes | 8 / 8 bytes | read-only, non-executable | absolute | absolute relocation |
-| F0/O6 | F0/O26 | `ram:0x860004` | 4 bytes | 4 / 4 bytes | read-only, non-executable | none | read-only bytes |
-| F0/O14 | - | `ram:0x820058` | 8 bytes | 8 / 8 bytes | read-only, non-executable | absolute | absolute relocation |
-| F0/O16 | - | `ram:0x860104` | 4 bytes | 4 / 4 bytes | read-only, non-executable | none | read-only bytes |
-| F0/O22 | F0/O26 | `ram:0x820040` | 8 bytes | 8 / 8 bytes | read-only, non-executable | absolute | absolute relocation |
-| F0/O24 | F0/O26 | `ram:0x860200` | 8 bytes | 8 / 8 bytes | read-only, non-executable | absolute | absolute relocation |
+| Read | CALLIND expression | Address | Width | Mapped | Permissions | Relocation | Content digest | Resolution |
+|---|---|---|---:|---:|---|---|---|---|
+| F0/O4 | F0/O26 | `ram:0x820008` | 8 bytes | 8 / 8 bytes | read-only, non-executable | absolute | `sha256:4a3355ad5c97...` | absolute relocation |
+| F0/O6 | F0/O26 | `ram:0x860004` | 4 bytes | 4 / 4 bytes | read-only, non-executable | none | `sha256:667e01df6a32...` | read-only bytes |
+| F0/O14 | - | `ram:0x820058` | 8 bytes | 8 / 8 bytes | read-only, non-executable | absolute | `sha256:1a8a34213676...` | absolute relocation |
+| F0/O16 | - | `ram:0x860104` | 4 bytes | 4 / 4 bytes | read-only, non-executable | none | `sha256:669afaa39952...` | read-only bytes |
+| F0/O22 | F0/O26 | `ram:0x820040` | 8 bytes | 8 / 8 bytes | read-only, non-executable | absolute | `sha256:a51d94f1b9cd...` | absolute relocation |
+| F0/O24 | F0/O26 | `ram:0x860200` | 8 bytes | 8 / 8 bytes | read-only, non-executable | absolute | `sha256:78bab297a1c4...` | absolute relocation |
 
 ```mermaid
 flowchart LR
