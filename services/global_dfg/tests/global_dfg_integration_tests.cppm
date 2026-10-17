@@ -2401,6 +2401,7 @@ TEST(GlobalDfgLowPcodeReports, ImplicitRecursionAcrossThreeFunctionsWithParamete
     }
 
     // A's recursive RAX query must retain the exact zero-case result while widening only the re-entered cycle.
+    telemetry::SpanCaptureScope return_summary_spans;
     const auto recursive_return = service.resolve_call_output(call_a_b->id, GlobalDfgLocation{rax, false, {}});
     ASSERT_TRUE(recursive_return);
     EXPECT_TRUE(recursive_return->has_unresolved_remainder)
@@ -2427,6 +2428,83 @@ TEST(GlobalDfgLowPcodeReports, ImplicitRecursionAcrossThreeFunctionsWithParamete
     EXPECT_TRUE(std::ranges::any_of(recursive_return->alternatives, [](const auto& alternative) {
         return alternative.value.kind == GlobalDfgValueKind::unknown;
     })) << "The recursive arm must not be mistaken for the terminating base case.";
+
+    // Compare the summarized transit prefix with the raw recursive resolver for semantic alternatives; the summary's
+    // complete ordered call route is checked separately because recursive-reference cycle unwinding omits that route.
+    GlobalDfgQueryPolicy recursive_reference_policy;
+    recursive_reference_policy.return_resolution_mode = GlobalDfgReturnResolutionMode::recursive_reference;
+    const auto recursive_reference_return = service.resolve_call_output(
+        call_a_b->id, GlobalDfgLocation{rax, false, {}}, recursive_reference_policy);
+    ASSERT_TRUE(recursive_reference_return);
+    EXPECT_EQ(recursive_return->has_unresolved_remainder,
+              recursive_reference_return->has_unresolved_remainder);
+    EXPECT_EQ(recursive_return->alternatives.size(), recursive_reference_return->alternatives.size());
+    // The two paths parenthesize conjunctions differently; this fixture has only target predicates and one equality,
+    // so removing grouping punctuation and the identity term compares their actual ordered predicate sequence.
+    const auto flatten_recursive_guard = [](std::string_view guard) {
+        std::string flattened;
+        for (const auto character : guard)
+            if (character != '(' && character != ')' && character != ' ')
+                flattened.push_back(character);
+        std::size_t identity_term = flattened.find("true&&");
+        while (identity_term != std::string::npos) {
+            flattened.erase(identity_term, 6U);
+            identity_term = flattened.find("true&&");
+        }
+        return flattened;
+    };
+    for (const auto& actual : recursive_return->alternatives) {
+        const auto expected = std::ranges::find_if(
+            recursive_reference_return->alternatives, [&](const auto& candidate) {
+                if (actual.value.kind == GlobalDfgValueKind::unknown)
+                    return candidate.value.kind == GlobalDfgValueKind::unknown &&
+                           candidate.value.storage == actual.value.storage &&
+                           flatten_recursive_guard(candidate.guard) == flatten_recursive_guard(actual.guard);
+                return candidate.value.kind == actual.value.kind &&
+                       candidate.value.function == actual.value.function &&
+                       candidate.value.graph_version == actual.value.graph_version &&
+                       candidate.value.value_id == actual.value.value_id &&
+                       candidate.value.storage == actual.value.storage &&
+                       candidate.value.constant_value == actual.value.constant_value;
+            });
+        ASSERT_NE(expected, recursive_reference_return->alternatives.end())
+            << "Every base or Unknown alternative must match a raw recursive result by value identity.";
+        EXPECT_EQ(flatten_recursive_guard(actual.guard), flatten_recursive_guard(expected->guard))
+            << "Differential return paths must retain the same guard for the matched value.";
+        EXPECT_EQ(actual.certainty, expected->certainty)
+            << "Differential return paths must retain the same certainty for the matched value.";
+    }
+    for (const auto& expected : recursive_reference_return->alternatives) {
+        EXPECT_TRUE(std::ranges::any_of(recursive_return->alternatives, [&](const auto& actual) {
+            const bool same_value = expected.value.kind == GlobalDfgValueKind::unknown
+                ? actual.value.kind == GlobalDfgValueKind::unknown &&
+                      actual.value.storage == expected.value.storage
+                : actual.value.kind == expected.value.kind && actual.value.function == expected.value.function &&
+                      actual.value.graph_version == expected.value.graph_version &&
+                      actual.value.value_id == expected.value.value_id &&
+                      actual.value.storage == expected.value.storage &&
+                      actual.value.constant_value == expected.value.constant_value;
+            return same_value && flatten_recursive_guard(actual.guard) == flatten_recursive_guard(expected.guard) &&
+                   actual.certainty == expected.certainty;
+        })) << "Every raw recursive alternative must have a semantic match in the iterative result.";
+    }
+    ASSERT_TRUE(a_base_return->defining_operation);
+    const std::vector<GlobalDfgNodeRef> expected_base_return_route{
+        GlobalDfgNodeRef{function_a.function.key, (*graph_a)->graph_version, *a_base_return->defining_operation,
+                         true},
+        GlobalDfgNodeRef{function_c.function.key, (*graph_c)->graph_version, call_c_a->operation, true},
+        GlobalDfgNodeRef{function_b.function.key, (*graph_b)->graph_version, call_b_c->operation, true},
+        GlobalDfgNodeRef{function_a.function.key, (*graph_a)->graph_version, call_a_b->operation, true}};
+    EXPECT_EQ(base_return_alternative->provenance, expected_base_return_route)
+        << "The exact base return must retain the C -> A leaf edge followed by both summarized relay calls.";
+    EXPECT_TRUE(std::ranges::any_of(return_summary_spans.spans(), [](const auto& captured) {
+        return captured.name == "global_dfg.solve_return_relay_chain" &&
+               std::ranges::any_of(captured.attributes, [](const auto& attribute) {
+                   return attribute.key == "recode.global_dfg.return_relay.frame_count" &&
+                          std::holds_alternative<std::int64_t>(attribute.value) &&
+                          std::get<std::int64_t>(attribute.value) == 2;
+               });
+    })) << "The linear B/C prefix should be summarized before the recursive A body uses the reference resolver.";
 
     const auto b_call_operation = std::ranges::find((*graph_b)->operations, call_b_c->operation,
                                                     &GlobalDfgOperation::id);

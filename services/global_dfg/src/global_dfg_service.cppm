@@ -8302,6 +8302,15 @@ private:
                 leaf_active_calls.insert(frame.continuation.boundary->id);
             leaf_active_calls.insert(current.boundary->id);
             auto leaf = resolve_call_output_locked(current, location, leaf_policy, leaf_active_calls, 0U);
+            const GlobalDfgNodeRef leaf_boundary{current.graph->function, current.graph->graph_version,
+                                                 current.boundary->operation, true};
+            for (auto& alternative : leaf.alternatives) {
+                // The bounded recursive reference resolver can reach a concrete exit through a cycle without
+                // retaining the leaf call as provenance; the iterative summary owns this exact boundary and adds
+                // it before the already matched outer relay frames are unwound.
+                if (std::ranges::find(alternative.provenance, leaf_boundary) == alternative.provenance.end())
+                    alternative.provenance.push_back(leaf_boundary);
+            }
             return finish(unwind_frames(std::move(leaf)), "resolved_leaf");
         }
     }
