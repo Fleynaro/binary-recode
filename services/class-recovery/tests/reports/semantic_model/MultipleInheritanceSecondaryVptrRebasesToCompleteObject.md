@@ -7,7 +7,7 @@ A fixed machine-image object has a primary vptr at +0x00 and a secondary vptr at
 | Item | Value |
 |---|---|
 | Program identity | `multiple-inheritance-secondary-vptr-v1` |
-| Model identity | `psm-model-sha256-v12-370c3872d2e543784bf647d7c3edfba0863b287de09f8eef0cf0571f47ced0d0` |
+| Model identity | `psm-model-sha256-v13-b01fe258962b9a530b2a4e6bacea2eb2aec8fa79f48c2256057fe8a645c20792` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 6 |
 | Global DFG machine-data epoch | 1 |
@@ -17,6 +17,20 @@ A fixed machine-image object has a primary vptr at +0x00 and a secondary vptr at
 | Current memory-state facts | 0 |
 | Call input / return queries | 3 / 0 |
 | Relations / fields / type uses / frontiers | 61 / 7 / 31 / 2 |
+| Source instructions / exact encodings / observed bytes | 20 / 0 / 0 B |
+| Source-body ranges / complete function encodings | 0 / 0 |
+
+## Source-body provenance
+
+Global DFG captures decoded instruction-byte coverage before releasing input bodies. Reports and snapshots retain only digests and address ranges, never raw encodings. A complete-body digest exists only when every in-scope instruction has exactly its declared number of bytes. Mapped ranges use module RVAs; unmapped ranges retain explicit absolute coordinates.
+
+| Function | Exact instructions / total | Observed bytes | Coverage | Complete body digest | Ranges |
+|---|---:|---:|---|---|---:|
+| `mi_secondary_get_health_thunk` | 0 / 4 | 0 B | partial | `unavailable` | 0 |
+| `mi_get_id` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `mi_primary_virtual_call` | 0 / 5 | 0 B | partial | `unavailable` | 0 |
+| `mi_secondary_virtual_call` | 0 / 5 | 0 B | partial | `unavailable` | 0 |
+| `mi_get_health` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
 
 ## Captured per-function machine profiles
 

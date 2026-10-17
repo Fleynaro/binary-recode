@@ -7,7 +7,7 @@ A covariant-return thunk converts a derived pointer to a secondary-base view. Th
 | Item | Value |
 |---|---|
 | Program identity | `covariant-null-preserving-return-v1` |
-| Model identity | `psm-model-sha256-v12-7e1b28a324689b1cee5b31c66effb857b52179960db0b6dcf8b72eb125a5f2d2` |
+| Model identity | `psm-model-sha256-v13-8d5fc49875af5f62fdd86b91675c0a5159ebb04bd49365255210c69fb31ac8c3` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
@@ -17,6 +17,18 @@ A covariant-return thunk converts a derived pointer to a secondary-base view. Th
 | Current memory-state facts | 0 |
 | Call input / return queries | 1 / 2 |
 | Relations / fields / type uses / frontiers | 33 / 1 / 25 / 0 |
+| Source instructions / exact encodings / observed bytes | 7 / 0 / 0 B |
+| Source-body ranges / complete function encodings | 0 / 0 |
+
+## Source-body provenance
+
+Global DFG captures decoded instruction-byte coverage before releasing input bodies. Reports and snapshots retain only digests and address ranges, never raw encodings. A complete-body digest exists only when every in-scope instruction has exactly its declared number of bytes. Mapped ranges use module RVAs; unmapped ranges retain explicit absolute coordinates.
+
+| Function | Exact instructions / total | Observed bytes | Coverage | Complete body digest | Ranges |
+|---|---:|---:|---|---|---:|
+| `covariant_secondary_base_return_thunk` | 0 / 4 | 0 B | partial | `unavailable` | 0 |
+| `covariant_secondary_base_return_caller` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
+| `covariant_derived_implementation` | 0 / 2 | 0 B | partial | `unavailable` | 0 |
 
 ## Captured per-function machine profiles
 

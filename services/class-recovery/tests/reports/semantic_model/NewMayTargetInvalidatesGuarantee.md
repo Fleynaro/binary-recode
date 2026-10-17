@@ -7,7 +7,7 @@ One CALLIND executes in a loop. Its writable target slot is initialized from an 
 | Item | Value |
 |---|---|
 | Program identity | `late-may-target-invalidates-guarantee-v1` |
-| Model identity | `psm-model-sha256-v12-bc1699b3aa2bdff04458f3762dfcb578ce9e6c1875d32cccf2af8ffb3f493f65` |
+| Model identity | `psm-model-sha256-v13-e343ee0fbeaedaafc2e5a90c8226019590c224180a29873aaafde8d6058ec4bd` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 1 |
@@ -17,6 +17,18 @@ One CALLIND executes in a loop. Its writable target slot is initialized from an 
 | Current memory-state facts | 0 |
 | Call input / return queries | 1 / 1 |
 | Relations / fields / type uses / frontiers | 49 / 8 / 18 / 11 |
+| Source instructions / exact encodings / observed bytes | 12 / 0 / 0 B |
+| Source-body ranges / complete function encodings | 0 / 0 |
+
+## Source-body provenance
+
+Global DFG captures decoded instruction-byte coverage before releasing input bodies. Reports and snapshots retain only digests and address ranges, never raw encodings. A complete-body digest exists only when every in-scope instruction has exactly its declared number of bytes. Mapped ranges use module RVAs; unmapped ranges retain explicit absolute coordinates.
+
+| Function | Exact instructions / total | Observed bytes | Coverage | Complete body digest | Ranges |
+|---|---:|---:|---|---|---:|
+| `late_may_target_mutator_B` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `late_may_target_preserving_A` | 0 / 2 | 0 B | partial | `unavailable` | 0 |
+| `late_may_target_driver` | 0 / 7 | 0 B | partial | `unavailable` | 0 |
 
 ## Captured per-function machine profiles
 

@@ -7,7 +7,7 @@ Floating and integer comparisons constrain their inputs independently from their
 | Item | Value |
 |---|---|
 | Program identity | `scalar-type-evidence-v1` |
-| Model identity | `psm-model-sha256-v12-6efca4ce8676f4f843a6db8616e3fd337ad52fb629921adfe71cf95148b75104` |
+| Model identity | `psm-model-sha256-v13-cb4a10e9caef179bdea2ca44cf25695fd8d8b05d3154c2a8e41ec342f9783a0c` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
@@ -17,6 +17,16 @@ Floating and integer comparisons constrain their inputs independently from their
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
 | Relations / fields / type uses / frontiers | 12 / 0 / 16 / 0 |
+| Source instructions / exact encodings / observed bytes | 3 / 0 / 0 B |
+| Source-body ranges / complete function encodings | 0 / 0 |
+
+## Source-body provenance
+
+Global DFG captures decoded instruction-byte coverage before releasing input bodies. Reports and snapshots retain only digests and address ranges, never raw encodings. A complete-body digest exists only when every in-scope instruction has exactly its declared number of bytes. Mapped ranges use module RVAs; unmapped ranges retain explicit absolute coordinates.
+
+| Function | Exact instructions / total | Observed bytes | Coverage | Complete body digest | Ranges |
+|---|---:|---:|---|---|---:|
+| `scalar_type_evidence` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
 
 ## Captured per-function machine profiles
 

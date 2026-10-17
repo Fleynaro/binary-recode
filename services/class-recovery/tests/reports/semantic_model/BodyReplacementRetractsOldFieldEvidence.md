@@ -7,7 +7,7 @@ The same function identity first read offset +0x08, then its Low P-code body was
 | Item | Value |
 |---|---|
 | Program identity | `body-replacement-v1` |
-| Model identity | `psm-model-sha256-v12-c86e79a8c60558bd393c660db16ff742f7d3dc11308a702af8e7ea399f4284b1` |
+| Model identity | `psm-model-sha256-v13-c59b7ffd985654dc90e063606540f2465b07ecdde4902c915e511ccef2f2b08a` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
@@ -17,6 +17,16 @@ The same function identity first read offset +0x08, then its Low P-code body was
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
 | Relations / fields / type uses / frontiers | 9 / 1 / 2 / 0 |
+| Source instructions / exact encodings / observed bytes | 1 / 0 / 0 B |
+| Source-body ranges / complete function encodings | 0 / 0 |
+
+## Source-body provenance
+
+Global DFG captures decoded instruction-byte coverage before releasing input bodies. Reports and snapshots retain only digests and address ranges, never raw encodings. A complete-body digest exists only when every in-scope instruction has exactly its declared number of bytes. Mapped ranges use module RVAs; unmapped ranges retain explicit absolute coordinates.
+
+| Function | Exact instructions / total | Observed bytes | Coverage | Complete body digest | Ranges |
+|---|---:|---:|---|---|---:|
+| `replaceable_field_reader` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
 
 ## Captured per-function machine profiles
 

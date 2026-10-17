@@ -7,7 +7,7 @@ Automatic discovery indexes an exact copied input and its computed increment as 
 | Item | Value |
 |---|---|
 | Program identity | `automatic-value-fixture-v1` |
-| Model identity | `psm-model-sha256-v12-eaa00816cd41c1eb14971241a231b8eea541a3eb5f0c0e6f3b9bc00b359ad85f` |
+| Model identity | `psm-model-sha256-v13-b4fcab841357463d520a8c3bc5d0d152b6c72b5dc0b1e70244cb55b9bd5e2759` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
@@ -17,6 +17,16 @@ Automatic discovery indexes an exact copied input and its computed increment as 
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
 | Relations / fields / type uses / frontiers | 5 / 0 / 2 / 0 |
+| Source instructions / exact encodings / observed bytes | 1 / 0 / 0 B |
+| Source-body ranges / complete function encodings | 0 / 0 |
+
+## Source-body provenance
+
+Global DFG captures decoded instruction-byte coverage before releasing input bodies. Reports and snapshots retain only digests and address ranges, never raw encodings. A complete-body digest exists only when every in-scope instruction has exactly its declared number of bytes. Mapped ranges use module RVAs; unmapped ranges retain explicit absolute coordinates.
+
+| Function | Exact instructions / total | Observed bytes | Coverage | Complete body digest | Ranges |
+|---|---:|---:|---|---|---:|
+| `counter_update` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
 
 The source sketches below are independent fixture explanations. Only the raw Low P-code and graph records supply machine evidence. Stable node IDs are function-content-qualified in the model even though the report shortens them for readability.
 

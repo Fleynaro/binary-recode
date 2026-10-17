@@ -7,7 +7,7 @@ The Win64 hidden structure-result pointer travels through RCX while the explicit
 | Item | Value |
 |---|---|
 | Program identity | `S3.10_hidden_sret_and_explicit_receiver` |
-| Model identity | `psm-model-sha256-v12-4892aed87147cd39fb3b7ef8272dc32a37d46963438e2edeb02c2da2e0764db6` |
+| Model identity | `psm-model-sha256-v13-46473de289ebc0253d2b732e80df6909f078108c0c9b70ee5474475bc698e322` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
@@ -17,6 +17,17 @@ The Win64 hidden structure-result pointer travels through RCX while the explicit
 | Current memory-state facts | 0 |
 | Call input / return queries | 2 / 1 |
 | Relations / fields / type uses / frontiers | 76 / 4 / 41 / 0 |
+| Source instructions / exact encodings / observed bytes | 16 / 0 / 0 B |
+| Source-body ranges / complete function encodings | 0 / 0 |
+
+## Source-body provenance
+
+Global DFG captures decoded instruction-byte coverage before releasing input bodies. Reports and snapshots retain only digests and address ranges, never raw encodings. A complete-body digest exists only when every in-scope instruction has exactly its declared number of bytes. Mapped ranges use module RVAs; unmapped ranges retain explicit absolute coordinates.
+
+| Function | Exact instructions / total | Observed bytes | Coverage | Complete body digest | Ranges |
+|---|---:|---:|---|---|---:|
+| `hidden_sret_receiver_callee` | 0 / 6 | 0 B | partial | `unavailable` | 0 |
+| `hidden_sret_receiver_caller` | 0 / 10 | 0 B | partial | `unavailable` | 0 |
 
 ## Captured per-function machine profiles
 

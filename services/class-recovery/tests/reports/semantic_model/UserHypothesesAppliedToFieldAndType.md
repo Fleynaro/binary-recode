@@ -7,7 +7,7 @@ A client supplies one tentative SameType relation and one alternate offset for a
 | Item | Value |
 |---|---|
 | Program identity | `client-hypothesis-replacement-v1` |
-| Model identity | `psm-model-sha256-v12-bb392beeb40dc30f6cb435ccbe8b1c94b27d3e3a3bdd822b9516e8125bab9f20` |
+| Model identity | `psm-model-sha256-v13-5d4fb94a0937df13ab63e7753df77daffaba913ffeb2579e1bd90f8f17cce80b` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
@@ -17,6 +17,17 @@ A client supplies one tentative SameType relation and one alternate offset for a
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
 | Relations / fields / type uses / frontiers | 19 / 3 / 4 / 0 |
+| Source instructions / exact encodings / observed bytes | 2 / 0 / 0 B |
+| Source-body ranges / complete function encodings | 0 / 0 |
+
+## Source-body provenance
+
+Global DFG captures decoded instruction-byte coverage before releasing input bodies. Reports and snapshots retain only digests and address ranges, never raw encodings. A complete-body digest exists only when every in-scope instruction has exactly its declared number of bytes. Mapped ranges use module RVAs; unmapped ranges retain explicit absolute coordinates.
+
+| Function | Exact instructions / total | Observed bytes | Coverage | Complete body digest | Ranges |
+|---|---:|---:|---|---|---:|
+| `hypothesis_left_reader` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
+| `hypothesis_right_reader` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
 
 The source sketches below are independent fixture explanations. Only the raw Low P-code and graph records supply machine evidence. Stable node IDs are function-content-qualified in the model even though the report shortens them for readability.
 

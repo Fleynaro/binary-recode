@@ -57,6 +57,18 @@ using Json = nlohmann::json;
            }) && recode::core::hypothesis_digest_hex(canonical_material) == digest;
 }
 
+/// Checks a versioned digest label whose raw source bytes are intentionally not retained in the semantic snapshot.
+/// @param value Persisted digest string including its source-body version prefix.
+/// @param prefix Identity category and version expected for this source-body record.
+/// @return True only for a full lowercase SHA-256 suffix; byte-level provenance is verified at graph ingestion.
+[[nodiscard]] bool valid_digest_label(std::string_view value, std::string_view prefix) {
+    if (!value.starts_with(prefix) || value.size() != prefix.size() + 64U)
+        return false;
+    return std::ranges::all_of(value.substr(prefix.size()), [](char character) {
+        return (character >= '0' && character <= '9') || (character >= 'a' && character <= 'f');
+    });
+}
+
 /// Appends one byte-length-framed identity component using the service's canonical encoding.
 /// @param destination Canonical identity material under construction.
 /// @param value Exact UTF-8 component bytes.
@@ -360,7 +372,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
 /// @param model Immutable semantic relations and their dense source references.
 /// @return Complete JSON value without graph bodies, pointers, or process-local graph versions.
 [[nodiscard]] Json encode_model_value(const ProgramSemanticModel& model) {
-    Json root{{"schema", 20U},
+    Json root{{"schema", 21U},
               {"model_id", model.model_id},
               {"program_identity", model.program_identity},
               {"source_manifest",
@@ -393,11 +405,31 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                           {"may_end_any_object_lifetime",
                                            contract.may_end_any_object_lifetime}});
     auto& functions = root["functions"] = Json::array();
-    for (const auto& function : model.functions)
+    for (const auto& function : model.functions) {
+        Json source_body_ranges = Json::array();
+        for (const auto& range : function.source_body_ranges)
+            source_body_ranges.push_back(Json{{"space", range.absolute_start.space.name()},
+                                              {"absolute_start", range.absolute_start.offset},
+                                              {"module_identity", range.module_identity
+                                                   ? Json(*range.module_identity) : Json(nullptr)},
+                                              {"module_relative_start", range.module_relative_start
+                                                   ? Json(*range.module_relative_start) : Json(nullptr)},
+                                              {"size_bytes", range.size_bytes},
+                                              {"instruction_count", range.instruction_count},
+                                              {"content_id", range.content_id},
+                                              {"stability", std::to_underlying(range.stability)}});
         functions.push_back(Json{{"key", encode_function_key(function.function)},
                                  {"anchor", function.function_anchor},
                                  {"anchor_material", function.function_anchor_material},
                                  {"content", function.function_content_id},
+                                 {"source_body_manifest_id", function.source_body_manifest_id},
+                                 {"source_body_content_id", function.source_body_content_id
+                                      ? Json(*function.source_body_content_id) : Json(nullptr)},
+                                 {"source_instruction_count", function.source_instruction_count},
+                                 {"source_exact_instruction_count", function.source_exact_instruction_count},
+                                 {"source_observed_byte_count", function.source_observed_byte_count},
+                                 {"source_body_bytes_complete", function.source_body_bytes_complete},
+                                 {"source_body_ranges", std::move(source_body_ranges)},
                                  {"module_identity", function.module_identity
                                                           ? Json(*function.module_identity) : Json(nullptr)},
                                  {"module_relative_entry", function.module_relative_entry
@@ -411,6 +443,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                       ? encode_effect_profile(*function.machine_effect_profile) : Json(nullptr)},
                                  {"memory_big_endian", function.memory_big_endian
                                       ? Json(*function.memory_big_endian) : Json(nullptr)}});
+    }
 
     auto& occurrences = root["occurrences"] = Json::array();
     for (const auto& occurrence : model.occurrences)
@@ -782,6 +815,74 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
             return std::unexpected(Error::make(
                 DiagnosticCode::invalid_argument,
                 "Semantic function module identity does not match its source manifest mapping"));
+        if (function.source_body_manifest_id.empty()) {
+            if (function.source_body_content_id || function.source_instruction_count != 0U ||
+                function.source_exact_instruction_count != 0U || function.source_observed_byte_count != 0U ||
+                function.source_body_bytes_complete || !function.source_body_ranges.empty())
+                return std::unexpected(Error::make(
+                    DiagnosticCode::invalid_argument,
+                    "A legacy function manifest contains partial schema-v21 source-body fields"));
+        } else {
+            if (!valid_digest_label(function.source_body_manifest_id,
+                                    "gdf-source-body-manifest-sha256-v1-") ||
+                function.source_instruction_count == 0U ||
+                function.source_exact_instruction_count > function.source_instruction_count ||
+                function.source_observed_byte_count < function.source_exact_instruction_count ||
+                function.source_body_bytes_complete !=
+                    (function.source_exact_instruction_count == function.source_instruction_count) ||
+                function.source_body_content_id.has_value() != function.source_body_bytes_complete ||
+                (function.source_body_content_id &&
+                 !valid_digest_label(*function.source_body_content_id, "gdf-source-body-sha256-v1-")))
+                return std::unexpected(Error::make(
+                    DiagnosticCode::invalid_argument,
+                    "Semantic function source-body digest or byte-coverage counts are inconsistent"));
+
+            std::uint64_t covered_instruction_count{};
+            std::uint64_t covered_byte_count{};
+            std::optional<std::tuple<std::string, std::uint64_t>> previous_range_key;
+            for (const auto& range : function.source_body_ranges) {
+                const auto range_space = range.absolute_start.space.name();
+                const auto range_key = std::tuple{range_space, range.absolute_start.offset};
+                if (range_space.empty() || range.size_bytes == 0U || range.instruction_count == 0U ||
+                    range.size_bytes < range.instruction_count ||
+                    range.absolute_start.offset > std::numeric_limits<std::uint64_t>::max() - range.size_bytes ||
+                    !valid_digest_label(range.content_id, "gdf-source-body-range-sha256-v1-") ||
+                    (previous_range_key && *previous_range_key >= range_key) ||
+                    range.instruction_count > std::numeric_limits<std::uint64_t>::max() - covered_instruction_count ||
+                    range.size_bytes > std::numeric_limits<std::uint64_t>::max() - covered_byte_count)
+                    return std::unexpected(Error::make(
+                        DiagnosticCode::invalid_argument,
+                        "Semantic source-body range is invalid, duplicated, or non-canonical"));
+
+                const auto* range_module = semantic_module_for_address(model.source_manifest, range.absolute_start);
+                const bool fully_mapped = range_module &&
+                    range.absolute_start.offset - range_module->load_base.offset <= range_module->image_size &&
+                    range.size_bytes <= range_module->image_size -
+                        (range.absolute_start.offset - range_module->load_base.offset);
+                if (fully_mapped) {
+                    const auto rva = range.absolute_start.offset - range_module->load_base.offset;
+                    if (range.module_identity != range_module->module_identity ||
+                        range.module_relative_start != rva ||
+                        range.stability != SemanticIdentityStability::canonical)
+                        return std::unexpected(Error::make(
+                            DiagnosticCode::invalid_argument,
+                            "Mapped source-body range disagrees with its module-relative coordinates"));
+                } else if (range.module_identity || range.module_relative_start ||
+                           range.stability != SemanticIdentityStability::absolute_fallback) {
+                    return std::unexpected(Error::make(
+                        DiagnosticCode::invalid_argument,
+                        "Unmapped source-body range must retain only its explicit absolute fallback"));
+                }
+                covered_instruction_count += range.instruction_count;
+                covered_byte_count += range.size_bytes;
+                previous_range_key = range_key;
+            }
+            if (covered_instruction_count != function.source_exact_instruction_count ||
+                covered_byte_count > function.source_observed_byte_count)
+                return std::unexpected(Error::make(
+                    DiagnosticCode::invalid_argument,
+                    "Semantic source-body ranges do not match exact decoded-byte coverage"));
+        }
         if (function.calling_convention_profile &&
             !decode_abi_profile(encode_abi_profile(*function.calling_convention_profile)))
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
@@ -1445,7 +1546,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                   root.value("schema", 0U) != 14U && root.value("schema", 0U) != 15U &&
                                   root.value("schema", 0U) != 16U && root.value("schema", 0U) != 17U &&
                                   root.value("schema", 0U) != 18U && root.value("schema", 0U) != 19U &&
-                                  root.value("schema", 0U) != 20U))
+                                  root.value("schema", 0U) != 20U && root.value("schema", 0U) != 21U))
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Semantic snapshot schema is missing or unsupported"));
     try {
@@ -1530,6 +1631,46 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                     function_manifest.module_identity = row.at("module_identity").get<std::string>();
                 if (!row.at("module_relative_entry").is_null())
                     function_manifest.module_relative_entry = row.at("module_relative_entry").get<std::uint64_t>();
+            }
+            if (schema >= 21U) {
+                if (!row.contains("source_body_manifest_id") || !row.contains("source_body_content_id") ||
+                    !row.contains("source_instruction_count") ||
+                    !row.contains("source_exact_instruction_count") ||
+                    !row.contains("source_observed_byte_count") || !row.contains("source_body_bytes_complete") ||
+                    !row.contains("source_body_ranges") || !row.at("source_body_ranges").is_array())
+                    return std::unexpected(Error::make(
+                        DiagnosticCode::invalid_argument,
+                        "Schema-v21 function manifests require explicit source-body coverage fields"));
+                function_manifest.source_body_manifest_id = row.at("source_body_manifest_id").get<std::string>();
+                if (!row.at("source_body_content_id").is_null())
+                    function_manifest.source_body_content_id =
+                        row.at("source_body_content_id").get<std::string>();
+                function_manifest.source_instruction_count = row.at("source_instruction_count").get<std::uint64_t>();
+                function_manifest.source_exact_instruction_count =
+                    row.at("source_exact_instruction_count").get<std::uint64_t>();
+                function_manifest.source_observed_byte_count =
+                    row.at("source_observed_byte_count").get<std::uint64_t>();
+                function_manifest.source_body_bytes_complete = row.at("source_body_bytes_complete").get<bool>();
+                for (const auto& range_row : row.at("source_body_ranges")) {
+                    const auto stability = range_row.at("stability").get<std::uint8_t>();
+                    if (stability > std::to_underlying(SemanticIdentityStability::absolute_fallback))
+                        return std::unexpected(Error::make(
+                            DiagnosticCode::invalid_argument,
+                            "Semantic source-body range has an unknown stability value"));
+                    SemanticSourceBodyRange range;
+                    range.absolute_start = recode::core::Address{
+                        recode::core::AddressSpaceId{range_row.at("space").get<std::string>()},
+                        range_row.at("absolute_start").get<std::uint64_t>()};
+                    if (!range_row.at("module_identity").is_null())
+                        range.module_identity = range_row.at("module_identity").get<std::string>();
+                    if (!range_row.at("module_relative_start").is_null())
+                        range.module_relative_start = range_row.at("module_relative_start").get<std::uint64_t>();
+                    range.size_bytes = range_row.at("size_bytes").get<std::uint64_t>();
+                    range.instruction_count = range_row.at("instruction_count").get<std::uint64_t>();
+                    range.content_id = range_row.at("content_id").get<std::string>();
+                    range.stability = static_cast<SemanticIdentityStability>(stability);
+                    function_manifest.source_body_ranges.push_back(std::move(range));
+                }
             }
             function_manifest.operation_count = row.at("operations").get<std::uint64_t>();
             function_manifest.value_count = row.at("values").get<std::uint64_t>();

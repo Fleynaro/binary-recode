@@ -7,7 +7,7 @@ The guards compare object fields with signed and unsigned ordering. One payload 
 | Item | Value |
 |---|---|
 | Program identity | `signed-unsigned-ordering-guards-v1` |
-| Model identity | `psm-model-sha256-v12-c53cbec0675cc5177caa3e4b208b21aed6b26ad37b5f246faad99c453694b6d3` |
+| Model identity | `psm-model-sha256-v13-2ce04ddfe79446e8754b053bb9a544ee501a51dba58a00a6e34993910889e379` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
@@ -17,6 +17,17 @@ The guards compare object fields with signed and unsigned ordering. One payload 
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
 | Relations / fields / type uses / frontiers | 46 / 4 / 24 / 2 |
+| Source instructions / exact encodings / observed bytes | 6 / 0 / 0 B |
+| Source-body ranges / complete function encodings | 0 / 0 |
+
+## Source-body provenance
+
+Global DFG captures decoded instruction-byte coverage before releasing input bodies. Reports and snapshots retain only digests and address ranges, never raw encodings. A complete-body digest exists only when every in-scope instruction has exactly its declared number of bytes. Mapped ranges use module RVAs; unmapped ranges retain explicit absolute coordinates.
+
+| Function | Exact instructions / total | Observed bytes | Coverage | Complete body digest | Ranges |
+|---|---:|---:|---|---|---:|
+| `unsigned_fallthrough_guard` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `signed_ordering_guard` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
 
 The source sketches below are independent fixture explanations. Only the raw Low P-code and graph records supply machine evidence. Stable node IDs are function-content-qualified in the model even though the report shortens them for readability.
 

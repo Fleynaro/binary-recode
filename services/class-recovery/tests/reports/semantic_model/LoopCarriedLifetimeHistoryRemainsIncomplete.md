@@ -7,7 +7,7 @@ The function entry contains a loop back edge and an unresolved deallocation call
 | Item | Value |
 |---|---|
 | Program identity | `loop-lifetime-history-v1` |
-| Model identity | `psm-model-sha256-v12-70020e624ac7eaa39cd6b534c38cdf98922815c97ab67ee846999d91b08dde7f` |
+| Model identity | `psm-model-sha256-v13-31003ec8d19781e610f88ec8fc326fca8aaa6d3d704c64e1b0805c941288616d` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
@@ -17,6 +17,16 @@ The function entry contains a loop back edge and an unresolved deallocation call
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 1 |
 | Relations / fields / type uses / frontiers | 24 / 2 / 8 / 3 |
+| Source instructions / exact encodings / observed bytes | 2 / 0 / 0 B |
+| Source-body ranges / complete function encodings | 0 / 0 |
+
+## Source-body provenance
+
+Global DFG captures decoded instruction-byte coverage before releasing input bodies. Reports and snapshots retain only digests and address ranges, never raw encodings. A complete-body digest exists only when every in-scope instruction has exactly its declared number of bytes. Mapped ranges use module RVAs; unmapped ranges retain explicit absolute coordinates.
+
+| Function | Exact instructions / total | Observed bytes | Coverage | Complete body digest | Ranges |
+|---|---:|---:|---|---|---:|
+| `loop_carried_lifetime_history` | 0 / 2 | 0 B | partial | `unavailable` | 0 |
 
 ## Captured per-function machine profiles
 

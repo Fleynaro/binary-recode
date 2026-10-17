@@ -7,7 +7,7 @@ The target body was removed while the caller still names its entry. That address
 | Item | Value |
 |---|---|
 | Program identity | `late-indirect-body-v1` |
-| Model identity | `psm-model-sha256-v12-255169475f5c461e895527a1add09209c76fed6d121894148ddf1b88e358bdf4` |
+| Model identity | `psm-model-sha256-v13-5f1ba2cebeab10fe599f26fc704a4f96ebfac2a94e4d4d025c4629fc2dd49349` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
@@ -17,6 +17,16 @@ The target body was removed while the caller still names its entry. That address
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
 | Relations / fields / type uses / frontiers | 1 / 0 / 1 / 1 |
+| Source instructions / exact encodings / observed bytes | 3 / 0 / 0 B |
+| Source-body ranges / complete function encodings | 0 / 0 |
+
+## Source-body provenance
+
+Global DFG captures decoded instruction-byte coverage before releasing input bodies. Reports and snapshots retain only digests and address ranges, never raw encodings. A complete-body digest exists only when every in-scope instruction has exactly its declared number of bytes. Mapped ranges use module RVAs; unmapped ranges retain explicit absolute coordinates.
+
+| Function | Exact instructions / total | Observed bytes | Coverage | Complete body digest | Ranges |
+|---|---:|---:|---|---|---:|
+| `late_body_dispatch_caller` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
 
 ## Captured per-function machine profiles
 

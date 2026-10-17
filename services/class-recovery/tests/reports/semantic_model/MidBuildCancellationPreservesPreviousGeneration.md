@@ -7,7 +7,7 @@ A second semantic build was cancelled while indexing the second of three functio
 | Item | Value |
 |---|---|
 | Program identity | `cancel-preserves-generation-v1` |
-| Model identity | `psm-model-sha256-v12-8e6af386fbd7b50f1a9466aa0011e3c6fe039a40a6fbe471f0eb7613cec7873c` |
+| Model identity | `psm-model-sha256-v13-9715a85ee0036199a5d95fe5e28013ba81498651e278d6c7367f4ebf479ac6cc` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
@@ -17,6 +17,18 @@ A second semantic build was cancelled while indexing the second of three functio
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
 | Relations / fields / type uses / frontiers | 27 / 3 / 6 / 0 |
+| Source instructions / exact encodings / observed bytes | 3 / 0 / 0 B |
+| Source-body ranges / complete function encodings | 0 / 0 |
+
+## Source-body provenance
+
+Global DFG captures decoded instruction-byte coverage before releasing input bodies. Reports and snapshots retain only digests and address ranges, never raw encodings. A complete-body digest exists only when every in-scope instruction has exactly its declared number of bytes. Mapped ranges use module RVAs; unmapped ranges retain explicit absolute coordinates.
+
+| Function | Exact instructions / total | Observed bytes | Coverage | Complete body digest | Ranges |
+|---|---:|---:|---|---|---:|
+| `cancel_reader_one` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
+| `cancel_reader_two` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
+| `cancel_reader_three` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
 
 The source sketches below are independent fixture explanations. Only the raw Low P-code and graph records supply machine evidence. Stable node IDs are function-content-qualified in the model even though the report shortens them for readability.
 

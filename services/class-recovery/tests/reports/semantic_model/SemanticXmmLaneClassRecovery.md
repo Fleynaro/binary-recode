@@ -7,7 +7,7 @@ A packed field read selects the second 32-bit lane from a full XMM load, compute
 | Item | Value |
 |---|---|
 | Program identity | `xmm-field-fixture-v1` |
-| Model identity | `psm-model-sha256-v12-cb9381da50e4707eddfab37ac858a269b13da8538b782e91eb065ddae53e3f96` |
+| Model identity | `psm-model-sha256-v13-717d92b268be68a2aca460ad7706c2021b8e25623dfd7efa5b46cefe3a7ff9ea` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
@@ -17,6 +17,16 @@ A packed field read selects the second 32-bit lane from a full XMM load, compute
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
 | Relations / fields / type uses / frontiers | 31 / 8 / 6 / 0 |
+| Source instructions / exact encodings / observed bytes | 1 / 0 / 0 B |
+| Source-body ranges / complete function encodings | 0 / 0 |
+
+## Source-body provenance
+
+Global DFG captures decoded instruction-byte coverage before releasing input bodies. Reports and snapshots retain only digests and address ranges, never raw encodings. A complete-body digest exists only when every in-scope instruction has exactly its declared number of bytes. Mapped ranges use module RVAs; unmapped ranges retain explicit absolute coordinates.
+
+| Function | Exact instructions / total | Observed bytes | Coverage | Complete body digest | Ranges |
+|---|---:|---:|---|---|---:|
+| `xmm_lane_round_trip` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
 
 ## Captured per-function machine profiles
 

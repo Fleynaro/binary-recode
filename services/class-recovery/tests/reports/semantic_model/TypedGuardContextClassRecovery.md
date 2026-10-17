@@ -7,7 +7,7 @@ Two functions use the same tag comparison text. The model must retain the actual
 | Item | Value |
 |---|---|
 | Program identity | `typed-guard-context-fixture-v1` |
-| Model identity | `psm-model-sha256-v12-1c6b2d23bb58aa97703a6d86857c6e470121d000a25d609aed1b6eb2596e27e6` |
+| Model identity | `psm-model-sha256-v13-d8cbf3cf9da475bc27e5a0ec708d78a1d3df7e583b387f0f2ec1218a3d6b448f` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
@@ -17,6 +17,17 @@ Two functions use the same tag comparison text. The model must retain the actual
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
 | Relations / fields / type uses / frontiers | 46 / 4 / 24 / 0 |
+| Source instructions / exact encodings / observed bytes | 6 / 0 / 0 B |
+| Source-body ranges / complete function encodings | 0 / 0 |
+
+## Source-body provenance
+
+Global DFG captures decoded instruction-byte coverage before releasing input bodies. Reports and snapshots retain only digests and address ranges, never raw encodings. A complete-body digest exists only when every in-scope instruction has exactly its declared number of bytes. Mapped ranges use module RVAs; unmapped ranges retain explicit absolute coordinates.
+
+| Function | Exact instructions / total | Observed bytes | Coverage | Complete body digest | Ranges |
+|---|---:|---:|---|---|---:|
+| `typed_guard_first` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `typed_guard_second` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
 
 The source sketches below are independent fixture explanations. Only the raw Low P-code and graph records supply machine evidence. Stable node IDs are function-content-qualified in the model even though the report shortens them for readability.
 

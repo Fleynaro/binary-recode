@@ -7,7 +7,7 @@ The same function body and vbptr relocations are analyzed after only the right s
 | Item | Value |
 |---|---|
 | Program identity | `vbtable-diamond-table-mutated-v1` |
-| Model identity | `psm-model-sha256-v12-a114b1ab54d97bff138475929282e6599073958e420c4e14f8baf004c72c9f0e` |
+| Model identity | `psm-model-sha256-v13-614f6d7b5709116193c1881f16ba15d3194cb662d295397f2ffe309796fd528c` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 2 |
@@ -17,6 +17,17 @@ The same function body and vbptr relocations are analyzed after only the right s
 | Current memory-state facts | 0 |
 | Call input / return queries | 1 / 0 |
 | Relations / fields / type uses / frontiers | 99 / 11 / 36 / 1 |
+| Source instructions / exact encodings / observed bytes | 2 / 0 / 0 B |
+| Source-body ranges / complete function encodings | 0 / 0 |
+
+## Source-body provenance
+
+Global DFG captures decoded instruction-byte coverage before releasing input bodies. Reports and snapshots retain only digests and address ranges, never raw encodings. A complete-body digest exists only when every in-scope instruction has exactly its declared number of bytes. Mapped ranges use module RVAs; unmapped ranges retain explicit absolute coordinates.
+
+| Function | Exact instructions / total | Observed bytes | Coverage | Complete body digest | Ranges |
+|---|---:|---:|---|---|---:|
+| `vbtable_diamond_shared_virtual_base` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
+| `virtual_base_shared_value` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
 
 ## Captured per-function machine profiles
 

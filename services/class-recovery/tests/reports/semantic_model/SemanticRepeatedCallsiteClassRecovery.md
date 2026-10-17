@@ -7,7 +7,7 @@ The same local callee body is invoked twice with distinct RCX inputs; each call'
 | Item | Value |
 |---|---|
 | Program identity | `two-callsite-identity-fixture-v1` |
-| Model identity | `psm-model-sha256-v12-2bd99525cf21cf3f1accd442b5f582354506679b4515142622b94be3c9060406` |
+| Model identity | `psm-model-sha256-v13-3ad618e93ef2a89bcef95b2ab7cbf3f176a68363e1725e8db6bc4b4c33237c9b` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
@@ -17,6 +17,17 @@ The same local callee body is invoked twice with distinct RCX inputs; each call'
 | Current memory-state facts | 0 |
 | Call input / return queries | 2 / 3 |
 | Relations / fields / type uses / frontiers | 13 / 0 / 2 / 1 |
+| Source instructions / exact encodings / observed bytes | 2 / 0 / 0 B |
+| Source-body ranges / complete function encodings | 0 / 0 |
+
+## Source-body provenance
+
+Global DFG captures decoded instruction-byte coverage before releasing input bodies. Reports and snapshots retain only digests and address ranges, never raw encodings. A complete-body digest exists only when every in-scope instruction has exactly its declared number of bytes. Mapped ranges use module RVAs; unmapped ranges retain explicit absolute coordinates.
+
+| Function | Exact instructions / total | Observed bytes | Coverage | Complete body digest | Ranges |
+|---|---:|---:|---|---|---:|
+| `repeated_callsite_caller` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
+| `pass_through_callee` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
 
 ## Captured per-function machine profiles
 

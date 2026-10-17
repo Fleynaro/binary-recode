@@ -151,6 +151,27 @@ struct SemanticModuleImageMapping final {
     friend bool operator==(const SemanticModuleImageMapping&, const SemanticModuleImageMapping&) = default;
 };
 
+/// Maps one digest-only machine-code range back to the current image or an explicit absolute-address fallback.
+struct SemanticSourceBodyRange final {
+    /// Address of the first exact-byte instruction in the current loaded image generation.
+    Address absolute_start;
+    /// Stable mapped-module identity when this range is fully covered by a source image mapping.
+    std::optional<std::string> module_identity;
+    /// Relative byte offset within module_identity; absent when the provider did not map this range.
+    std::optional<std::uint64_t> module_relative_start;
+    /// Number of exact instruction bytes represented without filling gaps.
+    std::uint64_t size_bytes{};
+    /// Number of complete instruction encodings contributing to content_id.
+    std::uint64_t instruction_count{};
+    /// Digest of the instruction encodings and their normalized source coordinates.
+    std::string content_id;
+    /// Whether the range identity uses module-relative coordinates or depends on its absolute address.
+    SemanticIdentityStability stability{SemanticIdentityStability::absolute_fallback};
+
+    /// Compares exact source range provenance and its relocation stability.
+    friend bool operator==(const SemanticSourceBodyRange&, const SemanticSourceBodyRange&) = default;
+};
+
 /// Records target and image-set identities that the source provider actually knows for this analysis input.
 struct SemanticProgramSourceManifest final {
     /// Canonical target/lifter architecture identity, absent when the provider cannot establish the target.
@@ -231,6 +252,20 @@ struct SemanticFunctionManifest final {
     std::optional<std::string> module_identity;
     /// Entry RVA within module_identity; absent for unmapped or external function addresses.
     std::optional<std::uint64_t> module_relative_entry;
+    /// Digest of all in-scope decoded instruction facts, including explicit markers for missing byte coverage.
+    std::string source_body_manifest_id;
+    /// Exact source-code digest, present only when every decoded instruction had its complete byte encoding.
+    std::optional<std::string> source_body_content_id;
+    /// Number of decoded instructions retained by the Global DFG graph builder.
+    std::uint64_t source_instruction_count{};
+    /// Number of instructions whose source bytes exactly matched their decoded length.
+    std::uint64_t source_exact_instruction_count{};
+    /// Number of observed instruction bytes, including partial byte vectors.
+    std::uint64_t source_observed_byte_count{};
+    /// True only when all in-scope instructions have exact byte coverage.
+    bool source_body_bytes_complete{};
+    /// Contiguous exact-byte ranges mapped to module RVAs where possible.
+    std::vector<SemanticSourceBodyRange> source_body_ranges;
     /// Number of source operations scanned while creating the model.
     std::uint64_t operation_count{};
     /// Number of source values scanned while creating the model.

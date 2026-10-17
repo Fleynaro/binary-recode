@@ -2444,7 +2444,7 @@ public:
 
     /// Saves rebuildable Low P-code inputs and explicit target overlays as portable JSON.
     /// @return Versioned deterministic snapshot text containing no native pointers or graph handles.
-    /// @errors Returns an invalid-argument diagnostic if the current inputs cannot be represented by schema version 1.
+    /// @errors Returns an invalid-argument diagnostic if the current inputs or source-body provenance are invalid.
     [[nodiscard]] Result<std::string> save_portable_snapshot() const override {
         telemetry::Span span{"global_dfg.service.save_portable_snapshot", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "global_dfg"};
@@ -2454,8 +2454,20 @@ public:
             snapshot.default_calling_convention_profile = options_.default_calling_convention_profile;
             snapshot.functions.reserve(source_inputs_.size());
             for (const auto& [key, input] : source_inputs_) {
-                static_cast<void>(key);
-                snapshot.functions.push_back(input);
+                const auto graph = functions_.find(key);
+                if (graph == functions_.end() || !graph->second) {
+                    const auto error = Error::make(
+                        DiagnosticCode::invalid_argument,
+                        "Global DFG source input has no published function graph",
+                        "Rebuild the affected function before saving a portable graph snapshot.");
+                    span.fail(error, "snapshot_source_graph_missing");
+                    return std::unexpected(error);
+                }
+                auto portable_input = input;
+                // Decoded instruction bytes are deliberately omitted from the portable input; preserve their
+                // digest-only summary on the same function record so a reload can keep stable semantic anchors.
+                portable_input.source_body_manifest = graph->second->source_body_manifest;
+                snapshot.functions.push_back(std::move(portable_input));
             }
             snapshot.call_targets.reserve(target_sets_.size());
             for (const auto& [call_site, target_set] : target_sets_) {

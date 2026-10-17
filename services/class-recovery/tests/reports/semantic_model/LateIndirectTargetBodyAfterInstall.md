@@ -7,7 +7,7 @@ The function body matching the pending CALLIND address is now installed. The ana
 | Item | Value |
 |---|---|
 | Program identity | `late-indirect-body-v1` |
-| Model identity | `psm-model-sha256-v12-9a5e4a92a5625ee0d99ab27eb0c8b9600324898ed3dcb3c6f191dbfe287e96e4` |
+| Model identity | `psm-model-sha256-v13-e02892fb33c0a6bf7dd25c000cc1e8cb5783d1ccd6173d335743691e24b2547f` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
@@ -17,6 +17,17 @@ The function body matching the pending CALLIND address is now installed. The ana
 | Current memory-state facts | 0 |
 | Call input / return queries | 1 / 0 |
 | Relations / fields / type uses / frontiers | 10 / 1 / 3 / 1 |
+| Source instructions / exact encodings / observed bytes | 4 / 0 / 0 B |
+| Source-body ranges / complete function encodings | 0 / 0 |
+
+## Source-body provenance
+
+Global DFG captures decoded instruction-byte coverage before releasing input bodies. Reports and snapshots retain only digests and address ranges, never raw encodings. A complete-body digest exists only when every in-scope instruction has exactly its declared number of bytes. Mapped ranges use module RVAs; unmapped ranges retain explicit absolute coordinates.
+
+| Function | Exact instructions / total | Observed bytes | Coverage | Complete body digest | Ranges |
+|---|---:|---:|---|---|---:|
+| `late_body_dispatch_caller` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `late_body_field_target` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
 
 ## Captured per-function machine profiles
 

@@ -7,7 +7,7 @@ The merge block has a lower address than the conditional call block. Lifetime vi
 | Item | Value |
 |---|---|
 | Program identity | `cfg-lifetime-history-join-v1` |
-| Model identity | `psm-model-sha256-v12-5d09762d301e5aefb93a3f74356c0de8299fab02678bdfeb585a3984589c451b` |
+| Model identity | `psm-model-sha256-v13-3bd657e960e65dec47e2d7aac203247b915f0ad80140f335eb7cff6a399fe8fc` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
@@ -17,6 +17,16 @@ The merge block has a lower address than the conditional call block. Lifetime vi
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 1 |
 | Relations / fields / type uses / frontiers | 20 / 2 / 9 / 3 |
+| Source instructions / exact encodings / observed bytes | 4 / 0 / 0 B |
+| Source-body ranges / complete function encodings | 0 / 0 |
+
+## Source-body provenance
+
+Global DFG captures decoded instruction-byte coverage before releasing input bodies. Reports and snapshots retain only digests and address ranges, never raw encodings. A complete-body digest exists only when every in-scope instruction has exactly its declared number of bytes. Mapped ranges use module RVAs; unmapped ranges retain explicit absolute coordinates.
+
+| Function | Exact instructions / total | Observed bytes | Coverage | Complete body digest | Ranges |
+|---|---:|---:|---|---|---:|
+| `cfg_lifetime_history_join` | 0 / 4 | 0 B | partial | `unavailable` | 0 |
 
 ## Captured per-function machine profiles
 

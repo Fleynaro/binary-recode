@@ -1203,16 +1203,17 @@ Each milestone is a reviewable implementation unit with comments, in-place READM
 
 - [x] Add the base Core PSM model, query, and build-policy contracts and register the service and its tests.
 - [x] Provide deterministic function/content digests and node-kind-qualified lookup for the current content-qualified local-node references (G01 baseline).
-- [ ] Complete the durable anchor hierarchy with module/image-relative function anchors, explicit operation/value/PHI/edge/global-storage anchors, and retained collision-verification material.
+- [x] Complete the durable anchor hierarchy with module/image-relative function anchors, explicit operation/value/PHI/edge/global-storage anchors, and retained collision-verification material (schema v20).
 - [x] Persist deterministic build limits and query modes with a validated policy digest in schema v16; omit cancellation callbacks and process-local revision preconditions.
 - [x] Persist a stable digest for each successful static-image read, including returned chunk bytes and relocation metadata, without storing raw image bytes (schema v17).
 - [x] Persist independently inspectable per-function ABI argument/return slots, machine-effect/register-write rules, and known memory byte order in schema v18.
 - [x] Accept and persist provider-supplied target architecture, image-set content ID, and validated non-overlapping module mappings; derive module-relative function anchors and record each mapped function RVA (schema v19).
 - [x] Persist content-addressed operation/value anchors, CFG-edge anchors, and module-relative or absolute static-memory range identities; rebuild stable lookup postings on snapshot reload (schema v20).
-- [ ] Complete the source/image/data/profile/rule manifest with source-body mapping and whole-image/source-data content identities beyond caller-supplied IDs and bounded static-read digests.
+- [x] Capture digest-only decoded instruction-byte coverage in Global DFG and persist complete-body digests plus exact contiguous code ranges, mapped to module RVAs where possible; missing or partial encodings remain explicit (schema v21).
+- [ ] Complete the source/image/data/profile/rule manifest with whole-image and source-data content identities beyond caller-supplied IDs and bounded static-read digests.
 - [x] Define and test cancellation and typed build/query error outcomes without publishing a cancelled staging generation.
 
-**Gate:** existing tests prove identity across independent service instances, install order, and portable snapshot reload; reject stale content and distinguish overlapping node namespaces; and resolve a stable PHI reference after hashing a cyclic value flow. Module-relative function anchors now survive load-base changes, but node content digests still include absolute Low P-code addresses. The strict gate remains open until true process-boundary determinism and full relocated-image node remapping, complete durable operation/value/PHI/edge/global-storage anchors, collision evidence, and the complete reproducibility manifest are implemented and tested.
+**Gate:** existing tests prove identity across independent service instances, install order, and portable snapshot reload; reject stale content and distinguish overlapping node namespaces; and resolve a stable PHI reference after hashing a cyclic value flow. Mapped function and source-range anchors survive load-base changes, and durable operation/value/PHI/edge/global-storage anchor directories retain collision-verification material. The strict gate remains open because full relocated-image node identity is not yet proven for Low P-code addresses that cannot be normalized from current mappings, and whole-image/source-data content identities are still missing.
 
 ### P2 — Coherent Global DFG sessions and program access
 

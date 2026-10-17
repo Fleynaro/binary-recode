@@ -7,7 +7,7 @@ The only external entry was removed. The new generation retracts its value and c
 | Item | Value |
 |---|---|
 | Program identity | `recursive-external-support-v1` |
-| Model identity | `psm-model-sha256-v12-1af8e6f92d32636e0e25c92ddb779c1d59001f11380027cce03f24e7c730f7a5` |
+| Model identity | `psm-model-sha256-v13-591c87131dc324baab3962ca37b601e87865c34535132562e056b6d2cbecfb9f` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 0 |
@@ -17,6 +17,18 @@ The only external entry was removed. The new generation retracts its value and c
 | Current memory-state facts | 0 |
 | Call input / return queries | 3 / 0 |
 | Relations / fields / type uses / frontiers | 45 / 3 / 27 / 0 |
+| Source instructions / exact encodings / observed bytes | 3 / 0 / 0 B |
+| Source-body ranges / complete function encodings | 0 / 0 |
+
+## Source-body provenance
+
+Global DFG captures decoded instruction-byte coverage before releasing input bodies. Reports and snapshots retain only digests and address ranges, never raw encodings. A complete-body digest exists only when every in-scope instruction has exactly its declared number of bytes. Mapped ranges use module RVAs; unmapped ranges retain explicit absolute coordinates.
+
+| Function | Exact instructions / total | Observed bytes | Coverage | Complete body digest | Ranges |
+|---|---:|---:|---|---|---:|
+| `recursive_member_A` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
+| `recursive_member_B` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
+| `recursive_member_C` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
 
 ## Captured per-function machine profiles
 

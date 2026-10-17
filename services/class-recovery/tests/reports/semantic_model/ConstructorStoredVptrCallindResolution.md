@@ -7,7 +7,7 @@ The caller installs a runtime vptr with a local STORE, reloads it, then dispatch
 | Item | Value |
 |---|---|
 | Program identity | `constructor-local-vptr-fixture-v1` |
-| Model identity | `psm-model-sha256-v12-fc0e175605612c90bf2378210059f59a2cfbf9a7d91adb9ae6a7de4fe3e4ff8a` |
+| Model identity | `psm-model-sha256-v13-55d00d18fe0bc306f8225e8c4184cdd27d643aee9002de60d3b09c27602a3d6c` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 1 |
@@ -17,6 +17,18 @@ The caller installs a runtime vptr with a local STORE, reloads it, then dispatch
 | Current memory-state facts | 0 |
 | Call input / return queries | 1 / 0 |
 | Relations / fields / type uses / frontiers | 37 / 5 / 20 / 2 |
+| Source instructions / exact encodings / observed bytes | 9 / 0 / 0 B |
+| Source-body ranges / complete function encodings | 0 / 0 |
+
+## Source-body provenance
+
+Global DFG captures decoded instruction-byte coverage before releasing input bodies. Reports and snapshots retain only digests and address ranges, never raw encodings. A complete-body digest exists only when every in-scope instruction has exactly its declared number of bytes. Mapped ranges use module RVAs; unmapped ranges retain explicit absolute coordinates.
+
+| Function | Exact instructions / total | Observed bytes | Coverage | Complete body digest | Ranges |
+|---|---:|---:|---|---|---:|
+| `constructor_dispatch_method` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `initial_image_virtual_method` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `constructor_dispatch_caller` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
 
 ## Captured per-function machine profiles
 

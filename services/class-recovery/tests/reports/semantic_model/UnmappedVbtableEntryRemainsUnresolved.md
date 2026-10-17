@@ -7,7 +7,7 @@ An exact vbptr relocation points to an external address, but no bytes for its si
 | Item | Value |
 |---|---|
 | Program identity | `unmapped-vbtable-entry-v1` |
-| Model identity | `psm-model-sha256-v12-0d0305f633df0b75bd94b8fc1dd9279a855c7cf0276fc87bd3c889ad727d7822` |
+| Model identity | `psm-model-sha256-v13-08acfbddbb44f1a69c0442c202a4b919bf08388b4f7b1695b9c91f3a6304c9fa` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
@@ -17,6 +17,16 @@ An exact vbptr relocation points to an external address, but no bytes for its si
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
 | Relations / fields / type uses / frontiers | 29 / 3 / 8 / 1 |
+| Source instructions / exact encodings / observed bytes | 1 / 0 / 0 B |
+| Source-body ranges / complete function encodings | 0 / 0 |
+
+## Source-body provenance
+
+Global DFG captures decoded instruction-byte coverage before releasing input bodies. Reports and snapshots retain only digests and address ranges, never raw encodings. A complete-body digest exists only when every in-scope instruction has exactly its declared number of bytes. Mapped ranges use module RVAs; unmapped ranges retain explicit absolute coordinates.
+
+| Function | Exact instructions / total | Observed bytes | Coverage | Complete body digest | Ranges |
+|---|---:|---:|---|---|---:|
+| `unmapped_vbtable_entry_stays_symbolic` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
 
 The source sketches below are independent fixture explanations. Only the raw Low P-code and graph records supply machine evidence. Stable node IDs are function-content-qualified in the model even though the report shortens them for readability.
 

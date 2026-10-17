@@ -7,7 +7,7 @@ A branch reads kind == 1, writes kind = 2, then accesses one field under histori
 | Item | Value |
 |---|---|
 | Program identity | `stress-memory-epochs-v1` |
-| Model identity | `psm-model-sha256-v12-2a30b9d295bb3b7277673090bdeee76eb0f47bce47a8728c1c8e938ca2cc9b4a` |
+| Model identity | `psm-model-sha256-v13-b453d18472804d3dfbc1be2380696c3ab95797cb720141ccb3c0020cb0707a7f` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
@@ -17,6 +17,16 @@ A branch reads kind == 1, writes kind = 2, then accesses one field under histori
 | Current memory-state facts | 3 |
 | Call input / return queries | 0 / 0 |
 | Relations / fields / type uses / frontiers | 40 / 5 / 29 / 0 |
+| Source instructions / exact encodings / observed bytes | 5 / 0 / 0 B |
+| Source-body ranges / complete function encodings | 0 / 0 |
+
+## Source-body provenance
+
+Global DFG captures decoded instruction-byte coverage before releasing input bodies. Reports and snapshots retain only digests and address ranges, never raw encodings. A complete-body digest exists only when every in-scope instruction has exactly its declared number of bytes. Mapped ranges use module RVAs; unmapped ranges retain explicit absolute coordinates.
+
+| Function | Exact instructions / total | Observed bytes | Coverage | Complete body digest | Ranges |
+|---|---:|---:|---|---|---:|
+| `memory_epoch_guard` | 0 / 5 | 0 B | partial | `unavailable` | 0 |
 
 The source sketches below are independent fixture explanations. Only the raw Low P-code and graph records supply machine evidence. Stable node IDs are function-content-qualified in the model even though the report shortens them for readability.
 

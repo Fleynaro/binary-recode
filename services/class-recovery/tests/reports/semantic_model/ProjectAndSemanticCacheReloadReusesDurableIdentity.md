@@ -7,7 +7,7 @@ The Global DFG source snapshot and the semantic model were loaded by fresh servi
 | Item | Value |
 |---|---|
 | Program identity | `graph-and-semantic-cache-reload-v1` |
-| Model identity | `psm-model-sha256-v12-036a05aaf5abc1eaaf7bdb41fd5bc2a99827705754d39a3d46d5e74c16d6ccaa` |
+| Model identity | `psm-model-sha256-v13-856f02958f15873560a0bdde461bc21233e57ad44832cf219aee0f9f9ab9a704` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 1 |
@@ -17,6 +17,18 @@ The Global DFG source snapshot and the semantic model were loaded by fresh servi
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
 | Relations / fields / type uses / frontiers | 27 / 3 / 6 / 0 |
+| Source instructions / exact encodings / observed bytes | 3 / 0 / 0 B |
+| Source-body ranges / complete function encodings | 0 / 0 |
+
+## Source-body provenance
+
+Global DFG captures decoded instruction-byte coverage before releasing input bodies. Reports and snapshots retain only digests and address ranges, never raw encodings. A complete-body digest exists only when every in-scope instruction has exactly its declared number of bytes. Mapped ranges use module RVAs; unmapped ranges retain explicit absolute coordinates.
+
+| Function | Exact instructions / total | Observed bytes | Coverage | Complete body digest | Ranges |
+|---|---:|---:|---|---|---:|
+| `reload_reader_two` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
+| `reload_reader_three` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
+| `reload_reader_one` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
 
 The source sketches below are independent fixture explanations. Only the raw Low P-code and graph records supply machine evidence. Stable node IDs are function-content-qualified in the model even though the report shortens them for readability.
 

@@ -1,6 +1,8 @@
 // Module purpose: This module builds one immutable, prototype-independent graph from a canonical Low P-code function
-// snapshot. It preserves instruction origins, exact CFG edge slots, sparse storage entries, call-effect barriers,
-// memory-access provenance, and local path guards before the graph enters the virtual project-wide service.
+// snapshot. It preserves instruction origins, digest-only source-byte coverage, exact CFG edge slots, sparse storage
+// entries, call-effect barriers, memory-access provenance, and local path guards before the graph enters the virtual
+// project-wide service. Capturing byte provenance here is required because this builder is the last layer that owns
+// the provider's decoded instruction encodings; downstream semantic models retain digests and mapped ranges only.
 export module recode.service.global_dfg.builder;
 
 import std;
@@ -9,6 +11,7 @@ import recode.core.address;
 import recode.core.diagnostics;
 import recode.core.flow;
 import recode.core.function;
+import recode.core.hypothesis;
 import recode.core.instruction;
 import recode.core.pcode;
 import recode.core.pcode_opcode;
@@ -23,6 +26,7 @@ using recode::core::DiagnosticCode;
 using recode::core::Error;
 using recode::core::FlowKind;
 using recode::core::FunctionKey;
+using recode::core::hypothesis_digest_hex;
 using recode::core::Instruction;
 using recode::core::PcodeOpcode;
 using recode::core::PcodeOp;
@@ -30,6 +34,68 @@ using recode::core::Result;
 using recode::core::StorageLocation;
 using namespace recode::core::contracts;
 namespace telemetry = recode::runtime::telemetry;
+
+/// Appends a length-prefixed source-body component so adjacent byte and metadata fields cannot alias.
+/// @param destination Canonical source-body bytes being assembled.
+/// @param value Exact text or binary component to append.
+void append_source_body_component(std::string& destination, std::string_view value) {
+    destination.append(std::to_string(value.size()));
+    destination.push_back(':');
+    destination.append(value);
+}
+
+/// Encodes an unsigned source-body coordinate with the builder's invariant decimal representation.
+/// @param destination Canonical source-body bytes being assembled.
+/// @param value Integer coordinate or count to append.
+void append_source_body_integer(std::string& destination, std::uint64_t value) {
+    const auto encoded = std::to_string(value);
+    append_source_body_component(destination, encoded);
+}
+
+/// Names an instruction location relative to its function entry when possible, retaining an explicit absolute fallback.
+/// @param destination Canonical source-body bytes being assembled.
+/// @param entry Owning function entry used as the preferred coordinate origin.
+/// @param instruction Address of one in-scope decoded instruction.
+void append_source_body_coordinate(std::string& destination, const Address& entry, const Address& instruction) {
+    if (entry.space == instruction.space && instruction.offset >= entry.offset) {
+        append_source_body_component(destination, "function-relative");
+        append_source_body_integer(destination, instruction.offset - entry.offset);
+        return;
+    }
+    append_source_body_component(destination, "absolute-address");
+    append_source_body_component(destination, instruction.space.name());
+    append_source_body_integer(destination, instruction.offset);
+}
+
+/// Appends exact decoder facts for one instruction without retaining the raw encoding in the graph.
+/// @param destination Canonical source-body bytes being assembled.
+/// @param entry Owning function entry used to normalize the instruction location.
+/// @param instruction Exact instruction snapshot selected by the graph builder.
+void append_source_instruction_material(std::string& destination, const Address& entry,
+                                        const Instruction& instruction) {
+    append_source_body_coordinate(destination, entry, instruction.key.address);
+    append_source_body_integer(destination, instruction.length);
+    append_source_body_component(destination, instruction.architecture);
+    append_source_body_integer(destination, instruction.instruction_mask.size());
+    if (!instruction.instruction_mask.empty()) {
+        const auto* mask = reinterpret_cast<const char*>(instruction.instruction_mask.data());
+        append_source_body_component(destination, std::string_view{mask, instruction.instruction_mask.size()});
+    }
+    append_source_body_integer(destination, instruction.bytes.size());
+    if (!instruction.bytes.empty()) {
+        const auto bytes = instruction.bytes.view();
+        const auto* raw = reinterpret_cast<const char*>(bytes.data());
+        append_source_body_component(destination, std::string_view{raw, bytes.size()});
+    }
+}
+
+/// Creates a compact digest label for exact source bytes without preserving the decoded byte vector.
+/// @param domain Versioned source-body content domain separating manifests from exact range payloads.
+/// @param canonical Length-framed metadata and source bytes whose digest is being retained.
+/// @return Full SHA-256 identifier suitable for persistent provenance and content comparisons.
+[[nodiscard]] std::string source_body_digest(std::string_view domain, std::string_view canonical) {
+    return std::string{domain} + hypothesis_digest_hex(canonical);
+}
 
 /// Produces a stable text key for an address-space-qualified storage slice.
 /// @param storage Storage slice whose exact space, offset, and width identify an analysis location.
@@ -146,6 +212,15 @@ public:
                                       input_check.error());
             return std::unexpected(input_check.error());
         }
+        build_source_body_manifest();
+        span.attribute("recode.global_dfg.source_body.instruction_count",
+                       static_cast<std::int64_t>(graph_.source_body_manifest.instruction_count));
+        span.attribute("recode.global_dfg.source_body.exact_instruction_count",
+                       static_cast<std::int64_t>(graph_.source_body_manifest.exact_instruction_count));
+        span.attribute("recode.global_dfg.source_body.observed_byte_count",
+                       static_cast<std::int64_t>(graph_.source_body_manifest.observed_byte_count));
+        span.attribute("recode.global_dfg.source_body.bytes_complete",
+                       graph_.source_body_manifest.exact_byte_coverage_complete);
         auto cfg_result = build_cfg();
         if (!cfg_result) {
             span.fail(cfg_result.error(), "cfg_build");
@@ -182,6 +257,11 @@ public:
                                                    static_cast<std::int64_t>(graph_.operations.size())},
                                   telemetry::Field{"recode.global_dfg.value_count",
                                                    static_cast<std::int64_t>(graph_.values.size())},
+                                  telemetry::Field{"recode.global_dfg.source_body.exact_instruction_count",
+                                                   static_cast<std::int64_t>(
+                                                       graph_.source_body_manifest.exact_instruction_count)},
+                                  telemetry::Field{"recode.global_dfg.source_body.bytes_complete",
+                                                   graph_.source_body_manifest.exact_byte_coverage_complete},
                                   telemetry::Field{"recode.global_dfg.cfg_incomplete", graph_.cfg_incomplete}});
         return std::move(graph_);
     }
@@ -196,6 +276,11 @@ private:
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                 "Global DFG function identity and body revision must be non-empty",
                                                 "Provide a stable function entity, code address space, and nonzero body revision."));
+        if (input_.source_body_manifest &&
+            !recode::core::contracts::global_dfg_source_body_manifest_is_valid(*input_.source_body_manifest))
+            return std::unexpected(Error::make(
+                DiagnosticCode::invalid_argument, "Global DFG source-body manifest is malformed",
+                "Restore source-body provenance only from a validated schema-v5 portable snapshot."));
         if (input_.calling_convention_profile) {
             if (const auto valid = recode::core::validate_abi_calling_convention_profile(
                     *input_.calling_convention_profile);
@@ -239,7 +324,175 @@ private:
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                 "Global DFG function has no in-scope Low P-code instructions",
                                                 "Supply decoded body instructions and their exact function membership."));
+        if (const auto valid_manifest = validate_persisted_source_body_manifest(); !valid_manifest)
+            return valid_manifest;
         return {};
+    }
+
+    /// Confirms persisted exact ranges still fit the restored function's instruction addresses and lengths.
+    /// @return Success when all mapped byte ranges describe canonical in-scope instruction runs.
+    /// @errors Returns invalid_argument when the manifest count or range boundaries conflict with the Low P-code body.
+    [[nodiscard]] Result<void> validate_persisted_source_body_manifest() const {
+        if (!input_.source_body_manifest)
+            return {};
+        const auto& manifest = *input_.source_body_manifest;
+        if (manifest.instruction_count != instructions_.size())
+            return std::unexpected(Error::make(
+                DiagnosticCode::invalid_argument, "Global DFG source-body manifest has a stale instruction count",
+                "Rebuild the portable snapshot from the same decoded function body."));
+
+        std::size_t search_index{};
+        for (const auto& range : manifest.exact_ranges) {
+            if (range.start.space != input_.function.key.entry.space)
+                return std::unexpected(Error::make(
+                    DiagnosticCode::invalid_argument, "Global DFG source-body range uses another code space",
+                    "Restore source ranges only for the owning function's instruction address space."));
+            while (search_index < instructions_.size() &&
+                   instructions_[search_index]->key.address.offset < range.start.offset)
+                ++search_index;
+            if (search_index == instructions_.size() ||
+                instructions_[search_index]->key.address.offset != range.start.offset)
+                return std::unexpected(Error::make(
+                    DiagnosticCode::invalid_argument, "Global DFG source-body range does not start at an instruction",
+                    "Rebuild the portable snapshot from the same decoded function body."));
+
+            std::uint64_t range_bytes{};
+            std::uint64_t expected_next_address = range.start.offset;
+            const auto range_first_instruction = search_index;
+            for (std::uint64_t index = 0U; index < range.instruction_count; ++index) {
+                if (search_index >= instructions_.size())
+                    return std::unexpected(Error::make(
+                        DiagnosticCode::invalid_argument, "Global DFG source-body range exceeds its function body",
+                        "Rebuild the portable snapshot from the same decoded function body."));
+                const auto& instruction = *instructions_[search_index];
+                if (instruction.key.address.offset != expected_next_address || instruction.length == 0U ||
+                    instruction.length > std::numeric_limits<std::uint64_t>::max() - range_bytes ||
+                    instruction.length > std::numeric_limits<std::uint64_t>::max() - expected_next_address)
+                    return std::unexpected(Error::make(
+                        DiagnosticCode::invalid_argument, "Global DFG source-body range disagrees with instruction layout",
+                        "Rebuild the portable snapshot from the same decoded function body."));
+                range_bytes += instruction.length;
+                expected_next_address += instruction.length;
+                ++search_index;
+            }
+            if (range_bytes != range.size_bytes || search_index == range_first_instruction)
+                return std::unexpected(Error::make(
+                    DiagnosticCode::invalid_argument, "Global DFG source-body range has an inconsistent byte width",
+                    "Rebuild the portable snapshot from the same decoded function body."));
+        }
+        return {};
+    }
+
+    /// Summarizes exact machine instruction bytes before the graph discards the provider-owned input snapshots.
+    /// @sideeffects Writes only compact digests, coverage counts, and contiguous source ranges to graph_.
+    /// @invariant Missing or partial byte vectors never become complete source-body content claims.
+    void build_source_body_manifest() {
+        auto& manifest = graph_.source_body_manifest;
+        const bool raw_instruction_bytes_available = std::ranges::any_of(
+            instructions_, [](const Instruction* instruction) { return instruction->bytes.size() != 0U; });
+        if (input_.source_body_manifest && !raw_instruction_bytes_available) {
+            // Portable source snapshots omit raw decoder bytes by design; restoring the validated digest record
+            // prevents a cache reload from silently replacing a known body identity with an all-missing one.
+            manifest = *input_.source_body_manifest;
+            telemetry::log(telemetry::Severity::debug, "global_dfg",
+                           "Restored digest-only source-body provenance from a portable function input",
+                           std::array{telemetry::Field{"recode.global_dfg.source_body.instruction_count",
+                                                       static_cast<std::int64_t>(manifest.instruction_count)},
+                                      telemetry::Field{"recode.global_dfg.source_body.exact_instruction_count",
+                                                       static_cast<std::int64_t>(manifest.exact_instruction_count)},
+                                      telemetry::Field{"recode.global_dfg.source_body.exact_range_count",
+                                                       static_cast<std::int64_t>(manifest.exact_ranges.size())},
+                                      telemetry::Field{"recode.global_dfg.source_body.bytes_complete",
+                                                       manifest.exact_byte_coverage_complete}});
+            return;
+        }
+        manifest.instruction_count = instructions_.size();
+        std::string manifest_material{"recode.global_dfg.source_body_manifest.v1"};
+        append_source_body_component(manifest_material, graph_.function.entry.space.name());
+        std::string range_material;
+        std::optional<Address> range_start;
+        std::optional<std::uint64_t> expected_next_address;
+        std::uint64_t range_size_bytes{};
+        std::uint64_t range_instruction_count{};
+        bool every_instruction_is_exact = !instructions_.empty();
+
+        const auto flush_range = [&] {
+            if (range_start && range_instruction_count != 0U) {
+                manifest.exact_ranges.push_back(GlobalDfgSourceBodyRange{
+                    *range_start, range_size_bytes, range_instruction_count,
+                    source_body_digest("gdf-source-body-range-sha256-v1-", range_material)});
+            }
+            range_start.reset();
+            expected_next_address.reset();
+            range_size_bytes = 0U;
+            range_instruction_count = 0U;
+            range_material.clear();
+        };
+
+        for (const auto* instruction : instructions_) {
+            const bool exact_bytes = instruction->length != 0U && instruction->bytes.size() == instruction->length;
+            const auto observed_size = static_cast<std::uint64_t>(instruction->bytes.size());
+            if (observed_size <= std::numeric_limits<std::uint64_t>::max() - manifest.observed_byte_count)
+                manifest.observed_byte_count += observed_size;
+            else
+                manifest.observed_byte_count = std::numeric_limits<std::uint64_t>::max();
+
+            std::string instruction_material{"recode.global_dfg.source_instruction.v1"};
+            append_source_instruction_material(instruction_material, graph_.function.entry, *instruction);
+            // Keep only the per-instruction digest in the function-wide manifest; the raw bytes stay in this
+            // short-lived instruction buffer instead of being copied into a body-sized canonical string.
+            const auto instruction_content_id =
+                source_body_digest("gdf-source-instruction-sha256-v1-", instruction_material);
+            append_source_body_coordinate(manifest_material, graph_.function.entry, instruction->key.address);
+            append_source_body_integer(manifest_material, instruction->length);
+            append_source_body_component(manifest_material, exact_bytes ? "exact-bytes" : "incomplete-bytes");
+            append_source_body_integer(manifest_material, observed_size);
+            append_source_body_component(manifest_material, instruction_content_id);
+            if (!exact_bytes) {
+                every_instruction_is_exact = false;
+                flush_range();
+                continue;
+            }
+
+            ++manifest.exact_instruction_count;
+            const auto& address = instruction->key.address;
+            const bool contiguous = range_start && expected_next_address && range_start->space == address.space &&
+                                    address.offset == *expected_next_address;
+            if (!contiguous) {
+                flush_range();
+                range_start = address;
+                range_material = "recode.global_dfg.source_body_range.v1";
+                append_source_body_component(range_material, graph_.function.entry.space.name());
+            }
+            append_source_body_coordinate(range_material, graph_.function.entry, address);
+            append_source_body_integer(range_material, instruction->length);
+            append_source_body_component(range_material, instruction_content_id);
+            if (instruction->length <= std::numeric_limits<std::uint64_t>::max() - range_size_bytes)
+                range_size_bytes += instruction->length;
+            else
+                range_size_bytes = std::numeric_limits<std::uint64_t>::max();
+            ++range_instruction_count;
+            if (instruction->length <= std::numeric_limits<std::uint64_t>::max() - address.offset)
+                expected_next_address = address.offset + instruction->length;
+            else
+                expected_next_address.reset();
+        }
+        flush_range();
+        manifest.exact_byte_coverage_complete = every_instruction_is_exact;
+        manifest.manifest_id = source_body_digest("gdf-source-body-manifest-sha256-v1-", manifest_material);
+        if (manifest.exact_byte_coverage_complete)
+            manifest.complete_content_id = source_body_digest("gdf-source-body-sha256-v1-", manifest.manifest_id);
+
+        telemetry::log(telemetry::Severity::debug, "global_dfg",
+                       "Captured source instruction byte coverage for the local graph",
+                       std::array{telemetry::Field{"recode.global_dfg.source_body.instruction_count",
+                                                   static_cast<std::int64_t>(manifest.instruction_count)},
+                                  telemetry::Field{"recode.global_dfg.source_body.exact_instruction_count",
+                                                   static_cast<std::int64_t>(manifest.exact_instruction_count)},
+                                  telemetry::Field{"recode.global_dfg.source_body.exact_range_count",
+                                                   static_cast<std::int64_t>(manifest.exact_ranges.size())},
+                                  telemetry::Field{"recode.global_dfg.source_body.bytes_complete",
+                                                   manifest.exact_byte_coverage_complete}});
     }
 
     /// Returns the decoded flow kind, inferring only unambiguous terminal Low P-code opcodes.

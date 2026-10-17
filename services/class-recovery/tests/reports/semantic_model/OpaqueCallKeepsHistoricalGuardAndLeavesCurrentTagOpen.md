@@ -7,7 +7,7 @@ An opaque call occurs after the exact tag write and before two payload accesses.
 | Item | Value |
 |---|---|
 | Program identity | `stress-opaque-call-memory-epoch-v1` |
-| Model identity | `psm-model-sha256-v12-384bbffe2ad32b0a0f56803d6ab6dae517489bc708a2464c93871a7cfc30eb8f` |
+| Model identity | `psm-model-sha256-v13-905f0bac5aed901dc724f9996676bdb4332e5a24e19788b4cd4e24939e821597` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
@@ -17,6 +17,16 @@ An opaque call occurs after the exact tag write and before two payload accesses.
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 1 |
 | Relations / fields / type uses / frontiers | 35 / 5 / 25 / 6 |
+| Source instructions / exact encodings / observed bytes | 5 / 0 / 0 B |
+| Source-body ranges / complete function encodings | 0 / 0 |
+
+## Source-body provenance
+
+Global DFG captures decoded instruction-byte coverage before releasing input bodies. Reports and snapshots retain only digests and address ranges, never raw encodings. A complete-body digest exists only when every in-scope instruction has exactly its declared number of bytes. Mapped ranges use module RVAs; unmapped ranges retain explicit absolute coordinates.
+
+| Function | Exact instructions / total | Observed bytes | Coverage | Complete body digest | Ranges |
+|---|---:|---:|---|---|---:|
+| `memory_epoch_guard` | 0 / 5 | 0 B | partial | `unavailable` | 0 |
 
 The source sketches below are independent fixture explanations. Only the raw Low P-code and graph records supply machine evidence. Stable node IDs are function-content-qualified in the model even though the report shortens them for readability.
 

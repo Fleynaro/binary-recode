@@ -7,7 +7,7 @@ Two callsites invoke the same scalar helper with distinct constants. The helper 
 | Item | Value |
 |---|---|
 | Program identity | `two-scalar-callsite-fixture-v1` |
-| Model identity | `psm-model-sha256-v12-301d8bc072b055070df45cc30e30caade7a01485f44c628032be3e6bc211e242` |
+| Model identity | `psm-model-sha256-v13-6e9854c0951b095a01aaf36c6691e8cc6ebd0bf3c420cd68d68258f6c71e815f` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
@@ -17,6 +17,17 @@ Two callsites invoke the same scalar helper with distinct constants. The helper 
 | Current memory-state facts | 0 |
 | Call input / return queries | 2 / 2 |
 | Relations / fields / type uses / frontiers | 15 / 0 / 4 / 0 |
+| Source instructions / exact encodings / observed bytes | 2 / 0 / 0 B |
+| Source-body ranges / complete function encodings | 0 / 0 |
+
+## Source-body provenance
+
+Global DFG captures decoded instruction-byte coverage before releasing input bodies. Reports and snapshots retain only digests and address ranges, never raw encodings. A complete-body digest exists only when every in-scope instruction has exactly its declared number of bytes. Mapped ranges use module RVAs; unmapped ranges retain explicit absolute coordinates.
+
+| Function | Exact instructions / total | Observed bytes | Coverage | Complete body digest | Ranges |
+|---|---:|---:|---|---|---:|
+| `scalar_increment_callee` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
+| `repeated_scalar_callsite_caller` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
 
 ## Captured per-function machine profiles
 

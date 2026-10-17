@@ -7,7 +7,7 @@ An adjustor thunk subtracts 0x10 from its RCX receiver, passes the adjusted poin
 | Item | Value |
 |---|---|
 | Program identity | `m14-interprocedural-adjustor-v1` |
-| Model identity | `psm-model-sha256-v12-25d506fcf81ee3540f9aa858353e37df4555422760a9fce880076adf6c024dbf` |
+| Model identity | `psm-model-sha256-v13-6c1070be7369f308a90afb67f8c731aa403e077a90b6f602120b5d2470fa4264` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
@@ -17,6 +17,17 @@ An adjustor thunk subtracts 0x10 from its RCX receiver, passes the adjusted poin
 | Current memory-state facts | 0 |
 | Call input / return queries | 1 / 0 |
 | Relations / fields / type uses / frontiers | 21 / 2 / 10 / 0 |
+| Source instructions / exact encodings / observed bytes | 2 / 0 / 0 B |
+| Source-body ranges / complete function encodings | 0 / 0 |
+
+## Source-body provenance
+
+Global DFG captures decoded instruction-byte coverage before releasing input bodies. Reports and snapshots retain only digests and address ranges, never raw encodings. A complete-body digest exists only when every in-scope instruction has exactly its declared number of bytes. Mapped ranges use module RVAs; unmapped ranges retain explicit absolute coordinates.
+
+| Function | Exact instructions / total | Observed bytes | Coverage | Complete body digest | Ranges |
+|---|---:|---:|---|---|---:|
+| `m14_adjusted_base_method` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
+| `m14_adjustor_thunk` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
 
 ## Captured per-function machine profiles
 

@@ -493,6 +493,39 @@ void append_source_address_identity(StableIdentityAccumulator& identity,
     identity.integer(address.offset);
 }
 
+/// Copies Global DFG source-byte provenance and resolves each exact range against provider module mappings.
+/// @param destination Function manifest that will own the durable source-body facts.
+/// @param source Body-byte summary produced while the Global DFG still had its decoded instructions.
+/// @param source_manifest Canonical module map used to choose RVA or absolute fallback coordinates.
+/// @sideeffects Populates digest-only source coverage and range rows; no instruction bytes are copied.
+void populate_source_body_manifest(SemanticFunctionManifest& destination,
+                                  const GlobalDfgSourceBodyManifest& source,
+                                  const SemanticProgramSourceManifest& source_manifest) {
+    destination.source_body_manifest_id = source.manifest_id;
+    destination.source_body_content_id = source.complete_content_id;
+    destination.source_instruction_count = source.instruction_count;
+    destination.source_exact_instruction_count = source.exact_instruction_count;
+    destination.source_observed_byte_count = source.observed_byte_count;
+    destination.source_body_bytes_complete = source.exact_byte_coverage_complete;
+    destination.source_body_ranges.reserve(source.exact_ranges.size());
+    for (const auto& range : source.exact_ranges) {
+        SemanticSourceBodyRange mapped;
+        mapped.absolute_start = range.start;
+        mapped.size_bytes = range.size_bytes;
+        mapped.instruction_count = range.instruction_count;
+        mapped.content_id = range.content_id;
+        if (const auto* module = semantic_module_for_address(source_manifest, range.start)) {
+            const auto relative = range.start.offset - module->load_base.offset;
+            if (relative <= module->image_size && range.size_bytes <= module->image_size - relative) {
+                mapped.module_identity = module->module_identity;
+                mapped.module_relative_start = relative;
+                mapped.stability = SemanticIdentityStability::canonical;
+            }
+        }
+        destination.source_body_ranges.push_back(std::move(mapped));
+    }
+}
+
 /// Encodes one source address into an orderable key matching the semantic model's relocation rules.
 /// @param source_manifest Validated module mappings for the analyzed image set.
 /// @param address Address used as a deterministic sort key before hashing.
@@ -637,7 +670,12 @@ void append_source_address_identity(StableIdentityAccumulator& identity,
 /// @return Versioned identity stable across process order and equivalent Global DFG snapshot revisions.
 [[nodiscard]] std::string make_semantic_model_identity(const ProgramSemanticModel& model) {
     StableIdentityAccumulator identity;
-    identity.component("recode.program_semantic_model.identity.v9");
+    const bool has_source_body_manifest = std::ranges::any_of(
+        model.functions, [](const SemanticFunctionManifest& function) {
+            return !function.source_body_manifest_id.empty();
+        });
+    identity.component(has_source_body_manifest ? "recode.program_semantic_model.identity.v10"
+                                                : "recode.program_semantic_model.identity.v9");
     identity.component(model.program_identity);
     identity.component(model.rule_set_version);
     if (model.source_manifest.target_architecture_identity || model.source_manifest.image_set_content_id ||
@@ -664,6 +702,24 @@ void append_source_address_identity(StableIdentityAccumulator& identity,
     for (const auto& function : model.functions) {
         identity.component(function.function_anchor);
         identity.component(function.function_content_id);
+        if (has_source_body_manifest) {
+            identity.component(function.source_body_manifest_id);
+            identity.integer(function.source_body_content_id.has_value() ? 1U : 0U);
+            if (function.source_body_content_id)
+                identity.component(*function.source_body_content_id);
+            identity.integer(function.source_instruction_count);
+            identity.integer(function.source_exact_instruction_count);
+            identity.integer(function.source_observed_byte_count);
+            identity.integer(function.source_body_bytes_complete ? 1U : 0U);
+            identity.integer(function.source_body_ranges.size());
+            for (const auto& range : function.source_body_ranges) {
+                append_source_address_identity(identity, model.source_manifest, range.absolute_start);
+                identity.integer(range.size_bytes);
+                identity.integer(range.instruction_count);
+                identity.component(range.content_id);
+                identity.integer(std::to_underlying(range.stability));
+            }
+        }
         identity.integer(function.operation_count);
         identity.integer(function.value_count);
     }
@@ -1042,7 +1098,8 @@ void append_source_address_identity(StableIdentityAccumulator& identity,
     identity.integer(model.statistics.call_input_queries);
     identity.integer(model.statistics.call_output_queries);
     identity.integer(model.statistics.pointer_propagation_depth);
-    return "psm-model-sha256-v12-" + identity.finish();
+    return std::string{has_source_body_manifest ? "psm-model-sha256-v13-" : "psm-model-sha256-v12-"} +
+           identity.finish();
 }
 
 /// Adds a context and bit interval to a frontier only when existing semantic evidence has one unique match.
@@ -1945,7 +2002,16 @@ struct DurableNodeIdentityMaterial final {
         }
         append_component(canonical, access.normalized_offset ? std::to_string(*access.normalized_offset) : "unknown");
     }
-    return "psm-function-content-sha256-v3-" + recode::core::hypothesis_digest_hex(canonical);
+    append_component(canonical, "source-body-manifest");
+    append_component(canonical, graph.source_body_manifest.manifest_id);
+    append_integer(canonical, graph.source_body_manifest.instruction_count);
+    append_integer(canonical, graph.source_body_manifest.exact_instruction_count);
+    append_integer(canonical, graph.source_body_manifest.observed_byte_count);
+    append_integer(canonical, graph.source_body_manifest.exact_byte_coverage_complete ? 1U : 0U);
+    append_integer(canonical, graph.source_body_manifest.complete_content_id.has_value() ? 1U : 0U);
+    if (graph.source_body_manifest.complete_content_id)
+        append_component(canonical, *graph.source_body_manifest.complete_content_id);
+    return "psm-function-content-sha256-v4-" + recode::core::hypothesis_digest_hex(canonical);
 }
 
 /// Converts a constant bit-vector to its signed value at the storage width without undefined shifts.
@@ -3568,6 +3634,8 @@ public:
             function_manifest.function_content_id = item.content_id;
             function_manifest.module_identity = item.module_identity;
             function_manifest.module_relative_entry = item.module_relative_entry;
+            populate_source_body_manifest(function_manifest, graph.source_body_manifest,
+                                          canonical_source_manifest);
             function_manifest.operation_count = graph.operations.size();
             function_manifest.value_count = graph.values.size();
             function_manifest.calling_convention_profile = graph.calling_convention_profile;
@@ -7591,6 +7659,31 @@ public:
                        static_cast<std::int64_t>(model->source_manifest.modules.size()));
         span.attribute("class_recovery.module_relative_function_count",
                        static_cast<std::int64_t>(module_relative_function_count));
+        std::uint64_t source_body_range_count{};
+        std::uint64_t source_body_observed_byte_count{};
+        const auto source_body_complete_function_count = std::ranges::count_if(
+            model->functions, [](const SemanticFunctionManifest& function) {
+                return function.source_body_bytes_complete;
+            });
+        /// Keeps telemetry aggregation bounded even if a provider reports an unrepresentable whole-program byte sum.
+        /// @param total Current aggregate before adding one function's coverage.
+        /// @param increment New range or byte count to include.
+        /// @return Exact sum when representable, otherwise the maximum unsigned counter value.
+        const auto saturating_add = [](std::uint64_t total, std::uint64_t increment) {
+            return increment > std::numeric_limits<std::uint64_t>::max() - total
+                       ? std::numeric_limits<std::uint64_t>::max() : total + increment;
+        };
+        for (const auto& function : model->functions) {
+            source_body_range_count = saturating_add(source_body_range_count, function.source_body_ranges.size());
+            source_body_observed_byte_count =
+                saturating_add(source_body_observed_byte_count, function.source_observed_byte_count);
+        }
+        span.attribute("class_recovery.source_body_complete_function_count",
+                       static_cast<std::int64_t>(source_body_complete_function_count));
+        span.attribute("class_recovery.source_body_range_count",
+                       static_cast<std::int64_t>(source_body_range_count));
+        span.attribute("class_recovery.source_body_observed_byte_count",
+                       static_cast<std::int64_t>(source_body_observed_byte_count));
         span.attribute("class_recovery.durable_node_identity_count",
                        static_cast<std::int64_t>(model->node_index.size()));
         span.attribute("class_recovery.local_fallback_identity_count",
@@ -7649,7 +7742,7 @@ public:
         telemetry::log_required(
             model->complete ? telemetry::Severity::info : telemetry::Severity::warning, "class_recovery",
             model->complete ? "Program Semantic Model build completed" : "Program Semantic Model build has frontiers",
-            std::array<telemetry::Field, 35>{
+            std::array<telemetry::Field, 38>{
                 telemetry::Field{"function_count", static_cast<std::int64_t>(model->statistics.functions_scanned)},
                 telemetry::Field{"machine_profile_function_count",
                                  static_cast<std::int64_t>(machine_profile_function_count)},
@@ -7657,6 +7750,11 @@ public:
                                  static_cast<std::int64_t>(model->source_manifest.modules.size())},
                 telemetry::Field{"module_relative_function_count",
                                  static_cast<std::int64_t>(module_relative_function_count)},
+                telemetry::Field{"source_body_complete_function_count",
+                                 static_cast<std::int64_t>(source_body_complete_function_count)},
+                telemetry::Field{"source_body_range_count", static_cast<std::int64_t>(source_body_range_count)},
+                telemetry::Field{"source_body_observed_byte_count",
+                                 static_cast<std::int64_t>(source_body_observed_byte_count)},
                 telemetry::Field{"durable_node_identity_count",
                                  static_cast<std::int64_t>(model->node_index.size())},
                 telemetry::Field{"local_fallback_identity_count",

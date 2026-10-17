@@ -7,7 +7,7 @@ An image-backed first CALLIND resolves to A. A writes B's entry address to a glo
 | Item | Value |
 |---|---|
 | Program identity | `vtable-feedback-two-step-v1` |
-| Model identity | `psm-model-sha256-v12-433b5a0919ddbd0a57966bc8ae0322316bd95e26553072d6d3536b0243bab6a2` |
+| Model identity | `psm-model-sha256-v13-3837e01c100dd77b314011edbb68a2374d6bc051efe58ceb9f9e2de76ed6c841` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 1 |
@@ -17,6 +17,18 @@ An image-backed first CALLIND resolves to A. A writes B's entry address to a glo
 | Current memory-state facts | 0 |
 | Call input / return queries | 1 / 1 |
 | Relations / fields / type uses / frontiers | 26 / 4 / 14 / 5 |
+| Source instructions / exact encodings / observed bytes | 11 / 0 / 0 B |
+| Source-body ranges / complete function encodings | 0 / 0 |
+
+## Source-body provenance
+
+Global DFG captures decoded instruction-byte coverage before releasing input bodies. Reports and snapshots retain only digests and address ranges, never raw encodings. A complete-body digest exists only when every in-scope instruction has exactly its declared number of bytes. Mapped ranges use module RVAs; unmapped ranges retain explicit absolute coordinates.
+
+| Function | Exact instructions / total | Observed bytes | Coverage | Complete body digest | Ranges |
+|---|---:|---:|---|---|---:|
+| `feedback_target_writer_A` | 0 / 2 | 0 B | partial | `unavailable` | 0 |
+| `feedback_field_reader_B` | 0 / 4 | 0 B | partial | `unavailable` | 0 |
+| `feedback_dispatch_driver` | 0 / 5 | 0 B | partial | `unavailable` | 0 |
 
 ## Captured per-function machine profiles
 

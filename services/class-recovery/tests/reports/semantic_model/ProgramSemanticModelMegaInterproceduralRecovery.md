@@ -7,7 +7,7 @@ Composed whole-program fixture: two discriminator-based object families and two 
 | Item | Value |
 |---|---|
 | Program identity | `program-semantic-model-mega-fixture-v1` |
-| Model identity | `psm-model-sha256-v12-4bbab56dcf3f8e114c672d3072a41176c6bda2810353c29c1644cad46cbe1f93` |
+| Model identity | `psm-model-sha256-v13-d12eb3e6b6274f48512afbe38cde9d6c4b9f17d93e9b37dcdd2d8a7f8899a6e2` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 14 |
 | Global DFG machine-data epoch | 0 |
@@ -17,6 +17,29 @@ Composed whole-program fixture: two discriminator-based object families and two 
 | Current memory-state facts | 0 |
 | Call input / return queries | 12 / 6 |
 | Relations / fields / type uses / frontiers | 346 / 31 / 171 / 11 |
+| Source instructions / exact encodings / observed bytes | 24 / 0 / 0 B |
+| Source-body ranges / complete function encodings | 0 / 0 |
+
+## Source-body provenance
+
+Global DFG captures decoded instruction-byte coverage before releasing input bodies. Reports and snapshots retain only digests and address ranges, never raw encodings. A complete-body digest exists only when every in-scope instruction has exactly its declared number of bytes. Mapped ranges use module RVAs; unmapped ranges retain explicit absolute coordinates.
+
+| Function | Exact instructions / total | Observed bytes | Coverage | Complete body digest | Ranges |
+|---|---:|---:|---|---|---:|
+| `psm_unknown_guard_caller` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
+| `psm_stack_pointer_callee` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
+| `psm_recursive_A` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `psm_shared_device_reader` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
+| `psm_recursive_C` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
+| `psm_weapon_guarded_caller` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `psm_ped_guarded_caller` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `psm_stack_pointer_caller` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
+| `psm_shared_object_reader` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
+| `psm_recursive_B` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
+| `psm_packed_lane_transform` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
+| `psm_standalone_configuration` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
+| `psm_vehicle_guarded_caller` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `psm_tool_guarded_caller` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
 
 ## Captured per-function machine profiles
 

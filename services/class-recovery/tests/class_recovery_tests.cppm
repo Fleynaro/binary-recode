@@ -9,6 +9,7 @@ module;
 export module recode.service.class_recovery.tests;
 
 import std;
+import recode.core.bytes;
 import recode.core.contracts.class_recovery;
 import recode.core.diagnostics;
 import recode.core.address;
@@ -408,6 +409,16 @@ export [[nodiscard]] std::string render_semantic_model_report(
             output << "\n_Showing " << rendered << " evenly sampled rows out of " << total
                    << "; model counts and test assertions cover the complete result._\n";
     };
+    std::uint64_t source_instruction_count{};
+    std::uint64_t source_exact_instruction_count{};
+    std::uint64_t source_observed_byte_count{};
+    std::uint64_t source_body_range_count{};
+    for (const auto& function : model.functions) {
+        source_instruction_count += function.source_instruction_count;
+        source_exact_instruction_count += function.source_exact_instruction_count;
+        source_observed_byte_count += function.source_observed_byte_count;
+        source_body_range_count += function.source_body_ranges.size();
+    }
     output << "# " << case_id << "\n\n" << description << "\n\n";
     output << "## Analysis manifest\n\n"
            << "| Item | Value |\n|---|---|\n"
@@ -425,7 +436,13 @@ export [[nodiscard]] std::string render_semantic_model_report(
            << "| Call input / return queries | " << model.statistics.call_input_queries << " / "
            << model.statistics.call_output_queries << " |\n"
            << "| Relations / fields / type uses / frontiers | " << model.relations.size() << " / " << model.fields.size()
-           << " / " << model.type_evidence.size() << " / " << model.frontiers.size() << " |\n";
+           << " / " << model.type_evidence.size() << " / " << model.frontiers.size() << " |\n"
+           << "| Source instructions / exact encodings / observed bytes | " << source_instruction_count << " / "
+           << source_exact_instruction_count << " / " << source_observed_byte_count << " B |\n"
+           << "| Source-body ranges / complete function encodings | " << source_body_range_count << " / "
+           << std::ranges::count_if(model.functions, [](const SemanticFunctionManifest& function) {
+                  return function.source_body_bytes_complete;
+              }) << " |\n";
     if (maximum_detail_rows != std::numeric_limits<std::size_t>::max())
         output << "| Detail rows per section | Up to " << maximum_detail_rows
                << "; oversized sections are evenly sampled |\n";
@@ -460,6 +477,58 @@ export [[nodiscard]] std::string render_semantic_model_report(
                            << std::format("{:x}", *function.module_relative_entry) << "` |\n";
             output << "\n";
         }
+    }
+    std::vector<std::size_t> source_body_functions;
+    for (std::size_t index = 0U; index < model.functions.size(); ++index)
+        if (!model.functions[index].source_body_manifest_id.empty())
+            source_body_functions.push_back(index);
+    if (!source_body_functions.empty()) {
+        output << "## Source-body provenance\n\n"
+                  "Global DFG captures decoded instruction-byte coverage before releasing input bodies. Reports and "
+                  "snapshots retain only digests and address ranges, never raw encodings. A complete-body digest "
+                  "exists only when every in-scope instruction has exactly its declared number of bytes. Mapped "
+                  "ranges use module RVAs; unmapped ranges retain explicit absolute coordinates.\n\n"
+                  "| Function | Exact instructions / total | Observed bytes | Coverage | Complete body digest | Ranges |\n"
+                  "|---|---:|---:|---|---|---:|\n";
+        const auto sampled_functions = sample_indexes(source_body_functions.size());
+        for (const auto selected_index : sampled_functions) {
+            const auto& function = model.functions[source_body_functions[selected_index]];
+            output << "| `" << escape_markdown_table_cell(function.function.entity.value()) << "` | "
+                   << function.source_exact_instruction_count << " / " << function.source_instruction_count << " | "
+                   << function.source_observed_byte_count << " B | "
+                   << (function.source_body_bytes_complete ? "complete" : "partial") << " | `"
+                   << (function.source_body_content_id
+                           ? escape_markdown_table_cell(*function.source_body_content_id) : "unavailable")
+                   << "` | " << function.source_body_ranges.size() << " |\n";
+        }
+        emit_sampling_note(source_body_functions.size(), sampled_functions.size());
+
+        std::vector<std::pair<std::size_t, std::size_t>> source_ranges;
+        for (const auto function_index : source_body_functions)
+            for (std::size_t range_index = 0U;
+                 range_index < model.functions[function_index].source_body_ranges.size(); ++range_index)
+                source_ranges.emplace_back(function_index, range_index);
+        if (!source_ranges.empty()) {
+            output << "\n| Function | Mapped start | Byte size | Instructions | Range digest | Stability |\n"
+                      "|---|---|---:|---:|---|---|\n";
+            const auto sampled_ranges = sample_indexes(source_ranges.size());
+            for (const auto selected_index : sampled_ranges) {
+                const auto [function_index, range_index] = source_ranges[selected_index];
+                const auto& function = model.functions[function_index];
+                const auto& range = function.source_body_ranges[range_index];
+                const auto start = range.module_identity && range.module_relative_start
+                                       ? *range.module_identity + "+0x" +
+                                             std::format("{:x}", *range.module_relative_start)
+                                       : recode::core::format_address(range.absolute_start);
+                output << "| `" << escape_markdown_table_cell(function.function.entity.value()) << "` | `"
+                       << escape_markdown_table_cell(start) << "` | " << range.size_bytes << " | "
+                       << range.instruction_count << " | `" << escape_markdown_table_cell(range.content_id) << "` | "
+                       << (range.stability == SemanticIdentityStability::canonical
+                               ? "module-relative" : "absolute fallback") << " |\n";
+            }
+            emit_sampling_note(source_ranges.size(), sampled_ranges.size());
+        }
+        output << "\n";
     }
     if (!model.external_lifetime_effect_contracts.empty()) {
         output << "## External lifetime-effect contracts\n\n"
@@ -2200,10 +2269,37 @@ export void verify_semantic_reports(
     return true;
 }
 
+/// Removes schema-v21 source-body coverage before reproducing the schema-v20 compatibility boundary.
+/// @param snapshot Deterministic schema-v21 JSON emitted by the production semantic snapshot encoder.
+/// @return Schema-v20 bytes with durable node/edge/storage identities retained, or no value when stale.
+export [[nodiscard]] std::optional<std::string> schema_v20_snapshot_from_v21(std::string snapshot) {
+    if (snapshot.find("\"schema\":21") == std::string::npos ||
+        !erase_json_property(snapshot, "source_body_manifest_id") ||
+        !erase_json_property(snapshot, "source_body_content_id") ||
+        !erase_json_property(snapshot, "source_instruction_count") ||
+        !erase_json_property(snapshot, "source_exact_instruction_count") ||
+        !erase_json_property(snapshot, "source_observed_byte_count") ||
+        !erase_json_property(snapshot, "source_body_bytes_complete") ||
+        !erase_json_property(snapshot, "source_body_ranges"))
+        return std::nullopt;
+    const auto marker = snapshot.find("\"schema\":21");
+    if (marker == std::string::npos)
+        return std::nullopt;
+    snapshot.replace(marker, std::string_view{"\"schema\":21"}.size(), "\"schema\":20");
+    return snapshot;
+}
+
 /// Removes durable node/edge/storage identity directories to reproduce the schema-v19 compatibility boundary.
-/// @param snapshot Deterministic schema-v20 JSON emitted by the production semantic snapshot encoder.
+/// @param snapshot Deterministic schema-v20 JSON emitted by the production semantic snapshot encoder, or the current
+/// schema-v21 bytes whose source-body fields are first removed by schema_v20_snapshot_from_v21.
 /// @return Schema-v19 bytes with module mappings retained and new identity fields removed, or no value when stale.
 export [[nodiscard]] std::optional<std::string> schema_v19_snapshot_from_v20(std::string snapshot) {
+    if (snapshot.find("\"schema\":21") != std::string::npos) {
+        auto schema_v20 = schema_v20_snapshot_from_v21(std::move(snapshot));
+        if (!schema_v20)
+            return std::nullopt;
+        snapshot = std::move(*schema_v20);
+    }
     if (snapshot.find("\"schema\":20") == std::string::npos ||
         !erase_json_property(snapshot, "cfg_edge_identities") ||
         !erase_json_property(snapshot, "global_storage_identities") ||
@@ -2223,7 +2319,8 @@ export [[nodiscard]] std::optional<std::string> schema_v19_snapshot_from_v20(std
 /// @param snapshot Deterministic schema-v19 JSON emitted by the production semantic snapshot encoder.
 /// @return Schema-v18 bytes with all earlier fields retained, or no value when the source shape is stale.
 export [[nodiscard]] std::optional<std::string> schema_v18_snapshot_from_v19(std::string snapshot) {
-    if (snapshot.find("\"schema\":20") != std::string::npos) {
+    if (snapshot.find("\"schema\":21") != std::string::npos ||
+        snapshot.find("\"schema\":20") != std::string::npos) {
         auto schema_v19 = schema_v19_snapshot_from_v20(std::move(snapshot));
         if (!schema_v19)
             return std::nullopt;
@@ -2245,7 +2342,8 @@ export [[nodiscard]] std::optional<std::string> schema_v18_snapshot_from_v19(std
 /// @param snapshot Deterministic schema-v19 JSON emitted by the production semantic snapshot encoder.
 /// @return Schema-v17 bytes with all pre-v18 fields retained, or no value when the source shape is stale.
 export [[nodiscard]] std::optional<std::string> schema_v17_snapshot_from_v18(std::string snapshot) {
-    if (snapshot.find("\"schema\":20") != std::string::npos ||
+    if (snapshot.find("\"schema\":21") != std::string::npos ||
+        snapshot.find("\"schema\":20") != std::string::npos ||
         snapshot.find("\"schema\":19") != std::string::npos) {
         auto schema_v18 = schema_v18_snapshot_from_v19(std::move(snapshot));
         if (!schema_v18)
@@ -2268,7 +2366,8 @@ export [[nodiscard]] std::optional<std::string> schema_v17_snapshot_from_v18(std
 /// @param snapshot Deterministic schema-v19 JSON emitted by the production semantic snapshot encoder.
 /// @return Schema-v16 bytes with all prior fields retained, or no value when the source shape is stale.
 export [[nodiscard]] std::optional<std::string> schema_v16_snapshot_from_v17(std::string snapshot) {
-    if (snapshot.find("\"schema\":20") != std::string::npos ||
+    if (snapshot.find("\"schema\":21") != std::string::npos ||
+        snapshot.find("\"schema\":20") != std::string::npos ||
         snapshot.find("\"schema\":19") != std::string::npos ||
         snapshot.find("\"schema\":18") != std::string::npos) {
         auto schema_v17 = schema_v17_snapshot_from_v18(std::move(snapshot));
@@ -2864,7 +2963,7 @@ TEST(ClassRecoveryHypothesisTest, ReplacesAndRemovesSameTypeAndFieldLayoutHypoth
 
     const auto encoded = service->encode_snapshot(**applied);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":20"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":21"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->model_id, (*applied)->model_id);
@@ -3150,7 +3249,7 @@ TEST(ClassRecoveryIdentityTest, ModuleRelativeFunctionAnchorSurvivesLoadBaseRelo
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":20"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":21"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->source_manifest, (*first_model)->source_manifest);
@@ -3188,6 +3287,141 @@ TEST(ClassRecoveryIdentityTest, ModuleRelativeFunctionAnchorSurvivesLoadBaseRelo
     collision_model.node_index.front().canonical_identity += "tampered";
     EXPECT_FALSE(service->encode_snapshot(collision_model))
         << "Snapshots must reject a stable digest whose persisted collision-verification bytes no longer match.";
+}
+
+/// Verifies source-byte fingerprints and mapped code ranges survive relocation and detect body-byte changes.
+/// The Low P-code stays identical while exact instruction bytes change, so provider-supplied image IDs alone cannot
+/// satisfy the identity assertions; a missing encoding must remain partial after snapshot reload.
+TEST(ClassRecoveryIdentityTest, CapturesMappedSourceBodyBytesAndCoverage) {
+    telemetry::SpanCaptureScope spans;
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    constexpr std::uint64_t first_base = 0xA00000U;
+    constexpr std::uint64_t relocated_base = 0xE00000U;
+    constexpr std::uint64_t function_rva = 0x1000U;
+    constexpr std::uint64_t image_size = 0x40000U;
+
+    /// Builds one semantic model while varying source bytes independently from the fixture's unchanged Low P-code.
+    /// @param load_base Current process mapping of the same source module.
+    /// @param first_opcode First instruction byte used to test source-body content invalidation.
+    /// @param omit_first_bytes Whether the provider leaves the first instruction encoding unavailable.
+    /// @param include_module_mapping Whether the source manifest maps the function into the image.
+    /// @return Immutable model with exact or partial source-byte provenance, or null after a recorded test failure.
+    const auto build_model = [&](std::uint64_t load_base, std::uint8_t first_opcode, bool omit_first_bytes,
+                                 bool include_module_mapping) {
+        auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+        auto input = arithmetic_fixture(load_base + function_rva);
+        for (std::size_t index = 0U; index < input.instructions.size(); ++index) {
+            auto& instruction = input.instructions[index];
+            instruction.architecture = "x86_64-source-fixture";
+            const auto byte = index == 0U ? first_opcode : static_cast<std::uint8_t>(0x90U + index);
+            instruction.bytes = recode::core::Bytes{
+                std::vector<std::uint8_t>(instruction.length, byte)};
+        }
+        if (omit_first_bytes)
+            input.instructions.front().bytes = recode::core::Bytes{};
+        const auto graph = global_dfg->build_function(input);
+        if (!graph) {
+            ADD_FAILURE() << graph.error().message;
+            return std::shared_ptr<const ProgramSemanticModel>{};
+        }
+        SemanticProgramSourceManifest source;
+        source.target_architecture_identity = "x86_64-windows-msvc-v1";
+        source.image_set_content_id = "sha256:provider-image-set-is-not-the-only-source-identity";
+        if (include_module_mapping)
+            source.modules.push_back(SemanticModuleImageMapping{
+                "source-body-image", "sha256:provider-module-id",
+                recode::core::Address{recode::core::AddressSpaceId{"ram"}, load_base}, image_size});
+        const auto built = service->build(*global_dfg, "source-body-provenance-v1", {}, source);
+        if (!built) {
+            ADD_FAILURE() << built.error().message;
+            return std::shared_ptr<const ProgramSemanticModel>{};
+        }
+        return *built;
+    };
+
+    const auto first = build_model(first_base, 0x90U, false, true);
+    const auto relocated = build_model(relocated_base, 0x90U, false, true);
+    const auto changed = build_model(first_base, 0xCCU, false, true);
+    const auto partial = build_model(first_base, 0x90U, true, true);
+    const auto unmapped = build_model(first_base, 0x90U, false, false);
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(relocated);
+    ASSERT_TRUE(changed);
+    ASSERT_TRUE(partial);
+    ASSERT_TRUE(unmapped);
+    ASSERT_EQ(first->functions.size(), 1U);
+    ASSERT_EQ(relocated->functions.size(), 1U);
+
+    const auto& first_function = first->functions.front();
+    const auto& relocated_function = relocated->functions.front();
+    EXPECT_EQ(first_function.source_body_manifest_id, relocated_function.source_body_manifest_id);
+    EXPECT_EQ(first_function.source_body_content_id, relocated_function.source_body_content_id);
+    EXPECT_EQ(first_function.function_content_id, relocated_function.function_content_id);
+    EXPECT_EQ(first->model_id, relocated->model_id);
+    ASSERT_EQ(first_function.source_body_ranges.size(), 1U);
+    ASSERT_EQ(relocated_function.source_body_ranges.size(), 1U);
+    const auto& first_range = first_function.source_body_ranges.front();
+    const auto& relocated_range = relocated_function.source_body_ranges.front();
+    EXPECT_EQ(first_range.module_identity, std::optional<std::string>{"source-body-image"});
+    EXPECT_EQ(first_range.module_relative_start, std::optional<std::uint64_t>{function_rva});
+    EXPECT_EQ(first_range.content_id, relocated_range.content_id);
+    EXPECT_EQ(first_range.absolute_start.offset, first_base + function_rva);
+    EXPECT_EQ(relocated_range.absolute_start.offset, relocated_base + function_rva);
+    EXPECT_EQ(first_function.source_instruction_count, 1U);
+    EXPECT_TRUE(first_function.source_body_bytes_complete);
+
+    EXPECT_NE(first_function.source_body_manifest_id, changed->functions.front().source_body_manifest_id);
+    EXPECT_NE(first_function.source_body_content_id, changed->functions.front().source_body_content_id);
+    EXPECT_NE(first_function.function_content_id, changed->functions.front().function_content_id);
+    EXPECT_NE(first->model_id, changed->model_id)
+        << "A changed source encoding must change provenance even when caller image labels and Low P-code match.";
+
+    const auto& partial_function = partial->functions.front();
+    EXPECT_FALSE(partial_function.source_body_bytes_complete);
+    EXPECT_FALSE(partial_function.source_body_content_id);
+    EXPECT_EQ(partial_function.source_exact_instruction_count, 0U);
+    EXPECT_EQ(partial_function.source_body_ranges.size(), 0U);
+    EXPECT_NE(partial_function.source_body_manifest_id, first_function.source_body_manifest_id);
+
+    const auto& unmapped_function = unmapped->functions.front();
+    ASSERT_EQ(unmapped_function.source_body_ranges.size(), 1U);
+    EXPECT_FALSE(unmapped_function.source_body_ranges.front().module_identity);
+    EXPECT_FALSE(unmapped_function.source_body_ranges.front().module_relative_start);
+    EXPECT_EQ(unmapped_function.source_body_ranges.front().stability, SemanticIdentityStability::absolute_fallback)
+        << "A source range without a provider image mapping must retain an explicit absolute fallback.";
+    const auto partial_encoded = service->encode_snapshot(*partial);
+    ASSERT_TRUE(partial_encoded) << partial_encoded.error().message;
+    const auto partial_decoded = service->decode_snapshot(*partial_encoded);
+    ASSERT_TRUE(partial_decoded) << partial_decoded.error().message;
+    EXPECT_FALSE((*partial_decoded)->functions.front().source_body_bytes_complete);
+    EXPECT_FALSE((*partial_decoded)->functions.front().source_body_content_id);
+
+    const auto encoded = service->encode_snapshot(*first);
+    ASSERT_TRUE(encoded) << encoded.error().message;
+    EXPECT_NE(encoded->find("\"schema\":21"), std::string::npos);
+    const auto decoded = service->decode_snapshot(*encoded);
+    ASSERT_TRUE(decoded) << decoded.error().message;
+    ASSERT_EQ((*decoded)->functions.front().source_body_ranges.size(), 1U);
+    EXPECT_EQ((*decoded)->functions.front().source_body_content_id, first_function.source_body_content_id);
+    EXPECT_EQ((*decoded)->functions.front().source_body_ranges.front(), first_range);
+    const auto schema_v20 = schema_v20_snapshot_from_v21(*encoded);
+    ASSERT_TRUE(schema_v20) << "The explicit migration fixture must remove all schema-v21 source-body fields.";
+    const auto decoded_v20 = service->decode_snapshot(*schema_v20);
+    ASSERT_TRUE(decoded_v20) << decoded_v20.error().message;
+    EXPECT_TRUE((*decoded_v20)->functions.front().source_body_manifest_id.empty());
+    EXPECT_TRUE((*decoded_v20)->functions.front().source_body_ranges.empty());
+
+    auto malformed = *first;
+    malformed.functions.front().source_body_ranges.front().module_relative_start = 0U;
+    EXPECT_FALSE(service->encode_snapshot(malformed))
+        << "Snapshot validation must reject a source range whose retained RVA disagrees with its mapped address.";
+    const auto body_span = std::ranges::find(spans.spans(), "class_recovery.build",
+                                             &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(body_span, spans.spans().end());
+    EXPECT_TRUE(std::ranges::any_of(body_span->attributes, [](const telemetry::Field& field) {
+        return field.key == "class_recovery.source_body_complete_function_count" &&
+               std::holds_alternative<std::int64_t>(field.value) && std::get<std::int64_t>(field.value) == 1;
+    })) << "Build telemetry should report aggregate exact-byte coverage without exposing binary contents.";
 }
 
 /// Verifies static global ranges retain module-relative identities across load-base changes and snapshot reload.
@@ -3482,7 +3716,7 @@ TEST(ClassRecoverySnapshotTest, PersistsInspectableFunctionMachineProfiles) {
 
     const auto encoded = service->encode_snapshot(**model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":20"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":21"), std::string::npos);
     EXPECT_NE(encoded->find("\"calling_convention_profile\""), std::string::npos);
     EXPECT_NE(encoded->find("\"machine_effect_profile\""), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
@@ -3578,7 +3812,7 @@ TEST(ClassRecoverySnapshotTest, PersistsAndValidatesBuildPolicyManifest) {
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":20"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":21"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     ASSERT_TRUE((*decoded)->build_policy_manifest);
@@ -3620,8 +3854,22 @@ TEST(ClassRecoverySnapshotTest, PersistsAndValidatesBuildPolicyManifest) {
     ASSERT_TRUE(migrated) << migrated.error().message;
     EXPECT_FALSE((*migrated)->build_policy_manifest)
         << "Schema v15 did not record these controls, so migration must preserve their unknown status.";
-    EXPECT_EQ((*migrated)->model_id, (*first_model)->model_id)
-        << "Adding provenance metadata does not reinterpret the semantic rows in an older snapshot.";
+    EXPECT_TRUE((*migrated)->model_id.starts_with("psm-model-sha256-v12-"))
+        << "The migrated snapshot must retain its historical content-ID algorithm because it has no body manifest.";
+    EXPECT_NE((*migrated)->model_id, (*first_model)->model_id)
+        << "A legacy snapshot without source-body facts cannot claim the current provenance-qualified identity.";
+    ASSERT_EQ((*migrated)->functions.size(), (*first_model)->functions.size());
+    EXPECT_EQ((*migrated)->functions.front().operation_count, (*first_model)->functions.front().operation_count);
+    EXPECT_EQ((*migrated)->functions.front().value_count, (*first_model)->functions.front().value_count);
+    EXPECT_EQ((*migrated)->occurrences.size(), (*first_model)->occurrences.size());
+    EXPECT_EQ((*migrated)->exact_value_groups.size(), (*first_model)->exact_value_groups.size());
+    EXPECT_EQ((*migrated)->semantic_domains.size(), (*first_model)->semantic_domains.size());
+    EXPECT_EQ((*migrated)->object_groups.size(), (*first_model)->object_groups.size());
+    EXPECT_EQ((*migrated)->fields.size(), (*first_model)->fields.size());
+    EXPECT_EQ((*migrated)->memory_state_facts.size(), (*first_model)->memory_state_facts.size());
+    EXPECT_EQ((*migrated)->relations.size(), (*first_model)->relations.size());
+    EXPECT_EQ((*migrated)->type_evidence.size(), (*first_model)->type_evidence.size())
+        << "Dropping provenance-only schema additions must leave every semantic row inventory unchanged.";
     EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
         if (span.name != "class_recovery.decode_snapshot" || span.outcome != "error")
             return false;
@@ -3908,7 +4156,7 @@ TEST(ClassRecoveryGuardContextIntegration, KeepsTypedDiscriminatorAtomsFunctionS
     EXPECT_EQ(reloaded.guard_alternatives.front().predicates.front().controlling_edge,
               reloaded.typed_predicates.front().controlling_edge);
 
-    EXPECT_NE(encoded->find("\"schema\":20"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":21"), std::string::npos);
     const auto schema_v12 = schema_v12_snapshot_from_v17(*encoded);
     ASSERT_TRUE(schema_v12);
     const auto decoded_v12 = service->decode_snapshot(*schema_v12);
@@ -4158,7 +4406,7 @@ TEST(ClassRecoveryGuardContextIntegration, RetainsMaskedGuardOperandAndConstantM
 
     const auto encoded = service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":20"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":21"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     const auto& restored = (*decoded)->contexts[field->context_id];
@@ -4293,7 +4541,7 @@ TEST(ClassRecoveryAddressExpressionIntegration, ReplacingThunkDeltaRebasesFields
 
     const auto before_snapshot = service->encode_snapshot(*before_model);
     ASSERT_TRUE(before_snapshot) << before_snapshot.error().message;
-    EXPECT_NE(before_snapshot->find("\"schema\":20"), std::string::npos);
+    EXPECT_NE(before_snapshot->find("\"schema\":21"), std::string::npos);
     const auto before_decoded = service->decode_snapshot(*before_snapshot);
     ASSERT_TRUE(before_decoded) << before_decoded.error().message;
     EXPECT_EQ((*before_decoded)->model_id, before_model->model_id)
@@ -4599,7 +4847,7 @@ TEST(ClassRecoveryAddressExpressionIntegration, ComposesAdjustorDeltaAcrossCallA
 
     const auto before_snapshot = service->encode_snapshot(*before_model);
     ASSERT_TRUE(before_snapshot) << before_snapshot.error().message;
-    EXPECT_NE(before_snapshot->find("\"schema\":20"), std::string::npos);
+    EXPECT_NE(before_snapshot->find("\"schema\":21"), std::string::npos);
     const auto before_decoded = service->decode_snapshot(*before_snapshot);
     ASSERT_TRUE(before_decoded) << before_decoded.error().message;
     EXPECT_TRUE(std::ranges::any_of((*before_decoded)->fields, [&](const auto& field) {
@@ -4613,7 +4861,7 @@ TEST(ClassRecoveryAddressExpressionIntegration, ComposesAdjustorDeltaAcrossCallA
     const auto decoded_v10 = service->decode_snapshot(*schema_v10);
     ASSERT_TRUE(decoded_v10) << decoded_v10.error().message;
     EXPECT_NE((*decoded_v10)->model_id.find("psm-model-sha256-v12-"), std::string::npos)
-        << "Legacy snapshots receive a digest for their decoded content before clients query them.";
+        << "Schema v10 has no source-body provenance fields, so decoding must use the legacy model identity domain.";
     EXPECT_FALSE(std::ranges::any_of((*decoded_v10)->fields, [](const auto& field) {
         return field.projection_source_field || field.projection_call_occurrence ||
                field.projection_actual_occurrence ||

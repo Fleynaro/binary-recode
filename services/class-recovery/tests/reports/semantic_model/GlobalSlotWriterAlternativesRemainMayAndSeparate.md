@@ -7,7 +7,7 @@ Two unrelated functions may store distinct object pointers into one global slot;
 | Item | Value |
 |---|---|
 | Program identity | `stress-global-slot-alternatives-v1` |
-| Model identity | `psm-model-sha256-v12-894c557ca3c6da4c4e7995f077c3b419d38e1f9b2012f0df3f0d67c44304c6ca` |
+| Model identity | `psm-model-sha256-v13-42a12b2834e0c3d71cb12b87ce49a4fa844eb6606d083da7e5c140cb8d99b419` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
@@ -17,6 +17,18 @@ Two unrelated functions may store distinct object pointers into one global slot;
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
 | Relations / fields / type uses / frontiers | 17 / 4 / 7 / 4 |
+| Source instructions / exact encodings / observed bytes | 3 / 0 / 0 B |
+| Source-body ranges / complete function encodings | 0 / 0 |
+
+## Source-body provenance
+
+Global DFG captures decoded instruction-byte coverage before releasing input bodies. Reports and snapshots retain only digests and address ranges, never raw encodings. A complete-body digest exists only when every in-scope instruction has exactly its declared number of bytes. Mapped ranges use module RVAs; unmapped ranges retain explicit absolute coordinates.
+
+| Function | Exact instructions / total | Observed bytes | Coverage | Complete body digest | Ranges |
+|---|---:|---:|---|---|---:|
+| `global_slot_writer_A` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
+| `global_slot_reader` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
+| `global_slot_writer_B` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
 
 ## Captured per-function machine profiles
 

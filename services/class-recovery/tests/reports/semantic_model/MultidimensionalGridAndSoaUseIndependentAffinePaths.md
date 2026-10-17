@@ -7,7 +7,7 @@ A two-dimensional array access carries independent row and column strides before
 | Item | Value |
 |---|---|
 | Program identity | `s1-11-grid-and-soa-v1` |
-| Model identity | `psm-model-sha256-v12-07eb2e1b13728c10fae7453b8021cfe1a342a234e7eb67777197972525e50467` |
+| Model identity | `psm-model-sha256-v13-d15e7623f43848d6362c12a974b4c571f2b7805c85b65b1b2db46a41cf6a579e` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
@@ -17,6 +17,17 @@ A two-dimensional array access carries independent row and column strides before
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
 | Relations / fields / type uses / frontiers | 58 / 7 / 24 / 0 |
+| Source instructions / exact encodings / observed bytes | 6 / 0 / 0 B |
+| Source-body ranges / complete function encodings | 0 / 0 |
+
+## Source-body provenance
+
+Global DFG captures decoded instruction-byte coverage before releasing input bodies. Reports and snapshots retain only digests and address ranges, never raw encodings. A complete-body digest exists only when every in-scope instruction has exactly its declared number of bytes. Mapped ranges use module RVAs; unmapped ranges retain explicit absolute coordinates.
+
+| Function | Exact instructions / total | Observed bytes | Coverage | Complete body digest | Ranges |
+|---|---:|---:|---|---|---:|
+| `struct_of_arrays_reader` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
+| `two_dimensional_grid_reader` | 0 / 5 | 0 B | partial | `unavailable` | 0 |
 
 ## Captured per-function machine profiles
 

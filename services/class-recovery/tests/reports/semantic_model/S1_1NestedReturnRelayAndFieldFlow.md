@@ -7,7 +7,7 @@ One RCX object is read, returned through two call-only relay functions, written 
 | Item | Value |
 |---|---|
 | Program identity | `stress-s1-1-return-relay-v1` |
-| Model identity | `psm-model-sha256-v12-a648299ce0d849c0a9930afa8c4c8e40bcd08ef873651fe7468176b8e2afaccc` |
+| Model identity | `psm-model-sha256-v13-9da586ad983a89a23aeb37eb027ac149c4d9abb97ca99476c485e38bd30285a2` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 0 |
@@ -17,6 +17,19 @@ One RCX object is read, returned through two call-only relay functions, written 
 | Current memory-state facts | 0 |
 | Call input / return queries | 1 / 2 |
 | Relations / fields / type uses / frontiers | 38 / 3 / 27 / 0 |
+| Source instructions / exact encodings / observed bytes | 14 / 0 / 0 B |
+| Source-body ranges / complete function encodings | 0 / 0 |
+
+## Source-body provenance
+
+Global DFG captures decoded instruction-byte coverage before releasing input bodies. Reports and snapshots retain only digests and address ranges, never raw encodings. A complete-body digest exists only when every in-scope instruction has exactly its declared number of bytes. Mapped ranges use module RVAs; unmapped ranges retain explicit absolute coordinates.
+
+| Function | Exact instructions / total | Observed bytes | Coverage | Complete body digest | Ranges |
+|---|---:|---:|---|---|---:|
+| `fx_relay_leaf` | 0 / 4 | 0 B | partial | `unavailable` | 0 |
+| `fx_relay_user` | 0 / 4 | 0 B | partial | `unavailable` | 0 |
+| `fx_relay_top` | 0 / 4 | 0 B | partial | `unavailable` | 0 |
+| `fx_relay_middle` | 0 / 2 | 0 B | partial | `unavailable` | 0 |
 
 ## Captured per-function machine profiles
 

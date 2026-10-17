@@ -7,7 +7,7 @@ A receiver vptr and a vtable slot are loaded from a read-only image region. Exac
 | Item | Value |
 |---|---|
 | Program identity | `relocation-virtual-dispatch-fixture-v1` |
-| Model identity | `psm-model-sha256-v12-428d63267006bf642d622fcb79e53e2acfc80087c5f10262e8d95a413dbf63df` |
+| Model identity | `psm-model-sha256-v13-1249ee628e104176e7ed7447fa763c6b42793909f83cb0297f77ae335aee4f3a` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 1 |
@@ -17,6 +17,19 @@ A receiver vptr and a vtable slot are loaded from a read-only image region. Exac
 | Current memory-state facts | 0 |
 | Call input / return queries | 2 / 0 |
 | Relations / fields / type uses / frontiers | 39 / 6 / 12 / 2 |
+| Source instructions / exact encodings / observed bytes | 18 / 0 / 0 B |
+| Source-body ranges / complete function encodings | 0 / 0 |
+
+## Source-body provenance
+
+Global DFG captures decoded instruction-byte coverage before releasing input bodies. Reports and snapshots retain only digests and address ranges, never raw encodings. A complete-body digest exists only when every in-scope instruction has exactly its declared number of bytes. Mapped ranges use module RVAs; unmapped ranges retain explicit absolute coordinates.
+
+| Function | Exact instructions / total | Observed bytes | Coverage | Complete body digest | Ranges |
+|---|---:|---:|---|---|---:|
+| `relocation_virtual_method_B` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relocation_virtual_method_A` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relocation_virtual_dispatch_caller` | 0 / 5 | 0 B | partial | `unavailable` | 0 |
+| `relative_relocation_virtual_dispatch_caller` | 0 / 7 | 0 B | partial | `unavailable` | 0 |
 
 ## Captured per-function machine profiles
 

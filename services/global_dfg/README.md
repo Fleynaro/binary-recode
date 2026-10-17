@@ -14,7 +14,9 @@ or retaining graph-body handles. The first page captures target and machine-data
 rejects later pages after either revision changes. Each entry includes the graph revision and basic operation/value/
 memory/call counts so clients can decide when to acquire a body through `get_local_graph`. Pages are capped at 4,096
 entries. `get_function_inventory_snapshot` remains available to compatibility clients that explicitly need all graph
-handles at once.
+handles at once. Each immutable graph also carries a digest-only source-body manifest captured before the builder
+releases its decoded instructions. It reports exact-byte coverage, a complete-body digest only when every instruction
+encoding is present, and contiguous exact-byte ranges; raw encodings are not copied into the derived graph metadata.
 
 ## Module map
 
@@ -43,7 +45,8 @@ GlobalDataFlowService consumes GlobalDfgFunctionInput snapshots. The builder der
 value, block, CFG-edge, call-site, memory-access, and sparse input identities. PHIs retain incoming edge slots, and
 local inputs are created only after real Low P-code operands demand them. Calls retain opaque state barriers even when
 no target is known; provider-supplied exceptional handler routes remain separately typed beside the normal call return,
-without inferring exception classes or catch predicates. Schema-v6 CFG edges retain typed SSA predicates for simple
+without inferring exception classes or catch predicates. Schema-v7 CFG graphs also retain digest-only source-body
+coverage and exact instruction ranges; schema-v6 CFG edges retain typed SSA predicates for simple
 comparisons, including exact operand identities, widths, signedness, BOOL_NEGATE, and taken/fallthrough polarity;
 unsupported compound guards remain untyped. They also distinguish exceptional routes and derived direct-call
 no-return exits. Updating call targets changes only the virtual interprocedural relation and its reverse caller
@@ -56,9 +59,10 @@ explicit local successors stays local control flow.
 
 `replace_machine_data` and `read_machine_data` expose a separate revision-pinned view of loader-mapped bytes. Reads
 return covered chunks only, preserve unmapped gaps, and carry relocation formulas plus optional region byte order;
-they do not zero-fill holes or infer pointers from relocation placeholders. Portable snapshot schema v4 persists the
-image map, typed successor routes, and function no-return metadata while the decoder continues to accept
-schema-v1/v2/v3 snapshots. Graphs also derive a typed non-returning call edge when an exact direct `CALL` target is
+they do not zero-fill holes or infer pointers from relocation placeholders. Portable snapshot schema v5 persists the
+image map, typed successor routes, function no-return metadata, and digest-only source-body coverage while the decoder
+continues to accept schema-v1/v2/v3/v4 snapshots. Older snapshots retain their graph facts but explicitly lack source
+byte provenance. Graphs also derive a typed non-returning call edge when an exact direct `CALL` target is
 installed, every function identity
 at that entry is explicitly marked no-return, and no residual target remains. Batch loads and target returnability
 updates re-evaluate direct callers atomically; indirect calls and ambiguous entry aliases keep their normal route.

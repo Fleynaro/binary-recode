@@ -49,6 +49,8 @@ using recode::core::contracts::GlobalDfgRelocationKind;
 using recode::core::contracts::GlobalDfgMachineEffectProfile;
 using recode::core::contracts::GlobalDfgPortableCallTargetSet;
 using recode::core::contracts::GlobalDfgPortableSnapshot;
+using recode::core::contracts::GlobalDfgSourceBodyManifest;
+using recode::core::contracts::GlobalDfgSourceBodyRange;
 using Json = nlohmann::json;
 
 /// Produces a portable diagnostic without exposing malformed snapshot contents to logs or callers.
@@ -74,6 +76,49 @@ using Json = nlohmann::json;
     if (space.empty())
         throw std::invalid_argument("address space is empty");
     return Address{AddressSpaceId{space}, value.at("offset").get<std::uint64_t>()};
+}
+
+/// Encodes validated digest-only source-body provenance without writing provider-owned raw instruction bytes.
+/// @param manifest Body coverage and digest facts retained by a built local graph.
+/// @return Portable object containing only digests, counts, addresses, and exact-range widths.
+[[nodiscard]] Json encode_source_body_manifest(const GlobalDfgSourceBodyManifest& manifest) {
+    Json ranges = Json::array();
+    for (const auto& range : manifest.exact_ranges)
+        ranges.push_back(Json{{"start", encode_address(range.start)}, {"sizeBytes", range.size_bytes},
+                              {"instructionCount", range.instruction_count}, {"contentId", range.content_id}});
+    return Json{{"manifestId", manifest.manifest_id},
+                {"completeContentId", manifest.complete_content_id ? Json(*manifest.complete_content_id) : Json{}},
+                {"instructionCount", manifest.instruction_count},
+                {"exactInstructionCount", manifest.exact_instruction_count},
+                {"observedByteCount", manifest.observed_byte_count},
+                {"exactByteCoverageComplete", manifest.exact_byte_coverage_complete},
+                {"exactRanges", std::move(ranges)}};
+}
+
+/// Decodes bounded digest-only source provenance and rejects inconsistent coverage claims.
+/// @param value JSON object containing body identity, coverage counts, and exact code ranges.
+/// @return Structurally validated source-body provenance suitable for local graph restoration.
+[[nodiscard]] GlobalDfgSourceBodyManifest decode_source_body_manifest(const Json& value) {
+    if (!value.is_object() || !value.contains("exactRanges") || !value.at("exactRanges").is_array() ||
+        value.at("exactRanges").size() > 1000000U)
+        throw std::invalid_argument("source-body manifest has invalid range coverage");
+    GlobalDfgSourceBodyManifest manifest;
+    manifest.manifest_id = value.at("manifestId").get<std::string>();
+    if (!value.at("completeContentId").is_null())
+        manifest.complete_content_id = value.at("completeContentId").get<std::string>();
+    manifest.instruction_count = value.at("instructionCount").get<std::uint64_t>();
+    manifest.exact_instruction_count = value.at("exactInstructionCount").get<std::uint64_t>();
+    manifest.observed_byte_count = value.at("observedByteCount").get<std::uint64_t>();
+    manifest.exact_byte_coverage_complete = value.at("exactByteCoverageComplete").get<bool>();
+    manifest.exact_ranges.reserve(value.at("exactRanges").size());
+    for (const auto& encoded_range : value.at("exactRanges")) {
+        manifest.exact_ranges.push_back(GlobalDfgSourceBodyRange{
+            decode_address(encoded_range.at("start")), encoded_range.at("sizeBytes").get<std::uint64_t>(),
+            encoded_range.at("instructionCount").get<std::uint64_t>(), encoded_range.at("contentId").get<std::string>()});
+    }
+    if (!recode::core::contracts::global_dfg_source_body_manifest_is_valid(manifest))
+        throw std::invalid_argument("source-body manifest is inconsistent");
+    return manifest;
 }
 
 /// Encodes one mapped byte region while keeping gaps and section permissions explicit.
@@ -472,6 +517,8 @@ using Json = nlohmann::json;
                 {"effectProfile", encode_effect_profile(input.effect_profile)},
                 {"callingConventionProfile", encode_calling_convention_profile(input.calling_convention_profile)},
                 {"memoryBigEndian", input.memory_big_endian ? Json(*input.memory_big_endian) : Json{}},
+                {"sourceBodyManifest", input.source_body_manifest
+                     ? encode_source_body_manifest(*input.source_body_manifest) : Json{}},
                 {"explicitSuccessors", std::move(successors)},
                 {"instructions", std::move(instructions)}};
 }
@@ -495,6 +542,12 @@ using Json = nlohmann::json;
         if (!value.at("memoryBigEndian").is_boolean())
             throw std::invalid_argument("function memory byte order is invalid");
         input.memory_big_endian = value.at("memoryBigEndian").get<bool>();
+    }
+    if (schema_version >= 5U) {
+        if (!value.contains("sourceBodyManifest"))
+            throw std::invalid_argument("schema-v5 function has no source-body manifest field");
+        if (!value.at("sourceBodyManifest").is_null())
+            input.source_body_manifest = decode_source_body_manifest(value.at("sourceBodyManifest"));
     }
     for (const auto& successor_value : value.at("explicitSuccessors")) {
         const auto predicate = successor_value.at("predicate").get<std::uint8_t>();
@@ -540,17 +593,22 @@ export namespace recode::services::global_dfg {
 
 /// Encodes function-local Low P-code inputs and target overlays in deterministic schema-versioned JSON.
 /// @param snapshot Portable function and call-target records to encode.
-/// @return Stable JSON text or an invalid-argument diagnostic when the schema cannot be represented.
+/// @return Stable JSON text or an invalid-argument diagnostic when the schema or source-body facts are invalid.
 [[nodiscard]] recode::core::Result<std::string> encode_global_dfg_snapshot(
     const recode::core::contracts::GlobalDfgPortableSnapshot& snapshot) {
     using namespace recode::services::global_dfg::snapshot_detail;
     try {
-        if (snapshot.schema_version != 4U)
+        if (snapshot.schema_version != 5U)
             return std::unexpected(invalid_snapshot_error());
         std::vector<const GlobalDfgFunctionInput*> functions;
         functions.reserve(snapshot.functions.size());
-        for (const auto& function : snapshot.functions)
+        for (const auto& function : snapshot.functions) {
+            if (function.source_body_manifest &&
+                !recode::core::contracts::global_dfg_source_body_manifest_is_valid(
+                    *function.source_body_manifest))
+                return std::unexpected(invalid_snapshot_error());
             functions.push_back(&function);
+        }
         std::ranges::sort(functions, [](const auto* left, const auto* right) {
             return function_order_key(left->function.key) < function_order_key(right->function.key);
         });
@@ -637,7 +695,8 @@ decode_global_dfg_snapshot(std::string_view encoded_snapshot) {
     try {
         const auto root = Json::parse(encoded_snapshot);
         const auto schema_version = root.at("schemaVersion").get<std::uint32_t>();
-        if ((schema_version != 1U && schema_version != 2U && schema_version != 3U && schema_version != 4U) ||
+        if ((schema_version != 1U && schema_version != 2U && schema_version != 3U && schema_version != 4U &&
+             schema_version != 5U) ||
             !root.at("functions").is_array() || !root.at("callTargets").is_array() ||
             root.at("functions").size() > maximum_function_count ||
             root.at("callTargets").size() > maximum_target_count)

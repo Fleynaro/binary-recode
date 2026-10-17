@@ -7,7 +7,7 @@ A pointer field LOAD returns a child object through one function, while another 
 | Item | Value |
 |---|---|
 | Program identity | `stress-s1-4-child-return-v1` |
-| Model identity | `psm-model-sha256-v12-2d0e550ac41fdd5dcfd7f9cead6aa6ee90eccaed8a9f794ed137bb1938cfc8a0` |
+| Model identity | `psm-model-sha256-v13-c01ea6dc3d73102d52bbce6f83cfa3188626a2510a675ea183efde766d7f377b` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
@@ -17,6 +17,18 @@ A pointer field LOAD returns a child object through one function, while another 
 | Current memory-state facts | 0 |
 | Call input / return queries | 3 / 4 |
 | Relations / fields / type uses / frontiers | 71 / 4 / 59 / 1 |
+| Source instructions / exact encodings / observed bytes | 17 / 0 / 0 B |
+| Source-body ranges / complete function encodings | 0 / 0 |
+
+## Source-body provenance
+
+Global DFG captures decoded instruction-byte coverage before releasing input bodies. Reports and snapshots retain only digests and address ranges, never raw encodings. A complete-body digest exists only when every in-scope instruction has exactly its declared number of bytes. Mapped ranges use module RVAs; unmapped ranges retain explicit absolute coordinates.
+
+| Function | Exact instructions / total | Observed bytes | Coverage | Complete body digest | Ranges |
+|---|---:|---:|---|---|---:|
+| `s1_4_child_return_caller` | 0 / 9 | 0 B | partial | `unavailable` | 0 |
+| `s1_4_get_next` | 0 / 4 | 0 B | partial | `unavailable` | 0 |
+| `s1_4_choose_next_or_self` | 0 / 4 | 0 B | partial | `unavailable` | 0 |
 
 ## Captured per-function machine profiles
 

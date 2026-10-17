@@ -3,6 +3,8 @@
 This directory contains contract tests for sparse local graphs, CFG edge identity, SSA values, conservative effects,
 late target links, profile-driven partial-register composition, stack-boundary conservatism, byte-addressed memory
 fragments, contextual tag filtering, persistence, scale, telemetry, and report output.
+`GlobalDfgLocalGraph.CapturesSourceBodyContentAndCoverage` additionally verifies relocation-stable, digest-only
+instruction-byte provenance, exact contiguous ranges, and explicit missing/partial encoding coverage.
 
 - [BOUNDARY_INTEGRATION_TEST_PLAN.md](BOUNDARY_INTEGRATION_TEST_PLAN.md) proposes ten additional realistic boundary
   scenarios, with priorities, distinct coverage gaps, semantic/traversal assertions, and report requirements.
@@ -22,7 +24,7 @@ fragments, contextual tag filtering, persistence, scale, telemetry, and report o
   convergence, nested signed pointer-offset normalization, nested and compound-negation tag compatibility,
   dominance/control dependence, and malformed persistence rollback. `GlobalDfgLocalGraph.ExceptionalCallSuccessorIsTypedAndPreservesNormalContinuation`
   checks that provider-supplied exceptional routes are separately typed from implicit normal call returns, round-trip
-  through schema-v4 snapshots, and default to normal when an older snapshot lacks the new tag. Its companion
+  through schema-v5 snapshots, and default to normal when an older snapshot lacks the new tag. Its companion
   `GlobalDfgLocalGraph.KnownDirectNoReturnTargetRebuildsCallersAndRestoresUnknownContinuation` checks incremental
   publication, no-return state changes, removal, a typed no-return edge, and telemetry; `BatchNoReturnTargetsAreOrderIndependentAndAliasConservative`
   checks complete-catalog batch building, portable reload, and a returning alias that must keep continuation open.

@@ -7,7 +7,7 @@ An exact-address external effect contract states that the call cannot end an exi
 | Item | Value |
 |---|---|
 | Program identity | `external-lifetime-contract-no-end-v1` |
-| Model identity | `psm-model-sha256-v12-7eb1a319a9627189fe8ec7bdc3e0d615a64a0e77f03c9305361a1f4a1cff7f6d` |
+| Model identity | `psm-model-sha256-v13-ecc8555d29ec0e7d52846cac8187c5d11ca41edff972105731a6dc36ff7f2ba2` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
@@ -17,6 +17,16 @@ An exact-address external effect contract states that the call cannot end an exi
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
 | Relations / fields / type uses / frontiers | 20 / 2 / 6 / 1 |
+| Source instructions / exact encodings / observed bytes | 1 / 0 / 0 B |
+| Source-body ranges / complete function encodings | 0 / 0 |
+
+## Source-body provenance
+
+Global DFG captures decoded instruction-byte coverage before releasing input bodies. Reports and snapshots retain only digests and address ranges, never raw encodings. A complete-body digest exists only when every in-scope instruction has exactly its declared number of bytes. Mapped ranges use module RVAs; unmapped ranges retain explicit absolute coordinates.
+
+| Function | Exact instructions / total | Observed bytes | Coverage | Complete body digest | Ranges |
+|---|---:|---:|---|---|---:|
+| `external_lifetime_contract_reader` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
 
 ## External lifetime-effect contracts
 

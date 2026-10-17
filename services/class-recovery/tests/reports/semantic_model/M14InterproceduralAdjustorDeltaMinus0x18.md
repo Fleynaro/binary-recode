@@ -7,7 +7,7 @@ Replacing the thunk adjustment with -0x18 changes the same callee field route to
 | Item | Value |
 |---|---|
 | Program identity | `m14-interprocedural-adjustor-v1` |
-| Model identity | `psm-model-sha256-v12-234ea38a6726767c3babaa8c7bc62cf5f6e9879300ed863ab2cdd99cb099c4cd` |
+| Model identity | `psm-model-sha256-v13-b10de91cddac8ef736e44c93259cd6daa4c7409bfce084afa2eb9c24de8723d4` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
@@ -17,6 +17,17 @@ Replacing the thunk adjustment with -0x18 changes the same callee field route to
 | Current memory-state facts | 0 |
 | Call input / return queries | 1 / 0 |
 | Relations / fields / type uses / frontiers | 21 / 2 / 10 / 0 |
+| Source instructions / exact encodings / observed bytes | 2 / 0 / 0 B |
+| Source-body ranges / complete function encodings | 0 / 0 |
+
+## Source-body provenance
+
+Global DFG captures decoded instruction-byte coverage before releasing input bodies. Reports and snapshots retain only digests and address ranges, never raw encodings. A complete-body digest exists only when every in-scope instruction has exactly its declared number of bytes. Mapped ranges use module RVAs; unmapped ranges retain explicit absolute coordinates.
+
+| Function | Exact instructions / total | Observed bytes | Coverage | Complete body digest | Ranges |
+|---|---:|---:|---|---|---:|
+| `m14_adjusted_base_method` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
+| `m14_adjustor_thunk` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
 
 ## Captured per-function machine profiles
 

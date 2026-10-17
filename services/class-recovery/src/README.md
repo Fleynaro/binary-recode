@@ -10,8 +10,8 @@ semantic model.
   provenance, conservative relation aggregation, function-scoped typed guard atoms, compact occurrence postings, and
   paged node/group/field/relation explanation queries. Its `apply_user_hypotheses` projection API replaces the full
   client `SameType`/field-layout set while retaining separately marked hypothesis-strength rows beside machine facts.
-  Version 2 function fingerprints include ABI and machine-effect profiles as well as machine graph facts; version 12
-  model identities use a bounded-memory digest chain over canonical semantic rows and exclude
+  Version 4 function fingerprints include ABI and machine-effect profiles, machine graph facts, and digest-only
+  source-body coverage; new version 13 model identities use a bounded-memory digest chain over canonical semantic rows and exclude
   process-local snapshot counters. Published models pin machine-data image revisions alongside
   graph and call-target revisions. A bounded static-image evaluator follows supported CALLIND target expressions
   through local reaching stores, exact read-only non-executable image loads, and absolute or place-relative
@@ -37,8 +37,8 @@ semantic model.
   original observation, actual argument occurrence, callsite, context, and weakest certainty. Guarded, computed,
   affine-indexed, cyclic, and ambiguous routes are not projected by this bounded rule and remain visible as local
   callee evidence for later solver stages.
-- [semantic_snapshot_codec.cppm](semantic_snapshot_codec.cppm) writes deterministic schema-v20 value-only model
-  generations and reads schemas v2-v20 independently of source graph residency. The optional source manifest retains
+- [semantic_snapshot_codec.cppm](semantic_snapshot_codec.cppm) writes deterministic schema-v21 value-only model
+  generations and reads schemas v2-v21 independently of source graph residency. The optional source manifest retains
   target architecture, whole-image-set identity, and canonically ordered module content/mapping facts; mapped function
   manifests record module identity and RVA. Durable node and CFG-edge anchors store only node/edge-local descriptors;
   their function owner is reconstructed from the deduplicated manifest when validating snapshot digests. Snapshot
@@ -55,7 +55,7 @@ semantic model.
   rebasing, and mask projection visible without per-operation logs. Static-dispatch feedback rounds, productive rounds,
   and target-expression evaluations are also bounded aggregate telemetry fields.
 - Build policy may include exact-address external lifetime-effect contracts. These contracts are content-qualified in
-  current schema-v20 snapshots and can state that an external target does or does not end existing object lifetimes; memory,
+  current schema-v21 snapshots and can state that an external target does or does not end existing object lifetimes; memory,
   allocation, exception, and return effects remain outside this narrow capability.
 - Typed guard projection recognizes bounded width-preserving COPY/CAST and constant INT_AND chains. It records the
   original compared SSA value and composed operand mask, so a packed discriminator is not reduced to an anonymous

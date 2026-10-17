@@ -7,7 +7,7 @@ The same numeric absolute address is accessed through process-wide memory and an
 | Item | Value |
 |---|---|
 | Program identity | `stress-static-tls-stack-origins-v1` |
-| Model identity | `psm-model-sha256-v12-3d3f33649fb3b9dd5759d7dabca34f4d0c30124e4340876bd18770b8f1d201f7` |
+| Model identity | `psm-model-sha256-v13-f45b079e9166bb3855b75b572a8c7d5be99f00b74a4926b4275479d3528d563f` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
@@ -17,6 +17,22 @@ The same numeric absolute address is accessed through process-wide memory and an
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
 | Relations / fields / type uses / frontiers | 55 / 7 / 12 / 3 |
+| Source instructions / exact encodings / observed bytes | 25 / 0 / 0 B |
+| Source-body ranges / complete function encodings | 0 / 0 |
+
+## Source-body provenance
+
+Global DFG captures decoded instruction-byte coverage before releasing input bodies. Reports and snapshots retain only digests and address ranges, never raw encodings. A complete-body digest exists only when every in-scope instruction has exactly its declared number of bytes. Mapped ranges use module RVAs; unmapped ranges retain explicit absolute coordinates.
+
+| Function | Exact instructions / total | Observed bytes | Coverage | Complete body digest | Ranges |
+|---|---:|---:|---|---|---:|
+| `absolute_global_slot_writer` | 0 / 2 | 0 B | partial | `unavailable` | 0 |
+| `stack_frame_flags_writer` | 0 / 5 | 0 B | partial | `unavailable` | 0 |
+| `tls_slot_reader` | 0 / 2 | 0 B | partial | `unavailable` | 0 |
+| `stack_frame_flags_reader` | 0 / 5 | 0 B | partial | `unavailable` | 0 |
+| `absolute_global_slot_reader` | 0 / 2 | 0 B | partial | `unavailable` | 0 |
+| `dynamically_realigned_stack_reader` | 0 / 7 | 0 B | partial | `unavailable` | 0 |
+| `tls_slot_writer` | 0 / 2 | 0 B | partial | `unavailable` | 0 |
 
 ## Captured per-function machine profiles
 

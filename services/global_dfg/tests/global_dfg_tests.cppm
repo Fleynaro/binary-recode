@@ -13,6 +13,7 @@ export module global_dfg.tests;
 
 import std;
 import recode.core.address;
+import recode.core.bytes;
 import recode.core.contracts.global_dfg;
 import recode.core.data_type;
 import recode.core.flow;
@@ -33,6 +34,162 @@ namespace recode::services::global_dfg::tests {
 using namespace recode::core;
 using namespace recode::core::contracts;
 namespace telemetry = recode::runtime::telemetry;
+
+/// Captures exact decoded source bytes as digest-only provenance and reports incomplete byte coverage truthfully.
+/// The two complete bodies share function-relative coordinates but use different process bases; the incomplete body
+/// proves a partial encoding cannot be promoted to a complete source-content identity.
+TEST(GlobalDfgLocalGraph, CapturesSourceBodyContentAndCoverage) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t first_entry = 0x1000U;
+    constexpr std::uint64_t relocated_entry = 0x5000U;
+
+    /// Builds a two-instruction body with caller-selected first-instruction byte coverage.
+    /// @param entry Function and instruction base used to compare function-relative source coordinates.
+    /// @param first_byte Exact first opcode byte used to distinguish machine-body changes from equal Low P-code.
+    /// @param first_byte_count Number of first-instruction bytes supplied: zero, partial, or the declared full width.
+    /// @return Immutable source-body digest manifest created by the production builder.
+    const auto build_manifest = [](std::uint64_t entry, std::uint8_t first_byte, std::size_t first_byte_count) {
+        const auto destination = storage("unique", 0x20U, 8U);
+        auto first = one_operation_instruction(
+            "source_body_manifest", "ram", entry,
+            operation(PcodeOpcode::copy, destination, {storage("register", 0x00U, 8U)}));
+        first.architecture = "x86_64-test";
+        first.length = 2U;
+        if (first_byte_count != 0U) {
+            std::vector<std::uint8_t> encoding{first_byte};
+            encoding.resize(first_byte_count, 0x47U);
+            first.bytes = recode::core::Bytes{std::move(encoding)};
+        }
+
+        auto second = one_operation_instruction(
+            "source_body_manifest", "ram", entry + 2U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow());
+        second.architecture = "x86_64-test";
+        second.bytes = recode::core::Bytes{std::vector<std::uint8_t>{0xC3U}};
+        auto input = function_input("source_body_manifest", "ram", entry, {std::move(first), std::move(second)});
+        GlobalDataFlowService service;
+        const auto graph = service.build_function(input);
+        EXPECT_TRUE(graph) << (graph ? std::string{} : graph.error().message);
+        return graph ? std::optional<GlobalDfgSourceBodyManifest>{(*graph)->source_body_manifest} : std::nullopt;
+    };
+
+    const auto first = build_manifest(first_entry, 0x90U, 2U);
+    const auto relocated = build_manifest(relocated_entry, 0x90U, 2U);
+    const auto changed = build_manifest(first_entry, 0xCCU, 2U);
+    const auto incomplete = build_manifest(first_entry, 0x90U, 0U);
+    const auto partial = build_manifest(first_entry, 0x90U, 1U);
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(relocated);
+    ASSERT_TRUE(changed);
+    ASSERT_TRUE(incomplete);
+    ASSERT_TRUE(partial);
+
+    EXPECT_EQ(first->manifest_id, relocated->manifest_id)
+        << "Function-relative source coordinates must remove only the process load-base difference.";
+    EXPECT_EQ(first->complete_content_id, relocated->complete_content_id);
+    ASSERT_EQ(first->exact_ranges.size(), 1U);
+    ASSERT_EQ(relocated->exact_ranges.size(), 1U);
+    EXPECT_EQ(first->exact_ranges.front().content_id, relocated->exact_ranges.front().content_id);
+    EXPECT_EQ(first->exact_ranges.front().start.offset, first_entry);
+    EXPECT_EQ(relocated->exact_ranges.front().start.offset, relocated_entry);
+    EXPECT_EQ(first->exact_ranges.front().size_bytes, 3U);
+    EXPECT_EQ(first->exact_ranges.front().instruction_count, 2U);
+    EXPECT_TRUE(first->exact_byte_coverage_complete);
+    EXPECT_EQ(first->exact_instruction_count, 2U);
+    EXPECT_EQ(first->observed_byte_count, 3U);
+    ASSERT_TRUE(first->complete_content_id);
+    EXPECT_NE(first->complete_content_id, changed->complete_content_id)
+        << "Changing source opcodes must affect provenance even when the decoded Low P-code stays fixed.";
+    EXPECT_NE(first->manifest_id, changed->manifest_id);
+
+    EXPECT_FALSE(incomplete->exact_byte_coverage_complete);
+    EXPECT_FALSE(incomplete->complete_content_id);
+    EXPECT_EQ(incomplete->instruction_count, 2U);
+    EXPECT_EQ(incomplete->exact_instruction_count, 1U);
+    EXPECT_EQ(incomplete->observed_byte_count, 1U);
+    ASSERT_EQ(incomplete->exact_ranges.size(), 1U);
+    EXPECT_EQ(incomplete->exact_ranges.front().start.offset, first_entry + 2U)
+        << "A missing encoding splits the exact source range instead of filling a synthetic byte.";
+    EXPECT_FALSE(partial->exact_byte_coverage_complete);
+    EXPECT_FALSE(partial->complete_content_id);
+    EXPECT_EQ(partial->exact_instruction_count, 1U);
+    EXPECT_EQ(partial->observed_byte_count, 2U);
+    ASSERT_EQ(partial->exact_ranges.size(), 1U);
+    EXPECT_EQ(partial->exact_ranges.front().start.offset, first_entry + 2U)
+        << "A nonempty but short encoding must also be excluded from the exact-byte range directory.";
+    EXPECT_NE(partial->manifest_id, incomplete->manifest_id)
+        << "Partial byte observations remain in the provenance digest even though they cannot prove exact content.";
+
+    const auto captured_span = std::ranges::find(spans.spans(), "global_dfg.build_local_graph",
+                                                 &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(captured_span, spans.spans().end());
+    EXPECT_TRUE(std::ranges::any_of(captured_span->attributes, [](const telemetry::Field& field) {
+        return field.key == "recode.global_dfg.source_body.bytes_complete" &&
+               std::holds_alternative<bool>(field.value) && std::get<bool>(field.value);
+    })) << "The graph build span must expose bounded source-byte coverage without logging raw bytes.";
+}
+
+/// Verifies portable Global DFG snapshots preserve body digests, reject malformed provenance, and omit raw encodings.
+/// A fresh graph builder cannot reproduce decoder metadata after reload, so the schema-v5 digest record must carry
+/// that provenance and keep downstream content-qualified semantic references stable.
+TEST(GlobalDfgSnapshot, PreservesDigestOnlySourceBodyManifest) {
+    constexpr std::uint64_t entry = 0x81000U;
+    auto first = one_operation_instruction(
+        "portable_source_body", "ram", entry,
+        operation(PcodeOpcode::copy, storage("unique", 0x20U, 8U), {storage("register", 0U, 8U)}));
+    first.length = 2U;
+    first.architecture = "x86_64-portable-test";
+    first.instruction_mask = {0xffU, 0xf0U};
+    first.bytes = recode::core::Bytes{std::vector<std::uint8_t>{0xa7U, 0x1cU}};
+    auto second = one_operation_instruction(
+        "portable_source_body", "ram", entry + 2U,
+        operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow());
+    second.architecture = "x86_64-portable-test";
+    second.bytes = recode::core::Bytes{std::vector<std::uint8_t>{0xc3U}};
+    auto input = function_input("portable_source_body", "ram", entry, {std::move(first), std::move(second)});
+
+    GlobalDataFlowService source_service;
+    const auto source_graph = source_service.build_function(input);
+    ASSERT_TRUE(source_graph) << (source_graph ? std::string{} : source_graph.error().message);
+    ASSERT_TRUE(recode::core::contracts::global_dfg_source_body_manifest_is_valid(
+        (*source_graph)->source_body_manifest));
+    EXPECT_TRUE((*source_graph)->source_body_manifest.exact_byte_coverage_complete);
+
+    const auto encoded = source_service.save_portable_snapshot();
+    ASSERT_TRUE(encoded) << (encoded ? std::string{} : encoded.error().message);
+    EXPECT_NE(encoded->find("\"schemaVersion\":5"), std::string::npos);
+    EXPECT_NE(encoded->find("\"sourceBodyManifest\":"), std::string::npos);
+    EXPECT_EQ(encoded->find("\"bytes\":"), std::string::npos)
+        << "Portable source-body provenance must remain digest-only and must not copy raw decoder bytes.";
+
+    const auto decoded_snapshot = decode_global_dfg_snapshot(*encoded);
+    ASSERT_TRUE(decoded_snapshot) << (decoded_snapshot ? std::string{} : decoded_snapshot.error().message);
+    ASSERT_TRUE(decoded_snapshot->functions.front().source_body_manifest);
+    EXPECT_EQ(*decoded_snapshot->functions.front().source_body_manifest, (*source_graph)->source_body_manifest);
+
+    GlobalDataFlowService restored_service;
+    ASSERT_TRUE(restored_service.load_portable_snapshot(*encoded));
+    const auto restored_graph = restored_service.get_local_graph(input.function.key);
+    ASSERT_TRUE(restored_graph) << (restored_graph ? std::string{} : restored_graph.error().message);
+    EXPECT_EQ((*restored_graph)->source_body_manifest, (*source_graph)->source_body_manifest)
+        << "Graph reload must retain source identity and exact ranges after raw instructions are discarded.";
+
+    auto malformed_encoded = *encoded;
+    const auto manifest_marker = malformed_encoded.find("\"manifestId\":\"");
+    ASSERT_NE(manifest_marker, std::string::npos);
+    const auto digest_character = manifest_marker + std::string_view{"\"manifestId\":\""}.size() +
+                                  std::string_view{"gdf-source-body-manifest-sha256-v1-"}.size();
+    ASSERT_LT(digest_character, malformed_encoded.size());
+    malformed_encoded[digest_character] = 'g';
+    EXPECT_FALSE(decode_global_dfg_snapshot(malformed_encoded))
+        << "A snapshot cannot replace a validated digest label with malformed provenance text.";
+
+    auto malformed_input = *decoded_snapshot;
+    ASSERT_TRUE(malformed_input.functions.front().source_body_manifest);
+    malformed_input.functions.front().source_body_manifest->manifest_id.back() = 'g';
+    EXPECT_FALSE(encode_global_dfg_snapshot(malformed_input))
+        << "The encoder must validate in-memory body manifests before publishing a portable cache.";
+}
 
 /// Reads process private-byte usage so the scale artifact can report a comparable before/after memory delta.
 /// @return Current committed private bytes, or no value when Windows process accounting is unavailable.
@@ -931,9 +1088,9 @@ TEST(GlobalDfgLocalGraph, ExceptionalCallSuccessorIsTypedAndPreservesNormalConti
     }));
 
     auto legacy_v3 = *encoded;
-    const auto schema_v4 = legacy_v3.find("\"schemaVersion\":4");
+    const auto schema_v4 = legacy_v3.find("\"schemaVersion\":5");
     ASSERT_NE(schema_v4, std::string::npos);
-    legacy_v3.replace(schema_v4, std::string{"\"schemaVersion\":4"}.size(), "\"schemaVersion\":3");
+    legacy_v3.replace(schema_v4, std::string{"\"schemaVersion\":5"}.size(), "\"schemaVersion\":3");
     const auto decoded_v3 = decode_global_dfg_snapshot(legacy_v3);
     ASSERT_TRUE(decoded_v3);
     EXPECT_EQ(decoded_v3->functions.front().explicit_successors.front().transfer_kind,
@@ -941,9 +1098,9 @@ TEST(GlobalDfgLocalGraph, ExceptionalCallSuccessorIsTypedAndPreservesNormalConti
         << "Schema v3 must preserve its exceptional edge tag when schema v4 adds no-return routes.";
 
     auto legacy_v2 = *encoded;
-    const auto schema_version = legacy_v2.find("\"schemaVersion\":4");
+    const auto schema_version = legacy_v2.find("\"schemaVersion\":5");
     ASSERT_NE(schema_version, std::string::npos);
-    legacy_v2.replace(schema_version, std::string{"\"schemaVersion\":4"}.size(), "\"schemaVersion\":2");
+    legacy_v2.replace(schema_version, std::string{"\"schemaVersion\":5"}.size(), "\"schemaVersion\":2");
     const auto typed_route = legacy_v2.find(",\"transferKind\":1");
     ASSERT_NE(typed_route, std::string::npos);
     legacy_v2.erase(typed_route, std::string{",\"transferKind\":1"}.size());

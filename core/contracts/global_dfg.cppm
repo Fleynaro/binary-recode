@@ -146,7 +146,102 @@ struct GlobalDfgControlSuccessor final {
     GlobalDfgControlTransferKind transfer_kind{GlobalDfgControlTransferKind::normal};
 };
 
+/// Describes one contiguous source-code byte range retained as provenance without copying its bytes into PSM.
+struct GlobalDfgSourceBodyRange final {
+    /// Address of the first exact-byte decoded instruction in this contiguous range.
+    Address start;
+    /// Number of instruction bytes represented by the range; no padding for gaps is implied.
+    std::uint64_t size_bytes{};
+    /// Number of complete decoded instruction encodings included in the range digest.
+    std::uint64_t instruction_count{};
+    /// Digest over exact instruction addresses, encodings, masks, and decoder architecture labels in this range.
+    std::string content_id;
+
+    /// Compares portable range coordinates and identity labels exactly.
+    friend bool operator==(const GlobalDfgSourceBodyRange&, const GlobalDfgSourceBodyRange&) = default;
+};
+
+/// Summarizes source bytes known at graph construction time while preserving missing coverage explicitly.
+struct GlobalDfgSourceBodyManifest final {
+    /// Digest of instruction locations, lengths, decoder labels, exact-byte digests, and missing-byte markers.
+    std::string manifest_id;
+    /// Exact-body digest, present only when every in-scope instruction has its complete encoded bytes.
+    std::optional<std::string> complete_content_id;
+    /// Number of unique in-scope decoded instructions used by the graph builder.
+    std::uint64_t instruction_count{};
+    /// Number of instructions whose byte vector exactly matches the decoded instruction length.
+    std::uint64_t exact_instruction_count{};
+    /// Number of source bytes available across all instruction byte vectors, including partial vectors.
+    std::uint64_t observed_byte_count{};
+    /// True only when every instruction has a nonempty byte vector matching its encoded length.
+    bool exact_byte_coverage_complete{};
+    /// Exact-byte contiguous runs, split at missing-byte instructions and address gaps.
+    std::vector<GlobalDfgSourceBodyRange> exact_ranges;
+
+    /// Compares digest labels and all observed coverage claims exactly.
+    friend bool operator==(const GlobalDfgSourceBodyManifest&, const GlobalDfgSourceBodyManifest&) = default;
+};
+
+/// Checks one persisted source-body digest label without attempting to reproduce unavailable raw encodings.
+/// @param value Digest label supplied by the portable graph snapshot.
+/// @param prefix Versioned identity prefix required for the selected provenance category.
+/// @return True when the label has the expected prefix and exactly 64 lowercase hexadecimal digits.
+[[nodiscard]] inline bool global_dfg_source_body_digest_is_valid(std::string_view value,
+                                                                 std::string_view prefix) {
+    if (!value.starts_with(prefix) || value.size() != prefix.size() + 64U)
+        return false;
+    return std::ranges::all_of(value.substr(prefix.size()), [](char digit) {
+        return (digit >= '0' && digit <= '9') || (digit >= 'a' && digit <= 'f');
+    });
+}
+
+/// Validates the compact byte-coverage facts before snapshot persistence or graph restoration.
+/// @param manifest Digest-only source facts associated with one function body.
+/// @return True when digest labels, exact ranges, byte totals, and completeness claims agree structurally.
+[[nodiscard]] inline bool global_dfg_source_body_manifest_is_valid(const GlobalDfgSourceBodyManifest& manifest) {
+    constexpr std::size_t maximum_exact_range_count = 1000000U;
+    if (!global_dfg_source_body_digest_is_valid(manifest.manifest_id,
+                                                "gdf-source-body-manifest-sha256-v1-") ||
+        manifest.instruction_count == 0U || manifest.exact_instruction_count > manifest.instruction_count ||
+        manifest.exact_byte_coverage_complete !=
+            (manifest.exact_instruction_count == manifest.instruction_count) ||
+        manifest.complete_content_id.has_value() != manifest.exact_byte_coverage_complete ||
+        (manifest.complete_content_id &&
+         !global_dfg_source_body_digest_is_valid(*manifest.complete_content_id, "gdf-source-body-sha256-v1-")) ||
+        manifest.exact_ranges.size() > maximum_exact_range_count)
+        return false;
+
+    std::uint64_t covered_instruction_count{};
+    std::uint64_t covered_byte_count{};
+    std::optional<std::tuple<std::string, std::uint64_t>> previous_range_key;
+    std::optional<std::pair<std::string, std::uint64_t>> previous_range_end;
+    for (const auto& range : manifest.exact_ranges) {
+        const auto space = range.start.space.name();
+        const auto range_key = std::tuple{space, range.start.offset};
+        if (space.empty() || range.size_bytes == 0U || range.instruction_count == 0U ||
+            range.size_bytes < range.instruction_count ||
+            range.start.offset > std::numeric_limits<std::uint64_t>::max() - range.size_bytes ||
+            !global_dfg_source_body_digest_is_valid(range.content_id, "gdf-source-body-range-sha256-v1-") ||
+            (previous_range_key && *previous_range_key >= range_key) ||
+            (previous_range_end && previous_range_end->first == space &&
+             previous_range_end->second >= range.start.offset) ||
+            range.instruction_count > std::numeric_limits<std::uint64_t>::max() - covered_instruction_count ||
+            range.size_bytes > std::numeric_limits<std::uint64_t>::max() - covered_byte_count)
+            return false;
+        covered_instruction_count += range.instruction_count;
+        covered_byte_count += range.size_bytes;
+        previous_range_key = range_key;
+        previous_range_end = std::pair{space, range.start.offset + range.size_bytes};
+    }
+    return covered_instruction_count == manifest.exact_instruction_count &&
+           covered_byte_count <= manifest.observed_byte_count;
+}
+
 /// Describes one portable function input containing only decoded machine facts and Low P-code.
+///
+/// The optional source-body manifest is a digest-only fact restored by the portable snapshot codec. Ordinary
+/// machine providers should leave it unset; the graph builder recomputes it whenever any source instruction bytes
+/// are present and trusts a validated persisted value only after portable decoding has removed those bytes.
 struct GlobalDfgFunctionInput final {
     /// Stable function identity and entry address used to scope this graph.
     FunctionSnapshot function;
@@ -165,6 +260,8 @@ struct GlobalDfgFunctionInput final {
     /// Data byte order required to project address-ordered memory fragments onto scalar value-bit ranges.
     /// Unknown is the safe default because Low P-code alone does not identify the target language's data layout.
     std::optional<bool> memory_big_endian;
+    /// Validated digest-only source facts retained by schema-v5 portable snapshots; normal decoders leave this unset.
+    std::optional<GlobalDfgSourceBodyManifest> source_body_manifest;
 };
 
 /// Configures optional service-wide defaults while allowing an individual function input to override them.
@@ -584,7 +681,9 @@ struct GlobalDfgLocalGraph final {
     /// Body revision used to invalidate nodes after a machine-body change.
     std::uint64_t graph_version{};
     /// Stable graph-format version for portable consumers.
-    std::uint32_t schema_version{6U};
+    std::uint32_t schema_version{7U};
+    /// Compact digest and range directory for the source instruction bytes used by this graph.
+    GlobalDfgSourceBodyManifest source_body_manifest;
     /// Address-ordered immutable local blocks.
     std::vector<GlobalDfgBlock> blocks;
     /// Individually identified CFG edge occurrences.
@@ -1548,7 +1647,7 @@ struct GlobalDfgMachineDataReadPolicy final {
 /// Portable rebuild input for an isolated service instance; contains no native pointers or derived graph handles.
 struct GlobalDfgPortableSnapshot final {
     /// Snapshot schema version used by the deterministic JSON codec.
-    std::uint32_t schema_version{4U};
+    std::uint32_t schema_version{5U};
     /// Raw function snapshots in canonical function-key order when serialized.
     std::vector<GlobalDfgFunctionInput> functions;
     /// Service default retained so later function builds after restore use the same optional convention policy.

@@ -7,7 +7,7 @@ The same external target has a complete summary that permits lifetime terminatio
 | Item | Value |
 |---|---|
 | Program identity | `external-lifetime-contract-may-end-v1` |
-| Model identity | `psm-model-sha256-v12-79fbfdd1d95d65ceee708502da92c1f15bca9e9e1f39ba20c90f08b6c166f6e0` |
+| Model identity | `psm-model-sha256-v13-25bb70573971abfd235a4cddee554197dc4cef73134226f08b5d6988b7034fb9` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
@@ -17,6 +17,16 @@ The same external target has a complete summary that permits lifetime terminatio
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
 | Relations / fields / type uses / frontiers | 20 / 2 / 6 / 2 |
+| Source instructions / exact encodings / observed bytes | 1 / 0 / 0 B |
+| Source-body ranges / complete function encodings | 0 / 0 |
+
+## Source-body provenance
+
+Global DFG captures decoded instruction-byte coverage before releasing input bodies. Reports and snapshots retain only digests and address ranges, never raw encodings. A complete-body digest exists only when every in-scope instruction has exactly its declared number of bytes. Mapped ranges use module RVAs; unmapped ranges retain explicit absolute coordinates.
+
+| Function | Exact instructions / total | Observed bytes | Coverage | Complete body digest | Ranges |
+|---|---:|---:|---|---|---:|
+| `external_lifetime_contract_reader` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
 
 ## External lifetime-effect contracts
 

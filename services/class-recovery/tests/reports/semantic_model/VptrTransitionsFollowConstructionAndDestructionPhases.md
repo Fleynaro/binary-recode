@@ -7,7 +7,7 @@ The same object address receives base and derived vptr stores, dispatches the de
 | Item | Value |
 |---|---|
 | Program identity | `ordered-vptr-lifetimes-v1` |
-| Model identity | `psm-model-sha256-v12-6d8331c24a7faabcccd74cb92ef9cd59c67ff34e7d3f469df7e5ee7ff7c8ef02` |
+| Model identity | `psm-model-sha256-v13-03cab836f56e89ee135667c288a78cb3aa89202cba50edb3650fbeb44253a894` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
@@ -17,6 +17,23 @@ The same object address receives base and derived vptr stores, dispatches the de
 | Current memory-state facts | 0 |
 | Call input / return queries | 6 / 0 |
 | Relations / fields / type uses / frontiers | 155 / 20 / 111 / 17 |
+| Source instructions / exact encodings / observed bytes | 57 / 0 / 0 B |
+| Source-body ranges / complete function encodings | 0 / 0 |
+
+## Source-body provenance
+
+Global DFG captures decoded instruction-byte coverage before releasing input bodies. Reports and snapshots retain only digests and address ranges, never raw encodings. A complete-body digest exists only when every in-scope instruction has exactly its declared number of bytes. Mapped ranges use module RVAs; unmapped ranges retain explicit absolute coordinates.
+
+| Function | Exact instructions / total | Observed bytes | Coverage | Complete body digest | Ranges |
+|---|---:|---:|---|---|---:|
+| `vehicle_virtual_destructor` | 0 / 4 | 0 B | partial | `unavailable` | 0 |
+| `vehicle_virtual_query` | 0 / 4 | 0 B | partial | `unavailable` | 0 |
+| `release_object_wrapper` | 0 / 2 | 0 B | partial | `unavailable` | 0 |
+| `ped_virtual_query` | 0 / 4 | 0 B | partial | `unavailable` | 0 |
+| `release_object_adapter` | 0 / 2 | 0 B | partial | `unavailable` | 0 |
+| `entity_virtual_destructor` | 0 / 4 | 0 B | partial | `unavailable` | 0 |
+| `stale_image_virtual_method` | 0 / 4 | 0 B | partial | `unavailable` | 0 |
+| `construct_destroy_reuse_image` | 0 / 33 | 0 B | partial | `unavailable` | 0 |
 
 ## Captured per-function machine profiles
 

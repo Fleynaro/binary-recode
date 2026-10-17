@@ -7,7 +7,7 @@ A loop carries a record pointer through an exact back-edge PHI, reads a field at
 | Item | Value |
 |---|---|
 | Program identity | `stress-loop-carried-pointer-v1` |
-| Model identity | `psm-model-sha256-v12-d572141290ad4f548ff94a04e1375901244fd6b657ff0b513dbe0c07801efa09` |
+| Model identity | `psm-model-sha256-v13-9ee7de8942cfe265a07be1b06a064a55314a9857f3e947f901c99c2aea4cecc9` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
@@ -17,6 +17,16 @@ A loop carries a record pointer through an exact back-edge PHI, reads a field at
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
 | Relations / fields / type uses / frontiers | 17 / 1 / 8 / 1 |
+| Source instructions / exact encodings / observed bytes | 4 / 0 / 0 B |
+| Source-body ranges / complete function encodings | 0 / 0 |
+
+## Source-body provenance
+
+Global DFG captures decoded instruction-byte coverage before releasing input bodies. Reports and snapshots retain only digests and address ranges, never raw encodings. A complete-body digest exists only when every in-scope instruction has exactly its declared number of bytes. Mapped ranges use module RVAs; unmapped ranges retain explicit absolute coordinates.
+
+| Function | Exact instructions / total | Observed bytes | Coverage | Complete body digest | Ranges |
+|---|---:|---:|---|---|---:|
+| `loop_carried_object` | 0 / 4 | 0 B | partial | `unavailable` | 0 |
 
 ## Captured per-function machine profiles
 

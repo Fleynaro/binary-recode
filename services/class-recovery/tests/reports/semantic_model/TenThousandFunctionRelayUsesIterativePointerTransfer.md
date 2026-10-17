@@ -7,7 +7,7 @@ A 10,000-function direct-call chain carries one Win64 RCX object pointer to a le
 | Item | Value |
 |---|---|
 | Program identity | `scale-ten-thousand-function-relay-v1` |
-| Model identity | `psm-model-sha256-v12-0153e78c22a77615366fe1378c1d76e71c2bd03be5bd3e5fabd83af4548f2001` |
+| Model identity | `psm-model-sha256-v13-0369141ed79e729d5faabd032630398d502d2c2331db5498c00d9694ed8d56b6` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
@@ -17,7 +17,146 @@ A 10,000-function direct-call chain carries one Win64 RCX object pointer to a le
 | Current memory-state facts | 0 |
 | Call input / return queries | 9999 / 0 |
 | Relations / fields / type uses / frontiers | 50006 / 1 / 49999 / 0 |
+| Source instructions / exact encodings / observed bytes | 29998 / 0 / 0 B |
+| Source-body ranges / complete function encodings | 0 / 0 |
 | Detail rows per section | Up to 128; oversized sections are evenly sampled |
+
+## Source-body provenance
+
+Global DFG captures decoded instruction-byte coverage before releasing input bodies. Reports and snapshots retain only digests and address ranges, never raw encodings. A complete-body digest exists only when every in-scope instruction has exactly its declared number of bytes. Mapped ranges use module RVAs; unmapped ranges retain explicit absolute coordinates.
+
+| Function | Exact instructions / total | Observed bytes | Coverage | Complete body digest | Ranges |
+|---|---:|---:|---|---|---:|
+| `relay_3104` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_6662` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_4418` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_3749` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_6462` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_6134` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_9865` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_2706` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_8151` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_5889` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_7347` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_8925` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_5146` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_9547` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_3661` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_6808` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_4600` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_5377` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_8195` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_2567` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_2654` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_4333` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_9860` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_3689` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_3262` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_2222` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_9790` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_4584` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_736` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_8587` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_752` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_5580` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_3299` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_7121` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_3796` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_9862` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_7172` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_6935` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_1494` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_6926` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_2745` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_6335` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_8462` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_8652` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_5940` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_5058` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_5537` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_1482` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_3908` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_4562` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_3358` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_89` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_3382` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_9847` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_5098` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_6968` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_1819` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_7448` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_3429` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_1985` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_5401` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_9192` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_70` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_1254` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_7713` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_9178` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_8933` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_3325` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_3482` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_4666` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_5981` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_8243` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_9274` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_5021` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_1459` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_4990` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_2959` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_4899` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_9886` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_5361` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_7922` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_3139` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_3861` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_242` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_6007` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_1894` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_421` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_131` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_1867` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_5523` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_4668` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_9440` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_3959` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_4124` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_8107` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_6132` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_7369` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_9352` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_407` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_5933` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_6238` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_7844` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_3309` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_5305` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_6084` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_2455` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_4485` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_6035` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_7360` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_6315` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_8106` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_9752` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_5250` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_3721` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_2147` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_9213` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_3565` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_974` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_2821` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_7400` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_7857` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_2380` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_367` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_5792` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_8676` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_7376` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_5107` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+| `relay_6990` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+
+_Showing 128 evenly sampled rows out of 10000; model counts and test assertions cover the complete result._
 
 ## Captured per-function machine profiles
 
