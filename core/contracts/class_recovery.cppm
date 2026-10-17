@@ -124,14 +124,99 @@ struct StableGlobalDfgNodeRef final {
     friend bool operator==(const StableGlobalDfgNodeRef&, const StableGlobalDfgNodeRef&) = default;
 };
 
+/// Maps one loaded module instance to its content identity so code addresses can be interpreted as module RVAs.
+struct SemanticModuleImageMapping final {
+    /// Stable identity of this module instance across load-base changes, distinct when identical content is mapped twice.
+    std::string module_identity;
+    /// Stable content identity supplied by the image provider; the load base is deliberately not part of it.
+    std::string image_content_id;
+    /// Address-space-qualified load base supplied by the image provider for this model generation.
+    Address load_base;
+    /// Mapped image size in bytes; the covered address interval is half-open from load_base.
+    std::uint64_t image_size{};
+
+    /// Compares the complete source mapping, including its generation-specific load address.
+    friend bool operator==(const SemanticModuleImageMapping&, const SemanticModuleImageMapping&) = default;
+};
+
+/// Records target and image-set identities that the source provider actually knows for this analysis input.
+struct SemanticProgramSourceManifest final {
+    /// Canonical target/lifter architecture identity, absent when the provider cannot establish the target.
+    std::optional<std::string> target_architecture_identity;
+    /// Content identity of the complete mapped image set, absent when only individual module IDs are available.
+    std::optional<std::string> image_set_content_id;
+    /// Canonically ordered module mappings; load bases describe this generation and are excluded from content IDs.
+    std::vector<SemanticModuleImageMapping> modules;
+
+    /// Compares all supplied source facts while preserving the distinction between absent and unknown values.
+    friend bool operator==(const SemanticProgramSourceManifest&, const SemanticProgramSourceManifest&) = default;
+};
+
+/// Validates bounded module identities and non-overlapping address ranges in canonical order.
+/// @param manifest Source image facts supplied to a semantic-model build or loaded from a snapshot.
+/// @return True when optional identities and every module mapping are valid and deterministically ordered.
+inline bool semantic_program_source_manifest_is_valid(const SemanticProgramSourceManifest& manifest) {
+    constexpr std::size_t maximum_module_count = 4096U;
+    constexpr std::size_t maximum_identity_bytes = 256U;
+    if ((manifest.target_architecture_identity &&
+         (manifest.target_architecture_identity->empty() ||
+          manifest.target_architecture_identity->size() > maximum_identity_bytes)) ||
+        (manifest.image_set_content_id &&
+         (manifest.image_set_content_id->empty() || manifest.image_set_content_id->size() > maximum_identity_bytes)) ||
+        manifest.modules.size() > maximum_module_count)
+        return false;
+
+    std::set<std::string, std::less<>> module_identities;
+    std::optional<std::tuple<std::string, std::uint64_t, std::string>> previous_key;
+    std::optional<std::pair<std::string, std::uint64_t>> previous_end;
+    for (const auto& module : manifest.modules) {
+        const auto space = module.load_base.space.name();
+        const auto key = std::tuple{space, module.load_base.offset, module.module_identity};
+        if (module.module_identity.empty() || module.module_identity.size() > maximum_identity_bytes ||
+            module.image_content_id.empty() || module.image_content_id.size() > maximum_identity_bytes ||
+            space.empty() || module.image_size == 0U ||
+            module.load_base.offset > std::numeric_limits<std::uint64_t>::max() - module.image_size ||
+            (previous_key && *previous_key >= key) ||
+            !module_identities.insert(module.module_identity).second)
+            return false;
+
+        // Sorted half-open ranges allow an adjacent comparison to reject overlap without quadratic work.
+        if (previous_end && previous_end->first == space && previous_end->second > module.load_base.offset)
+            return false;
+        previous_key = key;
+        previous_end = std::pair{space, module.load_base.offset + module.image_size};
+    }
+    return true;
+}
+
+/// Finds the unique source module whose mapped range contains one exact code address.
+/// @param manifest Canonically validated module mappings for the current program image.
+/// @param address Address-space-qualified function entry or operation address.
+/// @return Matching module mapping, or null when the source manifest has no mapping for this address.
+inline const SemanticModuleImageMapping* semantic_module_for_address(
+    const SemanticProgramSourceManifest& manifest, const Address& address) {
+    for (const auto& module : manifest.modules) {
+        if (module.load_base.space != address.space || address.offset < module.load_base.offset)
+            continue;
+        const auto relative = address.offset - module.load_base.offset;
+        if (relative < module.image_size)
+            return &module;
+    }
+    return nullptr;
+}
+
 /// Records a function's stable identity and the exact body revision used to derive its model observations.
 struct SemanticFunctionManifest final {
     /// Function key retained for callers that still have the matching program snapshot.
     FunctionKey function;
-    /// Stable digest of address-space and entry identity, independent of a graph pointer.
+    /// Stable digest of module-relative identity when mapped, otherwise address-space-qualified absolute identity.
     std::string function_anchor;
     /// Full digest of canonical operations, ranges, and graph schema used to validate node references.
     std::string function_content_id;
+    /// Stable loaded-module identity when the source manifest maps this function entry.
+    std::optional<std::string> module_identity;
+    /// Entry RVA within module_identity; absent for unmapped or external function addresses.
+    std::optional<std::uint64_t> module_relative_entry;
     /// Number of source operations scanned while creating the model.
     std::uint64_t operation_count{};
     /// Number of source values scanned while creating the model.
@@ -793,6 +878,8 @@ struct ProgramSemanticModel final {
     std::string model_id;
     /// Stable identifier supplied for the analyzed program image or function corpus.
     std::string program_identity;
+    /// Explicit target architecture and loaded-module mappings supplied by the source provider.
+    SemanticProgramSourceManifest source_manifest;
     /// Function manifest used to resolve dense occurrence indexes and provenance.
     std::vector<SemanticFunctionManifest> functions;
     /// Deduplicated references to source graph nodes; no entry stores a graph pointer.
@@ -1093,12 +1180,15 @@ public:
     /// @param global_dfg Coherent function-graph service used as the authoritative machine graph.
     /// @param program_identity Stable caller-supplied identity for the image or function corpus.
     /// @param policy Function, occurrence, access, work and cancellation limits for the staging generation.
+    /// @param source_manifest Optional provider-established architecture and module mappings; absent mappings remain
+    ///        unknown and never get guessed from function names or graph contents.
     /// @return Immutable value-only model whose references remain valid after graph bodies are released.
     /// @errors Returns invalid_argument for malformed policy/identity, resource_unavailable for a changing graph
     /// inventory, cancelled for explicit cancellation, and resource_unavailable when a hard work limit is reached.
     [[nodiscard]] virtual Result<std::shared_ptr<const ProgramSemanticModel>> build(
         IGlobalDataFlowService& global_dfg, std::string_view program_identity,
-        const ClassRecoveryBuildPolicy& policy = {}) = 0;
+        const ClassRecoveryBuildPolicy& policy = {},
+        const SemanticProgramSourceManifest& source_manifest = {}) = 0;
 
     /// Reprojects a machine-derived model with a complete replacement set of reversible client hypotheses.
     /// @param machine_model Immutable model whose machine observations and graph identities remain authoritative.

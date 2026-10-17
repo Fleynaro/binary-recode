@@ -1207,10 +1207,11 @@ Each milestone is a reviewable implementation unit with comments, in-place READM
 - [x] Persist deterministic build limits and query modes with a validated policy digest in schema v16; omit cancellation callbacks and process-local revision preconditions.
 - [x] Persist a stable digest for each successful static-image read, including returned chunk bytes and relocation metadata, without storing raw image bytes (schema v17).
 - [x] Persist independently inspectable per-function ABI argument/return slots, machine-effect/register-write rules, and known memory byte order in schema v18.
-- [ ] Complete the source/image/data/profile/rule manifest with explicit architecture and module mapping, source-body mapping, and whole-image/source-data content identities beyond bounded read digests.
+- [x] Accept and persist provider-supplied target architecture, image-set content ID, and validated non-overlapping module mappings; derive module-relative function anchors and record each mapped function RVA (schema v19).
+- [ ] Complete the source/image/data/profile/rule manifest with source-body mapping and whole-image/source-data content identities beyond caller-supplied IDs and bounded static-read digests.
 - [x] Define and test cancellation and typed build/query error outcomes without publishing a cancelled staging generation.
 
-**Gate:** existing tests prove identity across independent service instances, install order, and portable snapshot reload; reject stale content and distinguish overlapping node namespaces; and resolve a stable PHI reference after hashing a cyclic value flow. The strict gate remains open until a true process-boundary determinism check, relocated-image remapping, complete durable anchors, collision evidence, and reproducibility manifest are implemented and tested.
+**Gate:** existing tests prove identity across independent service instances, install order, and portable snapshot reload; reject stale content and distinguish overlapping node namespaces; and resolve a stable PHI reference after hashing a cyclic value flow. Module-relative function anchors now survive load-base changes, but node content digests still include absolute Low P-code addresses. The strict gate remains open until true process-boundary determinism and full relocated-image node remapping, complete durable operation/value/PHI/edge/global-storage anchors, collision evidence, and the complete reproducibility manifest are implemented and tested.
 
 ### P2 — Coherent Global DFG sessions and program access
 

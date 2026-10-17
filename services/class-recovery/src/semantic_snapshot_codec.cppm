@@ -300,9 +300,17 @@ using Json = nlohmann::json;
 /// @param model Immutable semantic relations and their dense source references.
 /// @return Complete JSON value without graph bodies, pointers, or process-local graph versions.
 [[nodiscard]] Json encode_model_value(const ProgramSemanticModel& model) {
-    Json root{{"schema", 18U},
+    Json root{{"schema", 19U},
               {"model_id", model.model_id},
               {"program_identity", model.program_identity},
+              {"source_manifest",
+               Json{{"target_architecture_identity", model.source_manifest.target_architecture_identity
+                                                            ? Json(*model.source_manifest.target_architecture_identity)
+                                                            : Json(nullptr)},
+                    {"image_set_content_id", model.source_manifest.image_set_content_id
+                                                  ? Json(*model.source_manifest.image_set_content_id)
+                                                  : Json(nullptr)},
+                    {"modules", Json::array()}}},
               {"complete", model.complete},
               {"target_snapshot_version", model.target_snapshot_version},
               {"machine_data_snapshot_version", model.machine_data_snapshot_version},
@@ -310,6 +318,13 @@ using Json = nlohmann::json;
               {"build_policy_manifest", model.build_policy_manifest
                                             ? encode_build_policy_manifest(*model.build_policy_manifest)
                                             : Json(nullptr)}};
+    auto& source_modules = root["source_manifest"]["modules"];
+    for (const auto& module : model.source_manifest.modules)
+        source_modules.push_back(Json{{"identity", module.module_identity},
+                                      {"image_content_id", module.image_content_id},
+                                      {"space", module.load_base.space.name()},
+                                      {"load_base", module.load_base.offset},
+                                      {"image_size", module.image_size}});
     auto& lifetime_contracts = root["external_lifetime_effect_contracts"] = Json::array();
     for (const auto& contract : model.external_lifetime_effect_contracts)
         lifetime_contracts.push_back(Json{{"id", contract.contract_id},
@@ -322,6 +337,11 @@ using Json = nlohmann::json;
         functions.push_back(Json{{"key", encode_function_key(function.function)},
                                  {"anchor", function.function_anchor},
                                  {"content", function.function_content_id},
+                                 {"module_identity", function.module_identity
+                                                          ? Json(*function.module_identity) : Json(nullptr)},
+                                 {"module_relative_entry", function.module_relative_entry
+                                                                ? Json(*function.module_relative_entry)
+                                                                : Json(nullptr)},
                                  {"operations", function.operation_count},
                                  {"values", function.value_count},
                                  {"calling_convention_profile", function.calling_convention_profile
@@ -642,6 +662,9 @@ using Json = nlohmann::json;
 /// @param model Parsed model whose cross-table references must be checked.
 /// @return Success when every generation-local handle resolves inside this model.
 [[nodiscard]] Result<void> validate_model_handles(const ProgramSemanticModel& model) {
+    if (!semantic_program_source_manifest_is_valid(model.source_manifest))
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Semantic snapshot source manifest is invalid or non-canonical"));
     if (model.external_lifetime_effect_contracts.size() > semantic_external_lifetime_contract_limit)
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Semantic snapshot exceeds the external lifetime contract limit"));
@@ -649,6 +672,15 @@ using Json = nlohmann::json;
         if (function.function_anchor.empty() || function.function_content_id.empty())
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Semantic function manifest has an empty stable identity"));
+        const auto* mapped_module = semantic_module_for_address(model.source_manifest, function.function.entry);
+        if ((mapped_module &&
+             (function.module_identity != mapped_module->module_identity || !function.module_relative_entry ||
+              *function.module_relative_entry != function.function.entry.offset - mapped_module->load_base.offset)) ||
+            (!mapped_module && (function.module_identity || function.module_relative_entry)) ||
+            function.module_identity.has_value() != function.module_relative_entry.has_value())
+            return std::unexpected(Error::make(
+                DiagnosticCode::invalid_argument,
+                "Semantic function module identity does not match its source manifest mapping"));
         if (function.calling_convention_profile &&
             !decode_abi_profile(encode_abi_profile(*function.calling_convention_profile)))
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
@@ -1183,7 +1215,7 @@ using Json = nlohmann::json;
                                   root.value("schema", 0U) != 12U && root.value("schema", 0U) != 13U &&
                                   root.value("schema", 0U) != 14U && root.value("schema", 0U) != 15U &&
                                   root.value("schema", 0U) != 16U && root.value("schema", 0U) != 17U &&
-                                  root.value("schema", 0U) != 18U))
+                                  root.value("schema", 0U) != 18U && root.value("schema", 0U) != 19U))
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Semantic snapshot schema is missing or unsupported"));
     try {
@@ -1191,6 +1223,27 @@ using Json = nlohmann::json;
         ProgramSemanticModel model;
         model.model_id = root.at("model_id").get<std::string>();
         model.program_identity = root.at("program_identity").get<std::string>();
+        if (schema >= 19U) {
+            if (!root.contains("source_manifest") || !root.at("source_manifest").is_object() ||
+                !root.at("source_manifest").contains("target_architecture_identity") ||
+                !root.at("source_manifest").contains("image_set_content_id") ||
+                !root.at("source_manifest").contains("modules"))
+                return std::unexpected(Error::make(
+                    DiagnosticCode::invalid_argument,
+                    "Schema-v19 semantic snapshots require an explicit source-manifest section"));
+            const auto& source = root.at("source_manifest");
+            if (!source.at("target_architecture_identity").is_null())
+                model.source_manifest.target_architecture_identity =
+                    source.at("target_architecture_identity").get<std::string>();
+            if (!source.at("image_set_content_id").is_null())
+                model.source_manifest.image_set_content_id = source.at("image_set_content_id").get<std::string>();
+            for (const auto& row : source.at("modules"))
+                model.source_manifest.modules.push_back(SemanticModuleImageMapping{
+                    row.at("identity").get<std::string>(), row.at("image_content_id").get<std::string>(),
+                    recode::core::Address{recode::core::AddressSpaceId{row.at("space").get<std::string>()},
+                                          row.at("load_base").get<std::uint64_t>()},
+                    row.at("image_size").get<std::uint64_t>()});
+        }
         model.complete = root.at("complete").get<bool>();
         model.target_snapshot_version = root.at("target_snapshot_version").get<std::uint64_t>();
         if (root.contains("machine_data_snapshot_version"))
@@ -1227,9 +1280,22 @@ using Json = nlohmann::json;
                 recode::core::EntityId{key.at("entity").get<std::string>()},
                 recode::core::Address{recode::core::AddressSpaceId{key.at("space").get<std::string>()},
                                       key.at("entry").get<std::uint64_t>()}};
-            SemanticFunctionManifest function_manifest{
-                std::move(function), row.at("anchor").get<std::string>(), row.at("content").get<std::string>(),
-                row.at("operations").get<std::uint64_t>(), row.at("values").get<std::uint64_t>()};
+            SemanticFunctionManifest function_manifest;
+            function_manifest.function = std::move(function);
+            function_manifest.function_anchor = row.at("anchor").get<std::string>();
+            function_manifest.function_content_id = row.at("content").get<std::string>();
+            if (schema >= 19U) {
+                if (!row.contains("module_identity") || !row.contains("module_relative_entry"))
+                    return std::unexpected(Error::make(
+                        DiagnosticCode::invalid_argument,
+                        "Schema-v19 function manifests require explicit module mapping fields"));
+                if (!row.at("module_identity").is_null())
+                    function_manifest.module_identity = row.at("module_identity").get<std::string>();
+                if (!row.at("module_relative_entry").is_null())
+                    function_manifest.module_relative_entry = row.at("module_relative_entry").get<std::uint64_t>();
+            }
+            function_manifest.operation_count = row.at("operations").get<std::uint64_t>();
+            function_manifest.value_count = row.at("values").get<std::uint64_t>();
             if (schema >= 18U) {
                 if (!row.contains("calling_convention_profile") || !row.contains("machine_effect_profile") ||
                     !row.contains("memory_big_endian"))

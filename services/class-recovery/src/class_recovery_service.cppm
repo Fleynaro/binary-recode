@@ -44,6 +44,10 @@ struct FunctionWork final {
     std::uint32_t function_index{};
     /// Content-independent function key digest.
     std::string function_anchor;
+    /// Stable source module assigned by the optional image map, absent when no module contains the entry.
+    std::optional<std::string> module_identity;
+    /// Module-relative function entry retained independently of the process-specific load base.
+    std::optional<std::uint64_t> module_relative_entry;
     /// Canonical graph-content digest that rejects stale source references.
     std::string content_id;
     /// Map from each local SSA value to its compact model occurrence.
@@ -596,6 +600,25 @@ private:
     identity.component("recode.program_semantic_model.identity.v8");
     identity.component(model.program_identity);
     identity.component(model.rule_set_version);
+    if (model.source_manifest.target_architecture_identity || model.source_manifest.image_set_content_id ||
+        !model.source_manifest.modules.empty()) {
+        // Load bases describe one process generation, while target and image content identities define the
+        // reproducible source set. Excluding bases keeps the manifest content identity relocation independent.
+        identity.component("program-source-manifest.v1");
+        identity.integer(model.source_manifest.target_architecture_identity ? 1U : 0U);
+        if (model.source_manifest.target_architecture_identity)
+            identity.component(*model.source_manifest.target_architecture_identity);
+        identity.integer(model.source_manifest.image_set_content_id ? 1U : 0U);
+        if (model.source_manifest.image_set_content_id)
+            identity.component(*model.source_manifest.image_set_content_id);
+        identity.integer(model.source_manifest.modules.size());
+        for (const auto& module : model.source_manifest.modules) {
+            identity.component(module.module_identity);
+            identity.component(module.image_content_id);
+            identity.component(module.load_base.space.name());
+            identity.integer(module.image_size);
+        }
+    }
     identity.integer(model.complete ? 1U : 0U);
     identity.integer(model.functions.size());
     for (const auto& function : model.functions) {
@@ -1138,6 +1161,30 @@ void append_storage(std::string& destination, const std::optional<StorageLocatio
     return "psm-function-sha256-v1-" + recode::core::hypothesis_digest_hex(canonical);
 }
 
+/// Builds a relocation-aware function anchor when an explicit source module mapping covers its entry.
+/// @param function Function identity retained by the source graph.
+/// @param source_manifest Provider-supplied architecture and loaded-module map validated for this model build.
+/// @return A module-relative digest when mapped, or the legacy absolute-address digest when mapping is unavailable.
+/// @post The function's EntityId remains a body-owner discriminator for aliases at one mapped entry.
+[[nodiscard]] std::string make_function_anchor(
+    const FunctionKey& function, const SemanticProgramSourceManifest& source_manifest) {
+    const auto* module = semantic_module_for_address(source_manifest, function.entry);
+    if (!module)
+        return make_function_anchor(function);
+
+    // The provider's stable module identity and RVA survive load-base changes; EntityId disambiguates aliases.
+    std::string canonical{"recode.class_recovery.function_anchor.v2"};
+    append_integer(canonical, source_manifest.target_architecture_identity.has_value() ? 1U : 0U);
+    if (source_manifest.target_architecture_identity)
+        append_component(canonical, *source_manifest.target_architecture_identity);
+    append_component(canonical, module->module_identity);
+    append_component(canonical, module->image_content_id);
+    append_component(canonical, function.entry.space.name());
+    append_integer(canonical, function.entry.offset - module->load_base.offset);
+    append_component(canonical, function.entity.value());
+    return "psm-function-sha256-v2-" + recode::core::hypothesis_digest_hex(canonical);
+}
+
 /// Composes exact range mappings so field recovery can see through chains such as shift, mask, and INSERT.
 /// @param origin Full-width LOAD output in forward mode or STORE payload in backward mode.
 /// @param width_bits Physical memory access width in bits; zero disables projection.
@@ -1308,14 +1355,31 @@ void append_storage(std::string& destination, const std::optional<StorageLocatio
     return projections;
 }
 
-/// Hashes canonical low-level graph contents and the effective ABI profile while excluding process-local revisions.
+/// Hashes canonical low-level graph contents and source architecture while excluding process-local revisions.
 /// @param graph Immutable local graph whose provenance identity is being established.
-/// @return Versioned full SHA-256 digest of the machine operations, CFG, accesses, ABI profile, and schema.
-[[nodiscard]] std::string make_function_content_id(const GlobalDfgLocalGraph& graph) {
-    std::string canonical{"recode.class_recovery.function_content.v2"};
+/// @param source_manifest Validated architecture and module mappings captured by the current model build.
+/// @return Versioned full SHA-256 digest of the machine operations, CFG, profiles, source architecture, and schema.
+[[nodiscard]] std::string make_function_content_id(
+    const GlobalDfgLocalGraph& graph, const SemanticProgramSourceManifest& source_manifest) {
+    const auto* mapped_module = semantic_module_for_address(source_manifest, graph.function.entry);
+    const bool has_source_identity = source_manifest.target_architecture_identity.has_value() || mapped_module;
+    std::string canonical{has_source_identity ? "recode.class_recovery.function_content.v3"
+                                              : "recode.class_recovery.function_content.v2"};
     append_integer(canonical, graph.schema_version);
     append_component(canonical, graph.function.entry.space.name());
     append_integer(canonical, graph.function.entry.offset);
+    if (has_source_identity) {
+        append_integer(canonical, source_manifest.target_architecture_identity.has_value() ? 1U : 0U);
+        if (source_manifest.target_architecture_identity)
+            append_component(canonical, *source_manifest.target_architecture_identity);
+        append_integer(canonical, mapped_module ? 1U : 0U);
+        if (mapped_module) {
+            append_component(canonical, mapped_module->module_identity);
+            append_component(canonical, mapped_module->image_content_id);
+            append_component(canonical, mapped_module->load_base.space.name());
+            append_integer(canonical, graph.function.entry.offset - mapped_module->load_base.offset);
+        }
+    }
     if (graph.memory_big_endian)
         append_component(canonical, *graph.memory_big_endian ? "big-endian" : "little-endian");
     else
@@ -2785,14 +2849,21 @@ public:
     /// @param global_dfg Authoritative DFG service supplying all local graphs and transparent flow.
     /// @param program_identity Stable image or corpus identity included in the generated model ID.
     /// @param policy Caller-configured function, occurrence, flow, and cancellation limits.
+    /// @param source_manifest Optional target architecture and loaded-module facts supplied by the image provider.
     /// @return Immutable value-only model with stable references and explicit analysis frontiers.
-    /// @errors Returns invalid_argument, resource_unavailable, or cancelled without publishing a partial model.
+    /// @errors Returns invalid_argument for malformed policies or source mappings, resource_unavailable for changing
+    ///         input revisions or hard work limits, and cancelled without publishing a partial model.
     [[nodiscard]] Result<std::shared_ptr<const ProgramSemanticModel>> build(
         IGlobalDataFlowService& global_dfg, std::string_view program_identity,
-        const ClassRecoveryBuildPolicy& policy = {}) override {
+        const ClassRecoveryBuildPolicy& policy,
+        const SemanticProgramSourceManifest& source_manifest) override {
         telemetry::Span span{"class_recovery.build", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "class_recovery"};
         span.attribute("class_recovery.program_identity_present", !program_identity.empty());
+        span.attribute("class_recovery.target_architecture_present",
+                       source_manifest.target_architecture_identity.has_value());
+        span.attribute("class_recovery.module_mapping_count",
+                       static_cast<std::int64_t>(source_manifest.modules.size()));
         span.attribute("class_recovery.maximum_functions", static_cast<std::int64_t>(policy.maximum_functions));
         span.attribute("class_recovery.maximum_static_dispatch_feedback_rounds",
                        static_cast<std::int64_t>(policy.maximum_static_dispatch_feedback_rounds));
@@ -2818,6 +2889,20 @@ public:
             span.fail(error, "external_lifetime_contract_budget");
             telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery",
                                       "validate_external_lifetime_contracts", error);
+            return std::unexpected(error);
+        }
+        auto canonical_source_manifest = source_manifest;
+        std::ranges::sort(canonical_source_manifest.modules, [](const auto& left, const auto& right) {
+            return std::tuple{left.load_base.space.name(), left.load_base.offset, left.module_identity} <
+                   std::tuple{right.load_base.space.name(), right.load_base.offset, right.module_identity};
+        });
+        if (!semantic_program_source_manifest_is_valid(canonical_source_manifest)) {
+            const auto error = Error::make(
+                DiagnosticCode::invalid_argument,
+                "Program source manifest contains an invalid identity, range, overlap, or duplicate module");
+            span.fail(error, "invalid_program_source_manifest");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery",
+                                      "validate_program_source_manifest", error);
             return std::unexpected(error);
         }
         std::map<Address, const SemanticExternalLifetimeEffectContract*> external_lifetime_contracts_by_target;
@@ -2929,8 +3014,13 @@ public:
             const auto& graph = *graph_result;
             FunctionWork item;
             item.graph = graph;
-            item.function_anchor = make_function_anchor(graph->function);
-            item.content_id = make_function_content_id(*graph);
+            item.function_anchor = make_function_anchor(graph->function, canonical_source_manifest);
+            if (const auto* module = semantic_module_for_address(canonical_source_manifest,
+                                                                 graph->function.entry)) {
+                item.module_identity = module->module_identity;
+                item.module_relative_entry = graph->function.entry.offset - module->load_base.offset;
+            }
+            item.content_id = make_function_content_id(*graph, canonical_source_manifest);
             work.push_back(std::move(item));
         }
         std::ranges::sort(work, [](const FunctionWork& left, const FunctionWork& right) {
@@ -2941,7 +3031,7 @@ public:
         for (auto& item : work)
             work_by_anchor.emplace(item.function_anchor, &item);
         const auto find_work = [&](const FunctionKey& function, std::uint64_t graph_version) -> FunctionWork* {
-            const auto found = work_by_anchor.find(make_function_anchor(function));
+            const auto found = work_by_anchor.find(make_function_anchor(function, canonical_source_manifest));
             if (found == work_by_anchor.end() || found->second->graph->graph_version != graph_version)
                 return nullptr;
             return found->second;
@@ -2957,6 +3047,7 @@ public:
 
         auto model = std::make_shared<ProgramSemanticModel>();
         model->program_identity = std::string{program_identity};
+        model->source_manifest = canonical_source_manifest;
         model->build_policy_manifest = make_build_policy_manifest(policy);
         model->external_lifetime_effect_contracts = policy.external_lifetime_effect_contracts;
         std::ranges::sort(model->external_lifetime_effect_contracts, [](const auto& left, const auto& right) {
@@ -3004,10 +3095,18 @@ public:
                     "The model stopped before indexing the next complete function graph."});
                 break;
             }
-            model->functions.push_back(SemanticFunctionManifest{
-                graph.function, item.function_anchor, item.content_id,
-                graph.operations.size(), graph.values.size(), graph.calling_convention_profile,
-                graph.effect_profile, graph.memory_big_endian});
+            SemanticFunctionManifest function_manifest;
+            function_manifest.function = graph.function;
+            function_manifest.function_anchor = item.function_anchor;
+            function_manifest.function_content_id = item.content_id;
+            function_manifest.module_identity = item.module_identity;
+            function_manifest.module_relative_entry = item.module_relative_entry;
+            function_manifest.operation_count = graph.operations.size();
+            function_manifest.value_count = graph.values.size();
+            function_manifest.calling_convention_profile = graph.calling_convention_profile;
+            function_manifest.machine_effect_profile = graph.effect_profile;
+            function_manifest.memory_big_endian = graph.memory_big_endian;
+            model->functions.push_back(std::move(function_manifest));
             for (const auto& operation : graph.operations) {
                 const auto occurrence = static_cast<std::uint32_t>(model->occurrences.size());
                 item.operation_occurrences.emplace(operation.id, occurrence);
@@ -3235,7 +3334,8 @@ public:
                             source_work = find_work(*alternative.value.function,
                                                     *alternative.value.graph_version);
                         } else if (alternative.value.kind == GlobalDfgValueKind::local_entry) {
-                            const auto source = work_by_anchor.find(make_function_anchor(*alternative.value.function));
+                            const auto source = work_by_anchor.find(
+                                make_function_anchor(*alternative.value.function, canonical_source_manifest));
                             if (source != work_by_anchor.end())
                                 source_work = source->second;
                         }
@@ -5887,7 +5987,7 @@ public:
                                 // The analysis inventory is pinned for this build, so the stable function anchor
                                 // identifies the sole eligible graph without inventing a node ID or revision.
                                 const auto source_manifest = work_by_anchor.find(
-                                    make_function_anchor(*alternative.value.function));
+                                    make_function_anchor(*alternative.value.function, canonical_source_manifest));
                                 if (source_manifest != work_by_anchor.end())
                                     source_work = source_manifest->second;
                             }
@@ -6763,6 +6863,14 @@ public:
             });
         span.attribute("class_recovery.machine_profile_function_count",
                        static_cast<std::int64_t>(machine_profile_function_count));
+        const auto module_relative_function_count = std::ranges::count_if(
+            model->functions, [](const SemanticFunctionManifest& function) {
+                return function.module_identity.has_value() && function.module_relative_entry.has_value();
+            });
+        span.attribute("class_recovery.module_mapping_count",
+                       static_cast<std::int64_t>(model->source_manifest.modules.size()));
+        span.attribute("class_recovery.module_relative_function_count",
+                       static_cast<std::int64_t>(module_relative_function_count));
         span.attribute("class_recovery.operation_count", static_cast<std::int64_t>(model->statistics.operations_scanned));
         span.attribute("class_recovery.value_count", static_cast<std::int64_t>(model->statistics.values_scanned));
         span.attribute("class_recovery.machine_data_snapshot_version",
@@ -6811,10 +6919,14 @@ public:
         telemetry::log_required(
             model->complete ? telemetry::Severity::info : telemetry::Severity::warning, "class_recovery",
             model->complete ? "Program Semantic Model build completed" : "Program Semantic Model build has frontiers",
-            std::array<telemetry::Field, 28>{
+            std::array<telemetry::Field, 30>{
                 telemetry::Field{"function_count", static_cast<std::int64_t>(model->statistics.functions_scanned)},
                 telemetry::Field{"machine_profile_function_count",
                                  static_cast<std::int64_t>(machine_profile_function_count)},
+                telemetry::Field{"module_mapping_count",
+                                 static_cast<std::int64_t>(model->source_manifest.modules.size())},
+                telemetry::Field{"module_relative_function_count",
+                                 static_cast<std::int64_t>(module_relative_function_count)},
                 telemetry::Field{"field_count", static_cast<std::int64_t>(model->fields.size())},
                 telemetry::Field{"object_group_count", static_cast<std::int64_t>(model->object_groups.size())},
                 telemetry::Field{"memory_state_fact_count",
