@@ -1,9 +1,15 @@
 find_package(unofficial-sqlite3 CONFIG REQUIRED)
+find_package(lz4 CONFIG REQUIRED)
+find_package(zstd CONFIG REQUIRED)
+find_package(ZLIB REQUIRED)
+find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 
 add_subdirectory(workers)
 
 set(RECODE_RUNTIME_MODULES
     storage/retained_blob_store.cppm
+    storage/objects/object_identity.cppm
+    storage/objects/object_store.cppm
     event_bus/event_bus.cppm
     event_store/event_store.cppm
     event_store/event_codec.cppm
@@ -46,7 +52,15 @@ target_sources(recode_runtime
         FILES ${RECODE_RUNTIME_MODULES}
 )
 add_library(ReCode::Runtime ALIAS recode_runtime)
-target_link_libraries(recode_runtime PUBLIC ReCode::Core ReCode::RuntimeWorkers unofficial::sqlite3::sqlite3)
+target_link_libraries(recode_runtime PUBLIC
+    ReCode::Core
+    ReCode::RuntimeWorkers
+    unofficial::sqlite3::sqlite3
+    lz4::lz4
+    zstd::libzstd
+    ZLIB::ZLIB
+    OpenSSL::Crypto
+)
 target_compile_features(recode_runtime PUBLIC cxx_std_23)
 
 if(BUILD_TESTING)

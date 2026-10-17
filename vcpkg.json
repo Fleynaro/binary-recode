@@ -5,6 +5,7 @@
   "builtin-baseline": "7ff71c68261ecf3b60cdb8772f2e6759ee0a71b1",
   "dependencies": [
     "gtest",
+    "lz4",
     {
       "name": "minhook",
       "platform": "windows"
@@ -13,6 +14,7 @@
     "pugixml",
     "openssl",
     "zlib",
+    "zstd",
     {
       "name": "sqlite3",
       "features": ["fts5", "dbstat"]

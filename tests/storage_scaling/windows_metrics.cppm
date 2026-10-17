@@ -52,4 +52,29 @@ struct HostMemory final {
     return HostMemory{system.dwNumberOfProcessors, static_cast<std::uint64_t>(memory.ullTotalPhys)};
 }
 
+/// Reads filesystem-allocated file bytes so small immutable files include their cluster-rounding cost in size comparisons.
+/// @param path Existing regular file whose physical allocation should be measured.
+/// @return Windows file-allocation size in bytes, or an error containing the failed Win32 operation and code.
+[[nodiscard]] std::expected<std::uint64_t, std::string> allocated_file_bytes(const std::filesystem::path& path) {
+    const auto file = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                  FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+        return std::unexpected("CreateFileW failed while measuring pack allocation with Windows error " +
+                               std::to_string(GetLastError()));
+    FILE_STANDARD_INFO information{};
+    const auto queried = GetFileInformationByHandleEx(file, FileStandardInfo, &information, sizeof(information));
+    const auto query_error = queried == 0 ? GetLastError() : ERROR_SUCCESS;
+    const auto closed = CloseHandle(file);
+    if (queried == 0)
+        return std::unexpected("GetFileInformationByHandleEx failed while measuring pack allocation with Windows error " +
+                               std::to_string(query_error));
+    if (closed == 0)
+        return std::unexpected("CloseHandle failed after measuring pack allocation with Windows error " +
+                               std::to_string(GetLastError()));
+    if (information.AllocationSize.QuadPart < 0)
+        return std::unexpected("Windows returned a negative file allocation size");
+    return static_cast<std::uint64_t>(information.AllocationSize.QuadPart);
+}
+
 } // namespace recode::tests::storage_scaling::windows_metrics

@@ -60,6 +60,43 @@ correctness-test duration. Each completed run retains its generated project and 
 `build/test-reports/storage-scaling/` for inspection. Measurements describe the current source revision and hardware;
 they do not claim any roadmap target has been met.
 
+### Immutable object codec and inline-size benchmark
+
+The same executable has an opt-in benchmark for the generalized object store. It runs raw, LZ4 block, and Zstandard
+segment codecs on structured and high-entropy data from 512 bytes through 4 MiB, checking write, verify, range-read,
+and same-content reuse results. It also inserts the same unique payloads into a SQLite BLOB table and publishes each
+payload as a raw object pack. `dbstat` reports the table's allocated page bytes, and the Windows file-allocation
+measurement includes the per-pack cluster rounding that `file_size` alone misses. The sample count is 64 through 64
+KiB and 4 at 1 and 4 MiB; each SQLite sample has an equivalent object pack.
+
+```powershell
+..\..\build.bat storage_scaling
+..\..\build\tests\storage_scaling\recode_storage_scale_benchmark.exe --object-store-benchmark=true --output-dir=..\..\build\test-reports\storage-scaling
+```
+
+One run on the current Windows filesystem measured the following inline-table page bytes and raw-pack allocation
+bytes. The recommendation is to keep domain payloads up to 1 MiB inline when both choices are available; at the next
+tested size (4 MiB), the raw packs used fewer allocated bytes. This is a size-policy recommendation based on equal
+payload samples, not a claim about write latency or a production switch. The existing event payload path remains at
+its established 1 MiB externalization boundary, and `ObjectStore` does not force a caller to use either layout.
+
+| Payload size | Samples | SQLite table pages | Raw pack file bytes, structured / high entropy | Raw pack allocated bytes |
+| ---: | ---: | ---: | ---: | ---: |
+| 512 B | 64 | 45,056 | 42,752 / 42,880 | 262,144 |
+| 4 KiB | 64 | 299,008 | 272,192 / 272,320 | 524,288 |
+| 16 KiB | 64 | 1,085,440 | 1,058,688 / 1,058,816 | 1,310,720 |
+| 64 KiB | 64 | 4,231,168 | 4,204,416 / 4,204,544 | 4,456,448 |
+| 1 MiB | 4 | 4,206,592 | 4,196,864 / 4,196,872 | 4,210,688 |
+| 4 MiB | 4 | 16,797,696 | 16,785,920 / 16,785,928 | 16,793,600 |
+
+The stored-byte comparison alone makes packs look smaller even at 512 bytes, but their separate files consume at least
+one filesystem allocation unit each. Measuring allocated bytes changes the decision: SQLite uses fewer bytes through
+1 MiB, while raw packs become slightly smaller at 4 MiB. This crossover depends on the target filesystem and SQLite
+page size. The raw pack header/index overhead is 138 bytes for structured data and 140 bytes for high-entropy data
+through 64 KiB; per-segment index entries increase that metadata for larger objects. The codec matrix also shows that
+compression is workload dependent: structured payloads shrink substantially, while high-entropy payloads may grow.
+Use the emitted `object-store-benchmark.json` for the full 36-case codec results and inline-size comparisons.
+
 ### SQLite write-path tuning
 
 The listing benchmark accepts isolated writer settings so the same event workload can measure WAL page size, cache

@@ -194,6 +194,15 @@ backend gate ran once, with 300.03 seconds of CTest time. Fourteen benchmark inv
 syntax mistakes and several compile or patch-context retries were recorded in the T04 execution report; validating
 module paths and result types before editing would reduce similar setup overhead.
 
+T05 implementation, validation, commit, and paired-worktree verification took about 30 minutes. The new immutable pack
+store passed the required full backend gate once: 62/62 tests, 238.69 seconds of CTest time, and 8 minutes 51 seconds
+total command time. A focused runtime pass and the object codec/inline-size benchmark also passed. The benchmark
+recommended a 1 MiB inline limit on the measured filesystem; at 4 MiB, raw packs used fewer allocated bytes. A
+non-fatal C++ module dependency-location diagnostic appeared during the full build but did not affect its exit status
+or test results. T05 is complete in commit `storage(objects): add immutable verified object packs`; detailed iterations
+and retry costs are in
+[`2026-10-17_02-10-44_t05-immutable-object-store.md`](2026-10-17_02-10-44_t05-immutable-object-store.md).
+
 ## Final Outcome
 
-T00 is complete in commit `9bc8de9b`, T01 is complete in commit `a7f1531b` (`perf(events): index idempotency checks`), T02 is complete in commit `dffa1f6f` (`perf(events): stream and bound history processing`), T03 is complete in its scoped commit, and T04 is complete in commit `perf(sqlite): batch prepared writes and checkpointing`. T00–T04 have dedicated execution reports and full backend validation. T05–T26 remain outstanding.
+T00 is complete in commit `9bc8de9b`, T01 is complete in commit `a7f1531b` (`perf(events): index idempotency checks`), T02 is complete in commit `dffa1f6f` (`perf(events): stream and bound history processing`), T03 is complete in its scoped commit, T04 is complete in commit `perf(sqlite): batch prepared writes and checkpointing`, and T05 is complete in commit `storage(objects): add immutable verified object packs`. T00–T05 have dedicated execution reports and full backend validation. T06–T26 remain outstanding.

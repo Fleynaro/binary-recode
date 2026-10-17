@@ -11,6 +11,7 @@ import recode.runtime.projections.coordinator;
 import recode.runtime.projections.software_model;
 import recode.runtime.storage.projection;
 import recode.runtime.storage.sqlite_connection;
+import recode.runtime.storage.objects.store;
 import recode.tests.storage_scaling.fixture;
 import recode.tests.storage_scaling.windows_metrics;
 
@@ -21,11 +22,14 @@ namespace event_bus = recode::runtime::event_bus;
 namespace event_store = recode::runtime::event_store;
 namespace projections = recode::runtime::projections;
 namespace storage = recode::runtime::storage;
+namespace objects = recode::runtime::storage::objects;
 namespace storage_scaling = recode::tests::storage_scaling;
 namespace windows_metrics = recode::tests::storage_scaling::windows_metrics;
 
 /// Collects the requested synthetic workload and a deadline for interruptible batch boundaries.
 struct BenchmarkOptions final {
+    /// Switches this executable to the isolated raw/LZ4/Zstandard object-pack benchmark.
+    bool object_store_benchmark{};
     /// Seed mixed into stable fixture bytes and cold-target selection.
     std::uint64_t seed{20261016U};
     /// Number of listing snapshots to generate.
@@ -112,6 +116,46 @@ struct BenchmarkMetrics final {
     std::vector<SqlObjectSize> sql_object_sizes;
 };
 
+/// Holds one codec/payload-size measurement produced by the immutable object-pack benchmark mode.
+struct ObjectBenchmarkRow final {
+    /// Canonical plaintext length passed to the object store.
+    std::uint64_t plain_bytes{};
+    /// Stable content pattern family used to compare structured and high-entropy bytes.
+    std::string pattern;
+    /// Stable raw, LZ4-block, or Zstandard-frame codec name.
+    std::string codec;
+    /// Immutable object-pack file size after first publication.
+    std::uint64_t stored_bytes{};
+    /// Pack header and index overhead beyond the canonical plaintext length.
+    std::uint64_t metadata_overhead_bytes{};
+    /// Number of independently checksummed segments in the object pack.
+    std::uint64_t segment_count{};
+    /// First-publication wall time in milliseconds, including pack verification and atomic rename.
+    double write_milliseconds{};
+    /// Full post-publication checksum and digest verification time in milliseconds.
+    double verify_milliseconds{};
+    /// Cross-segment bounded range read time in milliseconds.
+    double range_milliseconds{};
+    /// Same-content republish/deduplication time in milliseconds.
+    double deduplication_milliseconds{};
+};
+
+/// Holds an equal-sample physical-size comparison between inline SQLite BLOB rows and raw immutable object packs.
+struct InlineStorageComparison final {
+    /// Canonical payload size shared by all rows in this comparison.
+    std::uint64_t plain_bytes{};
+    /// Structured or high-entropy byte family used to expose allocation behavior across payload contents.
+    std::string pattern;
+    /// Number of distinct payloads inserted into SQLite and published as separate immutable objects.
+    std::uint64_t sample_count{};
+    /// SQLite dbstat page bytes owned by the payload table, excluding the database catalog and fixed file header.
+    std::uint64_t sqlite_table_page_bytes{};
+    /// Sum of logical raw pack file lengths for the same distinct canonical payloads.
+    std::uint64_t object_pack_file_bytes{};
+    /// Sum of filesystem allocation sizes for those pack files, including per-file cluster rounding.
+    std::uint64_t object_pack_allocated_bytes{};
+};
+
 /// Parses an unsigned command-line number and rejects trailing or invalid characters.
 /// @param text Exact argument text after its `--name=` prefix.
 /// @param option Name used in an actionable parse error.
@@ -140,6 +184,12 @@ struct BenchmarkMetrics final {
             return std::unexpected("Expected --option=value, got: " + std::string{argument});
         const auto name = argument.substr(0U, separator);
         const auto value = argument.substr(separator + 1U);
+        if (name == "--object-store-benchmark") {
+            if (value != "true")
+                return std::unexpected("--object-store-benchmark must be true when specified");
+            options.object_store_benchmark = true;
+            continue;
+        }
         if (name == "--output-dir") {
             if (value.empty())
                 return std::unexpected("--output-dir requires a non-empty path");
@@ -205,6 +255,298 @@ struct BenchmarkMetrics final {
     if (options.instruction_count > 10'000'000U || options.function_count > 200'000U)
         return std::unexpected("Supported baseline maxima are 10000000 instructions and 200000 functions");
     return options;
+}
+
+/// Generates deterministic structured or high-entropy bytes for codec and inline-size comparisons.
+/// @param size Canonical output length in bytes.
+/// @param high_entropy True for a fixed-seed pseudo-random pattern, false for repeated domain-like records.
+/// @return Exact deterministic byte string supplied to the measured object-store calls.
+[[nodiscard]] std::string make_object_benchmark_payload(std::size_t size, bool high_entropy) {
+    std::string result(size, '\0');
+    if (high_entropy) {
+        std::uint64_t state{0x9e3779b97f4a7c15ULL};
+        for (auto& character : result) {
+            state ^= state >> 12U;
+            state ^= state << 25U;
+            state ^= state >> 27U;
+            character = static_cast<char>((state * 0x2545f4914f6cdd1dULL) & 0xffU);
+        }
+        return result;
+    }
+    constexpr std::string_view record{
+        "space=ram;address=0x00000000;opcode=LOAD;register=rax;length=8;target=0x00001000;producer=listing.v1\n"};
+    for (std::size_t index = 0U; index < result.size(); ++index)
+        result[index] = record[index % record.size()];
+    return result;
+}
+
+/// Returns the stable benchmark label corresponding to an object codec.
+/// @param codec Codec under measurement.
+/// @return Lowercase codec label used in output and namespace paths.
+[[nodiscard]] std::string_view object_benchmark_codec_name(objects::ObjectCodec codec) noexcept {
+    switch (codec) {
+        case objects::ObjectCodec::raw:
+            return "raw";
+        case objects::ObjectCodec::lz4_block:
+            return "lz4";
+        case objects::ObjectCodec::zstd_frame:
+            return "zstd";
+    }
+    return "unknown";
+}
+
+/// Measures object codecs and compares SQLite table pages with raw object packs at equal logical payload counts.
+/// @param output_root Build-tree directory selected by the benchmark command.
+/// @return Zero after every codec/pattern/size case validates, or non-zero after the first storage or file error.
+[[nodiscard]] int run_object_store_benchmark(const std::filesystem::path& output_root) {
+    const std::array<std::size_t, 6U> payload_sizes{512U, 4U * 1024U, 16U * 1024U,
+                                                    64U * 1024U, 1024U * 1024U, 4U * 1024U * 1024U};
+    constexpr std::array codecs{objects::ObjectCodec::raw, objects::ObjectCodec::lz4_block,
+                                objects::ObjectCodec::zstd_frame};
+    constexpr std::array patterns{std::pair{false, std::string_view{"structured"}},
+                                  std::pair{true, std::string_view{"high_entropy"}}};
+    constexpr std::array inline_comparison_sizes{512U, 4U * 1024U, 16U * 1024U, 64U * 1024U,
+                                                 1024U * 1024U, 4U * 1024U * 1024U};
+    std::error_code directory_error;
+    const auto run_tick = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto run_directory = output_root / ("object-store-" + std::to_string(run_tick));
+    std::filesystem::create_directories(run_directory, directory_error);
+    if (directory_error) {
+        std::cerr << "Could not create the object-store benchmark directory\n";
+        return 1;
+    }
+
+    std::vector<ObjectBenchmarkRow> rows;
+    rows.reserve(payload_sizes.size() * codecs.size() * patterns.size());
+    for (const auto& [high_entropy, pattern_name] : patterns) {
+        for (const auto size : payload_sizes) {
+            const auto payload = make_object_benchmark_payload(size, high_entropy);
+            for (const auto codec : codecs) {
+                objects::ObjectStoreOptions store_options;
+                store_options.codec = codec;
+                store_options.segment_size_bytes = 64U * 1024U;
+                store_options.maximum_object_bytes = 8U * 1024U * 1024U;
+                const std::string name_space = std::string{pattern_name} + "-" +
+                                               std::string{object_benchmark_codec_name(codec)};
+                auto opened = objects::ObjectStore::open(run_directory / "packs", store_options);
+                if (!opened) {
+                    std::cerr << "Object-store benchmark setup failed: " << opened.error().message << '\n';
+                    return 1;
+                }
+                std::istringstream first_input{payload, std::ios::binary};
+                const auto write_started = std::chrono::steady_clock::now();
+                const auto first = (*opened)->write_stream(name_space, 1U, first_input);
+                const auto write_finished = std::chrono::steady_clock::now();
+                if (!first) {
+                    std::cerr << "Object-store benchmark write failed: " << first.error().message << '\n';
+                    return 1;
+                }
+                const auto verify_started = std::chrono::steady_clock::now();
+                const auto verified = (*opened)->verify(first->reference);
+                const auto verify_finished = std::chrono::steady_clock::now();
+                if (!verified) {
+                    std::cerr << "Object-store benchmark verification failed: " << verified.error().message << '\n';
+                    return 1;
+                }
+                const auto range_length = std::min<std::uint64_t>(64U, payload.size());
+                const auto range_offset = payload.size() > range_length ? payload.size() / 2U : 0U;
+                const auto range_started = std::chrono::steady_clock::now();
+                const auto range = (*opened)->read_range(first->reference, range_offset, range_length);
+                const auto range_finished = std::chrono::steady_clock::now();
+                if (!range || *range != payload.substr(static_cast<std::size_t>(range_offset),
+                                                       static_cast<std::size_t>(range_length))) {
+                    std::cerr << "Object-store benchmark range validation failed\n";
+                    return 1;
+                }
+                std::istringstream duplicate_input{payload, std::ios::binary};
+                const auto duplicate_started = std::chrono::steady_clock::now();
+                const auto duplicate = (*opened)->write_stream(name_space, 1U, duplicate_input);
+                const auto duplicate_finished = std::chrono::steady_clock::now();
+                if (!duplicate || !duplicate->reused_existing ||
+                    duplicate->reference.object_id != first->reference.object_id) {
+                    std::cerr << "Object-store benchmark did not deduplicate identical content\n";
+                    return 1;
+                }
+                const auto milliseconds = [](auto start, auto finish) {
+                    return std::chrono::duration<double, std::milli>(finish - start).count();
+                };
+                rows.push_back(ObjectBenchmarkRow{
+                    size,
+                    std::string{pattern_name},
+                    std::string{object_benchmark_codec_name(codec)},
+                    first->stored_byte_length,
+                    first->stored_byte_length > size ? first->stored_byte_length - size : 0U,
+                    first->segment_count,
+                    milliseconds(write_started, write_finished),
+                    milliseconds(verify_started, verify_finished),
+                    milliseconds(range_started, range_finished),
+                    milliseconds(duplicate_started, duplicate_finished)});
+            }
+        }
+    }
+
+    std::vector<InlineStorageComparison> inline_comparisons;
+    inline_comparisons.reserve(inline_comparison_sizes.size() * patterns.size());
+    objects::ObjectStoreOptions inline_pack_options;
+    inline_pack_options.codec = objects::ObjectCodec::raw;
+    inline_pack_options.segment_size_bytes = 64U * 1024U;
+    inline_pack_options.maximum_object_bytes = 8U * 1024U * 1024U;
+    auto inline_pack_store = objects::ObjectStore::open(run_directory / "inline-comparison-packs",
+                                                        inline_pack_options);
+    if (!inline_pack_store) {
+        std::cerr << "Could not open the inline comparison object store: " << inline_pack_store.error().message << '\n';
+        return 1;
+    }
+    for (const auto& [high_entropy, pattern_name] : patterns) {
+        for (const auto size : inline_comparison_sizes) {
+            // Bound database and pack output for stress sizes while keeping a larger sample for small-row page sharing.
+            const std::uint64_t sample_count = size <= 64U * 1024U ? 64U : 4U;
+            const auto comparison_directory = run_directory / "inline-comparison-sqlite";
+            std::error_code comparison_directory_error;
+            std::filesystem::create_directories(comparison_directory, comparison_directory_error);
+            if (comparison_directory_error) {
+                std::cerr << "Could not create the inline comparison directory\n";
+                return 1;
+            }
+            const auto sqlite_path = comparison_directory /
+                                     (std::string{pattern_name} + "-" + std::to_string(size) + ".sqlite");
+            auto inline_database = storage::SqliteConnection::open(sqlite_path);
+            if (!inline_database) {
+                std::cerr << "Could not open the inline SQLite benchmark: " << inline_database.error().message << '\n';
+                return 1;
+            }
+            if (const auto created = (*inline_database)->execute(
+                    "CREATE TABLE inline_payloads(id INTEGER PRIMARY KEY, payload BLOB NOT NULL);");
+                !created) {
+                std::cerr << "Could not create the inline SQLite benchmark table: " << created.error().message << '\n';
+                return 1;
+            }
+            if (const auto started = (*inline_database)->execute("BEGIN IMMEDIATE;"); !started) {
+                std::cerr << "Could not start the inline SQLite benchmark transaction: " << started.error().message
+                          << '\n';
+                return 1;
+            }
+
+            std::uint64_t object_pack_file_bytes{};
+            std::uint64_t object_pack_allocated_bytes{};
+            for (std::uint64_t sample = 0U; sample < sample_count; ++sample) {
+                auto payload = make_object_benchmark_payload(size, high_entropy);
+                // The ordinal prefix makes every content address distinct while leaving the measured length unchanged.
+                for (std::size_t byte = 0U; byte < sizeof(sample); ++byte)
+                    payload[byte] = static_cast<char>((sample >> (byte * 8U)) & 0xffU);
+                std::istringstream object_input{payload, std::ios::binary};
+                const auto object = (*inline_pack_store)->write_stream(
+                    std::string{pattern_name} + "-inline-comparison-" + std::to_string(size), 1U, object_input);
+                if (!object || object->reused_existing) {
+                    const auto reason = object ? std::string{"two benchmark samples unexpectedly shared content"}
+                                               : object.error().message;
+                    std::cerr << "Raw object-pack inline comparison failed: " << reason << '\n';
+                    return 1;
+                }
+                object_pack_file_bytes += object->stored_byte_length;
+                const auto& digest = object->reference.object_id.value();
+                const auto object_namespace = std::string{pattern_name} + "-inline-comparison-" +
+                                              std::to_string(size);
+                const auto object_path = run_directory / "inline-comparison-packs" / object_namespace / "v1" /
+                                         digest.substr(0U, 2U) / digest.substr(2U, 2U) / (digest + ".objpack");
+                const auto allocated_bytes = windows_metrics::allocated_file_bytes(object_path);
+                if (!allocated_bytes) {
+                    std::cerr << "Could not measure immutable object allocation: " << allocated_bytes.error() << '\n';
+                    return 1;
+                }
+                object_pack_allocated_bytes += *allocated_bytes;
+
+                std::vector<std::byte> blob(payload.size());
+                std::ranges::transform(payload, blob.begin(), [](char value) {
+                    return static_cast<std::byte>(static_cast<unsigned char>(value));
+                });
+                const std::array<storage::SqliteParameter, 2U> parameters{
+                    static_cast<std::int64_t>(sample), std::move(blob)};
+                const auto inserted = (*inline_database)->execute_cached(
+                    "INSERT INTO inline_payloads(id, payload) VALUES (?, ?);", parameters);
+                if (!inserted || *inserted != 1) {
+                    const auto reason = inserted ? std::string{"SQLite did not insert exactly one payload row"}
+                                                 : inserted.error().message;
+                    std::cerr << "Inline SQLite benchmark insert failed: " << reason << '\n';
+                    return 1;
+                }
+            }
+            if (const auto committed = (*inline_database)->execute("COMMIT;"); !committed) {
+                std::cerr << "Could not commit the inline SQLite benchmark: " << committed.error().message << '\n';
+                return 1;
+            }
+            const auto table_page_bytes = (*inline_database)->scalar_u64(
+                "SELECT CAST(SUM(pgsize) AS INTEGER) FROM dbstat WHERE name='inline_payloads';");
+            if (!table_page_bytes) {
+                std::cerr << "Could not size the inline SQLite table: " << table_page_bytes.error().message << '\n';
+                return 1;
+            }
+            inline_comparisons.push_back(InlineStorageComparison{
+                size, std::string{pattern_name}, sample_count, *table_page_bytes,
+                object_pack_file_bytes, object_pack_allocated_bytes});
+        }
+    }
+
+    // Select the largest tested inline size whose SQLite pages stay no larger than raw pack files for both patterns.
+    std::uint64_t inline_threshold_bytes{};
+    for (const auto size : inline_comparison_sizes) {
+        bool sqlite_is_no_larger_for_both_patterns{true};
+        for (const auto& [high_entropy, pattern_name] : patterns) {
+            static_cast<void>(high_entropy);
+            const auto row = std::ranges::find_if(inline_comparisons, [&](const InlineStorageComparison& candidate) {
+                return candidate.plain_bytes == size && candidate.pattern == pattern_name;
+            });
+            if (row == inline_comparisons.end() ||
+                row->sqlite_table_page_bytes > row->object_pack_allocated_bytes) {
+                sqlite_is_no_larger_for_both_patterns = false;
+                break;
+            }
+        }
+        if (sqlite_is_no_larger_for_both_patterns) {
+            inline_threshold_bytes = size;
+        }
+    }
+
+    const auto report_path = run_directory / "object-store-benchmark.json";
+    std::ofstream report(report_path, std::ios::binary | std::ios::trunc);
+    if (!report) {
+        std::cerr << "Could not create the object-store benchmark report\n";
+        return 1;
+    }
+    report << "{\n  \"status\": \"valid\",\n"
+           << "  \"segment_size_bytes\": 65536,\n"
+           << "  \"inline_threshold_recommendation_bytes\": " << inline_threshold_bytes << ",\n"
+           << "  \"inline_threshold_basis\": \"last tested size where SQLite payload-table pages are no larger than Windows-allocated raw object-pack bytes for both patterns\",\n"
+           << "  \"inline_comparisons\": [\n";
+    for (std::size_t index = 0U; index < inline_comparisons.size(); ++index) {
+        const auto& row = inline_comparisons[index];
+        report << "    {\"plain_bytes\": " << row.plain_bytes << ", \"pattern\": \"" << row.pattern
+               << "\", \"sample_count\": " << row.sample_count << ", \"sqlite_table_page_bytes\": "
+               << row.sqlite_table_page_bytes << ", \"object_pack_file_bytes\": " << row.object_pack_file_bytes
+               << ", \"object_pack_allocated_bytes\": " << row.object_pack_allocated_bytes
+               << "}" << (index + 1U == inline_comparisons.size() ? "\n" : ",\n");
+    }
+    report << "  ],\n  \"measurements\": [\n";
+    for (std::size_t index = 0U; index < rows.size(); ++index) {
+        const auto& row = rows[index];
+        report << "    {\"plain_bytes\": " << row.plain_bytes << ", \"pattern\": \"" << row.pattern
+               << "\", \"codec\": \"" << row.codec << "\", \"stored_bytes\": " << row.stored_bytes
+               << ", \"metadata_overhead_bytes\": " << row.metadata_overhead_bytes << ", \"segment_count\": "
+               << row.segment_count << ", \"write_ms\": " << row.write_milliseconds << ", \"verify_ms\": "
+               << row.verify_milliseconds << ", \"range_ms\": " << row.range_milliseconds
+               << ", \"dedup_ms\": " << row.deduplication_milliseconds << "}"
+               << (index + 1U == rows.size() ? "\n" : ",\n");
+    }
+    report << "  ]\n}\n";
+    report.flush();
+    if (!report) {
+        std::cerr << "Could not flush the object-store benchmark report\n";
+        return 1;
+    }
+    std::cout << "Validated object codec benchmark: " << report_path.string() << '\n'
+              << "cases=" << rows.size() << " inline_threshold_recommendation_bytes=" << inline_threshold_bytes
+              << " segment_size_bytes=65536\n";
+    return 0;
 }
 
 /// Escapes text for a JSON string without introducing a third-party serialization dependency into the benchmark.
@@ -708,6 +1050,7 @@ sqlite_object_sizes(const storage::SqliteConnection& connection) {
                  "[--batch-size=N] [--queries=N] [--timeout-seconds=N] [--output-dir=PATH] "
                  "[--sqlite-page-size=BYTES] [--sqlite-cache-kib=KIB] [--sqlite-mmap-bytes=BYTES] "
                  "[--sqlite-temp-store=default|file|memory] [--sqlite-synchronous=full|extra]\n"
+                 "Object store mode: --object-store-benchmark=true [--output-dir=PATH]\n"
                  "Defaults: seed=20261016, instructions=10000, functions=0, batch-size=64, queries=1000, "
                  "timeout-seconds=600.\n"
                  "Stress runs are opt-in and are not registered with CTest.\n";
@@ -730,6 +1073,8 @@ int main(int argc, char** argv) {
         return 1;
     }
     try {
+        if (options->object_store_benchmark)
+            return run_object_store_benchmark(options->output_directory);
         return run_benchmark(*options);
     } catch (const std::exception& error) {
         std::cerr << "Storage benchmark aborted: " << error.what() << '\n';

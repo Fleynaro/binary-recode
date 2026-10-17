@@ -8,6 +8,7 @@ if(BUILD_TESTING)
             event_history_description_tests.cppm
             event_projection_runtime_tests.cppm
             event_store_runtime_tests.cppm
+            object_store_runtime_tests.cppm
             external_input_currentness_tests.cppm
             fixed_result_analyzer.cppm
             persistence_child_process.cppm
