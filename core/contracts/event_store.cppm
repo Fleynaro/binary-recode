@@ -19,11 +19,71 @@ struct AppendResult {
     events::EventBatch batch;
 };
 
+/// Summarizes a logical bulk operation committed through several individually atomic event frames.
+struct ChunkedCommitSummary {
+    /// Project revision immediately before the first chunk.
+    Revision previous_revision;
+    /// Project revision produced by the last successful chunk.
+    Revision committed_revision;
+    /// Number of committed event identities, including idempotent rows returned by successful chunks.
+    std::size_t committed_event_count{};
+    /// Number of bounded physical frames successfully published by this operation.
+    std::size_t chunk_count{};
+};
+
 /// Owns an ordered read stream of committed project events.
 struct EventStream {
     /// Committed event envelopes with every retained payload verified and hydrated before the stream is returned.
     std::vector<events::EventEnvelope> events;
 };
+
+/// Maximum number of envelopes allowed in one atomic physical event-log frame.
+inline constexpr std::size_t maximum_event_batch_event_count{4096U};
+
+/// Maximum source payload bytes staged by one atomic physical event-log frame.
+inline constexpr std::uint64_t maximum_event_batch_input_bytes{64U * 1024U * 1024U};
+
+/// Maximum encoded bytes written for one new v2 frame, including event metadata and length prefixes.
+inline constexpr std::uint64_t maximum_event_batch_encoded_bytes{128U * 1024U * 1024U};
+
+/// Target event count used when a logical bulk operation publishes bounded atomic chunks.
+inline constexpr std::size_t target_event_chunk_count{1024U};
+
+/// Target source payload bytes used when a logical bulk operation publishes bounded atomic chunks.
+inline constexpr std::uint64_t target_event_chunk_input_bytes{8U * 1024U * 1024U};
+
+/// Estimates the source bytes one event draft can contribute to a bounded staging operation.
+/// @param draft Event content used to select a safe chunk boundary before envelope encoding begins.
+/// @return A saturating byte estimate that includes payload, metadata strings, and framing overhead.
+[[nodiscard]] inline std::uint64_t estimate_event_draft_storage_bytes(const events::EventDraft& draft) noexcept {
+    // Reserve the generated event ID, scalar fields, and length prefixes before adding caller-owned string bytes.
+    auto total = std::uint64_t{128U};
+    // Saturation keeps untrusted metadata sizes from wrapping below the configured chunk and frame budgets.
+    const auto add = [&total](std::size_t size) {
+        const auto bytes = static_cast<std::uint64_t>(size);
+        if (bytes > std::numeric_limits<std::uint64_t>::max() - total)
+            total = std::numeric_limits<std::uint64_t>::max();
+        else
+            total += bytes;
+    };
+    add(draft.project.value().size());
+    add(draft.aggregate_kind.size());
+    add(draft.aggregate_id.size());
+    add(draft.event_type.size());
+    add(draft.correlation.value().size());
+    if (draft.causation)
+        add(draft.causation->value().size());
+    add(draft.source_service.size());
+    add(draft.idempotency_key.size());
+    add(draft.payload.size());
+    return total;
+}
+
+/// Receives one ordered, bounded slice of hydrated committed events during sequential history traversal.
+using EventBatchVisitor = std::function<Result<void>(std::span<const events::EventEnvelope>)>;
+
+/// Supplies bounded event batches to a consumer without materializing the complete history.
+using EventHistoryReader = std::function<Result<void>(const EventBatchVisitor&)>;
 
 /// Persists append-only project history and performs torn-tail recovery.
 class IEventStore {
@@ -44,6 +104,16 @@ public:
     /// @param project Project identity that scopes this operation.
     /// @param from Address or replay position from which to begin the operation.
     [[nodiscard]] virtual Result<EventStream> read(const ProjectId& project, Revision from) const = 0;
+
+    /// Visits committed events from a revision in bounded, sequence-ordered batches.
+    /// @param project Project identity that scopes this operation.
+    /// @param from Inclusive global sequence from which to begin traversal.
+    /// @param maximum_batch_events Upper bound for each callback span; implementations may use a smaller bound.
+    /// @param visitor Consumer that must finish before the next batch is read; the span is valid only during callback.
+    /// @return Success after traversal and every callback, or the first history, payload, or consumer error.
+    [[nodiscard]] virtual Result<void> for_each_batch(const ProjectId& project, Revision from,
+                                                       std::size_t maximum_batch_events,
+                                                       const EventBatchVisitor& visitor) const = 0;
 
     /// Returns the last committed project revision.
     /// @param project Project identity that scopes this operation.

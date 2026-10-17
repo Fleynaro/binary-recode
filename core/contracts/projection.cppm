@@ -5,6 +5,7 @@ export module recode.core.contracts.projection;
 
 import std;
 import recode.core.events.event;
+import recode.core.contracts.event_store;
 import recode.core.identifiers;
 import recode.core.diagnostics;
 
@@ -31,6 +32,21 @@ public:
     /// Rebuilds the projection from an empty state and supplied history.
     /// @param events Committed event envelopes considered by this operation.
     [[nodiscard]] virtual Result<void> rebuild(std::span<const events::EventEnvelope> events) = 0;
+
+    /// Rebuilds from a sequential event source, allowing implementations to hold only one bounded batch at a time.
+    /// @param read_history Source that invokes its visitor with ordered, hydrated history batches.
+    /// @return Success after the source is fully consumed, or the first read, projection, or rebuild diagnostic.
+    /// The default preserves compatibility by materializing history; scalable implementations should override it.
+    [[nodiscard]] virtual Result<void> rebuild_stream(const EventHistoryReader& read_history) {
+        std::vector<events::EventEnvelope> history;
+        const EventBatchVisitor collect = [&history](std::span<const events::EventEnvelope> batch) {
+            history.insert(history.end(), batch.begin(), batch.end());
+            return Result<void>{};
+        };
+        if (const auto loaded = read_history(collect); !loaded)
+            return std::unexpected(loaded.error());
+        return rebuild(history);
+    }
 };
 
 /// Provides optional durable materialization for a projection implementation.

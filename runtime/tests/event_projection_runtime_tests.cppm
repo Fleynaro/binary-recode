@@ -27,6 +27,34 @@ import std;
 namespace recode::runtime::tests {
 namespace {
 
+/// Confirms a self-unsubscribe during one envelope stops delivery before the next envelope in the same batch.
+TEST(RuntimeInfrastructureTest, EventBusUnsubscribeTakesEffectWithinPublishedBatch) {
+    const core::ProjectId project{"event-bus-unsubscribe-project"};
+    const core::CorrelationId correlation{"event-bus-unsubscribe-correlation"};
+    auto bus = std::make_shared<event_bus::EventBus>();
+    std::size_t delivery_count{};
+    core::contracts::SubscriptionId subscription{};
+    // The first callback removes its own subscription so the second envelope must observe the updated registry.
+    subscription = bus->subscribe(project, [&](const core::events::EventEnvelope&) {
+        ++delivery_count;
+        bus->unsubscribe(subscription);
+    });
+    const std::array events{
+        make_projection_test_envelope(
+            core::events::EventDraft{project, "test", "first", "TestStateChanged", 1U, correlation, std::nullopt,
+                                     "runtime-test", "event-bus-first-key", "first"},
+            1U, "event-bus-first"),
+        make_projection_test_envelope(
+            core::events::EventDraft{project, "test", "second", "TestStateChanged", 1U, correlation, std::nullopt,
+                                     "runtime-test", "event-bus-second-key", "second"},
+            2U, "event-bus-second"),
+    };
+
+    const auto published = bus->publish(events);
+    ASSERT_TRUE(published);
+    EXPECT_EQ(delivery_count, 1U);
+}
+
 /// Verifies later instruction snapshots replace one listing row while exact retries remain idempotent through replay.
 TEST(RuntimeInfrastructureTest, EventCommitAndReplayReconstructCurrentModel) {
     const auto directory = temporary_project_path("replay");

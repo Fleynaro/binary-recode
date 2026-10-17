@@ -52,6 +52,12 @@ goal was created for this work.
 - Approximately 23:33–23:39 UTC — Moved the captured log to `build/` and reran the full suite with
   `CTEST_PARALLEL_LEVEL=1`; all 62 CTest entries passed in 334.79 seconds. `ctest --test-dir build -N` listed all 62
   tests. T01 is ready for its scoped commit before T02 begins.
+- 2026-10-16 23:42:44 UTC — T02 started and its execution report was created before investigation.
+- Approximately 23:50–2026-10-17 00:06 UTC — Implemented streaming log recovery, bounded history visitors and ordered commit chunks; added compatibility, retry, overflow, and memory-budget coverage; captured the 100K/1M measurements.
+- Approximately 00:10–00:22 UTC — The first full backend gate passed 62/62. Final audit added the missing child-process `before_commit_flush` boundary; the generated crash snapshot was reviewed and updated.
+- Approximately 00:25–00:32 UTC — The final sequential full backend gate passed 62/62 in 379.23 seconds of CTest time. T02 is ready for its scoped commit; T03 remains gated on the commit and clean worktree.
+- Approximately 00:32–00:45 UTC — Final review caught and fixed same-batch EventBus delivery after an in-callback unsubscribe. Added a regression test, then reran the full backend suite: 62/62 passed with 312.97 seconds of CTest time.
+- 2026-10-17 00:46:55 UTC — Committed T02 as `perf(events): stream and bound history processing` and verified the paired worktree clean before starting T03.
 
 ## Implementation Details
 
@@ -75,6 +81,7 @@ goal was created for this work.
   The measured 1M all-RAM index lower bound was 24,388,608 bytes; the isolated SQLite key table was 64,741,376 bytes
   plus a 327,680-byte lower bound for the 4,096-entry recent cache. Details and limitations are in the
   [T01 execution report](2026-10-16_22-54-42_t01-index-event-dedup.md).
+- T02 replaces whole-file event-log recovery and `records_` retention with bounded frame scanning and local offsets, adds count/byte-bounded history visitation and projection rebuild, and publishes large operations through ordered atomic chunks with same-key retry of a committed prefix. EventBus subscription lookup is project-indexed and snapshots only that project's actual callbacks per envelope, preserving unsubscribe behavior inside a batch. Its 1M append benchmark measured 102,072,320 bytes peak working set versus T01's 1,123,446,784 bytes. The child-process matrix now covers frame header, payload prefix, pre-flush, and post-flush termination. Details, limitations, command failures, and timings are in the [T02 execution report](2026-10-16_23-42-44_t02-stream-bound-history.md).
 
 ## Problems and Resolutions
 
@@ -114,6 +121,8 @@ goal was created for this work.
   passed all 62 entries; CTest reported 334.79 seconds. Its log is at
   [`build/t01-full-backend-serial.log`](../build/t01-full-backend-serial.log).
 
+T02 focused runtime/project tests passed, as did the 100K/1M append and recovery benchmarks. The first focused runtime run after adding the final pre-flush crash case failed only because its reviewed Markdown snapshot had not yet been updated; after updating it, the focused test passed. Final review added an EventBus unsubscribe regression test, which passed focused runtime validation. The third serial `cmd /c "set CTEST_PARALLEL_LEVEL=1 && build.bat all --test > build\t02-full-backend-serial.log 2>&1"` gate passed 62/62; CTest time was 312.97 seconds. Its log is at [`build/t02-full-backend-serial.log`](../build/t02-full-backend-serial.log).
+
 ## Performance and Process Reflection
 
 - Elapsed time from task start at 22:23:46 UTC to the current T00 review at approximately 22:52 UTC is about 28
@@ -138,10 +147,8 @@ goal was created for this work.
   log outside `build/test-reports` resolved the harness issue. No parallel agents, worktree conflicts, rebases, or
   duplicated edits occurred.
 
+T02 took about 64 minutes from 23:42:44 to 00:46:55 UTC. Approximate allocation was 7 minutes investigation, 14 minutes implementation/test authoring, 8 minutes focused build/test work, 28 minutes across three full build-and-test gates, 3 minutes benchmarks, and 4 minutes final review/report/commit; estimates overlap and are rounded. All three gates passed 62/62 with CTest times of 362.35, 379.23, and 312.97 seconds. One focused run took 16.85 seconds to expose a stale golden snapshot; updating it resolved the issue. The unsubscribe regression passed in a 21.70-second focused run. No worktree or agent conflicts occurred. The command runner's 30-second yield limit required bounded continuations for the final gate.
+
 ## Final Outcome
 
-T00's correctness matrix, deterministic fixture, standalone baseline runner, old-history semantic test, PE oracle
-reference, measured baseline, and full-suite validation are complete in commit `9bc8de9b`. T01 implementation,
-focused checks, 100K/1M measurements, SQLite alternative evaluation, and the final 62/62 backend test gate are
-complete and committed as `perf(events): index idempotency checks`. Its report is finalized, and the worktree was
-verified clean after the commit. T02 may now begin; T02–T26 remain outstanding.
+T00 is complete in commit `9bc8de9b`, T01 is complete in commit `a7f1531b` (`perf(events): index idempotency checks`), and T02 is complete in commit `perf(events): stream and bound history processing`. The T02 report is [here](2026-10-16_23-42-44_t02-stream-bound-history.md); its final 62/62 backend gate passed and the worktree was verified clean. T03 is now beginning; T03–T26 remain outstanding.

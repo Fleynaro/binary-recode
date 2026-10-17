@@ -391,7 +391,7 @@ public:
         // Event drafts must pass through this session's coordinator so revision updates stay serialized.
         const auto commit_callback = [this](std::span<const core::events::EventDraft> drafts,
                                             std::optional<core::Revision> expected) {
-            return commit(drafts, expected);
+            return commit_chunked(drafts, expected);
         };
         // Entry/export bodies use the decoder callback after the loader installs the project's Sleigh instance.
         const auto decode_entry_callback = [this](core::Address entry, const core::CorrelationId& correlation,
@@ -463,7 +463,7 @@ public:
             // The terminal-state guard can run during exception unwinding after analyzer work released this lane.
             if (!lock.owns_lock())
                 lock.lock();
-            return commit(drafts, expected);
+            return commit_chunked(drafts, expected);
         };
         const auto unlock_commit_lane = [&lock] {
             if (lock.owns_lock())
@@ -1175,6 +1175,7 @@ private:
         const bool cancelled_run_terminal = drafts.size() == 1U &&
                                             drafts.front().event_type == "AnalysisRunStateChanged" &&
                                             drafts.front().idempotency_key.ends_with("-cancelled");
+        // A closing project must still persist its terminal cancellation event so observers can finish the run.
         if (state_.status == ProjectStatus::closed ||
             (state_.status == ProjectStatus::closing && !cancelled_run_terminal)) {
             const auto error = core::Error::make(core::DiagnosticCode::project_closed,
@@ -1190,6 +1191,47 @@ private:
         } else {
             span.fail("Project event batch commit failed");
         }
+        return committed;
+    }
+
+    /// Publishes a potentially large logical operation as bounded visible chunks and tracks its completed prefix.
+    /// @param drafts Ordered event drafts whose stable idempotency keys make a partial retry safe.
+    /// @param expected Expected current project revision checked before the first chunk when supplied.
+    /// @return Compact final revision/count summary or a diagnostic that identifies a committed partial operation.
+    [[nodiscard]] core::Result<core::contracts::ChunkedCommitSummary>
+    commit_chunked(std::span<const core::events::EventDraft> drafts, std::optional<core::Revision> expected) {
+        telemetry::Span span{"project.event_commit_chunked", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "event_bus"};
+        span.attribute("recode.project.id", config_.id.value());
+        span.attribute("recode.event.count", static_cast<std::int64_t>(drafts.size()));
+        const bool cancelled_run_terminal = drafts.size() == 1U &&
+                                            drafts.front().event_type == "AnalysisRunStateChanged" &&
+                                            drafts.front().idempotency_key.ends_with("-cancelled");
+        if (state_.status == ProjectStatus::closed ||
+            (state_.status == ProjectStatus::closing && !cancelled_run_terminal)) {
+            const auto error = core::Error::make(core::DiagnosticCode::project_closed,
+                                                 "Project is closed or closing",
+                                                 "Retry the operation after opening the project again.");
+            span.fail(error, "project_shutdown");
+            return std::unexpected(error);
+        }
+        auto committed = coordinator_.commit_chunked(config_.id, drafts, expected);
+        // A later frame can fail after earlier frames became visible; read the actual projection checkpoint so the
+        // lifecycle state keeps the successfully published prefix instead of reporting its pre-operation revision.
+        state_.revision = projection_->checkpoint();
+        if (!committed) {
+            span.attribute("recode.project.revision.visible", static_cast<std::int64_t>(state_.revision.value));
+            span.fail(committed.error(), "chunked_commit");
+            return std::unexpected(committed.error());
+        }
+        span.attribute("recode.project.revision.previous",
+                       static_cast<std::int64_t>(committed->previous_revision.value));
+        span.attribute("recode.project.revision.committed",
+                       static_cast<std::int64_t>(committed->committed_revision.value));
+        span.attribute("recode.project.commit.chunk_count", static_cast<std::int64_t>(committed->chunk_count));
+        span.attribute("recode.project.commit.event_count",
+                       static_cast<std::int64_t>(committed->committed_event_count));
+        span.result("published");
         return committed;
     }
 

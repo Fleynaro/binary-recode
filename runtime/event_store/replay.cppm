@@ -17,10 +17,10 @@ namespace core = recode::core;
 /// @param project Project identity that scopes this operation.
 [[nodiscard]] inline core::Result<void>
 replay(core::contracts::IEventStore& store, core::contracts::IProjection& projection, const core::ProjectId& project) {
-    auto stream = store.read(project, core::Revision{1});
-    if (!stream)
-        return std::unexpected(stream.error());
-    return projection.rebuild(stream->events);
+    const core::contracts::EventHistoryReader read_history = [&](const core::contracts::EventBatchVisitor& visitor) {
+        return store.for_each_batch(project, core::Revision{1U}, core::contracts::target_event_chunk_count, visitor);
+    };
+    return projection.rebuild_stream(read_history);
 }
 
 } // namespace recode::runtime::event_store

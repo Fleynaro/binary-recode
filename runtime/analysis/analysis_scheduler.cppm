@@ -57,10 +57,10 @@ public:
 
     /// Runs triggered analyzers in prerequisite/priority order with immutable inputs.
     /// @param snapshot Immutable project snapshot at the revision being analyzed.
-    /// @param events Committed event envelopes considered by this operation.
+    /// @param events Committed trigger envelopes transferred into the scheduler and then shared immutably by analyzers.
     /// @param context Operation context carrying cancellation and logical identity into this work.
     [[nodiscard]] core::Result<SchedulerReport> run(const core::contracts::AnalysisSnapshot& snapshot,
-                                                    const core::events::EventBatch& events,
+                                                    core::events::EventBatch events,
                                                     core::contracts::OperationContext context) {
         telemetry::Span span{"analysis.scheduler", context.operation_id, telemetry::SpanKind::internal, "analysis"};
         span.attribute("recode.program.id", snapshot.project.value());
@@ -117,7 +117,8 @@ public:
         std::size_t reused_work_count{};
         std::size_t coalesced_work_count{};
         // Sharing the trigger batch pins event ownership once while preserving the exact causative envelopes.
-        const auto owned_events = std::make_shared<const core::events::EventBatch>(events);
+        // The caller transfers one immutable trigger vector; sharing it avoids a second full-history envelope copy.
+        const auto owned_events = std::make_shared<const core::events::EventBatch>(std::move(events));
         for (const auto& registration : *ordered) {
             // A cancelled parent run must stop before starting later analyzers, since their output could otherwise
             // appear complete even though the owning operation has already been abandoned.
@@ -128,7 +129,7 @@ public:
             }
             const auto& analyzer = registration.implementation;
             const auto& descriptor = registration.descriptor;
-            if (!triggered(descriptor, events)) {
+            if (!triggered(descriptor, *owned_events)) {
                 ++skipped_analyzer_count;
                 if (telemetry::enabled(telemetry::Severity::trace, "analysis"))
                     telemetry::log(telemetry::Severity::trace, "analysis", "Analyzer skipped by event triggers",
@@ -136,7 +137,7 @@ public:
                                               telemetry::Field{"recode.analysis.read_revision",
                                                                static_cast<std::int64_t>(snapshot.revision.value)},
                                               telemetry::Field{"recode.analysis.input_event_count",
-                                                               static_cast<std::int64_t>(events.events.size())},
+                                                               static_cast<std::int64_t>(owned_events->events.size())},
                                               telemetry::Field{"recode.analysis.skip_reason",
                                                                std::string{"no_matching_trigger"}}});
                 continue;
@@ -148,7 +149,7 @@ public:
             analyzer_span.attribute("recode.analysis.read_revision",
                                     static_cast<std::int64_t>(snapshot.revision.value));
             analyzer_span.attribute("recode.analysis.input_event_count",
-                                    static_cast<std::int64_t>(events.events.size()));
+                                    static_cast<std::int64_t>(owned_events->events.size()));
             auto input = materialize_input(descriptor, snapshot, owned_events);
             if (!input) {
                 analyzer_span.fail("Analyzer input partitions could not be materialized");
@@ -231,7 +232,7 @@ public:
                            telemetry::Field{"recode.analysis.read_revision",
                                             static_cast<std::int64_t>(snapshot.revision.value)},
                            telemetry::Field{"recode.analysis.input_event_count",
-                                            static_cast<std::int64_t>(events.events.size())},
+                                            static_cast<std::int64_t>(owned_events->events.size())},
                            telemetry::Field{"recode.analysis.work_cache_hit", work_cache_hit},
                            telemetry::Field{"recode.analysis.work_coalesced", work_coalesced},
                            telemetry::Field{"recode.analysis.work_key_present", !input->work_key.empty()}});

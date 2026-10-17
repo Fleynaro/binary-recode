@@ -81,14 +81,113 @@ public:
     [[nodiscard]] core::Result<core::contracts::AppendResult>
     commit(const core::ProjectId& project, std::span<const core::events::EventDraft> drafts,
            std::optional<core::Revision> expected = std::nullopt) {
-        telemetry::Span span{"projection.commit", telemetry::current_operation_id(), telemetry::SpanKind::internal,
-                             "projections"};
         const auto lock_wait_started = std::chrono::steady_clock::now();
-        span.attribute("recode.project.id", project.value());
-        span.attribute("recode.projection.commit.event_count", static_cast<std::int64_t>(drafts.size()));
-        std::scoped_lock lock(mutex_);
+        std::unique_lock lock(mutex_);
         const auto lock_wait = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - lock_wait_started);
+        return commit_locked(project, drafts, expected, lock_wait);
+    }
+
+    /// Commits a large logical operation as ordered bounded frames under one serialized writer lane.
+    /// @param project Project identity that scopes this operation.
+    /// @param drafts Ordered event drafts split only at complete event boundaries.
+    /// @param expected Expected project revision checked before the first chunk when supplied.
+    /// @return Compact summary after all chunks publish, or a retryable partial-operation diagnostic.
+    [[nodiscard]] core::Result<core::contracts::ChunkedCommitSummary>
+    commit_chunked(const core::ProjectId& project, std::span<const core::events::EventDraft> drafts,
+                   std::optional<core::Revision> expected = std::nullopt) {
+        telemetry::Span span{"projection.commit_chunked", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "projections"};
+        span.attribute("recode.project.id", project.value());
+        span.attribute("recode.projection.commit.input_event_count", static_cast<std::int64_t>(drafts.size()));
+        const auto lock_wait_started = std::chrono::steady_clock::now();
+        std::unique_lock lock(mutex_);
+        const auto lock_wait = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - lock_wait_started);
+        span.attribute("recode.projection.commit.writer_lock_wait_ms", static_cast<std::int64_t>(lock_wait.count()));
+        auto current = store_->last_revision(project);
+        if (!current) {
+            span.fail(current.error(), "read_initial_head");
+            return std::unexpected(current.error());
+        }
+        core::contracts::ChunkedCommitSummary summary{*current, *current, 0U, 0U};
+        if (drafts.empty()) {
+            // Preserve the ordinary append path's validation and no-op semantics without inventing a physical chunk.
+            const auto committed = commit_locked(project, drafts, expected, lock_wait);
+            if (!committed) {
+                span.fail(committed.error(), "empty_commit");
+                return std::unexpected(committed.error());
+            }
+            span.attribute("recode.projection.commit.chunk_count", static_cast<std::int64_t>(0));
+            span.result("empty");
+            return summary;
+        }
+
+        std::size_t offset{};
+        while (offset < drafts.size()) {
+            const auto chunk_start = offset;
+            std::uint64_t chunk_input_bytes{};
+            while (offset < drafts.size() && offset - chunk_start < core::contracts::target_event_chunk_count) {
+                const auto candidate_bytes = core::contracts::estimate_event_draft_storage_bytes(drafts[offset]);
+                // A single large event still makes progress alone; metadata and payload both count toward the budget.
+                if (offset != chunk_start &&
+                    (chunk_input_bytes >= core::contracts::target_event_chunk_input_bytes ||
+                     candidate_bytes > core::contracts::target_event_chunk_input_bytes - chunk_input_bytes))
+                    break;
+                chunk_input_bytes += candidate_bytes;
+                ++offset;
+                if (chunk_input_bytes >= core::contracts::target_event_chunk_input_bytes)
+                    break;
+            }
+            const auto chunk = drafts.subspan(chunk_start, offset - chunk_start);
+            const auto chunk_expected = summary.chunk_count == 0U ? expected : std::nullopt;
+            const auto chunk_lock_wait = summary.chunk_count == 0U ? lock_wait : std::chrono::milliseconds{0};
+            auto committed = commit_locked(project, chunk, chunk_expected, chunk_lock_wait);
+            if (!committed) {
+                auto error = committed.error();
+                if (summary.chunk_count != 0U) {
+                    // Earlier chunks are already visible, so surface a retryable partial-commit result rather than
+                    // claiming the entire logical operation rolled back.
+                    error.code = core::DiagnosticCode::committed_projection_pending;
+                    error.message = "A prefix of " + std::to_string(summary.committed_event_count) +
+                                    " events committed successfully; the chunk starting at draft " +
+                                    std::to_string(chunk_start) + " failed: " + committed.error().message;
+                    error.remediation = "Retry the entire operation with identical idempotency keys. Completed chunks "
+                                        "will be recognized and only the remaining events will be appended.";
+                }
+                span.attribute("recode.projection.commit.chunk_count", static_cast<std::int64_t>(summary.chunk_count));
+                span.attribute("recode.projection.commit.committed_event_count",
+                               static_cast<std::int64_t>(summary.committed_event_count));
+                span.attribute("recode.projection.commit.failure_offset", static_cast<std::int64_t>(chunk_start));
+                span.fail(error, "chunk_commit");
+                return std::unexpected(std::move(error));
+            }
+            summary.committed_event_count += committed->batch.events.size();
+            summary.committed_revision = committed->committed_revision;
+            ++summary.chunk_count;
+        }
+        span.attribute("recode.projection.commit.chunk_count", static_cast<std::int64_t>(summary.chunk_count));
+        span.attribute("recode.projection.commit.committed_event_count",
+                       static_cast<std::int64_t>(summary.committed_event_count));
+        span.attribute("recode.project.revision.committed", static_cast<std::int64_t>(summary.committed_revision.value));
+        span.result("all_chunks_published");
+        return summary;
+    }
+
+private:
+    /// Performs one frame's projection lifecycle while the caller owns the coordinator's writer lock.
+    /// @param project Project identity that scopes this operation.
+    /// @param drafts Event drafts to append and apply in one atomic frame.
+    /// @param expected Expected current project revision for optimistic concurrency.
+    /// @param lock_wait Duration spent acquiring the writer lock for this logical operation.
+    /// @return Append result after projection visibility and event notification, or a stage-specific diagnostic.
+    [[nodiscard]] core::Result<core::contracts::AppendResult>
+    commit_locked(const core::ProjectId& project, std::span<const core::events::EventDraft> drafts,
+                  std::optional<core::Revision> expected, std::chrono::milliseconds lock_wait) {
+        telemetry::Span span{"projection.commit", telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                             "projections"};
+        span.attribute("recode.project.id", project.value());
+        span.attribute("recode.projection.commit.event_count", static_cast<std::int64_t>(drafts.size()));
         span.attribute("recode.projection.commit.writer_lock_wait_ms", static_cast<std::int64_t>(lock_wait.count()));
         telemetry::Span head_span{"projection.commit.read_head", telemetry::current_operation_id(),
                                   telemetry::SpanKind::internal, "projections"};
@@ -182,6 +281,7 @@ public:
         return append;
     }
 
+public:
     /// Rebuilds the in-memory and durable projection from event history.
     /// @param project Project identity that scopes this operation.
     [[nodiscard]] core::Result<void> rebuild(const core::ProjectId& project) {
@@ -194,33 +294,45 @@ public:
         std::scoped_lock lock(mutex_);
         telemetry::Span read_span{"projection.rebuild.read_history", telemetry::current_operation_id(),
                                   telemetry::SpanKind::internal, "event_store"};
-        auto stream = store_->read(project, core::Revision{1});
-        if (!stream) {
-            read_span.fail(stream.error().message);
-            span.attribute("recode.projection.rebuild.failure_stage", "read_history");
-            span.fail("Projection rebuild could not read event history");
-            return std::unexpected(stream.error());
-        }
-        read_span.attribute("recode.projection.rebuild.event_count", static_cast<std::int64_t>(stream->events.size()));
-        read_span.result("loaded");
         telemetry::Span apply_span{"projection.rebuild.apply_history", telemetry::current_operation_id(),
                                    telemetry::SpanKind::internal, "projections"};
-        if (const auto result = projection_->rebuild(stream->events); !result) {
-            apply_span.fail(result.error().message);
-            span.attribute("recode.projection.rebuild.failure_stage", "apply_history");
-            span.fail("Projection rebuild could not apply event history");
-            return std::unexpected(result.error());
-        }
-        apply_span.result("rebuilt");
         telemetry::Span persist_span{"projection.rebuild.persist_history", telemetry::current_operation_id(),
                                      telemetry::SpanKind::internal, "storage"};
-        persist_span.attribute("recode.projection.rebuild.event_count", static_cast<std::int64_t>(stream->events.size()));
-        if (const auto persisted = projection_store_->persist_batch(stream->events); !persisted) {
-            persist_span.fail(persisted.error().message);
-            span.attribute("recode.projection.rebuild.failure_stage", "persist_history");
-            span.fail("Projection rebuild could not persist replayed history");
-            return std::unexpected(persisted.error());
+        std::size_t event_count{};
+        std::size_t batch_count{};
+        const core::contracts::EventHistoryReader read_history = [&](
+            const core::contracts::EventBatchVisitor& visitor) -> core::Result<void> {
+            return store_->for_each_batch(
+                project, core::Revision{1U}, core::contracts::target_event_chunk_count,
+                [&](std::span<const core::events::EventEnvelope> events) -> core::Result<void> {
+                    read_span.attribute("recode.projection.rebuild.event_count",
+                                        static_cast<std::int64_t>(event_count + events.size()));
+                    if (const auto applied = visitor(events); !applied) {
+                        apply_span.fail(applied.error(), "event_batch_apply");
+                        return std::unexpected(applied.error());
+                    }
+                    if (const auto persisted = projection_store_->persist_batch(events); !persisted) {
+                        persist_span.fail(persisted.error(), "event_batch_persist");
+                        return std::unexpected(persisted.error());
+                    }
+                    event_count += events.size();
+                    ++batch_count;
+                    return {};
+                });
+        };
+        if (const auto rebuilt = projection_->rebuild_stream(read_history); !rebuilt) {
+            read_span.fail(rebuilt.error(), "history_stream");
+            span.attribute("recode.projection.rebuild.failure_stage", "stream_apply_or_persist");
+            span.fail("Projection rebuild could not stream, apply, or persist event history");
+            return std::unexpected(rebuilt.error());
         }
+        read_span.attribute("recode.projection.rebuild.event_count", static_cast<std::int64_t>(event_count));
+        read_span.attribute("recode.projection.rebuild.batch_count", static_cast<std::int64_t>(batch_count));
+        read_span.result("streamed");
+        apply_span.attribute("recode.projection.rebuild.event_count", static_cast<std::int64_t>(event_count));
+        apply_span.result("rebuilt");
+        persist_span.attribute("recode.projection.rebuild.event_count", static_cast<std::int64_t>(event_count));
+        persist_span.attribute("recode.projection.rebuild.batch_count", static_cast<std::int64_t>(batch_count));
         persist_span.result("persisted");
         telemetry::Span flush_span{"projection.rebuild.flush", telemetry::current_operation_id(),
                                    telemetry::SpanKind::internal, "storage"};
@@ -231,7 +343,7 @@ public:
             return flushed;
         }
         flush_span.result("passive_checkpoint_requested");
-        span.attribute("recode.projection.rebuild.event_count", static_cast<std::int64_t>(stream->events.size()));
+        span.attribute("recode.projection.rebuild.event_count", static_cast<std::int64_t>(event_count));
         span.attribute("recode.project.revision.checkpoint_after",
                        static_cast<std::int64_t>(projection_->checkpoint().value));
         span.result("full_history_rebuilt");
@@ -240,7 +352,7 @@ public:
                                   telemetry::Field{"recode.projection.rebuild.strategy",
                                                    std::string{"full_history_rebuild"}},
                                   telemetry::Field{"recode.projection.rebuild.event_count",
-                                                   static_cast<std::int64_t>(stream->events.size())},
+                                                   static_cast<std::int64_t>(event_count)},
                                   telemetry::Field{"recode.project.revision.checkpoint_after",
                                                    static_cast<std::int64_t>(projection_->checkpoint().value)}});
         return {};

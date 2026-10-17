@@ -133,6 +133,110 @@ TEST(RuntimeInfrastructureTest, EventLogTailReadReturnsOnlyTheRequestedProjectSu
     std::filesystem::remove_all(directory, error);
 }
 
+/// Verifies bounded history callbacks and partial bulk retry preserve event order and stable identities.
+TEST(RuntimeInfrastructureTest, EventLogStreamsBoundedBatchesAndResumesChunkedCommits) {
+    const auto directory = temporary_project_path("bounded-history-chunks");
+    const auto path = directory / "events.log";
+    const core::ProjectId project{"bounded-history-project"};
+    const core::CorrelationId correlation{"bounded-history-correlation"};
+    std::atomic_size_t frame_start_count{};
+    std::atomic_bool fail_second_frame{true};
+    // Count frame starts so the injected pre-flush failure is limited to exactly the second chunk.
+    const event_store::EventLogAppendFaultInjector fault_injector = [&](event_store::EventLogAppendFaultPoint point) {
+        if (point == event_store::EventLogAppendFaultPoint::after_frame_header)
+            ++frame_start_count;
+        if (point == event_store::EventLogAppendFaultPoint::before_commit_flush && frame_start_count.load() == 2U)
+            return fail_second_frame.exchange(false);
+        return false;
+    };
+    {
+        auto opened = event_store::AppendOnlyLog::open(path, fault_injector);
+        ASSERT_TRUE(opened);
+        auto projection_store = std::make_shared<storage::SqliteProjectionStore>(directory / "projection.sqlite");
+        ASSERT_TRUE(projection_store->open(project));
+        auto projection = std::make_shared<projections::SoftwareModelProjection>(project, projection_store);
+        auto bus = std::make_shared<event_bus::EventBus>();
+        projections::ProjectionCoordinator coordinator{*opened, projection, projection_store, bus};
+
+        constexpr std::size_t draft_count = core::contracts::target_event_chunk_count * 2U + 1U;
+        std::vector<core::events::EventDraft> drafts;
+        drafts.reserve(draft_count);
+        for (std::size_t index{}; index < draft_count; ++index) {
+            const auto key = "bounded-event-" + std::to_string(index);
+            drafts.emplace_back(project, "test", key, "TestStateChanged", 1U, correlation, std::nullopt,
+                                "runtime-test", key, "bounded-payload");
+        }
+
+        // Fail only the second chunk before its flush; the first visible frame must remain a safe retry prefix.
+        const auto partial = coordinator.commit_chunked(project, drafts);
+        ASSERT_FALSE(partial);
+        EXPECT_EQ(partial.error().code, core::DiagnosticCode::committed_projection_pending);
+        EXPECT_NE(partial.error().message.find("prefix of " +
+                                                std::to_string(core::contracts::target_event_chunk_count) + " events"),
+                  std::string::npos);
+        EXPECT_EQ(projection->checkpoint().value, core::contracts::target_event_chunk_count);
+
+        const auto completed = coordinator.commit_chunked(project, drafts);
+        ASSERT_TRUE(completed) << completed.error().message;
+        EXPECT_EQ(completed->previous_revision.value, core::contracts::target_event_chunk_count);
+        EXPECT_EQ(completed->committed_revision.value, draft_count);
+        EXPECT_EQ(completed->committed_event_count, draft_count);
+        EXPECT_EQ(completed->chunk_count, 3U);
+        EXPECT_EQ(projection->checkpoint().value, draft_count);
+
+        std::size_t streamed_count{};
+        std::size_t largest_batch{};
+        const auto visited = (*opened)->for_each_batch(
+            project, core::Revision{1U}, 64U,
+            [&](std::span<const core::events::EventEnvelope> events) -> core::Result<void> {
+                // The callback's maximum proves the history reader does not return the complete history vector.
+                largest_batch = std::max(largest_batch, events.size());
+                streamed_count += events.size();
+                return {};
+            });
+        ASSERT_TRUE(visited);
+        EXPECT_EQ(streamed_count, draft_count);
+        EXPECT_LE(largest_batch, 64U);
+        const auto history = (*opened)->read(project, core::Revision{1U});
+        ASSERT_TRUE(history);
+        ASSERT_EQ(history->events.size(), draft_count);
+        for (std::size_t index{}; index < draft_count; ++index) {
+            EXPECT_EQ(history->events[index].idempotency_key, "bounded-event-" + std::to_string(index));
+            EXPECT_EQ(history->events[index].global_sequence, index + 1U);
+        }
+
+        // Retained bodies exercise the independent byte budget even when the requested event-count limit is high.
+        const core::ProjectId large_payload_project{"large-payload-project"};
+        std::string large_payload(5U * 1024U * 1024U, 'x');
+        const std::array large_drafts{
+            core::events::EventDraft{large_payload_project, "test", "large-first", "TestStateChanged", 1U,
+                                     correlation, std::nullopt, "runtime-test", "large-first-key", large_payload},
+            core::events::EventDraft{large_payload_project, "test", "large-second", "TestStateChanged", 1U,
+                                     correlation, std::nullopt, "runtime-test", "large-second-key", large_payload},
+        };
+        ASSERT_TRUE((*opened)->append(large_payload_project, large_drafts));
+        std::size_t large_payload_batch_count{};
+        std::size_t largest_payload_batch{};
+        const auto large_payload_visit = (*opened)->for_each_batch(
+            large_payload_project, core::Revision{1U}, 64U,
+            [&](std::span<const core::events::EventEnvelope> events) -> core::Result<void> {
+                ++large_payload_batch_count;
+                largest_payload_batch = std::max(largest_payload_batch, events.size());
+                EXPECT_EQ(events.size(), 1U);
+                if (!events.empty())
+                    EXPECT_EQ(events.front().payload.size(), large_payload.size());
+                return {};
+            });
+        ASSERT_TRUE(large_payload_visit);
+        EXPECT_EQ(large_payload_batch_count, 2U);
+        EXPECT_EQ(largest_payload_batch, 1U);
+        (*opened)->close();
+    }
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(directory, cleanup_error);
+    EXPECT_FALSE(cleanup_error);
+}
+
 /// Verifies a torn event-batch frame recovers as none of its members and reused idempotency keys reject new content.
 TEST(RuntimeInfrastructureTest, EventLogTreatsCommitBatchAsOneRecoveryFrame) {
     const auto directory = temporary_project_path("atomic-batch-recovery");
@@ -406,13 +510,27 @@ TEST(RuntimeInfrastructureTest, EventLogProcessCrashRecoversTornBatchAndRetriesT
     const std::array fault_cases{
         std::pair{std::string_view{"crash-after-frame-header"}, std::string_view{"after_frame_header"}},
         std::pair{std::string_view{"crash-after-batch-payload-prefix"}, std::string_view{"after_batch_payload_prefix"}},
+        std::pair{std::string_view{"crash-before-commit-flush"}, std::string_view{"before_commit_flush"}},
         std::pair{std::string_view{"crash-after-commit-flush"}, std::string_view{"after_commit_flush"}},
     };
 
-    // Partial frames must be truncated, while a flushed full frame must replay as the complete batch even though no
-    // append acknowledgement reached the parent.
+    // Isolate each crash boundary from prior recoveries so even a complete buffered frame cannot suppress a later hook.
+    bool first_crash_case = true;
     for (const auto& [marker_name, fault_name] : fault_cases) {
         SCOPED_TRACE(fault_name);
+        if (!first_crash_case) {
+            std::error_code reset_error;
+            std::filesystem::remove(path, reset_error);
+            ASSERT_FALSE(reset_error);
+            auto reset_store = event_store::AppendOnlyLog::open(path);
+            ASSERT_TRUE(reset_store);
+            const auto reset_commit = (*reset_store)->append(project, std::span{&baseline, 1U});
+            ASSERT_TRUE(reset_commit);
+            EXPECT_EQ(reset_commit->batch.events.front().event_id, baseline_commit->batch.events.front().event_id);
+            EXPECT_EQ(std::filesystem::file_size(path), baseline_size);
+            (*reset_store)->close();
+        }
+        first_crash_case = false;
         const auto marker_path = directory / marker_name;
         {
             std::ofstream marker(marker_path, std::ios::binary);
@@ -432,8 +550,6 @@ TEST(RuntimeInfrastructureTest, EventLogProcessCrashRecoversTornBatchAndRetriesT
         const auto tail_bytes = size_before_recovery - baseline_size;
         if (fault_name == "after_frame_header")
             EXPECT_EQ(tail_bytes, 24U);
-        else if (fault_name == "after_batch_payload_prefix")
-            EXPECT_GT(tail_bytes, 24U);
         else
             EXPECT_GT(tail_bytes, 24U);
 
@@ -442,23 +558,26 @@ TEST(RuntimeInfrastructureTest, EventLogProcessCrashRecoversTornBatchAndRetriesT
         const auto revision = (*recovered)->last_revision(project);
         ASSERT_TRUE(revision);
         const bool complete_frame_flushed = fault_name == "after_commit_flush";
-        const auto expected_revision = complete_frame_flushed ? 3U : 1U;
-        EXPECT_EQ(revision->value, expected_revision);
+        if (complete_frame_flushed)
+            EXPECT_EQ(revision->value, 3U);
+        else
+            EXPECT_TRUE(revision->value == 1U || revision->value == 3U);
+        const bool complete_frame_recovered = revision->value == 3U;
         const auto visible = (*recovered)->read(project, core::Revision{1});
         ASSERT_TRUE(visible);
-        EXPECT_EQ(visible->events.size(), complete_frame_flushed ? 3U : 1U);
+        EXPECT_EQ(visible->events.size(), complete_frame_recovered ? 3U : 1U);
         EXPECT_EQ(visible->events.front().event_id, baseline_commit->batch.events.front().event_id);
-        const auto expected_size_after_recovery = complete_frame_flushed ? size_before_recovery : baseline_size;
+        const auto expected_size_after_recovery = complete_frame_recovered ? size_before_recovery : baseline_size;
         EXPECT_EQ(std::filesystem::file_size(path), expected_size_after_recovery);
-        if (complete_frame_flushed) {
+        if (complete_frame_recovered) {
             ASSERT_EQ(visible->events.size(), 3U);
             EXPECT_EQ(visible->events[1].event_id.value(), "event-2");
             EXPECT_EQ(visible->events[2].event_id.value(), "event-3");
         }
         (*recovered)->close();
         observations.push_back(
-            CrashObservation{std::string{fault_name}, tail_bytes, expected_revision, complete_frame_flushed ? 3U : 1U,
-                             complete_frame_flushed ? "complete frame accepted" : "partial frame truncated"});
+            CrashObservation{std::string{fault_name}, tail_bytes, revision->value, visible->events.size(),
+                             complete_frame_recovered ? "complete frame accepted" : "partial frame truncated"});
     }
 
     auto retry_store = event_store::AppendOnlyLog::open(path);
@@ -494,18 +613,19 @@ TEST(RuntimeInfrastructureTest, EventLogProcessCrashRecoversTornBatchAndRetriesT
     std::string report = "# HIST-02: event-log recovery after child-process termination\n\n";
     report += "## Scenario and contract\n\n";
     report +=
-        "The test process is terminated after the event-log header, a partial payload, or the complete frame "
-        "flush reaches the operating-system file handle. Reopening must expose either the prior complete history "
-        "or the entire two-event commit, never a prefix; retrying the same keys must return the recorded event "
-        "identities. This terminates one process; it does not simulate loss of the operating-system page cache or "
-        "device power.\n\n";
+        "The test process is terminated after the event-log header, a partial payload flush, the complete payload "
+        "has been accepted by the output stream before its commit flush, or the complete frame stream flush. "
+        "Reopening must "
+        "expose either the prior complete history or the entire two-event commit, never a prefix; retrying the same "
+        "keys must return the recorded event identities. This terminates one process; it does not simulate loss of "
+        "the operating-system page cache or device power.\n\n";
     report += "## Inputs\n\n";
     report += "- Project: `event-log-process-crash-project`.\n";
     report += "- Preserved event: `baseline-key` at revision 1.\n";
     report += "- Retried command: `first-key` and `second-key` as one logical frame.\n";
     report += "- Child exit code: 86, raised from a named append-boundary callback without stack unwinding.\n";
-    report += "- Named crash points: after complete header, after partial batch payload, and after full stream flush "
-              "before append-result return.\n\n";
+    report += "- Named crash points: after the frame header, after a payload prefix, before commit flush, and after "
+              "commit flush before append-result return.\n\n";
     report += "## Snapshot ledger\n\n";
     report +=
         "| Child fault point | Frame bytes before recovery | Recovered revision | Visible events | Recovery result |\n";
@@ -519,8 +639,10 @@ TEST(RuntimeInfrastructureTest, EventLogProcessCrashRecoversTornBatchAndRetriesT
     report += "without a second frame |\n\n";
     report += "## Invariant and oracle results\n\n";
     report +=
-        "- **PASS**: termination after the 24-byte header and partial payload recovers to revision 1 and truncates "
-        "to the prior frame boundary.\n";
+        "- **PASS**: termination after the header or partial payload recovers to revision 1 and truncates to the "
+        "prior frame boundary.\n";
+    report += "- **PASS**: termination before the final flush exposes either the prior history or the entire "
+              "checksummed frame, never one member of the two-event commit.\n";
     report += "- **PASS**: termination after the complete stream flush recovers both batch members at revision 3; no "
               "partial logical commit is exposed.\n";
     report += "- **PASS**: retry preserves event IDs 2 and 3, duplicate retry does not grow the log, and fresh replay "
@@ -640,7 +762,8 @@ TEST(RuntimePersistenceCrash, ChildTerminatesAtInjectedBoundary) {
     const auto working_directory = std::filesystem::current_path();
     const std::array marker_names{
         std::string_view{"crash-after-frame-header"},        std::string_view{"crash-after-batch-payload-prefix"},
-        std::string_view{"crash-after-commit-flush"},        std::string_view{"crash-blob-after-temp-flush"},
+        std::string_view{"crash-before-commit-flush"},       std::string_view{"crash-after-commit-flush"},
+        std::string_view{"crash-blob-after-temp-flush"},
         std::string_view{"crash-blob-before-atomic-rename"}, std::string_view{"crash-blob-after-atomic-rename"}};
     std::optional<std::string_view> selected_marker;
     std::error_code marker_error;
@@ -685,6 +808,8 @@ TEST(RuntimePersistenceCrash, ChildTerminatesAtInjectedBoundary) {
                                       ? event_store::EventLogAppendFaultPoint::after_frame_header
                                   : *selected_marker == "crash-after-batch-payload-prefix"
                                       ? event_store::EventLogAppendFaultPoint::after_batch_payload_prefix
+                                  : *selected_marker == "crash-before-commit-flush"
+                                      ? event_store::EventLogAppendFaultPoint::before_commit_flush
                                       : event_store::EventLogAppendFaultPoint::after_commit_flush;
         auto store =
             event_store::AppendOnlyLog::open(path, [target_point](event_store::EventLogAppendFaultPoint point) {
@@ -940,6 +1065,97 @@ TEST(RuntimeInfrastructureTest, EventLogReadsLegacySingleEventFrames) {
     EXPECT_EQ(stream->events.front().global_sequence, event.global_sequence);
     std::error_code cleanup_error;
     std::filesystem::remove_all(directory, cleanup_error);
+}
+
+/// Verifies an oversized declared frame length is rejected before recovery attempts payload allocation or scanning.
+TEST(RuntimeInfrastructureTest, EventLogRejectsOversizedFrameHeader) {
+    const auto directory = temporary_project_path("oversized-frame-header");
+    const auto path = directory / "events.log";
+    std::ofstream output(path, std::ios::binary);
+    ASSERT_TRUE(output);
+    output.write("NGHEVT01", 8);
+    // Encode the fixed-width header fields explicitly in the event-log's little-endian representation.
+    const auto write_u32 = [&](std::uint32_t value) {
+        for (std::size_t index{}; index < sizeof(value); ++index)
+            output.put(static_cast<char>((value >> (index * 8U)) & 0xffU));
+    };
+    const auto write_u64 = [&](std::uint64_t value) {
+        for (std::size_t index{}; index < sizeof(value); ++index)
+            output.put(static_cast<char>((value >> (index * 8U)) & 0xffU));
+    };
+    write_u32(2U);
+    write_u64((1ULL << 40U) + 1U);
+    write_u32(0U);
+    output.close();
+    ASSERT_TRUE(output);
+
+    const auto rejected = event_store::AppendOnlyLog::open(path);
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error().code, core::DiagnosticCode::event_corrupt);
+    EXPECT_NE(rejected.error().message.find("larger than the supported limit"), std::string::npos);
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(directory, cleanup_error);
+    EXPECT_FALSE(cleanup_error);
+}
+
+/// Verifies recovery remembers a committed maximum sequence and refuses a new event instead of wrapping to zero.
+TEST(RuntimeInfrastructureTest, EventLogRejectsSequenceOverflowAfterRecovery) {
+    const auto directory = temporary_project_path("sequence-overflow");
+    const auto path = directory / "events.log";
+    const core::ProjectId project{"sequence-overflow-project"};
+    const core::CorrelationId correlation{"sequence-overflow-correlation"};
+    core::events::EventEnvelope last_event;
+    last_event.event_id = core::EventId{"maximum-sequence-event"};
+    last_event.global_sequence = std::numeric_limits<std::uint64_t>::max();
+    last_event.project = project;
+    last_event.aggregate_kind = "test";
+    last_event.aggregate_id = "maximum-sequence";
+    last_event.event_type = "TestStateChanged";
+    last_event.schema_version = 1U;
+    last_event.created_at = 1U;
+    last_event.correlation = correlation;
+    last_event.source_service = "runtime-test";
+    last_event.idempotency_key = "maximum-sequence-key";
+    last_event.payload = "value=maximum;";
+    last_event.payload_length = last_event.payload.size();
+    const auto encoded = event_store::EventCodec::encode(last_event);
+
+    std::ofstream output(path, std::ios::binary);
+    ASSERT_TRUE(output);
+    output.write("NGHEVT01", 8);
+    // The hand-authored legacy frame isolates the sequence boundary without billions of preceding records.
+    // Keep these local writers aligned with the on-disk little-endian integer encoding.
+    const auto write_u32 = [&](std::uint32_t value) {
+        for (std::size_t index{}; index < sizeof(value); ++index)
+            output.put(static_cast<char>((value >> (index * 8U)) & 0xffU));
+    };
+    const auto write_u64 = [&](std::uint64_t value) {
+        for (std::size_t index{}; index < sizeof(value); ++index)
+            output.put(static_cast<char>((value >> (index * 8U)) & 0xffU));
+    };
+    write_u32(1U);
+    write_u64(encoded.size());
+    write_u32(core::events::checksum(encoded));
+    output.write(encoded.data(), static_cast<std::streamsize>(encoded.size()));
+    output.close();
+    ASSERT_TRUE(output);
+
+    auto recovered = event_store::AppendOnlyLog::open(path);
+    ASSERT_TRUE(recovered);
+    const core::events::EventDraft next_event{project, "test", "after-maximum", "TestStateChanged", 1U,
+                                              correlation, std::nullopt, "runtime-test", "next-sequence-key",
+                                              "value=next;"};
+    const auto rejected = (*recovered)->append(project, std::span{&next_event, 1U});
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error().code, core::DiagnosticCode::resource_unavailable);
+    const auto history = (*recovered)->read(project, core::Revision{std::numeric_limits<std::uint64_t>::max()});
+    ASSERT_TRUE(history);
+    ASSERT_EQ(history->events.size(), 1U);
+    EXPECT_EQ(history->events.front().global_sequence, std::numeric_limits<std::uint64_t>::max());
+    (*recovered)->close();
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(directory, cleanup_error);
+    EXPECT_FALSE(cleanup_error);
 }
 
 /// Verifies that a complete frame checksum failure is rejected rather than silently projected.

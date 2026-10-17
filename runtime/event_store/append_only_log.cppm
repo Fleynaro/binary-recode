@@ -120,7 +120,6 @@ public:
                              telemetry::SpanKind::internal, "event_store"};
         span.attribute("recode.project.id", project.value());
         span.attribute("recode.event_store.append.input_draft_count", static_cast<std::int64_t>(drafts.size()));
-        const auto append_started = std::chrono::steady_clock::now();
         const auto lock_wait_started = std::chrono::steady_clock::now();
         std::unique_lock lock(mutex_);
         const auto writer_lock_wait = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -196,16 +195,42 @@ public:
         if (closed_)
             return fail_append("validate_open", core::Error::make(core::DiagnosticCode::project_closed,
                                                                    "Event store is closed"));
-        const auto previous = records_.empty() ? 0 : records_.back().global_sequence;
+        if (drafts.size() > core::contracts::maximum_event_batch_event_count)
+            return fail_append("validate_batch_count",
+                               core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                 "An event append exceeds the supported per-frame event count",
+                                                 "Use the bounded project commit path to publish this operation in chunks."));
+        std::uint64_t source_payload_bytes{};
+        std::uint64_t estimated_staging_bytes{sizeof(std::uint64_t)};
+        for (const auto& draft : drafts) {
+            if (draft.payload.size() > core::contracts::maximum_event_batch_input_bytes - source_payload_bytes)
+                return fail_append("validate_batch_bytes",
+                                   core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "An event append exceeds the supported staged payload size",
+                                                     "Use bounded chunks or split an individual event payload."));
+            source_payload_bytes += draft.payload.size();
+            const auto estimated_draft_bytes = core::contracts::estimate_event_draft_storage_bytes(draft);
+            if (estimated_staging_bytes > core::contracts::maximum_event_batch_encoded_bytes - sizeof(std::uint64_t) ||
+                estimated_draft_bytes > core::contracts::maximum_event_batch_encoded_bytes - estimated_staging_bytes -
+                                            sizeof(std::uint64_t))
+                return fail_append("validate_batch_staging_bytes",
+                                   core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "An event append exceeds the supported encoded staging size",
+                                                     "Use the bounded project commit path or reduce individual event metadata."));
+            estimated_staging_bytes += estimated_draft_bytes + sizeof(std::uint64_t);
+        }
+        const auto previous = last_global_sequence_;
         span.attribute("recode.project.revision.before", static_cast<std::int64_t>(previous));
         core::contracts::AppendResult result{core::Revision{previous}, core::Revision{previous}, {}};
-        std::vector<core::events::EventEnvelope> staged_events;
-        IdempotencyIndex staged_idempotency_index;
+        StagedIdempotencyIndex staged_idempotency_index;
         staged_idempotency_index.reserve(drafts.size());
-        // Preserve the caller's draft ordering while recording which staged event supplies post-blob metadata.
+        std::vector<std::size_t> new_event_result_indices;
+        new_event_result_indices.reserve(drafts.size());
+        // Preserve the caller's draft ordering while recording which new result envelope supplies blob metadata.
         std::vector<std::optional<std::size_t>> result_staged_event_indices;
         result_staged_event_indices.reserve(drafts.size());
         auto staged_next_sequence = next_sequence_;
+        auto staged_sequence_exhausted = sequence_exhausted_;
         auto committed_sequence = previous;
         const auto draft_classification_started = std::chrono::steady_clock::now();
         for (const auto& draft : drafts) {
@@ -219,11 +244,12 @@ public:
                 return fail_append("validate_project",
                                    core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "Event draft belongs to a different project"));
-            const auto duplicate_index = find_idempotency_candidate(
-                records_, idempotency_index_, project, draft.idempotency_key, idempotency_index_candidates_examined,
-                idempotency_hash_collisions);
-            if (duplicate_index) {
-                const auto& duplicate = records_[*duplicate_index];
+            auto duplicate_match = find_committed_idempotency_candidate(
+                project, draft.idempotency_key, idempotency_index_candidates_examined, idempotency_hash_collisions);
+            if (!duplicate_match)
+                return fail_append("idempotency_index_lookup", duplicate_match.error());
+            if (*duplicate_match) {
+                auto& duplicate = (**duplicate_match).event;
                 if (!draft_matches_event(draft, duplicate)) {
                     // Event type and aggregate kind identify the faulty producer key without exposing serialized data.
                     const auto conflict_context = " for " + draft.event_type + " in " + draft.aggregate_kind;
@@ -235,16 +261,17 @@ public:
                                            "Use a new command or producer-run identity for the distinct event."));
                 }
                 ++existing_duplicate_count;
-                result.batch.events.push_back(duplicate);
+                const auto duplicate_sequence = duplicate.global_sequence;
+                result.batch.events.push_back(std::move(duplicate));
                 result_staged_event_indices.emplace_back(std::nullopt);
-                committed_sequence = std::max(committed_sequence, duplicate.global_sequence);
+                committed_sequence = std::max(committed_sequence, duplicate_sequence);
                 continue;
             }
-            const auto staged_duplicate_index = find_idempotency_candidate(
-                staged_events, staged_idempotency_index, project, draft.idempotency_key,
+            const auto staged_duplicate_index = find_staged_idempotency_candidate(
+                result.batch.events, staged_idempotency_index, project, draft.idempotency_key,
                 idempotency_index_candidates_examined, idempotency_hash_collisions);
             if (staged_duplicate_index) {
-                const auto& staged_duplicate = staged_events[*staged_duplicate_index];
+                const auto& staged_duplicate = result.batch.events[*staged_duplicate_index];
                 if (!draft_matches_event(draft, staged_duplicate)) {
                     // Batch conflicts need the same bounded identity context while keeping event payloads private.
                     const auto conflict_context = " for " + draft.event_type + " in " + draft.aggregate_kind;
@@ -261,9 +288,17 @@ public:
                 committed_sequence = std::max(committed_sequence, staged_duplicate.global_sequence);
                 continue;
             }
+            if (staged_sequence_exhausted)
+                return fail_append("validate_sequence_capacity",
+                                   core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "The event sequence space is exhausted"));
             core::events::EventEnvelope event;
             event.event_id = core::EventId{core::make_identifier("event", staged_next_sequence)};
-            event.global_sequence = staged_next_sequence++;
+            event.global_sequence = staged_next_sequence;
+            if (staged_next_sequence == std::numeric_limits<std::uint64_t>::max())
+                staged_sequence_exhausted = true;
+            else
+                ++staged_next_sequence;
             event.project = project;
             event.aggregate_kind = draft.aggregate_kind;
             event.aggregate_id = draft.aggregate_id;
@@ -278,12 +313,15 @@ public:
             event.idempotency_key = draft.idempotency_key;
             event.payload = draft.payload;
             event.payload_length = event.payload.size();
-            result.batch.events.push_back(event);
-            result_staged_event_indices.emplace_back(staged_events.size());
-            committed_sequence = std::max(committed_sequence, event.global_sequence);
-            if (!event.idempotency_key.empty())
-                staged_idempotency_index.emplace(idempotency_hash(project, event.idempotency_key), staged_events.size());
-            staged_events.push_back(std::move(event));
+            const auto result_index = result.batch.events.size();
+            const auto event_sequence = event.global_sequence;
+            result.batch.events.push_back(std::move(event));
+            result_staged_event_indices.emplace_back(result_index);
+            new_event_result_indices.push_back(result_index);
+            committed_sequence = std::max(committed_sequence, event_sequence);
+            const auto& staged_event = result.batch.events.back();
+            if (!staged_event.idempotency_key.empty())
+                staged_idempotency_index.emplace(idempotency_hash(project, staged_event.idempotency_key), result_index);
         }
         span.attribute("recode.event_store.append.draft_classification_ms",
                        static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -291,15 +329,16 @@ public:
                                                      .count()));
         if (telemetry::enabled(telemetry::Severity::trace, "event_store")) {
             constexpr std::size_t maximum_sequence_samples = 16U;
-            const auto sample_count = std::min(staged_events.size(), maximum_sequence_samples);
+            const auto sample_count = std::min(new_event_result_indices.size(), maximum_sequence_samples);
             for (std::size_t index = 0; index < sample_count; ++index) {
+                const auto& event = result.batch.events[new_event_result_indices[index]];
                 if (!sequence_samples.empty())
                     sequence_samples.push_back(',');
-                sequence_samples.append(staged_events[index].event_type);
+                sequence_samples.append(event.event_type);
                 sequence_samples.push_back('@');
-                sequence_samples.append(std::to_string(staged_events[index].global_sequence));
+                sequence_samples.append(std::to_string(event.global_sequence));
             }
-            sequence_samples_suppressed = staged_events.size() - sample_count;
+            sequence_samples_suppressed = new_event_result_indices.size() - sample_count;
             span.attribute("recode.event_store.append.sequence_samples", sequence_samples);
             span.attribute("recode.event_store.append.sequence_sample_limit",
                            static_cast<std::int64_t>(maximum_sequence_samples));
@@ -308,34 +347,26 @@ public:
         }
         const auto duplicate_event_count = existing_duplicate_count + in_batch_duplicate_count;
 
-        if (!staged_events.empty()) {
-            const auto original_record_count = records_.size();
-            if (staged_events.size() > records_.max_size() - original_record_count ||
-                staged_idempotency_index.size() > idempotency_index_.max_size() - idempotency_index_.size())
+        if (!new_event_result_indices.empty()) {
+            if (staged_idempotency_index.size() > idempotency_index_.max_size() - idempotency_index_.size())
                 return fail_append("reserve_idempotency_index",
                                    core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                      "The event batch exceeds the supported in-memory index size"));
 
-            // Reserve all post-flush structures before the durability boundary so index allocation cannot strand a
-            // committed frame without a live lookup entry. Geometric record growth keeps reserve work amortized.
-            const auto required_record_count = original_record_count + staged_events.size();
-            if (required_record_count > records_.capacity()) {
-                const auto maximum = records_.max_size();
-                const auto geometric_capacity = records_.capacity() > maximum / 2U
-                                                    ? maximum
-                                                    : std::max<std::size_t>(1U, records_.capacity() * 2U);
-                records_.reserve(std::max(required_record_count, geometric_capacity));
-            }
+            // Allocate the compact location index and frame slot before the durability boundary so the committed
+            // bytes cannot be left without a usable in-process lookup after flush.
             const auto required_index_count = idempotency_index_.size() + staged_idempotency_index.size();
             idempotency_index_.reserve(required_index_count);
-            // The local map keeps staged ordinals compact while drafts are classified; convert them to stable log
-            // ordinals once the locked writer's pre-append record count is known.
-            for (auto& candidate : staged_idempotency_index)
-                candidate.second += original_record_count;
+            frames_.reserve(frames_.size() + 1U);
+            const auto [project_revision, inserted_project_revision] =
+                last_revision_by_project_.try_emplace(project.value(), 0U);
+            static_cast<void>(project_revision);
+            static_cast<void>(inserted_project_revision);
 
             // Validate the whole command first; otherwise a later conflict could leave a needless retained blob.
             const auto retained_payload_started = std::chrono::steady_clock::now();
-            for (auto& event : staged_events) {
+            for (const auto result_index : new_event_result_indices) {
+                auto& event = result.batch.events[result_index];
                 if (event.payload.size() > inline_payload_limit_bytes_) {
                     auto retained = blob_store_->put(event.payload);
                     if (!retained) {
@@ -352,11 +383,12 @@ public:
                 }
                 event.checksum = core::events::checksum(EventCodec::encode(event));
             }
-            // Mirror retained-payload metadata by staged ordinal; a nested ID search here would reintroduce quadratic
-            // work for large unique batches after the idempotency lookup itself had become constant-time.
+            // Mirror retained-payload metadata by the source result ordinal; a nested ID search would reintroduce
+            // quadratic work for large unique batches after indexed lookup became constant-time.
             for (std::size_t result_index = 0; result_index < result_staged_event_indices.size(); ++result_index)
-                if (result_staged_event_indices[result_index])
-                    result.batch.events[result_index] = staged_events[*result_staged_event_indices[result_index]];
+                if (result_staged_event_indices[result_index] &&
+                    *result_staged_event_indices[result_index] != result_index)
+                    result.batch.events[result_index] = result.batch.events[*result_staged_event_indices[result_index]];
             span.attribute("recode.event_store.append.retained_payload_prepare_ms",
                            static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                                                          std::chrono::steady_clock::now() - retained_payload_started)
@@ -368,13 +400,49 @@ public:
                                    core::Error::make(core::DiagnosticCode::io_failure,
                                                      "Unable to determine the event-log append position"));
             const auto batch_encoding_started = std::chrono::steady_clock::now();
-            const auto batch_payload = encode_batch(staged_events);
+            const auto batch_payload = encode_batch(result.batch.events, new_event_result_indices);
             span.attribute("recode.event_store.append.batch_encoding_ms",
                            static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                                                          std::chrono::steady_clock::now() - batch_encoding_started)
                                                          .count()));
             if (!batch_payload)
                 return fail_append("encode_batch", batch_payload.error());
+            if (batch_payload->size() > maximum_event_frame_payload_bytes_)
+                return fail_append("validate_frame_size",
+                                   core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "The encoded event frame exceeds the supported payload limit",
+                                                     "Reduce event metadata or publish the operation in smaller chunks."));
+            if (original_size > std::numeric_limits<std::uint64_t>::max() - frame_header_size_ ||
+                batch_payload->size() > std::numeric_limits<std::uint64_t>::max() -
+                                            static_cast<std::uint64_t>(original_size) - frame_header_size_)
+                return fail_append("validate_log_offset",
+                                   core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "The event log is too large to represent another frame offset"));
+            const auto payload_offset = static_cast<std::uint64_t>(original_size) + frame_header_size_;
+            IdempotencyIndex staged_location_index;
+            staged_location_index.reserve(staged_idempotency_index.size());
+            auto member_offset = static_cast<std::uint64_t>(sizeof(std::uint64_t));
+            for (const auto result_index : new_event_result_indices) {
+                const auto& event = result.batch.events[result_index];
+                const auto encoded = EventCodec::encode(event);
+                if (encoded.size() > std::numeric_limits<std::uint64_t>::max() - member_offset -
+                                         sizeof(std::uint64_t))
+                    return fail_append("index_frame_members",
+                                       core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                         "An event member offset exceeds the supported frame size"));
+                if (!event.idempotency_key.empty()) {
+                    const EventLocation location{payload_offset + member_offset + sizeof(std::uint64_t),
+                                                  static_cast<std::uint64_t>(encoded.size())};
+                    staged_location_index.emplace(idempotency_hash(project, event.idempotency_key), location);
+                }
+                member_offset += sizeof(std::uint64_t) + static_cast<std::uint64_t>(encoded.size());
+            }
+            FrameLocation frame_location{static_cast<std::uint64_t>(original_size), payload_offset,
+                                          static_cast<std::uint64_t>(batch_payload->size()), format_version_,
+                                          core::events::checksum(*batch_payload),
+                                          result.batch.events[new_event_result_indices.front()].global_sequence,
+                                          result.batch.events[new_event_result_indices.back()].global_sequence,
+                                          new_event_result_indices.size()};
             span.attribute("recode.event_store.append.encoded_payload_bytes",
                            static_cast<std::int64_t>(batch_payload->size()));
             span.attribute("recode.event_store.append.frame_bytes",
@@ -438,13 +506,20 @@ public:
             // destroy history that a retry or recovery reader is already entitled to observe.
             const bool append_acknowledgement_lost =
                 should_inject_fault(fault_injector_, EventLogAppendFaultPoint::after_commit_flush);
-            records_.insert(records_.end(), std::make_move_iterator(staged_events.begin()),
-                            std::make_move_iterator(staged_events.end()));
-            idempotency_index_.merge(staged_idempotency_index);
+            frames_.push_back(frame_location);
+            idempotency_index_.merge(staged_location_index);
+            for (const auto result_index : new_event_result_indices) {
+                const auto& event = result.batch.events[result_index];
+                last_revision_by_project_.insert_or_assign(event.project.value(), event.global_sequence);
+            }
+            last_global_sequence_ = result.batch.events[new_event_result_indices.back()].global_sequence;
+            event_count_ += new_event_result_indices.size();
             next_sequence_ = staged_next_sequence;
+            sequence_exhausted_ = staged_sequence_exhausted;
             span.attribute("recode.event_store.append.commit_state", "stream_flushed_and_indexed");
             span.attribute("recode.event_store.append.durability", "stream_flush_only");
-            span.attribute("recode.event_store.append.new_event_count", static_cast<std::int64_t>(staged_events.size()));
+            span.attribute("recode.event_store.append.new_event_count",
+                           static_cast<std::int64_t>(new_event_result_indices.size()));
             span.attribute("recode.event_store.append.idempotent_duplicate_count",
                            static_cast<std::int64_t>(duplicate_event_count));
             span.attribute("recode.event_store.append.existing_idempotent_duplicate_count",
@@ -472,7 +547,8 @@ public:
         }
         result.committed_revision = core::Revision{committed_sequence};
         const bool history_advanced = result.committed_revision.value > result.previous_revision.value;
-        span.attribute("recode.event_store.append.new_event_count", static_cast<std::int64_t>(staged_events.size()));
+        span.attribute("recode.event_store.append.new_event_count",
+                       static_cast<std::int64_t>(new_event_result_indices.size()));
         span.attribute("recode.event_store.append.idempotent_duplicate_count",
                        static_cast<std::int64_t>(duplicate_event_count));
         span.attribute("recode.event_store.append.existing_idempotent_duplicate_count",
@@ -491,7 +567,8 @@ public:
         span.attribute("recode.event_store.append.retained_payload_bytes",
                        static_cast<std::int64_t>(retained_payload_bytes));
         span.attribute("recode.project.revision.committed", static_cast<std::int64_t>(result.committed_revision.value));
-        span.attribute("recode.event_store.append.durability", staged_events.empty() ? "no_new_frame" : "stream_flush_only");
+        span.attribute("recode.event_store.append.durability",
+                       new_event_result_indices.empty() ? "no_new_frame" : "stream_flush_only");
         span.result(history_advanced ? (duplicate_event_count == 0U ? "appended" : "appended_with_duplicates")
                                      : (duplicate_event_count == 0U ? "empty" : "idempotent_replay"));
         // Release the serialized append lane before the structured record touches the SDK logger.
@@ -501,7 +578,7 @@ public:
                                   telemetry::Field{"recode.event_store.append.input_draft_count",
                                                    static_cast<std::int64_t>(drafts.size())},
                                   telemetry::Field{"recode.event_store.append.new_event_count",
-                                                   static_cast<std::int64_t>(staged_events.size())},
+                                                   static_cast<std::int64_t>(new_event_result_indices.size())},
                                   telemetry::Field{"recode.event_store.append.idempotent_duplicate_count",
                                                    static_cast<std::int64_t>(duplicate_event_count)},
                                   telemetry::Field{"recode.event_store.append.existing_idempotent_duplicate_count",
@@ -525,8 +602,8 @@ public:
                                   telemetry::Field{"recode.project.revision.committed",
                                                    static_cast<std::int64_t>(result.committed_revision.value)},
                                   telemetry::Field{"recode.event_store.append.durability",
-                                                   std::string{staged_events.empty() ? "no_new_frame"
-                                                                                     : "stream_flush_only"}}});
+                                                   std::string{new_event_result_indices.empty() ? "no_new_frame"
+                                                                                               : "stream_flush_only"}}});
         return result;
     }
 
@@ -539,27 +616,22 @@ public:
                              "event_store"};
         span.attribute("recode.project.id", project.value());
         span.attribute("recode.event_store.read.from_sequence", static_cast<std::int64_t>(from.value));
-        std::scoped_lock lock(mutex_);
         core::contracts::EventStream stream;
-        std::size_t inspected_count{};
         std::uint64_t copied_payload_bytes{};
-        // Append and recovery retain strict global-sequence order, so tail reads should binary-search once rather than
-        // scan unrelated older project history on every incremental retry.
-        const auto first_candidate = std::lower_bound(
-            records_.begin(), records_.end(), from.value,
-            // Compare only the monotonic ordering key to find the first candidate sequence.
-            [](const core::events::EventEnvelope& event, std::uint64_t sequence) {
-                return event.global_sequence < sequence;
-            });
-        for (auto iterator = first_candidate; iterator != records_.end(); ++iterator) {
-            const auto& event = *iterator;
-            ++inspected_count;
-            if (event.project == project) {
-                stream.events.push_back(event);
+        const core::contracts::EventBatchVisitor collect = [&](
+            std::span<const core::events::EventEnvelope> events) -> core::Result<void> {
+            for (const auto& event : events) {
                 copied_payload_bytes += event.payload.size();
+                stream.events.push_back(event);
             }
+            return {};
+        };
+        if (const auto loaded = for_each_batch(project, from, core::contracts::maximum_event_batch_event_count,
+                                               collect);
+            !loaded) {
+            span.fail(loaded.error(), "history_stream");
+            return std::unexpected(loaded.error());
         }
-        span.attribute("recode.event_store.read.records_inspected", static_cast<std::int64_t>(inspected_count));
         span.attribute("recode.event_store.read.event_count", static_cast<std::int64_t>(stream.events.size()));
         span.attribute("recode.event_store.read.payload_bytes_copied",
                        static_cast<std::int64_t>(copied_payload_bytes));
@@ -571,14 +643,105 @@ public:
         return stream;
     }
 
+    /// Visits an ordered history suffix using bounded, hydrated batches from the compact local frame index.
+    /// @param project Project identity that scopes this operation.
+    /// @param from Inclusive global sequence from which to begin traversal.
+    /// @param maximum_batch_events Upper bound for each consumer span; the store enforces a safe maximum.
+    /// @param visitor Consumer that runs synchronously while the event-log read lock and batch storage remain valid.
+    /// @return Success after all matching envelopes are consumed, or the first file, integrity, payload, or visitor error.
+    [[nodiscard]] core::Result<void> for_each_batch(const core::ProjectId& project, core::Revision from,
+                                                    std::size_t maximum_batch_events,
+                                                    const core::contracts::EventBatchVisitor& visitor) const override {
+        telemetry::Span span{"event_store.visit_batches", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "event_store"};
+        span.attribute("recode.project.id", project.value());
+        span.attribute("recode.event_store.read.from_sequence", static_cast<std::int64_t>(from.value));
+        if (maximum_batch_events == 0U || maximum_batch_events > core::contracts::maximum_event_batch_event_count ||
+            !visitor) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "A bounded event-history visit requires a callback and a supported positive batch size",
+                "Choose a batch size from 1 through the event-store limit and provide a visitor.");
+            span.fail(error, "validate_visit_options");
+            return std::unexpected(error);
+        }
+        std::scoped_lock lock(mutex_);
+        std::ifstream input(path_, std::ios::binary);
+        if (!input) {
+            const auto error = core::Error::make(core::DiagnosticCode::io_failure,
+                                                 "Unable to open events.log for history traversal");
+            span.fail(error, "open_log");
+            return std::unexpected(error);
+        }
+        std::vector<core::events::EventEnvelope> batch;
+        batch.reserve(maximum_batch_events);
+        std::size_t frames_inspected{};
+        std::size_t event_count{};
+        std::uint64_t payload_bytes{};
+        std::uint64_t batch_memory_bytes{};
+        const auto flush_batch = [&]() -> core::Result<void> {
+            if (batch.empty())
+                return {};
+            if (const auto delivered = visitor(batch); !delivered)
+                return std::unexpected(delivered.error());
+            batch.clear();
+            batch_memory_bytes = 0U;
+            return {};
+        };
+        const auto first_frame = std::lower_bound(
+            frames_.begin(), frames_.end(), from.value,
+            [](const FrameLocation& frame, std::uint64_t sequence) { return frame.last_sequence < sequence; });
+        for (auto frame = first_frame; frame != frames_.end(); ++frame) {
+            ++frames_inspected;
+            if (const auto checksum = verify_frame_checksum(input, *frame); !checksum) {
+                span.fail(checksum.error(), "verify_frame_checksum");
+                return std::unexpected(checksum.error());
+            }
+            const auto consume = [&](core::events::EventEnvelope event, const EventLocation& location)
+                -> core::Result<void> {
+                if (event.global_sequence < from.value || event.project != project)
+                    return {};
+                if (const auto hydrated = hydrate_retained_payload(event); !hydrated)
+                    return std::unexpected(hydrated.error());
+                const auto event_memory_bytes = estimate_event_memory_bytes(event, location);
+                if (!batch.empty() &&
+                    (batch_memory_bytes >= core::contracts::target_event_chunk_input_bytes ||
+                     event_memory_bytes > core::contracts::target_event_chunk_input_bytes - batch_memory_bytes)) {
+                    if (const auto delivered = flush_batch(); !delivered)
+                        return std::unexpected(delivered.error());
+                }
+                batch_memory_bytes += event_memory_bytes;
+                payload_bytes += event.payload.size();
+                batch.push_back(std::move(event));
+                ++event_count;
+                // One event can exceed the target byte budget; deliver it alone so the next decode stays bounded.
+                if (batch.size() == maximum_batch_events ||
+                    batch_memory_bytes >= core::contracts::target_event_chunk_input_bytes)
+                    return flush_batch();
+                return {};
+            };
+            if (const auto decoded = decode_frame_events(input, *frame, consume); !decoded) {
+                span.fail(decoded.error(), "decode_frame");
+                return std::unexpected(decoded.error());
+            }
+        }
+        if (const auto delivered = flush_batch(); !delivered) {
+            span.fail(delivered.error(), "visit_callback");
+            return std::unexpected(delivered.error());
+        }
+        span.attribute("recode.event_store.read.frames_inspected", static_cast<std::int64_t>(frames_inspected));
+        span.attribute("recode.event_store.read.event_count", static_cast<std::int64_t>(event_count));
+        span.attribute("recode.event_store.read.payload_bytes_hydrated", static_cast<std::int64_t>(payload_bytes));
+        span.result("visited");
+        return {};
+    }
+
     /// Returns the last event sequence for a project.
     /// @param project Project identity that scopes this operation.
     [[nodiscard]] core::Result<core::Revision> last_revision(const core::ProjectId& project) const override {
         std::scoped_lock lock(mutex_);
-        for (auto iterator = records_.rbegin(); iterator != records_.rend(); ++iterator)
-            if (iterator->project == project)
-                return core::Revision{iterator->global_sequence};
-        return core::Revision{0};
+        const auto revision = last_revision_by_project_.find(project.value());
+        return core::Revision{revision == last_revision_by_project_.end() ? 0U : revision->second};
     }
 
     /// Flushes the physical log after validating that it can be opened.
@@ -619,8 +782,61 @@ public:
     }
 
 private:
-    /// Maps a hash bucket to one or more committed-record ordinals; exact keys are checked after lookup.
-    using IdempotencyIndex = std::unordered_multimap<std::size_t, std::size_t>;
+    /// Locates one encoded event inside its authoritative physical frame without retaining its decoded envelope.
+    struct EventLocation final {
+        /// Byte offset of the encoded event within the physical log file.
+        std::uint64_t payload_offset{};
+        /// Encoded event byte count, capped before any duplicate lookup allocation.
+        std::uint64_t encoded_size{};
+    };
+
+    /// Captures the compact local index needed to skip earlier physical frames during sequential history reads.
+    struct FrameLocation final {
+        /// Byte offset where this frame header begins in the local event-log file.
+        std::uint64_t frame_offset{};
+        /// Byte offset of the frame payload after its fixed-size header.
+        std::uint64_t payload_offset{};
+        /// Number of payload bytes protected by the frame checksum.
+        std::uint64_t payload_size{};
+        /// Physical frame schema retained for version-one and version-two readers.
+        std::uint32_t version{};
+        /// Checksum stored in the fixed frame header and verified before decoding any member.
+        std::uint32_t checksum{};
+        /// First global event sequence carried by this physical frame.
+        std::uint64_t first_sequence{};
+        /// Last global event sequence carried by this physical frame.
+        std::uint64_t last_sequence{};
+        /// Number of logical events decoded from this frame.
+        std::size_t event_count{};
+    };
+
+    /// Maps a hash bucket to event-file locations; full project/key strings remain the equality authority.
+    using IdempotencyIndex = std::unordered_multimap<std::size_t, EventLocation>;
+    /// Tracks event ordinals while one bounded caller batch is being classified.
+    using StagedIdempotencyIndex = std::unordered_multimap<std::size_t, std::size_t>;
+
+    /// Holds a decoded exact match only for the duration of duplicate validation or result construction.
+    struct IndexedEventMatch final {
+        /// Location selected from the hash bucket.
+        EventLocation location;
+        /// One decoded envelope loaded on demand from the authoritative frame.
+        core::events::EventEnvelope event;
+    };
+
+    /// Estimates retained envelope memory conservatively without allocating another serialized copy.
+    /// @param event Hydrated envelope about to be retained in a history callback batch.
+    /// @param location Encoded event length before an optional retained payload was hydrated.
+    /// @return Encoded metadata plus hydrated payload bytes, saturated at the representable bound.
+    [[nodiscard]] static std::uint64_t estimate_event_memory_bytes(const core::events::EventEnvelope& event,
+                                                                    const EventLocation& location) noexcept {
+        constexpr auto maximum = std::numeric_limits<std::uint64_t>::max();
+        const auto payload_bytes = static_cast<std::uint64_t>(event.payload.size());
+        const auto encoded_bytes = location.encoded_size;
+        const auto object_bytes = static_cast<std::uint64_t>(sizeof(core::events::EventEnvelope));
+        if (encoded_bytes > maximum - payload_bytes || encoded_bytes + payload_bytes > maximum - object_bytes)
+            return maximum;
+        return encoded_bytes + payload_bytes + object_bytes;
+    }
 
     /// Stores the path and payload store while deferring log validation to `recover`.
     /// @param path Filesystem path of the selected artifact or resource.
@@ -649,7 +865,7 @@ private:
                                (project_hash >> 2U));
     }
 
-    /// Finds an exact project/key match among candidates and counts hash collisions for telemetry.
+    /// Finds an exact project/key match among one bounded staged batch and counts hash collisions for telemetry.
     /// @param events Stable event range addressed by the candidate ordinals.
     /// @param index Hash-to-ordinal accelerator corresponding to `events`.
     /// @param project Project identity whose scope participates in key equality.
@@ -658,7 +874,8 @@ private:
     /// @param hash_collisions Counter for bucket entries whose full project/key differs.
     /// @return Earliest exact match to preserve the old `find_if(records_)` selection order, or no match.
     [[nodiscard]] std::optional<std::size_t>
-    find_idempotency_candidate(std::span<const core::events::EventEnvelope> events, const IdempotencyIndex& index,
+    find_staged_idempotency_candidate(std::span<const core::events::EventEnvelope> events,
+                               const StagedIdempotencyIndex& index,
                                const core::ProjectId& project, std::string_view idempotency_key,
                                std::size_t& candidates_examined, std::size_t& hash_collisions) const {
         if (idempotency_key.empty())
@@ -680,19 +897,246 @@ private:
         return earliest_match;
     }
 
-    /// Adds the first recovered event for a project/key pair to the rebuilt accelerator.
-    /// @param record_index Stable vector ordinal of an event already appended to `records_`.
+    /// Loads one indexed envelope without allocating more than one frame-bounded event payload.
+    /// @param location Local event-log byte offset and encoded event length selected by the index.
+    /// @return Decoded envelope with any retained payload verified and hydrated, or an I/O/corruption diagnostic.
+    [[nodiscard]] core::Result<core::events::EventEnvelope> read_indexed_event(const EventLocation& location) const {
+        if (location.encoded_size > maximum_encoded_event_bytes_ ||
+            location.encoded_size > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()) ||
+            location.payload_offset > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "An event-log index points outside supported event bounds"));
+        std::ifstream input(path_, std::ios::binary);
+        if (!input)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
+                                                     "Unable to open events.log for indexed event lookup"));
+        input.seekg(static_cast<std::streamoff>(location.payload_offset), std::ios::beg);
+        if (!input)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
+                                                     "Unable to seek to an indexed event in events.log"));
+        std::string encoded(static_cast<std::size_t>(location.encoded_size), '\0');
+        if (!encoded.empty())
+            input.read(encoded.data(), static_cast<std::streamsize>(encoded.size()));
+        if (!input)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "An indexed event is truncated in events.log"));
+        auto decoded = EventCodec::decode(encoded);
+        if (!decoded)
+            return std::unexpected(decoded.error());
+        decoded->checksum = core::events::checksum(encoded);
+        if (const auto hydrated = hydrate_retained_payload(*decoded); !hydrated)
+            return std::unexpected(hydrated.error());
+        return decoded;
+    }
+
+    /// Finds a committed event by hash bucket and verifies its full project and idempotency strings.
+    /// @param project Project scope included in the hash and exact equality check.
+    /// @param idempotency_key Full producer key whose original event may be reused.
+    /// @param candidates_examined Counter for examined hash-bucket locations.
+    /// @param hash_collisions Counter for candidates with unrelated full project/key strings.
+    /// @return Exact decoded event and its location, or no match when the bucket has no exact identity.
+    [[nodiscard]] core::Result<std::optional<IndexedEventMatch>> find_committed_idempotency_candidate(
+        const core::ProjectId& project, std::string_view idempotency_key, std::size_t& candidates_examined,
+        std::size_t& hash_collisions) const {
+        if (idempotency_key.empty())
+            return std::optional<IndexedEventMatch>{};
+        const auto [first, last] = idempotency_index_.equal_range(idempotency_hash(project, idempotency_key));
+        for (auto candidate = first; candidate != last; ++candidate) {
+            ++candidates_examined;
+            auto event = read_indexed_event(candidate->second);
+            if (!event)
+                return std::unexpected(event.error());
+            if (event->project == project && event->idempotency_key == idempotency_key)
+                return std::optional<IndexedEventMatch>{IndexedEventMatch{candidate->second, std::move(*event)}};
+            ++hash_collisions;
+        }
+        return std::optional<IndexedEventMatch>{};
+    }
+
+    /// Adds the first recovered event for a project/key pair to the rebuilt location accelerator.
+    /// @param event Decoded event whose just-verified frame location should be indexed.
+    /// @param location Local file offset of that event's exact encoded bytes.
     /// @param candidates_examined Recovery counter for inspected same-hash entries.
     /// @param hash_collisions Recovery counter for unrelated full keys sharing a hash bucket.
-    void index_recovered_event(std::size_t record_index, std::size_t& candidates_examined,
-                               std::size_t& hash_collisions) {
-        const auto& event = records_[record_index];
+    /// @return Success after indexing or recognizing an earlier exact event.
+    [[nodiscard]] core::Result<void> index_recovered_event(const core::events::EventEnvelope& event,
+                                                           EventLocation location,
+                                                           std::size_t& candidates_examined,
+                                                           std::size_t& hash_collisions) {
         if (event.idempotency_key.empty())
-            return;
-        if (find_idempotency_candidate(records_, idempotency_index_, event.project, event.idempotency_key,
-                                       candidates_examined, hash_collisions))
-            return;
-        idempotency_index_.emplace(idempotency_hash(event.project, event.idempotency_key), record_index);
+            return {};
+        auto existing = find_committed_idempotency_candidate(event.project, event.idempotency_key,
+                                                              candidates_examined, hash_collisions);
+        if (!existing)
+            return std::unexpected(existing.error());
+        if (*existing)
+            return {};
+        idempotency_index_.emplace(idempotency_hash(event.project, event.idempotency_key), location);
+        return {};
+    }
+
+    /// Reads one little-endian 32-bit frame value from a sequential stream.
+    /// @param input Stream positioned at the value's first byte.
+    /// @return Decoded value, or no value when the stream does not contain all four bytes.
+    [[nodiscard]] static std::optional<std::uint32_t> read_u32(std::istream& input) {
+        std::array<unsigned char, sizeof(std::uint32_t)> bytes{};
+        input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        if (!input)
+            return std::nullopt;
+        std::uint32_t value{};
+        for (std::size_t index = 0; index < bytes.size(); ++index)
+            value |= static_cast<std::uint32_t>(bytes[index]) << (index * 8U);
+        return value;
+    }
+
+    /// Reads one little-endian 64-bit frame value from a sequential stream.
+    /// @param input Stream positioned at the value's first byte.
+    /// @return Decoded value, or no value when the stream does not contain all eight bytes.
+    [[nodiscard]] static std::optional<std::uint64_t> read_u64(std::istream& input) {
+        std::array<unsigned char, sizeof(std::uint64_t)> bytes{};
+        input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        if (!input)
+            return std::nullopt;
+        std::uint64_t value{};
+        for (std::size_t index = 0; index < bytes.size(); ++index)
+            value |= static_cast<std::uint64_t>(bytes[index]) << (index * 8U);
+        return value;
+    }
+
+    /// Advances the stable FNV-1a frame checksum over one bounded byte window.
+    /// @param state Checksum state after the previously consumed payload prefix.
+    /// @param bytes Next ordered bytes from the frame payload.
+    /// @return Updated checksum state; callers use the existing event checksum seed.
+    [[nodiscard]] static std::uint32_t update_checksum(std::uint32_t state, std::string_view bytes) noexcept {
+        for (const char byte : bytes) {
+            state ^= static_cast<std::uint8_t>(byte);
+            state *= 16777619U;
+        }
+        return state;
+    }
+
+    /// Verifies a frame checksum with a fixed-size buffer, regardless of the physical frame's byte length.
+    /// @param input Open log stream reused by the current recovery or history traversal.
+    /// @param frame Compact local index containing payload offset, size, and expected checksum.
+    /// @return Success when every payload byte matches its header checksum, or an I/O/corruption diagnostic.
+    [[nodiscard]] core::Result<void> verify_frame_checksum(std::ifstream& input, const FrameLocation& frame) const {
+        constexpr std::size_t buffer_size = 64U * 1024U;
+        std::array<char, buffer_size> buffer{};
+        input.clear();
+        if (frame.payload_offset > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "An event-log frame offset exceeds the supported stream range"));
+        input.seekg(static_cast<std::streamoff>(frame.payload_offset), std::ios::beg);
+        if (!input)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
+                                                     "Unable to seek to an event-log frame payload"));
+        auto remaining = frame.payload_size;
+        auto checksum = checksum_seed_;
+        while (remaining > 0U) {
+            const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(remaining, buffer.size()));
+            input.read(buffer.data(), static_cast<std::streamsize>(count));
+            if (!input)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "events.log contains a truncated frame payload"));
+            checksum = update_checksum(checksum, std::string_view{buffer.data(), count});
+            remaining -= count;
+        }
+        if (checksum != frame.checksum)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "events.log contains a checksum failure"));
+        return {};
+    }
+
+    /// Reads one length-checked event payload without allocating beyond the per-event decoding limit.
+    /// @param input Stream positioned at the event's first encoded byte.
+    /// @param encoded_size Length declared by the enclosing v1 frame or v2 batch member.
+    /// @return Exact encoded bytes, or an I/O/corruption diagnostic before oversized allocation.
+    [[nodiscard]] static core::Result<std::string> read_encoded_event(std::istream& input,
+                                                                      std::uint64_t encoded_size) {
+        if (encoded_size > maximum_encoded_event_bytes_ ||
+            encoded_size > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()) ||
+            encoded_size > static_cast<std::uint64_t>(std::numeric_limits<std::streamsize>::max()))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "events.log contains an event above the supported decode limit"));
+        std::string encoded(static_cast<std::size_t>(encoded_size), '\0');
+        if (!encoded.empty())
+            input.read(encoded.data(), static_cast<std::streamsize>(encoded.size()));
+        if (!input)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "events.log contains a truncated encoded event"));
+        return encoded;
+    }
+
+    /// Decodes one complete legacy event or streams members from a version-two batch frame.
+    /// @tparam Consumer Callback that validates or consumes one decoded envelope and its local encoded-byte location.
+    /// @param input Open event-log stream used to read this physical frame.
+    /// @param frame Frame metadata already verified against its fixed header and outer checksum.
+    /// @param consumer Synchronous event consumer; errors stop decoding and propagate to recovery or history reads.
+    /// @return Logical event count or the first frame-size, member-length, codec, or consumer diagnostic.
+    template <typename Consumer>
+    [[nodiscard]] core::Result<std::size_t> decode_frame_events(std::ifstream& input, const FrameLocation& frame,
+                                                                Consumer&& consumer) const {
+        if (frame.payload_size > maximum_event_frame_payload_bytes_ ||
+            frame.payload_offset > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "events.log frame exceeds the supported decode bounds"));
+        input.clear();
+        input.seekg(static_cast<std::streamoff>(frame.payload_offset), std::ios::beg);
+        if (!input)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
+                                                     "Unable to seek to an event-log frame for decoding"));
+        if (frame.version == legacy_event_format_version_) {
+            auto encoded = read_encoded_event(input, frame.payload_size);
+            if (!encoded)
+                return std::unexpected(encoded.error());
+            auto event = EventCodec::decode(*encoded);
+            if (!event)
+                return std::unexpected(event.error());
+            event->checksum = core::events::checksum(*encoded);
+            const EventLocation location{frame.payload_offset, frame.payload_size};
+            if (const auto consumed = consumer(std::move(*event), location); !consumed)
+                return std::unexpected(consumed.error());
+            return 1U;
+        }
+        if (frame.version != format_version_ || frame.payload_size < sizeof(std::uint64_t))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "events.log contains an unsupported or empty batch frame"));
+        const auto count = read_u64(input);
+        if (!count || *count == 0U || *count > frame.payload_size / sizeof(std::uint64_t))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "events.log contains an invalid event-batch count"));
+        auto remaining = frame.payload_size - sizeof(std::uint64_t);
+        std::size_t decoded_count{};
+        for (std::uint64_t index = 0U; index < *count; ++index) {
+            if (remaining < sizeof(std::uint64_t))
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "events.log contains a truncated event-batch member length"));
+            const auto encoded_size = read_u64(input);
+            if (!encoded_size)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "events.log contains a truncated event-batch member length"));
+            remaining -= sizeof(std::uint64_t);
+            if (*encoded_size > remaining)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "events.log contains a truncated event-batch member"));
+            const auto event_offset = frame.payload_offset + frame.payload_size - remaining;
+            auto encoded = read_encoded_event(input, *encoded_size);
+            if (!encoded)
+                return std::unexpected(encoded.error());
+            auto event = EventCodec::decode(*encoded);
+            if (!event)
+                return std::unexpected(event.error());
+            event->checksum = core::events::checksum(*encoded);
+            const EventLocation location{event_offset, *encoded_size};
+            if (const auto consumed = consumer(std::move(*event), location); !consumed)
+                return std::unexpected(consumed.error());
+            remaining -= *encoded_size;
+            ++decoded_count;
+        }
+        if (remaining != 0U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "events.log contains trailing event-batch bytes"));
+        return decoded_count;
     }
 
     /// Reads complete frames and truncates only an incomplete final frame.
@@ -707,7 +1151,7 @@ private:
         std::uint64_t retained_payload_bytes{};
         std::size_t idempotency_index_candidates_examined{};
         std::size_t idempotency_hash_collisions{};
-        const auto fail_recovery = [&](std::string_view stage, std::size_t offset,
+        const auto fail_recovery = [&](std::string_view stage, std::uint64_t offset,
                                        const core::Error& diagnostic) -> core::Result<void> {
             span.attribute("recode.event_store.recovery.failure_stage", stage);
             span.attribute("recode.event_store.recovery.frame_offset", static_cast<std::int64_t>(offset));
@@ -752,11 +1196,16 @@ private:
         if (!input)
             return fail_recovery("open_log", 0U,
                                  core::Error::make(core::DiagnosticCode::io_failure, "Unable to open events.log"));
-        std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(input)), {});
+        const auto file_size = std::filesystem::file_size(path_, error);
+        if (error || file_size > static_cast<std::uintmax_t>(std::numeric_limits<std::streamoff>::max()))
+            return fail_recovery("measure_log", 0U,
+                                 core::Error::make(core::DiagnosticCode::io_failure,
+                                                   "Unable to measure the project event log"));
+        const auto log_size = static_cast<std::uint64_t>(file_size);
         span.attribute("recode.event_store.recovery.existing_log", true);
-        span.attribute("recode.event_store.recovery.bytes_scanned", static_cast<std::int64_t>(bytes.size()));
-        const auto repair_incomplete_tail = [&](std::size_t frame_start) -> core::Result<void> {
-            const auto truncated_bytes = bytes.size() - frame_start;
+        span.attribute("recode.event_store.recovery.bytes_scanned", static_cast<std::int64_t>(log_size));
+        const auto repair_incomplete_tail = [&](std::uint64_t frame_start) -> core::Result<void> {
+            const auto truncated_bytes = log_size - frame_start;
             const auto repaired = truncate_tail(frame_start);
             if (!repaired)
                 return fail_recovery("truncate_incomplete_tail", frame_start, repaired.error());
@@ -781,84 +1230,97 @@ private:
                                       telemetry::Field{"recode.event_store.recovery.valid_frame_count",
                                                        static_cast<std::int64_t>(frame_count)},
                                       telemetry::Field{"recode.event_store.recovery.event_count",
-                                                       static_cast<std::int64_t>(records_.size())}});
+                                                       static_cast<std::int64_t>(event_count_)}});
             return {};
         };
-        std::size_t offset{};
-        while (offset < bytes.size()) {
+        std::uint64_t offset{};
+        while (offset < log_size) {
             const auto frame_start = offset;
-            if (bytes.size() - offset <
-                magic_.size() + sizeof(std::uint32_t) + sizeof(std::uint64_t) + sizeof(std::uint32_t))
+            if (log_size - offset < frame_header_size_)
                 return repair_incomplete_tail(frame_start);
-            if (!std::equal(magic_.begin(), magic_.end(), bytes.begin() + static_cast<std::ptrdiff_t>(offset)))
+            if (frame_start > std::numeric_limits<std::uint64_t>::max() - frame_header_size_)
+                return fail_recovery("frame_offset_overflow", frame_start,
+                                     core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                       "events.log frame offsets exceed the supported integer range"));
+            input.clear();
+            input.seekg(static_cast<std::streamoff>(frame_start), std::ios::beg);
+            std::array<char, magic_.size()> frame_magic{};
+            input.read(frame_magic.data(), static_cast<std::streamsize>(frame_magic.size()));
+            if (!input)
+                return fail_recovery("read_frame_magic", frame_start,
+                                     core::Error::make(core::DiagnosticCode::io_failure,
+                                                       "Unable to read an event-log frame header"));
+            if (!std::equal(magic_.begin(), magic_.end(), frame_magic.begin()))
                 return fail_recovery("frame_magic", frame_start,
                                      core::Error::make(core::DiagnosticCode::event_corrupt,
                                                        "events.log has an invalid frame magic"));
-            offset += magic_.size();
-            const auto version = read_u32(bytes, offset);
-            const auto size = read_u64(bytes, offset);
-            const auto expected_checksum = read_u32(bytes, offset);
+            const auto version = read_u32(input);
+            const auto size = read_u64(input);
+            const auto expected_checksum = read_u32(input);
             if (!version || !size || !expected_checksum ||
                 (*version != legacy_event_format_version_ && *version != format_version_))
                 return fail_recovery("frame_header", frame_start,
                                      core::Error::make(core::DiagnosticCode::event_corrupt,
                                                        "events.log has an unsupported or truncated frame header"));
-            if (*size > bytes.size() - offset)
-                return repair_incomplete_tail(frame_start);
-            const std::string payload(reinterpret_cast<const char*>(bytes.data() + offset),
-                                      static_cast<std::size_t>(*size));
-            offset += static_cast<std::size_t>(*size);
-            if (core::events::checksum(payload) != *expected_checksum)
-                return fail_recovery("frame_checksum", frame_start,
+            const auto payload_offset = frame_start + frame_header_size_;
+            if (*size > maximum_event_frame_payload_bytes_)
+                return fail_recovery("frame_size_limit", frame_start,
                                      core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                       "events.log contains a checksum failure"));
-            ++frame_count;
-            if (*version == legacy_event_format_version_) {
-                ++legacy_frame_count;
-                auto decoded = EventCodec::decode(payload);
-                if (!decoded)
-                    return fail_recovery("legacy_event_decode", frame_start, decoded.error());
-                decoded->checksum = *expected_checksum;
-                if (decoded->payload_reference) {
+                                                       "events.log declares a frame larger than the supported limit"));
+            if (*size > log_size - payload_offset)
+                return repair_incomplete_tail(frame_start);
+            FrameLocation frame{frame_start, payload_offset, *size, *version, *expected_checksum, 0U, 0U, 0U};
+            if (const auto checksum = verify_frame_checksum(input, frame); !checksum)
+                return fail_recovery("frame_checksum_read", frame_start, checksum.error());
+            input.clear();
+            const auto consume = [&](core::events::EventEnvelope event,
+                                     const EventLocation& location) -> core::Result<void> {
+                if (event.payload_reference) {
                     ++retained_payload_count;
-                    retained_payload_bytes += decoded->payload_reference->byte_length;
+                    retained_payload_bytes += event.payload_reference->byte_length;
                 }
-                if (const auto hydrated = hydrate_retained_payload(*decoded); !hydrated)
-                    return fail_recovery("retained_payload_verify", frame_start, hydrated.error());
-                if (const auto sequence = validate_next_event(*decoded); !sequence)
-                    return fail_recovery("event_sequence", frame_start, sequence.error());
-                records_.push_back(std::move(*decoded));
-                index_recovered_event(records_.size() - 1U, idempotency_index_candidates_examined,
-                                      idempotency_hash_collisions);
-                next_sequence_ = records_.back().global_sequence + 1U;
-            } else {
+                if (const auto hydrated = hydrate_retained_payload(event); !hydrated)
+                    return std::unexpected(hydrated.error());
+                if (const auto sequence = validate_next_event(event); !sequence)
+                    return std::unexpected(sequence.error());
+                if (frame.event_count == 0U)
+                    frame.first_sequence = event.global_sequence;
+                frame.last_sequence = event.global_sequence;
+                ++frame.event_count;
+                if (const auto indexed = index_recovered_event(event, location, idempotency_index_candidates_examined,
+                                                               idempotency_hash_collisions);
+                    !indexed)
+                    return std::unexpected(indexed.error());
+                last_global_sequence_ = event.global_sequence;
+                last_revision_by_project_.insert_or_assign(event.project.value(), event.global_sequence);
+                ++event_count_;
+                sequence_exhausted_ = event.global_sequence == std::numeric_limits<std::uint64_t>::max();
+                next_sequence_ = sequence_exhausted_ ? event.global_sequence : event.global_sequence + 1U;
+                return {};
+            };
+            const auto decoded = decode_frame_events(input, frame, consume);
+            if (!decoded)
+                return fail_recovery(*version == legacy_event_format_version_ ? "legacy_event_decode" : "batch_decode",
+                                     frame_start, decoded.error());
+            if (frame.event_count == 0U)
+                return fail_recovery("empty_frame", frame_start,
+                                     core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                       "events.log contains an empty physical event frame"));
+            frames_.push_back(frame);
+            offset = payload_offset + *size;
+            ++frame_count;
+            if (*version == legacy_event_format_version_)
+                ++legacy_frame_count;
+            else
                 ++batch_frame_count;
-                auto decoded_batch = decode_batch(payload);
-                if (!decoded_batch)
-                    return fail_recovery("batch_decode", frame_start, decoded_batch.error());
-                for (auto& event : *decoded_batch) {
-                    if (event.payload_reference) {
-                        ++retained_payload_count;
-                        retained_payload_bytes += event.payload_reference->byte_length;
-                    }
-                    if (const auto hydrated = hydrate_retained_payload(event); !hydrated)
-                        return fail_recovery("retained_payload_verify", frame_start, hydrated.error());
-                    if (const auto sequence = validate_next_event(event); !sequence)
-                        return fail_recovery("event_sequence", frame_start, sequence.error());
-                    records_.push_back(std::move(event));
-                    index_recovered_event(records_.size() - 1U, idempotency_index_candidates_examined,
-                                          idempotency_hash_collisions);
-                    next_sequence_ = records_.back().global_sequence + 1U;
-                }
-            }
         }
-        const auto last_sequence = records_.empty() ? 0U : records_.back().global_sequence;
+        const auto last_sequence = last_global_sequence_;
         span.attribute("recode.event_store.recovery.frame_count", static_cast<std::int64_t>(frame_count));
         span.attribute("recode.event_store.recovery.legacy_frame_count",
                        static_cast<std::int64_t>(legacy_frame_count));
         span.attribute("recode.event_store.recovery.batch_frame_count",
                        static_cast<std::int64_t>(batch_frame_count));
-        span.attribute("recode.event_store.recovery.event_count", static_cast<std::int64_t>(records_.size()));
+        span.attribute("recode.event_store.recovery.event_count", static_cast<std::int64_t>(event_count_));
         span.attribute("recode.event_store.recovery.retained_payload_count",
                        static_cast<std::int64_t>(retained_payload_count));
         span.attribute("recode.event_store.recovery.retained_payload_bytes",
@@ -879,7 +1341,7 @@ private:
                                   telemetry::Field{"recode.event_store.recovery.batch_frame_count",
                                                    static_cast<std::int64_t>(batch_frame_count)},
                                   telemetry::Field{"recode.event_store.recovery.event_count",
-                                                   static_cast<std::int64_t>(records_.size())},
+                                                   static_cast<std::int64_t>(event_count_)},
                                   telemetry::Field{"recode.event_store.recovery.retained_payload_count",
                                                    static_cast<std::int64_t>(retained_payload_count)},
                                   telemetry::Field{"recode.event_store.recovery.retained_payload_bytes",
@@ -923,69 +1385,41 @@ private:
         return {};
     }
 
-    /// Encodes a complete event batch as one bounded frame payload.
-    /// @param events Ordered new event envelopes that share one append operation.
-    /// @return Length-delimited batch bytes, or a resource diagnostic when the output size would overflow.
-    [[nodiscard]] static core::Result<std::string> encode_batch(std::span<const core::events::EventEnvelope> events) {
-        if (events.empty())
+    /// Encodes only newly committed event ordinals as one size-capped frame payload.
+    /// @param events Result envelopes in caller order, including any idempotent duplicates.
+    /// @param event_indices Ordinals of the new envelopes that must be written to this frame.
+    /// @return Length-delimited batch bytes, or a resource diagnostic before the frame limit is exceeded.
+    [[nodiscard]] static core::Result<std::string>
+    encode_batch(std::span<const core::events::EventEnvelope> events, std::span<const std::size_t> event_indices) {
+        if (event_indices.empty())
             return std::unexpected(
                 core::Error::make(core::DiagnosticCode::invalid_argument, "An event batch frame cannot be empty"));
         std::string payload;
-        append_u64(payload, events.size());
-        for (const auto& event : events) {
+        append_u64(payload, event_indices.size());
+        for (const auto event_index : event_indices) {
+            if (event_index >= events.size())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "An event batch index is outside its staged result"));
+            const auto& event = events[event_index];
             const auto encoded = EventCodec::encode(event);
-            if (payload.size() > payload.max_size() - sizeof(std::uint64_t) ||
-                encoded.size() > payload.max_size() - payload.size() - sizeof(std::uint64_t))
+            if (encoded.size() > maximum_encoded_event_bytes_ ||
+                payload.size() > core::contracts::maximum_event_batch_encoded_bytes - sizeof(std::uint64_t) ||
+                encoded.size() > core::contracts::maximum_event_batch_encoded_bytes - payload.size() -
+                                     sizeof(std::uint64_t))
                 return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                                         "An event batch exceeds the supported frame size"));
+                                                         "An event batch exceeds the supported encoded frame size",
+                                                         "Reduce event metadata or publish the operation in smaller chunks."));
             append_u64(payload, encoded.size());
             payload.append(encoded);
         }
         return payload;
     }
 
-    /// Decodes every envelope in a complete batch frame and rejects missing, malformed, or trailing bytes.
-    /// @param payload Length-delimited frame payload protected by the outer log checksum.
-    /// @return Ordered committed envelopes, or a corruption diagnostic when any boundary is invalid.
-    [[nodiscard]] static core::Result<std::vector<core::events::EventEnvelope>> decode_batch(std::string_view payload) {
-        std::size_t offset{};
-        // Decode lengths from the bounded frame view so malformed counts never escape the physical payload.
-        const auto read_value = [&](std::size_t& cursor) -> std::optional<std::uint64_t> {
-            if (cursor > payload.size() || payload.size() - cursor < sizeof(std::uint64_t))
-                return std::nullopt;
-            std::uint64_t value{};
-            for (unsigned shift = 0; shift < 64U; shift += 8U)
-                value |= static_cast<std::uint64_t>(static_cast<std::uint8_t>(payload[cursor++])) << shift;
-            return value;
-        };
-        const auto count = read_value(offset);
-        if (!count || *count == 0 || *count > payload.size() / sizeof(std::uint64_t))
-            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                     "events.log contains an invalid event-batch count"));
-        std::vector<core::events::EventEnvelope> result;
-        result.reserve(static_cast<std::size_t>(*count));
-        for (std::uint64_t index = 0; index < *count; ++index) {
-            const auto length = read_value(offset);
-            if (!length || *length > payload.size() - offset)
-                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                         "events.log contains a truncated event-batch member"));
-            auto event = EventCodec::decode(payload.substr(offset, static_cast<std::size_t>(*length)));
-            if (!event)
-                return std::unexpected(event.error());
-            offset += static_cast<std::size_t>(*length);
-            result.push_back(std::move(*event));
-        }
-        if (offset != payload.size())
-            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                     "events.log contains trailing event-batch bytes"));
-        return result;
-    }
-
     /// Rejects an event whose global sequence is duplicate or out of order during recovery.
     /// @param event Envelope recovered from one physical frame.
     /// @return Success when the global event order remains strictly increasing.
     [[nodiscard]] core::Result<void> validate_next_event(const core::events::EventEnvelope& event) const {
-        if (!records_.empty() && event.global_sequence <= records_.back().global_sequence)
+        if (event.global_sequence == 0U || event.global_sequence <= last_global_sequence_)
             return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
                                                      "events.log event sequences are not strictly increasing"));
         return {};
@@ -1006,7 +1440,7 @@ private:
 
     /// Truncates an incomplete final frame and retains all preceding events.
     /// @param offset Offset from the start of the associated address space, buffer, or source text.
-    [[nodiscard]] core::Result<void> truncate_tail(std::size_t offset) {
+    [[nodiscard]] core::Result<void> truncate_tail(std::uint64_t offset) {
         std::error_code error;
         std::filesystem::resize_file(path_, offset, error);
         if (error)
@@ -1098,32 +1532,6 @@ private:
             output.put(static_cast<char>((value >> (index * 8)) & 0xffU));
     }
 
-    /// Reads a little-endian unsigned 32-bit value from recovery bytes.
-    /// @param bytes Recovery buffer containing the little-endian integer to read.
-    /// @param offset Offset from the start of the associated address space, buffer, or source text.
-    [[nodiscard]] static std::optional<std::uint32_t> read_u32(const std::vector<std::uint8_t>& bytes,
-                                                               std::size_t& offset) {
-        if (bytes.size() - offset < sizeof(std::uint32_t))
-            return std::nullopt;
-        std::uint32_t result{};
-        for (std::size_t index = 0; index < sizeof(result); ++index)
-            result |= static_cast<std::uint32_t>(bytes[offset++]) << (index * 8);
-        return result;
-    }
-
-    /// Reads a little-endian unsigned 64-bit value from recovery bytes.
-    /// @param bytes Recovery buffer containing the little-endian integer to read.
-    /// @param offset Offset from the start of the associated address space, buffer, or source text.
-    [[nodiscard]] static std::optional<std::uint64_t> read_u64(const std::vector<std::uint8_t>& bytes,
-                                                               std::size_t& offset) {
-        if (bytes.size() - offset < sizeof(std::uint64_t))
-            return std::nullopt;
-        std::uint64_t result{};
-        for (std::size_t index = 0; index < sizeof(result); ++index)
-            result |= static_cast<std::uint64_t>(bytes[offset++]) << (index * 8);
-        return result;
-    }
-
     /// Format signature used to identify the resource contents.
     static constexpr std::string_view magic_ = "NGHEVT01";
     /// Version of the serialized event or resource format.
@@ -1131,6 +1539,15 @@ private:
     static constexpr std::uint32_t legacy_event_format_version_ = 1;
     /// Current frame version that stores an entire logical commit as one physical record.
     static constexpr std::uint32_t format_version_ = 2;
+    /// Caps total v2 payload bytes so malformed headers cannot trigger unbounded decoding or checksum work.
+    static constexpr std::uint64_t maximum_event_frame_payload_bytes_{1ULL << 40U};
+    /// Caps one decoded event while retaining room for metadata beside the supported 64 MiB event body.
+    static constexpr std::uint64_t maximum_encoded_event_bytes_{128ULL * 1024ULL * 1024ULL};
+    /// Fixed encoded header size shared by writer, scanner, and offset validation.
+    static constexpr std::uint64_t frame_header_size_{magic_.size() + sizeof(std::uint32_t) + sizeof(std::uint64_t) +
+                                                       sizeof(std::uint32_t)};
+    /// FNV-1a checksum seed used by the existing framed-log format.
+    static constexpr std::uint32_t checksum_seed_{2166136261U};
     /// Filesystem path used by the operation.
     std::filesystem::path path_;
     /// Optional deterministic failure hook used by storage tests; empty in normal project opens.
@@ -1143,12 +1560,20 @@ private:
     EventLogIdempotencyHashOverrideForTesting idempotency_hash_override_for_testing_;
     /// Mutex that protects the associated mutable state from concurrent access.
     mutable std::mutex mutex_;
-    /// Decoded records contained in the event log.
-    std::vector<core::events::EventEnvelope> records_;
-    /// Project/key hash buckets pointing into `records_`; full strings remain the equality authority.
+    /// Compact physical-frame metadata used to seek history without retaining decoded envelopes.
+    std::vector<FrameLocation> frames_;
+    /// Last global event sequence observed for each project identity.
+    std::unordered_map<std::string, std::uint64_t> last_revision_by_project_;
+    /// Last globally committed sequence used to enforce append order.
+    std::uint64_t last_global_sequence_{};
+    /// Project/key hash buckets pointing to encoded event bytes; full strings remain the equality authority.
     IdempotencyIndex idempotency_index_;
     /// Sequence number assigned to the next appended event.
     std::uint64_t next_sequence_{1};
+    /// Records that the highest representable sequence has already been committed.
+    bool sequence_exhausted_{};
+    /// Count used for bounded telemetry without retaining one full envelope per history event.
+    std::size_t event_count_{};
     /// Whether the event log has been closed to further appends.
     bool closed_{};
 };

@@ -228,19 +228,25 @@ struct BenchmarkResult final {
     if (size_error)
         return std::unexpected("Unable to measure the event log before duplicate retry: " + size_error.message());
     const auto retry_started = std::chrono::steady_clock::now();
-    const auto duplicate_retry = (*recovered)->append(project, retries);
+    // Match the production frame limit so a million-key retry never becomes one oversized API append or result copy.
+    for (std::size_t offset = 0; offset < retry_count;) {
+        const auto count = std::min(batch_size, retry_count - offset);
+        const auto duplicate_retry = (*recovered)->append(project, std::span{retries}.subspan(offset, count));
+        if (!duplicate_retry)
+            return std::unexpected("Exact duplicate retry failed: " + duplicate_retry.error().message);
+        if (duplicate_retry->batch.events.size() != count)
+            return std::unexpected("Exact duplicate retry returned an unexpected number of events");
+        for (std::size_t index = 0; index < count; ++index) {
+            const auto retry_index = offset + index;
+            const auto expected_ordinal = (static_cast<std::uint64_t>(retry_index) * event_count) / retry_count;
+            if (duplicate_retry->batch.events[index].global_sequence != expected_ordinal + 1U)
+                return std::unexpected("Exact duplicate retry resolved to an event with the wrong global sequence");
+        }
+        offset += count;
+    }
     metrics.duplicate_retry_milliseconds = std::chrono::duration<double, std::milli>(
                                                std::chrono::steady_clock::now() - retry_started)
                                                .count();
-    if (!duplicate_retry)
-        return std::unexpected("Exact duplicate retry failed: " + duplicate_retry.error().message);
-    if (duplicate_retry->batch.events.size() != retries.size())
-        return std::unexpected("Exact duplicate retry returned an unexpected number of events");
-    for (std::size_t index = 0; index < duplicate_retry->batch.events.size(); ++index) {
-        const auto expected_ordinal = (static_cast<std::uint64_t>(index) * event_count) / retry_count;
-        if (duplicate_retry->batch.events[index].global_sequence != expected_ordinal + 1U)
-            return std::unexpected("Exact duplicate retry resolved to an event with the wrong global sequence");
-    }
     const auto size_after_retry = std::filesystem::file_size(log_path, size_error);
     if (size_error || size_after_retry != size_before_retry)
         return std::unexpected("An exact duplicate retry unexpectedly changed the authoritative event-log size");

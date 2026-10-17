@@ -432,22 +432,22 @@ public:
                            telemetry::Field{"recode.project.revision", static_cast<std::int64_t>(snapshot.revision.value)},
                            telemetry::Field{"recode.analysis.history_event_count",
                                             static_cast<std::int64_t>(history->events.size())}});
-            std::vector<core::events::EventEnvelope> attempt_events;
+            core::events::EventBatch event_batch;
             if (trigger_batch) {
-                attempt_events = trigger_batch->events;
+                event_batch.events = trigger_batch->events;
                 if (attempt != 0U)
                     for (const auto& event : history->events)
                         if (event.global_sequence > trigger_sequence_watermark)
-                            attempt_events.push_back(event);
+                            event_batch.events.push_back(event);
             } else {
-                attempt_events = history->events;
+                // Full-profile runs do not need the history vector after dispatch, so transfer its backing storage.
+                event_batch.events = std::move(history->events);
             }
-            const auto event_batch = core::events::EventBatch{std::move(attempt_events)};
             // Analyzer work sees immutable shared providers while unrelated project operations may commit.
             unlock_commit_lane();
             try {
                 report = scheduler.run(
-                    snapshot, event_batch,
+                    snapshot, std::move(event_batch),
                     core::contracts::OperationContext{config.id, snapshot.revision, operation->cancellation(),
                                                       operation, operation_id});
             } catch (const std::exception& error) {

@@ -6,7 +6,7 @@ This directory owns focused GoogleTest coverage for runtime worker, event, persi
 
 - [`worker_pool_runtime_tests.cppm`](worker_pool_runtime_tests.cppm) covers priority and cancellation, queue capacity, deferred submissions, shutdown draining, and restoration of telemetry context.
 - [`event_projection_runtime_tests.cppm`](event_projection_runtime_tests.cppm) covers event commit and replay, listing and symbol identity, and revision-pinned project queries.
-- [`event_store_runtime_tests.cppm`](event_store_runtime_tests.cppm) covers SQLite statement behavior, event-log framing and recovery, retry semantics, and legacy frames.
+- [`event_store_runtime_tests.cppm`](event_store_runtime_tests.cppm) covers SQLite statement behavior, streamed history bounds, chunked partial-operation retry, event-log framing/recovery, oversized frame rejection, and legacy frames.
 - [`retained_blob_runtime_tests.cppm`](retained_blob_runtime_tests.cppm) covers retained-payload integrity, publication faults, and process-crash recovery.
 - [`project_model_runtime_tests.cppm`](project_model_runtime_tests.cppm) covers partition fingerprints, scoped reads, bounded enumeration, stable paging, and unsupported partition handling.
 - [`analysis_scheduler_runtime_tests.cppm`](analysis_scheduler_runtime_tests.cppm) covers analyzer read-set fingerprints, scheduler result publication and failure handling, registry validation, and trigger coalescing.

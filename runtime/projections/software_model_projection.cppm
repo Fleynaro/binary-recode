@@ -234,6 +234,51 @@ public:
         return {};
     }
 
+    /// Rebuilds directly from ordered bounded batches without retaining or copying the complete event history.
+    /// @param read_history Source that invokes its visitor with hydrated history batches in global-sequence order.
+    /// @return Success after every event is applied, or the first source or event-reducer diagnostic.
+    /// @pre The caller serializes projection lifecycle changes; the projection mutex remains held for the full scan.
+    [[nodiscard]] core::Result<void> rebuild_stream(const core::contracts::EventHistoryReader& read_history) override {
+        telemetry::Span span{"projection.rebuild_stream", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "analysis"};
+        span.attribute("recode.project.id", project_.value());
+        std::scoped_lock lock(mutex_);
+        // Keep readers pinned to either the old complete view or the rebuilt view while history is streamed.
+        instructions_.clear();
+        functions_.clear();
+        regions_.clear();
+        symbols_.clear();
+        types_.clear();
+        type_files_.clear();
+        last_modified_at_.clear();
+        applied_events_.clear();
+        revision_ = core::Revision{0};
+        std::size_t event_count{};
+        const core::contracts::EventBatchVisitor apply_batch = [&](
+            std::span<const core::events::EventEnvelope> batch) -> core::Result<void> {
+            for (const auto& event : batch) {
+                if (const auto applied = apply_locked(event); !applied) {
+                    span.attribute("recode.projection.rebuild.failure_event_index",
+                                   static_cast<std::int64_t>(event_count));
+                    span.attribute("recode.event.id", event.event_id.value());
+                    span.attribute("recode.event.type", event.event_type);
+                    span.fail(applied.error(), "event_rebuild_apply");
+                    return std::unexpected(applied.error());
+                }
+                ++event_count;
+            }
+            return {};
+        };
+        if (const auto loaded = read_history(apply_batch); !loaded) {
+            span.fail(loaded.error(), "event_history_read");
+            return std::unexpected(loaded.error());
+        }
+        span.attribute("recode.projection.input_event_count", static_cast<std::int64_t>(event_count));
+        span.attribute("recode.projection.final_revision", static_cast<std::int64_t>(revision_.value));
+        span.result("rebuilt");
+        return {};
+    }
+
     /// Returns the current revision represented by this query view.
     [[nodiscard]] core::Revision current_revision() const override {
         return model_query::SoftwareModelQuery::checkpoint(query_context());
