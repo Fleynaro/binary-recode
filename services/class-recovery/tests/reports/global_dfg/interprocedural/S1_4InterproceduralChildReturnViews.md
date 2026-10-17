@@ -642,8 +642,7 @@ classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F1_V5_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: s1_4_choose_next_or_self / V12 constant<br/>0x1:8<br/>0x1<br/>guard: unknown<br/>certainty: unknown"}}
-F1_V12 -.->|incomplete frontier| F1_V5_BACKWARD_FRONTIER_0
+F1_V5_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F1_V5_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
@@ -702,8 +701,7 @@ F1_O3 -->|value / def-use / must| F1_V9
 F1_V2 -->|value / def-use / must| F1_O3
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F1_V2_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: s1_4_child_return_caller / V13 local entry<br/>RCX<br/>guard: unknown<br/>certainty: unknown"}}
-F2_V13 -.->|incomplete frontier| F1_V2_BACKWARD_FRONTIER_0
+F1_V2_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F1_V2_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
@@ -744,18 +742,18 @@ Completeness: **partial**; reason: `unresolved_memory_content_range`; visited st
 
 ```mermaid
 graph LR
-VF0_N1(["s1_4_choose_next_or_self / V4 SSA output<br/>u_980310:8<br/>def O6<br/>selected bits [0,64&#41;"])
-VF0_N0(["s1_4_choose_next_or_self / V5 SSA output<br/>RAX<br/>def O7<br/>selected bits [0,64&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF0_FRONTIER1(["External or unresolved source frontier"])
-VF0_STOP0(["Traversal frontier<br/>reason: unresolved_memory_content_range<br/>node: s1_4_choose_next_or_self / V5 SSA output<br/>RAX<br/>def O7<br/>selected bits: [0,64&#41;<br/>guard: unknown<br/>certainty: unknown"])
-VF0_N0 -->|exact identity / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / COPY / role payload / COPY / guard &#40;true &amp;&amp; register:16:4 == 0x1:4&#41; / witnessed by s1_4_choose_next_or_self / O7 COPY<br/>ram:0x980203<br/>writes RAX<br/>inputs u_980310:8| VF0_N1
-VF0_N1 -.->|unresolved dependency / source bits none to destination bits &#91;0,64&#41; / LOAD / role payload / LOAD is a memory-content frontier until a range-aware predecessor is proven / mapping unresolved / unknown / guard &#40;true &amp;&amp; register:16:4 == 0x1:4&#41; / witnessed by s1_4_choose_next_or_self / O6 LOAD<br/>ram:0x980203<br/>writes u_980310:8<br/>inputs 0x1:8, u_980308:8| VF0_FRONTIER1
-VF0_N0 -.->|incomplete frontier / unresolved_memory_content_range / unknown| VF0_STOP0
-class VF0_N0 valueFlowOrigin;
+VF0_B_N1(["s1_4_choose_next_or_self / V4 SSA output<br/>u_980310:8<br/>def O6<br/>selected bits [0,64&#41;"])
+VF0_B_N0(["s1_4_choose_next_or_self / V5 SSA output<br/>RAX<br/>def O7<br/>selected bits [0,64&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF0_B_FRONTIER1(["External or unresolved source frontier"])
+VF0_B_STOP0(["Traversal frontier<br/>reason: unresolved_memory_content_range<br/>node: s1_4_choose_next_or_self / V5 SSA output<br/>RAX<br/>def O7<br/>selected bits: [0,64&#41;<br/>guard: unknown<br/>certainty: unknown"])
+VF0_B_N0 -->|exact identity / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / COPY / role payload / COPY / guard &#40;true &amp;&amp; register:16:4 == 0x1:4&#41; / witnessed by s1_4_choose_next_or_self / O7 COPY<br/>ram:0x980203<br/>writes RAX<br/>inputs u_980310:8| VF0_B_N1
+VF0_B_N1 -.->|unresolved dependency / source bits none to destination bits &#91;0,64&#41; / LOAD / role payload / LOAD is a memory-content frontier until a range-aware predecessor is proven / mapping unresolved / unknown / guard &#40;true &amp;&amp; register:16:4 == 0x1:4&#41; / witnessed by s1_4_choose_next_or_self / O6 LOAD<br/>ram:0x980203<br/>writes u_980310:8<br/>inputs 0x1:8, u_980308:8| VF0_B_FRONTIER1
+VF0_B_N0 -.->|incomplete frontier / unresolved_memory_content_range / unknown| VF0_B_STOP0
+class VF0_B_N0 valueFlowOrigin;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-class VF0_FRONTIER1 flowFrontier;
-class VF0_STOP0 flowFrontier;
+class VF0_B_FRONTIER1 flowFrontier;
+class VF0_B_STOP0 flowFrontier;
 ```
 
 #### Forward value-flow traversal
@@ -764,12 +762,12 @@ Completeness: **complete**; reason: `none`; visited states: **3**; transitions: 
 
 ```mermaid
 graph LR
-VF0_N2(["s1_4_choose_next_or_self / V5 SSA output<br/>RAX<br/>def O7<br/>selected bits [0,64&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF0_N0(["s1_4_child_return_caller / V11 SSA output<br/>u_980410:8<br/>def O9<br/>selected bits [0,64&#41;"])
-VF0_N1(["s1_4_child_return_caller / V4 call effect<br/>RAX<br/>def O8<br/>selected bits [0,64&#41;"])
-VF0_N1 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / INT_ADD / role payload / INT_ADD carry/borrow support; destination bits are computed / conservative support / may / calls s1_4_child_return_caller@ram:9962240/g:3/call:9962245:0 / witnessed by s1_4_child_return_caller / O9 INT_ADD<br/>ram:0x980306<br/>writes u_980410:8<br/>inputs RAX, 0x8:8| VF0_N0
-VF0_N2 -.->|exact identity / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / role payload / Resolved interprocedural path carries selected value bits unchanged / may / calls s1_4_child_return_caller@ram:9962240/g:3/call:9962245:0 / witnessed by s1_4_child_return_caller / O8 CALL<br/>ram:0x980305<br/>inputs 0x980200:8| VF0_N1
-class VF0_N2 valueFlowOrigin;
+VF0_F_N2(["s1_4_choose_next_or_self / V5 SSA output<br/>RAX<br/>def O7<br/>selected bits [0,64&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF0_F_N0(["s1_4_child_return_caller / V11 SSA output<br/>u_980410:8<br/>def O9<br/>selected bits [0,64&#41;"])
+VF0_F_N1(["s1_4_child_return_caller / V4 call effect<br/>RAX<br/>def O8<br/>selected bits [0,64&#41;"])
+VF0_F_N1 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / INT_ADD / role payload / INT_ADD carry/borrow support; destination bits are computed / conservative support / may / calls s1_4_child_return_caller@ram:9962240/g:3/call:9962245:0 / witnessed by s1_4_child_return_caller / O9 INT_ADD<br/>ram:0x980306<br/>writes u_980410:8<br/>inputs RAX, 0x8:8| VF0_F_N0
+VF0_F_N2 -.->|exact identity / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / role payload / Resolved interprocedural path carries selected value bits unchanged / may / calls s1_4_child_return_caller@ram:9962240/g:3/call:9962245:0 / witnessed by s1_4_child_return_caller / O8 CALL<br/>ram:0x980305<br/>inputs 0x980200:8| VF0_F_N1
+class VF0_F_N2 valueFlowOrigin;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
@@ -782,29 +780,29 @@ Completeness: **partial**; reason: `no_caller_for_implicit_entry`; visited state
 
 ```mermaid
 graph LR
-VF1_N5(["s1_4_choose_next_or_self / V2 SSA output<br/>RAX<br/>def O3<br/>selected bits [0,64&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF1_N3(["s1_4_choose_next_or_self / V9 local entry<br/>RCX<br/>selected bits [0,64&#41;"])
-VF1_N4(["s1_4_child_return_caller / V13 local entry<br/>RCX<br/>selected bits [0,64&#41;"])
-VF1_N1(["s1_4_child_return_caller / V2 call effect<br/>RBX<br/>def O3<br/>selected bits [0,64&#41;"])
-VF1_N2(["s1_4_child_return_caller / V5 SSA output<br/>RBX<br/>def O1<br/>selected bits [0,64&#41;"])
-VF1_N0(["s1_4_child_return_caller / V9 SSA output<br/>RCX<br/>def O6<br/>selected bits [0,64&#41;"])
-VF1_FRONTIER5(["External or unresolved source frontier"])
-VF1_STOP0(["Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: s1_4_child_return_caller / V13 local entry<br/>RCX<br/>selected bits: [0,64&#41;<br/>guard: &#40;&#40;true &amp;&amp; register:16:4 != 0x1:4&#41; &amp;&amp; target&#40;s1_4_get_next@ram:9961728&#41;&#41;<br/>call chain: s1_4_child_return_caller@ram:9962240/g:3/call:9962241:0<br/>certainty: unknown"])
-VF1_N0 -.->|exact identity / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / COPY / role payload / COPY / may / guard &#40;true &amp;&amp; register:16:4 != 0x1:4&#41; / witnessed by s1_4_child_return_caller / O6 COPY<br/>ram:0x980304<br/>writes RCX<br/>inputs RBX| VF1_N1
-VF1_N1 -.->|exact identity / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / role payload / Resolved interprocedural path carries selected value bits unchanged / may / guard &#40;&#40;true &amp;&amp; register:16:4 != 0x1:4&#41; &amp;&amp; target&#40;s1_4_get_next@ram:9961728&#41;&#41; / calls s1_4_child_return_caller@ram:9962240/g:3/call:9962241:0 / witnessed by s1_4_child_return_caller / O3 CALL<br/>ram:0x980301<br/>inputs 0x980100:8| VF1_N2
-VF1_N3 -.->|exact identity / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / role payload / Resolved interprocedural path carries selected value bits unchanged / may / guard &#40;true &amp;&amp; register:16:4 != 0x1:4&#41;| VF1_N0
-VF1_N2 -.->|exact identity / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / COPY / role payload / COPY / may / guard &#40;&#40;true &amp;&amp; register:16:4 != 0x1:4&#41; &amp;&amp; target&#40;s1_4_get_next@ram:9961728&#41;&#41; / calls s1_4_child_return_caller@ram:9962240/g:3/call:9962241:0 / witnessed by s1_4_child_return_caller / O1 COPY<br/>ram:0x980300<br/>writes RBX<br/>inputs RCX| VF1_N4
-VF1_N5 -->|exact identity / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / COPY / role payload / COPY / guard &#40;true &amp;&amp; register:16:4 != 0x1:4&#41; / witnessed by s1_4_choose_next_or_self / O3 COPY<br/>ram:0x980201<br/>writes RAX<br/>inputs RCX| VF1_N3
-VF1_N4 -.->|unresolved dependency / source bits none to destination bits &#91;0,64&#41; / role payload / Function-entry value has no matched caller binding in the installed graph set / mapping unresolved / unknown / guard &#40;&#40;true &amp;&amp; register:16:4 != 0x1:4&#41; &amp;&amp; target&#40;s1_4_get_next@ram:9961728&#41;&#41; / calls s1_4_child_return_caller@ram:9962240/g:3/call:9962241:0| VF1_FRONTIER5
-VF1_N4 -.->|incomplete frontier / no_caller_for_implicit_entry / unknown| VF1_STOP0
-class VF1_N3 entryPoint;
-class VF1_N4 entryPoint;
-class VF1_N5 valueFlowOrigin;
+VF1_B_N5(["s1_4_choose_next_or_self / V2 SSA output<br/>RAX<br/>def O3<br/>selected bits [0,64&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF1_B_N3(["s1_4_choose_next_or_self / V9 local entry<br/>RCX<br/>selected bits [0,64&#41;"])
+VF1_B_N4(["s1_4_child_return_caller / V13 local entry<br/>RCX<br/>selected bits [0,64&#41;"])
+VF1_B_N1(["s1_4_child_return_caller / V2 call effect<br/>RBX<br/>def O3<br/>selected bits [0,64&#41;"])
+VF1_B_N2(["s1_4_child_return_caller / V5 SSA output<br/>RBX<br/>def O1<br/>selected bits [0,64&#41;"])
+VF1_B_N0(["s1_4_child_return_caller / V9 SSA output<br/>RCX<br/>def O6<br/>selected bits [0,64&#41;"])
+VF1_B_FRONTIER5(["External or unresolved source frontier"])
+VF1_B_STOP0(["Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: s1_4_child_return_caller / V13 local entry<br/>RCX<br/>selected bits: [0,64&#41;<br/>guard: &#40;&#40;true &amp;&amp; register:16:4 != 0x1:4&#41; &amp;&amp; target&#40;s1_4_get_next@ram:9961728&#41;&#41;<br/>call chain: s1_4_child_return_caller@ram:9962240/g:3/call:9962241:0<br/>certainty: unknown"])
+VF1_B_N0 -.->|exact identity / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / COPY / role payload / COPY / may / guard &#40;true &amp;&amp; register:16:4 != 0x1:4&#41; / witnessed by s1_4_child_return_caller / O6 COPY<br/>ram:0x980304<br/>writes RCX<br/>inputs RBX| VF1_B_N1
+VF1_B_N1 -.->|exact identity / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / role payload / Resolved interprocedural path carries selected value bits unchanged / may / guard &#40;&#40;true &amp;&amp; register:16:4 != 0x1:4&#41; &amp;&amp; target&#40;s1_4_get_next@ram:9961728&#41;&#41; / calls s1_4_child_return_caller@ram:9962240/g:3/call:9962241:0 / witnessed by s1_4_child_return_caller / O3 CALL<br/>ram:0x980301<br/>inputs 0x980100:8| VF1_B_N2
+VF1_B_N3 -.->|exact identity / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / role payload / Resolved interprocedural path carries selected value bits unchanged / may / guard &#40;true &amp;&amp; register:16:4 != 0x1:4&#41;| VF1_B_N0
+VF1_B_N2 -.->|exact identity / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / COPY / role payload / COPY / may / guard &#40;&#40;true &amp;&amp; register:16:4 != 0x1:4&#41; &amp;&amp; target&#40;s1_4_get_next@ram:9961728&#41;&#41; / calls s1_4_child_return_caller@ram:9962240/g:3/call:9962241:0 / witnessed by s1_4_child_return_caller / O1 COPY<br/>ram:0x980300<br/>writes RBX<br/>inputs RCX| VF1_B_N4
+VF1_B_N5 -->|exact identity / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / COPY / role payload / COPY / guard &#40;true &amp;&amp; register:16:4 != 0x1:4&#41; / witnessed by s1_4_choose_next_or_self / O3 COPY<br/>ram:0x980201<br/>writes RAX<br/>inputs RCX| VF1_B_N3
+VF1_B_N4 -.->|unresolved dependency / source bits none to destination bits &#91;0,64&#41; / role payload / Function-entry value has no matched caller binding in the installed graph set / mapping unresolved / unknown / guard &#40;&#40;true &amp;&amp; register:16:4 != 0x1:4&#41; &amp;&amp; target&#40;s1_4_get_next@ram:9961728&#41;&#41; / calls s1_4_child_return_caller@ram:9962240/g:3/call:9962241:0| VF1_B_FRONTIER5
+VF1_B_N4 -.->|incomplete frontier / no_caller_for_implicit_entry / unknown| VF1_B_STOP0
+class VF1_B_N3 entryPoint;
+class VF1_B_N4 entryPoint;
+class VF1_B_N5 valueFlowOrigin;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-class VF1_FRONTIER5 flowFrontier;
-class VF1_STOP0 flowFrontier;
+class VF1_B_FRONTIER5 flowFrontier;
+class VF1_B_STOP0 flowFrontier;
 ```
 
 #### Forward value-flow traversal
@@ -813,12 +811,12 @@ Completeness: **complete**; reason: `none`; visited states: **3**; transitions: 
 
 ```mermaid
 graph LR
-VF1_N2(["s1_4_choose_next_or_self / V2 SSA output<br/>RAX<br/>def O3<br/>selected bits [0,64&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF1_N0(["s1_4_child_return_caller / V11 SSA output<br/>u_980410:8<br/>def O9<br/>selected bits [0,64&#41;"])
-VF1_N1(["s1_4_child_return_caller / V4 call effect<br/>RAX<br/>def O8<br/>selected bits [0,64&#41;"])
-VF1_N1 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / INT_ADD / role payload / INT_ADD carry/borrow support; destination bits are computed / conservative support / may / calls s1_4_child_return_caller@ram:9962240/g:3/call:9962245:0 / witnessed by s1_4_child_return_caller / O9 INT_ADD<br/>ram:0x980306<br/>writes u_980410:8<br/>inputs RAX, 0x8:8| VF1_N0
-VF1_N2 -.->|exact identity / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / role payload / Resolved interprocedural path carries selected value bits unchanged / may / calls s1_4_child_return_caller@ram:9962240/g:3/call:9962245:0 / witnessed by s1_4_child_return_caller / O8 CALL<br/>ram:0x980305<br/>inputs 0x980200:8| VF1_N1
-class VF1_N2 valueFlowOrigin;
+VF1_F_N2(["s1_4_choose_next_or_self / V2 SSA output<br/>RAX<br/>def O3<br/>selected bits [0,64&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF1_F_N0(["s1_4_child_return_caller / V11 SSA output<br/>u_980410:8<br/>def O9<br/>selected bits [0,64&#41;"])
+VF1_F_N1(["s1_4_child_return_caller / V4 call effect<br/>RAX<br/>def O8<br/>selected bits [0,64&#41;"])
+VF1_F_N1 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / INT_ADD / role payload / INT_ADD carry/borrow support; destination bits are computed / conservative support / may / calls s1_4_child_return_caller@ram:9962240/g:3/call:9962245:0 / witnessed by s1_4_child_return_caller / O9 INT_ADD<br/>ram:0x980306<br/>writes u_980410:8<br/>inputs RAX, 0x8:8| VF1_F_N0
+VF1_F_N2 -.->|exact identity / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / role payload / Resolved interprocedural path carries selected value bits unchanged / may / calls s1_4_child_return_caller@ram:9962240/g:3/call:9962245:0 / witnessed by s1_4_child_return_caller / O8 CALL<br/>ram:0x980305<br/>inputs 0x980200:8| VF1_F_N1
+class VF1_F_N2 valueFlowOrigin;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```

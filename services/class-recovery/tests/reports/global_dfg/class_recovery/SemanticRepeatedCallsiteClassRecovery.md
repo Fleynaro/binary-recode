@@ -341,8 +341,7 @@ F1_V4 -->|value / def-use / must| F1_O1
 F1_V6 -->|value / def-use / must| F1_O4
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V2_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: storage_is_not_a_return_register<br/>node: repeated_callsite_caller / V8 local entry<br/>RDX<br/>guard: unknown<br/>certainty: unknown"}}
-F1_V8 -.->|incomplete frontier| F0_V2_BACKWARD_FRONTIER_0
+F0_V2_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: storage_is_not_a_return_register<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V2_BACKWARD_FRONTIER_0 traversalFrontier;
 ```

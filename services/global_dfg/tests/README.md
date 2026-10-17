@@ -98,9 +98,11 @@ fragments, contextual tag filtering, persistence, scale, telemetry, and report o
   The `GlobalDfgReturnRelaySummaries` stress cases compare exact small-chain results with the recursive reference,
   follow a 10,000-function direct CALL/RETURN chain without host-stack growth, query it from two distinct root
   call-sites, and prove that an ungrounded pure relay cycle produces only an explicit Unknown. The iterative shortcut
-  declines relay bodies containing a CALLIND, any exceptional/non-returning CFG transfer, or a tail JMP; the
-  indirect and exceptional fallback cases compare the complete bounded result and provenance against the recursive
-  reference, while the tail-adjustor case verifies it stays on the tail-aware resolver.
+  accepts a structurally exact CALLIND/RETURN relay while resolving its target set against the pinned query snapshot;
+  target-overlay updates from one exact leaf to two leaves and then two leaves plus a residual unknown target are
+  compared with the recursive reference and rendered as call-graph/traversal reports. Exceptional or non-returning
+  CFG transfers and tail JMP bodies remain outside the value-only shortcut, with differential fallback coverage for
+  explicit exceptional edges and a tail-adjustor case that stays on the tail-aware resolver.
 - [global_dfg_bit_range_integration_tests.cppm](global_dfg_bit_range_integration_tests.cppm) is a separate integration
   module for operation-transparent range traversal. Its SIMD fixtures cover explicit little- and big-endian mapping
   from a 16-byte XMM STORE to a four-byte lane at offset `+4`, and verify that absent byte-order metadata leaves the

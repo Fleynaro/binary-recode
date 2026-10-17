@@ -670,8 +670,7 @@ graph LR
 F1_V26(("fastcall_B / V26 local entry<br/>RSP<br/>[TRAVERSAL ORIGIN]"))
 class F1_V26 entryPointOrigin;
 classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
-F1_V26_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>node: fastcall_B / V26 local entry<br/>RSP<br/>guard: unknown<br/>certainty: unknown"}}
-F1_V26 -.->|incomplete frontier| F1_V26_BACKWARD_FRONTIER_0
+F1_V26_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F1_V26_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
@@ -813,8 +812,7 @@ graph LR
 F1_V25(("fastcall_B / V25 local entry<br/>RBX<br/>[TRAVERSAL ORIGIN]"))
 class F1_V25 entryPointOrigin;
 classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
-F1_V25_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>node: fastcall_B / V25 local entry<br/>RBX<br/>guard: unknown<br/>certainty: unknown"}}
-F1_V25 -.->|incomplete frontier| F1_V25_BACKWARD_FRONTIER_0
+F1_V25_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F1_V25_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
@@ -846,8 +844,7 @@ graph LR
 F0_V1(("fastcall_A / V1 call effect<br/>RDX<br/>def O11<br/>[TRAVERSAL ORIGIN]"))
 class F0_V1 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V1_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: storage_is_not_a_return_register<br/>node: fastcall_A / V1 call effect<br/>RDX<br/>def O11<br/>guard: unknown<br/>certainty: unknown"}}
-F0_V1 -.->|incomplete frontier| F0_V1_BACKWARD_FRONTIER_0
+F0_V1_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: storage_is_not_a_return_register<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V1_BACKWARD_FRONTIER_0 traversalFrontier;
 ```

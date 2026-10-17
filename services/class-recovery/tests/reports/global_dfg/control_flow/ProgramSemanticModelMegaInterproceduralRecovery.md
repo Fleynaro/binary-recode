@@ -2536,8 +2536,7 @@ F0_V15 -.->|call input / may| F3_V2
 F0_V15 -.->|call input / may / value:v3&#91;u_911108:4&#93; == 0x1:4| F1_V8
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V15_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: psm_vehicle_guarded_caller / V8 local entry<br/>RCX<br/>guard: unknown<br/>certainty: unknown"}}
-F1_V8 -.->|incomplete frontier| F0_V15_BACKWARD_FRONTIER_0
+F0_V15_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V15_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
@@ -2624,16 +2623,16 @@ Completeness: **partial**; reason: `unresolved_memory_content_range`; visited st
 
 ```mermaid
 graph LR
-VF0_N0(["psm_packed_lane_transform / V2 SSA output<br/>XMM0_vector<br/>def O2<br/>selected bits [32,64&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF0_FRONTIER0(["External or unresolved source frontier"])
-VF0_STOP0(["Traversal frontier<br/>reason: unresolved_memory_content_range<br/>node: psm_packed_lane_transform / V2 SSA output<br/>XMM0_vector<br/>def O2<br/>selected bits: [32,64&#41;<br/>guard: unknown<br/>certainty: unknown"])
-VF0_N0 -.->|unresolved dependency / source bits none to destination bits &#91;32,64&#41; / LOAD / role payload / LOAD is a memory-content frontier until a range-aware predecessor is proven / mapping unresolved / unknown / witnessed by psm_packed_lane_transform / O2 LOAD<br/>ram:0x918000<br/>writes XMM0_vector<br/>inputs 0x1:8, u_918100:8| VF0_FRONTIER0
-VF0_N0 -.->|incomplete frontier / unresolved_memory_content_range / unknown| VF0_STOP0
-class VF0_N0 valueFlowOrigin;
+VF0_B_N0(["psm_packed_lane_transform / V2 SSA output<br/>XMM0_vector<br/>def O2<br/>selected bits [32,64&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF0_B_FRONTIER0(["External or unresolved source frontier"])
+VF0_B_STOP0(["Traversal frontier<br/>reason: unresolved_memory_content_range<br/>node: psm_packed_lane_transform / V2 SSA output<br/>XMM0_vector<br/>def O2<br/>selected bits: [32,64&#41;<br/>guard: unknown<br/>certainty: unknown"])
+VF0_B_N0 -.->|unresolved dependency / source bits none to destination bits &#91;32,64&#41; / LOAD / role payload / LOAD is a memory-content frontier until a range-aware predecessor is proven / mapping unresolved / unknown / witnessed by psm_packed_lane_transform / O2 LOAD<br/>ram:0x918000<br/>writes XMM0_vector<br/>inputs 0x1:8, u_918100:8| VF0_B_FRONTIER0
+VF0_B_N0 -.->|incomplete frontier / unresolved_memory_content_range / unknown| VF0_B_STOP0
+class VF0_B_N0 valueFlowOrigin;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-class VF0_FRONTIER0 flowFrontier;
-class VF0_STOP0 flowFrontier;
+class VF0_B_FRONTIER0 flowFrontier;
+class VF0_B_STOP0 flowFrontier;
 ```
 
 #### Forward value-flow traversal
@@ -2642,19 +2641,19 @@ Completeness: **complete**; reason: `none`; visited states: **5**; transitions: 
 
 ```mermaid
 graph LR
-VF0_N5(["psm_packed_lane_transform / O7 STORE<br/>ram:0x918000<br/>inputs 0x1:8, u_918120:8, register:0x108:16<br/>selected bits [32,64&#41;"])
-VF0_N1(["psm_packed_lane_transform / V2 SSA output<br/>XMM0_vector<br/>def O2<br/>selected bits [32,64&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF0_N0(["psm_packed_lane_transform / V3 SSA output<br/>u_918110:4<br/>def O3<br/>selected bits [0,32&#41;"])
-VF0_N2(["psm_packed_lane_transform / V4 SSA output<br/>u_918114:4<br/>def O4<br/>selected bits [0,32&#41;"])
-VF0_N3(["psm_packed_lane_transform / V5 SSA output<br/>register:0x108:16<br/>def O5<br/>selected bits [32,64&#41;"])
-VF0_N4(["psm_packed_lane_transform / V7 SSA output<br/>register:0x0:4<br/>def O8<br/>selected bits [0,32&#41;"])
-VF0_N1 -->|extract/compose / source bits &#91;32,64&#41; to destination bits &#91;0,32&#41; / SUBPIECE / role payload / SUBPIECE selects byte offset 0x4 / witnessed by psm_packed_lane_transform / O3 SUBPIECE<br/>ram:0x918000<br/>writes u_918110:4<br/>inputs XMM0_vector, 0x4:4| VF0_N0
-VF0_N0 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / FLOAT_MULT / role payload / FLOAT_MULT computes result bits from the selected input / conservative support / witnessed by psm_packed_lane_transform / O4 FLOAT_MULT<br/>ram:0x918000<br/>writes u_918114:4<br/>inputs u_918110:4, 0x40000000:4| VF0_N2
-VF0_N2 -->|extract/compose / source bits &#91;0,32&#41; to destination bits &#91;32,64&#41; / INSERT / role payload / INSERT composes the selected source bits into the destination interval / witnessed by psm_packed_lane_transform / O5 INSERT<br/>ram:0x918000<br/>writes register:0x108:16<br/>inputs XMM0_vector, u_918114:4, 0x20:4, 0x20:4| VF0_N3
-VF0_N2 -->|exact identity / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / COPY / role payload / COPY / witnessed by psm_packed_lane_transform / O8 COPY<br/>ram:0x918000<br/>writes register:0x0:4<br/>inputs u_918114:4| VF0_N4
-VF0_N3 -->|exact identity / source bits &#91;32,64&#41; to destination bits &#91;32,64&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by psm_packed_lane_transform / O7 STORE<br/>ram:0x918000<br/>inputs 0x1:8, u_918120:8, register:0x108:16| VF0_N5
-class VF0_N1 valueFlowOrigin;
-class VF0_N5 loadStoreOperation;
+VF0_F_N5(["psm_packed_lane_transform / O7 STORE<br/>ram:0x918000<br/>inputs 0x1:8, u_918120:8, register:0x108:16<br/>selected bits [32,64&#41;"])
+VF0_F_N1(["psm_packed_lane_transform / V2 SSA output<br/>XMM0_vector<br/>def O2<br/>selected bits [32,64&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF0_F_N0(["psm_packed_lane_transform / V3 SSA output<br/>u_918110:4<br/>def O3<br/>selected bits [0,32&#41;"])
+VF0_F_N2(["psm_packed_lane_transform / V4 SSA output<br/>u_918114:4<br/>def O4<br/>selected bits [0,32&#41;"])
+VF0_F_N3(["psm_packed_lane_transform / V5 SSA output<br/>register:0x108:16<br/>def O5<br/>selected bits [32,64&#41;"])
+VF0_F_N4(["psm_packed_lane_transform / V7 SSA output<br/>register:0x0:4<br/>def O8<br/>selected bits [0,32&#41;"])
+VF0_F_N1 -->|extract/compose / source bits &#91;32,64&#41; to destination bits &#91;0,32&#41; / SUBPIECE / role payload / SUBPIECE selects byte offset 0x4 / witnessed by psm_packed_lane_transform / O3 SUBPIECE<br/>ram:0x918000<br/>writes u_918110:4<br/>inputs XMM0_vector, 0x4:4| VF0_F_N0
+VF0_F_N0 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / FLOAT_MULT / role payload / FLOAT_MULT computes result bits from the selected input / conservative support / witnessed by psm_packed_lane_transform / O4 FLOAT_MULT<br/>ram:0x918000<br/>writes u_918114:4<br/>inputs u_918110:4, 0x40000000:4| VF0_F_N2
+VF0_F_N2 -->|extract/compose / source bits &#91;0,32&#41; to destination bits &#91;32,64&#41; / INSERT / role payload / INSERT composes the selected source bits into the destination interval / witnessed by psm_packed_lane_transform / O5 INSERT<br/>ram:0x918000<br/>writes register:0x108:16<br/>inputs XMM0_vector, u_918114:4, 0x20:4, 0x20:4| VF0_F_N3
+VF0_F_N2 -->|exact identity / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / COPY / role payload / COPY / witnessed by psm_packed_lane_transform / O8 COPY<br/>ram:0x918000<br/>writes register:0x0:4<br/>inputs u_918114:4| VF0_F_N4
+VF0_F_N3 -->|exact identity / source bits &#91;32,64&#41; to destination bits &#91;32,64&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by psm_packed_lane_transform / O7 STORE<br/>ram:0x918000<br/>inputs 0x1:8, u_918120:8, register:0x108:16| VF0_F_N5
+class VF0_F_N1 valueFlowOrigin;
+class VF0_F_N5 loadStoreOperation;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;

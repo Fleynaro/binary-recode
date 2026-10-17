@@ -338,8 +338,7 @@ classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V6_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: unaligned_bit_fields / V15 constant<br/>0x1:8<br/>0x1<br/>guard: unknown<br/>certainty: unknown"}}
-F0_V15 -.->|incomplete frontier| F0_V6_BACKWARD_FRONTIER_0
+F0_V6_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V6_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
@@ -369,8 +368,7 @@ F0_O11 -->|value / def-use / must| F0_V11
 F0_O12 -->|value / def-use / must| F0_V12
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V6_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>node: unaligned_bit_fields / O13 STORE<br/>ram:0x9b0000<br/>inputs 0x1:8, u_9b0100:8, u_9b0124:2<br/>guard: unknown<br/>certainty: unknown"}}
-F0_O13 -.->|incomplete frontier| F0_V6_FORWARD_FRONTIER_0
+F0_V6_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V6_FORWARD_FRONTIER_0 traversalFrontier;
 ```
@@ -387,16 +385,16 @@ Completeness: **partial**; reason: `unresolved_memory_content_range`; visited st
 
 ```mermaid
 graph LR
-VF0_N0(["unaligned_bit_fields / V2 SSA output<br/>u_9b0108:2<br/>def O2<br/>selected bits [0,16&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF0_FRONTIER0(["External or unresolved source frontier"])
-VF0_STOP0(["Traversal frontier<br/>reason: unresolved_memory_content_range<br/>node: unaligned_bit_fields / V2 SSA output<br/>u_9b0108:2<br/>def O2<br/>selected bits: [0,16&#41;<br/>guard: unknown<br/>certainty: unknown"])
-VF0_N0 -.->|unresolved dependency / source bits none to destination bits &#91;0,16&#41; / LOAD / role payload / LOAD is a memory-content frontier until a range-aware predecessor is proven / mapping unresolved / unknown / witnessed by unaligned_bit_fields / O2 LOAD<br/>ram:0x9b0000<br/>writes u_9b0108:2<br/>inputs 0x1:8, u_9b0100:8| VF0_FRONTIER0
-VF0_N0 -.->|incomplete frontier / unresolved_memory_content_range / unknown| VF0_STOP0
-class VF0_N0 valueFlowOrigin;
+VF0_B_N0(["unaligned_bit_fields / V2 SSA output<br/>u_9b0108:2<br/>def O2<br/>selected bits [0,16&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF0_B_FRONTIER0(["External or unresolved source frontier"])
+VF0_B_STOP0(["Traversal frontier<br/>reason: unresolved_memory_content_range<br/>node: unaligned_bit_fields / V2 SSA output<br/>u_9b0108:2<br/>def O2<br/>selected bits: [0,16&#41;<br/>guard: unknown<br/>certainty: unknown"])
+VF0_B_N0 -.->|unresolved dependency / source bits none to destination bits &#91;0,16&#41; / LOAD / role payload / LOAD is a memory-content frontier until a range-aware predecessor is proven / mapping unresolved / unknown / witnessed by unaligned_bit_fields / O2 LOAD<br/>ram:0x9b0000<br/>writes u_9b0108:2<br/>inputs 0x1:8, u_9b0100:8| VF0_B_FRONTIER0
+VF0_B_N0 -.->|incomplete frontier / unresolved_memory_content_range / unknown| VF0_B_STOP0
+class VF0_B_N0 valueFlowOrigin;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-class VF0_FRONTIER0 flowFrontier;
-class VF0_STOP0 flowFrontier;
+class VF0_B_FRONTIER0 flowFrontier;
+class VF0_B_STOP0 flowFrontier;
 ```
 
 #### Forward value-flow traversal
@@ -405,62 +403,60 @@ Completeness: **partial**; reason: `unmodeled_dependency_relation`; visited stat
 
 ```mermaid
 graph LR
-VF0_N26(["unaligned_bit_fields / O10 INSERT<br/>ram:0x9b0000<br/>writes u_9b0120:2<br/>inputs u_9b0108:2, u_9b0112:2, 0x0:4, 0x3:4<br/>selected bits [0,16&#41;"])
-VF0_N22(["unaligned_bit_fields / O13 STORE<br/>ram:0x9b0000<br/>inputs 0x1:8, u_9b0100:8, u_9b0124:2<br/>selected bits [0,3&#41;"])
-VF0_N23(["unaligned_bit_fields / O13 STORE<br/>ram:0x9b0000<br/>inputs 0x1:8, u_9b0100:8, u_9b0124:2<br/>selected bits [10,16&#41;"])
-VF0_N24(["unaligned_bit_fields / O13 STORE<br/>ram:0x9b0000<br/>inputs 0x1:8, u_9b0100:8, u_9b0124:2<br/>selected bits [3,10&#41;"])
-VF0_N8(["unaligned_bit_fields / V10 SSA output<br/>u_9b0120:2<br/>def O10<br/>selected bits [0,3&#41;"])
-VF0_N19(["unaligned_bit_fields / V10 SSA output<br/>u_9b0120:2<br/>def O10<br/>selected bits [10,16&#41;"])
-VF0_N6(["unaligned_bit_fields / V10 SSA output<br/>u_9b0120:2<br/>def O10<br/>selected bits [3,16&#41;"])
-VF0_N17(["unaligned_bit_fields / V11 SSA output<br/>u_9b0122:2<br/>def O11<br/>selected bits [0,3&#41;"])
-VF0_N18(["unaligned_bit_fields / V11 SSA output<br/>u_9b0122:2<br/>def O11<br/>selected bits [10,16&#41;"])
-VF0_N13(["unaligned_bit_fields / V11 SSA output<br/>u_9b0122:2<br/>def O11<br/>selected bits [3,10&#41;"])
-VF0_N20(["unaligned_bit_fields / V12 SSA output<br/>u_9b0124:2<br/>def O12<br/>selected bits [0,3&#41;"])
-VF0_N16(["unaligned_bit_fields / V12 SSA output<br/>u_9b0124:2<br/>def O12<br/>selected bits [10,16&#41;"])
-VF0_N21(["unaligned_bit_fields / V12 SSA output<br/>u_9b0124:2<br/>def O12<br/>selected bits [3,10&#41;"])
-VF0_N1(["unaligned_bit_fields / V2 SSA output<br/>u_9b0108:2<br/>def O2<br/>selected bits [0,3&#41;<br/>[TRAVERSAL ORIGIN RANGE]"])
-VF0_N5(["unaligned_bit_fields / V2 SSA output<br/>u_9b0108:2<br/>def O2<br/>selected bits [10,16&#41;<br/>[TRAVERSAL ORIGIN RANGE]"])
-VF0_N3(["unaligned_bit_fields / V2 SSA output<br/>u_9b0108:2<br/>def O2<br/>selected bits [3,16&#41;<br/>[TRAVERSAL ORIGIN RANGE]"])
-VF0_N0(["unaligned_bit_fields / V3 SSA output<br/>u_9b0110:2<br/>def O3<br/>selected bits [0,3&#41;"])
-VF0_N7(["unaligned_bit_fields / V4 SSA output<br/>u_9b0112:2<br/>def O4<br/>selected bits [0,16&#41;"])
-VF0_N9(["unaligned_bit_fields / V4 SSA output<br/>u_9b0112:2<br/>def O4<br/>selected bits [0,3&#41;"])
-VF0_N2(["unaligned_bit_fields / V5 SSA output<br/>u_9b0114:2<br/>def O5<br/>selected bits [0,13&#41;"])
-VF0_N11(["unaligned_bit_fields / V5 SSA output<br/>u_9b0114:2<br/>def O5<br/>selected bits [0,7&#41;"])
-VF0_N10(["unaligned_bit_fields / V6 SSA output<br/>u_9b0116:2<br/>def O6<br/>selected bits [0,7&#41;"])
-VF0_N12(["unaligned_bit_fields / V7 SSA output<br/>u_9b0118:2<br/>def O7<br/>selected bits [0,16&#41;"])
-VF0_N14(["unaligned_bit_fields / V7 SSA output<br/>u_9b0118:2<br/>def O7<br/>selected bits [0,7&#41;"])
-VF0_N4(["unaligned_bit_fields / V8 SSA output<br/>u_9b011a:2<br/>def O8<br/>selected bits [0,6&#41;"])
-VF0_N15(["unaligned_bit_fields / V9 SSA output<br/>u_9b011c:2<br/>def O9<br/>selected bits [0,6&#41;"])
-VF0_STOP0(["Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>node: unaligned_bit_fields / O10 INSERT<br/>ram:0x9b0000<br/>writes u_9b0120:2<br/>inputs u_9b0108:2, u_9b0112:2, 0x0:4, 0x3:4<br/>selected bits: [0,16&#41;<br/>guard: unknown<br/>certainty: unknown"])
-VF0_N1 -->|exact identity / source bits &#91;0,3&#41; to destination bits &#91;0,3&#41; / INT_AND / role payload / INT_AND constant-bit mapping / witnessed by unaligned_bit_fields / O3 INT_AND<br/>ram:0x9b0000<br/>writes u_9b0110:2<br/>inputs u_9b0108:2, 0x7:2| VF0_N0
-VF0_N3 -->|extract/compose / source bits &#91;3,16&#41; to destination bits &#91;0,13&#41; / INT_RIGHT / role payload / INT_RIGHT selects the source bit positions / witnessed by unaligned_bit_fields / O5 INT_RIGHT<br/>ram:0x9b0000<br/>writes u_9b0114:2<br/>inputs u_9b0108:2, 0x3:2| VF0_N2
-VF0_N5 -->|extract/compose / source bits &#91;10,16&#41; to destination bits &#91;0,6&#41; / INT_RIGHT / role payload / INT_RIGHT selects the source bit positions / witnessed by unaligned_bit_fields / O8 INT_RIGHT<br/>ram:0x9b0000<br/>writes u_9b011a:2<br/>inputs u_9b0108:2, 0xa:2| VF0_N4
-VF0_N3 -->|extract/compose / source bits &#91;3,16&#41; to destination bits &#91;3,16&#41; / INSERT / role payload / INSERT preserves base bits above the replaced interval / witnessed by unaligned_bit_fields / O10 INSERT<br/>ram:0x9b0000<br/>writes u_9b0120:2<br/>inputs u_9b0108:2, u_9b0112:2, 0x0:4, 0x3:4| VF0_N6
-VF0_N0 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,3&#41; to destination bits &#91;0,16&#41; / INT_ADD / role payload / INT_ADD carry/borrow support; destination bits are computed / conservative support / witnessed by unaligned_bit_fields / O4 INT_ADD<br/>ram:0x9b0000<br/>writes u_9b0112:2<br/>inputs u_9b0110:2, 0x1:2| VF0_N7
-VF0_N9 -->|extract/compose / source bits &#91;0,3&#41; to destination bits &#91;0,3&#41; / INSERT / role payload / INSERT composes the selected source bits into the destination interval / witnessed by unaligned_bit_fields / O10 INSERT<br/>ram:0x9b0000<br/>writes u_9b0120:2<br/>inputs u_9b0108:2, u_9b0112:2, 0x0:4, 0x3:4| VF0_N8
-VF0_N11 -->|exact identity / source bits &#91;0,7&#41; to destination bits &#91;0,7&#41; / INT_AND / role payload / INT_AND constant-bit mapping / witnessed by unaligned_bit_fields / O6 INT_AND<br/>ram:0x9b0000<br/>writes u_9b0116:2<br/>inputs u_9b0114:2, 0x7f:2| VF0_N10
-VF0_N10 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,7&#41; to destination bits &#91;0,16&#41; / INT_ADD / role payload / INT_ADD carry/borrow support; destination bits are computed / conservative support / witnessed by unaligned_bit_fields / O7 INT_ADD<br/>ram:0x9b0000<br/>writes u_9b0118:2<br/>inputs u_9b0116:2, 0x1:2| VF0_N12
-VF0_N14 -->|extract/compose / source bits &#91;0,7&#41; to destination bits &#91;3,10&#41; / INSERT / role payload / INSERT composes the selected source bits into the destination interval / witnessed by unaligned_bit_fields / O11 INSERT<br/>ram:0x9b0000<br/>writes u_9b0122:2<br/>inputs u_9b0120:2, u_9b0118:2, 0x3:4, 0x7:4| VF0_N13
-VF0_N4 -->|exact identity / source bits &#91;0,6&#41; to destination bits &#91;0,6&#41; / INT_AND / role payload / INT_AND constant-bit mapping / witnessed by unaligned_bit_fields / O9 INT_AND<br/>ram:0x9b0000<br/>writes u_9b011c:2<br/>inputs u_9b011a:2, 0x3f:2| VF0_N15
-VF0_N15 -->|extract/compose / source bits &#91;0,6&#41; to destination bits &#91;10,16&#41; / INSERT / role payload / INSERT composes the selected source bits into the destination interval / witnessed by unaligned_bit_fields / O12 INSERT<br/>ram:0x9b0000<br/>writes u_9b0124:2<br/>inputs u_9b0122:2, u_9b011c:2, 0xa:4, 0x6:4| VF0_N16
-VF0_N8 -->|extract/compose / source bits &#91;0,3&#41; to destination bits &#91;0,3&#41; / INSERT / role payload / INSERT preserves base bits below the replaced interval / witnessed by unaligned_bit_fields / O11 INSERT<br/>ram:0x9b0000<br/>writes u_9b0122:2<br/>inputs u_9b0120:2, u_9b0118:2, 0x3:4, 0x7:4| VF0_N17
-VF0_N19 -->|extract/compose / source bits &#91;10,16&#41; to destination bits &#91;10,16&#41; / INSERT / role payload / INSERT preserves base bits above the replaced interval / witnessed by unaligned_bit_fields / O11 INSERT<br/>ram:0x9b0000<br/>writes u_9b0122:2<br/>inputs u_9b0120:2, u_9b0118:2, 0x3:4, 0x7:4| VF0_N18
-VF0_N17 -->|extract/compose / source bits &#91;0,3&#41; to destination bits &#91;0,3&#41; / INSERT / role payload / INSERT preserves base bits below the replaced interval / witnessed by unaligned_bit_fields / O12 INSERT<br/>ram:0x9b0000<br/>writes u_9b0124:2<br/>inputs u_9b0122:2, u_9b011c:2, 0xa:4, 0x6:4| VF0_N20
-VF0_N13 -->|extract/compose / source bits &#91;3,10&#41; to destination bits &#91;3,10&#41; / INSERT / role payload / INSERT preserves base bits below the replaced interval / witnessed by unaligned_bit_fields / O12 INSERT<br/>ram:0x9b0000<br/>writes u_9b0124:2<br/>inputs u_9b0122:2, u_9b011c:2, 0xa:4, 0x6:4| VF0_N21
-VF0_N20 -->|exact identity / source bits &#91;0,3&#41; to destination bits &#91;0,3&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by unaligned_bit_fields / O13 STORE<br/>ram:0x9b0000<br/>inputs 0x1:8, u_9b0100:8, u_9b0124:2| VF0_N22
-VF0_N16 -->|exact identity / source bits &#91;10,16&#41; to destination bits &#91;10,16&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by unaligned_bit_fields / O13 STORE<br/>ram:0x9b0000<br/>inputs 0x1:8, u_9b0100:8, u_9b0124:2| VF0_N23
-VF0_N21 -->|exact identity / source bits &#91;3,10&#41; to destination bits &#91;3,10&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by unaligned_bit_fields / O13 STORE<br/>ram:0x9b0000<br/>inputs 0x1:8, u_9b0100:8, u_9b0124:2| VF0_N24
-VF0_N26 -.->|incomplete frontier / unmodeled_dependency_relation / unknown| VF0_STOP0
-class VF0_N1 valueFlowOrigin;
-class VF0_N22 loadStoreOperation;
-class VF0_N23 loadStoreOperation;
-class VF0_N24 loadStoreOperation;
-class VF0_N3 valueFlowOrigin;
-class VF0_N5 valueFlowOrigin;
+VF0_F_N22(["unaligned_bit_fields / O13 STORE<br/>ram:0x9b0000<br/>inputs 0x1:8, u_9b0100:8, u_9b0124:2<br/>selected bits [0,3&#41;"])
+VF0_F_N23(["unaligned_bit_fields / O13 STORE<br/>ram:0x9b0000<br/>inputs 0x1:8, u_9b0100:8, u_9b0124:2<br/>selected bits [10,16&#41;"])
+VF0_F_N24(["unaligned_bit_fields / O13 STORE<br/>ram:0x9b0000<br/>inputs 0x1:8, u_9b0100:8, u_9b0124:2<br/>selected bits [3,10&#41;"])
+VF0_F_N8(["unaligned_bit_fields / V10 SSA output<br/>u_9b0120:2<br/>def O10<br/>selected bits [0,3&#41;"])
+VF0_F_N19(["unaligned_bit_fields / V10 SSA output<br/>u_9b0120:2<br/>def O10<br/>selected bits [10,16&#41;"])
+VF0_F_N6(["unaligned_bit_fields / V10 SSA output<br/>u_9b0120:2<br/>def O10<br/>selected bits [3,16&#41;"])
+VF0_F_N17(["unaligned_bit_fields / V11 SSA output<br/>u_9b0122:2<br/>def O11<br/>selected bits [0,3&#41;"])
+VF0_F_N18(["unaligned_bit_fields / V11 SSA output<br/>u_9b0122:2<br/>def O11<br/>selected bits [10,16&#41;"])
+VF0_F_N13(["unaligned_bit_fields / V11 SSA output<br/>u_9b0122:2<br/>def O11<br/>selected bits [3,10&#41;"])
+VF0_F_N20(["unaligned_bit_fields / V12 SSA output<br/>u_9b0124:2<br/>def O12<br/>selected bits [0,3&#41;"])
+VF0_F_N16(["unaligned_bit_fields / V12 SSA output<br/>u_9b0124:2<br/>def O12<br/>selected bits [10,16&#41;"])
+VF0_F_N21(["unaligned_bit_fields / V12 SSA output<br/>u_9b0124:2<br/>def O12<br/>selected bits [3,10&#41;"])
+VF0_F_N1(["unaligned_bit_fields / V2 SSA output<br/>u_9b0108:2<br/>def O2<br/>selected bits [0,3&#41;<br/>[TRAVERSAL ORIGIN RANGE]"])
+VF0_F_N5(["unaligned_bit_fields / V2 SSA output<br/>u_9b0108:2<br/>def O2<br/>selected bits [10,16&#41;<br/>[TRAVERSAL ORIGIN RANGE]"])
+VF0_F_N3(["unaligned_bit_fields / V2 SSA output<br/>u_9b0108:2<br/>def O2<br/>selected bits [3,16&#41;<br/>[TRAVERSAL ORIGIN RANGE]"])
+VF0_F_N0(["unaligned_bit_fields / V3 SSA output<br/>u_9b0110:2<br/>def O3<br/>selected bits [0,3&#41;"])
+VF0_F_N7(["unaligned_bit_fields / V4 SSA output<br/>u_9b0112:2<br/>def O4<br/>selected bits [0,16&#41;"])
+VF0_F_N9(["unaligned_bit_fields / V4 SSA output<br/>u_9b0112:2<br/>def O4<br/>selected bits [0,3&#41;"])
+VF0_F_N2(["unaligned_bit_fields / V5 SSA output<br/>u_9b0114:2<br/>def O5<br/>selected bits [0,13&#41;"])
+VF0_F_N11(["unaligned_bit_fields / V5 SSA output<br/>u_9b0114:2<br/>def O5<br/>selected bits [0,7&#41;"])
+VF0_F_N10(["unaligned_bit_fields / V6 SSA output<br/>u_9b0116:2<br/>def O6<br/>selected bits [0,7&#41;"])
+VF0_F_N12(["unaligned_bit_fields / V7 SSA output<br/>u_9b0118:2<br/>def O7<br/>selected bits [0,16&#41;"])
+VF0_F_N14(["unaligned_bit_fields / V7 SSA output<br/>u_9b0118:2<br/>def O7<br/>selected bits [0,7&#41;"])
+VF0_F_N4(["unaligned_bit_fields / V8 SSA output<br/>u_9b011a:2<br/>def O8<br/>selected bits [0,6&#41;"])
+VF0_F_N15(["unaligned_bit_fields / V9 SSA output<br/>u_9b011c:2<br/>def O9<br/>selected bits [0,6&#41;"])
+VF0_F_STOP0(["Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>scope: traversal result; exact stop node unavailable<br/>selected bits: [0,16&#41;<br/>guard: unknown<br/>certainty: unknown"])
+VF0_F_N1 -->|exact identity / source bits &#91;0,3&#41; to destination bits &#91;0,3&#41; / INT_AND / role payload / INT_AND constant-bit mapping / witnessed by unaligned_bit_fields / O3 INT_AND<br/>ram:0x9b0000<br/>writes u_9b0110:2<br/>inputs u_9b0108:2, 0x7:2| VF0_F_N0
+VF0_F_N3 -->|extract/compose / source bits &#91;3,16&#41; to destination bits &#91;0,13&#41; / INT_RIGHT / role payload / INT_RIGHT selects the source bit positions / witnessed by unaligned_bit_fields / O5 INT_RIGHT<br/>ram:0x9b0000<br/>writes u_9b0114:2<br/>inputs u_9b0108:2, 0x3:2| VF0_F_N2
+VF0_F_N5 -->|extract/compose / source bits &#91;10,16&#41; to destination bits &#91;0,6&#41; / INT_RIGHT / role payload / INT_RIGHT selects the source bit positions / witnessed by unaligned_bit_fields / O8 INT_RIGHT<br/>ram:0x9b0000<br/>writes u_9b011a:2<br/>inputs u_9b0108:2, 0xa:2| VF0_F_N4
+VF0_F_N3 -->|extract/compose / source bits &#91;3,16&#41; to destination bits &#91;3,16&#41; / INSERT / role payload / INSERT preserves base bits above the replaced interval / witnessed by unaligned_bit_fields / O10 INSERT<br/>ram:0x9b0000<br/>writes u_9b0120:2<br/>inputs u_9b0108:2, u_9b0112:2, 0x0:4, 0x3:4| VF0_F_N6
+VF0_F_N0 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,3&#41; to destination bits &#91;0,16&#41; / INT_ADD / role payload / INT_ADD carry/borrow support; destination bits are computed / conservative support / witnessed by unaligned_bit_fields / O4 INT_ADD<br/>ram:0x9b0000<br/>writes u_9b0112:2<br/>inputs u_9b0110:2, 0x1:2| VF0_F_N7
+VF0_F_N9 -->|extract/compose / source bits &#91;0,3&#41; to destination bits &#91;0,3&#41; / INSERT / role payload / INSERT composes the selected source bits into the destination interval / witnessed by unaligned_bit_fields / O10 INSERT<br/>ram:0x9b0000<br/>writes u_9b0120:2<br/>inputs u_9b0108:2, u_9b0112:2, 0x0:4, 0x3:4| VF0_F_N8
+VF0_F_N11 -->|exact identity / source bits &#91;0,7&#41; to destination bits &#91;0,7&#41; / INT_AND / role payload / INT_AND constant-bit mapping / witnessed by unaligned_bit_fields / O6 INT_AND<br/>ram:0x9b0000<br/>writes u_9b0116:2<br/>inputs u_9b0114:2, 0x7f:2| VF0_F_N10
+VF0_F_N10 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,7&#41; to destination bits &#91;0,16&#41; / INT_ADD / role payload / INT_ADD carry/borrow support; destination bits are computed / conservative support / witnessed by unaligned_bit_fields / O7 INT_ADD<br/>ram:0x9b0000<br/>writes u_9b0118:2<br/>inputs u_9b0116:2, 0x1:2| VF0_F_N12
+VF0_F_N14 -->|extract/compose / source bits &#91;0,7&#41; to destination bits &#91;3,10&#41; / INSERT / role payload / INSERT composes the selected source bits into the destination interval / witnessed by unaligned_bit_fields / O11 INSERT<br/>ram:0x9b0000<br/>writes u_9b0122:2<br/>inputs u_9b0120:2, u_9b0118:2, 0x3:4, 0x7:4| VF0_F_N13
+VF0_F_N4 -->|exact identity / source bits &#91;0,6&#41; to destination bits &#91;0,6&#41; / INT_AND / role payload / INT_AND constant-bit mapping / witnessed by unaligned_bit_fields / O9 INT_AND<br/>ram:0x9b0000<br/>writes u_9b011c:2<br/>inputs u_9b011a:2, 0x3f:2| VF0_F_N15
+VF0_F_N15 -->|extract/compose / source bits &#91;0,6&#41; to destination bits &#91;10,16&#41; / INSERT / role payload / INSERT composes the selected source bits into the destination interval / witnessed by unaligned_bit_fields / O12 INSERT<br/>ram:0x9b0000<br/>writes u_9b0124:2<br/>inputs u_9b0122:2, u_9b011c:2, 0xa:4, 0x6:4| VF0_F_N16
+VF0_F_N8 -->|extract/compose / source bits &#91;0,3&#41; to destination bits &#91;0,3&#41; / INSERT / role payload / INSERT preserves base bits below the replaced interval / witnessed by unaligned_bit_fields / O11 INSERT<br/>ram:0x9b0000<br/>writes u_9b0122:2<br/>inputs u_9b0120:2, u_9b0118:2, 0x3:4, 0x7:4| VF0_F_N17
+VF0_F_N19 -->|extract/compose / source bits &#91;10,16&#41; to destination bits &#91;10,16&#41; / INSERT / role payload / INSERT preserves base bits above the replaced interval / witnessed by unaligned_bit_fields / O11 INSERT<br/>ram:0x9b0000<br/>writes u_9b0122:2<br/>inputs u_9b0120:2, u_9b0118:2, 0x3:4, 0x7:4| VF0_F_N18
+VF0_F_N17 -->|extract/compose / source bits &#91;0,3&#41; to destination bits &#91;0,3&#41; / INSERT / role payload / INSERT preserves base bits below the replaced interval / witnessed by unaligned_bit_fields / O12 INSERT<br/>ram:0x9b0000<br/>writes u_9b0124:2<br/>inputs u_9b0122:2, u_9b011c:2, 0xa:4, 0x6:4| VF0_F_N20
+VF0_F_N13 -->|extract/compose / source bits &#91;3,10&#41; to destination bits &#91;3,10&#41; / INSERT / role payload / INSERT preserves base bits below the replaced interval / witnessed by unaligned_bit_fields / O12 INSERT<br/>ram:0x9b0000<br/>writes u_9b0124:2<br/>inputs u_9b0122:2, u_9b011c:2, 0xa:4, 0x6:4| VF0_F_N21
+VF0_F_N20 -->|exact identity / source bits &#91;0,3&#41; to destination bits &#91;0,3&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by unaligned_bit_fields / O13 STORE<br/>ram:0x9b0000<br/>inputs 0x1:8, u_9b0100:8, u_9b0124:2| VF0_F_N22
+VF0_F_N16 -->|exact identity / source bits &#91;10,16&#41; to destination bits &#91;10,16&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by unaligned_bit_fields / O13 STORE<br/>ram:0x9b0000<br/>inputs 0x1:8, u_9b0100:8, u_9b0124:2| VF0_F_N23
+VF0_F_N21 -->|exact identity / source bits &#91;3,10&#41; to destination bits &#91;3,10&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by unaligned_bit_fields / O13 STORE<br/>ram:0x9b0000<br/>inputs 0x1:8, u_9b0100:8, u_9b0124:2| VF0_F_N24
+class VF0_F_N1 valueFlowOrigin;
+class VF0_F_N22 loadStoreOperation;
+class VF0_F_N23 loadStoreOperation;
+class VF0_F_N24 loadStoreOperation;
+class VF0_F_N3 valueFlowOrigin;
+class VF0_F_N5 valueFlowOrigin;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-class VF0_STOP0 flowFrontier;
+class VF0_F_STOP0 flowFrontier;
 ```
 
 #### Value-flow selection 2: unaligned_bit_fields / V6 / u_9b0116:2 / selected bits [0,7)
@@ -471,20 +467,20 @@ Completeness: **partial**; reason: `unresolved_memory_content_range`; visited st
 
 ```mermaid
 graph LR
-VF1_N1(["unaligned_bit_fields / V2 SSA output<br/>u_9b0108:2<br/>def O2<br/>selected bits [3,10&#41;"])
-VF1_N0(["unaligned_bit_fields / V5 SSA output<br/>u_9b0114:2<br/>def O5<br/>selected bits [0,7&#41;"])
-VF1_N2(["unaligned_bit_fields / V6 SSA output<br/>u_9b0116:2<br/>def O6<br/>selected bits [0,7&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF1_FRONTIER2(["External or unresolved source frontier"])
-VF1_STOP0(["Traversal frontier<br/>reason: unresolved_memory_content_range<br/>node: unaligned_bit_fields / V6 SSA output<br/>u_9b0116:2<br/>def O6<br/>selected bits: [0,7&#41;<br/>guard: unknown<br/>certainty: unknown"])
-VF1_N0 -->|extract/compose / source bits &#91;3,10&#41; to destination bits &#91;0,7&#41; / INT_RIGHT / role payload / INT_RIGHT selects the source bit positions / witnessed by unaligned_bit_fields / O5 INT_RIGHT<br/>ram:0x9b0000<br/>writes u_9b0114:2<br/>inputs u_9b0108:2, 0x3:2| VF1_N1
-VF1_N2 -->|exact identity / source bits &#91;0,7&#41; to destination bits &#91;0,7&#41; / INT_AND / role payload / INT_AND constant-bit mapping / witnessed by unaligned_bit_fields / O6 INT_AND<br/>ram:0x9b0000<br/>writes u_9b0116:2<br/>inputs u_9b0114:2, 0x7f:2| VF1_N0
-VF1_N1 -.->|unresolved dependency / source bits none to destination bits &#91;3,10&#41; / LOAD / role payload / LOAD is a memory-content frontier until a range-aware predecessor is proven / mapping unresolved / unknown / witnessed by unaligned_bit_fields / O2 LOAD<br/>ram:0x9b0000<br/>writes u_9b0108:2<br/>inputs 0x1:8, u_9b0100:8| VF1_FRONTIER2
-VF1_N2 -.->|incomplete frontier / unresolved_memory_content_range / unknown| VF1_STOP0
-class VF1_N2 valueFlowOrigin;
+VF1_B_N1(["unaligned_bit_fields / V2 SSA output<br/>u_9b0108:2<br/>def O2<br/>selected bits [3,10&#41;"])
+VF1_B_N0(["unaligned_bit_fields / V5 SSA output<br/>u_9b0114:2<br/>def O5<br/>selected bits [0,7&#41;"])
+VF1_B_N2(["unaligned_bit_fields / V6 SSA output<br/>u_9b0116:2<br/>def O6<br/>selected bits [0,7&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF1_B_FRONTIER2(["External or unresolved source frontier"])
+VF1_B_STOP0(["Traversal frontier<br/>reason: unresolved_memory_content_range<br/>node: unaligned_bit_fields / V6 SSA output<br/>u_9b0116:2<br/>def O6<br/>selected bits: [0,7&#41;<br/>guard: unknown<br/>certainty: unknown"])
+VF1_B_N0 -->|extract/compose / source bits &#91;3,10&#41; to destination bits &#91;0,7&#41; / INT_RIGHT / role payload / INT_RIGHT selects the source bit positions / witnessed by unaligned_bit_fields / O5 INT_RIGHT<br/>ram:0x9b0000<br/>writes u_9b0114:2<br/>inputs u_9b0108:2, 0x3:2| VF1_B_N1
+VF1_B_N2 -->|exact identity / source bits &#91;0,7&#41; to destination bits &#91;0,7&#41; / INT_AND / role payload / INT_AND constant-bit mapping / witnessed by unaligned_bit_fields / O6 INT_AND<br/>ram:0x9b0000<br/>writes u_9b0116:2<br/>inputs u_9b0114:2, 0x7f:2| VF1_B_N0
+VF1_B_N1 -.->|unresolved dependency / source bits none to destination bits &#91;3,10&#41; / LOAD / role payload / LOAD is a memory-content frontier until a range-aware predecessor is proven / mapping unresolved / unknown / witnessed by unaligned_bit_fields / O2 LOAD<br/>ram:0x9b0000<br/>writes u_9b0108:2<br/>inputs 0x1:8, u_9b0100:8| VF1_B_FRONTIER2
+VF1_B_N2 -.->|incomplete frontier / unresolved_memory_content_range / unknown| VF1_B_STOP0
+class VF1_B_N2 valueFlowOrigin;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-class VF1_FRONTIER2 flowFrontier;
-class VF1_STOP0 flowFrontier;
+class VF1_B_FRONTIER2 flowFrontier;
+class VF1_B_STOP0 flowFrontier;
 ```
 
 #### Forward value-flow traversal
@@ -493,26 +489,23 @@ Completeness: **partial**; reason: `unmodeled_dependency_relation`; visited stat
 
 ```mermaid
 graph LR
-VF1_N7(["unaligned_bit_fields / O13 STORE<br/>ram:0x9b0000<br/>inputs 0x1:8, u_9b0100:8, u_9b0124:2<br/>selected bits [0,7&#41;"])
-VF1_N5(["unaligned_bit_fields / O13 STORE<br/>ram:0x9b0000<br/>inputs 0x1:8, u_9b0100:8, u_9b0124:2<br/>selected bits [3,10&#41;"])
-VF1_N2(["unaligned_bit_fields / V11 SSA output<br/>u_9b0122:2<br/>def O11<br/>selected bits [3,10&#41;"])
-VF1_N4(["unaligned_bit_fields / V12 SSA output<br/>u_9b0124:2<br/>def O12<br/>selected bits [3,10&#41;"])
-VF1_N1(["unaligned_bit_fields / V6 SSA output<br/>u_9b0116:2<br/>def O6<br/>selected bits [0,7&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF1_N0(["unaligned_bit_fields / V7 SSA output<br/>u_9b0118:2<br/>def O7<br/>selected bits [0,16&#41;"])
-VF1_N3(["unaligned_bit_fields / V7 SSA output<br/>u_9b0118:2<br/>def O7<br/>selected bits [0,7&#41;"])
-VF1_STOP0(["Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>node: unaligned_bit_fields / O13 STORE<br/>ram:0x9b0000<br/>inputs 0x1:8, u_9b0100:8, u_9b0124:2<br/>selected bits: [0,7&#41;<br/>guard: unknown<br/>certainty: unknown"])
-VF1_N1 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,7&#41; to destination bits &#91;0,16&#41; / INT_ADD / role payload / INT_ADD carry/borrow support; destination bits are computed / conservative support / witnessed by unaligned_bit_fields / O7 INT_ADD<br/>ram:0x9b0000<br/>writes u_9b0118:2<br/>inputs u_9b0116:2, 0x1:2| VF1_N0
-VF1_N3 -->|extract/compose / source bits &#91;0,7&#41; to destination bits &#91;3,10&#41; / INSERT / role payload / INSERT composes the selected source bits into the destination interval / witnessed by unaligned_bit_fields / O11 INSERT<br/>ram:0x9b0000<br/>writes u_9b0122:2<br/>inputs u_9b0120:2, u_9b0118:2, 0x3:4, 0x7:4| VF1_N2
-VF1_N2 -->|extract/compose / source bits &#91;3,10&#41; to destination bits &#91;3,10&#41; / INSERT / role payload / INSERT preserves base bits below the replaced interval / witnessed by unaligned_bit_fields / O12 INSERT<br/>ram:0x9b0000<br/>writes u_9b0124:2<br/>inputs u_9b0122:2, u_9b011c:2, 0xa:4, 0x6:4| VF1_N4
-VF1_N4 -->|exact identity / source bits &#91;3,10&#41; to destination bits &#91;3,10&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by unaligned_bit_fields / O13 STORE<br/>ram:0x9b0000<br/>inputs 0x1:8, u_9b0100:8, u_9b0124:2| VF1_N5
-VF1_N7 -.->|incomplete frontier / unmodeled_dependency_relation / unknown| VF1_STOP0
-class VF1_N1 valueFlowOrigin;
-class VF1_N5 loadStoreOperation;
-class VF1_N7 loadStoreOperation;
+VF1_F_N5(["unaligned_bit_fields / O13 STORE<br/>ram:0x9b0000<br/>inputs 0x1:8, u_9b0100:8, u_9b0124:2<br/>selected bits [3,10&#41;"])
+VF1_F_N2(["unaligned_bit_fields / V11 SSA output<br/>u_9b0122:2<br/>def O11<br/>selected bits [3,10&#41;"])
+VF1_F_N4(["unaligned_bit_fields / V12 SSA output<br/>u_9b0124:2<br/>def O12<br/>selected bits [3,10&#41;"])
+VF1_F_N1(["unaligned_bit_fields / V6 SSA output<br/>u_9b0116:2<br/>def O6<br/>selected bits [0,7&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF1_F_N0(["unaligned_bit_fields / V7 SSA output<br/>u_9b0118:2<br/>def O7<br/>selected bits [0,16&#41;"])
+VF1_F_N3(["unaligned_bit_fields / V7 SSA output<br/>u_9b0118:2<br/>def O7<br/>selected bits [0,7&#41;"])
+VF1_F_STOP0(["Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>scope: traversal result; exact stop node unavailable<br/>selected bits: [0,7&#41;<br/>guard: unknown<br/>certainty: unknown"])
+VF1_F_N1 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,7&#41; to destination bits &#91;0,16&#41; / INT_ADD / role payload / INT_ADD carry/borrow support; destination bits are computed / conservative support / witnessed by unaligned_bit_fields / O7 INT_ADD<br/>ram:0x9b0000<br/>writes u_9b0118:2<br/>inputs u_9b0116:2, 0x1:2| VF1_F_N0
+VF1_F_N3 -->|extract/compose / source bits &#91;0,7&#41; to destination bits &#91;3,10&#41; / INSERT / role payload / INSERT composes the selected source bits into the destination interval / witnessed by unaligned_bit_fields / O11 INSERT<br/>ram:0x9b0000<br/>writes u_9b0122:2<br/>inputs u_9b0120:2, u_9b0118:2, 0x3:4, 0x7:4| VF1_F_N2
+VF1_F_N2 -->|extract/compose / source bits &#91;3,10&#41; to destination bits &#91;3,10&#41; / INSERT / role payload / INSERT preserves base bits below the replaced interval / witnessed by unaligned_bit_fields / O12 INSERT<br/>ram:0x9b0000<br/>writes u_9b0124:2<br/>inputs u_9b0122:2, u_9b011c:2, 0xa:4, 0x6:4| VF1_F_N4
+VF1_F_N4 -->|exact identity / source bits &#91;3,10&#41; to destination bits &#91;3,10&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by unaligned_bit_fields / O13 STORE<br/>ram:0x9b0000<br/>inputs 0x1:8, u_9b0100:8, u_9b0124:2| VF1_F_N5
+class VF1_F_N1 valueFlowOrigin;
+class VF1_F_N5 loadStoreOperation;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-class VF1_STOP0 flowFrontier;
+class VF1_F_STOP0 flowFrontier;
 ```
 
 #### Value-flow selection 3: unaligned_bit_fields / V7 / u_9b0118:2 / selected bits [0,7)
@@ -523,26 +516,26 @@ Completeness: **partial**; reason: `unresolved_memory_content_range`; visited st
 
 ```mermaid
 graph LR
-VF2_N4(["unaligned_bit_fields / V17 constant<br/>0x1:2<br/>0x1<br/>selected bits [0,7&#41;"])
-VF2_N1(["unaligned_bit_fields / V2 SSA output<br/>u_9b0108:2<br/>def O2<br/>selected bits [3,10&#41;"])
-VF2_N0(["unaligned_bit_fields / V5 SSA output<br/>u_9b0114:2<br/>def O5<br/>selected bits [0,7&#41;"])
-VF2_N2(["unaligned_bit_fields / V6 SSA output<br/>u_9b0116:2<br/>def O6<br/>selected bits [0,7&#41;"])
-VF2_N3(["unaligned_bit_fields / V7 SSA output<br/>u_9b0118:2<br/>def O7<br/>selected bits [0,7&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF2_FRONTIER4(["External or unresolved source frontier"])
-VF2_STOP0(["Traversal frontier<br/>reason: unresolved_memory_content_range<br/>node: unaligned_bit_fields / V7 SSA output<br/>u_9b0118:2<br/>def O7<br/>selected bits: [0,7&#41;<br/>guard: unknown<br/>certainty: unknown"])
-VF2_N0 -->|extract/compose / source bits &#91;3,10&#41; to destination bits &#91;0,7&#41; / INT_RIGHT / role payload / INT_RIGHT selects the source bit positions / witnessed by unaligned_bit_fields / O5 INT_RIGHT<br/>ram:0x9b0000<br/>writes u_9b0114:2<br/>inputs u_9b0108:2, 0x3:2| VF2_N1
-VF2_N2 -->|exact identity / source bits &#91;0,7&#41; to destination bits &#91;0,7&#41; / INT_AND / role payload / INT_AND constant-bit mapping / witnessed by unaligned_bit_fields / O6 INT_AND<br/>ram:0x9b0000<br/>writes u_9b0116:2<br/>inputs u_9b0114:2, 0x7f:2| VF2_N0
-VF2_N3 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,7&#41; to destination bits &#91;0,7&#41; / INT_ADD / role payload / INT_ADD output may depend on all lower input bits / conservative support / witnessed by unaligned_bit_fields / O7 INT_ADD<br/>ram:0x9b0000<br/>writes u_9b0118:2<br/>inputs u_9b0116:2, 0x1:2| VF2_N2
-VF2_N3 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,7&#41; to destination bits &#91;0,7&#41; / INT_ADD / role payload / INT_ADD output may depend on all lower input bits / conservative support / witnessed by unaligned_bit_fields / O7 INT_ADD<br/>ram:0x9b0000<br/>writes u_9b0118:2<br/>inputs u_9b0116:2, 0x1:2| VF2_N4
-VF2_N1 -.->|unresolved dependency / source bits none to destination bits &#91;3,10&#41; / LOAD / role payload / LOAD is a memory-content frontier until a range-aware predecessor is proven / mapping unresolved / unknown / witnessed by unaligned_bit_fields / O2 LOAD<br/>ram:0x9b0000<br/>writes u_9b0108:2<br/>inputs 0x1:8, u_9b0100:8| VF2_FRONTIER4
-VF2_N3 -.->|incomplete frontier / unresolved_memory_content_range / unknown| VF2_STOP0
-class VF2_N3 valueFlowOrigin;
-class VF2_N4 constantValue;
+VF2_B_N4(["unaligned_bit_fields / V17 constant<br/>0x1:2<br/>0x1<br/>selected bits [0,7&#41;"])
+VF2_B_N1(["unaligned_bit_fields / V2 SSA output<br/>u_9b0108:2<br/>def O2<br/>selected bits [3,10&#41;"])
+VF2_B_N0(["unaligned_bit_fields / V5 SSA output<br/>u_9b0114:2<br/>def O5<br/>selected bits [0,7&#41;"])
+VF2_B_N2(["unaligned_bit_fields / V6 SSA output<br/>u_9b0116:2<br/>def O6<br/>selected bits [0,7&#41;"])
+VF2_B_N3(["unaligned_bit_fields / V7 SSA output<br/>u_9b0118:2<br/>def O7<br/>selected bits [0,7&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF2_B_FRONTIER4(["External or unresolved source frontier"])
+VF2_B_STOP0(["Traversal frontier<br/>reason: unresolved_memory_content_range<br/>node: unaligned_bit_fields / V7 SSA output<br/>u_9b0118:2<br/>def O7<br/>selected bits: [0,7&#41;<br/>guard: unknown<br/>certainty: unknown"])
+VF2_B_N0 -->|extract/compose / source bits &#91;3,10&#41; to destination bits &#91;0,7&#41; / INT_RIGHT / role payload / INT_RIGHT selects the source bit positions / witnessed by unaligned_bit_fields / O5 INT_RIGHT<br/>ram:0x9b0000<br/>writes u_9b0114:2<br/>inputs u_9b0108:2, 0x3:2| VF2_B_N1
+VF2_B_N2 -->|exact identity / source bits &#91;0,7&#41; to destination bits &#91;0,7&#41; / INT_AND / role payload / INT_AND constant-bit mapping / witnessed by unaligned_bit_fields / O6 INT_AND<br/>ram:0x9b0000<br/>writes u_9b0116:2<br/>inputs u_9b0114:2, 0x7f:2| VF2_B_N0
+VF2_B_N3 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,7&#41; to destination bits &#91;0,7&#41; / INT_ADD / role payload / INT_ADD output may depend on all lower input bits / conservative support / witnessed by unaligned_bit_fields / O7 INT_ADD<br/>ram:0x9b0000<br/>writes u_9b0118:2<br/>inputs u_9b0116:2, 0x1:2| VF2_B_N2
+VF2_B_N3 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,7&#41; to destination bits &#91;0,7&#41; / INT_ADD / role payload / INT_ADD output may depend on all lower input bits / conservative support / witnessed by unaligned_bit_fields / O7 INT_ADD<br/>ram:0x9b0000<br/>writes u_9b0118:2<br/>inputs u_9b0116:2, 0x1:2| VF2_B_N4
+VF2_B_N1 -.->|unresolved dependency / source bits none to destination bits &#91;3,10&#41; / LOAD / role payload / LOAD is a memory-content frontier until a range-aware predecessor is proven / mapping unresolved / unknown / witnessed by unaligned_bit_fields / O2 LOAD<br/>ram:0x9b0000<br/>writes u_9b0108:2<br/>inputs 0x1:8, u_9b0100:8| VF2_B_FRONTIER4
+VF2_B_N3 -.->|incomplete frontier / unresolved_memory_content_range / unknown| VF2_B_STOP0
+class VF2_B_N3 valueFlowOrigin;
+class VF2_B_N4 constantValue;
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-class VF2_FRONTIER4 flowFrontier;
-class VF2_STOP0 flowFrontier;
+class VF2_B_FRONTIER4 flowFrontier;
+class VF2_B_STOP0 flowFrontier;
 ```
 
 #### Forward value-flow traversal
@@ -551,22 +544,19 @@ Completeness: **partial**; reason: `unmodeled_dependency_relation`; visited stat
 
 ```mermaid
 graph LR
-VF2_N5(["unaligned_bit_fields / O13 STORE<br/>ram:0x9b0000<br/>inputs 0x1:8, u_9b0100:8, u_9b0124:2<br/>selected bits [0,7&#41;"])
-VF2_N3(["unaligned_bit_fields / O13 STORE<br/>ram:0x9b0000<br/>inputs 0x1:8, u_9b0100:8, u_9b0124:2<br/>selected bits [3,10&#41;"])
-VF2_N0(["unaligned_bit_fields / V11 SSA output<br/>u_9b0122:2<br/>def O11<br/>selected bits [3,10&#41;"])
-VF2_N2(["unaligned_bit_fields / V12 SSA output<br/>u_9b0124:2<br/>def O12<br/>selected bits [3,10&#41;"])
-VF2_N1(["unaligned_bit_fields / V7 SSA output<br/>u_9b0118:2<br/>def O7<br/>selected bits [0,7&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF2_STOP0(["Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>node: unaligned_bit_fields / O13 STORE<br/>ram:0x9b0000<br/>inputs 0x1:8, u_9b0100:8, u_9b0124:2<br/>selected bits: [0,7&#41;<br/>guard: unknown<br/>certainty: unknown"])
-VF2_N1 -->|extract/compose / source bits &#91;0,7&#41; to destination bits &#91;3,10&#41; / INSERT / role payload / INSERT composes the selected source bits into the destination interval / witnessed by unaligned_bit_fields / O11 INSERT<br/>ram:0x9b0000<br/>writes u_9b0122:2<br/>inputs u_9b0120:2, u_9b0118:2, 0x3:4, 0x7:4| VF2_N0
-VF2_N0 -->|extract/compose / source bits &#91;3,10&#41; to destination bits &#91;3,10&#41; / INSERT / role payload / INSERT preserves base bits below the replaced interval / witnessed by unaligned_bit_fields / O12 INSERT<br/>ram:0x9b0000<br/>writes u_9b0124:2<br/>inputs u_9b0122:2, u_9b011c:2, 0xa:4, 0x6:4| VF2_N2
-VF2_N2 -->|exact identity / source bits &#91;3,10&#41; to destination bits &#91;3,10&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by unaligned_bit_fields / O13 STORE<br/>ram:0x9b0000<br/>inputs 0x1:8, u_9b0100:8, u_9b0124:2| VF2_N3
-VF2_N5 -.->|incomplete frontier / unmodeled_dependency_relation / unknown| VF2_STOP0
-class VF2_N1 valueFlowOrigin;
-class VF2_N3 loadStoreOperation;
-class VF2_N5 loadStoreOperation;
+VF2_F_N3(["unaligned_bit_fields / O13 STORE<br/>ram:0x9b0000<br/>inputs 0x1:8, u_9b0100:8, u_9b0124:2<br/>selected bits [3,10&#41;"])
+VF2_F_N0(["unaligned_bit_fields / V11 SSA output<br/>u_9b0122:2<br/>def O11<br/>selected bits [3,10&#41;"])
+VF2_F_N2(["unaligned_bit_fields / V12 SSA output<br/>u_9b0124:2<br/>def O12<br/>selected bits [3,10&#41;"])
+VF2_F_N1(["unaligned_bit_fields / V7 SSA output<br/>u_9b0118:2<br/>def O7<br/>selected bits [0,7&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF2_F_STOP0(["Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>scope: traversal result; exact stop node unavailable<br/>selected bits: [0,7&#41;<br/>guard: unknown<br/>certainty: unknown"])
+VF2_F_N1 -->|extract/compose / source bits &#91;0,7&#41; to destination bits &#91;3,10&#41; / INSERT / role payload / INSERT composes the selected source bits into the destination interval / witnessed by unaligned_bit_fields / O11 INSERT<br/>ram:0x9b0000<br/>writes u_9b0122:2<br/>inputs u_9b0120:2, u_9b0118:2, 0x3:4, 0x7:4| VF2_F_N0
+VF2_F_N0 -->|extract/compose / source bits &#91;3,10&#41; to destination bits &#91;3,10&#41; / INSERT / role payload / INSERT preserves base bits below the replaced interval / witnessed by unaligned_bit_fields / O12 INSERT<br/>ram:0x9b0000<br/>writes u_9b0124:2<br/>inputs u_9b0122:2, u_9b011c:2, 0xa:4, 0x6:4| VF2_F_N2
+VF2_F_N2 -->|exact identity / source bits &#91;3,10&#41; to destination bits &#91;3,10&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by unaligned_bit_fields / O13 STORE<br/>ram:0x9b0000<br/>inputs 0x1:8, u_9b0100:8, u_9b0124:2| VF2_F_N3
+class VF2_F_N1 valueFlowOrigin;
+class VF2_F_N3 loadStoreOperation;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-class VF2_STOP0 flowFrontier;
+class VF2_F_STOP0 flowFrontier;
 ```
 

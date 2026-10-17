@@ -327,8 +327,7 @@ F0_V16 -.->|PHI alternative / may| F0_V17
 F0_V4 -->|value / def-use / must| F0_O9
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V16_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: conditional_alias_tag / V17 local entry<br/>RDX<br/>guard: unknown<br/>certainty: unknown"}}
-F0_V17 -.->|incomplete frontier| F0_V16_BACKWARD_FRONTIER_0
+F0_V16_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V16_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
@@ -355,8 +354,7 @@ F0_O12 -.->|memory contents / may| F0_O14
 F0_O14 -->|value / def-use / must| F0_V7
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V16_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>node: conditional_alias_tag / V7 SSA output<br/>u_a20c18:8<br/>def O14<br/>guard: unknown<br/>certainty: unknown"}}
-F0_V7 -.->|incomplete frontier| F0_V16_FORWARD_FRONTIER_0
+F0_V16_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V16_FORWARD_FRONTIER_0 traversalFrontier;
 ```

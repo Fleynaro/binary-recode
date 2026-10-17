@@ -289,8 +289,7 @@ F0_V18 -.->|PHI alternative / may / value:v2&#91;u_81c108:4&#93; == 0x1:4| F0_V1
 F0_V18 -.->|PHI alternative / may / value:v5&#91;u_81c118:4&#93; == 0x2:4| F0_V10
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V18_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: typed_guard_disjunction / V10 local entry<br/>RCX<br/>guard: unknown<br/>certainty: unknown"}}
-F0_V10 -.->|incomplete frontier| F0_V18_BACKWARD_FRONTIER_0
+F0_V18_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V18_BACKWARD_FRONTIER_0 traversalFrontier;
 ```

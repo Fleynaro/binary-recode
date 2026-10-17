@@ -290,8 +290,7 @@ classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V3_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: cfg_lifetime_history_join / V9 constant<br/>0x1:8<br/>0x1<br/>guard: unknown<br/>certainty: unknown"}}
-F0_V9 -.->|incomplete frontier| F0_V3_BACKWARD_FRONTIER_0
+F0_V3_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V3_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
@@ -305,8 +304,7 @@ graph LR
 F0_V3(("cfg_lifetime_history_join / V3 SSA output<br/>u_d52108:4<br/>def O2<br/>[TRAVERSAL ORIGIN]"))
 class F0_V3 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V3_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>node: cfg_lifetime_history_join / V3 SSA output<br/>u_d52108:4<br/>def O2<br/>guard: unknown<br/>certainty: unknown"}}
-F0_V3 -.->|incomplete frontier| F0_V3_FORWARD_FRONTIER_0
+F0_V3_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V3_FORWARD_FRONTIER_0 traversalFrontier;
 ```
@@ -315,7 +313,7 @@ class F0_V3_FORWARD_FRONTIER_0 traversalFrontier;
 
 #### Backward traversal
 
-Completeness: **partial**; reason: `no_caller_for_implicit_entry`; traversed states: **12**; nodes: **11**; edges: **11**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `residual_call_target`; traversed states: **12**; nodes: **11**; edges: **11**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -351,8 +349,8 @@ classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V6_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: cfg_lifetime_history_join / V16 constant<br/>0xf12000:8<br/>0xf12000<br/>guard: unknown<br/>certainty: unknown"}}
-F0_V16 -.->|incomplete frontier| F0_V6_BACKWARD_FRONTIER_0
+F0_V6_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: residual_call_target<br/>node: cfg_lifetime_history_join / O9 CALL<br/>ram:0xd52020<br/>inputs 0xf12000:8, RCX<br/>certainty: unknown"}}
+F0_O9 -.->|incomplete frontier| F0_V6_BACKWARD_FRONTIER_0
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V6_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
@@ -366,8 +364,7 @@ graph LR
 F0_V6(("cfg_lifetime_history_join / V6 SSA output<br/>u_d52118:4<br/>def O7<br/>[TRAVERSAL ORIGIN]"))
 class F0_V6 traversalOrigin;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V6_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>node: cfg_lifetime_history_join / V6 SSA output<br/>u_d52118:4<br/>def O7<br/>guard: unknown<br/>certainty: unknown"}}
-F0_V6 -.->|incomplete frontier| F0_V6_FORWARD_FRONTIER_0
+F0_V6_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V6_FORWARD_FRONTIER_0 traversalFrontier;
 ```

@@ -268,7 +268,7 @@ Each diagram starts at a selected register, unique-space, or constant-space valu
 
 #### Backward traversal
 
-Completeness: **partial**; reason: `no_caller_for_implicit_entry`; traversed states: **14**; nodes: **13**; edges: **13**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `residual_call_target`; traversed states: **14**; nodes: **13**; edges: **13**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -308,8 +308,8 @@ classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V4_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: loop_carried_lifetime_history / V14 constant<br/>0xf13000:8<br/>0xf13000<br/>guard: unknown<br/>certainty: unknown"}}
-F0_V14 -.->|incomplete frontier| F0_V4_BACKWARD_FRONTIER_0
+F0_V4_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: residual_call_target<br/>node: loop_carried_lifetime_history / O5 CALL<br/>ram:0xd53000<br/>inputs 0xf13000:8, RCX<br/>guard: unknown&#40;slice_loop_guard&#41;<br/>certainty: unknown"}}
+F0_O5 -.->|incomplete frontier| F0_V4_BACKWARD_FRONTIER_0
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V4_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
@@ -327,8 +327,7 @@ F0_O4["loop_carried_lifetime_history / O4 COPY<br/>ram:0xd53000<br/>writes u_d53
 F0_V4 -->|value / def-use / must| F0_O4
 F0_O4 -->|value / def-use / must| F0_V5
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V4_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>node: loop_carried_lifetime_history / V5 SSA output<br/>u_d53114:4<br/>def O4<br/>guard: unknown<br/>certainty: unknown"}}
-F0_V5 -.->|incomplete frontier| F0_V4_FORWARD_FRONTIER_0
+F0_V4_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V4_FORWARD_FRONTIER_0 traversalFrontier;
 ```
@@ -377,8 +376,8 @@ classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V7_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unknown_memory_effect<br/>node: loop_carried_lifetime_history / V14 constant<br/>0xf13000:8<br/>0xf13000<br/>guard: unknown<br/>certainty: unknown"}}
-F0_V14 -.->|incomplete frontier| F0_V7_BACKWARD_FRONTIER_0
+F0_V7_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: residual_call_target<br/>node: loop_carried_lifetime_history / O5 CALL<br/>ram:0xd53000<br/>inputs 0xf13000:8, RCX<br/>guard: unknown&#40;slice_loop_guard&#41;<br/>certainty: unknown"}}
+F0_O5 -.->|incomplete frontier| F0_V7_BACKWARD_FRONTIER_0
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V7_BACKWARD_FRONTIER_0 traversalFrontier;
 ```

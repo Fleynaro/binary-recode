@@ -264,8 +264,7 @@ classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V2_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: xmm_lane_round_trip / V10 constant<br/>0x1:8<br/>0x1<br/>guard: unknown<br/>certainty: unknown"}}
-F0_V10 -.->|incomplete frontier| F0_V2_BACKWARD_FRONTIER_0
+F0_V2_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V2_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
@@ -315,16 +314,16 @@ Completeness: **partial**; reason: `unresolved_memory_content_range`; visited st
 
 ```mermaid
 graph LR
-VF0_N0(["xmm_lane_round_trip / V2 SSA output<br/>XMM0_vector<br/>def O2<br/>selected bits [32,64&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF0_FRONTIER0(["External or unresolved source frontier"])
-VF0_STOP0(["Traversal frontier<br/>reason: unresolved_memory_content_range<br/>node: xmm_lane_round_trip / V2 SSA output<br/>XMM0_vector<br/>def O2<br/>selected bits: [32,64&#41;<br/>guard: unknown<br/>certainty: unknown"])
-VF0_N0 -.->|unresolved dependency / source bits none to destination bits &#91;32,64&#41; / LOAD / role payload / LOAD is a memory-content frontier until a range-aware predecessor is proven / mapping unresolved / unknown / witnessed by xmm_lane_round_trip / O2 LOAD<br/>ram:0x820000<br/>writes XMM0_vector<br/>inputs 0x1:8, u_820010:8| VF0_FRONTIER0
-VF0_N0 -.->|incomplete frontier / unresolved_memory_content_range / unknown| VF0_STOP0
-class VF0_N0 valueFlowOrigin;
+VF0_B_N0(["xmm_lane_round_trip / V2 SSA output<br/>XMM0_vector<br/>def O2<br/>selected bits [32,64&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF0_B_FRONTIER0(["External or unresolved source frontier"])
+VF0_B_STOP0(["Traversal frontier<br/>reason: unresolved_memory_content_range<br/>node: xmm_lane_round_trip / V2 SSA output<br/>XMM0_vector<br/>def O2<br/>selected bits: [32,64&#41;<br/>guard: unknown<br/>certainty: unknown"])
+VF0_B_N0 -.->|unresolved dependency / source bits none to destination bits &#91;32,64&#41; / LOAD / role payload / LOAD is a memory-content frontier until a range-aware predecessor is proven / mapping unresolved / unknown / witnessed by xmm_lane_round_trip / O2 LOAD<br/>ram:0x820000<br/>writes XMM0_vector<br/>inputs 0x1:8, u_820010:8| VF0_B_FRONTIER0
+VF0_B_N0 -.->|incomplete frontier / unresolved_memory_content_range / unknown| VF0_B_STOP0
+class VF0_B_N0 valueFlowOrigin;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-class VF0_FRONTIER0 flowFrontier;
-class VF0_STOP0 flowFrontier;
+class VF0_B_FRONTIER0 flowFrontier;
+class VF0_B_STOP0 flowFrontier;
 ```
 
 #### Forward value-flow traversal
@@ -333,19 +332,19 @@ Completeness: **complete**; reason: `none`; visited states: **5**; transitions: 
 
 ```mermaid
 graph LR
-VF0_N5(["xmm_lane_round_trip / O7 STORE<br/>ram:0x820000<br/>inputs 0x1:8, u_820060:8, register:0x108:16<br/>selected bits [32,64&#41;"])
-VF0_N1(["xmm_lane_round_trip / V2 SSA output<br/>XMM0_vector<br/>def O2<br/>selected bits [32,64&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF0_N0(["xmm_lane_round_trip / V3 SSA output<br/>u_820040:4<br/>def O3<br/>selected bits [0,32&#41;"])
-VF0_N2(["xmm_lane_round_trip / V4 SSA output<br/>u_820044:4<br/>def O4<br/>selected bits [0,32&#41;"])
-VF0_N3(["xmm_lane_round_trip / V5 SSA output<br/>register:0x108:16<br/>def O5<br/>selected bits [32,64&#41;"])
-VF0_N4(["xmm_lane_round_trip / V7 SSA output<br/>register:0x0:4<br/>def O8<br/>selected bits [0,32&#41;"])
-VF0_N1 -->|extract/compose / source bits &#91;32,64&#41; to destination bits &#91;0,32&#41; / SUBPIECE / role payload / SUBPIECE selects byte offset 0x4 / witnessed by xmm_lane_round_trip / O3 SUBPIECE<br/>ram:0x820000<br/>writes u_820040:4<br/>inputs XMM0_vector, 0x4:4| VF0_N0
-VF0_N0 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / FLOAT_MULT / role payload / FLOAT_MULT computes result bits from the selected input / conservative support / witnessed by xmm_lane_round_trip / O4 FLOAT_MULT<br/>ram:0x820000<br/>writes u_820044:4<br/>inputs u_820040:4, 0x40000000:4| VF0_N2
-VF0_N2 -->|extract/compose / source bits &#91;0,32&#41; to destination bits &#91;32,64&#41; / INSERT / role payload / INSERT composes the selected source bits into the destination interval / witnessed by xmm_lane_round_trip / O5 INSERT<br/>ram:0x820000<br/>writes register:0x108:16<br/>inputs XMM0_vector, u_820044:4, 0x20:4, 0x20:4| VF0_N3
-VF0_N2 -->|exact identity / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / COPY / role payload / COPY / witnessed by xmm_lane_round_trip / O8 COPY<br/>ram:0x820000<br/>writes register:0x0:4<br/>inputs u_820044:4| VF0_N4
-VF0_N3 -->|exact identity / source bits &#91;32,64&#41; to destination bits &#91;32,64&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by xmm_lane_round_trip / O7 STORE<br/>ram:0x820000<br/>inputs 0x1:8, u_820060:8, register:0x108:16| VF0_N5
-class VF0_N1 valueFlowOrigin;
-class VF0_N5 loadStoreOperation;
+VF0_F_N5(["xmm_lane_round_trip / O7 STORE<br/>ram:0x820000<br/>inputs 0x1:8, u_820060:8, register:0x108:16<br/>selected bits [32,64&#41;"])
+VF0_F_N1(["xmm_lane_round_trip / V2 SSA output<br/>XMM0_vector<br/>def O2<br/>selected bits [32,64&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF0_F_N0(["xmm_lane_round_trip / V3 SSA output<br/>u_820040:4<br/>def O3<br/>selected bits [0,32&#41;"])
+VF0_F_N2(["xmm_lane_round_trip / V4 SSA output<br/>u_820044:4<br/>def O4<br/>selected bits [0,32&#41;"])
+VF0_F_N3(["xmm_lane_round_trip / V5 SSA output<br/>register:0x108:16<br/>def O5<br/>selected bits [32,64&#41;"])
+VF0_F_N4(["xmm_lane_round_trip / V7 SSA output<br/>register:0x0:4<br/>def O8<br/>selected bits [0,32&#41;"])
+VF0_F_N1 -->|extract/compose / source bits &#91;32,64&#41; to destination bits &#91;0,32&#41; / SUBPIECE / role payload / SUBPIECE selects byte offset 0x4 / witnessed by xmm_lane_round_trip / O3 SUBPIECE<br/>ram:0x820000<br/>writes u_820040:4<br/>inputs XMM0_vector, 0x4:4| VF0_F_N0
+VF0_F_N0 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / FLOAT_MULT / role payload / FLOAT_MULT computes result bits from the selected input / conservative support / witnessed by xmm_lane_round_trip / O4 FLOAT_MULT<br/>ram:0x820000<br/>writes u_820044:4<br/>inputs u_820040:4, 0x40000000:4| VF0_F_N2
+VF0_F_N2 -->|extract/compose / source bits &#91;0,32&#41; to destination bits &#91;32,64&#41; / INSERT / role payload / INSERT composes the selected source bits into the destination interval / witnessed by xmm_lane_round_trip / O5 INSERT<br/>ram:0x820000<br/>writes register:0x108:16<br/>inputs XMM0_vector, u_820044:4, 0x20:4, 0x20:4| VF0_F_N3
+VF0_F_N2 -->|exact identity / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / COPY / role payload / COPY / witnessed by xmm_lane_round_trip / O8 COPY<br/>ram:0x820000<br/>writes register:0x0:4<br/>inputs u_820044:4| VF0_F_N4
+VF0_F_N3 -->|exact identity / source bits &#91;32,64&#41; to destination bits &#91;32,64&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by xmm_lane_round_trip / O7 STORE<br/>ram:0x820000<br/>inputs 0x1:8, u_820060:8, register:0x108:16| VF0_F_N5
+class VF0_F_N1 valueFlowOrigin;
+class VF0_F_N5 loadStoreOperation;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
@@ -359,18 +358,18 @@ Completeness: **partial**; reason: `unresolved_memory_content_range`; visited st
 
 ```mermaid
 graph LR
-VF1_N1(["xmm_lane_round_trip / V2 SSA output<br/>XMM0_vector<br/>def O2<br/>selected bits [32,64&#41;"])
-VF1_N0(["xmm_lane_round_trip / V3 SSA output<br/>u_820040:4<br/>def O3<br/>selected bits [0,32&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF1_FRONTIER1(["External or unresolved source frontier"])
-VF1_STOP0(["Traversal frontier<br/>reason: unresolved_memory_content_range<br/>node: xmm_lane_round_trip / V3 SSA output<br/>u_820040:4<br/>def O3<br/>selected bits: [0,32&#41;<br/>guard: unknown<br/>certainty: unknown"])
-VF1_N0 -->|extract/compose / source bits &#91;32,64&#41; to destination bits &#91;0,32&#41; / SUBPIECE / role payload / SUBPIECE selects byte offset 0x4 / witnessed by xmm_lane_round_trip / O3 SUBPIECE<br/>ram:0x820000<br/>writes u_820040:4<br/>inputs XMM0_vector, 0x4:4| VF1_N1
-VF1_N1 -.->|unresolved dependency / source bits none to destination bits &#91;32,64&#41; / LOAD / role payload / LOAD is a memory-content frontier until a range-aware predecessor is proven / mapping unresolved / unknown / witnessed by xmm_lane_round_trip / O2 LOAD<br/>ram:0x820000<br/>writes XMM0_vector<br/>inputs 0x1:8, u_820010:8| VF1_FRONTIER1
-VF1_N0 -.->|incomplete frontier / unresolved_memory_content_range / unknown| VF1_STOP0
-class VF1_N0 valueFlowOrigin;
+VF1_B_N1(["xmm_lane_round_trip / V2 SSA output<br/>XMM0_vector<br/>def O2<br/>selected bits [32,64&#41;"])
+VF1_B_N0(["xmm_lane_round_trip / V3 SSA output<br/>u_820040:4<br/>def O3<br/>selected bits [0,32&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF1_B_FRONTIER1(["External or unresolved source frontier"])
+VF1_B_STOP0(["Traversal frontier<br/>reason: unresolved_memory_content_range<br/>node: xmm_lane_round_trip / V3 SSA output<br/>u_820040:4<br/>def O3<br/>selected bits: [0,32&#41;<br/>guard: unknown<br/>certainty: unknown"])
+VF1_B_N0 -->|extract/compose / source bits &#91;32,64&#41; to destination bits &#91;0,32&#41; / SUBPIECE / role payload / SUBPIECE selects byte offset 0x4 / witnessed by xmm_lane_round_trip / O3 SUBPIECE<br/>ram:0x820000<br/>writes u_820040:4<br/>inputs XMM0_vector, 0x4:4| VF1_B_N1
+VF1_B_N1 -.->|unresolved dependency / source bits none to destination bits &#91;32,64&#41; / LOAD / role payload / LOAD is a memory-content frontier until a range-aware predecessor is proven / mapping unresolved / unknown / witnessed by xmm_lane_round_trip / O2 LOAD<br/>ram:0x820000<br/>writes XMM0_vector<br/>inputs 0x1:8, u_820010:8| VF1_B_FRONTIER1
+VF1_B_N0 -.->|incomplete frontier / unresolved_memory_content_range / unknown| VF1_B_STOP0
+class VF1_B_N0 valueFlowOrigin;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-class VF1_FRONTIER1 flowFrontier;
-class VF1_STOP0 flowFrontier;
+class VF1_B_FRONTIER1 flowFrontier;
+class VF1_B_STOP0 flowFrontier;
 ```
 
 #### Forward value-flow traversal
@@ -379,17 +378,17 @@ Completeness: **complete**; reason: `none`; visited states: **4**; transitions: 
 
 ```mermaid
 graph LR
-VF1_N4(["xmm_lane_round_trip / O7 STORE<br/>ram:0x820000<br/>inputs 0x1:8, u_820060:8, register:0x108:16<br/>selected bits [32,64&#41;"])
-VF1_N1(["xmm_lane_round_trip / V3 SSA output<br/>u_820040:4<br/>def O3<br/>selected bits [0,32&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF1_N0(["xmm_lane_round_trip / V4 SSA output<br/>u_820044:4<br/>def O4<br/>selected bits [0,32&#41;"])
-VF1_N2(["xmm_lane_round_trip / V5 SSA output<br/>register:0x108:16<br/>def O5<br/>selected bits [32,64&#41;"])
-VF1_N3(["xmm_lane_round_trip / V7 SSA output<br/>register:0x0:4<br/>def O8<br/>selected bits [0,32&#41;"])
-VF1_N1 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / FLOAT_MULT / role payload / FLOAT_MULT computes result bits from the selected input / conservative support / witnessed by xmm_lane_round_trip / O4 FLOAT_MULT<br/>ram:0x820000<br/>writes u_820044:4<br/>inputs u_820040:4, 0x40000000:4| VF1_N0
-VF1_N0 -->|extract/compose / source bits &#91;0,32&#41; to destination bits &#91;32,64&#41; / INSERT / role payload / INSERT composes the selected source bits into the destination interval / witnessed by xmm_lane_round_trip / O5 INSERT<br/>ram:0x820000<br/>writes register:0x108:16<br/>inputs XMM0_vector, u_820044:4, 0x20:4, 0x20:4| VF1_N2
-VF1_N0 -->|exact identity / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / COPY / role payload / COPY / witnessed by xmm_lane_round_trip / O8 COPY<br/>ram:0x820000<br/>writes register:0x0:4<br/>inputs u_820044:4| VF1_N3
-VF1_N2 -->|exact identity / source bits &#91;32,64&#41; to destination bits &#91;32,64&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by xmm_lane_round_trip / O7 STORE<br/>ram:0x820000<br/>inputs 0x1:8, u_820060:8, register:0x108:16| VF1_N4
-class VF1_N1 valueFlowOrigin;
-class VF1_N4 loadStoreOperation;
+VF1_F_N4(["xmm_lane_round_trip / O7 STORE<br/>ram:0x820000<br/>inputs 0x1:8, u_820060:8, register:0x108:16<br/>selected bits [32,64&#41;"])
+VF1_F_N1(["xmm_lane_round_trip / V3 SSA output<br/>u_820040:4<br/>def O3<br/>selected bits [0,32&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF1_F_N0(["xmm_lane_round_trip / V4 SSA output<br/>u_820044:4<br/>def O4<br/>selected bits [0,32&#41;"])
+VF1_F_N2(["xmm_lane_round_trip / V5 SSA output<br/>register:0x108:16<br/>def O5<br/>selected bits [32,64&#41;"])
+VF1_F_N3(["xmm_lane_round_trip / V7 SSA output<br/>register:0x0:4<br/>def O8<br/>selected bits [0,32&#41;"])
+VF1_F_N1 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / FLOAT_MULT / role payload / FLOAT_MULT computes result bits from the selected input / conservative support / witnessed by xmm_lane_round_trip / O4 FLOAT_MULT<br/>ram:0x820000<br/>writes u_820044:4<br/>inputs u_820040:4, 0x40000000:4| VF1_F_N0
+VF1_F_N0 -->|extract/compose / source bits &#91;0,32&#41; to destination bits &#91;32,64&#41; / INSERT / role payload / INSERT composes the selected source bits into the destination interval / witnessed by xmm_lane_round_trip / O5 INSERT<br/>ram:0x820000<br/>writes register:0x108:16<br/>inputs XMM0_vector, u_820044:4, 0x20:4, 0x20:4| VF1_F_N2
+VF1_F_N0 -->|exact identity / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / COPY / role payload / COPY / witnessed by xmm_lane_round_trip / O8 COPY<br/>ram:0x820000<br/>writes register:0x0:4<br/>inputs u_820044:4| VF1_F_N3
+VF1_F_N2 -->|exact identity / source bits &#91;32,64&#41; to destination bits &#91;32,64&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by xmm_lane_round_trip / O7 STORE<br/>ram:0x820000<br/>inputs 0x1:8, u_820060:8, register:0x108:16| VF1_F_N4
+class VF1_F_N1 valueFlowOrigin;
+class VF1_F_N4 loadStoreOperation;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
@@ -403,24 +402,24 @@ Completeness: **partial**; reason: `unresolved_memory_content_range`; visited st
 
 ```mermaid
 graph LR
-VF2_N3(["xmm_lane_round_trip / V12 constant<br/>0x40000000:4<br/>0x40000000<br/>selected bits [0,32&#41;"])
-VF2_N1(["xmm_lane_round_trip / V2 SSA output<br/>XMM0_vector<br/>def O2<br/>selected bits [32,64&#41;"])
-VF2_N0(["xmm_lane_round_trip / V3 SSA output<br/>u_820040:4<br/>def O3<br/>selected bits [0,32&#41;"])
-VF2_N2(["xmm_lane_round_trip / V4 SSA output<br/>u_820044:4<br/>def O4<br/>selected bits [0,32&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF2_FRONTIER3(["External or unresolved source frontier"])
-VF2_STOP0(["Traversal frontier<br/>reason: unresolved_memory_content_range<br/>node: xmm_lane_round_trip / V4 SSA output<br/>u_820044:4<br/>def O4<br/>selected bits: [0,32&#41;<br/>guard: unknown<br/>certainty: unknown"])
-VF2_N0 -->|extract/compose / source bits &#91;32,64&#41; to destination bits &#91;0,32&#41; / SUBPIECE / role payload / SUBPIECE selects byte offset 0x4 / witnessed by xmm_lane_round_trip / O3 SUBPIECE<br/>ram:0x820000<br/>writes u_820040:4<br/>inputs XMM0_vector, 0x4:4| VF2_N1
-VF2_N2 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / FLOAT_MULT / role payload / FLOAT_MULT computes result bits from the selected input / conservative support / witnessed by xmm_lane_round_trip / O4 FLOAT_MULT<br/>ram:0x820000<br/>writes u_820044:4<br/>inputs u_820040:4, 0x40000000:4| VF2_N0
-VF2_N2 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / FLOAT_MULT / role payload / FLOAT_MULT computes result bits from the selected input / conservative support / witnessed by xmm_lane_round_trip / O4 FLOAT_MULT<br/>ram:0x820000<br/>writes u_820044:4<br/>inputs u_820040:4, 0x40000000:4| VF2_N3
-VF2_N1 -.->|unresolved dependency / source bits none to destination bits &#91;32,64&#41; / LOAD / role payload / LOAD is a memory-content frontier until a range-aware predecessor is proven / mapping unresolved / unknown / witnessed by xmm_lane_round_trip / O2 LOAD<br/>ram:0x820000<br/>writes XMM0_vector<br/>inputs 0x1:8, u_820010:8| VF2_FRONTIER3
-VF2_N2 -.->|incomplete frontier / unresolved_memory_content_range / unknown| VF2_STOP0
-class VF2_N2 valueFlowOrigin;
-class VF2_N3 constantValue;
+VF2_B_N3(["xmm_lane_round_trip / V12 constant<br/>0x40000000:4<br/>0x40000000<br/>selected bits [0,32&#41;"])
+VF2_B_N1(["xmm_lane_round_trip / V2 SSA output<br/>XMM0_vector<br/>def O2<br/>selected bits [32,64&#41;"])
+VF2_B_N0(["xmm_lane_round_trip / V3 SSA output<br/>u_820040:4<br/>def O3<br/>selected bits [0,32&#41;"])
+VF2_B_N2(["xmm_lane_round_trip / V4 SSA output<br/>u_820044:4<br/>def O4<br/>selected bits [0,32&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF2_B_FRONTIER3(["External or unresolved source frontier"])
+VF2_B_STOP0(["Traversal frontier<br/>reason: unresolved_memory_content_range<br/>node: xmm_lane_round_trip / V4 SSA output<br/>u_820044:4<br/>def O4<br/>selected bits: [0,32&#41;<br/>guard: unknown<br/>certainty: unknown"])
+VF2_B_N0 -->|extract/compose / source bits &#91;32,64&#41; to destination bits &#91;0,32&#41; / SUBPIECE / role payload / SUBPIECE selects byte offset 0x4 / witnessed by xmm_lane_round_trip / O3 SUBPIECE<br/>ram:0x820000<br/>writes u_820040:4<br/>inputs XMM0_vector, 0x4:4| VF2_B_N1
+VF2_B_N2 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / FLOAT_MULT / role payload / FLOAT_MULT computes result bits from the selected input / conservative support / witnessed by xmm_lane_round_trip / O4 FLOAT_MULT<br/>ram:0x820000<br/>writes u_820044:4<br/>inputs u_820040:4, 0x40000000:4| VF2_B_N0
+VF2_B_N2 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / FLOAT_MULT / role payload / FLOAT_MULT computes result bits from the selected input / conservative support / witnessed by xmm_lane_round_trip / O4 FLOAT_MULT<br/>ram:0x820000<br/>writes u_820044:4<br/>inputs u_820040:4, 0x40000000:4| VF2_B_N3
+VF2_B_N1 -.->|unresolved dependency / source bits none to destination bits &#91;32,64&#41; / LOAD / role payload / LOAD is a memory-content frontier until a range-aware predecessor is proven / mapping unresolved / unknown / witnessed by xmm_lane_round_trip / O2 LOAD<br/>ram:0x820000<br/>writes XMM0_vector<br/>inputs 0x1:8, u_820010:8| VF2_B_FRONTIER3
+VF2_B_N2 -.->|incomplete frontier / unresolved_memory_content_range / unknown| VF2_B_STOP0
+class VF2_B_N2 valueFlowOrigin;
+class VF2_B_N3 constantValue;
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-class VF2_FRONTIER3 flowFrontier;
-class VF2_STOP0 flowFrontier;
+class VF2_B_FRONTIER3 flowFrontier;
+class VF2_B_STOP0 flowFrontier;
 ```
 
 #### Forward value-flow traversal
@@ -429,15 +428,15 @@ Completeness: **complete**; reason: `none`; visited states: **3**; transitions: 
 
 ```mermaid
 graph LR
-VF2_N3(["xmm_lane_round_trip / O7 STORE<br/>ram:0x820000<br/>inputs 0x1:8, u_820060:8, register:0x108:16<br/>selected bits [32,64&#41;"])
-VF2_N1(["xmm_lane_round_trip / V4 SSA output<br/>u_820044:4<br/>def O4<br/>selected bits [0,32&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF2_N0(["xmm_lane_round_trip / V5 SSA output<br/>register:0x108:16<br/>def O5<br/>selected bits [32,64&#41;"])
-VF2_N2(["xmm_lane_round_trip / V7 SSA output<br/>register:0x0:4<br/>def O8<br/>selected bits [0,32&#41;"])
-VF2_N1 -->|extract/compose / source bits &#91;0,32&#41; to destination bits &#91;32,64&#41; / INSERT / role payload / INSERT composes the selected source bits into the destination interval / witnessed by xmm_lane_round_trip / O5 INSERT<br/>ram:0x820000<br/>writes register:0x108:16<br/>inputs XMM0_vector, u_820044:4, 0x20:4, 0x20:4| VF2_N0
-VF2_N1 -->|exact identity / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / COPY / role payload / COPY / witnessed by xmm_lane_round_trip / O8 COPY<br/>ram:0x820000<br/>writes register:0x0:4<br/>inputs u_820044:4| VF2_N2
-VF2_N0 -->|exact identity / source bits &#91;32,64&#41; to destination bits &#91;32,64&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by xmm_lane_round_trip / O7 STORE<br/>ram:0x820000<br/>inputs 0x1:8, u_820060:8, register:0x108:16| VF2_N3
-class VF2_N1 valueFlowOrigin;
-class VF2_N3 loadStoreOperation;
+VF2_F_N3(["xmm_lane_round_trip / O7 STORE<br/>ram:0x820000<br/>inputs 0x1:8, u_820060:8, register:0x108:16<br/>selected bits [32,64&#41;"])
+VF2_F_N1(["xmm_lane_round_trip / V4 SSA output<br/>u_820044:4<br/>def O4<br/>selected bits [0,32&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF2_F_N0(["xmm_lane_round_trip / V5 SSA output<br/>register:0x108:16<br/>def O5<br/>selected bits [32,64&#41;"])
+VF2_F_N2(["xmm_lane_round_trip / V7 SSA output<br/>register:0x0:4<br/>def O8<br/>selected bits [0,32&#41;"])
+VF2_F_N1 -->|extract/compose / source bits &#91;0,32&#41; to destination bits &#91;32,64&#41; / INSERT / role payload / INSERT composes the selected source bits into the destination interval / witnessed by xmm_lane_round_trip / O5 INSERT<br/>ram:0x820000<br/>writes register:0x108:16<br/>inputs XMM0_vector, u_820044:4, 0x20:4, 0x20:4| VF2_F_N0
+VF2_F_N1 -->|exact identity / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / COPY / role payload / COPY / witnessed by xmm_lane_round_trip / O8 COPY<br/>ram:0x820000<br/>writes register:0x0:4<br/>inputs u_820044:4| VF2_F_N2
+VF2_F_N0 -->|exact identity / source bits &#91;32,64&#41; to destination bits &#91;32,64&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by xmm_lane_round_trip / O7 STORE<br/>ram:0x820000<br/>inputs 0x1:8, u_820060:8, register:0x108:16| VF2_F_N3
+class VF2_F_N1 valueFlowOrigin;
+class VF2_F_N3 loadStoreOperation;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;

@@ -308,8 +308,7 @@ classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V2_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: wide_word_copy_and_subpiece / V14 constant<br/>0x1:8<br/>0x1<br/>guard: unknown<br/>certainty: unknown"}}
-F0_V14 -.->|incomplete frontier| F0_V2_BACKWARD_FRONTIER_0
+F0_V2_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V2_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
@@ -367,16 +366,16 @@ Completeness: **partial**; reason: `unresolved_memory_content_range`; visited st
 
 ```mermaid
 graph LR
-VF0_N0(["wide_word_copy_and_subpiece / V2 SSA output<br/>u_821108:8<br/>def O2<br/>selected bits [0,64&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF0_FRONTIER0(["External or unresolved source frontier"])
-VF0_STOP0(["Traversal frontier<br/>reason: unresolved_memory_content_range<br/>node: wide_word_copy_and_subpiece / V2 SSA output<br/>u_821108:8<br/>def O2<br/>selected bits: [0,64&#41;<br/>guard: unknown<br/>certainty: unknown"])
-VF0_N0 -.->|unresolved dependency / source bits none to destination bits &#91;0,64&#41; / LOAD / role payload / LOAD is a memory-content frontier until a range-aware predecessor is proven / mapping unresolved / unknown / witnessed by wide_word_copy_and_subpiece / O2 LOAD<br/>ram:0x821000<br/>writes u_821108:8<br/>inputs 0x1:8, u_821100:8| VF0_FRONTIER0
-VF0_N0 -.->|incomplete frontier / unresolved_memory_content_range / unknown| VF0_STOP0
-class VF0_N0 valueFlowOrigin;
+VF0_B_N0(["wide_word_copy_and_subpiece / V2 SSA output<br/>u_821108:8<br/>def O2<br/>selected bits [0,64&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF0_B_FRONTIER0(["External or unresolved source frontier"])
+VF0_B_STOP0(["Traversal frontier<br/>reason: unresolved_memory_content_range<br/>node: wide_word_copy_and_subpiece / V2 SSA output<br/>u_821108:8<br/>def O2<br/>selected bits: [0,64&#41;<br/>guard: unknown<br/>certainty: unknown"])
+VF0_B_N0 -.->|unresolved dependency / source bits none to destination bits &#91;0,64&#41; / LOAD / role payload / LOAD is a memory-content frontier until a range-aware predecessor is proven / mapping unresolved / unknown / witnessed by wide_word_copy_and_subpiece / O2 LOAD<br/>ram:0x821000<br/>writes u_821108:8<br/>inputs 0x1:8, u_821100:8| VF0_B_FRONTIER0
+VF0_B_N0 -.->|incomplete frontier / unresolved_memory_content_range / unknown| VF0_B_STOP0
+class VF0_B_N0 valueFlowOrigin;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-class VF0_FRONTIER0 flowFrontier;
-class VF0_STOP0 flowFrontier;
+class VF0_B_FRONTIER0 flowFrontier;
+class VF0_B_STOP0 flowFrontier;
 ```
 
 #### Forward value-flow traversal
@@ -385,27 +384,27 @@ Completeness: **complete**; reason: `none`; visited states: **7**; transitions: 
 
 ```mermaid
 graph LR
-VF0_N5(["wide_word_copy_and_subpiece / O8 STORE<br/>ram:0x821000<br/>inputs 0x1:8, u_821120:8, u_821108:8<br/>selected bits [0,64&#41;"])
-VF0_N4(["wide_word_copy_and_subpiece / V10 SSA output<br/>u_821130:4<br/>def O11<br/>selected bits [0,32&#41;"])
-VF0_N9(["wide_word_copy_and_subpiece / V11 SSA output<br/>register:0x0:4<br/>def O12<br/>selected bits [0,32&#41;"])
-VF0_N1(["wide_word_copy_and_subpiece / V2 SSA output<br/>u_821108:8<br/>def O2<br/>selected bits [0,32&#41;<br/>[TRAVERSAL ORIGIN RANGE]"])
-VF0_N6(["wide_word_copy_and_subpiece / V2 SSA output<br/>u_821108:8<br/>def O2<br/>selected bits [0,64&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF0_N3(["wide_word_copy_and_subpiece / V2 SSA output<br/>u_821108:8<br/>def O2<br/>selected bits [32,64&#41;<br/>[TRAVERSAL ORIGIN RANGE]"])
-VF0_N0(["wide_word_copy_and_subpiece / V3 SSA output<br/>u_821110:4<br/>def O3<br/>selected bits [0,32&#41;"])
-VF0_N2(["wide_word_copy_and_subpiece / V4 SSA output<br/>u_821114:4<br/>def O4<br/>selected bits [0,32&#41;"])
-VF0_N7(["wide_word_copy_and_subpiece / V5 SSA output<br/>u_821118:4<br/>def O5<br/>selected bits [0,32&#41;"])
-VF0_N8(["wide_word_copy_and_subpiece / V6 SSA output<br/>u_82111c:4<br/>def O6<br/>selected bits [0,32&#41;"])
-VF0_N1 -->|extract/compose / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / SUBPIECE / role payload / SUBPIECE selects byte offset 0x0 / witnessed by wide_word_copy_and_subpiece / O3 SUBPIECE<br/>ram:0x821000<br/>writes u_821110:4<br/>inputs u_821108:8, 0x0:4| VF0_N0
-VF0_N3 -->|extract/compose / source bits &#91;32,64&#41; to destination bits &#91;0,32&#41; / SUBPIECE / role payload / SUBPIECE selects byte offset 0x4 / witnessed by wide_word_copy_and_subpiece / O4 SUBPIECE<br/>ram:0x821000<br/>writes u_821114:4<br/>inputs u_821108:8, 0x4:4| VF0_N2
-VF0_N3 -->|extract/compose / source bits &#91;32,64&#41; to destination bits &#91;0,32&#41; / LOAD / role payload / Memory fragment projected through explicit byte order / witnessed by wide_word_copy_and_subpiece / O11 LOAD<br/>ram:0x821000<br/>writes u_821130:4<br/>inputs 0x1:8, u_82112c:8, wide_word_copy_and_subpiece / O8 STORE<br/>ram:0x821000<br/>inputs 0x1:8, u_821120:8, u_821108:8| VF0_N4
-VF0_N6 -->|exact identity / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by wide_word_copy_and_subpiece / O8 STORE<br/>ram:0x821000<br/>inputs 0x1:8, u_821120:8, u_821108:8| VF0_N5
-VF0_N0 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / FLOAT_MULT / role payload / FLOAT_MULT computes result bits from the selected input / conservative support / witnessed by wide_word_copy_and_subpiece / O5 FLOAT_MULT<br/>ram:0x821000<br/>writes u_821118:4<br/>inputs u_821110:4, 0x40000000:4| VF0_N7
-VF0_N2 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / INT_ADD / role payload / INT_ADD carry/borrow support; destination bits are computed / conservative support / witnessed by wide_word_copy_and_subpiece / O6 INT_ADD<br/>ram:0x821000<br/>writes u_82111c:4<br/>inputs u_821114:4, 0x1:4| VF0_N8
-VF0_N4 -->|exact identity / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / COPY / role payload / COPY / witnessed by wide_word_copy_and_subpiece / O12 COPY<br/>ram:0x821000<br/>writes register:0x0:4<br/>inputs u_821130:4| VF0_N9
-class VF0_N1 valueFlowOrigin;
-class VF0_N3 valueFlowOrigin;
-class VF0_N5 loadStoreOperation;
-class VF0_N6 valueFlowOrigin;
+VF0_F_N5(["wide_word_copy_and_subpiece / O8 STORE<br/>ram:0x821000<br/>inputs 0x1:8, u_821120:8, u_821108:8<br/>selected bits [0,64&#41;"])
+VF0_F_N4(["wide_word_copy_and_subpiece / V10 SSA output<br/>u_821130:4<br/>def O11<br/>selected bits [0,32&#41;"])
+VF0_F_N9(["wide_word_copy_and_subpiece / V11 SSA output<br/>register:0x0:4<br/>def O12<br/>selected bits [0,32&#41;"])
+VF0_F_N1(["wide_word_copy_and_subpiece / V2 SSA output<br/>u_821108:8<br/>def O2<br/>selected bits [0,32&#41;<br/>[TRAVERSAL ORIGIN RANGE]"])
+VF0_F_N6(["wide_word_copy_and_subpiece / V2 SSA output<br/>u_821108:8<br/>def O2<br/>selected bits [0,64&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF0_F_N3(["wide_word_copy_and_subpiece / V2 SSA output<br/>u_821108:8<br/>def O2<br/>selected bits [32,64&#41;<br/>[TRAVERSAL ORIGIN RANGE]"])
+VF0_F_N0(["wide_word_copy_and_subpiece / V3 SSA output<br/>u_821110:4<br/>def O3<br/>selected bits [0,32&#41;"])
+VF0_F_N2(["wide_word_copy_and_subpiece / V4 SSA output<br/>u_821114:4<br/>def O4<br/>selected bits [0,32&#41;"])
+VF0_F_N7(["wide_word_copy_and_subpiece / V5 SSA output<br/>u_821118:4<br/>def O5<br/>selected bits [0,32&#41;"])
+VF0_F_N8(["wide_word_copy_and_subpiece / V6 SSA output<br/>u_82111c:4<br/>def O6<br/>selected bits [0,32&#41;"])
+VF0_F_N1 -->|extract/compose / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / SUBPIECE / role payload / SUBPIECE selects byte offset 0x0 / witnessed by wide_word_copy_and_subpiece / O3 SUBPIECE<br/>ram:0x821000<br/>writes u_821110:4<br/>inputs u_821108:8, 0x0:4| VF0_F_N0
+VF0_F_N3 -->|extract/compose / source bits &#91;32,64&#41; to destination bits &#91;0,32&#41; / SUBPIECE / role payload / SUBPIECE selects byte offset 0x4 / witnessed by wide_word_copy_and_subpiece / O4 SUBPIECE<br/>ram:0x821000<br/>writes u_821114:4<br/>inputs u_821108:8, 0x4:4| VF0_F_N2
+VF0_F_N3 -->|extract/compose / source bits &#91;32,64&#41; to destination bits &#91;0,32&#41; / LOAD / role payload / Memory fragment projected through explicit byte order / witnessed by wide_word_copy_and_subpiece / O11 LOAD<br/>ram:0x821000<br/>writes u_821130:4<br/>inputs 0x1:8, u_82112c:8, wide_word_copy_and_subpiece / O8 STORE<br/>ram:0x821000<br/>inputs 0x1:8, u_821120:8, u_821108:8| VF0_F_N4
+VF0_F_N6 -->|exact identity / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by wide_word_copy_and_subpiece / O8 STORE<br/>ram:0x821000<br/>inputs 0x1:8, u_821120:8, u_821108:8| VF0_F_N5
+VF0_F_N0 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / FLOAT_MULT / role payload / FLOAT_MULT computes result bits from the selected input / conservative support / witnessed by wide_word_copy_and_subpiece / O5 FLOAT_MULT<br/>ram:0x821000<br/>writes u_821118:4<br/>inputs u_821110:4, 0x40000000:4| VF0_F_N7
+VF0_F_N2 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / INT_ADD / role payload / INT_ADD carry/borrow support; destination bits are computed / conservative support / witnessed by wide_word_copy_and_subpiece / O6 INT_ADD<br/>ram:0x821000<br/>writes u_82111c:4<br/>inputs u_821114:4, 0x1:4| VF0_F_N8
+VF0_F_N4 -->|exact identity / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / COPY / role payload / COPY / witnessed by wide_word_copy_and_subpiece / O12 COPY<br/>ram:0x821000<br/>writes register:0x0:4<br/>inputs u_821130:4| VF0_F_N9
+class VF0_F_N1 valueFlowOrigin;
+class VF0_F_N3 valueFlowOrigin;
+class VF0_F_N5 loadStoreOperation;
+class VF0_F_N6 valueFlowOrigin;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
@@ -419,18 +418,18 @@ Completeness: **partial**; reason: `unresolved_memory_content_range`; visited st
 
 ```mermaid
 graph LR
-VF1_N1(["wide_word_copy_and_subpiece / V2 SSA output<br/>u_821108:8<br/>def O2<br/>selected bits [32,64&#41;"])
-VF1_N0(["wide_word_copy_and_subpiece / V4 SSA output<br/>u_821114:4<br/>def O4<br/>selected bits [0,32&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF1_FRONTIER1(["External or unresolved source frontier"])
-VF1_STOP0(["Traversal frontier<br/>reason: unresolved_memory_content_range<br/>node: wide_word_copy_and_subpiece / V4 SSA output<br/>u_821114:4<br/>def O4<br/>selected bits: [0,32&#41;<br/>guard: unknown<br/>certainty: unknown"])
-VF1_N0 -->|extract/compose / source bits &#91;32,64&#41; to destination bits &#91;0,32&#41; / SUBPIECE / role payload / SUBPIECE selects byte offset 0x4 / witnessed by wide_word_copy_and_subpiece / O4 SUBPIECE<br/>ram:0x821000<br/>writes u_821114:4<br/>inputs u_821108:8, 0x4:4| VF1_N1
-VF1_N1 -.->|unresolved dependency / source bits none to destination bits &#91;32,64&#41; / LOAD / role payload / LOAD is a memory-content frontier until a range-aware predecessor is proven / mapping unresolved / unknown / witnessed by wide_word_copy_and_subpiece / O2 LOAD<br/>ram:0x821000<br/>writes u_821108:8<br/>inputs 0x1:8, u_821100:8| VF1_FRONTIER1
-VF1_N0 -.->|incomplete frontier / unresolved_memory_content_range / unknown| VF1_STOP0
-class VF1_N0 valueFlowOrigin;
+VF1_B_N1(["wide_word_copy_and_subpiece / V2 SSA output<br/>u_821108:8<br/>def O2<br/>selected bits [32,64&#41;"])
+VF1_B_N0(["wide_word_copy_and_subpiece / V4 SSA output<br/>u_821114:4<br/>def O4<br/>selected bits [0,32&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF1_B_FRONTIER1(["External or unresolved source frontier"])
+VF1_B_STOP0(["Traversal frontier<br/>reason: unresolved_memory_content_range<br/>node: wide_word_copy_and_subpiece / V4 SSA output<br/>u_821114:4<br/>def O4<br/>selected bits: [0,32&#41;<br/>guard: unknown<br/>certainty: unknown"])
+VF1_B_N0 -->|extract/compose / source bits &#91;32,64&#41; to destination bits &#91;0,32&#41; / SUBPIECE / role payload / SUBPIECE selects byte offset 0x4 / witnessed by wide_word_copy_and_subpiece / O4 SUBPIECE<br/>ram:0x821000<br/>writes u_821114:4<br/>inputs u_821108:8, 0x4:4| VF1_B_N1
+VF1_B_N1 -.->|unresolved dependency / source bits none to destination bits &#91;32,64&#41; / LOAD / role payload / LOAD is a memory-content frontier until a range-aware predecessor is proven / mapping unresolved / unknown / witnessed by wide_word_copy_and_subpiece / O2 LOAD<br/>ram:0x821000<br/>writes u_821108:8<br/>inputs 0x1:8, u_821100:8| VF1_B_FRONTIER1
+VF1_B_N0 -.->|incomplete frontier / unresolved_memory_content_range / unknown| VF1_B_STOP0
+class VF1_B_N0 valueFlowOrigin;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-class VF1_FRONTIER1 flowFrontier;
-class VF1_STOP0 flowFrontier;
+class VF1_B_FRONTIER1 flowFrontier;
+class VF1_B_STOP0 flowFrontier;
 ```
 
 #### Forward value-flow traversal
@@ -439,10 +438,10 @@ Completeness: **complete**; reason: `none`; visited states: **2**; transitions: 
 
 ```mermaid
 graph LR
-VF1_N1(["wide_word_copy_and_subpiece / V4 SSA output<br/>u_821114:4<br/>def O4<br/>selected bits [0,32&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF1_N0(["wide_word_copy_and_subpiece / V6 SSA output<br/>u_82111c:4<br/>def O6<br/>selected bits [0,32&#41;"])
-VF1_N1 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / INT_ADD / role payload / INT_ADD carry/borrow support; destination bits are computed / conservative support / witnessed by wide_word_copy_and_subpiece / O6 INT_ADD<br/>ram:0x821000<br/>writes u_82111c:4<br/>inputs u_821114:4, 0x1:4| VF1_N0
-class VF1_N1 valueFlowOrigin;
+VF1_F_N1(["wide_word_copy_and_subpiece / V4 SSA output<br/>u_821114:4<br/>def O4<br/>selected bits [0,32&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF1_F_N0(["wide_word_copy_and_subpiece / V6 SSA output<br/>u_82111c:4<br/>def O6<br/>selected bits [0,32&#41;"])
+VF1_F_N1 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / INT_ADD / role payload / INT_ADD carry/borrow support; destination bits are computed / conservative support / witnessed by wide_word_copy_and_subpiece / O6 INT_ADD<br/>ram:0x821000<br/>writes u_82111c:4<br/>inputs u_821114:4, 0x1:4| VF1_F_N0
+class VF1_F_N1 valueFlowOrigin;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
@@ -455,18 +454,18 @@ Completeness: **partial**; reason: `unresolved_memory_content_range`; visited st
 
 ```mermaid
 graph LR
-VF2_N0(["wide_word_copy_and_subpiece / V10 SSA output<br/>u_821130:4<br/>def O11<br/>selected bits [0,32&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF2_N1(["wide_word_copy_and_subpiece / V2 SSA output<br/>u_821108:8<br/>def O2<br/>selected bits [32,64&#41;"])
-VF2_FRONTIER1(["External or unresolved source frontier"])
-VF2_STOP0(["Traversal frontier<br/>reason: unresolved_memory_content_range<br/>node: wide_word_copy_and_subpiece / V10 SSA output<br/>u_821130:4<br/>def O11<br/>selected bits: [0,32&#41;<br/>guard: unknown<br/>certainty: unknown"])
-VF2_N0 -->|extract/compose / source bits &#91;32,64&#41; to destination bits &#91;0,32&#41; / LOAD / role payload / Memory fragment projected through explicit byte order / witnessed by wide_word_copy_and_subpiece / O11 LOAD<br/>ram:0x821000<br/>writes u_821130:4<br/>inputs 0x1:8, u_82112c:8, wide_word_copy_and_subpiece / O8 STORE<br/>ram:0x821000<br/>inputs 0x1:8, u_821120:8, u_821108:8| VF2_N1
-VF2_N1 -.->|unresolved dependency / source bits none to destination bits &#91;32,64&#41; / LOAD / role payload / LOAD is a memory-content frontier until a range-aware predecessor is proven / mapping unresolved / unknown / witnessed by wide_word_copy_and_subpiece / O2 LOAD<br/>ram:0x821000<br/>writes u_821108:8<br/>inputs 0x1:8, u_821100:8| VF2_FRONTIER1
-VF2_N0 -.->|incomplete frontier / unresolved_memory_content_range / unknown| VF2_STOP0
-class VF2_N0 valueFlowOrigin;
+VF2_B_N0(["wide_word_copy_and_subpiece / V10 SSA output<br/>u_821130:4<br/>def O11<br/>selected bits [0,32&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF2_B_N1(["wide_word_copy_and_subpiece / V2 SSA output<br/>u_821108:8<br/>def O2<br/>selected bits [32,64&#41;"])
+VF2_B_FRONTIER1(["External or unresolved source frontier"])
+VF2_B_STOP0(["Traversal frontier<br/>reason: unresolved_memory_content_range<br/>node: wide_word_copy_and_subpiece / V10 SSA output<br/>u_821130:4<br/>def O11<br/>selected bits: [0,32&#41;<br/>guard: unknown<br/>certainty: unknown"])
+VF2_B_N0 -->|extract/compose / source bits &#91;32,64&#41; to destination bits &#91;0,32&#41; / LOAD / role payload / Memory fragment projected through explicit byte order / witnessed by wide_word_copy_and_subpiece / O11 LOAD<br/>ram:0x821000<br/>writes u_821130:4<br/>inputs 0x1:8, u_82112c:8, wide_word_copy_and_subpiece / O8 STORE<br/>ram:0x821000<br/>inputs 0x1:8, u_821120:8, u_821108:8| VF2_B_N1
+VF2_B_N1 -.->|unresolved dependency / source bits none to destination bits &#91;32,64&#41; / LOAD / role payload / LOAD is a memory-content frontier until a range-aware predecessor is proven / mapping unresolved / unknown / witnessed by wide_word_copy_and_subpiece / O2 LOAD<br/>ram:0x821000<br/>writes u_821108:8<br/>inputs 0x1:8, u_821100:8| VF2_B_FRONTIER1
+VF2_B_N0 -.->|incomplete frontier / unresolved_memory_content_range / unknown| VF2_B_STOP0
+class VF2_B_N0 valueFlowOrigin;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-class VF2_FRONTIER1 flowFrontier;
-class VF2_STOP0 flowFrontier;
+class VF2_B_FRONTIER1 flowFrontier;
+class VF2_B_STOP0 flowFrontier;
 ```
 
 #### Forward value-flow traversal
@@ -475,10 +474,10 @@ Completeness: **complete**; reason: `none`; visited states: **2**; transitions: 
 
 ```mermaid
 graph LR
-VF2_N1(["wide_word_copy_and_subpiece / V10 SSA output<br/>u_821130:4<br/>def O11<br/>selected bits [0,32&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF2_N0(["wide_word_copy_and_subpiece / V11 SSA output<br/>register:0x0:4<br/>def O12<br/>selected bits [0,32&#41;"])
-VF2_N1 -->|exact identity / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / COPY / role payload / COPY / witnessed by wide_word_copy_and_subpiece / O12 COPY<br/>ram:0x821000<br/>writes register:0x0:4<br/>inputs u_821130:4| VF2_N0
-class VF2_N1 valueFlowOrigin;
+VF2_F_N1(["wide_word_copy_and_subpiece / V10 SSA output<br/>u_821130:4<br/>def O11<br/>selected bits [0,32&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF2_F_N0(["wide_word_copy_and_subpiece / V11 SSA output<br/>register:0x0:4<br/>def O12<br/>selected bits [0,32&#41;"])
+VF2_F_N1 -->|exact identity / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / COPY / role payload / COPY / witnessed by wide_word_copy_and_subpiece / O12 COPY<br/>ram:0x821000<br/>writes register:0x0:4<br/>inputs u_821130:4| VF2_F_N0
+class VF2_F_N1 valueFlowOrigin;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```

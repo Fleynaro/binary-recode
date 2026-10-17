@@ -195,8 +195,7 @@ graph LR
 F0_V3(("insert_exact_lane_mapping / V3 local entry<br/>lane_Da<br/>[TRAVERSAL ORIGIN]"))
 class F0_V3 entryPointOrigin;
 classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V3_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: insert_exact_lane_mapping / V3 local entry<br/>lane_Da<br/>guard: unknown<br/>certainty: unknown"}}
-F0_V3 -.->|incomplete frontier| F0_V3_BACKWARD_FRONTIER_0
+F0_V3_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V3_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
@@ -233,16 +232,16 @@ Completeness: **partial**; reason: `no_caller_for_implicit_entry`; visited state
 
 ```mermaid
 graph LR
-VF0_N0(["insert_exact_lane_mapping / V2 local entry<br/>XMM0_base<br/>selected bits [0,128&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF0_FRONTIER0(["External or unresolved source frontier"])
-VF0_STOP0(["Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: insert_exact_lane_mapping / V2 local entry<br/>XMM0_base<br/>selected bits: [0,128&#41;<br/>certainty: unknown"])
-VF0_N0 -.->|unresolved dependency / source bits none to destination bits &#91;0,128&#41; / role payload / Function-entry value has no matched caller binding in the installed graph set / mapping unresolved / unknown| VF0_FRONTIER0
-VF0_N0 -.->|incomplete frontier / no_caller_for_implicit_entry / unknown| VF0_STOP0
-class VF0_N0 entryPointOrigin;
+VF0_B_N0(["insert_exact_lane_mapping / V2 local entry<br/>XMM0_base<br/>selected bits [0,128&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF0_B_FRONTIER0(["External or unresolved source frontier"])
+VF0_B_STOP0(["Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: insert_exact_lane_mapping / V2 local entry<br/>XMM0_base<br/>selected bits: [0,128&#41;<br/>certainty: unknown"])
+VF0_B_N0 -.->|unresolved dependency / source bits none to destination bits &#91;0,128&#41; / role payload / Function-entry value has no matched caller binding in the installed graph set / mapping unresolved / unknown| VF0_B_FRONTIER0
+VF0_B_N0 -.->|incomplete frontier / no_caller_for_implicit_entry / unknown| VF0_B_STOP0
+class VF0_B_N0 entryPointOrigin;
 classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-class VF0_FRONTIER0 flowFrontier;
-class VF0_STOP0 flowFrontier;
+class VF0_B_FRONTIER0 flowFrontier;
+class VF0_B_STOP0 flowFrontier;
 ```
 
 #### Forward value-flow traversal
@@ -251,20 +250,20 @@ Completeness: **complete**; reason: `none`; visited states: **3**; transitions: 
 
 ```mermaid
 graph LR
-VF0_N0(["insert_exact_lane_mapping / O2 STORE<br/>ram:0x1c801<br/>inputs 0x1:8, 0x9100:8, u_600:16<br/>selected bits [0,32&#41;"])
-VF0_N2(["insert_exact_lane_mapping / O2 STORE<br/>ram:0x1c801<br/>inputs 0x1:8, 0x9100:8, u_600:16<br/>selected bits [64,128&#41;"])
-VF0_N1(["insert_exact_lane_mapping / V1 SSA output<br/>u_600:16<br/>def O1<br/>selected bits [0,32&#41;"])
-VF0_N3(["insert_exact_lane_mapping / V1 SSA output<br/>u_600:16<br/>def O1<br/>selected bits [64,128&#41;"])
-VF0_N4(["insert_exact_lane_mapping / V2 local entry<br/>XMM0_base<br/>selected bits [0,32&#41;<br/>[TRAVERSAL ORIGIN RANGE]"])
-VF0_N5(["insert_exact_lane_mapping / V2 local entry<br/>XMM0_base<br/>selected bits [64,128&#41;<br/>[TRAVERSAL ORIGIN RANGE]"])
-VF0_N1 -->|exact identity / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by insert_exact_lane_mapping / O2 STORE<br/>ram:0x1c801<br/>inputs 0x1:8, 0x9100:8, u_600:16| VF0_N0
-VF0_N3 -->|exact identity / source bits &#91;64,128&#41; to destination bits &#91;64,128&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by insert_exact_lane_mapping / O2 STORE<br/>ram:0x1c801<br/>inputs 0x1:8, 0x9100:8, u_600:16| VF0_N2
-VF0_N4 -->|extract/compose / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / INSERT / role payload / INSERT preserves base bits below the replaced interval / witnessed by insert_exact_lane_mapping / O1 INSERT<br/>ram:0x1c800<br/>writes u_600:16<br/>inputs XMM0_base, lane_Da, 0x20:4, 0x20:4| VF0_N1
-VF0_N5 -->|extract/compose / source bits &#91;64,128&#41; to destination bits &#91;64,128&#41; / INSERT / role payload / INSERT preserves base bits above the replaced interval / witnessed by insert_exact_lane_mapping / O1 INSERT<br/>ram:0x1c800<br/>writes u_600:16<br/>inputs XMM0_base, lane_Da, 0x20:4, 0x20:4| VF0_N3
-class VF0_N0 loadStoreOperation;
-class VF0_N2 loadStoreOperation;
-class VF0_N4 entryPointOrigin;
-class VF0_N5 entryPointOrigin;
+VF0_F_N0(["insert_exact_lane_mapping / O2 STORE<br/>ram:0x1c801<br/>inputs 0x1:8, 0x9100:8, u_600:16<br/>selected bits [0,32&#41;"])
+VF0_F_N2(["insert_exact_lane_mapping / O2 STORE<br/>ram:0x1c801<br/>inputs 0x1:8, 0x9100:8, u_600:16<br/>selected bits [64,128&#41;"])
+VF0_F_N1(["insert_exact_lane_mapping / V1 SSA output<br/>u_600:16<br/>def O1<br/>selected bits [0,32&#41;"])
+VF0_F_N3(["insert_exact_lane_mapping / V1 SSA output<br/>u_600:16<br/>def O1<br/>selected bits [64,128&#41;"])
+VF0_F_N4(["insert_exact_lane_mapping / V2 local entry<br/>XMM0_base<br/>selected bits [0,32&#41;<br/>[TRAVERSAL ORIGIN RANGE]"])
+VF0_F_N5(["insert_exact_lane_mapping / V2 local entry<br/>XMM0_base<br/>selected bits [64,128&#41;<br/>[TRAVERSAL ORIGIN RANGE]"])
+VF0_F_N1 -->|exact identity / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by insert_exact_lane_mapping / O2 STORE<br/>ram:0x1c801<br/>inputs 0x1:8, 0x9100:8, u_600:16| VF0_F_N0
+VF0_F_N3 -->|exact identity / source bits &#91;64,128&#41; to destination bits &#91;64,128&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by insert_exact_lane_mapping / O2 STORE<br/>ram:0x1c801<br/>inputs 0x1:8, 0x9100:8, u_600:16| VF0_F_N2
+VF0_F_N4 -->|extract/compose / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / INSERT / role payload / INSERT preserves base bits below the replaced interval / witnessed by insert_exact_lane_mapping / O1 INSERT<br/>ram:0x1c800<br/>writes u_600:16<br/>inputs XMM0_base, lane_Da, 0x20:4, 0x20:4| VF0_F_N1
+VF0_F_N5 -->|extract/compose / source bits &#91;64,128&#41; to destination bits &#91;64,128&#41; / INSERT / role payload / INSERT preserves base bits above the replaced interval / witnessed by insert_exact_lane_mapping / O1 INSERT<br/>ram:0x1c800<br/>writes u_600:16<br/>inputs XMM0_base, lane_Da, 0x20:4, 0x20:4| VF0_F_N3
+class VF0_F_N0 loadStoreOperation;
+class VF0_F_N2 loadStoreOperation;
+class VF0_F_N4 entryPointOrigin;
+class VF0_F_N5 entryPointOrigin;
 classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
@@ -278,16 +277,16 @@ Completeness: **partial**; reason: `no_caller_for_implicit_entry`; visited state
 
 ```mermaid
 graph LR
-VF1_N0(["insert_exact_lane_mapping / V3 local entry<br/>lane_Da<br/>selected bits [0,32&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF1_FRONTIER0(["External or unresolved source frontier"])
-VF1_STOP0(["Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: insert_exact_lane_mapping / V3 local entry<br/>lane_Da<br/>selected bits: [0,32&#41;<br/>certainty: unknown"])
-VF1_N0 -.->|unresolved dependency / source bits none to destination bits &#91;0,32&#41; / role payload / Function-entry value has no matched caller binding in the installed graph set / mapping unresolved / unknown| VF1_FRONTIER0
-VF1_N0 -.->|incomplete frontier / no_caller_for_implicit_entry / unknown| VF1_STOP0
-class VF1_N0 entryPointOrigin;
+VF1_B_N0(["insert_exact_lane_mapping / V3 local entry<br/>lane_Da<br/>selected bits [0,32&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF1_B_FRONTIER0(["External or unresolved source frontier"])
+VF1_B_STOP0(["Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: insert_exact_lane_mapping / V3 local entry<br/>lane_Da<br/>selected bits: [0,32&#41;<br/>certainty: unknown"])
+VF1_B_N0 -.->|unresolved dependency / source bits none to destination bits &#91;0,32&#41; / role payload / Function-entry value has no matched caller binding in the installed graph set / mapping unresolved / unknown| VF1_B_FRONTIER0
+VF1_B_N0 -.->|incomplete frontier / no_caller_for_implicit_entry / unknown| VF1_B_STOP0
+class VF1_B_N0 entryPointOrigin;
 classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-class VF1_FRONTIER0 flowFrontier;
-class VF1_STOP0 flowFrontier;
+class VF1_B_FRONTIER0 flowFrontier;
+class VF1_B_STOP0 flowFrontier;
 ```
 
 #### Forward value-flow traversal
@@ -296,13 +295,13 @@ Completeness: **complete**; reason: `none`; visited states: **2**; transitions: 
 
 ```mermaid
 graph LR
-VF1_N0(["insert_exact_lane_mapping / O2 STORE<br/>ram:0x1c801<br/>inputs 0x1:8, 0x9100:8, u_600:16<br/>selected bits [32,64&#41;"])
-VF1_N1(["insert_exact_lane_mapping / V1 SSA output<br/>u_600:16<br/>def O1<br/>selected bits [32,64&#41;"])
-VF1_N2(["insert_exact_lane_mapping / V3 local entry<br/>lane_Da<br/>selected bits [0,32&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF1_N1 -->|exact identity / source bits &#91;32,64&#41; to destination bits &#91;32,64&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by insert_exact_lane_mapping / O2 STORE<br/>ram:0x1c801<br/>inputs 0x1:8, 0x9100:8, u_600:16| VF1_N0
-VF1_N2 -->|extract/compose / source bits &#91;0,32&#41; to destination bits &#91;32,64&#41; / INSERT / role payload / INSERT composes the selected source bits into the destination interval / witnessed by insert_exact_lane_mapping / O1 INSERT<br/>ram:0x1c800<br/>writes u_600:16<br/>inputs XMM0_base, lane_Da, 0x20:4, 0x20:4| VF1_N1
-class VF1_N0 loadStoreOperation;
-class VF1_N2 entryPointOrigin;
+VF1_F_N0(["insert_exact_lane_mapping / O2 STORE<br/>ram:0x1c801<br/>inputs 0x1:8, 0x9100:8, u_600:16<br/>selected bits [32,64&#41;"])
+VF1_F_N1(["insert_exact_lane_mapping / V1 SSA output<br/>u_600:16<br/>def O1<br/>selected bits [32,64&#41;"])
+VF1_F_N2(["insert_exact_lane_mapping / V3 local entry<br/>lane_Da<br/>selected bits [0,32&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF1_F_N1 -->|exact identity / source bits &#91;32,64&#41; to destination bits &#91;32,64&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by insert_exact_lane_mapping / O2 STORE<br/>ram:0x1c801<br/>inputs 0x1:8, 0x9100:8, u_600:16| VF1_F_N0
+VF1_F_N2 -->|extract/compose / source bits &#91;0,32&#41; to destination bits &#91;32,64&#41; / INSERT / role payload / INSERT composes the selected source bits into the destination interval / witnessed by insert_exact_lane_mapping / O1 INSERT<br/>ram:0x1c800<br/>writes u_600:16<br/>inputs XMM0_base, lane_Da, 0x20:4, 0x20:4| VF1_F_N1
+class VF1_F_N0 loadStoreOperation;
+class VF1_F_N2 entryPointOrigin;
 classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
@@ -316,20 +315,20 @@ Completeness: **partial**; reason: `no_caller_for_implicit_entry`; visited state
 
 ```mermaid
 graph LR
-VF2_N0(["insert_exact_lane_mapping / V1 SSA output<br/>u_600:16<br/>def O1<br/>selected bits [32,64&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF2_N1(["insert_exact_lane_mapping / V3 local entry<br/>lane_Da<br/>selected bits [0,32&#41;"])
-VF2_FRONTIER1(["External or unresolved source frontier"])
-VF2_STOP0(["Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: insert_exact_lane_mapping / V3 local entry<br/>lane_Da<br/>selected bits: [0,32&#41;<br/>certainty: unknown"])
-VF2_N0 -->|extract/compose / source bits &#91;0,32&#41; to destination bits &#91;32,64&#41; / INSERT / role payload / INSERT composes the selected source bits into the destination interval / witnessed by insert_exact_lane_mapping / O1 INSERT<br/>ram:0x1c800<br/>writes u_600:16<br/>inputs XMM0_base, lane_Da, 0x20:4, 0x20:4| VF2_N1
-VF2_N1 -.->|unresolved dependency / source bits none to destination bits &#91;0,32&#41; / role payload / Function-entry value has no matched caller binding in the installed graph set / mapping unresolved / unknown| VF2_FRONTIER1
-VF2_N1 -.->|incomplete frontier / no_caller_for_implicit_entry / unknown| VF2_STOP0
-class VF2_N0 valueFlowOrigin;
-class VF2_N1 entryPoint;
+VF2_B_N0(["insert_exact_lane_mapping / V1 SSA output<br/>u_600:16<br/>def O1<br/>selected bits [32,64&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF2_B_N1(["insert_exact_lane_mapping / V3 local entry<br/>lane_Da<br/>selected bits [0,32&#41;"])
+VF2_B_FRONTIER1(["External or unresolved source frontier"])
+VF2_B_STOP0(["Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: insert_exact_lane_mapping / V3 local entry<br/>lane_Da<br/>selected bits: [0,32&#41;<br/>certainty: unknown"])
+VF2_B_N0 -->|extract/compose / source bits &#91;0,32&#41; to destination bits &#91;32,64&#41; / INSERT / role payload / INSERT composes the selected source bits into the destination interval / witnessed by insert_exact_lane_mapping / O1 INSERT<br/>ram:0x1c800<br/>writes u_600:16<br/>inputs XMM0_base, lane_Da, 0x20:4, 0x20:4| VF2_B_N1
+VF2_B_N1 -.->|unresolved dependency / source bits none to destination bits &#91;0,32&#41; / role payload / Function-entry value has no matched caller binding in the installed graph set / mapping unresolved / unknown| VF2_B_FRONTIER1
+VF2_B_N1 -.->|incomplete frontier / no_caller_for_implicit_entry / unknown| VF2_B_STOP0
+class VF2_B_N0 valueFlowOrigin;
+class VF2_B_N1 entryPoint;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-class VF2_FRONTIER1 flowFrontier;
-class VF2_STOP0 flowFrontier;
+class VF2_B_FRONTIER1 flowFrontier;
+class VF2_B_STOP0 flowFrontier;
 ```
 
 #### Forward value-flow traversal
@@ -338,11 +337,11 @@ Completeness: **complete**; reason: `none`; visited states: **1**; transitions: 
 
 ```mermaid
 graph LR
-VF2_N0(["insert_exact_lane_mapping / O2 STORE<br/>ram:0x1c801<br/>inputs 0x1:8, 0x9100:8, u_600:16<br/>selected bits [32,64&#41;"])
-VF2_N1(["insert_exact_lane_mapping / V1 SSA output<br/>u_600:16<br/>def O1<br/>selected bits [32,64&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF2_N1 -->|exact identity / source bits &#91;32,64&#41; to destination bits &#91;32,64&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by insert_exact_lane_mapping / O2 STORE<br/>ram:0x1c801<br/>inputs 0x1:8, 0x9100:8, u_600:16| VF2_N0
-class VF2_N0 loadStoreOperation;
-class VF2_N1 valueFlowOrigin;
+VF2_F_N0(["insert_exact_lane_mapping / O2 STORE<br/>ram:0x1c801<br/>inputs 0x1:8, 0x9100:8, u_600:16<br/>selected bits [32,64&#41;"])
+VF2_F_N1(["insert_exact_lane_mapping / V1 SSA output<br/>u_600:16<br/>def O1<br/>selected bits [32,64&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF2_F_N1 -->|exact identity / source bits &#91;32,64&#41; to destination bits &#91;32,64&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by insert_exact_lane_mapping / O2 STORE<br/>ram:0x1c801<br/>inputs 0x1:8, 0x9100:8, u_600:16| VF2_F_N0
+class VF2_F_N0 loadStoreOperation;
+class VF2_F_N1 valueFlowOrigin;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;

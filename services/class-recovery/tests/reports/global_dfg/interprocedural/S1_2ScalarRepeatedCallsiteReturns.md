@@ -386,11 +386,11 @@ Completeness: **complete**; reason: `none`; visited states: **2**; transitions: 
 
 ```mermaid
 graph LR
-VF0_N0(["repeated_scalar_callsite_caller / V3 SSA output<br/>RCX<br/>def O1<br/>selected bits [0,64&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF0_N1(["repeated_scalar_callsite_caller / V7 constant<br/>0x111:8<br/>0x111<br/>selected bits [0,64&#41;"])
-VF0_N0 -->|exact identity / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / COPY / role payload / COPY / witnessed by repeated_scalar_callsite_caller / O1 COPY<br/>ram:0x832000<br/>writes RCX<br/>inputs 0x111:8| VF0_N1
-class VF0_N0 valueFlowOrigin;
-class VF0_N1 constantValue;
+VF0_B_N0(["repeated_scalar_callsite_caller / V3 SSA output<br/>RCX<br/>def O1<br/>selected bits [0,64&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF0_B_N1(["repeated_scalar_callsite_caller / V7 constant<br/>0x111:8<br/>0x111<br/>selected bits [0,64&#41;"])
+VF0_B_N0 -->|exact identity / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / COPY / role payload / COPY / witnessed by repeated_scalar_callsite_caller / O1 COPY<br/>ram:0x832000<br/>writes RCX<br/>inputs 0x111:8| VF0_B_N1
+class VF0_B_N0 valueFlowOrigin;
+class VF0_B_N1 constantValue;
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
@@ -402,17 +402,17 @@ Completeness: **complete**; reason: `none`; visited states: **5**; transitions: 
 
 ```mermaid
 graph LR
-VF0_N4(["scalar_increment_callee / V1 SSA output<br/>RAX<br/>def O1<br/>selected bits [0,64&#41;"])
-VF0_N2(["scalar_increment_callee / V2 local entry<br/>RCX<br/>selected bits [0,64&#41;"])
-VF0_N1(["repeated_scalar_callsite_caller / V1 call effect<br/>RAX<br/>def O2<br/>selected bits [0,64&#41;"])
-VF0_N3(["repeated_scalar_callsite_caller / V3 SSA output<br/>RCX<br/>def O1<br/>selected bits [0,64&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF0_N0(["repeated_scalar_callsite_caller / V4 SSA output<br/>u_832100:8<br/>def O3<br/>selected bits [0,64&#41;"])
-VF0_N1 -.->|exact identity / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / COPY / role payload / COPY / may / calls repeated_scalar_callsite_caller@ram:8593408/g:2/call:8593408:1 / witnessed by repeated_scalar_callsite_caller / O3 COPY<br/>ram:0x832000<br/>writes u_832100:8<br/>inputs RAX| VF0_N0
-VF0_N3 -.->|exact identity / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / role payload / Resolved interprocedural path carries selected value bits unchanged / may / calls repeated_scalar_callsite_caller@ram:8593408/g:2/call:8593408:1 / witnessed by repeated_scalar_callsite_caller / O2 CALL<br/>ram:0x832000<br/>inputs 0x832100:8| VF0_N2
-VF0_N4 -.->|exact identity / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / role payload / Resolved interprocedural path carries selected value bits unchanged / may / calls repeated_scalar_callsite_caller@ram:8593408/g:2/call:8593408:1 / witnessed by repeated_scalar_callsite_caller / O2 CALL<br/>ram:0x832000<br/>inputs 0x832100:8| VF0_N1
-VF0_N2 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / INT_ADD / role payload / INT_ADD carry/borrow support; destination bits are computed / conservative support / may / calls repeated_scalar_callsite_caller@ram:8593408/g:2/call:8593408:1 / witnessed by scalar_increment_callee / O1 INT_ADD<br/>ram:0x832100<br/>writes RAX<br/>inputs RCX, 0x1:8| VF0_N4
-class VF0_N2 entryPoint;
-class VF0_N3 valueFlowOrigin;
+VF0_F_N4(["scalar_increment_callee / V1 SSA output<br/>RAX<br/>def O1<br/>selected bits [0,64&#41;"])
+VF0_F_N2(["scalar_increment_callee / V2 local entry<br/>RCX<br/>selected bits [0,64&#41;"])
+VF0_F_N1(["repeated_scalar_callsite_caller / V1 call effect<br/>RAX<br/>def O2<br/>selected bits [0,64&#41;"])
+VF0_F_N3(["repeated_scalar_callsite_caller / V3 SSA output<br/>RCX<br/>def O1<br/>selected bits [0,64&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF0_F_N0(["repeated_scalar_callsite_caller / V4 SSA output<br/>u_832100:8<br/>def O3<br/>selected bits [0,64&#41;"])
+VF0_F_N1 -.->|exact identity / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / COPY / role payload / COPY / may / calls repeated_scalar_callsite_caller@ram:8593408/g:2/call:8593408:1 / witnessed by repeated_scalar_callsite_caller / O3 COPY<br/>ram:0x832000<br/>writes u_832100:8<br/>inputs RAX| VF0_F_N0
+VF0_F_N3 -.->|exact identity / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / role payload / Resolved interprocedural path carries selected value bits unchanged / may / calls repeated_scalar_callsite_caller@ram:8593408/g:2/call:8593408:1 / witnessed by repeated_scalar_callsite_caller / O2 CALL<br/>ram:0x832000<br/>inputs 0x832100:8| VF0_F_N2
+VF0_F_N4 -.->|exact identity / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / role payload / Resolved interprocedural path carries selected value bits unchanged / may / calls repeated_scalar_callsite_caller@ram:8593408/g:2/call:8593408:1 / witnessed by repeated_scalar_callsite_caller / O2 CALL<br/>ram:0x832000<br/>inputs 0x832100:8| VF0_F_N1
+VF0_F_N2 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / INT_ADD / role payload / INT_ADD carry/borrow support; destination bits are computed / conservative support / may / calls repeated_scalar_callsite_caller@ram:8593408/g:2/call:8593408:1 / witnessed by scalar_increment_callee / O1 INT_ADD<br/>ram:0x832100<br/>writes RAX<br/>inputs RCX, 0x1:8| VF0_F_N4
+class VF0_F_N2 entryPoint;
+class VF0_F_N3 valueFlowOrigin;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
@@ -426,21 +426,21 @@ Completeness: **complete**; reason: `none`; visited states: **6**; transitions: 
 
 ```mermaid
 graph LR
-VF1_N4(["scalar_increment_callee / V1 SSA output<br/>RAX<br/>def O1<br/>selected bits [0,64&#41;"])
-VF1_N0(["scalar_increment_callee / V2 local entry<br/>RCX<br/>selected bits [0,64&#41;"])
-VF1_N5(["scalar_increment_callee / V3 constant<br/>0x1:8<br/>0x1<br/>selected bits [0,64&#41;"])
-VF1_N3(["repeated_scalar_callsite_caller / V2 call effect<br/>RAX<br/>def O5<br/>selected bits [0,64&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF1_N1(["repeated_scalar_callsite_caller / V5 SSA output<br/>RCX<br/>def O4<br/>selected bits [0,64&#41;"])
-VF1_N2(["repeated_scalar_callsite_caller / V9 constant<br/>0x222:8<br/>0x222<br/>selected bits [0,64&#41;"])
-VF1_N0 -.->|exact identity / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / role payload / Resolved interprocedural path carries selected value bits unchanged / may / guard target&#40;scalar_increment_callee@ram:8593664&#41; / calls repeated_scalar_callsite_caller@ram:8593408/g:2/call:8593408:4 / witnessed by repeated_scalar_callsite_caller / O5 CALL<br/>ram:0x832000<br/>inputs 0x832100:8| VF1_N1
-VF1_N1 -.->|exact identity / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / COPY / role payload / COPY / may / guard target&#40;scalar_increment_callee@ram:8593664&#41; / calls repeated_scalar_callsite_caller@ram:8593408/g:2/call:8593408:4 / witnessed by repeated_scalar_callsite_caller / O4 COPY<br/>ram:0x832000<br/>writes RCX<br/>inputs 0x222:8| VF1_N2
-VF1_N3 -.->|exact identity / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / role payload / Resolved interprocedural path carries selected value bits unchanged / may / guard target&#40;scalar_increment_callee@ram:8593664&#41; / calls repeated_scalar_callsite_caller@ram:8593408/g:2/call:8593408:4 / witnessed by repeated_scalar_callsite_caller / O5 CALL<br/>ram:0x832000<br/>inputs 0x832100:8| VF1_N4
-VF1_N4 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / INT_ADD / role payload / INT_ADD output may depend on all lower input bits / conservative support / may / guard target&#40;scalar_increment_callee@ram:8593664&#41; / calls repeated_scalar_callsite_caller@ram:8593408/g:2/call:8593408:4 / witnessed by scalar_increment_callee / O1 INT_ADD<br/>ram:0x832100<br/>writes RAX<br/>inputs RCX, 0x1:8| VF1_N0
-VF1_N4 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / INT_ADD / role payload / INT_ADD output may depend on all lower input bits / conservative support / may / guard target&#40;scalar_increment_callee@ram:8593664&#41; / calls repeated_scalar_callsite_caller@ram:8593408/g:2/call:8593408:4 / witnessed by scalar_increment_callee / O1 INT_ADD<br/>ram:0x832100<br/>writes RAX<br/>inputs RCX, 0x1:8| VF1_N5
-class VF1_N0 entryPoint;
-class VF1_N2 constantValue;
-class VF1_N3 valueFlowOrigin;
-class VF1_N5 constantValue;
+VF1_B_N4(["scalar_increment_callee / V1 SSA output<br/>RAX<br/>def O1<br/>selected bits [0,64&#41;"])
+VF1_B_N0(["scalar_increment_callee / V2 local entry<br/>RCX<br/>selected bits [0,64&#41;"])
+VF1_B_N5(["scalar_increment_callee / V3 constant<br/>0x1:8<br/>0x1<br/>selected bits [0,64&#41;"])
+VF1_B_N3(["repeated_scalar_callsite_caller / V2 call effect<br/>RAX<br/>def O5<br/>selected bits [0,64&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF1_B_N1(["repeated_scalar_callsite_caller / V5 SSA output<br/>RCX<br/>def O4<br/>selected bits [0,64&#41;"])
+VF1_B_N2(["repeated_scalar_callsite_caller / V9 constant<br/>0x222:8<br/>0x222<br/>selected bits [0,64&#41;"])
+VF1_B_N0 -.->|exact identity / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / role payload / Resolved interprocedural path carries selected value bits unchanged / may / guard target&#40;scalar_increment_callee@ram:8593664&#41; / calls repeated_scalar_callsite_caller@ram:8593408/g:2/call:8593408:4 / witnessed by repeated_scalar_callsite_caller / O5 CALL<br/>ram:0x832000<br/>inputs 0x832100:8| VF1_B_N1
+VF1_B_N1 -.->|exact identity / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / COPY / role payload / COPY / may / guard target&#40;scalar_increment_callee@ram:8593664&#41; / calls repeated_scalar_callsite_caller@ram:8593408/g:2/call:8593408:4 / witnessed by repeated_scalar_callsite_caller / O4 COPY<br/>ram:0x832000<br/>writes RCX<br/>inputs 0x222:8| VF1_B_N2
+VF1_B_N3 -.->|exact identity / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / role payload / Resolved interprocedural path carries selected value bits unchanged / may / guard target&#40;scalar_increment_callee@ram:8593664&#41; / calls repeated_scalar_callsite_caller@ram:8593408/g:2/call:8593408:4 / witnessed by repeated_scalar_callsite_caller / O5 CALL<br/>ram:0x832000<br/>inputs 0x832100:8| VF1_B_N4
+VF1_B_N4 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / INT_ADD / role payload / INT_ADD output may depend on all lower input bits / conservative support / may / guard target&#40;scalar_increment_callee@ram:8593664&#41; / calls repeated_scalar_callsite_caller@ram:8593408/g:2/call:8593408:4 / witnessed by scalar_increment_callee / O1 INT_ADD<br/>ram:0x832100<br/>writes RAX<br/>inputs RCX, 0x1:8| VF1_B_N0
+VF1_B_N4 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / INT_ADD / role payload / INT_ADD output may depend on all lower input bits / conservative support / may / guard target&#40;scalar_increment_callee@ram:8593664&#41; / calls repeated_scalar_callsite_caller@ram:8593408/g:2/call:8593408:4 / witnessed by scalar_increment_callee / O1 INT_ADD<br/>ram:0x832100<br/>writes RAX<br/>inputs RCX, 0x1:8| VF1_B_N5
+class VF1_B_N0 entryPoint;
+class VF1_B_N2 constantValue;
+class VF1_B_N3 valueFlowOrigin;
+class VF1_B_N5 constantValue;
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
@@ -453,10 +453,10 @@ Completeness: **complete**; reason: `none`; visited states: **2**; transitions: 
 
 ```mermaid
 graph LR
-VF1_N1(["repeated_scalar_callsite_caller / V2 call effect<br/>RAX<br/>def O5<br/>selected bits [0,64&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF1_N0(["repeated_scalar_callsite_caller / V6 SSA output<br/>u_832108:8<br/>def O6<br/>selected bits [0,64&#41;"])
-VF1_N1 -->|exact identity / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / COPY / role payload / COPY / witnessed by repeated_scalar_callsite_caller / O6 COPY<br/>ram:0x832000<br/>writes u_832108:8<br/>inputs RAX| VF1_N0
-class VF1_N1 valueFlowOrigin;
+VF1_F_N1(["repeated_scalar_callsite_caller / V2 call effect<br/>RAX<br/>def O5<br/>selected bits [0,64&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF1_F_N0(["repeated_scalar_callsite_caller / V6 SSA output<br/>u_832108:8<br/>def O6<br/>selected bits [0,64&#41;"])
+VF1_F_N1 -->|exact identity / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / COPY / role payload / COPY / witnessed by repeated_scalar_callsite_caller / O6 COPY<br/>ram:0x832000<br/>writes u_832108:8<br/>inputs RAX| VF1_F_N0
+class VF1_F_N1 valueFlowOrigin;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```

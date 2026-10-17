@@ -672,8 +672,7 @@ classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V3_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: late_may_target_driver / V19 constant<br/>0x1:4<br/>0x1<br/>guard: unknown<br/>certainty: unknown"}}
-F0_V19 -.->|incomplete frontier| F0_V3_BACKWARD_FRONTIER_0
+F0_V3_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V3_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
@@ -693,8 +692,7 @@ F0_V3 -->|value / def-use / must| F0_O4
 F0_V4 -->|control / must| F0_O5
 F0_O4 -->|value / def-use / must| F0_V4
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V3_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>node: late_may_target_driver / O5 CBRANCH<br/>ram:0xd63000<br/>inputs 0xd63003:8, u_d6310c:1<br/>guard: unknown<br/>certainty: unknown"}}
-F0_O5 -.->|incomplete frontier| F0_V3_FORWARD_FRONTIER_0
+F0_V3_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V3_FORWARD_FRONTIER_0 traversalFrontier;
 ```
@@ -787,8 +785,7 @@ classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef globalMemory fill:#cfe2f3,stroke:#3d85c6,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V25_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unknown_memory_effect<br/>node: late_may_target_driver / V16 local entry<br/>RCX<br/>guard: unknown<br/>certainty: unknown"}}
-F0_V16 -.->|incomplete frontier| F0_V25_BACKWARD_FRONTIER_0
+F0_V25_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unknown_memory_effect<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V25_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
@@ -816,8 +813,7 @@ F2_O1 -->|value / def-use / must / unknown&#40;call_context_guard&#41; / call ch
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V25_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>node: late_may_target_mutator_B / O2 STORE<br/>ram:0xd63201<br/>inputs 0x1:8, u_d63300:8, 0x2:4<br/>guard: unknown<br/>certainty: unknown"}}
-F2_O2 -.->|incomplete frontier| F0_V25_FORWARD_FRONTIER_0
+F0_V25_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V25_FORWARD_FRONTIER_0 traversalFrontier;
 ```

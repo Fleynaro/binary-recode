@@ -441,8 +441,7 @@ graph LR
 F0_V3(("global_slot_writer_A / V3 local entry<br/>RCX<br/>[TRAVERSAL ORIGIN]"))
 class F0_V3 entryPointOrigin;
 classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V3_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: global_slot_writer_A / V3 local entry<br/>RCX<br/>guard: unknown<br/>certainty: unknown"}}
-F0_V3 -.->|incomplete frontier| F0_V3_BACKWARD_FRONTIER_0
+F0_V3_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V3_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
@@ -478,8 +477,7 @@ F0_O1 -.->|global memory contents / may / unknown&#40;global_memory_execution_co
 classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef globalMemory fill:#cfe2f3,stroke:#3d85c6,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
-F0_V3_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: global_memory_order_unknown<br/>node: global_slot_reader / V3 SSA output<br/>u_952110:4<br/>def O3<br/>guard: unknown<br/>certainty: unknown"}}
-F2_V3 -.->|incomplete frontier| F0_V3_FORWARD_FRONTIER_0
+F0_V3_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: global_memory_order_unknown<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V3_FORWARD_FRONTIER_0 traversalFrontier;
 ```
@@ -495,8 +493,7 @@ graph LR
 F1_V3(("global_slot_writer_B / V3 local entry<br/>RDX<br/>[TRAVERSAL ORIGIN]"))
 class F1_V3 entryPointOrigin;
 classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
-F1_V3_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: global_slot_writer_B / V3 local entry<br/>RDX<br/>guard: unknown<br/>certainty: unknown"}}
-F1_V3 -.->|incomplete frontier| F1_V3_BACKWARD_FRONTIER_0
+F1_V3_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F1_V3_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
@@ -532,8 +529,7 @@ F1_O1 -.->|global memory contents / may / unknown&#40;global_memory_execution_co
 classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef globalMemory fill:#cfe2f3,stroke:#3d85c6,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
-F1_V3_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: global_memory_order_unknown<br/>node: global_slot_reader / V3 SSA output<br/>u_952110:4<br/>def O3<br/>guard: unknown<br/>certainty: unknown"}}
-F2_V3 -.->|incomplete frontier| F1_V3_FORWARD_FRONTIER_0
+F1_V3_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: global_memory_order_unknown<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F1_V3_FORWARD_FRONTIER_0 traversalFrontier;
 ```

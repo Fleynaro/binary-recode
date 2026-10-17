@@ -580,8 +580,7 @@ F0_V17 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_O27
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V32_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: irreducible_state_machine / V24 local entry<br/>left_input<br/>guard: unknown<br/>certainty: unknown"}}
-F0_V24 -.->|incomplete frontier| F0_V32_BACKWARD_FRONTIER_0
+F0_V32_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V32_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
@@ -656,8 +655,7 @@ F0_O27 -->|value / def-use / must / &#40;value:v9&#91;register:152:4&#93; != 0x0
 F0_O27 -->|value / def-use / must| F0_V17
 F0_O27 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_V17
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V32_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: loop_reaching_definition_cycle<br/>node: irreducible_state_machine / O10 CBRANCH<br/>ram:0x8009<br/>inputs 0x8021:8, condition<br/>guard: unknown<br/>certainty: unknown"}}
-F0_O10 -.->|incomplete frontier| F0_V32_FORWARD_FRONTIER_0
+F0_V32_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: loop_reaching_definition_cycle<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V32_FORWARD_FRONTIER_0 traversalFrontier;
 ```

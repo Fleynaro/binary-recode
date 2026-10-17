@@ -238,8 +238,7 @@ F0_V1 -->|value / def-use / must / register:16:8 != 0x0:8| F0_O1
 F0_V1 -->|value / def-use / must / register:16:8 == 0x0:8| F0_O1
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V9_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: parallel_edge_owner / V5 local entry<br/>RCX<br/>guard: unknown<br/>certainty: unknown"}}
-F0_V5 -.->|incomplete frontier| F0_V9_BACKWARD_FRONTIER_0
+F0_V9_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V9_BACKWARD_FRONTIER_0 traversalFrontier;
 ```

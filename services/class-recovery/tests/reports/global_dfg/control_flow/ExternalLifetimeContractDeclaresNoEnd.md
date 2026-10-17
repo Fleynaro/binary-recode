@@ -256,8 +256,7 @@ classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V3_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: external_lifetime_contract_reader / V10 constant<br/>0x1:8<br/>0x1<br/>guard: unknown<br/>certainty: unknown"}}
-F0_V10 -.->|incomplete frontier| F0_V3_BACKWARD_FRONTIER_0
+F0_V3_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V3_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
@@ -275,8 +274,7 @@ F0_O4["external_lifetime_contract_reader / O4 COPY<br/>ram:0xd54000<br/>writes u
 F0_V3 -->|value / def-use / must| F0_O4
 F0_O4 -->|value / def-use / must| F0_V4
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V3_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>node: external_lifetime_contract_reader / V4 SSA output<br/>u_d5410c:4<br/>def O4<br/>guard: unknown<br/>certainty: unknown"}}
-F0_V4 -.->|incomplete frontier| F0_V3_FORWARD_FRONTIER_0
+F0_V3_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V3_FORWARD_FRONTIER_0 traversalFrontier;
 ```
@@ -321,8 +319,7 @@ classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V6_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unknown_memory_effect<br/>node: external_lifetime_contract_reader / V11 constant<br/>0xf14000:8<br/>0xf14000<br/>guard: unknown<br/>certainty: unknown"}}
-F0_V11 -.->|incomplete frontier| F0_V6_BACKWARD_FRONTIER_0
+F0_V6_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unknown_memory_effect<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V6_BACKWARD_FRONTIER_0 traversalFrontier;
 ```

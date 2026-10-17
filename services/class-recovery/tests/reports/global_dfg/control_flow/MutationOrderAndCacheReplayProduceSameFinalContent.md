@@ -201,8 +201,7 @@ class F0_V1 traversalOrigin;
 F0_O2["late_body_dispatch_caller / O2 CALLIND<br/>ram:0x92d001<br/>inputs RAX"]
 F0_V1 -->|value / def-use / must| F0_O2
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V1_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>node: late_body_dispatch_caller / O2 CALLIND<br/>ram:0x92d001<br/>inputs RAX<br/>guard: unknown<br/>certainty: unknown"}}
-F0_O2 -.->|incomplete frontier| F0_V1_FORWARD_FRONTIER_0
+F0_V1_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V1_FORWARD_FRONTIER_0 traversalFrontier;
 ```

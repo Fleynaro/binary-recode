@@ -601,8 +601,7 @@ F0_V7 -.->|call input / may / value:v2&#91;u_13018:4&#93; == 0x2:4| F2_V4
 F0_V7 -.->|call input / may / value:v2&#91;u_12018:4&#93; == 0x1:4| F1_V4
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V7_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: handle_vehicle / V4 local entry<br/>entity<br/>guard: unknown<br/>certainty: unknown"}}
-F1_V4 -.->|incomplete frontier| F0_V7_BACKWARD_FRONTIER_0
+F0_V7_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V7_BACKWARD_FRONTIER_0 traversalFrontier;
 ```

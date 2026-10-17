@@ -114,17 +114,22 @@ These are requirements for the implementation, not descriptions of existing APIs
 #### G06 implementation progress — 2026-10-17
 
 The Global DFG service now solves complete no-write recursive call closures with an iterative descending memory-space
-summary and resolves exact direct CALL/RETURN register-relay chains iteratively with one matched frame per call site.
+summary and resolves exact CALL/RETURN register-relay chains iteratively with one matched frame per call site. A
+transit body may use CALL or CALLIND; indirect candidate sets remain pinned to the query snapshot and are expanded by
+the general resolver unless one exhaustive candidate itself proves another relay.
 The query policy retains a recursive reference mode for differential checks. A 10,000-function relay test verifies
 stack-safe return resolution and distinct continuations for two root call sites; an ungrounded relay cycle remains
 Unknown. This is a conservative subset, not completion of G06: general value-producing recursive SCCs, branch- and
-indirect-call return summaries, shared value/memory SCC lattices, certification invalidation, and broader differential
-coverage remain open. P8 must not be marked complete until those cases and the exception/tail-transfer negatives pass.
+branch return summaries, general multi-target/open-target indirect summaries, shared value/memory SCC lattices,
+certification invalidation, and broader differential coverage remain open. P8 must not be marked complete until those
+cases and the exception/tail-transfer negatives pass.
 
-The return-relay fast path now has explicit negative coverage for a transit `CALLIND`, a modeled exceptional CFG edge,
-and a tail-adjustor `JMP`. The first two compare their result alternatives, guards, certainty, unresolved state, and
-provenance against the recursive reference; all three assert that the relay-summary span is absent. These tests bound
-the current optimization and do not close the broader G10 exceptional-transfer or machine-alias requirements.
+The return-relay fast path accepts a structurally exact `CALLIND; RETURN` body but leaves candidate selection to the
+pinned target overlay and general resolver. Coverage changes the overlay from one closed candidate to two, then to two
+plus a residual unknown target; all return alternatives and their provenance are compared with the recursive
+reference, and reports visualize both known routes beside the open frontier. A modeled exceptional CFG edge and a
+tail-adjustor `JMP` remain negative cases for the value-only summary; these tests do not close the broader G10
+exceptional-transfer or machine-alias requirements.
 
 G01-G05 and G08 are architectural prerequisites for a durable whole-program model. G06/G07/G10 must land before the associated advanced fixture gates are declared complete. An initial useful model may precede them but must expose the exact missing capability.
 

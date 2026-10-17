@@ -601,8 +601,7 @@ F2_O1 -.->|call input / may / &#40;target&#40;fx_relay_top@ram:8720640&#41; &amp
 F3_V1 -.->|call effect / return state / may / &#40;target&#40;fx_relay_top@ram:8720640&#41; &amp;&amp; target&#40;fx_relay_middle@ram:8720896&#41; &amp;&amp; target&#40;fx_relay_leaf@ram:8721152&#41;&#41;| F3_O1
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F3_V1_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: fx_relay_user / O1 CALL<br/>ram:0x851000<br/>inputs 0x851100:8<br/>guard: unknown<br/>certainty: unknown"}}
-F3_O1 -.->|incomplete frontier| F3_V1_BACKWARD_FRONTIER_0
+F3_V1_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F3_V1_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
@@ -641,22 +640,22 @@ Completeness: **partial**; reason: `call_boundary_value_unmaterialized`; visited
 
 ```mermaid
 graph LR
-VF0_N1(["fx_relay_leaf / V3 SSA output<br/>RAX<br/>def O3<br/>selected bits [0,64&#41;"])
-VF0_N2(["fx_relay_leaf / V4 local entry<br/>RCX<br/>selected bits [0,64&#41;"])
-VF0_N0(["fx_relay_user / V1 call effect<br/>RAX<br/>def O1<br/>selected bits [0,64&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF0_FRONTIER2(["External or unresolved source frontier"])
-VF0_STOP0(["Traversal frontier<br/>reason: call_boundary_value_unmaterialized<br/>node: fx_relay_user / V1 call effect<br/>RAX<br/>def O1<br/>selected bits: [0,64&#41;<br/>guard: unknown<br/>certainty: unknown"])
-VF0_N0 -.->|exact identity / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / role payload / Resolved interprocedural path carries selected value bits unchanged / may / guard &#40;target&#40;fx_relay_top@ram:8720640&#41; &amp;&amp; target&#40;fx_relay_middle@ram:8720896&#41; &amp;&amp; target&#40;fx_relay_leaf@ram:8721152&#41;&#41; / calls fx_relay_user@ram:8720384/g:4/call:8720384:0 -&gt; fx_relay_top@ram:8720640/g:3/call:8720640:0 -&gt; fx_relay_middle@ram:8720896/g:2/call:8720896:0 / witnessed by fx_relay_user / O1 CALL<br/>ram:0x851000<br/>inputs 0x851100:8, fx_relay_top / O1 CALL<br/>ram:0x851100<br/>inputs 0x851200:8, fx_relay_middle / O1 CALL<br/>ram:0x851200<br/>inputs 0x851300:8| VF0_N1
-VF0_N1 -.->|exact identity / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / COPY / role payload / COPY / may / guard &#40;target&#40;fx_relay_top@ram:8720640&#41; &amp;&amp; target&#40;fx_relay_middle@ram:8720896&#41; &amp;&amp; target&#40;fx_relay_leaf@ram:8721152&#41;&#41; / calls fx_relay_user@ram:8720384/g:4/call:8720384:0 -&gt; fx_relay_top@ram:8720640/g:3/call:8720640:0 -&gt; fx_relay_middle@ram:8720896/g:2/call:8720896:0 / witnessed by fx_relay_leaf / O3 COPY<br/>ram:0x851302<br/>writes RAX<br/>inputs RCX| VF0_N2
-VF0_N2 -.->|unresolved dependency / source bits none to destination bits &#91;0,64&#41; / CALL / role payload / CALL relay reached an implicit caller value with no persistent SSA node / mapping unresolved / unknown / guard &#40;target&#40;fx_relay_top@ram:8720640&#41; &amp;&amp; target&#40;fx_relay_middle@ram:8720896&#41; &amp;&amp; target&#40;fx_relay_leaf@ram:8721152&#41;&#41; / calls fx_relay_user@ram:8720384/g:4/call:8720384:0 -&gt; fx_relay_top@ram:8720640/g:3/call:8720640:0 -&gt; fx_relay_middle@ram:8720896/g:2/call:8720896:0 / witnessed by fx_relay_user / O1 CALL<br/>ram:0x851000<br/>inputs 0x851100:8, fx_relay_middle / O1 CALL<br/>ram:0x851200<br/>inputs 0x851300:8, fx_relay_top / O1 CALL<br/>ram:0x851100<br/>inputs 0x851200:8| VF0_FRONTIER2
-VF0_N0 -.->|incomplete frontier / call_boundary_value_unmaterialized / unknown| VF0_STOP0
-class VF0_N0 valueFlowOrigin;
-class VF0_N2 entryPoint;
+VF0_B_N1(["fx_relay_leaf / V3 SSA output<br/>RAX<br/>def O3<br/>selected bits [0,64&#41;"])
+VF0_B_N2(["fx_relay_leaf / V4 local entry<br/>RCX<br/>selected bits [0,64&#41;"])
+VF0_B_N0(["fx_relay_user / V1 call effect<br/>RAX<br/>def O1<br/>selected bits [0,64&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF0_B_FRONTIER2(["External or unresolved source frontier"])
+VF0_B_STOP0(["Traversal frontier<br/>reason: call_boundary_value_unmaterialized<br/>node: fx_relay_user / V1 call effect<br/>RAX<br/>def O1<br/>selected bits: [0,64&#41;<br/>guard: unknown<br/>certainty: unknown"])
+VF0_B_N0 -.->|exact identity / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / role payload / Resolved interprocedural path carries selected value bits unchanged / may / guard &#40;target&#40;fx_relay_top@ram:8720640&#41; &amp;&amp; target&#40;fx_relay_middle@ram:8720896&#41; &amp;&amp; target&#40;fx_relay_leaf@ram:8721152&#41;&#41; / calls fx_relay_user@ram:8720384/g:4/call:8720384:0 -&gt; fx_relay_top@ram:8720640/g:3/call:8720640:0 -&gt; fx_relay_middle@ram:8720896/g:2/call:8720896:0 / witnessed by fx_relay_user / O1 CALL<br/>ram:0x851000<br/>inputs 0x851100:8, fx_relay_top / O1 CALL<br/>ram:0x851100<br/>inputs 0x851200:8, fx_relay_middle / O1 CALL<br/>ram:0x851200<br/>inputs 0x851300:8| VF0_B_N1
+VF0_B_N1 -.->|exact identity / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / COPY / role payload / COPY / may / guard &#40;target&#40;fx_relay_top@ram:8720640&#41; &amp;&amp; target&#40;fx_relay_middle@ram:8720896&#41; &amp;&amp; target&#40;fx_relay_leaf@ram:8721152&#41;&#41; / calls fx_relay_user@ram:8720384/g:4/call:8720384:0 -&gt; fx_relay_top@ram:8720640/g:3/call:8720640:0 -&gt; fx_relay_middle@ram:8720896/g:2/call:8720896:0 / witnessed by fx_relay_leaf / O3 COPY<br/>ram:0x851302<br/>writes RAX<br/>inputs RCX| VF0_B_N2
+VF0_B_N2 -.->|unresolved dependency / source bits none to destination bits &#91;0,64&#41; / CALL / role payload / CALL relay reached an implicit caller value with no persistent SSA node / mapping unresolved / unknown / guard &#40;target&#40;fx_relay_top@ram:8720640&#41; &amp;&amp; target&#40;fx_relay_middle@ram:8720896&#41; &amp;&amp; target&#40;fx_relay_leaf@ram:8721152&#41;&#41; / calls fx_relay_user@ram:8720384/g:4/call:8720384:0 -&gt; fx_relay_top@ram:8720640/g:3/call:8720640:0 -&gt; fx_relay_middle@ram:8720896/g:2/call:8720896:0 / witnessed by fx_relay_user / O1 CALL<br/>ram:0x851000<br/>inputs 0x851100:8, fx_relay_middle / O1 CALL<br/>ram:0x851200<br/>inputs 0x851300:8, fx_relay_top / O1 CALL<br/>ram:0x851100<br/>inputs 0x851200:8| VF0_B_FRONTIER2
+VF0_B_N0 -.->|incomplete frontier / call_boundary_value_unmaterialized / unknown| VF0_B_STOP0
+class VF0_B_N0 valueFlowOrigin;
+class VF0_B_N2 entryPoint;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-class VF0_FRONTIER2 flowFrontier;
-class VF0_STOP0 flowFrontier;
+class VF0_B_FRONTIER2 flowFrontier;
+class VF0_B_STOP0 flowFrontier;
 ```
 
 #### Forward value-flow traversal
@@ -665,10 +664,10 @@ Completeness: **complete**; reason: `none`; visited states: **2**; transitions: 
 
 ```mermaid
 graph LR
-VF0_N1(["fx_relay_user / V1 call effect<br/>RAX<br/>def O1<br/>selected bits [0,64&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF0_N0(["fx_relay_user / V2 SSA output<br/>u_851100:8<br/>def O2<br/>selected bits [0,64&#41;"])
-VF0_N1 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / INT_ADD / role payload / INT_ADD carry/borrow support; destination bits are computed / conservative support / witnessed by fx_relay_user / O2 INT_ADD<br/>ram:0x851001<br/>writes u_851100:8<br/>inputs RAX, 0x8:8| VF0_N0
-class VF0_N1 valueFlowOrigin;
+VF0_F_N1(["fx_relay_user / V1 call effect<br/>RAX<br/>def O1<br/>selected bits [0,64&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF0_F_N0(["fx_relay_user / V2 SSA output<br/>u_851100:8<br/>def O2<br/>selected bits [0,64&#41;"])
+VF0_F_N1 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / INT_ADD / role payload / INT_ADD carry/borrow support; destination bits are computed / conservative support / witnessed by fx_relay_user / O2 INT_ADD<br/>ram:0x851001<br/>writes u_851100:8<br/>inputs RAX, 0x8:8| VF0_F_N0
+class VF0_F_N1 valueFlowOrigin;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```

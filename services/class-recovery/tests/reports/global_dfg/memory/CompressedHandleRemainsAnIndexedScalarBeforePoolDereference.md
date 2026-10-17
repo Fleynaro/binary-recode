@@ -265,8 +265,7 @@ classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V2_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: compressed_handle_reader / V11 constant<br/>0x1:8<br/>0x1<br/>guard: unknown<br/>certainty: unknown"}}
-F0_V11 -.->|incomplete frontier| F0_V2_BACKWARD_FRONTIER_0
+F0_V2_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V2_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
@@ -321,16 +320,16 @@ Completeness: **partial**; reason: `unresolved_memory_content_range`; visited st
 
 ```mermaid
 graph LR
-VF0_N0(["compressed_handle_reader / V2 SSA output<br/>u_a44108:4<br/>def O2<br/>selected bits [0,32&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF0_FRONTIER0(["External or unresolved source frontier"])
-VF0_STOP0(["Traversal frontier<br/>reason: unresolved_memory_content_range<br/>node: compressed_handle_reader / V2 SSA output<br/>u_a44108:4<br/>def O2<br/>selected bits: [0,32&#41;<br/>guard: unknown<br/>certainty: unknown"])
-VF0_N0 -.->|unresolved dependency / source bits none to destination bits &#91;0,32&#41; / LOAD / role payload / LOAD is a memory-content frontier until a range-aware predecessor is proven / mapping unresolved / unknown / witnessed by compressed_handle_reader / O2 LOAD<br/>ram:0xa44000<br/>writes u_a44108:4<br/>inputs 0x1:8, u_a44100:8| VF0_FRONTIER0
-VF0_N0 -.->|incomplete frontier / unresolved_memory_content_range / unknown| VF0_STOP0
-class VF0_N0 valueFlowOrigin;
+VF0_B_N0(["compressed_handle_reader / V2 SSA output<br/>u_a44108:4<br/>def O2<br/>selected bits [0,32&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF0_B_FRONTIER0(["External or unresolved source frontier"])
+VF0_B_STOP0(["Traversal frontier<br/>reason: unresolved_memory_content_range<br/>node: compressed_handle_reader / V2 SSA output<br/>u_a44108:4<br/>def O2<br/>selected bits: [0,32&#41;<br/>guard: unknown<br/>certainty: unknown"])
+VF0_B_N0 -.->|unresolved dependency / source bits none to destination bits &#91;0,32&#41; / LOAD / role payload / LOAD is a memory-content frontier until a range-aware predecessor is proven / mapping unresolved / unknown / witnessed by compressed_handle_reader / O2 LOAD<br/>ram:0xa44000<br/>writes u_a44108:4<br/>inputs 0x1:8, u_a44100:8| VF0_B_FRONTIER0
+VF0_B_N0 -.->|incomplete frontier / unresolved_memory_content_range / unknown| VF0_B_STOP0
+class VF0_B_N0 valueFlowOrigin;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-class VF0_FRONTIER0 flowFrontier;
-class VF0_STOP0 flowFrontier;
+class VF0_B_FRONTIER0 flowFrontier;
+class VF0_B_STOP0 flowFrontier;
 ```
 
 #### Forward value-flow traversal
@@ -339,16 +338,16 @@ Completeness: **complete**; reason: `none`; visited states: **5**; transitions: 
 
 ```mermaid
 graph LR
-VF0_N1(["compressed_handle_reader / V2 SSA output<br/>u_a44108:4<br/>def O2<br/>selected bits [0,32&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF0_N0(["compressed_handle_reader / V3 SSA output<br/>u_a44110:8<br/>def O3<br/>selected bits [0,32&#41;"])
-VF0_N2(["compressed_handle_reader / V4 SSA output<br/>u_a44118:8<br/>def O4<br/>selected bits [0,64&#41;"])
-VF0_N3(["compressed_handle_reader / V5 SSA output<br/>u_a44120:8<br/>def O5<br/>selected bits [0,64&#41;"])
-VF0_N4(["compressed_handle_reader / V6 SSA output<br/>u_a44128:8<br/>def O6<br/>selected bits [0,64&#41;"])
-VF0_N1 -->|exact identity / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / INT_ZEXT / role payload / INT_ZEXT preserves low bits / witnessed by compressed_handle_reader / O3 INT_ZEXT<br/>ram:0xa44000<br/>writes u_a44110:8<br/>inputs u_a44108:4| VF0_N0
-VF0_N0 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,32&#41; to destination bits &#91;0,64&#41; / INT_MULT / role payload / INT_MULT computes result bits from the selected input / conservative support / witnessed by compressed_handle_reader / O4 INT_MULT<br/>ram:0xa44000<br/>writes u_a44118:8<br/>inputs u_a44110:8, 0x10:8| VF0_N2
-VF0_N2 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / INT_ADD / role payload / INT_ADD carry/borrow support; destination bits are computed / conservative support / witnessed by compressed_handle_reader / O5 INT_ADD<br/>ram:0xa44000<br/>writes u_a44120:8<br/>inputs RDX, u_a44118:8| VF0_N3
-VF0_N3 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / INT_ADD / role payload / INT_ADD carry/borrow support; destination bits are computed / conservative support / witnessed by compressed_handle_reader / O6 INT_ADD<br/>ram:0xa44000<br/>writes u_a44128:8<br/>inputs u_a44120:8, 0x10:8| VF0_N4
-class VF0_N1 valueFlowOrigin;
+VF0_F_N1(["compressed_handle_reader / V2 SSA output<br/>u_a44108:4<br/>def O2<br/>selected bits [0,32&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF0_F_N0(["compressed_handle_reader / V3 SSA output<br/>u_a44110:8<br/>def O3<br/>selected bits [0,32&#41;"])
+VF0_F_N2(["compressed_handle_reader / V4 SSA output<br/>u_a44118:8<br/>def O4<br/>selected bits [0,64&#41;"])
+VF0_F_N3(["compressed_handle_reader / V5 SSA output<br/>u_a44120:8<br/>def O5<br/>selected bits [0,64&#41;"])
+VF0_F_N4(["compressed_handle_reader / V6 SSA output<br/>u_a44128:8<br/>def O6<br/>selected bits [0,64&#41;"])
+VF0_F_N1 -->|exact identity / source bits &#91;0,32&#41; to destination bits &#91;0,32&#41; / INT_ZEXT / role payload / INT_ZEXT preserves low bits / witnessed by compressed_handle_reader / O3 INT_ZEXT<br/>ram:0xa44000<br/>writes u_a44110:8<br/>inputs u_a44108:4| VF0_F_N0
+VF0_F_N0 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,32&#41; to destination bits &#91;0,64&#41; / INT_MULT / role payload / INT_MULT computes result bits from the selected input / conservative support / witnessed by compressed_handle_reader / O4 INT_MULT<br/>ram:0xa44000<br/>writes u_a44118:8<br/>inputs u_a44110:8, 0x10:8| VF0_F_N2
+VF0_F_N2 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / INT_ADD / role payload / INT_ADD carry/borrow support; destination bits are computed / conservative support / witnessed by compressed_handle_reader / O5 INT_ADD<br/>ram:0xa44000<br/>writes u_a44120:8<br/>inputs RDX, u_a44118:8| VF0_F_N3
+VF0_F_N3 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / INT_ADD / role payload / INT_ADD carry/borrow support; destination bits are computed / conservative support / witnessed by compressed_handle_reader / O6 INT_ADD<br/>ram:0xa44000<br/>writes u_a44128:8<br/>inputs u_a44120:8, 0x10:8| VF0_F_N4
+class VF0_F_N1 valueFlowOrigin;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```
@@ -361,13 +360,13 @@ Completeness: **complete**; reason: `none`; visited states: **1**; transitions: 
 
 ```mermaid
 graph LR
-VF1_N0(["compressed_handle_reader / V3 SSA output<br/>u_a44110:8<br/>def O3<br/>selected bits [32,64&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF1_FRONTIER0(["Literal/architectural constant source"])
-VF1_N0 -->|constant fill / source bits none to destination bits &#91;32,64&#41; / INT_ZEXT / role payload / fill value 0 / INT_ZEXT fills selected high bits with zero / witnessed by compressed_handle_reader / O3 INT_ZEXT<br/>ram:0xa44000<br/>writes u_a44110:8<br/>inputs u_a44108:4| VF1_FRONTIER0
-class VF1_N0 valueFlowOrigin;
+VF1_B_N0(["compressed_handle_reader / V3 SSA output<br/>u_a44110:8<br/>def O3<br/>selected bits [32,64&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF1_B_FRONTIER0(["Literal/architectural constant source"])
+VF1_B_N0 -->|constant fill / source bits none to destination bits &#91;32,64&#41; / INT_ZEXT / role payload / fill value 0 / INT_ZEXT fills selected high bits with zero / witnessed by compressed_handle_reader / O3 INT_ZEXT<br/>ram:0xa44000<br/>writes u_a44110:8<br/>inputs u_a44108:4| VF1_B_FRONTIER0
+class VF1_B_N0 valueFlowOrigin;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-class VF1_FRONTIER0 flowFrontier;
+class VF1_B_FRONTIER0 flowFrontier;
 ```
 
 #### Forward value-flow traversal
@@ -376,14 +375,14 @@ Completeness: **complete**; reason: `none`; visited states: **4**; transitions: 
 
 ```mermaid
 graph LR
-VF1_N1(["compressed_handle_reader / V3 SSA output<br/>u_a44110:8<br/>def O3<br/>selected bits [32,64&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF1_N0(["compressed_handle_reader / V4 SSA output<br/>u_a44118:8<br/>def O4<br/>selected bits [0,64&#41;"])
-VF1_N2(["compressed_handle_reader / V5 SSA output<br/>u_a44120:8<br/>def O5<br/>selected bits [0,64&#41;"])
-VF1_N3(["compressed_handle_reader / V6 SSA output<br/>u_a44128:8<br/>def O6<br/>selected bits [0,64&#41;"])
-VF1_N1 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;32,64&#41; to destination bits &#91;0,64&#41; / INT_MULT / role payload / INT_MULT computes result bits from the selected input / conservative support / witnessed by compressed_handle_reader / O4 INT_MULT<br/>ram:0xa44000<br/>writes u_a44118:8<br/>inputs u_a44110:8, 0x10:8| VF1_N0
-VF1_N0 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / INT_ADD / role payload / INT_ADD carry/borrow support; destination bits are computed / conservative support / witnessed by compressed_handle_reader / O5 INT_ADD<br/>ram:0xa44000<br/>writes u_a44120:8<br/>inputs RDX, u_a44118:8| VF1_N2
-VF1_N2 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / INT_ADD / role payload / INT_ADD carry/borrow support; destination bits are computed / conservative support / witnessed by compressed_handle_reader / O6 INT_ADD<br/>ram:0xa44000<br/>writes u_a44128:8<br/>inputs u_a44120:8, 0x10:8| VF1_N3
-class VF1_N1 valueFlowOrigin;
+VF1_F_N1(["compressed_handle_reader / V3 SSA output<br/>u_a44110:8<br/>def O3<br/>selected bits [32,64&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF1_F_N0(["compressed_handle_reader / V4 SSA output<br/>u_a44118:8<br/>def O4<br/>selected bits [0,64&#41;"])
+VF1_F_N2(["compressed_handle_reader / V5 SSA output<br/>u_a44120:8<br/>def O5<br/>selected bits [0,64&#41;"])
+VF1_F_N3(["compressed_handle_reader / V6 SSA output<br/>u_a44128:8<br/>def O6<br/>selected bits [0,64&#41;"])
+VF1_F_N1 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;32,64&#41; to destination bits &#91;0,64&#41; / INT_MULT / role payload / INT_MULT computes result bits from the selected input / conservative support / witnessed by compressed_handle_reader / O4 INT_MULT<br/>ram:0xa44000<br/>writes u_a44118:8<br/>inputs u_a44110:8, 0x10:8| VF1_F_N0
+VF1_F_N0 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / INT_ADD / role payload / INT_ADD carry/borrow support; destination bits are computed / conservative support / witnessed by compressed_handle_reader / O5 INT_ADD<br/>ram:0xa44000<br/>writes u_a44120:8<br/>inputs RDX, u_a44118:8| VF1_F_N2
+VF1_F_N2 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,64&#41; to destination bits &#91;0,64&#41; / INT_ADD / role payload / INT_ADD carry/borrow support; destination bits are computed / conservative support / witnessed by compressed_handle_reader / O6 INT_ADD<br/>ram:0xa44000<br/>writes u_a44128:8<br/>inputs u_a44120:8, 0x10:8| VF1_F_N3
+class VF1_F_N1 valueFlowOrigin;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```

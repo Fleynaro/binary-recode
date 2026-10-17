@@ -460,8 +460,7 @@ F0_O2["eax_zero_extend_callee / O2 COPY<br/>ram:0x16001<br/>writes u_40:8<br/>in
 F0_V4 -->|value / def-use / must| F0_O2
 F0_O2 -->|value / def-use / must| F0_V2
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V4_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: candidate_may_modify_storage<br/>node: eax_zero_extend_callee / V2 SSA output<br/>u_40:8<br/>def O2<br/>guard: unknown<br/>certainty: unknown"}}
-F0_V2 -.->|incomplete frontier| F0_V4_FORWARD_FRONTIER_0
+F0_V4_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: candidate_may_modify_storage<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V4_FORWARD_FRONTIER_0 traversalFrontier;
 ```

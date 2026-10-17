@@ -519,8 +519,7 @@ F1_V4 -->|value / def-use / must / &#40;target&#40;covariant_secondary_base_retu
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F2_V1_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: covariant_secondary_base_return_caller / O1 CALL<br/>ram:0xd22000<br/>inputs 0xd21000:8<br/>guard: unknown<br/>certainty: unknown"}}
-F2_O1 -.->|incomplete frontier| F2_V1_BACKWARD_FRONTIER_0
+F2_V1_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F2_V1_BACKWARD_FRONTIER_0 traversalFrontier;
 ```

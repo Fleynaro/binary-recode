@@ -999,8 +999,7 @@ F6_O1 -->|value / def-use / must| F6_V7
 F6_V1 -->|value / def-use / must| F6_O1
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F6_V1_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: dynamically_realigned_stack_reader / V7 local entry<br/>RSP<br/>guard: unknown<br/>certainty: unknown"}}
-F6_V7 -.->|incomplete frontier| F6_V1_BACKWARD_FRONTIER_0
+F6_V1_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F6_V1_BACKWARD_FRONTIER_0 traversalFrontier;
 ```

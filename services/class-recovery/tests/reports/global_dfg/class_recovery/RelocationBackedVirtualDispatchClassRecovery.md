@@ -648,8 +648,7 @@ F1_V2 -->|value / def-use / must| F1_O2
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F1_V2_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>node: relative_relocation_virtual_dispatch_caller / V6 constant<br/>0x1:8<br/>0x1<br/>guard: unknown<br/>certainty: unknown"}}
-F1_V6 -.->|incomplete frontier| F1_V2_BACKWARD_FRONTIER_0
+F1_V2_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F1_V2_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
@@ -693,8 +692,7 @@ F3_O2 -->|value / def-use / must / call chain relative_relocation_virtual_dispat
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F1_V2_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>node: relative_relocation_virtual_dispatch_caller / O5 INT_ADD<br/>ram:0xa11004<br/>writes u_a11120:8<br/>inputs u_a11108:8, u_a11118:8<br/>guard: unknown<br/>certainty: unknown"}}
-F1_O5 -.->|incomplete frontier| F1_V2_FORWARD_FRONTIER_0
+F1_V2_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F1_V2_FORWARD_FRONTIER_0 traversalFrontier;
 ```

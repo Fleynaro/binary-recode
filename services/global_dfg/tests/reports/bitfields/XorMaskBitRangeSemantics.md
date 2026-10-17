@@ -186,8 +186,7 @@ graph LR
 F0_V2(("xor_mask_ranges / V2 local entry<br/>input_byte<br/>[TRAVERSAL ORIGIN]"))
 class F0_V2 entryPointOrigin;
 classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V2_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: xor_mask_ranges / V2 local entry<br/>input_byte<br/>guard: unknown<br/>certainty: unknown"}}
-F0_V2 -.->|incomplete frontier| F0_V2_BACKWARD_FRONTIER_0
+F0_V2_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V2_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
@@ -224,16 +223,16 @@ Completeness: **partial**; reason: `no_caller_for_implicit_entry`; visited state
 
 ```mermaid
 graph LR
-VF0_N0(["xor_mask_ranges / V2 local entry<br/>input_byte<br/>selected bits [0,8&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF0_FRONTIER0(["External or unresolved source frontier"])
-VF0_STOP0(["Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: xor_mask_ranges / V2 local entry<br/>input_byte<br/>selected bits: [0,8&#41;<br/>certainty: unknown"])
-VF0_N0 -.->|unresolved dependency / source bits none to destination bits &#91;0,8&#41; / role payload / Function-entry value has no matched caller binding in the installed graph set / mapping unresolved / unknown| VF0_FRONTIER0
-VF0_N0 -.->|incomplete frontier / no_caller_for_implicit_entry / unknown| VF0_STOP0
-class VF0_N0 entryPointOrigin;
+VF0_B_N0(["xor_mask_ranges / V2 local entry<br/>input_byte<br/>selected bits [0,8&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF0_B_FRONTIER0(["External or unresolved source frontier"])
+VF0_B_STOP0(["Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: xor_mask_ranges / V2 local entry<br/>input_byte<br/>selected bits: [0,8&#41;<br/>certainty: unknown"])
+VF0_B_N0 -.->|unresolved dependency / source bits none to destination bits &#91;0,8&#41; / role payload / Function-entry value has no matched caller binding in the installed graph set / mapping unresolved / unknown| VF0_B_FRONTIER0
+VF0_B_N0 -.->|incomplete frontier / no_caller_for_implicit_entry / unknown| VF0_B_STOP0
+class VF0_B_N0 entryPointOrigin;
 classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-class VF0_FRONTIER0 flowFrontier;
-class VF0_STOP0 flowFrontier;
+class VF0_B_FRONTIER0 flowFrontier;
+class VF0_B_STOP0 flowFrontier;
 ```
 
 #### Forward value-flow traversal
@@ -242,27 +241,27 @@ Completeness: **complete**; reason: `none`; visited states: **4**; transitions: 
 
 ```mermaid
 graph LR
-VF0_N0(["xor_mask_ranges / O2 STORE<br/>ram:0x1f001<br/>inputs 0x1:8, 0x9000:8, u_520:1<br/>selected bits [0,2&#41;"])
-VF0_N2(["xor_mask_ranges / O2 STORE<br/>ram:0x1f001<br/>inputs 0x1:8, 0x9000:8, u_520:1<br/>selected bits [2,6&#41;"])
-VF0_N4(["xor_mask_ranges / O2 STORE<br/>ram:0x1f001<br/>inputs 0x1:8, 0x9000:8, u_520:1<br/>selected bits [6,8&#41;"])
-VF0_N1(["xor_mask_ranges / V1 SSA output<br/>u_520:1<br/>def O1<br/>selected bits [0,2&#41;"])
-VF0_N3(["xor_mask_ranges / V1 SSA output<br/>u_520:1<br/>def O1<br/>selected bits [2,6&#41;"])
-VF0_N5(["xor_mask_ranges / V1 SSA output<br/>u_520:1<br/>def O1<br/>selected bits [6,8&#41;"])
-VF0_N6(["xor_mask_ranges / V2 local entry<br/>input_byte<br/>selected bits [0,2&#41;<br/>[TRAVERSAL ORIGIN RANGE]"])
-VF0_N7(["xor_mask_ranges / V2 local entry<br/>input_byte<br/>selected bits [2,6&#41;<br/>[TRAVERSAL ORIGIN RANGE]"])
-VF0_N8(["xor_mask_ranges / V2 local entry<br/>input_byte<br/>selected bits [6,8&#41;<br/>[TRAVERSAL ORIGIN RANGE]"])
-VF0_N1 -->|exact identity / source bits &#91;0,2&#41; to destination bits &#91;0,2&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by xor_mask_ranges / O2 STORE<br/>ram:0x1f001<br/>inputs 0x1:8, 0x9000:8, u_520:1| VF0_N0
-VF0_N3 -->|exact identity / source bits &#91;2,6&#41; to destination bits &#91;2,6&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by xor_mask_ranges / O2 STORE<br/>ram:0x1f001<br/>inputs 0x1:8, 0x9000:8, u_520:1| VF0_N2
-VF0_N5 -->|exact identity / source bits &#91;6,8&#41; to destination bits &#91;6,8&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by xor_mask_ranges / O2 STORE<br/>ram:0x1f001<br/>inputs 0x1:8, 0x9000:8, u_520:1| VF0_N4
-VF0_N6 -->|exact identity / source bits &#91;0,2&#41; to destination bits &#91;0,2&#41; / INT_XOR / role payload / INT_XOR constant-bit mapping / witnessed by xor_mask_ranges / O1 INT_XOR<br/>ram:0x1f000<br/>writes u_520:1<br/>inputs input_byte, 0x3c:1| VF0_N1
-VF0_N7 -->|bit inversion / source bits &#91;2,6&#41; to destination bits &#91;2,6&#41; / INT_XOR / role payload / INT_XOR constant-bit mapping / witnessed by xor_mask_ranges / O1 INT_XOR<br/>ram:0x1f000<br/>writes u_520:1<br/>inputs input_byte, 0x3c:1| VF0_N3
-VF0_N8 -->|exact identity / source bits &#91;6,8&#41; to destination bits &#91;6,8&#41; / INT_XOR / role payload / INT_XOR constant-bit mapping / witnessed by xor_mask_ranges / O1 INT_XOR<br/>ram:0x1f000<br/>writes u_520:1<br/>inputs input_byte, 0x3c:1| VF0_N5
-class VF0_N0 loadStoreOperation;
-class VF0_N2 loadStoreOperation;
-class VF0_N4 loadStoreOperation;
-class VF0_N6 entryPointOrigin;
-class VF0_N7 entryPointOrigin;
-class VF0_N8 entryPointOrigin;
+VF0_F_N0(["xor_mask_ranges / O2 STORE<br/>ram:0x1f001<br/>inputs 0x1:8, 0x9000:8, u_520:1<br/>selected bits [0,2&#41;"])
+VF0_F_N2(["xor_mask_ranges / O2 STORE<br/>ram:0x1f001<br/>inputs 0x1:8, 0x9000:8, u_520:1<br/>selected bits [2,6&#41;"])
+VF0_F_N4(["xor_mask_ranges / O2 STORE<br/>ram:0x1f001<br/>inputs 0x1:8, 0x9000:8, u_520:1<br/>selected bits [6,8&#41;"])
+VF0_F_N1(["xor_mask_ranges / V1 SSA output<br/>u_520:1<br/>def O1<br/>selected bits [0,2&#41;"])
+VF0_F_N3(["xor_mask_ranges / V1 SSA output<br/>u_520:1<br/>def O1<br/>selected bits [2,6&#41;"])
+VF0_F_N5(["xor_mask_ranges / V1 SSA output<br/>u_520:1<br/>def O1<br/>selected bits [6,8&#41;"])
+VF0_F_N6(["xor_mask_ranges / V2 local entry<br/>input_byte<br/>selected bits [0,2&#41;<br/>[TRAVERSAL ORIGIN RANGE]"])
+VF0_F_N7(["xor_mask_ranges / V2 local entry<br/>input_byte<br/>selected bits [2,6&#41;<br/>[TRAVERSAL ORIGIN RANGE]"])
+VF0_F_N8(["xor_mask_ranges / V2 local entry<br/>input_byte<br/>selected bits [6,8&#41;<br/>[TRAVERSAL ORIGIN RANGE]"])
+VF0_F_N1 -->|exact identity / source bits &#91;0,2&#41; to destination bits &#91;0,2&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by xor_mask_ranges / O2 STORE<br/>ram:0x1f001<br/>inputs 0x1:8, 0x9000:8, u_520:1| VF0_F_N0
+VF0_F_N3 -->|exact identity / source bits &#91;2,6&#41; to destination bits &#91;2,6&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by xor_mask_ranges / O2 STORE<br/>ram:0x1f001<br/>inputs 0x1:8, 0x9000:8, u_520:1| VF0_F_N2
+VF0_F_N5 -->|exact identity / source bits &#91;6,8&#41; to destination bits &#91;6,8&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by xor_mask_ranges / O2 STORE<br/>ram:0x1f001<br/>inputs 0x1:8, 0x9000:8, u_520:1| VF0_F_N4
+VF0_F_N6 -->|exact identity / source bits &#91;0,2&#41; to destination bits &#91;0,2&#41; / INT_XOR / role payload / INT_XOR constant-bit mapping / witnessed by xor_mask_ranges / O1 INT_XOR<br/>ram:0x1f000<br/>writes u_520:1<br/>inputs input_byte, 0x3c:1| VF0_F_N1
+VF0_F_N7 -->|bit inversion / source bits &#91;2,6&#41; to destination bits &#91;2,6&#41; / INT_XOR / role payload / INT_XOR constant-bit mapping / witnessed by xor_mask_ranges / O1 INT_XOR<br/>ram:0x1f000<br/>writes u_520:1<br/>inputs input_byte, 0x3c:1| VF0_F_N3
+VF0_F_N8 -->|exact identity / source bits &#91;6,8&#41; to destination bits &#91;6,8&#41; / INT_XOR / role payload / INT_XOR constant-bit mapping / witnessed by xor_mask_ranges / O1 INT_XOR<br/>ram:0x1f000<br/>writes u_520:1<br/>inputs input_byte, 0x3c:1| VF0_F_N5
+class VF0_F_N0 loadStoreOperation;
+class VF0_F_N2 loadStoreOperation;
+class VF0_F_N4 loadStoreOperation;
+class VF0_F_N6 entryPointOrigin;
+class VF0_F_N7 entryPointOrigin;
+class VF0_F_N8 entryPointOrigin;
 classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
@@ -276,20 +275,20 @@ Completeness: **partial**; reason: `no_caller_for_implicit_entry`; visited state
 
 ```mermaid
 graph LR
-VF1_N0(["xor_mask_ranges / V1 SSA output<br/>u_520:1<br/>def O1<br/>selected bits [2,6&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF1_N1(["xor_mask_ranges / V2 local entry<br/>input_byte<br/>selected bits [2,6&#41;"])
-VF1_FRONTIER1(["External or unresolved source frontier"])
-VF1_STOP0(["Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: xor_mask_ranges / V2 local entry<br/>input_byte<br/>selected bits: [2,6&#41;<br/>certainty: unknown"])
-VF1_N0 -->|bit inversion / source bits &#91;2,6&#41; to destination bits &#91;2,6&#41; / INT_XOR / role payload / INT_XOR constant-bit mapping / witnessed by xor_mask_ranges / O1 INT_XOR<br/>ram:0x1f000<br/>writes u_520:1<br/>inputs input_byte, 0x3c:1| VF1_N1
-VF1_N1 -.->|unresolved dependency / source bits none to destination bits &#91;2,6&#41; / role payload / Function-entry value has no matched caller binding in the installed graph set / mapping unresolved / unknown| VF1_FRONTIER1
-VF1_N1 -.->|incomplete frontier / no_caller_for_implicit_entry / unknown| VF1_STOP0
-class VF1_N0 valueFlowOrigin;
-class VF1_N1 entryPoint;
+VF1_B_N0(["xor_mask_ranges / V1 SSA output<br/>u_520:1<br/>def O1<br/>selected bits [2,6&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF1_B_N1(["xor_mask_ranges / V2 local entry<br/>input_byte<br/>selected bits [2,6&#41;"])
+VF1_B_FRONTIER1(["External or unresolved source frontier"])
+VF1_B_STOP0(["Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: xor_mask_ranges / V2 local entry<br/>input_byte<br/>selected bits: [2,6&#41;<br/>certainty: unknown"])
+VF1_B_N0 -->|bit inversion / source bits &#91;2,6&#41; to destination bits &#91;2,6&#41; / INT_XOR / role payload / INT_XOR constant-bit mapping / witnessed by xor_mask_ranges / O1 INT_XOR<br/>ram:0x1f000<br/>writes u_520:1<br/>inputs input_byte, 0x3c:1| VF1_B_N1
+VF1_B_N1 -.->|unresolved dependency / source bits none to destination bits &#91;2,6&#41; / role payload / Function-entry value has no matched caller binding in the installed graph set / mapping unresolved / unknown| VF1_B_FRONTIER1
+VF1_B_N1 -.->|incomplete frontier / no_caller_for_implicit_entry / unknown| VF1_B_STOP0
+class VF1_B_N0 valueFlowOrigin;
+class VF1_B_N1 entryPoint;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-class VF1_FRONTIER1 flowFrontier;
-class VF1_STOP0 flowFrontier;
+class VF1_B_FRONTIER1 flowFrontier;
+class VF1_B_STOP0 flowFrontier;
 ```
 
 #### Forward value-flow traversal
@@ -298,11 +297,11 @@ Completeness: **complete**; reason: `none`; visited states: **1**; transitions: 
 
 ```mermaid
 graph LR
-VF1_N0(["xor_mask_ranges / O2 STORE<br/>ram:0x1f001<br/>inputs 0x1:8, 0x9000:8, u_520:1<br/>selected bits [2,6&#41;"])
-VF1_N1(["xor_mask_ranges / V1 SSA output<br/>u_520:1<br/>def O1<br/>selected bits [2,6&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF1_N1 -->|exact identity / source bits &#91;2,6&#41; to destination bits &#91;2,6&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by xor_mask_ranges / O2 STORE<br/>ram:0x1f001<br/>inputs 0x1:8, 0x9000:8, u_520:1| VF1_N0
-class VF1_N0 loadStoreOperation;
-class VF1_N1 valueFlowOrigin;
+VF1_F_N0(["xor_mask_ranges / O2 STORE<br/>ram:0x1f001<br/>inputs 0x1:8, 0x9000:8, u_520:1<br/>selected bits [2,6&#41;"])
+VF1_F_N1(["xor_mask_ranges / V1 SSA output<br/>u_520:1<br/>def O1<br/>selected bits [2,6&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF1_F_N1 -->|exact identity / source bits &#91;2,6&#41; to destination bits &#91;2,6&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by xor_mask_ranges / O2 STORE<br/>ram:0x1f001<br/>inputs 0x1:8, 0x9000:8, u_520:1| VF1_F_N0
+class VF1_F_N0 loadStoreOperation;
+class VF1_F_N1 valueFlowOrigin;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;

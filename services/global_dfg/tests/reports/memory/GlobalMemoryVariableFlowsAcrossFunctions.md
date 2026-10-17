@@ -751,8 +751,7 @@ classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef globalMemory fill:#cfe2f3,stroke:#3d85c6,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V1_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: global_memory_order_unknown<br/>node: global_writer_A / V3 constant<br/>0x1:8<br/>0x1<br/>guard: unknown<br/>certainty: unknown"}}
-F1_V3 -.->|incomplete frontier| F0_V1_BACKWARD_FRONTIER_0
+F0_V1_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: global_memory_order_unknown<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V1_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
@@ -819,8 +818,7 @@ F1_O2 -.->|global memory contents / may / unknown&#40;global_memory_execution_co
 classDef globalMemory fill:#cfe2f3,stroke:#3d85c6,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F1_V1_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: global_memory_order_unknown<br/>node: global_reader / V2 SSA output<br/>RAX<br/>def O2<br/>guard: unknown<br/>certainty: unknown"}}
-F0_V2 -.->|incomplete frontier| F1_V1_FORWARD_FRONTIER_0
+F1_V1_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: global_memory_order_unknown<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F1_V1_FORWARD_FRONTIER_0 traversalFrontier;
 ```
@@ -871,8 +869,7 @@ F2_O2 -.->|global memory contents / may / unknown&#40;global_memory_execution_co
 classDef globalMemory fill:#cfe2f3,stroke:#3d85c6,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F2_V1_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: global_memory_order_unknown<br/>node: global_reader / V2 SSA output<br/>RAX<br/>def O2<br/>guard: unknown<br/>certainty: unknown"}}
-F0_V2 -.->|incomplete frontier| F2_V1_FORWARD_FRONTIER_0
+F2_V1_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: global_memory_order_unknown<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F2_V1_FORWARD_FRONTIER_0 traversalFrontier;
 ```
@@ -922,8 +919,7 @@ GlobalMemory_ram_6291456_8 -.->|global memory contents / may / unknown&#40;globa
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef globalMemoryOrigin fill:#cfe2f3,stroke:#d98200,stroke-width:3px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
-GlobalMemory_ram_6291456_8_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: global_memory_order_unknown<br/>node: global_writer_A / V3 constant<br/>0x1:8<br/>0x1<br/>guard: unknown<br/>certainty: unknown"}}
-F1_V3 -.->|incomplete frontier| GlobalMemory_ram_6291456_8_BACKWARD_FRONTIER_0
+GlobalMemory_ram_6291456_8_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: global_memory_order_unknown<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class GlobalMemory_ram_6291456_8_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
@@ -947,8 +943,7 @@ F0_O1 -->|value / def-use / must / unknown&#40;global_memory_execution_context&#
 F0_O2 -->|value / def-use / must / unknown&#40;global_memory_execution_context&#41;| F0_V2
 classDef globalMemoryOrigin fill:#cfe2f3,stroke:#d98200,stroke-width:3px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
-GlobalMemory_ram_6291456_8_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: global_memory_order_unknown<br/>node: global_reader / V2 SSA output<br/>RAX<br/>def O2<br/>guard: unknown<br/>certainty: unknown"}}
-F0_V2 -.->|incomplete frontier| GlobalMemory_ram_6291456_8_FORWARD_FRONTIER_0
+GlobalMemory_ram_6291456_8_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: global_memory_order_unknown<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class GlobalMemory_ram_6291456_8_FORWARD_FRONTIER_0 traversalFrontier;
 ```

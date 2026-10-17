@@ -443,8 +443,7 @@ graph LR
 F0_V2(("relay_0 / V2 local entry<br/>RCX<br/>[TRAVERSAL ORIGIN]"))
 class F0_V2 entryPointOrigin;
 classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V2_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: relay_0 / V2 local entry<br/>RCX<br/>guard: unknown<br/>certainty: unknown"}}
-F0_V2 -.->|incomplete frontier| F0_V2_BACKWARD_FRONTIER_0
+F0_V2_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V2_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
@@ -510,8 +509,7 @@ External_relay_7_O1_R8 -->|value / def-use / must / call chain relay_0@ram:10485
 External_relay_8_V2_R9 -->|value / def-use / must / call chain relay_0@ram:10485760/g:1/call:10485761:0 -&gt; relay_1@ram:10485776/g:2/call:10485777:0 -&gt; relay_2@ram:10485792/g:3/call:10485793:0 -&gt; relay_3@ram:10485808/g:4/call:10485809:0 -&gt; relay_4@ram:10485824/g:5/call:10485825:0 -&gt; relay_5@ram:10485840/g:6/call:10485841:0 -&gt; relay_6@ram:10485856/g:7/call:10485857:0 -&gt; relay_7@ram:10485872/g:8/call:10485873:0| External_relay_8_O1_R9
 External_relay_8_O1_R9 -->|value / def-use / must / call chain relay_0@ram:10485760/g:1/call:10485761:0 -&gt; relay_1@ram:10485776/g:2/call:10485777:0 -&gt; relay_2@ram:10485792/g:3/call:10485793:0 -&gt; relay_3@ram:10485808/g:4/call:10485809:0 -&gt; relay_4@ram:10485824/g:5/call:10485825:0 -&gt; relay_5@ram:10485840/g:6/call:10485841:0 -&gt; relay_6@ram:10485856/g:7/call:10485857:0 -&gt; relay_7@ram:10485872/g:8/call:10485873:0| External_relay_8_V1_R9
 classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V2_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: call_depth_budget<br/>node: relay_0 / V1 SSA output<br/>u_a00100:8<br/>def O1<br/>guard: unknown<br/>certainty: unknown"}}
-F0_V1 -.->|incomplete frontier| F0_V2_FORWARD_FRONTIER_0
+F0_V2_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: call_depth_budget<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V2_FORWARD_FRONTIER_0 traversalFrontier;
 ```

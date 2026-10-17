@@ -596,8 +596,7 @@ F0_V8 -->|value / def-use / must| F0_O8
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V8_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>node: vbtable_diamond_shared_virtual_base / V26 constant<br/>0x1:8<br/>0x1<br/>guard: unknown<br/>certainty: unknown"}}
-F0_V26 -.->|incomplete frontier| F0_V8_BACKWARD_FRONTIER_0
+F0_V8_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V8_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
@@ -663,8 +662,7 @@ F1_O3 -->|value / def-use / must / call chain vbtable_diamond_shared_virtual_bas
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V8_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>node: vbtable_diamond_shared_virtual_base / V10 SSA output<br/>u_d30148:4<br/>def O10<br/>guard: unknown<br/>certainty: unknown"}}
-F0_V10 -.->|incomplete frontier| F0_V8_FORWARD_FRONTIER_0
+F0_V8_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V8_FORWARD_FRONTIER_0 traversalFrontier;
 ```
@@ -733,8 +731,7 @@ F0_V18 -->|value / def-use / must| F0_O18
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V18_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>node: vbtable_diamond_shared_virtual_base / V26 constant<br/>0x1:8<br/>0x1<br/>guard: unknown<br/>certainty: unknown"}}
-F0_V26 -.->|incomplete frontier| F0_V18_BACKWARD_FRONTIER_0
+F0_V18_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V18_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
@@ -790,8 +787,7 @@ F1_O3 -->|value / def-use / must / call chain vbtable_diamond_shared_virtual_bas
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V18_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: residual_call_target<br/>node: vbtable_diamond_shared_virtual_base / O24 LOAD<br/>ram:0xd30000<br/>writes u_d301a8:8<br/>inputs 0x1:8, u_d301a0:8<br/>guard: unknown<br/>certainty: unknown"}}
-F0_O24 -.->|incomplete frontier| F0_V18_FORWARD_FRONTIER_0
+F0_V18_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: residual_call_target<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V18_FORWARD_FRONTIER_0 traversalFrontier;
 ```
@@ -826,8 +822,7 @@ classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F1_V2_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: virtual_base_shared_value / V6 constant<br/>0x1:8<br/>0x1<br/>guard: unknown<br/>certainty: unknown"}}
-F1_V6 -.->|incomplete frontier| F1_V2_BACKWARD_FRONTIER_0
+F1_V2_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F1_V2_BACKWARD_FRONTIER_0 traversalFrontier;
 ```

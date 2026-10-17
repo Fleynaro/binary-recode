@@ -1438,7 +1438,8 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
     if (frontier.node) {
         label += "\nnode: ";
         label += traversal_node_label(*frontier.node, functions);
-    }
+    } else
+        label += "\nscope: traversal result; exact stop node unavailable";
     if (!frontier.ranges.empty()) {
         label += "\nselected bits: ";
         for (std::size_t index = 0U; index < frontier.ranges.size(); ++index) {
@@ -1577,22 +1578,24 @@ void write_traversal_diagram(std::ostringstream& output, std::string_view headin
                                  std::to_string(index);
         output << frontier_id << "{{\"" << mermaid_label(traversal_frontier_label(frontier, functions))
                << "\"}}\n";
-        const auto endpoint_id = frontier.node ? traversal_node_id(*frontier.node, functions) : origin_id;
-        // The frontier annotation extends from the last known state in the requested traversal direction.
-        // Reversing this annotation for a backward query would make the report contradict its own arrows.
-        output << endpoint_id << " -.->|incomplete frontier| " << frontier_id << "\n";
+        if (frontier.node) {
+            // A located frontier extends from its exact service-reported node; an unlocated one stays detached so
+            // the diagram does not invent a path from the selected origin to an unknown stop location.
+            output << traversal_node_id(*frontier.node, functions)
+                   << " -.->|incomplete frontier| " << frontier_id << "\n";
+        }
         structured_frontier_ids.push_back(frontier_id);
     }
     if (result.frontiers_truncated) {
         const auto omitted_id = origin_id + (forward ? "_FORWARD_FRONTIERS_OMITTED" : "_BACKWARD_FRONTIERS_OMITTED");
-        output << omitted_id << "{{\"Additional frontier locations omitted by the service cap\"}}\n"
-               << origin_id << " -.->|frontier cap| " << omitted_id << "\n";
+        output << omitted_id << "{{\"Additional frontier locations omitted by the service cap\n"
+               << "scope: traversal result; exact stop nodes unavailable\"}}\n";
         structured_frontier_ids.push_back(omitted_id);
     }
     if (result.incomplete && result.frontiers.empty()) {
         const auto note_id = origin_id + (forward ? "_FORWARD_NOTE" : "_BACKWARD_NOTE");
         output << note_id << "{{\"Unresolved remainder: " << mermaid_label(result.incomplete_reason)
-               << "\"}}\n" << origin_id << " -.->|incomplete frontier| " << note_id << "\n";
+               << "\nscope: traversal result; exact stop node unavailable\"}}\n";
         structured_frontier_ids.push_back(note_id);
     }
     output << "classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;\n";
@@ -1688,6 +1691,9 @@ void write_value_flow_diagram(std::ostringstream& output, std::string_view headi
               "bit coordinates and identify the dependency role. Solid edges are exact and must; dotted edges are "
               "computed, conservative, may, or unresolved relations.\n\n";
     output << std::string(3, static_cast<char>(96)) << "mermaid\ngraph LR\n";
+    // Each Mermaid fence gets its own direction suffix so source scans and IDE previews cannot confuse the two
+    // diagrams even though Mermaid itself scopes node identities per fence.
+    const auto flow_prefix = "VF" + std::to_string(flow_index) + (forward ? "_F" : "_B");
     std::map<std::string, std::pair<std::string, std::string>> nodes;
     std::map<std::string, std::string> node_styles_by_id;
     struct RenderedEdge final {
@@ -1723,7 +1729,7 @@ void write_value_flow_diagram(std::ostringstream& output, std::string_view headi
         if (const auto found = nodes.find(key); found != nodes.end()) {
             id = found->second.first;
         } else {
-            id = "VF" + std::to_string(flow_index) + "_N" + std::to_string(nodes.size());
+            id = flow_prefix + "_N" + std::to_string(nodes.size());
             auto label = traversal_node_label(reference, functions) + "\nselected bits " +
                          value_flow_ranges_text(ranges);
             if (selected_origin_bits)
@@ -1755,7 +1761,7 @@ void write_value_flow_diagram(std::ostringstream& output, std::string_view headi
         if (transition.source) {
             source_id = node_id(*transition.source, std::span{transition.source_ranges});
         } else {
-            source_id = "VF" + std::to_string(flow_index) + "_FRONTIER" + std::to_string(edge_index);
+            source_id = flow_prefix + "_FRONTIER" + std::to_string(edge_index);
             const auto frontier_label = transition.semantics ==
                                                 recode::core::contracts::GlobalDfgValueFlowSemantics::constant_fill
                                             ? "Literal/architectural constant source"
@@ -1816,26 +1822,27 @@ void write_value_flow_diagram(std::ostringstream& output, std::string_view headi
     }
     for (std::size_t frontier_index = 0U; frontier_index < result.frontiers.size(); ++frontier_index) {
         const auto& frontier = result.frontiers[frontier_index];
-        const auto frontier_id = "VF" + std::to_string(flow_index) + "_STOP" +
+        const auto frontier_id = flow_prefix + "_STOP" +
                                  std::to_string(frontier_index);
         nodes.emplace("frontier/" + frontier_id,
                       std::pair{frontier_id, traversal_frontier_label(frontier, functions)});
         frontier_ids.push_back(frontier_id);
-        const auto endpoint_id = frontier.node
-                                     ? node_id(*frontier.node, std::span{frontier.ranges})
-                                     : node_id(origin_reference, std::span{origin.ranges});
         const auto label = std::string{"incomplete frontier / "} + frontier.reason + " / " +
                            std::string{traversal_certainty_text(frontier.certainty)};
-        // Both traversal modes point from the currently reached state toward the unresolved continuation.
-        edges.push_back(RenderedEdge{endpoint_id, frontier_id, label, false});
+        if (frontier.node) {
+            // A located value-flow frontier follows the traversal direction from its stop state; an unlocated
+            // result-level frontier remains a standalone note instead of implying an unsupported source node.
+            edges.push_back(RenderedEdge{node_id(*frontier.node, std::span{frontier.ranges}), frontier_id, label,
+                                         false});
+        }
     }
     if (result.frontiers_truncated) {
-        const auto frontier_id = "VF" + std::to_string(flow_index) + "_FRONTIERS_OMITTED";
+        const auto frontier_id = flow_prefix + "_FRONTIERS_OMITTED";
         nodes.emplace("frontier/" + frontier_id,
-                      std::pair{frontier_id, std::string{"Additional frontier locations omitted by service cap"}});
+                      std::pair{frontier_id, std::string{
+                                                   "Additional frontier locations omitted by service cap\n"
+                                                   "scope: traversal result; exact stop nodes unavailable"}});
         frontier_ids.push_back(frontier_id);
-        const auto endpoint_id = node_id(origin_reference, std::span{origin.ranges});
-        edges.push_back(RenderedEdge{endpoint_id, frontier_id, "frontier cap", false});
     }
     // Keep a visible input/output boundary even when no returned edge touches the selected value.
     if (!origin_endpoint_seen)
@@ -1857,12 +1864,10 @@ void write_value_flow_diagram(std::ostringstream& output, std::string_view headi
     for (const auto& frontier_id : frontier_ids)
         output << "class " << frontier_id << " flowFrontier;\n";
     if (result.incomplete && frontier_ids.empty()) {
-        const auto unresolved_id = "VF" + std::to_string(flow_index) + "_UNRESOLVED";
+        const auto unresolved_id = flow_prefix + "_UNRESOLVED";
         output << unresolved_id << "{{\"Unresolved query remainder: "
                << mermaid_label(result.incomplete_reason.empty() ? "unspecified frontier" : result.incomplete_reason)
-               << "\"}}\n";
-        for (const auto& origin_id : origin_ids)
-            output << origin_id << " -.->|query-level incomplete frontier| " << unresolved_id << "\n";
+               << "\nscope: traversal result; exact stop node unavailable\"}}\n";
         output << "class " << unresolved_id << " flowFrontier;\n";
     }
     output << std::string(3, static_cast<char>(96)) << "\n\n";
@@ -2533,9 +2538,9 @@ export void verify_function_report(const recode::core::contracts::IGlobalDataFlo
     EXPECT_FALSE(unsafe_link_label_line)
         << "A Mermaid edge label has a missing closing delimiter or raw shape token on generated report line "
         << (unsafe_link_label_line ? std::to_string(*unsafe_link_label_line) : "none");
-    // A frontier is the unresolved continuation after the last reached state, so its annotation arrow must leave
-    // that state in both traversal directions; this catches report-only direction inversions independently of DFG edges.
-    const auto has_outgoing_mermaid_edge = [&](std::string_view destination) {
+    // Located frontiers must connect to their exact stop node; result-level frontiers must stay detached because
+    // connecting them to an origin would invent a path that the service did not identify.
+    const auto has_edge_to_mermaid_node = [&](std::string_view destination) {
         std::size_t line_begin = 0U;
         while (line_begin < generated.size()) {
             const auto line_end = generated.find('\n', line_begin);
@@ -2545,6 +2550,52 @@ export void verify_function_report(const recode::core::contracts::IGlobalDataFlo
                                  line.find(" -.->|") != std::string_view::npos;
             if (is_edge && line.ends_with(" " + std::string{destination}))
                 return true;
+            if (line_end == std::string::npos)
+                break;
+            line_begin = line_end + 1U;
+        }
+        return false;
+    };
+    // Checks whether one Mermaid node is declared, independent of its shape, for standalone result-level notes.
+    const auto has_mermaid_node_definition = [&](std::string_view node_id) {
+        std::size_t line_begin = 0U;
+        while (line_begin < generated.size()) {
+            const auto line_end = generated.find('\n', line_begin);
+            const auto line = std::string_view{generated}.substr(
+                line_begin, (line_end == std::string::npos ? generated.size() : line_end) - line_begin);
+            if (line.starts_with(node_id) &&
+                (line.find("{{") != std::string_view::npos || line.find("([") != std::string_view::npos ||
+                 line.find("[\"") != std::string_view::npos))
+                return true;
+            if (line_end == std::string::npos)
+                break;
+            line_begin = line_end + 1U;
+        }
+        return false;
+    };
+    // Finds any edge reference so an unlocated note cannot accidentally be wired to the origin or another value.
+    const auto has_mermaid_edge_reference = [&](std::string_view node_id) {
+        std::size_t line_begin = 0U;
+        while (line_begin < generated.size()) {
+            const auto line_end = generated.find('\n', line_begin);
+            const auto line = std::string_view{generated}.substr(
+                line_begin, (line_end == std::string::npos ? generated.size() : line_end) - line_begin);
+            const auto solid_edge = line.find(" -->|");
+            const auto dotted_edge = line.find(" -.->|");
+            const auto edge_position = solid_edge == std::string_view::npos
+                                          ? dotted_edge
+                                          : dotted_edge == std::string_view::npos
+                                                ? solid_edge
+                                                : std::min(solid_edge, dotted_edge);
+            if (edge_position != std::string_view::npos) {
+                const auto source = line.substr(0U, edge_position);
+                const auto separator = line.rfind("| ");
+                const auto destination = separator == std::string_view::npos
+                                             ? std::string_view{}
+                                             : line.substr(separator + 2U);
+                if (source == node_id || destination == node_id)
+                    return true;
+            }
             if (line_end == std::string::npos)
                 break;
             line_begin = line_end + 1U;
@@ -2562,15 +2613,28 @@ export void verify_function_report(const recode::core::contracts::IGlobalDataFlo
             const auto direction = forward ? "_FORWARD_FRONTIER_" : "_BACKWARD_FRONTIER_";
             for (std::size_t frontier_index = 0U; frontier_index < result.frontiers.size(); ++frontier_index) {
                 const auto frontier_id = origin_id + direction + std::to_string(frontier_index);
-                EXPECT_TRUE(has_outgoing_mermaid_edge(frontier_id))
-                    << "Traversal frontier " << frontier_id
-                    << " must be the destination of its dotted continuation arrow.";
+                const auto& frontier = result.frontiers[frontier_index];
+                EXPECT_TRUE(has_mermaid_node_definition(frontier_id))
+                    << "Traversal frontier " << frontier_id << " must be rendered as a Mermaid node.";
+                if (frontier.node) {
+                    EXPECT_TRUE(has_edge_to_mermaid_node(frontier_id))
+                        << "Located traversal frontier " << frontier_id
+                        << " must be connected from its exact stop node.";
+                } else {
+                    EXPECT_NE(generated.find("scope: traversal result; exact stop node unavailable"),
+                              std::string::npos)
+                        << "An unlocated traversal frontier must state that it applies to the result as a whole.";
+                    EXPECT_FALSE(has_mermaid_edge_reference(frontier_id))
+                        << "An unlocated traversal frontier must not be connected to a guessed graph node.";
+                }
             }
             if (result.frontiers_truncated) {
                 const auto frontier_id = origin_id +
                     (forward ? "_FORWARD_FRONTIERS_OMITTED" : "_BACKWARD_FRONTIERS_OMITTED");
-                EXPECT_TRUE(has_outgoing_mermaid_edge(frontier_id))
-                    << "The bounded frontier-summary node must remain downstream in traversal order.";
+                EXPECT_TRUE(has_mermaid_node_definition(frontier_id))
+                    << "The bounded frontier-summary note must be rendered as a Mermaid node.";
+                EXPECT_FALSE(has_mermaid_edge_reference(frontier_id))
+                    << "A frontier cap has no single exact stop node and must not be linked to the origin.";
             }
         };
         verify_frontier_edges(traversal.backward, false);
@@ -2578,22 +2642,34 @@ export void verify_function_report(const recode::core::contracts::IGlobalDataFlo
     }
     for (std::size_t flow_index = 0U; flow_index < value_flow_observations.size(); ++flow_index) {
         const auto& flow = value_flow_observations[flow_index];
-        const auto verify_frontier_edges = [&](const auto& result) {
+        const auto verify_frontier_edges = [&](const auto& result, bool forward) {
             for (std::size_t frontier_index = 0U; frontier_index < result.frontiers.size(); ++frontier_index) {
-                const auto frontier_id = "VF" + std::to_string(flow_index) + "_STOP" +
+                const auto frontier_id = "VF" + std::to_string(flow_index) +
+                                         (forward ? "_F_STOP" : "_B_STOP") +
                                          std::to_string(frontier_index);
-                EXPECT_TRUE(has_outgoing_mermaid_edge(frontier_id))
-                    << "Value-flow frontier " << frontier_id
-                    << " must be the destination of its dotted continuation arrow.";
+                const auto& frontier = result.frontiers[frontier_index];
+                EXPECT_TRUE(has_mermaid_node_definition(frontier_id))
+                    << "Value-flow frontier " << frontier_id << " must be rendered as a Mermaid node.";
+                if (frontier.node) {
+                    EXPECT_TRUE(has_edge_to_mermaid_node(frontier_id))
+                        << "Located value-flow frontier " << frontier_id
+                        << " must be connected from its exact stop node.";
+                } else {
+                    EXPECT_FALSE(has_mermaid_edge_reference(frontier_id))
+                        << "An unlocated value-flow frontier must remain detached from guessed graph nodes.";
+                }
             }
             if (result.frontiers_truncated) {
-                const auto frontier_id = "VF" + std::to_string(flow_index) + "_FRONTIERS_OMITTED";
-                EXPECT_TRUE(has_outgoing_mermaid_edge(frontier_id))
-                    << "The bounded value-flow frontier summary must remain downstream in traversal order.";
+                const auto frontier_id = "VF" + std::to_string(flow_index) +
+                                         (forward ? "_F_FRONTIERS_OMITTED" : "_B_FRONTIERS_OMITTED");
+                EXPECT_TRUE(has_mermaid_node_definition(frontier_id))
+                    << "The bounded value-flow frontier note must be rendered as a Mermaid node.";
+                EXPECT_FALSE(has_mermaid_edge_reference(frontier_id))
+                    << "A value-flow frontier cap must not be connected to a guessed graph node.";
             }
         };
-        verify_frontier_edges(flow.backward);
-        verify_frontier_edges(flow.forward);
+        verify_frontier_edges(flow.backward, false);
+        verify_frontier_edges(flow.forward, true);
     }
     // Read tables are a public test artifact: protect their explanations and the link from provenance back to a
     // concrete Low P-code operand so a report cannot regress to opaque storage IDs without failing its owner test.

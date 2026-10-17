@@ -8066,14 +8066,18 @@ private:
         const auto return_block = std::ranges::find_if(graph.blocks, [&](const auto& candidate) {
             return std::ranges::find(candidate.operations, return_operation.id) != candidate.operations.end();
         });
+        // An indirect boundary is a valid relay shape; its pinned query-time target set is checked before traversal.
+        const bool is_supported_call_boundary =
+            (boundary.kind == GlobalDfgCallKind::direct && boundary.direct_target.has_value() &&
+             call_operation.low_pcode.opcode == PcodeOpcode::call) ||
+            (boundary.kind == GlobalDfgCallKind::indirect &&
+             call_operation.low_pcode.opcode == PcodeOpcode::call_ind);
         if (call_block == graph.blocks.end() || return_block == graph.blocks.end() || call_block == return_block ||
             call_block->operations.size() != 1U || call_block->operations.front() != call_operation.id ||
             call_block->successors.size() != 1U || return_block->operations.size() != 1U ||
             return_block->operations.front() != return_operation.id || !return_block->successors.empty() ||
-            call_operation.low_pcode.opcode != PcodeOpcode::call ||
             return_operation.low_pcode.opcode != PcodeOpcode::return_op ||
-            boundary.operation != call_operation.id ||
-            boundary.kind != GlobalDfgCallKind::direct || !boundary.direct_target)
+            boundary.operation != call_operation.id || !is_supported_call_boundary)
             return nullptr;
 
         const auto normal_return_edge = std::ranges::find_if(graph.cfg_edges, [&](const auto& edge) {
@@ -11481,8 +11485,21 @@ private:
                         call.boundary ? target_keys_locked(*value->call_site, *call.boundary, &policy)
                                       : std::tuple<std::vector<std::string>, bool, std::uint64_t>{{}, true, 0U};
                     static_cast<void>(version);
-                    if (targets.empty() || residual)
+                    if (targets.empty() || residual) {
                         result.incomplete = true;
+                        if (result.incomplete_reason.empty())
+                            result.incomplete_reason = residual ? "residual_call_target" : "missing_call_target";
+                        if (call.boundary && call.graph && residual) {
+                            // A residual target is omitted at this exact call boundary; pin the frontier here so
+                            // report consumers do not mistake an unrelated last-discovered leaf for the stop point.
+                            GlobalDfgTraversalFrontier frontier{
+                                GlobalDfgNodeRef{call.graph->function, call.graph->graph_version,
+                                                call.boundary->operation, true},
+                                {}, "residual_call_target", current.guard, {}, GlobalDfgProofState::unknown};
+                            assign_public_call_context(frontier, current.call_context);
+                            append_frontier(result.frontiers, result.frontiers_truncated, std::move(frontier));
+                        }
+                    }
                     if (current.call_depth >= policy.maximum_call_depth) {
                         result.incomplete = true;
                         result.incomplete_reason = "call_depth_budget";
@@ -11581,6 +11598,53 @@ private:
                                 continue;
                             }
                             const auto context = enter_call(current.call_context, *value->call_site, target_key);
+                            if (exit_state->has_unresolved_remainder) {
+                                result.incomplete = true;
+                                if (result.incomplete_reason.empty())
+                                    result.incomplete_reason = exit_state->incomplete_reason.empty()
+                                                                  ? "incomplete_function_exit"
+                                                                  : exit_state->incomplete_reason;
+                                // Exit resolution may summarize nested CALL/RETURN relays instead of scheduling
+                                // their call-effect values. Recover residual target stops from the successful
+                                // alternatives' provenance so the traversal still names the omitted call site.
+                                for (const auto& alternative : exit_state->alternatives) {
+                                    for (const auto& relay_reference : call_boundary_relays(alternative.provenance)) {
+                                        const auto relay_owner = functions_.find(
+                                            function_key(relay_reference.function));
+                                        if (relay_owner == functions_.end())
+                                            continue;
+                                        const auto relay_boundary = std::ranges::find(
+                                            relay_owner->second->call_boundaries, relay_reference.id,
+                                            &GlobalDfgCallBoundary::operation);
+                                        if (relay_boundary == relay_owner->second->call_boundaries.end())
+                                            continue;
+                                        const auto [relay_targets, relay_residual, relay_revision] =
+                                            target_keys_locked(relay_boundary->id, *relay_boundary, &policy);
+                                        static_cast<void>(relay_targets);
+                                        static_cast<void>(relay_revision);
+                                        if (!relay_residual)
+                                            continue;
+                                        auto frontier_guard = combine_guard(
+                                            current.guard, "target(" + target_key + ")");
+                                        const auto relay_operation_guard =
+                                            relay_owner->second->operation_guards.find(relay_boundary->operation);
+                                        if (relay_operation_guard == relay_owner->second->operation_guards.end() ||
+                                            !relay_operation_guard->second.complete ||
+                                            relay_operation_guard->second.expression.starts_with("unknown")) {
+                                            frontier_guard = "unknown(residual_call_guard)";
+                                        } else {
+                                            frontier_guard = combine_guard(
+                                                frontier_guard, relay_operation_guard->second.expression);
+                                        }
+                                        GlobalDfgTraversalFrontier frontier{
+                                            relay_reference, {}, "residual_call_target", std::move(frontier_guard), {},
+                                            GlobalDfgProofState::unknown};
+                                        assign_public_call_context(frontier, context);
+                                        append_frontier(result.frontiers, result.frontiers_truncated,
+                                                        std::move(frontier));
+                                    }
+                                }
+                            }
                             for (const auto& alternative : exit_state->alternatives) {
                                 result.alternatives.push_back(alternative);
                                 // Preserve both the caller's selected callee and any nested target guards returned
@@ -11787,10 +11851,8 @@ private:
                     append_frontier(result.frontiers, result.frontiers_truncated, std::move(frontier));
                 }
             }
-            if (result.frontiers.empty() && !result.nodes.empty())
-                append_frontier(result.frontiers, result.frontiers_truncated,
-                                GlobalDfgTraversalFrontier{result.nodes.back(), {}, result.incomplete_reason,
-                                                          "unknown", {}, GlobalDfgProofState::unknown});
+            // Without a recorded stop state, retain only a result-level frontier. The last emitted node is merely
+            // an ordering artifact of traversal and is not evidence that the query stopped at that value.
             if (result.frontiers.empty())
                 append_frontier(result.frontiers, result.frontiers_truncated,
                                 GlobalDfgTraversalFrontier{{}, {}, result.incomplete_reason, "unknown", {},

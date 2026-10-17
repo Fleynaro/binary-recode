@@ -1309,14 +1309,16 @@ TEST(GlobalDfgReturnRelaySummaries, PureReturnCycleProducesUnknownWithoutCyclicS
     }));
 }
 
-/// Verifies a direct outer call is not accelerated through an indirect call hidden inside its callee.
-/// The target overlay selects one concrete leaf, and both the iterative default and recursive reference must retain
-/// the same leaf return value and exact relay provenance without claiming the indirect boundary was a direct relay.
-TEST(GlobalDfgReturnRelaySummaries, IndirectInnerCallFallsBackToTheGeneralResolver) {
+/// Verifies a closed singleton CALLIND relay is summarized and later target-set growth preserves every candidate.
+/// The first query uses one exhaustive indirect target; the second adds another target and compares all return
+/// alternatives with the recursive reference so relay acceleration cannot freeze a stale or incomplete target view.
+TEST(GlobalDfgReturnRelaySummaries, IndirectReturnRelaySummaryTracksTargetOverlayChanges) {
     constexpr std::uint64_t leaf_entry = 0x24100U;
+    constexpr std::uint64_t second_leaf_entry = 0x24180U;
     constexpr std::uint64_t relay_entry = 0x24200U;
     constexpr std::uint64_t caller_entry = 0x24300U;
     constexpr std::uint64_t returned_constant = 0x4d31U;
+    constexpr std::uint64_t second_returned_constant = 0x9c72U;
     const auto rax = storage("register", 0U, 8U);
     const auto observed = storage("unique", 0x20U, 8U);
     AbiCallingConventionProfile return_profile;
@@ -1331,6 +1333,12 @@ TEST(GlobalDfgReturnRelaySummaries, IndirectInnerCallFallsBackToTheGeneralResolv
     leaf_fixture.return_from_function();
     auto leaf = leaf_fixture.finish();
     leaf.calling_convention_profile = return_profile;
+
+    LowPcodeFixture second_leaf_fixture{"indirect_return_second_leaf", second_leaf_entry};
+    second_leaf_fixture.emit(operation(PcodeOpcode::copy, rax, {storage("const", second_returned_constant, 8U)}));
+    second_leaf_fixture.return_from_function();
+    auto second_leaf = second_leaf_fixture.finish();
+    second_leaf.calling_convention_profile = return_profile;
 
     LowPcodeFixture relay_fixture{"indirect_return_relay", relay_entry};
     relay_fixture.indirect_call(storage("const", leaf_entry, 8U));
@@ -1348,6 +1356,8 @@ TEST(GlobalDfgReturnRelaySummaries, IndirectInnerCallFallsBackToTheGeneralResolv
     GlobalDataFlowService service;
     const auto leaf_graph = service.build_function(leaf);
     ASSERT_TRUE(leaf_graph);
+    const auto second_leaf_graph = service.build_function(second_leaf);
+    ASSERT_TRUE(second_leaf_graph);
     const auto relay_graph = service.build_function(relay);
     ASSERT_TRUE(relay_graph);
     const auto caller_graph = service.build_function(caller);
@@ -1381,6 +1391,7 @@ TEST(GlobalDfgReturnRelaySummaries, IndirectInnerCallFallsBackToTheGeneralResolv
     const auto reference = service.resolve_call_output(
         outer_call->id, GlobalDfgLocation{rax, false, {}}, recursive_reference_policy);
     ASSERT_TRUE(reference);
+    EXPECT_EQ(accelerated->target_snapshot_version, reference->target_snapshot_version);
     EXPECT_FALSE(accelerated->has_unresolved_remainder) << accelerated->incomplete_reason;
     EXPECT_EQ(accelerated->has_unresolved_remainder, reference->has_unresolved_remainder);
     EXPECT_EQ(accelerated->incomplete_reason, reference->incomplete_reason);
@@ -1399,15 +1410,23 @@ TEST(GlobalDfgReturnRelaySummaries, IndirectInnerCallFallsBackToTheGeneralResolv
     EXPECT_EQ(returned.certainty, reference->alternatives.front().certainty);
     EXPECT_EQ(returned.provenance, reference->alternatives.front().provenance);
     EXPECT_FALSE(returned.provenance.empty());
-    EXPECT_FALSE(std::ranges::any_of(span_capture.spans(), [](const auto& captured) {
+    const auto exact_target_summary = std::ranges::find_if(span_capture.spans(), [](const auto& captured) {
         return captured.name == "global_dfg.solve_return_relay_chain";
-    })) << "The indirect inner boundary must use the general resolver instead of the direct-relay fast path.";
+    });
+    ASSERT_NE(exact_target_summary, span_capture.spans().end())
+        << "A structurally exact CALLIND/RETURN relay with a closed target set should use the iterative summary.";
+    EXPECT_EQ(exact_target_summary->outcome, "ok");
+    EXPECT_TRUE(std::ranges::any_of(exact_target_summary->attributes, [](const auto& attribute) {
+        return attribute.key == "recode.global_dfg.return_relay.frame_count" &&
+               std::holds_alternative<std::int64_t>(attribute.value) &&
+               std::get<std::int64_t>(attribute.value) == 1;
+    }));
 
-    // The machine report shows that one known indirect candidate returns through the real transit CALL/RETURN body.
+    // The report captures the exhaustive singleton overlay used by this first, visibly accelerated query.
     report::verify_function_report(
-        service, "IndirectInnerCallFallsBackToTheGeneralResolver",
-        "A direct caller invokes a transit function whose only child is a CALLIND with one analysis-owned target. "
-        "The child returns a constant through RAX, and the outer result keeps that exact target and continuation.",
+        service, "IndirectReturnRelaySummaryTracksTargetOverlayChanges",
+        "A direct caller invokes a CALL/RETURN relay whose child is a CALLIND. At this report's query snapshot, the "
+        "analysis overlay lists one exhaustive target; a later test query expands it and checks both candidates.",
         {{caller, *caller_graph, {{"register:0x0:8", "RAX"}}, "uint64_t indirect_return_caller(void) {\n"
                                                                "    return indirect_return_relay();\n"
                                                                "}"},
@@ -1417,8 +1436,191 @@ TEST(GlobalDfgReturnRelaySummaries, IndirectInnerCallFallsBackToTheGeneralResolv
          {leaf, *leaf_graph, {{"register:0x0:8", "RAX"}}, "uint64_t indirect_return_leaf(void) {\n"
                                                               "    return 0x4d31;\n"
                                                               "}"}},
-        {"The caller's RAX result reaches the concrete leaf value through one resolved indirect target.",
-         "The outer direct call does not classify the indirect child boundary as an exact direct relay."},
+        {"The caller's RAX result reaches the concrete leaf through the transit CALLIND's one closed candidate.",
+         "The return-relay span confirms that the exact CALL/RETURN body was summarized without dropping provenance."},
+        false, {}, {},
+        {GlobalDfgSliceOrigin{caller.function.key, outer_call_effect->id, false, (*caller_graph)->graph_version}});
+
+    ASSERT_TRUE(service.update_call_targets(
+        indirect_call->id, {leaf.function.key, second_leaf.function.key}, false));
+    telemetry::SpanCaptureScope multiple_target_spans;
+    const auto multiple_target_result = service.resolve_call_output(
+        outer_call->id, GlobalDfgLocation{rax, false, {}});
+    ASSERT_TRUE(multiple_target_result);
+    const auto multiple_target_reference = service.resolve_call_output(
+        outer_call->id, GlobalDfgLocation{rax, false, {}}, recursive_reference_policy);
+    ASSERT_TRUE(multiple_target_reference);
+    EXPECT_FALSE(multiple_target_result->has_unresolved_remainder) << multiple_target_result->incomplete_reason;
+    EXPECT_EQ(multiple_target_result->has_unresolved_remainder, multiple_target_reference->has_unresolved_remainder);
+    EXPECT_EQ(multiple_target_result->incomplete_reason, multiple_target_reference->incomplete_reason);
+    EXPECT_EQ(multiple_target_result->target_snapshot_version, multiple_target_reference->target_snapshot_version);
+    EXPECT_GT(multiple_target_result->target_snapshot_version, accelerated->target_snapshot_version);
+    ASSERT_EQ(multiple_target_result->alternatives.size(), 2U);
+    ASSERT_EQ(multiple_target_result->alternatives.size(), multiple_target_reference->alternatives.size());
+    EXPECT_TRUE(std::ranges::any_of(multiple_target_result->alternatives, [&](const auto& alternative) {
+        return alternative.value.function == std::optional<FunctionKey>{leaf.function.key} &&
+               alternative.value.graph_version == (*leaf_graph)->graph_version && alternative.value.value_id ==
+                   leaf_output->id;
+    }));
+    const auto second_leaf_output = std::ranges::find_if((*second_leaf_graph)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::operation_output && value.storage == rax;
+    });
+    ASSERT_NE(second_leaf_output, (*second_leaf_graph)->values.end());
+    EXPECT_TRUE(std::ranges::any_of(multiple_target_result->alternatives, [&](const auto& alternative) {
+        return alternative.value.function == std::optional<FunctionKey>{second_leaf.function.key} &&
+               alternative.value.graph_version == (*second_leaf_graph)->graph_version && alternative.value.value_id ==
+                   second_leaf_output->id;
+    })) << "A newly added indirect target must appear beside the pre-existing leaf return value.";
+    for (std::size_t index = 0U; index < multiple_target_result->alternatives.size(); ++index) {
+        const auto& actual = multiple_target_result->alternatives[index];
+        const auto& expected = multiple_target_reference->alternatives[index];
+        EXPECT_EQ(actual.value.kind, expected.value.kind);
+        EXPECT_EQ(actual.value.function, expected.value.function);
+        EXPECT_EQ(actual.value.graph_version, expected.value.graph_version);
+        EXPECT_EQ(actual.value.value_id, expected.value.value_id);
+        EXPECT_EQ(actual.value.storage, expected.value.storage);
+        EXPECT_EQ(actual.value.constant_value, expected.value.constant_value);
+        EXPECT_EQ(actual.value.detail, expected.value.detail);
+        EXPECT_EQ(actual.value.memory_components, expected.value.memory_components);
+        EXPECT_EQ(actual.value.memory_reaches_entry, expected.value.memory_reaches_entry);
+        EXPECT_EQ(actual.guard, expected.guard);
+        EXPECT_EQ(actual.certainty, expected.certainty);
+        EXPECT_EQ(actual.provenance, expected.provenance);
+    }
+    EXPECT_TRUE(std::ranges::any_of(multiple_target_spans.spans(), [](const auto& captured) {
+        return captured.name == "global_dfg.solve_return_relay_chain" && captured.outcome == "ok";
+    })) << "The wrapper can be summarized while the inner CALLIND resolver preserves its full candidate set.";
+
+    // The second machine report makes the expanded candidate fan-out and both return-value routes visible.
+    report::verify_function_report(
+        service, "IndirectReturnRelaySummaryTracksTwoTargetOverlayCandidates",
+        "After the indirect-target overlay expands, the same transit CALLIND has two exhaustive candidate leaves. "
+        "The bounded return query keeps both concrete RAX definitions and their separate call provenance.",
+        {{caller, *caller_graph, {{"register:0x0:8", "RAX"}}, "uint64_t indirect_return_caller(void) {\n"
+                                                               "    return indirect_return_relay();\n"
+                                                               "}"},
+         {relay, *relay_graph, {{"register:0x0:8", "RAX"}}, "uint64_t indirect_return_relay(void) {\n"
+                                                               "    // Both implementations remain possible in this analysis snapshot.\n"
+                                                               "    return indirect_target();\n"
+                                                               "}"},
+         {leaf, *leaf_graph, {{"register:0x0:8", "RAX"}}, "uint64_t indirect_return_leaf(void) {\n"
+                                                              "    return 0x4d31;\n"
+                                                              "}"},
+         {second_leaf, *second_leaf_graph, {{"register:0x0:8", "RAX"}},
+          "uint64_t indirect_return_second_leaf(void) {\n"
+          "    return 0x9c72;\n"
+          "}"}},
+        {"The transit function's CALLIND has two separately listed exhaustive targets in the captured call graph.",
+         "Backward traversal from the caller's RAX call effect retains both target-specific return-value routes."},
+        false, {}, {},
+        {GlobalDfgSliceOrigin{caller.function.key, outer_call_effect->id, false, (*caller_graph)->graph_version}});
+
+    ASSERT_TRUE(service.update_call_targets(indirect_call->id, {leaf.function.key, second_leaf.function.key}, true));
+    telemetry::SpanCaptureScope residual_target_spans;
+    const auto residual_target_result = service.resolve_call_output(
+        outer_call->id, GlobalDfgLocation{rax, false, {}});
+    ASSERT_TRUE(residual_target_result);
+    const auto residual_target_reference = service.resolve_call_output(
+        outer_call->id, GlobalDfgLocation{rax, false, {}}, recursive_reference_policy);
+    ASSERT_TRUE(residual_target_reference);
+    EXPECT_TRUE(residual_target_result->has_unresolved_remainder) << residual_target_result->incomplete_reason;
+    EXPECT_EQ(residual_target_result->has_unresolved_remainder, residual_target_reference->has_unresolved_remainder);
+    EXPECT_EQ(residual_target_result->incomplete_reason, residual_target_reference->incomplete_reason);
+    EXPECT_EQ(residual_target_result->target_snapshot_version, residual_target_reference->target_snapshot_version);
+    EXPECT_GT(residual_target_result->target_snapshot_version, multiple_target_result->target_snapshot_version);
+    const auto unresolved_target = std::ranges::find_if(residual_target_result->alternatives, [](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::unknown;
+    });
+    ASSERT_NE(unresolved_target, residual_target_result->alternatives.end())
+        << "The open residual target must remain visible beside both known candidate values.";
+    EXPECT_EQ(unresolved_target->value.storage, std::optional<StorageLocation>{rax});
+    EXPECT_EQ(unresolved_target->guard, "unknown");
+    EXPECT_FALSE(unresolved_target->provenance.empty())
+        << "The summary must retain its proven caller-to-relay frame even for the residual Unknown.";
+    const GlobalDfgNodeRef outer_relay_frame{caller.function.key, (*caller_graph)->graph_version,
+                                             outer_call->operation, true};
+    EXPECT_TRUE(std::ranges::find(unresolved_target->provenance, outer_relay_frame) !=
+                unresolved_target->provenance.end());
+    EXPECT_TRUE(std::ranges::any_of(residual_target_result->alternatives, [&](const auto& alternative) {
+        return alternative.value.function == std::optional<FunctionKey>{leaf.function.key} &&
+               alternative.value.graph_version == (*leaf_graph)->graph_version && alternative.value.value_id ==
+                   leaf_output->id;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(residual_target_result->alternatives, [&](const auto& alternative) {
+        return alternative.value.function == std::optional<FunctionKey>{second_leaf.function.key} &&
+               alternative.value.graph_version == (*second_leaf_graph)->graph_version &&
+               alternative.value.value_id == second_leaf_output->id;
+    }));
+    ASSERT_EQ(residual_target_result->alternatives.size(), residual_target_reference->alternatives.size());
+    for (std::size_t index = 0U; index < residual_target_result->alternatives.size(); ++index) {
+        const auto& actual = residual_target_result->alternatives[index];
+        const auto& expected = residual_target_reference->alternatives[index];
+        EXPECT_EQ(actual.value.kind, expected.value.kind);
+        EXPECT_EQ(actual.value.storage, expected.value.storage);
+        EXPECT_EQ(actual.guard, expected.guard);
+        EXPECT_EQ(actual.certainty, expected.certainty);
+        if (actual.value.kind != GlobalDfgValueKind::unknown) {
+            // Grounded candidate values must remain byte-for-byte equivalent to the recursive reference route.
+            EXPECT_EQ(actual.value.function, expected.value.function);
+            EXPECT_EQ(actual.value.graph_version, expected.value.graph_version);
+            EXPECT_EQ(actual.value.value_id, expected.value.value_id);
+            EXPECT_EQ(actual.value.constant_value, expected.value.constant_value);
+            EXPECT_EQ(actual.value.detail, expected.value.detail);
+            EXPECT_EQ(actual.value.memory_components, expected.value.memory_components);
+            EXPECT_EQ(actual.value.memory_reaches_entry, expected.value.memory_reaches_entry);
+            EXPECT_EQ(actual.provenance, expected.provenance);
+        } else {
+            // Unknown diagnostics and provenance may be richer after summary unwind; its existence and guard agree.
+            EXPECT_EQ(expected.value.kind, GlobalDfgValueKind::unknown);
+            EXPECT_FALSE(actual.provenance.empty());
+        }
+    }
+    EXPECT_TRUE(std::ranges::any_of(residual_target_spans.spans(), [](const auto& captured) {
+        return captured.name == "global_dfg.solve_return_relay_chain" && captured.outcome == "partial";
+    })) << "An iterative wrapper summary must propagate the child's residual-target incompleteness.";
+
+    // The unresolved route stops at the relay's CALLIND boundary; attaching it to a discovered leaf would falsely
+    // claim that the concrete constant is where analysis ran out of information.
+    const auto residual_slice = service.backward_slice(GlobalDfgSliceOrigin{
+        caller.function.key, outer_call_effect->id, false, (*caller_graph)->graph_version});
+    EXPECT_TRUE(residual_slice.incomplete);
+    EXPECT_TRUE(std::ranges::any_of(residual_slice.frontiers, [&](const auto& frontier) {
+        return frontier.node && frontier.node->function == relay.function.key &&
+               frontier.node->graph_version == (*relay_graph)->graph_version && frontier.node->is_operation &&
+               frontier.node->id == indirect_call->operation && frontier.reason == "residual_call_target";
+    })) << "An open CALLIND remainder must identify its own operation as the traversal frontier.";
+    EXPECT_EQ(std::ranges::count_if(residual_slice.frontiers, [&](const auto& frontier) {
+                  return frontier.node && frontier.node->function == relay.function.key &&
+                         frontier.node->is_operation && frontier.node->id == indirect_call->operation &&
+                         frontier.reason == "residual_call_target";
+              }),
+              1U) << "One residual target set must produce one frontier independent of known sibling candidates.";
+    EXPECT_FALSE(std::ranges::any_of(residual_slice.frontiers, [&](const auto& frontier) {
+        return frontier.node && frontier.node->function == leaf.function.key &&
+               frontier.node->id == leaf_output->id;
+    })) << "A concrete leaf value must not be mislabeled as the stop point for a sibling unknown target.";
+
+    // The final report makes the unresolved remainder visible beside both candidate return routes.
+    report::verify_function_report(
+        service, "IndirectReturnRelaySummaryRetainsResidualTargetFrontier",
+        "The same transit CALLIND now has two listed leaves plus a residual unknown target. The return summary must "
+        "keep the two grounded RAX values and the explicit unresolved remainder together.",
+        {{caller, *caller_graph, {{"register:0x0:8", "RAX"}}, "uint64_t indirect_return_caller(void) {\n"
+                                                               "    return indirect_return_relay();\n"
+                                                               "}"},
+         {relay, *relay_graph, {{"register:0x0:8", "RAX"}}, "uint64_t indirect_return_relay(void) {\n"
+                                                               "    // Two known implementations remain, plus an unknown target.\n"
+                                                               "    return indirect_target();\n"
+                                                               "}"},
+         {leaf, *leaf_graph, {{"register:0x0:8", "RAX"}}, "uint64_t indirect_return_leaf(void) {\n"
+                                                              "    return 0x4d31;\n"
+                                                              "}"},
+         {second_leaf, *second_leaf_graph, {{"register:0x0:8", "RAX"}},
+          "uint64_t indirect_return_second_leaf(void) {\n"
+          "    return 0x9c72;\n"
+          "}"}},
+        {"The query result retains both concrete target returns and an Unknown alternative for residual targets.",
+         "Backward traversal marks the residual unresolved frontier while preserving both known provenance routes."},
         false, {}, {},
         {GlobalDfgSliceOrigin{caller.function.key, outer_call_effect->id, false, (*caller_graph)->graph_version}});
 }

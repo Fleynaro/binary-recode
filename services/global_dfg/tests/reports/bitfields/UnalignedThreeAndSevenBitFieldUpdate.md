@@ -403,8 +403,7 @@ F0_V13 -->|value / def-use / must| F0_O13
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V13_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: packed_three_and_seven_bit_fields / V22 constant<br/>0xfc07:2<br/>0xfc07<br/>guard: unknown<br/>certainty: unknown"}}
-F0_V22 -.->|incomplete frontier| F0_V13_BACKWARD_FRONTIER_0
+F0_V13_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V13_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
@@ -437,16 +436,16 @@ Completeness: **partial**; reason: `no_caller_for_implicit_entry`; visited state
 
 ```mermaid
 graph LR
-VF0_N0(["packed_three_and_seven_bit_fields / V16 local entry<br/>register:0x202:2<br/>selected bits [0,7&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF0_FRONTIER0(["External or unresolved source frontier"])
-VF0_STOP0(["Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: packed_three_and_seven_bit_fields / V16 local entry<br/>register:0x202:2<br/>selected bits: [0,7&#41;<br/>certainty: unknown"])
-VF0_N0 -.->|unresolved dependency / source bits none to destination bits &#91;0,7&#41; / role payload / Function-entry value has no matched caller binding in the installed graph set / mapping unresolved / unknown| VF0_FRONTIER0
-VF0_N0 -.->|incomplete frontier / no_caller_for_implicit_entry / unknown| VF0_STOP0
-class VF0_N0 entryPointOrigin;
+VF0_B_N0(["packed_three_and_seven_bit_fields / V16 local entry<br/>register:0x202:2<br/>selected bits [0,7&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF0_B_FRONTIER0(["External or unresolved source frontier"])
+VF0_B_STOP0(["Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: packed_three_and_seven_bit_fields / V16 local entry<br/>register:0x202:2<br/>selected bits: [0,7&#41;<br/>certainty: unknown"])
+VF0_B_N0 -.->|unresolved dependency / source bits none to destination bits &#91;0,7&#41; / role payload / Function-entry value has no matched caller binding in the installed graph set / mapping unresolved / unknown| VF0_B_FRONTIER0
+VF0_B_N0 -.->|incomplete frontier / no_caller_for_implicit_entry / unknown| VF0_B_STOP0
+class VF0_B_N0 entryPointOrigin;
 classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-class VF0_FRONTIER0 flowFrontier;
-class VF0_STOP0 flowFrontier;
+class VF0_B_FRONTIER0 flowFrontier;
+class VF0_B_STOP0 flowFrontier;
 ```
 
 #### Forward value-flow traversal
@@ -455,32 +454,32 @@ Completeness: **complete**; reason: `none`; visited states: **11**; transitions:
 
 ```mermaid
 graph LR
-VF0_N11(["packed_three_and_seven_bit_fields / O14 STORE<br/>ram:0x1b00d<br/>inputs 0x1:8, 0x8000:8, u_318:2<br/>selected bits [3,10&#41;"])
-VF0_N7(["packed_three_and_seven_bit_fields / V10 SSA output<br/>u_312:2<br/>def O10<br/>selected bits [0,7&#41;"])
-VF0_N9(["packed_three_and_seven_bit_fields / V11 SSA output<br/>u_314:2<br/>def O11<br/>selected bits [3,10&#41;"])
-VF0_N10(["packed_three_and_seven_bit_fields / V13 SSA output<br/>u_318:2<br/>def O13<br/>selected bits [3,10&#41;"])
-VF0_N12(["packed_three_and_seven_bit_fields / V16 local entry<br/>register:0x202:2<br/>selected bits [0,7&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF0_N1(["packed_three_and_seven_bit_fields / V2 SSA output<br/>u_302:2<br/>def O2<br/>selected bits [0,7&#41;"])
-VF0_N0(["packed_three_and_seven_bit_fields / V3 SSA output<br/>u_304:2<br/>def O3<br/>selected bits [3,10&#41;"])
-VF0_N2(["packed_three_and_seven_bit_fields / V4 SSA output<br/>u_306:2<br/>def O4<br/>selected bits [3,10&#41;"])
-VF0_N3(["packed_three_and_seven_bit_fields / V6 SSA output<br/>u_30a:2<br/>def O6<br/>selected bits [3,10&#41;"])
-VF0_N4(["packed_three_and_seven_bit_fields / V7 SSA output<br/>u_30c:2<br/>def O7<br/>selected bits [0,7&#41;"])
-VF0_N5(["packed_three_and_seven_bit_fields / V8 SSA output<br/>u_30e:2<br/>def O8<br/>selected bits [0,7&#41;"])
-VF0_N6(["packed_three_and_seven_bit_fields / V9 SSA output<br/>u_310:2<br/>def O9<br/>selected bits [0,16&#41;"])
-VF0_N8(["packed_three_and_seven_bit_fields / V9 SSA output<br/>u_310:2<br/>def O9<br/>selected bits [0,7&#41;"])
-VF0_N1 -->|extract/compose / source bits &#91;0,7&#41; to destination bits &#91;3,10&#41; / INT_LEFT / role payload / INT_LEFT moves bits toward more significant positions / witnessed by packed_three_and_seven_bit_fields / O3 INT_LEFT<br/>ram:0x1b002<br/>writes u_304:2<br/>inputs u_302:2, 0x3:2| VF0_N0
-VF0_N0 -->|exact identity / source bits &#91;3,10&#41; to destination bits &#91;3,10&#41; / INT_OR / role payload / INT_OR constant-bit mapping / witnessed by packed_three_and_seven_bit_fields / O4 INT_OR<br/>ram:0x1b003<br/>writes u_306:2<br/>inputs u_300:2, u_304:2| VF0_N2
-VF0_N2 -->|exact identity / source bits &#91;3,10&#41; to destination bits &#91;3,10&#41; / INT_OR / role payload / INT_OR constant-bit mapping / witnessed by packed_three_and_seven_bit_fields / O6 INT_OR<br/>ram:0x1b005<br/>writes u_30a:2<br/>inputs u_306:2, u_308:2| VF0_N3
-VF0_N3 -->|extract/compose / source bits &#91;3,10&#41; to destination bits &#91;0,7&#41; / INT_RIGHT / role payload / INT_RIGHT selects the source bit positions / witnessed by packed_three_and_seven_bit_fields / O7 INT_RIGHT<br/>ram:0x1b006<br/>writes u_30c:2<br/>inputs u_30a:2, 0x3:2| VF0_N4
-VF0_N4 -->|exact identity / source bits &#91;0,7&#41; to destination bits &#91;0,7&#41; / INT_AND / role payload / INT_AND constant-bit mapping / witnessed by packed_three_and_seven_bit_fields / O8 INT_AND<br/>ram:0x1b007<br/>writes u_30e:2<br/>inputs u_30c:2, 0x7f:2| VF0_N5
-VF0_N5 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,7&#41; to destination bits &#91;0,16&#41; / INT_ADD / role payload / INT_ADD carry/borrow support; destination bits are computed / conservative support / witnessed by packed_three_and_seven_bit_fields / O9 INT_ADD<br/>ram:0x1b008<br/>writes u_310:2<br/>inputs u_30e:2, 0x1:2| VF0_N6
-VF0_N8 -->|exact identity / source bits &#91;0,7&#41; to destination bits &#91;0,7&#41; / INT_AND / role payload / INT_AND constant-bit mapping / witnessed by packed_three_and_seven_bit_fields / O10 INT_AND<br/>ram:0x1b009<br/>writes u_312:2<br/>inputs u_310:2, 0x7f:2| VF0_N7
-VF0_N7 -->|extract/compose / source bits &#91;0,7&#41; to destination bits &#91;3,10&#41; / INT_LEFT / role payload / INT_LEFT moves bits toward more significant positions / witnessed by packed_three_and_seven_bit_fields / O11 INT_LEFT<br/>ram:0x1b00a<br/>writes u_314:2<br/>inputs u_312:2, 0x3:2| VF0_N9
-VF0_N9 -->|exact identity / source bits &#91;3,10&#41; to destination bits &#91;3,10&#41; / INT_OR / role payload / INT_OR constant-bit mapping / witnessed by packed_three_and_seven_bit_fields / O13 INT_OR<br/>ram:0x1b00c<br/>writes u_318:2<br/>inputs u_316:2, u_314:2| VF0_N10
-VF0_N10 -->|exact identity / source bits &#91;3,10&#41; to destination bits &#91;3,10&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by packed_three_and_seven_bit_fields / O14 STORE<br/>ram:0x1b00d<br/>inputs 0x1:8, 0x8000:8, u_318:2| VF0_N11
-VF0_N12 -->|exact identity / source bits &#91;0,7&#41; to destination bits &#91;0,7&#41; / INT_AND / role payload / INT_AND constant-bit mapping / witnessed by packed_three_and_seven_bit_fields / O2 INT_AND<br/>ram:0x1b001<br/>writes u_302:2<br/>inputs register:0x202:2, 0x7f:2| VF0_N1
-class VF0_N11 loadStoreOperation;
-class VF0_N12 entryPointOrigin;
+VF0_F_N11(["packed_three_and_seven_bit_fields / O14 STORE<br/>ram:0x1b00d<br/>inputs 0x1:8, 0x8000:8, u_318:2<br/>selected bits [3,10&#41;"])
+VF0_F_N7(["packed_three_and_seven_bit_fields / V10 SSA output<br/>u_312:2<br/>def O10<br/>selected bits [0,7&#41;"])
+VF0_F_N9(["packed_three_and_seven_bit_fields / V11 SSA output<br/>u_314:2<br/>def O11<br/>selected bits [3,10&#41;"])
+VF0_F_N10(["packed_three_and_seven_bit_fields / V13 SSA output<br/>u_318:2<br/>def O13<br/>selected bits [3,10&#41;"])
+VF0_F_N12(["packed_three_and_seven_bit_fields / V16 local entry<br/>register:0x202:2<br/>selected bits [0,7&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF0_F_N1(["packed_three_and_seven_bit_fields / V2 SSA output<br/>u_302:2<br/>def O2<br/>selected bits [0,7&#41;"])
+VF0_F_N0(["packed_three_and_seven_bit_fields / V3 SSA output<br/>u_304:2<br/>def O3<br/>selected bits [3,10&#41;"])
+VF0_F_N2(["packed_three_and_seven_bit_fields / V4 SSA output<br/>u_306:2<br/>def O4<br/>selected bits [3,10&#41;"])
+VF0_F_N3(["packed_three_and_seven_bit_fields / V6 SSA output<br/>u_30a:2<br/>def O6<br/>selected bits [3,10&#41;"])
+VF0_F_N4(["packed_three_and_seven_bit_fields / V7 SSA output<br/>u_30c:2<br/>def O7<br/>selected bits [0,7&#41;"])
+VF0_F_N5(["packed_three_and_seven_bit_fields / V8 SSA output<br/>u_30e:2<br/>def O8<br/>selected bits [0,7&#41;"])
+VF0_F_N6(["packed_three_and_seven_bit_fields / V9 SSA output<br/>u_310:2<br/>def O9<br/>selected bits [0,16&#41;"])
+VF0_F_N8(["packed_three_and_seven_bit_fields / V9 SSA output<br/>u_310:2<br/>def O9<br/>selected bits [0,7&#41;"])
+VF0_F_N1 -->|extract/compose / source bits &#91;0,7&#41; to destination bits &#91;3,10&#41; / INT_LEFT / role payload / INT_LEFT moves bits toward more significant positions / witnessed by packed_three_and_seven_bit_fields / O3 INT_LEFT<br/>ram:0x1b002<br/>writes u_304:2<br/>inputs u_302:2, 0x3:2| VF0_F_N0
+VF0_F_N0 -->|exact identity / source bits &#91;3,10&#41; to destination bits &#91;3,10&#41; / INT_OR / role payload / INT_OR constant-bit mapping / witnessed by packed_three_and_seven_bit_fields / O4 INT_OR<br/>ram:0x1b003<br/>writes u_306:2<br/>inputs u_300:2, u_304:2| VF0_F_N2
+VF0_F_N2 -->|exact identity / source bits &#91;3,10&#41; to destination bits &#91;3,10&#41; / INT_OR / role payload / INT_OR constant-bit mapping / witnessed by packed_three_and_seven_bit_fields / O6 INT_OR<br/>ram:0x1b005<br/>writes u_30a:2<br/>inputs u_306:2, u_308:2| VF0_F_N3
+VF0_F_N3 -->|extract/compose / source bits &#91;3,10&#41; to destination bits &#91;0,7&#41; / INT_RIGHT / role payload / INT_RIGHT selects the source bit positions / witnessed by packed_three_and_seven_bit_fields / O7 INT_RIGHT<br/>ram:0x1b006<br/>writes u_30c:2<br/>inputs u_30a:2, 0x3:2| VF0_F_N4
+VF0_F_N4 -->|exact identity / source bits &#91;0,7&#41; to destination bits &#91;0,7&#41; / INT_AND / role payload / INT_AND constant-bit mapping / witnessed by packed_three_and_seven_bit_fields / O8 INT_AND<br/>ram:0x1b007<br/>writes u_30e:2<br/>inputs u_30c:2, 0x7f:2| VF0_F_N5
+VF0_F_N5 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,7&#41; to destination bits &#91;0,16&#41; / INT_ADD / role payload / INT_ADD carry/borrow support; destination bits are computed / conservative support / witnessed by packed_three_and_seven_bit_fields / O9 INT_ADD<br/>ram:0x1b008<br/>writes u_310:2<br/>inputs u_30e:2, 0x1:2| VF0_F_N6
+VF0_F_N8 -->|exact identity / source bits &#91;0,7&#41; to destination bits &#91;0,7&#41; / INT_AND / role payload / INT_AND constant-bit mapping / witnessed by packed_three_and_seven_bit_fields / O10 INT_AND<br/>ram:0x1b009<br/>writes u_312:2<br/>inputs u_310:2, 0x7f:2| VF0_F_N7
+VF0_F_N7 -->|extract/compose / source bits &#91;0,7&#41; to destination bits &#91;3,10&#41; / INT_LEFT / role payload / INT_LEFT moves bits toward more significant positions / witnessed by packed_three_and_seven_bit_fields / O11 INT_LEFT<br/>ram:0x1b00a<br/>writes u_314:2<br/>inputs u_312:2, 0x3:2| VF0_F_N9
+VF0_F_N9 -->|exact identity / source bits &#91;3,10&#41; to destination bits &#91;3,10&#41; / INT_OR / role payload / INT_OR constant-bit mapping / witnessed by packed_three_and_seven_bit_fields / O13 INT_OR<br/>ram:0x1b00c<br/>writes u_318:2<br/>inputs u_316:2, u_314:2| VF0_F_N10
+VF0_F_N10 -->|exact identity / source bits &#91;3,10&#41; to destination bits &#91;3,10&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by packed_three_and_seven_bit_fields / O14 STORE<br/>ram:0x1b00d<br/>inputs 0x1:8, 0x8000:8, u_318:2| VF0_F_N11
+VF0_F_N12 -->|exact identity / source bits &#91;0,7&#41; to destination bits &#91;0,7&#41; / INT_AND / role payload / INT_AND constant-bit mapping / witnessed by packed_three_and_seven_bit_fields / O2 INT_AND<br/>ram:0x1b001<br/>writes u_302:2<br/>inputs register:0x202:2, 0x7f:2| VF0_F_N1
+class VF0_F_N11 loadStoreOperation;
+class VF0_F_N12 entryPointOrigin;
 classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
@@ -494,42 +493,42 @@ Completeness: **partial**; reason: `no_caller_for_implicit_entry`; visited state
 
 ```mermaid
 graph LR
-VF1_N7(["packed_three_and_seven_bit_fields / V10 SSA output<br/>u_312:2<br/>def O10<br/>selected bits [0,7&#41;"])
-VF1_N8(["packed_three_and_seven_bit_fields / V11 SSA output<br/>u_314:2<br/>def O11<br/>selected bits [3,10&#41;"])
-VF1_N9(["packed_three_and_seven_bit_fields / V13 SSA output<br/>u_318:2<br/>def O13<br/>selected bits [3,10&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF1_N10(["packed_three_and_seven_bit_fields / V16 local entry<br/>register:0x202:2<br/>selected bits [0,7&#41;"])
-VF1_N1(["packed_three_and_seven_bit_fields / V2 SSA output<br/>u_302:2<br/>def O2<br/>selected bits [0,7&#41;"])
-VF1_N11(["packed_three_and_seven_bit_fields / V21 constant<br/>0x1:2<br/>0x1<br/>selected bits [0,7&#41;"])
-VF1_N0(["packed_three_and_seven_bit_fields / V3 SSA output<br/>u_304:2<br/>def O3<br/>selected bits [3,10&#41;"])
-VF1_N2(["packed_three_and_seven_bit_fields / V4 SSA output<br/>u_306:2<br/>def O4<br/>selected bits [3,10&#41;"])
-VF1_N3(["packed_three_and_seven_bit_fields / V6 SSA output<br/>u_30a:2<br/>def O6<br/>selected bits [3,10&#41;"])
-VF1_N4(["packed_three_and_seven_bit_fields / V7 SSA output<br/>u_30c:2<br/>def O7<br/>selected bits [0,7&#41;"])
-VF1_N5(["packed_three_and_seven_bit_fields / V8 SSA output<br/>u_30e:2<br/>def O8<br/>selected bits [0,7&#41;"])
-VF1_N6(["packed_three_and_seven_bit_fields / V9 SSA output<br/>u_310:2<br/>def O9<br/>selected bits [0,7&#41;"])
-VF1_FRONTIER11(["External or unresolved source frontier"])
-VF1_STOP0(["Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: packed_three_and_seven_bit_fields / V16 local entry<br/>register:0x202:2<br/>selected bits: [0,7&#41;<br/>certainty: unknown"])
-VF1_N0 -->|extract/compose / source bits &#91;0,7&#41; to destination bits &#91;3,10&#41; / INT_LEFT / role payload / INT_LEFT preimage / witnessed by packed_three_and_seven_bit_fields / O3 INT_LEFT<br/>ram:0x1b002<br/>writes u_304:2<br/>inputs u_302:2, 0x3:2| VF1_N1
-VF1_N2 -->|exact identity / source bits &#91;3,10&#41; to destination bits &#91;3,10&#41; / INT_OR / role payload / INT_OR constant-bit mapping / witnessed by packed_three_and_seven_bit_fields / O4 INT_OR<br/>ram:0x1b003<br/>writes u_306:2<br/>inputs u_300:2, u_304:2| VF1_N0
-VF1_N3 -->|exact identity / source bits &#91;3,10&#41; to destination bits &#91;3,10&#41; / INT_OR / role payload / INT_OR constant-bit mapping / witnessed by packed_three_and_seven_bit_fields / O6 INT_OR<br/>ram:0x1b005<br/>writes u_30a:2<br/>inputs u_306:2, u_308:2| VF1_N2
-VF1_N4 -->|extract/compose / source bits &#91;3,10&#41; to destination bits &#91;0,7&#41; / INT_RIGHT / role payload / INT_RIGHT selects the source bit positions / witnessed by packed_three_and_seven_bit_fields / O7 INT_RIGHT<br/>ram:0x1b006<br/>writes u_30c:2<br/>inputs u_30a:2, 0x3:2| VF1_N3
-VF1_N5 -->|exact identity / source bits &#91;0,7&#41; to destination bits &#91;0,7&#41; / INT_AND / role payload / INT_AND constant-bit mapping / witnessed by packed_three_and_seven_bit_fields / O8 INT_AND<br/>ram:0x1b007<br/>writes u_30e:2<br/>inputs u_30c:2, 0x7f:2| VF1_N4
-VF1_N6 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,7&#41; to destination bits &#91;0,7&#41; / INT_ADD / role payload / INT_ADD output may depend on all lower input bits / conservative support / witnessed by packed_three_and_seven_bit_fields / O9 INT_ADD<br/>ram:0x1b008<br/>writes u_310:2<br/>inputs u_30e:2, 0x1:2| VF1_N5
-VF1_N7 -->|exact identity / source bits &#91;0,7&#41; to destination bits &#91;0,7&#41; / INT_AND / role payload / INT_AND constant-bit mapping / witnessed by packed_three_and_seven_bit_fields / O10 INT_AND<br/>ram:0x1b009<br/>writes u_312:2<br/>inputs u_310:2, 0x7f:2| VF1_N6
-VF1_N8 -->|extract/compose / source bits &#91;0,7&#41; to destination bits &#91;3,10&#41; / INT_LEFT / role payload / INT_LEFT preimage / witnessed by packed_three_and_seven_bit_fields / O11 INT_LEFT<br/>ram:0x1b00a<br/>writes u_314:2<br/>inputs u_312:2, 0x3:2| VF1_N7
-VF1_N9 -->|exact identity / source bits &#91;3,10&#41; to destination bits &#91;3,10&#41; / INT_OR / role payload / INT_OR constant-bit mapping / witnessed by packed_three_and_seven_bit_fields / O13 INT_OR<br/>ram:0x1b00c<br/>writes u_318:2<br/>inputs u_316:2, u_314:2| VF1_N8
-VF1_N1 -->|exact identity / source bits &#91;0,7&#41; to destination bits &#91;0,7&#41; / INT_AND / role payload / INT_AND constant-bit mapping / witnessed by packed_three_and_seven_bit_fields / O2 INT_AND<br/>ram:0x1b001<br/>writes u_302:2<br/>inputs register:0x202:2, 0x7f:2| VF1_N10
-VF1_N6 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,7&#41; to destination bits &#91;0,7&#41; / INT_ADD / role payload / INT_ADD output may depend on all lower input bits / conservative support / witnessed by packed_three_and_seven_bit_fields / O9 INT_ADD<br/>ram:0x1b008<br/>writes u_310:2<br/>inputs u_30e:2, 0x1:2| VF1_N11
-VF1_N10 -.->|unresolved dependency / source bits none to destination bits &#91;0,7&#41; / role payload / Function-entry value has no matched caller binding in the installed graph set / mapping unresolved / unknown| VF1_FRONTIER11
-VF1_N10 -.->|incomplete frontier / no_caller_for_implicit_entry / unknown| VF1_STOP0
-class VF1_N10 entryPoint;
-class VF1_N11 constantValue;
-class VF1_N9 valueFlowOrigin;
+VF1_B_N7(["packed_three_and_seven_bit_fields / V10 SSA output<br/>u_312:2<br/>def O10<br/>selected bits [0,7&#41;"])
+VF1_B_N8(["packed_three_and_seven_bit_fields / V11 SSA output<br/>u_314:2<br/>def O11<br/>selected bits [3,10&#41;"])
+VF1_B_N9(["packed_three_and_seven_bit_fields / V13 SSA output<br/>u_318:2<br/>def O13<br/>selected bits [3,10&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF1_B_N10(["packed_three_and_seven_bit_fields / V16 local entry<br/>register:0x202:2<br/>selected bits [0,7&#41;"])
+VF1_B_N1(["packed_three_and_seven_bit_fields / V2 SSA output<br/>u_302:2<br/>def O2<br/>selected bits [0,7&#41;"])
+VF1_B_N11(["packed_three_and_seven_bit_fields / V21 constant<br/>0x1:2<br/>0x1<br/>selected bits [0,7&#41;"])
+VF1_B_N0(["packed_three_and_seven_bit_fields / V3 SSA output<br/>u_304:2<br/>def O3<br/>selected bits [3,10&#41;"])
+VF1_B_N2(["packed_three_and_seven_bit_fields / V4 SSA output<br/>u_306:2<br/>def O4<br/>selected bits [3,10&#41;"])
+VF1_B_N3(["packed_three_and_seven_bit_fields / V6 SSA output<br/>u_30a:2<br/>def O6<br/>selected bits [3,10&#41;"])
+VF1_B_N4(["packed_three_and_seven_bit_fields / V7 SSA output<br/>u_30c:2<br/>def O7<br/>selected bits [0,7&#41;"])
+VF1_B_N5(["packed_three_and_seven_bit_fields / V8 SSA output<br/>u_30e:2<br/>def O8<br/>selected bits [0,7&#41;"])
+VF1_B_N6(["packed_three_and_seven_bit_fields / V9 SSA output<br/>u_310:2<br/>def O9<br/>selected bits [0,7&#41;"])
+VF1_B_FRONTIER11(["External or unresolved source frontier"])
+VF1_B_STOP0(["Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: packed_three_and_seven_bit_fields / V16 local entry<br/>register:0x202:2<br/>selected bits: [0,7&#41;<br/>certainty: unknown"])
+VF1_B_N0 -->|extract/compose / source bits &#91;0,7&#41; to destination bits &#91;3,10&#41; / INT_LEFT / role payload / INT_LEFT preimage / witnessed by packed_three_and_seven_bit_fields / O3 INT_LEFT<br/>ram:0x1b002<br/>writes u_304:2<br/>inputs u_302:2, 0x3:2| VF1_B_N1
+VF1_B_N2 -->|exact identity / source bits &#91;3,10&#41; to destination bits &#91;3,10&#41; / INT_OR / role payload / INT_OR constant-bit mapping / witnessed by packed_three_and_seven_bit_fields / O4 INT_OR<br/>ram:0x1b003<br/>writes u_306:2<br/>inputs u_300:2, u_304:2| VF1_B_N0
+VF1_B_N3 -->|exact identity / source bits &#91;3,10&#41; to destination bits &#91;3,10&#41; / INT_OR / role payload / INT_OR constant-bit mapping / witnessed by packed_three_and_seven_bit_fields / O6 INT_OR<br/>ram:0x1b005<br/>writes u_30a:2<br/>inputs u_306:2, u_308:2| VF1_B_N2
+VF1_B_N4 -->|extract/compose / source bits &#91;3,10&#41; to destination bits &#91;0,7&#41; / INT_RIGHT / role payload / INT_RIGHT selects the source bit positions / witnessed by packed_three_and_seven_bit_fields / O7 INT_RIGHT<br/>ram:0x1b006<br/>writes u_30c:2<br/>inputs u_30a:2, 0x3:2| VF1_B_N3
+VF1_B_N5 -->|exact identity / source bits &#91;0,7&#41; to destination bits &#91;0,7&#41; / INT_AND / role payload / INT_AND constant-bit mapping / witnessed by packed_three_and_seven_bit_fields / O8 INT_AND<br/>ram:0x1b007<br/>writes u_30e:2<br/>inputs u_30c:2, 0x7f:2| VF1_B_N4
+VF1_B_N6 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,7&#41; to destination bits &#91;0,7&#41; / INT_ADD / role payload / INT_ADD output may depend on all lower input bits / conservative support / witnessed by packed_three_and_seven_bit_fields / O9 INT_ADD<br/>ram:0x1b008<br/>writes u_310:2<br/>inputs u_30e:2, 0x1:2| VF1_B_N5
+VF1_B_N7 -->|exact identity / source bits &#91;0,7&#41; to destination bits &#91;0,7&#41; / INT_AND / role payload / INT_AND constant-bit mapping / witnessed by packed_three_and_seven_bit_fields / O10 INT_AND<br/>ram:0x1b009<br/>writes u_312:2<br/>inputs u_310:2, 0x7f:2| VF1_B_N6
+VF1_B_N8 -->|extract/compose / source bits &#91;0,7&#41; to destination bits &#91;3,10&#41; / INT_LEFT / role payload / INT_LEFT preimage / witnessed by packed_three_and_seven_bit_fields / O11 INT_LEFT<br/>ram:0x1b00a<br/>writes u_314:2<br/>inputs u_312:2, 0x3:2| VF1_B_N7
+VF1_B_N9 -->|exact identity / source bits &#91;3,10&#41; to destination bits &#91;3,10&#41; / INT_OR / role payload / INT_OR constant-bit mapping / witnessed by packed_three_and_seven_bit_fields / O13 INT_OR<br/>ram:0x1b00c<br/>writes u_318:2<br/>inputs u_316:2, u_314:2| VF1_B_N8
+VF1_B_N1 -->|exact identity / source bits &#91;0,7&#41; to destination bits &#91;0,7&#41; / INT_AND / role payload / INT_AND constant-bit mapping / witnessed by packed_three_and_seven_bit_fields / O2 INT_AND<br/>ram:0x1b001<br/>writes u_302:2<br/>inputs register:0x202:2, 0x7f:2| VF1_B_N10
+VF1_B_N6 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,7&#41; to destination bits &#91;0,7&#41; / INT_ADD / role payload / INT_ADD output may depend on all lower input bits / conservative support / witnessed by packed_three_and_seven_bit_fields / O9 INT_ADD<br/>ram:0x1b008<br/>writes u_310:2<br/>inputs u_30e:2, 0x1:2| VF1_B_N11
+VF1_B_N10 -.->|unresolved dependency / source bits none to destination bits &#91;0,7&#41; / role payload / Function-entry value has no matched caller binding in the installed graph set / mapping unresolved / unknown| VF1_B_FRONTIER11
+VF1_B_N10 -.->|incomplete frontier / no_caller_for_implicit_entry / unknown| VF1_B_STOP0
+class VF1_B_N10 entryPoint;
+class VF1_B_N11 constantValue;
+class VF1_B_N9 valueFlowOrigin;
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-class VF1_FRONTIER11 flowFrontier;
-class VF1_STOP0 flowFrontier;
+class VF1_B_FRONTIER11 flowFrontier;
+class VF1_B_STOP0 flowFrontier;
 ```
 
 #### Forward value-flow traversal
@@ -538,11 +537,11 @@ Completeness: **complete**; reason: `none`; visited states: **1**; transitions: 
 
 ```mermaid
 graph LR
-VF1_N0(["packed_three_and_seven_bit_fields / O14 STORE<br/>ram:0x1b00d<br/>inputs 0x1:8, 0x8000:8, u_318:2<br/>selected bits [3,10&#41;"])
-VF1_N1(["packed_three_and_seven_bit_fields / V13 SSA output<br/>u_318:2<br/>def O13<br/>selected bits [3,10&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF1_N1 -->|exact identity / source bits &#91;3,10&#41; to destination bits &#91;3,10&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by packed_three_and_seven_bit_fields / O14 STORE<br/>ram:0x1b00d<br/>inputs 0x1:8, 0x8000:8, u_318:2| VF1_N0
-class VF1_N0 loadStoreOperation;
-class VF1_N1 valueFlowOrigin;
+VF1_F_N0(["packed_three_and_seven_bit_fields / O14 STORE<br/>ram:0x1b00d<br/>inputs 0x1:8, 0x8000:8, u_318:2<br/>selected bits [3,10&#41;"])
+VF1_F_N1(["packed_three_and_seven_bit_fields / V13 SSA output<br/>u_318:2<br/>def O13<br/>selected bits [3,10&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF1_F_N1 -->|exact identity / source bits &#91;3,10&#41; to destination bits &#91;3,10&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by packed_three_and_seven_bit_fields / O14 STORE<br/>ram:0x1b00d<br/>inputs 0x1:8, 0x8000:8, u_318:2| VF1_F_N0
+class VF1_F_N0 loadStoreOperation;
+class VF1_F_N1 valueFlowOrigin;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
@@ -556,13 +555,13 @@ Completeness: **complete**; reason: `none`; visited states: **1**; transitions: 
 
 ```mermaid
 graph LR
-VF2_N0(["packed_three_and_seven_bit_fields / V1 SSA output<br/>u_300:2<br/>def O1<br/>selected bits [3,10&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF2_FRONTIER0(["Literal/architectural constant source"])
-VF2_N0 -->|constant fill / source bits none to destination bits &#91;3,10&#41; / INT_AND / role payload / fill value 0 / INT_AND produces a known zero bit / witnessed by packed_three_and_seven_bit_fields / O1 INT_AND<br/>ram:0x1b000<br/>writes u_300:2<br/>inputs register:0x200:2, 0x7:2| VF2_FRONTIER0
-class VF2_N0 valueFlowOrigin;
+VF2_B_N0(["packed_three_and_seven_bit_fields / V1 SSA output<br/>u_300:2<br/>def O1<br/>selected bits [3,10&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF2_B_FRONTIER0(["Literal/architectural constant source"])
+VF2_B_N0 -->|constant fill / source bits none to destination bits &#91;3,10&#41; / INT_AND / role payload / fill value 0 / INT_AND produces a known zero bit / witnessed by packed_three_and_seven_bit_fields / O1 INT_AND<br/>ram:0x1b000<br/>writes u_300:2<br/>inputs register:0x200:2, 0x7:2| VF2_B_FRONTIER0
+class VF2_B_N0 valueFlowOrigin;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-class VF2_FRONTIER0 flowFrontier;
+class VF2_B_FRONTIER0 flowFrontier;
 ```
 
 #### Forward value-flow traversal
@@ -571,8 +570,8 @@ Completeness: **complete**; reason: `none`; visited states: **1**; transitions: 
 
 ```mermaid
 graph LR
-VF2_N0(["packed_three_and_seven_bit_fields / V1 SSA output<br/>u_300:2<br/>def O1<br/>selected bits [3,10&#41;<br/>[TRAVERSAL ORIGIN]"])
-class VF2_N0 valueFlowOrigin;
+VF2_F_N0(["packed_three_and_seven_bit_fields / V1 SSA output<br/>u_300:2<br/>def O1<br/>selected bits [3,10&#41;<br/>[TRAVERSAL ORIGIN]"])
+class VF2_F_N0 valueFlowOrigin;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 ```

@@ -212,8 +212,7 @@ F0_O1 -->|value / def-use / must| F0_V3
 F0_V1 -->|value / def-use / must| F0_O1
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V1_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: bitwise_negate_range / V3 local entry<br/>source_word<br/>guard: unknown<br/>certainty: unknown"}}
-F0_V3 -.->|incomplete frontier| F0_V1_BACKWARD_FRONTIER_0
+F0_V1_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V1_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
@@ -246,16 +245,16 @@ Completeness: **partial**; reason: `no_caller_for_implicit_entry`; visited state
 
 ```mermaid
 graph LR
-VF0_N0(["bitwise_negate_range / V3 local entry<br/>source_word<br/>selected bits [3,10&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF0_FRONTIER0(["External or unresolved source frontier"])
-VF0_STOP0(["Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: bitwise_negate_range / V3 local entry<br/>source_word<br/>selected bits: [3,10&#41;<br/>certainty: unknown"])
-VF0_N0 -.->|unresolved dependency / source bits none to destination bits &#91;3,10&#41; / role payload / Function-entry value has no matched caller binding in the installed graph set / mapping unresolved / unknown| VF0_FRONTIER0
-VF0_N0 -.->|incomplete frontier / no_caller_for_implicit_entry / unknown| VF0_STOP0
-class VF0_N0 entryPointOrigin;
+VF0_B_N0(["bitwise_negate_range / V3 local entry<br/>source_word<br/>selected bits [3,10&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF0_B_FRONTIER0(["External or unresolved source frontier"])
+VF0_B_STOP0(["Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: bitwise_negate_range / V3 local entry<br/>source_word<br/>selected bits: [3,10&#41;<br/>certainty: unknown"])
+VF0_B_N0 -.->|unresolved dependency / source bits none to destination bits &#91;3,10&#41; / role payload / Function-entry value has no matched caller binding in the installed graph set / mapping unresolved / unknown| VF0_B_FRONTIER0
+VF0_B_N0 -.->|incomplete frontier / no_caller_for_implicit_entry / unknown| VF0_B_STOP0
+class VF0_B_N0 entryPointOrigin;
 classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-class VF0_FRONTIER0 flowFrontier;
-class VF0_STOP0 flowFrontier;
+class VF0_B_FRONTIER0 flowFrontier;
+class VF0_B_STOP0 flowFrontier;
 ```
 
 #### Forward value-flow traversal
@@ -264,18 +263,18 @@ Completeness: **complete**; reason: `none`; visited states: **3**; transitions: 
 
 ```mermaid
 graph LR
-VF0_N0(["bitwise_negate_range / O3 STORE<br/>ram:0x1f102<br/>inputs 0x1:8, 0x9020:8, u_540:2<br/>selected bits [3,10&#41;"])
-VF0_N2(["bitwise_negate_range / O4 STORE<br/>ram:0x1f103<br/>inputs 0x1:8, 0x9022:8, u_548:2<br/>selected bits [3,16&#41;"])
-VF0_N1(["bitwise_negate_range / V1 SSA output<br/>u_540:2<br/>def O1<br/>selected bits [3,10&#41;"])
-VF0_N3(["bitwise_negate_range / V2 SSA output<br/>u_548:2<br/>def O2<br/>selected bits [3,16&#41;"])
-VF0_N4(["bitwise_negate_range / V3 local entry<br/>source_word<br/>selected bits [3,10&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF0_N1 -->|exact identity / source bits &#91;3,10&#41; to destination bits &#91;3,10&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by bitwise_negate_range / O3 STORE<br/>ram:0x1f102<br/>inputs 0x1:8, 0x9020:8, u_540:2| VF0_N0
-VF0_N3 -->|exact identity / source bits &#91;3,16&#41; to destination bits &#91;3,16&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by bitwise_negate_range / O4 STORE<br/>ram:0x1f103<br/>inputs 0x1:8, 0x9022:8, u_548:2| VF0_N2
-VF0_N4 -->|bit inversion / source bits &#91;3,10&#41; to destination bits &#91;3,10&#41; / INT_NEGATE / role payload / INT_NEGATE inverts each selected bit / witnessed by bitwise_negate_range / O1 INT_NEGATE<br/>ram:0x1f100<br/>writes u_540:2<br/>inputs source_word| VF0_N1
-VF0_N4 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;3,10&#41; to destination bits &#91;3,16&#41; / INT_2COMP / role payload / INT_2COMP carry/borrow support; destination bits are computed / conservative support / witnessed by bitwise_negate_range / O2 INT_2COMP<br/>ram:0x1f101<br/>writes u_548:2<br/>inputs source_word| VF0_N3
-class VF0_N0 loadStoreOperation;
-class VF0_N2 loadStoreOperation;
-class VF0_N4 entryPointOrigin;
+VF0_F_N0(["bitwise_negate_range / O3 STORE<br/>ram:0x1f102<br/>inputs 0x1:8, 0x9020:8, u_540:2<br/>selected bits [3,10&#41;"])
+VF0_F_N2(["bitwise_negate_range / O4 STORE<br/>ram:0x1f103<br/>inputs 0x1:8, 0x9022:8, u_548:2<br/>selected bits [3,16&#41;"])
+VF0_F_N1(["bitwise_negate_range / V1 SSA output<br/>u_540:2<br/>def O1<br/>selected bits [3,10&#41;"])
+VF0_F_N3(["bitwise_negate_range / V2 SSA output<br/>u_548:2<br/>def O2<br/>selected bits [3,16&#41;"])
+VF0_F_N4(["bitwise_negate_range / V3 local entry<br/>source_word<br/>selected bits [3,10&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF0_F_N1 -->|exact identity / source bits &#91;3,10&#41; to destination bits &#91;3,10&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by bitwise_negate_range / O3 STORE<br/>ram:0x1f102<br/>inputs 0x1:8, 0x9020:8, u_540:2| VF0_F_N0
+VF0_F_N3 -->|exact identity / source bits &#91;3,16&#41; to destination bits &#91;3,16&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by bitwise_negate_range / O4 STORE<br/>ram:0x1f103<br/>inputs 0x1:8, 0x9022:8, u_548:2| VF0_F_N2
+VF0_F_N4 -->|bit inversion / source bits &#91;3,10&#41; to destination bits &#91;3,10&#41; / INT_NEGATE / role payload / INT_NEGATE inverts each selected bit / witnessed by bitwise_negate_range / O1 INT_NEGATE<br/>ram:0x1f100<br/>writes u_540:2<br/>inputs source_word| VF0_F_N1
+VF0_F_N4 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;3,10&#41; to destination bits &#91;3,16&#41; / INT_2COMP / role payload / INT_2COMP carry/borrow support; destination bits are computed / conservative support / witnessed by bitwise_negate_range / O2 INT_2COMP<br/>ram:0x1f101<br/>writes u_548:2<br/>inputs source_word| VF0_F_N3
+class VF0_F_N0 loadStoreOperation;
+class VF0_F_N2 loadStoreOperation;
+class VF0_F_N4 entryPointOrigin;
 classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
@@ -289,20 +288,20 @@ Completeness: **partial**; reason: `no_caller_for_implicit_entry`; visited state
 
 ```mermaid
 graph LR
-VF1_N0(["bitwise_negate_range / V1 SSA output<br/>u_540:2<br/>def O1<br/>selected bits [3,10&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF1_N1(["bitwise_negate_range / V3 local entry<br/>source_word<br/>selected bits [3,10&#41;"])
-VF1_FRONTIER1(["External or unresolved source frontier"])
-VF1_STOP0(["Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: bitwise_negate_range / V3 local entry<br/>source_word<br/>selected bits: [3,10&#41;<br/>certainty: unknown"])
-VF1_N0 -->|bit inversion / source bits &#91;3,10&#41; to destination bits &#91;3,10&#41; / INT_NEGATE / role payload / INT_NEGATE inverts each selected bit / witnessed by bitwise_negate_range / O1 INT_NEGATE<br/>ram:0x1f100<br/>writes u_540:2<br/>inputs source_word| VF1_N1
-VF1_N1 -.->|unresolved dependency / source bits none to destination bits &#91;3,10&#41; / role payload / Function-entry value has no matched caller binding in the installed graph set / mapping unresolved / unknown| VF1_FRONTIER1
-VF1_N1 -.->|incomplete frontier / no_caller_for_implicit_entry / unknown| VF1_STOP0
-class VF1_N0 valueFlowOrigin;
-class VF1_N1 entryPoint;
+VF1_B_N0(["bitwise_negate_range / V1 SSA output<br/>u_540:2<br/>def O1<br/>selected bits [3,10&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF1_B_N1(["bitwise_negate_range / V3 local entry<br/>source_word<br/>selected bits [3,10&#41;"])
+VF1_B_FRONTIER1(["External or unresolved source frontier"])
+VF1_B_STOP0(["Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: bitwise_negate_range / V3 local entry<br/>source_word<br/>selected bits: [3,10&#41;<br/>certainty: unknown"])
+VF1_B_N0 -->|bit inversion / source bits &#91;3,10&#41; to destination bits &#91;3,10&#41; / INT_NEGATE / role payload / INT_NEGATE inverts each selected bit / witnessed by bitwise_negate_range / O1 INT_NEGATE<br/>ram:0x1f100<br/>writes u_540:2<br/>inputs source_word| VF1_B_N1
+VF1_B_N1 -.->|unresolved dependency / source bits none to destination bits &#91;3,10&#41; / role payload / Function-entry value has no matched caller binding in the installed graph set / mapping unresolved / unknown| VF1_B_FRONTIER1
+VF1_B_N1 -.->|incomplete frontier / no_caller_for_implicit_entry / unknown| VF1_B_STOP0
+class VF1_B_N0 valueFlowOrigin;
+class VF1_B_N1 entryPoint;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-class VF1_FRONTIER1 flowFrontier;
-class VF1_STOP0 flowFrontier;
+class VF1_B_FRONTIER1 flowFrontier;
+class VF1_B_STOP0 flowFrontier;
 ```
 
 #### Forward value-flow traversal
@@ -311,11 +310,11 @@ Completeness: **complete**; reason: `none`; visited states: **1**; transitions: 
 
 ```mermaid
 graph LR
-VF1_N0(["bitwise_negate_range / O3 STORE<br/>ram:0x1f102<br/>inputs 0x1:8, 0x9020:8, u_540:2<br/>selected bits [3,10&#41;"])
-VF1_N1(["bitwise_negate_range / V1 SSA output<br/>u_540:2<br/>def O1<br/>selected bits [3,10&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF1_N1 -->|exact identity / source bits &#91;3,10&#41; to destination bits &#91;3,10&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by bitwise_negate_range / O3 STORE<br/>ram:0x1f102<br/>inputs 0x1:8, 0x9020:8, u_540:2| VF1_N0
-class VF1_N0 loadStoreOperation;
-class VF1_N1 valueFlowOrigin;
+VF1_F_N0(["bitwise_negate_range / O3 STORE<br/>ram:0x1f102<br/>inputs 0x1:8, 0x9020:8, u_540:2<br/>selected bits [3,10&#41;"])
+VF1_F_N1(["bitwise_negate_range / V1 SSA output<br/>u_540:2<br/>def O1<br/>selected bits [3,10&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF1_F_N1 -->|exact identity / source bits &#91;3,10&#41; to destination bits &#91;3,10&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by bitwise_negate_range / O3 STORE<br/>ram:0x1f102<br/>inputs 0x1:8, 0x9020:8, u_540:2| VF1_F_N0
+class VF1_F_N0 loadStoreOperation;
+class VF1_F_N1 valueFlowOrigin;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
@@ -329,20 +328,20 @@ Completeness: **partial**; reason: `no_caller_for_implicit_entry`; visited state
 
 ```mermaid
 graph LR
-VF2_N0(["bitwise_negate_range / V2 SSA output<br/>u_548:2<br/>def O2<br/>selected bits [3,10&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF2_N1(["bitwise_negate_range / V3 local entry<br/>source_word<br/>selected bits [0,10&#41;"])
-VF2_FRONTIER1(["External or unresolved source frontier"])
-VF2_STOP0(["Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: bitwise_negate_range / V3 local entry<br/>source_word<br/>selected bits: [0,10&#41;<br/>certainty: unknown"])
-VF2_N0 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,10&#41; to destination bits &#91;3,10&#41; / INT_2COMP / role payload / INT_2COMP output may depend on all lower input bits / conservative support / witnessed by bitwise_negate_range / O2 INT_2COMP<br/>ram:0x1f101<br/>writes u_548:2<br/>inputs source_word| VF2_N1
-VF2_N1 -.->|unresolved dependency / source bits none to destination bits &#91;0,10&#41; / role payload / Function-entry value has no matched caller binding in the installed graph set / mapping unresolved / unknown| VF2_FRONTIER1
-VF2_N1 -.->|incomplete frontier / no_caller_for_implicit_entry / unknown| VF2_STOP0
-class VF2_N0 valueFlowOrigin;
-class VF2_N1 entryPoint;
+VF2_B_N0(["bitwise_negate_range / V2 SSA output<br/>u_548:2<br/>def O2<br/>selected bits [3,10&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF2_B_N1(["bitwise_negate_range / V3 local entry<br/>source_word<br/>selected bits [0,10&#41;"])
+VF2_B_FRONTIER1(["External or unresolved source frontier"])
+VF2_B_STOP0(["Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: bitwise_negate_range / V3 local entry<br/>source_word<br/>selected bits: [0,10&#41;<br/>certainty: unknown"])
+VF2_B_N0 -.->|computed dependency &#40;bits are not equal&#41; / source bits &#91;0,10&#41; to destination bits &#91;3,10&#41; / INT_2COMP / role payload / INT_2COMP output may depend on all lower input bits / conservative support / witnessed by bitwise_negate_range / O2 INT_2COMP<br/>ram:0x1f101<br/>writes u_548:2<br/>inputs source_word| VF2_B_N1
+VF2_B_N1 -.->|unresolved dependency / source bits none to destination bits &#91;0,10&#41; / role payload / Function-entry value has no matched caller binding in the installed graph set / mapping unresolved / unknown| VF2_B_FRONTIER1
+VF2_B_N1 -.->|incomplete frontier / no_caller_for_implicit_entry / unknown| VF2_B_STOP0
+class VF2_B_N0 valueFlowOrigin;
+class VF2_B_N1 entryPoint;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
-class VF2_FRONTIER1 flowFrontier;
-class VF2_STOP0 flowFrontier;
+class VF2_B_FRONTIER1 flowFrontier;
+class VF2_B_STOP0 flowFrontier;
 ```
 
 #### Forward value-flow traversal
@@ -351,11 +350,11 @@ Completeness: **complete**; reason: `none`; visited states: **1**; transitions: 
 
 ```mermaid
 graph LR
-VF2_N0(["bitwise_negate_range / O4 STORE<br/>ram:0x1f103<br/>inputs 0x1:8, 0x9022:8, u_548:2<br/>selected bits [3,10&#41;"])
-VF2_N1(["bitwise_negate_range / V2 SSA output<br/>u_548:2<br/>def O2<br/>selected bits [3,10&#41;<br/>[TRAVERSAL ORIGIN]"])
-VF2_N1 -->|exact identity / source bits &#91;3,10&#41; to destination bits &#91;3,10&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by bitwise_negate_range / O4 STORE<br/>ram:0x1f103<br/>inputs 0x1:8, 0x9022:8, u_548:2| VF2_N0
-class VF2_N0 loadStoreOperation;
-class VF2_N1 valueFlowOrigin;
+VF2_F_N0(["bitwise_negate_range / O4 STORE<br/>ram:0x1f103<br/>inputs 0x1:8, 0x9022:8, u_548:2<br/>selected bits [3,10&#41;"])
+VF2_F_N1(["bitwise_negate_range / V2 SSA output<br/>u_548:2<br/>def O2<br/>selected bits [3,10&#41;<br/>[TRAVERSAL ORIGIN]"])
+VF2_F_N1 -->|exact identity / source bits &#91;3,10&#41; to destination bits &#91;3,10&#41; / STORE / role payload / STORE consumes these payload bits; the address is a separate role / witnessed by bitwise_negate_range / O4 STORE<br/>ram:0x1f103<br/>inputs 0x1:8, 0x9022:8, u_548:2| VF2_F_N0
+class VF2_F_N0 loadStoreOperation;
+class VF2_F_N1 valueFlowOrigin;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef valueFlowOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef flowFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;

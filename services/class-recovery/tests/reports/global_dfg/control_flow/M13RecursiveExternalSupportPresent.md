@@ -611,8 +611,7 @@ F1_V3 -.->|call input / may| F3_V3
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
-F1_V3_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: call_depth_budget<br/>node: recursive_external_support / V2 constant<br/>0xa12000:8<br/>0xa12000<br/>guard: unknown<br/>certainty: unknown"}}
-F0_V2 -.->|incomplete frontier| F1_V3_BACKWARD_FRONTIER_0
+F1_V3_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: call_depth_budget<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F1_V3_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
@@ -691,8 +690,7 @@ F3_O2 -->|value / def-use / must / call chain recursive_member_A@ram:9601280/g:2
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
-F1_V3_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: call_depth_budget<br/>node: recursive_member_A / V2 SSA output<br/>u_928208:4<br/>def O2<br/>guard: unknown<br/>certainty: unknown"}}
-F1_V2 -.->|incomplete frontier| F1_V3_FORWARD_FRONTIER_0
+F1_V3_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: call_depth_budget<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F1_V3_FORWARD_FRONTIER_0 traversalFrontier;
 ```

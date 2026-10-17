@@ -479,8 +479,7 @@ F0_V5 -->|value / def-use / must| F0_O4
 classDef constantValue fill:#fff2cc,stroke:#d6b656,stroke-width:2px,color:#222;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
-F1_V5_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: hidden_sret_receiver_caller / V10 local entry<br/>RSP<br/>guard: unknown<br/>certainty: unknown"}}
-F0_V10 -.->|incomplete frontier| F1_V5_BACKWARD_FRONTIER_0
+F1_V5_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F1_V5_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
@@ -533,8 +532,7 @@ F0_O3 -->|value / def-use / must| F0_V13
 F0_V4 -->|value / def-use / must| F0_O3
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
-F1_V9_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: hidden_sret_receiver_caller / V13 local entry<br/>RCX<br/>guard: unknown<br/>certainty: unknown"}}
-F0_V13 -.->|incomplete frontier| F1_V9_BACKWARD_FRONTIER_0
+F1_V9_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F1_V9_BACKWARD_FRONTIER_0 traversalFrontier;
 ```

@@ -549,8 +549,7 @@ F1_O5 -->|value / def-use / must / call chain rbp_fifth_slot_caller@ram:126976/g
 F1_O6 -->|value / def-use / must / call chain rbp_fifth_slot_caller@ram:126976/g:2/call:126986:0| F1_V6
 classDef loadStoreOperation fill:#d9ead3,stroke:#38761d,stroke-width:2px,color:#222;
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V9_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unknown_store_aliases<br/>node: rbp_fifth_slot_reader / V6 SSA output<br/>register:0x0:8<br/>def O6<br/>guard: unknown<br/>certainty: unknown"}}
-F1_V6 -.->|incomplete frontier| F0_V9_FORWARD_FRONTIER_0
+F0_V9_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unknown_store_aliases<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V9_FORWARD_FRONTIER_0 traversalFrontier;
 ```

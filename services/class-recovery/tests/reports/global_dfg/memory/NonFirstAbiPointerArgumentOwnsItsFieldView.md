@@ -197,8 +197,7 @@ graph LR
 F0_V4(("non_first_pointer_reader / V4 local entry<br/>RDX<br/>[TRAVERSAL ORIGIN]"))
 class F0_V4 entryPointOrigin;
 classDef entryPointOrigin fill:#f4cccc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V4_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>node: non_first_pointer_reader / V4 local entry<br/>RDX<br/>guard: unknown<br/>certainty: unknown"}}
-F0_V4 -.->|incomplete frontier| F0_V4_BACKWARD_FRONTIER_0
+F0_V4_BACKWARD_FRONTIER_0{{"Traversal frontier<br/>reason: no_caller_for_implicit_entry<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V4_BACKWARD_FRONTIER_0 traversalFrontier;
 ```
