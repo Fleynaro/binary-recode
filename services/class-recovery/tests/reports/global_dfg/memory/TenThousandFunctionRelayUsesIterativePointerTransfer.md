@@ -64,7 +64,7 @@ The service applies an explicit profile when one is configured. Register rows sh
 ## Query observations
 
 - The model relation scan forms a complete 9,999-edge call-argument chain; the raw resolver independently checks the root edge maps the child's RCX formal to the root's real local-entry value.
-- Dedicated 10,000-function forward traversal: states=40005, nodes=30004, edges=30003, interned call contexts=9999, deepest exact route=9999 call sites; the leaf LOAD is reached. The overall result is correctly marked partial because separate caller-saved return-state expansion reaches call_depth_or_cycle.
+- Dedicated 10,000-function forward traversal: states=60001, nodes=30004, edges=30003, interned call contexts=9999, deepest exact route=9999 call sites; the leaf LOAD is reached. The overall result is correctly marked partial because separate caller-saved return-state expansion reaches call_depth_or_cycle.
 
 ## Function relay_0
 
@@ -451,7 +451,7 @@ class F0_V2_BACKWARD_FRONTIER_0 traversalFrontier;
 
 #### Forward traversal
 
-Completeness: **partial**; reason: `call_depth_budget`; traversed states: **35**; nodes: **27**; edges: **26**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `call_depth_budget`; traversed states: **54**; nodes: **27**; edges: **26**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR

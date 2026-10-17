@@ -850,6 +850,8 @@ struct GlobalDfgSliceResult final {
     std::string incomplete_reason;
     /// Number of normalized traversal states examined.
     std::size_t visited_states{};
+    /// Number of positive interprocedural input summaries reused from this traversal's bounded local cache.
+    std::size_t summary_cache_hits{};
     /// Coherent target-link snapshot used by every cross-function edge in the slice.
     std::uint64_t target_snapshot_version{};
     /// Parent-linked invocation routes shared by edges/frontiers to avoid copying long call chains per edge.
@@ -918,6 +920,7 @@ inline void append_global_dfg_slice_page(GlobalDfgSliceResult& aggregate, const 
     if (aggregate.incomplete_reason.empty())
         aggregate.incomplete_reason = page.result.incomplete_reason;
     aggregate.visited_states = page.result.visited_states;
+    aggregate.summary_cache_hits = page.result.summary_cache_hits;
     aggregate.target_snapshot_version = page.result.target_snapshot_version;
 }
 

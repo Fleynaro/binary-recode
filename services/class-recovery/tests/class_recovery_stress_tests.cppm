@@ -4646,7 +4646,8 @@ TEST(ClassRecoveryStress, UnalignedBitFieldsKeepReadComputeAndWriteRanges) {
 
 /// Verifies automatic semantic indexing and Global DFG traversal propagate one pointer through a ten-thousand-function direct-call relay.
 /// The test uses one batch publication so the fixture measures whole-program analysis, deep route identities, and
-/// bounded compatibility chains rather than repeatedly rebuilding cross-function indexes during setup.
+/// bounded compatibility chains rather than repeatedly rebuilding cross-function indexes during setup. Positive
+/// input-summary reuse must keep the traversal linear rather than rescanning each remaining relay suffix.
 TEST(ClassRecoveryScale, TenThousandFunctionRelayUsesIterativePointerTransfer) {
     constexpr std::size_t function_count = 10000U;
     constexpr std::uint64_t first_entry = 0xa00000U;
@@ -4784,6 +4785,8 @@ TEST(ClassRecoveryScale, TenThousandFunctionRelayUsesIterativePointerTransfer) {
     const auto traversal = global_dfg->forward_slice(
         GlobalDfgSliceOrigin{root_graph->function, root_value->id, false, root_graph->graph_version},
         traversal_policy);
+    EXPECT_GE(traversal.summary_cache_hits, leaf_index - 2U)
+        << "Each remaining relay should reuse the complete positive input summary learned from its suffix.";
     // A caller-saved RCX value also asks the slice to resolve post-call state; that separate recursive return-effect
     // query reaches the service's stack-safety cap, while the iterative argument-binding route reaches the leaf.
     EXPECT_TRUE(traversal.incomplete);

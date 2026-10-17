@@ -493,7 +493,7 @@ class F0_V3_BACKWARD_FRONTIER_0 traversalFrontier;
 
 #### Forward traversal
 
-Completeness: **partial**; reason: `call_depth_budget`; traversed states: **53**; nodes: **15**; edges: **44**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `call_depth_budget`; traversed states: **54**; nodes: **15**; edges: **44**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR

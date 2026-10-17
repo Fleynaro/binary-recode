@@ -7114,6 +7114,238 @@ TEST(GlobalDfgCallBoundary, MutualRecursionPreservesBaseConsumerSummary) {
     EXPECT_EQ(exhausted->visited_states, 1U);
 }
 
+/// Verifies an input-use summary solves a large recursive SCC as one fixed point and retracts its only grounded use.
+/// The default call-depth limit is intentionally much smaller than the ring; only the shared state budget bounds SCC discovery.
+TEST(GlobalDfgCallBoundary, LargeMutualRecursionSolvesAndRetractsInputSummary) {
+    constexpr std::size_t function_count = 2000U;
+    constexpr std::size_t consumer_index = 1379U;
+    constexpr std::uint64_t first_entry = 0x800000U;
+    constexpr std::uint64_t entry_stride = 0x10U;
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto sink = storage("unique", 0x80U, 8U);
+    std::vector<GlobalDfgFunctionInput> inputs;
+    inputs.reserve(function_count);
+
+    // Publish the entire target inventory in one batch so every call is known while each isolated graph is built.
+    for (std::size_t function_index = 0U; function_index < function_count; ++function_index) {
+        const auto entry = first_entry + function_index * entry_stride;
+        const auto next_index = (function_index + 1U) % function_count;
+        const auto next_entry = first_entry + next_index * entry_stride;
+        const auto name = "large_recursive_scc_" + std::to_string(function_index);
+        FlowInfo call_flow;
+        call_flow.kind = FlowKind::call;
+        call_flow.target = Address{AddressSpaceId{"ram"}, next_entry};
+        call_flow.has_fallthrough = true;
+        std::vector<Instruction> instructions;
+        instructions.reserve(function_index == consumer_index ? 3U : 2U);
+        if (function_index == consumer_index) {
+            // This one local sink grounds the transitive May fact; removing it must let the SCC retract that fact.
+            instructions.push_back(one_operation_instruction(
+                name, "ram", entry,
+                operation(PcodeOpcode::copy, sink, {rcx})));
+        }
+        instructions.push_back(one_operation_instruction(
+            name, "ram", entry + (function_index == consumer_index ? 1U : 0U),
+            operation(PcodeOpcode::call, std::nullopt, {storage("const", next_entry)}), call_flow));
+        instructions.push_back(one_operation_instruction(
+            name, "ram", entry + (function_index == consumer_index ? 2U : 1U),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}), return_flow()));
+        inputs.push_back(function_input(name, "ram", entry, std::move(instructions)));
+    }
+
+    GlobalDataFlowService service;
+    const auto published = service.build_functions(inputs);
+    ASSERT_TRUE(published) << published.error().message;
+    ASSERT_EQ(published->size(), function_count);
+
+    telemetry::SpanCaptureScope spans;
+    GlobalDfgQueryPolicy policy;
+    policy.maximum_visited_states = function_count * 8U;
+    EXPECT_LT(policy.maximum_call_depth, function_count);
+    const auto grounded = service.effective_may_read_input(inputs.front().function.key, rcx, policy);
+    ASSERT_TRUE(grounded);
+    EXPECT_EQ(grounded->state, GlobalDfgProofState::may);
+    EXPECT_TRUE(grounded->incomplete_reason.empty());
+    EXPECT_GT(grounded->visited_states, function_count);
+    EXPECT_LE(grounded->visited_states, policy.maximum_visited_states);
+
+    // Replacing only the consumer graph changes its local evidence and target snapshot while retaining the SCC edges.
+    const auto consumer_entry = first_entry + consumer_index * entry_stride;
+    const auto next_index = (consumer_index + 1U) % function_count;
+    const auto next_entry = first_entry + next_index * entry_stride;
+    const auto consumer_name = "large_recursive_scc_" + std::to_string(consumer_index);
+    FlowInfo consumer_call_flow;
+    consumer_call_flow.kind = FlowKind::call;
+    consumer_call_flow.target = Address{AddressSpaceId{"ram"}, next_entry};
+    consumer_call_flow.has_fallthrough = true;
+    const auto consumer_without_read = function_input(
+        consumer_name, "ram", consumer_entry,
+        {one_operation_instruction(consumer_name, "ram", consumer_entry,
+                                   operation(PcodeOpcode::call, std::nullopt,
+                                             {storage("const", next_entry)}), consumer_call_flow),
+         one_operation_instruction(consumer_name, "ram", consumer_entry + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U)}), return_flow())});
+    ASSERT_TRUE(service.build_function(consumer_without_read));
+
+    const auto retracted = service.effective_may_read_input(inputs.front().function.key, rcx, policy);
+    ASSERT_TRUE(retracted);
+    EXPECT_EQ(retracted->state, GlobalDfgProofState::proven_no);
+    EXPECT_TRUE(retracted->incomplete_reason.empty());
+    EXPECT_LE(retracted->visited_states, policy.maximum_visited_states);
+
+    std::vector<std::string> input_summary_outcomes;
+    for (const auto& span : spans.spans()) {
+        if (span.name != "global_dfg.query.effective_input_summary")
+            continue;
+        const auto proof = std::ranges::find(span.attributes, "recode.global_dfg.input_proof",
+                                             &telemetry::Field::key);
+        ASSERT_NE(proof, span.attributes.end());
+        ASSERT_TRUE(std::holds_alternative<std::string>(proof->value));
+        input_summary_outcomes.push_back(std::get<std::string>(proof->value));
+    }
+    ASSERT_EQ(input_summary_outcomes.size(), 2U);
+    EXPECT_EQ(input_summary_outcomes[0U], "may");
+    EXPECT_EQ(input_summary_outcomes[1U], "proven_no");
+
+    // Replacing the consumer advances the target snapshot, so the immutable SCC index must be rebuilt once per view.
+    std::vector<std::int64_t> indexed_function_counts;
+    std::vector<std::int64_t> indexed_component_counts;
+    for (const auto& span : spans.spans()) {
+        if (span.name != "global_dfg.index_call_components")
+            continue;
+        const auto function_count_field = std::ranges::find(span.attributes, "recode.global_dfg.function_count",
+                                                             &telemetry::Field::key);
+        const auto component_count_field = std::ranges::find(span.attributes, "recode.global_dfg.call_component_count",
+                                                              &telemetry::Field::key);
+        ASSERT_NE(function_count_field, span.attributes.end());
+        ASSERT_NE(component_count_field, span.attributes.end());
+        ASSERT_TRUE(std::holds_alternative<std::int64_t>(function_count_field->value));
+        ASSERT_TRUE(std::holds_alternative<std::int64_t>(component_count_field->value));
+        indexed_function_counts.push_back(std::get<std::int64_t>(function_count_field->value));
+        indexed_component_counts.push_back(std::get<std::int64_t>(component_count_field->value));
+    }
+    ASSERT_EQ(indexed_function_counts.size(), 2U);
+    EXPECT_EQ(indexed_function_counts, (std::vector<std::int64_t>{2000, 2000}));
+    EXPECT_EQ(indexed_component_counts, (std::vector<std::int64_t>{1, 1}));
+}
+
+/// Verifies SCC-aware solving preserves the explicit depth cutoff between distinct acyclic components.
+/// The known five-function relay carries RCX to one leaf consumer; a shallow query must stay Unknown, while a
+/// query whose budget covers every inter-component edge must prove the positive result.
+TEST(GlobalDfgCallBoundary, AcyclicInputRelayRespectsCallDepthBudget) {
+    constexpr std::size_t function_count = 5U;
+    constexpr std::uint64_t first_entry = 0x840000U;
+    constexpr std::uint64_t entry_stride = 0x10U;
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto sink = storage("unique", 0x90U, 8U);
+    std::vector<GlobalDfgFunctionInput> inputs;
+    inputs.reserve(function_count);
+
+    // The batch makes every direct target known before the root summary is queried.
+    for (std::size_t index = 0U; index < function_count; ++index) {
+        const auto entry = first_entry + index * entry_stride;
+        const auto name = "acyclic_summary_relay_" + std::to_string(index);
+        std::vector<Instruction> instructions;
+        if (index + 1U < function_count) {
+            const auto target = entry + entry_stride;
+            FlowInfo call_flow;
+            call_flow.kind = FlowKind::call;
+            call_flow.target = Address{AddressSpaceId{"ram"}, target};
+            call_flow.has_fallthrough = true;
+            instructions.push_back(one_operation_instruction(
+                name, "ram", entry,
+                operation(PcodeOpcode::call, std::nullopt, {storage("const", target)}), call_flow));
+            instructions.push_back(one_operation_instruction(
+                name, "ram", entry + 1U,
+                operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}), return_flow()));
+        } else {
+            instructions.push_back(one_operation_instruction(
+                name, "ram", entry, operation(PcodeOpcode::copy, sink, {rcx})));
+            instructions.push_back(one_operation_instruction(
+                name, "ram", entry + 1U,
+                operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}), return_flow()));
+        }
+        inputs.push_back(function_input(name, "ram", entry, std::move(instructions)));
+    }
+
+    GlobalDataFlowService service;
+    const auto published = service.build_functions(inputs);
+    ASSERT_TRUE(published) << published.error().message;
+    ASSERT_EQ(published->size(), function_count);
+
+    GlobalDfgQueryPolicy shallow_policy;
+    shallow_policy.maximum_call_depth = function_count - 2U;
+    shallow_policy.maximum_visited_states = function_count * 8U;
+    const auto bounded = service.effective_may_read_input(inputs.front().function.key, rcx, shallow_policy);
+    ASSERT_TRUE(bounded);
+    EXPECT_EQ(bounded->state, GlobalDfgProofState::unknown);
+    EXPECT_EQ(bounded->incomplete_reason, "call_depth_budget");
+
+    shallow_policy.maximum_call_depth = function_count - 1U;
+    const auto complete = service.effective_may_read_input(inputs.front().function.key, rcx, shallow_policy);
+    ASSERT_TRUE(complete);
+    EXPECT_EQ(complete->state, GlobalDfgProofState::may);
+    EXPECT_TRUE(complete->incomplete_reason.empty());
+}
+
+/// Verifies an unreachable decoded call cannot merge otherwise acyclic functions into one depth-free SCC.
+/// C jumps over a dead call back to A before reading RCX; the root query's one-edge budget must stop at B.
+TEST(GlobalDfgCallBoundary, UnreachableCallDoesNotCollapseAcyclicInputDepth) {
+    constexpr std::uint64_t first_entry = 0x850000U;
+    constexpr std::uint64_t second_entry = 0x850010U;
+    constexpr std::uint64_t consumer_entry = 0x850020U;
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto sink = storage("unique", 0xa0U, 8U);
+
+    const auto first = function_input(
+        "unreachable_scc_A", "ram", first_entry,
+        {one_operation_instruction(
+             "unreachable_scc_A", "ram", first_entry,
+             operation(PcodeOpcode::call, std::nullopt, {storage("const", second_entry)}),
+             FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, second_entry}, std::nullopt, true, false}),
+         one_operation_instruction("unreachable_scc_A", "ram", first_entry + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    const auto second = function_input(
+        "unreachable_scc_B", "ram", second_entry,
+        {one_operation_instruction(
+             "unreachable_scc_B", "ram", second_entry,
+             operation(PcodeOpcode::call, std::nullopt, {storage("const", consumer_entry)}),
+             FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, consumer_entry}, std::nullopt, true, false}),
+         one_operation_instruction("unreachable_scc_B", "ram", second_entry + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+    const auto consumer = function_input(
+        "unreachable_scc_C", "ram", consumer_entry,
+        {one_operation_instruction("unreachable_scc_C", "ram", consumer_entry,
+                                   operation(PcodeOpcode::branch, std::nullopt,
+                                             {storage("const", consumer_entry + 2U)}),
+                                   branch_flow("ram", consumer_entry + 2U)),
+         one_operation_instruction(
+             "unreachable_scc_C", "ram", consumer_entry + 1U,
+             operation(PcodeOpcode::call, std::nullopt, {storage("const", first_entry)}),
+             FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, first_entry}, std::nullopt, true, false}),
+         one_operation_instruction("unreachable_scc_C", "ram", consumer_entry + 2U,
+                                   operation(PcodeOpcode::copy, sink, {rcx})),
+         one_operation_instruction("unreachable_scc_C", "ram", consumer_entry + 3U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+
+    GlobalDataFlowService service;
+    const std::array inputs{first, second, consumer};
+    const auto published = service.build_functions(inputs);
+    ASSERT_TRUE(published) << published.error().message;
+
+    GlobalDfgQueryPolicy policy;
+    policy.maximum_call_depth = 1U;
+    policy.maximum_visited_states = 64U;
+    const auto bounded = service.effective_may_read_input(first.function.key, rcx, policy);
+    ASSERT_TRUE(bounded);
+    EXPECT_EQ(bounded->state, GlobalDfgProofState::unknown);
+    EXPECT_EQ(bounded->incomplete_reason, "call_depth_budget");
+}
+
 /// Verifies cyclic register-preservation summaries reach a fixed point and invalidate when one SCC member writes.
 /// The first SCC is a pure preserving cycle; the second contains one RCX writer whose effect must reach its caller.
 TEST(GlobalDfgCallBoundary, RecursiveStorageSummaryConvergesAndInvalidatesOnTargetChange) {

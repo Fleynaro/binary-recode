@@ -16,9 +16,13 @@ The source modules implement a Low P-code-only function graph builder and a read
   `recode.global_dfg.batch_result=empty` attribute; successful non-empty publication uses `published`. The service
   stores versioned external and
   analysis-owned call-target sets, maintains reverse caller indexes, and implements register, stack, memory, summary, slice, context, and
-  discriminator queries. Stack queries can normalize real Low P-code SP-relative LOAD/STORE addresses, while
-  finite input-summary worklists treat closed call-cycle revisits as the no-consumer base state and preserve Unknown
-  for incomplete targets or exhausted budgets. The builder folds bounded nested constant `INT_ADD`/`INT_SUB`
+  discriminator queries. Stack queries can normalize real Low P-code SP-relative LOAD/STORE addresses. Effective
+  input summaries use a cached iterative SCC index for the installed call graph, then discover only call edges that
+  carry the queried entry value. A 0-1 worklist charges call-depth only when that value crosses between structural
+  SCCs, so recursive components converge without making long acyclic relays unbounded; unresolved targets and
+  exhausted shared work budgets remain Unknown. Forward slices retain complete positive summaries in their
+  target-pinned checkpoint, so a long relay does not rescan every remaining suffix. Cache reuse is counted in
+  `GlobalDfgSliceResult::summary_cache_hits` and included in cursor byte accounting. The builder folds bounded nested constant `INT_ADD`/`INT_SUB`
   address expressions into one symbolic base and signed displacement, so routes such as `p + 0x20 - 4` match
   `p + 0x1c` without conflating distinct dynamic bases. Register-preservation summaries use a descending worklist over the
   reachable call graph, with bounded cache entries keyed by transitive graph and target revisions; recursive cycles

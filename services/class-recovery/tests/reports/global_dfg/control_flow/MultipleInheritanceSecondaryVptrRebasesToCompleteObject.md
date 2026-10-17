@@ -819,7 +819,7 @@ class F1_V4_BACKWARD_FRONTIER_0 traversalFrontier;
 
 #### Forward traversal
 
-Completeness: **partial**; reason: `unmodeled_dependency_relation`; traversed states: **21**; nodes: **14**; edges: **13**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `unmodeled_dependency_relation`; traversed states: **20**; nodes: **14**; edges: **13**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR

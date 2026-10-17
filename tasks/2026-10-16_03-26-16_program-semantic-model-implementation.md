@@ -2541,3 +2541,84 @@ Extend the just-committed direct no-return CFG handling to the sound, narrowly p
 
 - Exact constant-target `CALLIND` now follows the alias-safe no-return CFG rule, with evidence for both the positive route and the computed-target/alias-conflict negatives. Relevant Global DFG and Class Recovery suites pass in VERIFY mode.
 - General closure over analysis-published indirect target sets, recursive value/memory SCC summaries, remaining P0-P12 gates, and L1-L11/200k scale release checks remain incomplete. The active Program Semantic Model goal remains open.
+## Milestone 2026-10-17 13:24 UTC - Solve recursive input-flow SCCs without consuming call-string depth
+
+### Task Statement
+
+Advance G06 by removing the artificial call-depth failure for value-specific input-use summaries inside recursive strongly connected components. Preserve the explicit depth bound across distinct acyclic components, the shared visited-state budget, query-local target overlays, and uncertainty from incomplete value bindings or residual targets. Add an integration regression with a large mutual-call SCC and prove that removing its final local input consumer retracts the positive summary.
+
+### Execution Timeline
+
+- 2026-10-17 13:24 UTC: Started after checkpoint `7d98711a`. Audit of `effective_input_locked` showed it uses an iterative function worklist but increments call depth for every newly encountered function, so a recursive SCC larger than the default depth budget is reported as unknown before its cycle closes.
+
+### Implementation Details
+
+- Planned change: construct the value-specific interprocedural input-transfer graph with a bounded iterative discovery pass, compute its SCCs iteratively, and charge `maximum_call_depth` only when a path crosses into another SCC. Continue to charge every discovered function, call boundary, and nested resolver state against the shared work budget.
+
+### Problems and Resolutions
+
+- Pending implementation and validation.
+
+#### G06 progress update - 2026-10-17 13:54 UTC
+
+- Structural call SCC indexing is now combined with entry-reachable block filtering. Unreachable decoded calls cannot merge acyclic functions into a depth-free component or create a value-summary route. The index is revision/overlay pinned and uses iterative Kosaraju; input propagation uses a 0-1 deque so recursive-component edges cost zero and component crossings cost one.
+- Added regressions for a bounded acyclic relay and for an unreachable call that would otherwise close an apparent cycle. The three focused Global DFG cases (large recursion, acyclic depth cutoff, and unreachable-call exclusion) passed in one run; CTest took 0.45 seconds and the command took 82 seconds including module rebuild.
+- Re-ran the 10,000-function Class Recovery stress test after the reachable-call correction. Its semantic assertions passed; VERIFY still reports only the previously reviewed count changes: 40,005 to 60,001 overall states and 35 to 54 in the bounded root overview. The 15 local nodes, 26 edges, exact 9,999-site route, and call_depth_budget frontier are unchanged. Mermaid validation passed.
+- The focused recursive mutation test likewise differs only by one traversal-state count (53 to 54); its graph nodes and edges are identical. The full Global DFG run before adding the final two tests passed 157/159 tests, with the two failures limited to reviewed traversal-state report counts. Snapshot refresh and final VERIFY runs are still pending.
+- apply_patch could not decode the existing execution report because it contains invalid UTF-8 bytes at offset 248,753. To avoid rewriting or corrupting the historical report, updates are appended as UTF-8 without a BOM via .NET AppendAllText; the encoding limitation is recorded as a process issue for the final report.
+
+### G06 checkpoint outcome - 2026-10-17 14:00 UTC
+
+#### Task Statement
+
+Implement an iterative Global DFG input-summary solver that converges across recursive call components, preserves explicit call-depth limits for acyclic paths, handles incomplete targets conservatively, remains within a shared visited-state budget, and proves that removing the final local consumer retracts the summary. Keep the Class Recovery 10,000-function relay bounded for its default overview and avoid repeated suffix scans on its explicit full-depth traversal.
+
+#### Execution Timeline
+
+- 2026-10-17 13:24 UTC: Began from checkpoint 7d98711a after identifying that the current effective input worklist charges depth for every function in a recursive SCC.
+- 13:25-13:43 UTC: Tried a value-specific SCC closure and positive-summary cache. The 2,000-function recursion passed, but the first implementation scanned through long acyclic relays and made the default 10,000-function report hit its visited-state budget.
+- 13:44-13:53 UTC: Replaced per-query full value-SCC discovery with a target-revision-pinned structural SCC index and value-specific 0-1 worklist. Reviewed generated reports and found count-only snapshot differences.
+- 13:54-13:57 UTC: Added entry-reachable block filtering after discovering that decoded dead calls could otherwise merge functions into a recursion component. Added direct acyclic-depth and unreachable-call regressions.
+- 13:57-14:00 UTC: Rewrote only the reviewed report snapshots, ran Global DFG and Class Recovery in VERIFY mode, and reviewed the final diff.
+
+#### Implementation Details
+
+- [global_dfg_service.cppm](../services/global_dfg/src/global_dfg_service.cppm) now caches iterative Kosaraju labels and entry-reachable block bitmaps for the pinned known call graph. The cache key includes the target snapshot version, alias-candidate limit, and analysis-overlay identity. The input-summary worklist follows only call sites where the queried local-entry value is proven to survive, charges zero depth within a recursive component and one across components, and preserves uncertainty at acyclic depth frontiers.
+- Positive May summaries discovered during a slice are retained in that traversal checkpoint and reused across later relay states. [global_dfg.cppm](../core/contracts/global_dfg.cppm) exposes the hit count on slice results and pages, and checkpoint byte accounting includes the retained cache.
+- [global_dfg_tests.cppm](../services/global_dfg/tests/global_dfg_tests.cppm) covers a 2,000-function mutual SCC with a consumer-removal retraction, a five-function acyclic depth cutoff, and an unreachable decoded call that must not form a depth-free cycle.
+- [class_recovery_stress_tests.cppm](../services/class-recovery/tests/class_recovery_stress_tests.cppm) now asserts positive-summary cache reuse on the 10,000-function pointer relay. [Global DFG README](../services/global_dfg/src/README.md) describes the implementation and its conservative limits.
+- Regenerated six reviewed Markdown snapshots. Their only changes are traversal-state counts: the existing recursive report 169 to 85, the three-function transit report 33 to 31, two recursive Class Recovery reports 53 to 54, the multiple-inheritance report 21 to 20, and the 10,000-function report 40,005 to 60,001 plus its bounded overview 35 to 54. All DFG nodes, edges, routes, and completeness/frontier reasons are unchanged.
+
+#### Problems and Resolutions
+
+- Full value-graph discovery before applying call depth caused a real work-bound regression on the acyclic 10,000-function fixture. Structural SCC indexing now identifies recursive regions before bounded value-specific expansion, so an acyclic root overview stops at call_depth_budget and the explicit full-depth query reaches the leaf.
+- Including every decoded call site in structural SCCs could let unreachable calls collapse acyclic functions. The SCC index and input solver now exclude call boundaries in blocks not reachable from the synthetic CFG entry; the new regression proves this behavior.
+- The test harness printed repeated OpenTelemetry SDK warning summaries during the 2,000-function recursive case (about 7,300 occurrences in the full run). Tests and spans completed, but the precise exporter/SDK warning source was not established; investigate before relying on telemetry export behavior under this scale.
+- The historical task report contains invalid UTF-8 bytes, so apply_patch could not safely rewrite its prior content. New milestone notes were appended without a BOM using .NET AppendAllText, preserving the existing bytes.
+
+#### Validation
+
+- Passed: .\build.bat global_dfg --test --gtest_filter=GlobalDfgCallBoundary.LargeMutualRecursionSolvesAndRetractsInputSummary --snapshot-mode=verify (one run; wrapper 69.4 s, selected CTest 0.46 s).
+- Passed: .\build.bat global_dfg --test --gtest_filter=GlobalDfgCallBoundary.LargeMutualRecursionSolvesAndRetractsInputSummary:GlobalDfgCallBoundary.AcyclicInputRelayRespectsCallDepthBudget --snapshot-mode=verify (one run; 28.6 s).
+- Passed: .\build.bat global_dfg --test --gtest_filter=GlobalDfgCallBoundary.LargeMutualRecursionSolvesAndRetractsInputSummary:GlobalDfgCallBoundary.AcyclicInputRelayRespectsCallDepthBudget:GlobalDfgCallBoundary.UnreachableCallDoesNotCollapseAcyclicInputDepth --snapshot-mode=verify (one run; 81.3 s including module rebuild; CTest 0.45 s).
+- Failed before snapshot refresh, then resolved by review and rewrite: .\build.bat global_dfg --test --snapshot-mode=verify (first full run: 157/159 tests passed; only two state-count snapshot mismatches; 10.0 s). After the two added regressions, .\build.bat global_dfg --test --snapshot-mode=rewrite passed once (59.7 s) and .\build.bat global_dfg --test --snapshot-mode=verify passed once (59.5 s; all 161 test cases in the executable passed; CTest 8.51 s).
+- Failed before snapshot refresh, then resolved by review and rewrite: .\build.bat class_recovery --test --gtest_filter=ClassRecoveryScale.TenThousandFunctionRelayUsesIterativePointerTransfer --snapshot-mode=verify ran twice (71.8 s and 70.8 s; both semantic assertions passed and Mermaid validation passed, but the reviewed count snapshots were stale). .\build.bat class_recovery --test --gtest_filter=ClassRecoveryMutationTest.RemovingFinalExternalSupportRetractsOnlyItsRecursiveSccEvidence --snapshot-mode=verify ran once (13.7 s; only two count snapshots were stale).
+- Passed: .\build.bat class_recovery --test --snapshot-mode=rewrite (one full suite; 91.2 s; GoogleTest and Mermaid validation passed), then .\build.bat class_recovery --test --snapshot-mode=verify (one full suite; 90.2 s; GoogleTest and Mermaid validation passed).
+- Passed: git diff --check. No formatter, static analysis, or whole-project suite was run; validation was limited to the directly changed Global DFG service and its Class Recovery dependent suite.
+
+#### Performance and Process Reflection
+
+- Wall-clock time from this checkpoint start at 13:24 UTC to this report update at 14:00 UTC was approximately 36 minutes. Build/test command waits total approximately 9 minutes 35 seconds from wrapper durations; active investigation, implementation, report comparison, and review account for approximately 26 minutes by subtraction. The command runner exposed 30-second wait chunks for long wrapper runs; those were followed only to completion, not used for recurring log polling.
+- Each filtered or full command was run only as listed above. Three failed VERIFY runs were expected snapshot mismatches, not code failures; they were repeated after the corresponding reviewed baselines were updated. Snapshot-mode switches repeatedly reconfigured CMake/vcpkg and rescanned/recompiled C++ module dependents, accounting for most build wait time.
+- No agents, worktree conflicts, rebases, or duplicated edits occurred. A future run could save about 4-5 minutes by letting the build wrapper keep snapshot mode in one process/configuration while testing both services and by fixing the historical report encoding before it accumulates further mixed-encoding content.
+
+#### Final Outcome
+
+- This recursive input-summary checkpoint is implemented and both affected service suites pass in snapshot VERIFY mode. Recursive SCCs no longer consume acyclic call-depth budget, unreachable calls do not form recursion components, and the 10,000-function relay reuses proved positive summaries while retaining exact routes.
+- The broader G06/P8 gate is still incomplete: recursive return-value and memory/effect summaries, matched continuation solving, and the remaining P0-P12 gates remain in the active Program Semantic Model goal. Commit this as a safe checkpoint, then continue implementation.
+
+#### G06 final validation supplement - 2026-10-17 14:02 UTC
+
+- Added explicit telemetry assertions to the large mutual-recursion test: the component-index span reports 2,000 functions and one SCC before and after consumer removal. The focused case passed (command 51.5 seconds including dependent module rebuild; CTest 0.44 seconds).
+- Re-ran .\build.bat global_dfg --test --snapshot-mode=verify after that test-only change; all 161 GoogleTests passed (CTest 7.80 seconds; wrapper 10.34 seconds). The full Class Recovery VERIFY run remains applicable because no Global DFG service or Class Recovery source changed after it.
+- Final G06 checkpoint wall time is approximately 38 minutes. Build/test command durations total approximately 10 minutes 30 seconds; investigation, editing, report inspection, and final review account for about 27 minutes 30 seconds by subtraction. No broad project suite, formatter, or static-analysis command was run.
