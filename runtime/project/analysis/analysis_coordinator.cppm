@@ -12,6 +12,7 @@ import recode.runtime.project.analysis.legacy_analysis_adapter;
 import recode.runtime.project.config;
 import recode.runtime.project.state;
 import recode.runtime.projections.software_model;
+import recode.runtime.storage.objects.store;
 import recode.observability.telemetry;
 import recode.service.pe_loader;
 import recode.service.sleigh;
@@ -106,6 +107,7 @@ namespace projections = recode::runtime::projections;
 namespace telemetry = recode::observability::telemetry;
 namespace pe_service = recode::services::pe_loader;
 namespace sleigh_service = recode::services::sleigh;
+namespace storage_objects = recode::runtime::storage::objects;
 
 /// Coordinates full native/compatibility analysis and native post-commit delta waves while borrowing the session's
 /// lifecycle and commit lane.
@@ -131,6 +133,7 @@ public:
     /// @param stale_profile_retry_attempt Number of full-profile restarts already used for stale compatibility inputs.
     /// @param operation_control Optional session-owned cancellation state shared with project close.
     /// @param progress_handler Best-effort observer for analyzer and project-publication milestones.
+    /// @param object_store Project-local immutable object store shared with event replay and SQLite reducers.
     /// @return Completed run/revision information or the first lifecycle, scheduler, adapter, or commit diagnostic.
     template <typename UnlockCommitLane, typename RelockCommitLane, typename Commit>
     [[nodiscard]] static core::Result<AnalysisSummary>
@@ -146,7 +149,8 @@ public:
         std::optional<core::events::EventBatch> trigger_batch = std::nullopt, bool include_legacy_profile = true,
         std::size_t stale_profile_retry_attempt = 0U,
         std::shared_ptr<core::contracts::OperationControl> operation_control = {},
-        legacy::AnalysisProgressHandler progress_handler = {}) {
+        legacy::AnalysisProgressHandler progress_handler = {},
+        std::shared_ptr<storage_objects::ObjectStore> object_store = {}) {
         span.attribute("recode.program.id", config.id.value());
         bool progress_observer_available = static_cast<bool>(progress_handler);
         const auto report_progress = [&](legacy::AnalysisProgressSnapshot progress) {
@@ -639,7 +643,7 @@ public:
             // trigger work and legacy inputs are rebuilt against the same latest project snapshot.
             return run(config, state, next_operation, log, scheduler, architecture, projection, image, decoder,
                        selected_options, operation_id, span, unlock_commit_lane, relock_commit_lane, commit,
-                       std::nullopt, true, stale_profile_retry_attempt + 1U, operation, report_progress);
+                       std::nullopt, true, stale_profile_retry_attempt + 1U, operation, report_progress, object_store);
         };
         if (include_legacy_profile) {
             // Compatibility analyzers have no general typed reads yet, so only full/manual runs invoke them and retain
@@ -649,7 +653,8 @@ public:
                 legacy_analysis = LegacyAnalysisAdapter::run(config, selected_options, correlation,
                                                              legacy_span, snapshot,
                                                              expected_primary_sha256, expected_primary_byte_size,
-                                                             expected_sla_fingerprint, report_progress);
+                                                             expected_sla_fingerprint, report_progress,
+                                                             object_store, projection);
             } catch (const std::exception& error) {
                 legacy_analysis = std::unexpected(core::Error::make(
                     core::DiagnosticCode::unknown, "Compatibility analyzer adapter raised an exception",

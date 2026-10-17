@@ -12,6 +12,7 @@ set(RECODE_RUNTIME_MODULES
     storage/objects/object_store.cppm
     storage/listing/instruction_chunk.cppm
     storage/listing/instruction_chunk_directory.cppm
+    storage/listing/instruction_chunk_publisher.cppm
     event_bus/event_bus.cppm
     event_store/event_store.cppm
     event_store/event_codec.cppm

@@ -19,6 +19,9 @@ import recode.runtime.projections.software_model;
 import recode.runtime.projections.software_model.query;
 import recode.runtime.storage.sqlite_connection;
 import recode.runtime.storage.projection;
+import recode.runtime.storage.listing.instruction_chunk;
+import recode.runtime.storage.listing.instruction_chunk_publisher;
+import recode.runtime.storage.objects.store;
 import recode.runtime.storage.retained_blob_store;
 import recode.observability.telemetry;
 import recode.runtime.workers.pool;
@@ -257,6 +260,189 @@ TEST(RuntimeInfrastructureTest, ListingStateChangesAllowDistinctSnapshotsForSame
     EXPECT_EQ(current_instruction->mnemonic, "int3");
     std::error_code error;
     std::filesystem::remove_all(directory, error);
+}
+
+/// Verifies chunk publication order, deterministic retry identity, producer replacement, flow cleanup, and replay.
+TEST(RuntimeInfrastructureTest, ListingChunkPublicationReplacesScopesIdempotentlyAndReplays) {
+    const auto directory = temporary_project_path("listing-chunk-event-replay");
+    const auto database_path = directory / "projection.sqlite";
+    const core::ProjectId project{"listing-chunk-event-project"};
+    const core::CorrelationId correlation{"listing-chunk-event-correlation"};
+    const std::string module_id{"primary-image"};
+    const std::string input_digest(64U, 'a');
+    const std::string decoder_fingerprint{"decoder-adapter-v1-sha256-" + std::string(64U, 'b')};
+    constexpr std::string_view producer{"sleigh"};
+    constexpr std::string_view candidate{"primary-binary"};
+    constexpr std::uint64_t instruction_address{0x140001000ULL};
+    constexpr std::uint64_t scope_start{instruction_address - instruction_address %
+                                        recode::runtime::storage::listing::instruction_chunk_scope_size};
+    constexpr std::uint64_t scope_end{scope_start +
+                                      recode::runtime::storage::listing::instruction_chunk_scope_size - 1U};
+    auto object_store = recode::runtime::storage::objects::ObjectStore::open(directory / "objects");
+    ASSERT_TRUE(object_store) << (object_store ? "" : object_store.error().message);
+    auto log = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(log) << (log ? "" : log.error().message);
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
+        database_path, storage::SqliteConnectionOptions{}, *object_store);
+    ASSERT_TRUE(projection_store->open(project));
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project, projection_store, *object_store);
+    auto bus = std::make_shared<event_bus::EventBus>();
+    auto coordinator = projections::ProjectionCoordinator{*log, projection, projection_store, bus};
+
+    core::Instruction original;
+    original.key = core::InstructionKey{core::EntityId{"listing-chunk-instruction"},
+                                       {core::AddressSpaceId{"ram"}, instruction_address}};
+    original.length = 5U;
+    original.bytes = core::Bytes{std::vector<std::uint8_t>{0xe9U, 0xfbU, 0x0fU, 0x00U, 0x00U}};
+    original.mnemonic = "jmp";
+    original.assembly = "jmp 0x140002000";
+    original.provenance = std::string{producer};
+    original.flow.kind = core::FlowKind::branch;
+    original.flow.target = core::Address{core::AddressSpaceId{"ram"}, 0x140002000ULL};
+    original.flow.has_fallthrough = false;
+    core::Instruction second_original;
+    second_original.key = core::InstructionKey{
+        core::EntityId{"listing-chunk-second-instruction"},
+        {core::AddressSpaceId{"ram"}, instruction_address + original.length}};
+    second_original.length = 2U;
+    second_original.bytes = core::Bytes{std::vector<std::uint8_t>{0x75U, 0x01U}};
+    second_original.mnemonic = "jne";
+    second_original.assembly = "jne 0x140003000";
+    second_original.provenance = std::string{producer};
+    second_original.flow.kind = core::FlowKind::conditional_branch;
+    second_original.flow.target = core::Address{core::AddressSpaceId{"ram"}, 0x140003000ULL};
+    second_original.flow.has_fallthrough = true;
+    const auto original_instructions = std::array{original, second_original};
+    const auto flow_query = "SELECT COUNT(*) FROM references_projection WHERE "
+                            "producer_id='listing_flow_projection' AND source_space='ram';";
+    // Hold scope identity constant across content retries so only the immutable snapshot changes publication identity.
+    const auto make_header = [&] {
+        return recode::runtime::storage::listing::InstructionChunkHeader{
+            core::AddressSpaceId{"ram"}, module_id, scope_start, scope_end, std::string{producer},
+            std::string{candidate}, input_digest, decoder_fingerprint};
+    };
+    auto first_draft = recode::runtime::storage::listing::publish_instruction_chunk(
+        **object_store, project, make_header(), original_instructions,
+        core::events::ListingChunkReplacementSemantics::replace_producer_scope, correlation);
+    ASSERT_TRUE(first_draft) << (first_draft ? "" : first_draft.error().message);
+    auto identical_draft = recode::runtime::storage::listing::publish_instruction_chunk(
+        **object_store, project, make_header(), original_instructions,
+        core::events::ListingChunkReplacementSemantics::replace_producer_scope,
+        core::CorrelationId{"listing-chunk-retry-correlation"});
+    ASSERT_TRUE(identical_draft) << (identical_draft ? "" : identical_draft.error().message);
+    EXPECT_EQ(first_draft->idempotency_key, identical_draft->idempotency_key);
+    EXPECT_EQ(first_draft->payload, identical_draft->payload);
+
+    // Publishing an object without committing its event may leave an orphan, but it cannot create visible instructions.
+    EXPECT_TRUE(projection->instructions().empty());
+    ASSERT_TRUE(coordinator.commit(project, std::span{&*first_draft, 1U}));
+    ASSERT_EQ(projection->instructions().size(), 2U);
+    EXPECT_EQ(projection->instruction_at(original.key.address)->mnemonic, "jmp");
+    const auto flow_connection = storage::SqliteConnection::open(database_path);
+    ASSERT_TRUE(flow_connection);
+    auto direct_flow_rows = (*flow_connection)->scalar_u64(flow_query);
+    ASSERT_TRUE(direct_flow_rows);
+    EXPECT_EQ(*direct_flow_rows, 2U);
+
+    auto legacy_point = original;
+    legacy_point.provenance = "legacy-analyzer";
+    legacy_point.mnemonic = "manual";
+    legacy_point.assembly = "manual";
+    legacy_point.flow = {};
+    const auto legacy_point_draft = core::events::listing_state_changed(project, legacy_point, correlation);
+    ASSERT_TRUE(coordinator.commit(project, std::span{&legacy_point_draft, 1U}));
+    EXPECT_EQ(projection->instruction_at(legacy_point.key.address)->mnemonic, "manual");
+
+    auto replacement = original;
+    replacement.bytes = core::Bytes{std::vector<std::uint8_t>{0xccU}};
+    replacement.length = 1U;
+    replacement.mnemonic = "int3";
+    replacement.assembly = "int3";
+    replacement.flow = {};
+    auto changed_draft = recode::runtime::storage::listing::publish_instruction_chunk(
+        **object_store, project, make_header(), std::span{&replacement, 1U},
+        core::events::ListingChunkReplacementSemantics::replace_producer_scope, correlation);
+    ASSERT_TRUE(changed_draft) << (changed_draft ? "" : changed_draft.error().message);
+    ASSERT_NE(first_draft->idempotency_key, changed_draft->idempotency_key);
+    ASSERT_TRUE(coordinator.commit(project, std::span{&*changed_draft, 1U}));
+    ASSERT_EQ(projection->instructions().size(), 1U);
+    EXPECT_EQ(projection->instruction_at(replacement.key.address)->mnemonic, "int3");
+    direct_flow_rows = (*flow_connection)->scalar_u64(flow_query);
+    ASSERT_TRUE(direct_flow_rows);
+    EXPECT_EQ(*direct_flow_rows, 0U);
+
+    auto changed_retry = recode::runtime::storage::listing::publish_instruction_chunk(
+        **object_store, project, make_header(), std::span{&replacement, 1U},
+        core::events::ListingChunkReplacementSemantics::replace_producer_scope,
+        core::CorrelationId{"listing-chunk-changed-retry"});
+    ASSERT_TRUE(changed_retry) << (changed_retry ? "" : changed_retry.error().message);
+    EXPECT_EQ(changed_draft->idempotency_key, changed_retry->idempotency_key);
+    const auto retry_commit = coordinator.commit(project, std::span{&*changed_retry, 1U});
+    ASSERT_TRUE(retry_commit);
+    EXPECT_EQ(retry_commit->committed_revision, core::Revision{3U});
+
+    // Simulate termination after the authoritative event append by failing its SQLite projection transaction.
+    auto interrupted_instruction = replacement;
+    interrupted_instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0xc3U}};
+    interrupted_instruction.mnemonic = "ret";
+    interrupted_instruction.assembly = "ret";
+    interrupted_instruction.flow.kind = core::FlowKind::return_op;
+    interrupted_instruction.flow.terminal = true;
+    interrupted_instruction.flow.has_fallthrough = false;
+    auto interrupted_draft = recode::runtime::storage::listing::publish_instruction_chunk(
+        **object_store, project, make_header(), std::span{&interrupted_instruction, 1U},
+        core::events::ListingChunkReplacementSemantics::replace_producer_scope, correlation);
+    ASSERT_TRUE(interrupted_draft) << (interrupted_draft ? "" : interrupted_draft.error().message);
+    auto fault_connection = storage::SqliteConnection::open(database_path);
+    ASSERT_TRUE(fault_connection);
+    ASSERT_TRUE((*fault_connection)->execute(
+        "CREATE TRIGGER fail_listing_chunk_projection BEFORE INSERT ON listing_chunk_scopes BEGIN "
+        "SELECT RAISE(ABORT,'injected listing chunk projection failure'); END;"));
+    const auto interrupted_commit = coordinator.commit(project, std::span{&*interrupted_draft, 1U});
+    ASSERT_FALSE(interrupted_commit);
+    EXPECT_EQ(interrupted_commit.error().code, core::DiagnosticCode::committed_projection_pending);
+    EXPECT_EQ(projection->checkpoint(), core::Revision{3U});
+    EXPECT_EQ(projection->instruction_at(replacement.key.address)->mnemonic, "int3");
+    ASSERT_TRUE((*fault_connection)->execute("DROP TRIGGER fail_listing_chunk_projection;"));
+    ASSERT_TRUE(coordinator.rebuild(project));
+    EXPECT_EQ(projection->checkpoint(), core::Revision{4U});
+    EXPECT_EQ(projection->instruction_at(replacement.key.address)->mnemonic, "ret");
+    const auto interrupted_retry = coordinator.commit(project, std::span{&*interrupted_draft, 1U});
+    ASSERT_TRUE(interrupted_retry);
+    EXPECT_EQ(interrupted_retry->committed_revision, core::Revision{4U});
+
+    auto reopened_log = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(reopened_log);
+    auto recovered_store = std::make_shared<storage::SqliteProjectionStore>(
+        directory / "recovered-projection.sqlite", storage::SqliteConnectionOptions{}, *object_store);
+    ASSERT_TRUE(recovered_store->open(project));
+    auto recovered_projection =
+        std::make_shared<projections::SoftwareModelProjection>(project, recovered_store, *object_store);
+    auto recovered_coordinator =
+        projections::ProjectionCoordinator{*reopened_log, recovered_projection, recovered_store, bus};
+    ASSERT_TRUE(recovered_coordinator.rebuild(project));
+    ASSERT_EQ(recovered_projection->instructions().size(), 1U);
+    EXPECT_EQ(recovered_projection->instruction_at(replacement.key.address)->mnemonic, "ret");
+    auto recovered_connection = storage::SqliteConnection::open_readonly(directory / "recovered-projection.sqlite");
+    ASSERT_TRUE(recovered_connection);
+    direct_flow_rows = (*recovered_connection)->scalar_u64(
+        "SELECT COUNT(*) FROM references_projection WHERE producer_id='listing_flow_projection';");
+    ASSERT_TRUE(direct_flow_rows);
+    EXPECT_EQ(*direct_flow_rows, 0U);
+    auto history_page = recovered_store->event_history_page(core::events::EventHistoryFilter{
+        .kind = std::string{"ListingChunkPublished"}, .page_size = 10U});
+    ASSERT_TRUE(history_page);
+    ASSERT_EQ(history_page->items.size(), 3U);
+    EXPECT_NE(history_page->items.back().description.find("instruction"), std::string::npos);
+
+    const auto invalidation = core::events::listing_chunk_unpublished(
+        project, "ram", module_id, scope_start, scope_end, candidate, producer, input_digest, decoder_fingerprint,
+        correlation);
+    ASSERT_TRUE(coordinator.commit(project, std::span{&invalidation, 1U}));
+    EXPECT_TRUE(projection->instructions().empty());
+    const auto scopes = (*flow_connection)->scalar_u64("SELECT COUNT(*) FROM listing_chunk_scopes;");
+    ASSERT_TRUE(scopes);
+    EXPECT_EQ(*scopes, 0U);
 }
 
 /// Verifies symbol classification and provenance survive event replay, including import rows from the legacy schema.

@@ -12,6 +12,8 @@ import recode.core.events.event;
 import recode.core.events.symbol;
 import recode.runtime.storage.projection;
 import recode.runtime.storage.sqlite_reference_query;
+import recode.runtime.storage.objects.store;
+import recode.runtime.storage.listing.instruction_chunk_publisher;
 import recode.runtime.projections.software_model.query;
 import recode.runtime.projections.software_model.model_fingerprint;
 import recode.observability.telemetry;
@@ -46,6 +48,8 @@ export namespace recode::runtime::projections {
 namespace core = recode::core;
 namespace model_query = recode::runtime::projections::software_model::query;
 namespace model_fingerprint = recode::runtime::projections::software_model;
+namespace listing = recode::runtime::storage::listing;
+namespace storage_objects = recode::runtime::storage::objects;
 
 /// Decodes the hexadecimal byte representation persisted by ListingStateChanged.
 /// @param encoded Encoded event record to validate or append.
@@ -139,9 +143,12 @@ public:
     /// Constructs an empty projection for one project and binds its reference store when project persistence exists.
     /// @param project Project identity that scopes this operation.
     /// @param reference_store Open SQLite projection store used for all reference reads; empty only for detached models.
+    /// @param object_store Project-local verified object store used to resolve authoritative listing chunk events.
     explicit SoftwareModelProjection(core::ProjectId project,
-                                     std::shared_ptr<storage::SqliteProjectionStore> reference_store = {})
-        : project_(std::move(project)), reference_store_(std::move(reference_store)) {}
+                                     std::shared_ptr<storage::SqliteProjectionStore> reference_store = {},
+                                     std::shared_ptr<storage_objects::ObjectStore> object_store = {})
+        : project_(std::move(project)), reference_store_(std::move(reference_store)),
+          object_store_(std::move(object_store)) {}
 
     /// Applies one event idempotently and advances the current revision.
     /// @param event Committed event envelope to encode, apply, or inspect.
@@ -259,6 +266,7 @@ public:
         span.attribute("recode.projection.input_event_count", static_cast<std::int64_t>(events.size()));
         std::scoped_lock lock(mutex_);
         instructions_.clear();
+        listing_chunk_scopes_.clear();
         functions_.clear();
         regions_.clear();
         symbols_.clear();
@@ -293,6 +301,7 @@ public:
         std::scoped_lock lock(mutex_);
         // Keep readers pinned to either the old complete view or the rebuilt view while history is streamed.
         instructions_.clear();
+        listing_chunk_scopes_.clear();
         functions_.clear();
         regions_.clear();
         symbols_.clear();
@@ -339,12 +348,13 @@ public:
                              telemetry::SpanKind::internal, "analysis"};
         constexpr std::size_t maximum_revision_retries{3U};
         for (std::size_t attempt = 0U; attempt < maximum_revision_retries; ++attempt) {
-            auto snapshot = std::make_shared<SoftwareModelProjection>(project_, reference_store_);
+            auto snapshot = std::make_shared<SoftwareModelProjection>(project_, reference_store_, object_store_);
             {
                 std::shared_lock lock(mutex_);
                 snapshot->revision_ = revision_;
                 snapshot->applied_events_ = applied_events_;
                 snapshot->instructions_ = instructions_;
+                snapshot->listing_chunk_scopes_ = listing_chunk_scopes_;
                 snapshot->functions_ = functions_;
                 snapshot->regions_ = regions_;
                 snapshot->symbols_ = symbols_;
@@ -381,7 +391,7 @@ public:
         }
         // The bounded retry loop always returns above; this defensive return preserves the virtual contract if its
         // bound changes alongside the loop logic later.
-        auto unavailable = std::make_shared<SoftwareModelProjection>(project_, reference_store_);
+        auto unavailable = std::make_shared<SoftwareModelProjection>(project_, reference_store_, object_store_);
         unavailable->reference_query_error_ = core::Error::make(
             core::DiagnosticCode::projection_failure, "Unable to capture a revision-consistent SQLite reference view");
         span.attribute("recode.projection.snapshot_status", "references_unavailable");
@@ -772,6 +782,17 @@ public:
         return model_query::SoftwareModelQuery::data_type_files(query_context());
     }
 
+    /// Returns the currently replayed chunk scopes owned by one producer/candidate for rerun invalidation.
+    /// @param owner Address-space, module, producer, and candidate identity from the next publication.
+    /// @return Stable ascending scope starts currently represented by this owner.
+    [[nodiscard]] std::vector<std::uint64_t> listing_chunk_scopes(const listing::ListingChunkScopeOwner& owner) const {
+        std::shared_lock lock(mutex_);
+        const auto found = listing_chunk_scopes_.find(owner);
+        if (found == listing_chunk_scopes_.end())
+            return {};
+        return {found->second.begin(), found->second.end()};
+    }
+
 private:
     /// Owns one reversible associative-container change without cloning unrelated projection rows.
     class UndoAction {
@@ -1018,6 +1039,97 @@ private:
                 type_files_};
     }
 
+    /// Applies one publisher's replacement or invalidation without changing other producer-owned instruction rows.
+    /// @param event Committed version-one listing publication or invalidation.
+    /// @param journal Batch rollback journal, or null while rebuilding a private projection.
+    /// @return Success after the exact scope transition, or a validation/object diagnostic.
+    [[nodiscard]] core::Result<void> apply_listing_chunk_locked(const core::events::EventEnvelope& event,
+                                                                ChangeJournal* journal) {
+        auto metadata = listing::decode_listing_chunk_event(event);
+        if (!metadata)
+            return std::unexpected(metadata.error());
+        const auto address_space = core::AddressSpaceId{metadata->owner.address_space};
+        // Remove only visible rows still attributed to this producer; later legacy point events remain authoritative.
+        const auto erase_owned_rows = [&] {
+            const auto first = instructions_.lower_bound(core::Address{address_space, metadata->scope_start});
+            for (auto current = first; current != instructions_.end() && current->first.space == address_space &&
+                                       current->first.offset <= metadata->scope_end_inclusive;) {
+                const auto address = current->first;
+                const bool owned_by_producer = current->second.provenance == metadata->owner.producer_id;
+                ++current;
+                if (owned_by_producer)
+                    erase_row(instructions_, address, journal);
+            }
+        };
+        // A producer replacement retires every candidate claim for the same logical module scope.
+        const auto erase_scope_ownership = [&] {
+            for (auto current = listing_chunk_scopes_.begin(); current != listing_chunk_scopes_.end();) {
+                const bool same_producer_scope = current->first.address_space == metadata->owner.address_space &&
+                                                 current->first.module_id == metadata->owner.module_id &&
+                                                 current->first.producer_id == metadata->owner.producer_id &&
+                                                 current->second.contains(metadata->scope_start);
+                if (!same_producer_scope) {
+                    ++current;
+                    continue;
+                }
+                const auto owner = current->first;
+                auto scopes = current->second;
+                scopes.erase(metadata->scope_start);
+                ++current;
+                if (scopes.empty())
+                    erase_row(listing_chunk_scopes_, owner, journal);
+                else
+                    replace_row(listing_chunk_scopes_, owner, std::move(scopes), journal);
+            }
+        };
+
+        if (event.event_type == "ListingChunkUnpublished") {
+            erase_owned_rows();
+            erase_scope_ownership();
+            return {};
+        }
+
+        if (!object_store_)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "Project replay cannot resolve an instruction chunk without its object store"));
+        auto chunk = listing::load_instruction_chunk(*object_store_, event);
+        if (!chunk)
+            return std::unexpected(chunk.error());
+        std::vector<core::Instruction> instructions;
+        instructions.reserve(chunk->records().size());
+        for (const auto& record : chunk->records()) {
+            auto payload = listing::listing_snapshot_payload(record);
+            if (!payload)
+                return std::unexpected(payload.error());
+            auto instruction = listing::decode_listing_snapshot(*payload, record.provenance);
+            if (!instruction)
+                return std::unexpected(instruction.error());
+            if (instruction->key.address.space.name() != metadata->owner.address_space ||
+                instruction->key.address.offset != record.address_offset || instruction->length != record.length)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "Instruction chunk snapshot disagrees with its candidate boundary record"));
+            instructions.push_back(std::move(*instruction));
+        }
+        if (metadata->semantics == core::events::ListingChunkReplacementSemantics::replace_producer_scope) {
+            erase_owned_rows();
+            erase_scope_ownership();
+        }
+        // The compatibility map has one row per address. Deterministic record order and event sequence therefore
+        // select its visible candidate while the immutable chunk retains every alternative for the lazy provider.
+        for (auto& instruction : instructions) {
+            const auto address = instruction.key.address;
+            replace_row(instructions_, address, std::move(instruction), journal);
+        }
+        auto scopes = listing_chunk_scopes_.contains(metadata->owner)
+                          ? listing_chunk_scopes_.at(metadata->owner)
+                          : std::set<std::uint64_t>{};
+        scopes.insert(metadata->scope_start);
+        replace_row(listing_chunk_scopes_, metadata->owner, std::move(scopes), journal);
+        return {};
+    }
+
     /// Applies one event while the projection mutex is held.
     /// @param event Committed event envelope to encode, apply, or inspect.
     /// @param journal Batch rollback journal, or null when rebuilding an unpublished projection from history.
@@ -1032,6 +1144,14 @@ private:
         if (event.global_sequence <= revision_.value)
             return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
                                                      "Projection event sequence is not strictly increasing"));
+        if (event.event_type == "ListingChunkPublished" || event.event_type == "ListingChunkUnpublished") {
+            if (const auto applied = apply_listing_chunk_locked(event, journal); !applied)
+                return std::unexpected(applied.error());
+            replace_row(last_modified_at_, event.aggregate_id, event.created_at, journal);
+            insert_member(applied_events_, event.event_id, journal);
+            revision_ = core::Revision{event.global_sequence};
+            return {};
+        }
         const auto fields = core::events::decode_fields(event.payload);
         const auto require = [&](std::string_view name) -> core::Result<std::string> {
             const auto iterator = fields.find(std::string(name));
@@ -1647,6 +1767,8 @@ private:
     std::set<core::EventId> applied_events_;
     /// Decoded instructions that make up the represented function or range.
     std::map<core::Address, core::Instruction> instructions_;
+    /// Current chunk publications indexed by exact producer/candidate owner and aligned scope.
+    std::map<listing::ListingChunkScopeOwner, std::set<std::uint64_t>> listing_chunk_scopes_;
     /// Projected function records owned or indexed by this value.
     std::map<core::Address, core::FunctionSnapshot> functions_;
     /// Current memory regions indexed by their stable project entity identities.
@@ -1655,6 +1777,8 @@ private:
     std::map<core::EntityId, core::Symbol> symbols_;
     /// SQLite store that owns all current reference rows; immutable snapshots pin their own read transaction.
     std::shared_ptr<storage::SqliteProjectionStore> reference_store_;
+    /// Immutable object store used to validate and load authoritative listing chunk publications.
+    std::shared_ptr<storage_objects::ObjectStore> object_store_;
     /// Read transaction pinned to this snapshot's exact project revision, when this query is immutable.
     std::shared_ptr<storage::SqliteReferenceQuery> pinned_reference_query_;
     /// Snapshot creation failure retained so reference reads report a revision mismatch instead of returning mixed data.

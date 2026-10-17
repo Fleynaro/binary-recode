@@ -14,8 +14,8 @@ namespace telemetry = recode::observability::telemetry;
 
 /// Fixes independently replaceable logical listing scopes to 256 KiB address-aligned ranges.
 inline constexpr std::uint32_t instruction_chunk_scope_size{256U * 1024U};
-/// Bounds the number of alternative or ordinary instruction starts in one logical scope.
-inline constexpr std::uint32_t instruction_chunk_maximum_record_count{200'000U};
+/// Bounds one record per byte-addressed start across the complete 256 KiB logical scope.
+inline constexpr std::uint32_t instruction_chunk_maximum_record_count{instruction_chunk_scope_size};
 /// Bounds the total number of processor context values copied from one untrusted chunk.
 inline constexpr std::uint32_t instruction_chunk_maximum_context_value_count{100'000U};
 /// Bounds a single encoded instruction while leaving room for architectures whose length exceeds one byte.
@@ -35,6 +35,7 @@ enum class InstructionChunkExtensionKind : std::uint16_t {
     unusual_flow_metadata = 2U,   ///< Indirect or architecture-specific flow facts outside the normal decoder result.
     flow_override = 3U,           ///< Explicit project or analysis correction to decoded control flow.
     user_override = 4U,           ///< User-authored listing fact that must survive re-decoding.
+    compatibility_projection_snapshot = 5U, ///< Exact legacy query fields retained until lazy decoder-backed reads.
 };
 
 /// Identifies a required semantic record property stored in the compact flags word.
@@ -490,7 +491,8 @@ public:
         }
         if (records.size() > instruction_chunk_maximum_record_count) {
             auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
-                                           "Instruction chunk record count exceeds the 200,000-entry bound");
+                                           "Instruction chunk record count exceeds the 256 KiB scope capacity of "
+                                           "262,144 entries");
             span.fail(error, "validate_record_count");
             return std::unexpected(std::move(error));
         }

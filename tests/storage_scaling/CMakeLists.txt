@@ -44,6 +44,13 @@ target_compile_definitions(recode_instruction_chunk_benchmark PRIVATE
     RECODE_INSTRUCTION_CHUNK_BENCH_SELF_PATH="$<TARGET_FILE:recode_instruction_chunk_benchmark>"
 )
 
+add_executable(recode_listing_chunk_import_benchmark listing_chunk_import_benchmark.cpp)
+target_link_libraries(recode_listing_chunk_import_benchmark PRIVATE ReCode::Runtime)
+target_compile_features(recode_listing_chunk_import_benchmark PRIVATE cxx_std_23)
+target_compile_definitions(recode_listing_chunk_import_benchmark PRIVATE
+    RECODE_STORAGE_SCALE_OUTPUT_DIR="${CMAKE_BINARY_DIR}/test-reports/storage-scaling"
+)
+
 if(BUILD_TESTING)
     find_package(GTest CONFIG REQUIRED)
     add_executable(storage_scale_fixture_tests)

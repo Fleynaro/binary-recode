@@ -28,14 +28,19 @@ functions, commits decoded listing/function state, and returns the existing
 
 `PrimaryBinaryLoader` is stateless. It borrows mutable lifecycle and service
 handles for one call; `ProjectSession` retains their lifetime and holds its
-existing mutation mutex across the complete load. All event batches pass through
-the session's commit callback, preserving event-log append, projection apply,
-and revision update ordering. Initial inputs and mapped memory are committed
-before imported/exported symbols; decoder setup follows that snapshot. Entry
-and executable export addresses are deduplicated and sorted through stable sets
-before bounded decode; listing facts are emitted before the corresponding
-function snapshots. The returned `LoadSummary` keeps the preferred PE image
-base and optional entry-function identity unchanged.
+existing mutation mutex across the complete load. Initial inputs and mapped
+memory are committed before imported/exported symbols; decoder setup follows
+that snapshot. Entry and executable export addresses are deduplicated before
+bounded decode. Selected instruction snapshots are merged by address into one
+scope-sized buffer and published as immutable objects followed by one durable
+`ListingChunkPublished` event per populated scope. To keep decoded bodies out
+of a binary-wide collection while preserving listing-before-function event
+ordering, the loader decodes each bounded seed window once for listing chunks
+and again for function snapshots. The loader compares the
+published scope set with the prior Sleigh-owned set and records invalidations
+for scopes omitted by the completed load. Function snapshots are committed in
+batches of at most 128 events. The returned `LoadSummary` keeps the preferred
+PE image base and optional entry-function identity unchanged.
 
 ## Dependencies and validation
 

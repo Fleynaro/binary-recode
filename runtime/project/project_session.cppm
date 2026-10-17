@@ -15,6 +15,8 @@ import recode.runtime.event_store.log;
 import recode.runtime.projections.coordinator;
 import recode.runtime.projections.software_model;
 import recode.runtime.storage.projection;
+import recode.runtime.storage.sqlite_connection;
+import recode.runtime.storage.objects.store;
 import recode.runtime.workers.pool;
 import recode.observability.telemetry;
 import recode.service.decompiler;
@@ -38,6 +40,7 @@ namespace sleigh_service = recode::services::sleigh;
 namespace decompiler_service = recode::services::decompiler;
 namespace project_loading = recode::runtime::project::loading;
 namespace project_analysis = recode::runtime::project::analysis;
+namespace storage_objects = recode::runtime::storage::objects;
 
 /// Bounds committed trigger envelopes retained while automatic native analysis is waiting or running.
 inline constexpr std::size_t maximum_automatic_analysis_pending_events{4096U};
@@ -90,6 +93,9 @@ public:
                                                 "Verify the configured project path and available disk permissions.");
             return fail_open("create_directory", diagnostic);
         }
+        auto object_store = storage_objects::ObjectStore::open(config.directory / "objects");
+        if (!object_store)
+            return fail_open("object_store", object_store.error());
         telemetry::Span event_log_span{"project.open.event_log", telemetry::current_operation_id(),
                                        telemetry::SpanKind::internal, "project"};
         auto log = event_store::AppendOnlyLog::open(config.directory / "events.log");
@@ -98,8 +104,8 @@ public:
             return fail_open("event_log", log.error());
         }
         event_log_span.result("opened");
-        auto projection_store =
-            std::make_shared<storage::SqliteProjectionStore>(config.directory / "projection.sqlite");
+        auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
+            config.directory / "projection.sqlite", storage::SqliteConnectionOptions{}, *object_store);
         telemetry::Span sqlite_span{"project.open.sqlite", telemetry::current_operation_id(),
                                     telemetry::SpanKind::internal, "project"};
         if (const auto opened = projection_store->open(config.id); !opened) {
@@ -107,10 +113,11 @@ public:
             return fail_open("sqlite_open", opened.error());
         }
         sqlite_span.result("opened");
-        auto projection = std::make_shared<projections::SoftwareModelProjection>(config.id, projection_store);
+        auto projection =
+            std::make_shared<projections::SoftwareModelProjection>(config.id, projection_store, *object_store);
         auto session = std::shared_ptr<ProjectSession>(
             new ProjectSession(std::move(config), std::move(workers), std::move(bus), std::move(*log),
-                               std::move(projection_store), std::move(projection)));
+                               std::move(*object_store), std::move(projection_store), std::move(projection)));
         if (const auto registered = session->analyzer_registry_->register_analyzer(
                 std::make_shared<recode::services::analyzers::EntryMaterializationAnalyzer>());
             !registered) {
@@ -400,7 +407,7 @@ public:
         };
         return project_loading::PrimaryBinaryLoader::load(config_, state_, next_operation_, loader_, workers_, image_,
                                                           decoder_, decompiler_, architecture_, projection_, span,
-                                                          commit_callback, decode_entry_callback);
+                                                          object_store_, commit_callback, decode_entry_callback);
     }
 
     /// Starts analysis with the established complete native profile.
@@ -483,7 +490,7 @@ public:
                 config_, state_, next_operation_, *log_, scheduler_, architecture_, projection_, image_, decoder_,
                 std::move(selected_options), operation_id, span, unlock_commit_lane, relock_commit_lane,
                 commit_callback, std::move(trigger_batch), include_legacy_profile, 0U, operation,
-                std::move(progress_handler));
+                std::move(progress_handler), object_store_);
         } catch (const std::exception& error) {
             if (!lock.owns_lock())
                 lock.lock();
@@ -919,14 +926,17 @@ private:
     /// @param workers Shared worker pool used to schedule asynchronous work.
     /// @param bus Event bus shared by the project sessions.
     /// @param log Append-only event log that persists project changes.
+    /// @param object_store Immutable project objects referenced by durable listing chunk events.
     /// @param projection_store SQLite projection store used by the project commit coordinator.
     /// @param projection Projection that receives committed event state.
     ProjectSession(ProjectConfig config, std::shared_ptr<workers::WorkerPool> workers,
                    std::shared_ptr<event_bus::EventBus> bus, std::shared_ptr<event_store::AppendOnlyLog> log,
+                   std::shared_ptr<storage_objects::ObjectStore> object_store,
                    std::shared_ptr<storage::SqliteProjectionStore> projection_store,
                    std::shared_ptr<projections::SoftwareModelProjection> projection)
         : config_(std::move(config)), workers_(std::move(workers)), bus_(std::move(bus)), log_(std::move(log)),
-          projection_store_(std::move(projection_store)), projection_(std::move(projection)),
+          object_store_(std::move(object_store)), projection_store_(std::move(projection_store)),
+          projection_(std::move(projection)),
           coordinator_(log_, projection_, projection_store_, bus_),
           analyzer_registry_(std::make_shared<recode::runtime::analysis::AnalyzerRegistry>()),
           scheduler_(analyzer_registry_, workers_) {
@@ -1588,6 +1598,8 @@ private:
     bool automatic_analysis_stopping_{};
     /// Append-only event log that persists committed project changes.
     std::shared_ptr<event_store::AppendOnlyLog> log_;
+    /// Project-local object store shared by publication and both replay projections.
+    std::shared_ptr<storage_objects::ObjectStore> object_store_;
     /// SQLite store that persists the current project projections.
     std::shared_ptr<storage::SqliteProjectionStore> projection_store_;
     /// Software-model projection updated by committed events.

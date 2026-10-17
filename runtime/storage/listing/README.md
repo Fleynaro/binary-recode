@@ -14,6 +14,11 @@ logical 256 KiB address scopes can be replaced independently; the separate objec
 - [`instruction_chunk_directory.cppm`](instruction_chunk_directory.cppm) defines the immutable aligned
   scope-to-object map, overlap scope selection, atomic scope replacement, and partial scope repair. Durable manifest
   serialization and publication are intentionally left to the later project persistence task.
+- [`instruction_chunk_publisher.cppm`](instruction_chunk_publisher.cppm) converts one bounded compatibility listing
+  scope to the deterministic chunk format, publishes and verifies its immutable object before returning the event,
+  and validates object/event/header identity during replay. Version-one records temporarily retain the exact legacy
+  listing payload in a tagged extension so existing listing queries can remain equivalent while T09 introduces lazy
+  decoder-backed reads.
 - [`../objects/`](../objects/README.md) provides the physical immutable object packs, checksums, bounded reads, and
   raw/LZ4/Zstandard codec implementations used by serialized chunks.
 - [`../../tests/instruction_chunk_tests.cppm`](../../tests/instruction_chunk_tests.cppm) covers empty, singleton,
@@ -26,7 +31,8 @@ logical 256 KiB address scopes can be replaced independently; the separate objec
 
 Version one uses canonical little-endian fixed fields, minimal unsigned LEB128 deltas and lengths, a sorted string
 dictionary, candidate-specific context intervals, tagged optional/required extensions, and a SHA-256 trailer. The
-record limit is 200,000 entries, context values are bounded at 100,000 per chunk, dictionary and expanded owned text
+record limit is 262,144 entries, matching the maximum number of one-byte instruction starts in one 256 KiB scope;
+context values are bounded at 100,000 per chunk, dictionary and expanded owned text
 each have a 16 MiB limit, and each instruction length is bounded at 1 MiB, so instruction lengths do not rely on an
 8-bit field. A record is owned by the scope containing its start and may extend past that scope's end. Directory
 overlap selection looks back by the maximum instruction length before selecting scopes.
@@ -40,16 +46,20 @@ index carries compressed and uncompressed physical lengths and per-segment check
 the chunk carries canonical uncompressed length and a whole-payload checksum. Unknown required extensions and
 unsupported major versions fail closed; unknown optional extensions remain round-trippable.
 
-The directory currently models the logical map in memory. It validates object namespace/schema and performs
-all-or-nothing value replacement but does not persist a directory envelope or connect it to project event history;
-those durable publication and replay contracts are later roadmap work.
+The directory currently models the logical map in memory. T08 adds producer-scoped event publication and replay using
+the immutable object store; the directory itself still does not persist a separate manifest envelope. Event sequence
+order is the explicit mixed-history rule: a chunk event replaces the records claimed by its producer in that scope,
+an old `ListingStateChanged` event after it remains a point upsert, and a later chunk event replaces the scope again.
+The compatibility software-model query remains address-keyed, so when multiple candidate records share a start address
+the last record in deterministic event/chunk order is the single row visible through that old query interface; all
+candidate identities remain intact in the chunk object for the lazy listing provider.
 
 ## Build, dependencies, and tests
 
-The parent runtime module [`../CMakeLists.txt`](../CMakeLists.txt) registers both modules in `ReCode::Runtime`. The
+The parent runtime module [`../CMakeLists.txt`](../CMakeLists.txt) registers these modules in `ReCode::Runtime`. The
 chunk uses `ReCode::Core` for address/context values and SHA-256 plus `ReCode::Observability` for operation-level
-telemetry. The directory composes the chunk contract with the [`../objects/`](../objects/README.md) module and its
-vcpkg-managed SQLite-independent object-store dependencies. The module has no child directories.
+telemetry. The directory and publisher compose the chunk contract with the [`../objects/`](../objects/README.md)
+module and its vcpkg-managed SQLite-independent object-store dependencies. The module has no child directories.
 
 The runtime test target and its CTest entry are declared in [`../../tests/CMakeLists.txt`](../../tests/CMakeLists.txt).
 Build and run the focused runtime checks with the repository wrapper:

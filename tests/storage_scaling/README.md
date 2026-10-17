@@ -28,6 +28,10 @@ runner builds bounded batches instead of retaining a full generated workload in 
 - [`instruction_chunk_benchmark.cpp`](instruction_chunk_benchmark.cpp) compares delta-coded and fixed-width starts in
   array-of-structures and structure-of-arrays layouts, then measures raw, LZ4, and Zstandard packs for both a
   100,001-record synthetic scope and instructions decoded from the benchmark executable's real PE image.
+- [`listing_chunk_import_benchmark.cpp`](listing_chunk_import_benchmark.cpp) streams synthetic instructions through the
+  production object publisher and versioned event factory, reopens the event log, and checks every exact-address chunk
+  lookup against the byte-for-byte legacy `ListingStateChanged` snapshot oracle. It accepts 1M and 10M records without
+  retaining a whole-program draft or instruction collection.
 - [`CMakeLists.txt`](CMakeLists.txt) builds the fixture library, standalone benchmark, and CTest fixture suite.
 
 The projection apply measurement populates a large symbol model, then changes a bounded number of existing rows while
@@ -191,6 +195,24 @@ and tagged flow facts. Its second workload loads its own PE image, decodes one e
 x86-64 Sleigh specification, and records the resulting boundaries. Results are emitted under
 `build/test-reports/storage-scaling/instruction-chunks-*/instruction-chunk-benchmark.json`. This is an opt-in
 measurement, not a production codec-selection or format-layout switch.
+
+### Bounded durable listing import
+
+Run the production `ListingChunkPublished` object/event path at one or ten million synthetic boundaries:
+
+```powershell
+..\..\build.bat storage_scaling
+..\..\build\tests\storage_scaling\recode_listing_chunk_import_benchmark.exe --instructions=1000000
+..\..\build\tests\storage_scaling\recode_listing_chunk_import_benchmark.exe --instructions=10000000
+```
+
+The runner retains one aligned scope at a time and places instructions one byte apart to exercise maximum boundary
+density. It writes each object before appending its event, then reopens the log and checks every record lookup and exact
+compatibility snapshot. The report under
+`build/test-reports/storage-scaling/listing-chunk-import-*/listing-chunk-import.json` records instruction count,
+chunk-event count, object bytes, validated query count, and elapsed time. It intentionally does not materialize the
+whole-program SQLite/software-model projection; those lazy-query and bounded-cache acceptance checks are owned by
+later roadmap tasks.
 
 One Windows x64 run of the T07 implementation produced the following record-layout sizes. Except for the first
 scope-relative address, the delta and length fields used one byte each in these workloads; the 32-bit layouts use

@@ -6,11 +6,11 @@
 - **SQLite projection:** `build/test-reports/project/projection.sqlite`
 - **Sampling seed:** `0x415243485f504531`
 - **Limits:** functions=50, decompilations=10, instructions=1000, sqlite_instructions=200, text_chars=100
-- **Load revision:** 649
-- **Analysis revision:** 655
+- **Load revision:** 100
+- **Analysis revision:** 106
 - **Analyzer profile:** full (35 registered)
 - **Entity profile:** complete
-- **SQLite checkpoint:** 655
+- **SQLite checkpoint:** 106
 
 ## Pipeline
 
@@ -72,7 +72,7 @@
 
 ## In-Memory Projection
 
-- Revision: 655
+- Revision: 106
 - Functions: 34
 - Instructions: 550
 - Memory regions: 7
@@ -132,7 +132,7 @@
 | --- | --- |
 | AnalysisRunStateChanged | 6 |
 | FunctionStateChanged | 34 |
-| ListingStateChanged | 550 |
+| ListingChunkPublished | 1 |
 | MemoryStateChanged | 7 |
 | ProjectCreated | 1 |
 | ProjectInputsChanged | 1 |
@@ -140,112 +140,112 @@
 
 ### SQLite Event Records
 
-- Total rows: 655
+- Total rows: 106
 - Rows shown: 100
 - Sampling: stable-random
 
 | Sequence | Event type | Service | Payload |
 | --- | --- | --- | --- |
+| 1 | ProjectCreated | runtime | project=architecture-integration; |
+| 2 | ProjectInputsChanged | pe_loader | artifact=integration-input;name=fixture.exe;format=PE;locator=<services/analyzers/tests/data/test... |
+| 3 | MemoryStateChanged | pe_loader | id=memory-0;space=ram;start=5368709120;end=5368710143;name=Headers;r=1;w=0;x=0; |
+| 4 | MemoryStateChanged | pe_loader | id=memory-1;space=ram;start=5368713216;end=5368716799;name=.text;r=1;w=0;x=1; |
+| 5 | MemoryStateChanged | pe_loader | id=memory-2;space=ram;start=5368717312;end=5368720895;name=.rdata;r=1;w=0;x=0; |
+| 6 | MemoryStateChanged | pe_loader | id=memory-3;space=ram;start=5368721408;end=5368721919;name=.data;r=1;w=1;x=0; |
+| 7 | MemoryStateChanged | pe_loader | id=memory-4;space=ram;start=5368725504;end=5368726015;name=.pdata;r=1;w=0;x=0; |
 | 8 | MemoryStateChanged | pe_loader | id=memory-5;space=ram;start=5368729600;end=5368730623;name=.rsrc;r=1;w=0;x=0; |
+| 9 | MemoryStateChanged | pe_loader | id=memory-6;space=ram;start=5368733696;end=5368734207;name=.reloc;r=1;w=0;x=0; |
+| 10 | SymbolStateChanged | symbol | id=export-1;address=5368713328;address_space=ram;external_identity=;name=?add@Calculator@demangle... |
+| 11 | SymbolStateChanged | symbol | id=export-2;address=5368713392;address_space=ram;external_identity=;name=?combine@overload_fixtur... |
 | 12 | SymbolStateChanged | symbol | id=export-3;address=5368713408;address_space=ram;external_identity=;name=?combine@overload_fixtur... |
+| 13 | SymbolStateChanged | symbol | id=export-4;address=5368713360;address_space=ram;external_identity=;name=?scale@Calculator@demang... |
+| 14 | SymbolStateChanged | symbol | id=export-5;address=5368714080;address_space=ram;external_identity=;name=abort_path_one;namespace... |
+| 15 | SymbolStateChanged | symbol | id=export-6;address=5368714176;address_space=ram;external_identity=;name=abort_path_three;namespa... |
 | 16 | SymbolStateChanged | symbol | id=export-7;address=5368714128;address_space=ram;external_identity=;name=abort_path_two;namespace... |
-| 18 | SymbolStateChanged | symbol | id=export-9;address=5368713472;address_space=ram;external_identity=;name=callback_mask;namespace=... |
+| 17 | SymbolStateChanged | symbol | id=export-8;address=5368713440;address_space=ram;external_identity=;name=callback_add;namespace=;... |
+| 19 | SymbolStateChanged | symbol | id=export-10;address=5368713456;address_space=ram;external_identity=;name=callback_rotate;namespa... |
+| 20 | SymbolStateChanged | symbol | id=export-11;address=5368714048;address_space=ram;external_identity=;name=engine_abort;namespace=... |
+| 21 | SymbolStateChanged | symbol | id=export-12;address=5368718008;address_space=ram;external_identity=;name=engine_au;namespace=;ki... |
+| 22 | SymbolStateChanged | symbol | id=export-13;address=5368717360;address_space=ram;external_identity=;name=engine_banner;namespace... |
+| 23 | SymbolStateChanged | symbol | id=export-14;address=5368717744;address_space=ram;external_identity=;name=engine_callbacks;namesp... |
+| 25 | SymbolStateChanged | symbol | id=export-16;address=5368717472;address_space=ram;external_identity=;name=engine_difficulty_level... |
+| 26 | SymbolStateChanged | symbol | id=export-17;address=5368717408;address_space=ram;external_identity=;name=engine_format;namespace... |
+| 27 | SymbolStateChanged | symbol | id=export-18;address=5368717808;address_space=ram;external_identity=;name=engine_gif;namespace=;k... |
 | 28 | SymbolStateChanged | symbol | id=export-19;address=5368721456;address_space=ram;external_identity=;name=engine_global_ticks;nam... |
+| 29 | SymbolStateChanged | symbol | id=export-20;address=5368717976;address_space=ram;external_identity=;name=engine_midi;namespace=;... |
+| 30 | SymbolStateChanged | symbol | id=export-21;address=5368717460;address_space=ram;external_identity=;name=engine_non_ascii;namesp... |
 | 31 | SymbolStateChanged | symbol | id=export-22;address=5368717856;address_space=ram;external_identity=;name=engine_png;namespace=;k... |
+| 32 | SymbolStateChanged | symbol | id=export-23;address=5368717784;address_space=ram;external_identity=;name=engine_pointer_data;nam... |
+| 33 | SymbolStateChanged | symbol | id=export-24;address=5368721408;address_space=ram;external_identity=;name=engine_selector;namespa... |
+| 34 | SymbolStateChanged | symbol | id=export-25;address=5368717436;address_space=ram;external_identity=;name=engine_short;namespace=... |
+| 35 | SymbolStateChanged | symbol | id=export-26;address=5368721452;address_space=ram;external_identity=;name=engine_state;namespace=... |
 | 36 | SymbolStateChanged | symbol | id=export-27;address=5368717776;address_space=ram;external_identity=;name=engine_table_sentinel;n... |
+| 37 | SymbolStateChanged | symbol | id=export-28;address=5368714448;address_space=ram;external_identity=;name=engine_tick;namespace=;... |
 | 38 | SymbolStateChanged | symbol | id=export-29;address=5368717448;address_space=ram;external_identity=;name=engine_unterminated;nam... |
+| 39 | SymbolStateChanged | symbol | id=export-30;address=5368717928;address_space=ram;external_identity=;name=engine_wave;namespace=;... |
+| 40 | SymbolStateChanged | symbol | id=export-31;address=5368713216;address_space=ram;external_identity=;name=filler_engine_a;namespa... |
+| 41 | SymbolStateChanged | symbol | id=export-32;address=5368713248;address_space=ram;external_identity=;name=filler_engine_b;namespa... |
+| 42 | SymbolStateChanged | symbol | id=export-33;address=5368713280;address_space=ram;external_identity=;name=filler_engine_c;namespa... |
+| 43 | SymbolStateChanged | symbol | id=export-34;address=5368713312;address_space=ram;external_identity=;name=filler_engine_d;namespa... |
+| 44 | SymbolStateChanged | symbol | id=export-35;address=5368715344;address_space=ram;external_identity=;name=fixture_entry;namespace... |
+| 45 | SymbolStateChanged | symbol | id=export-36;address=5368713872;address_space=ram;external_identity=;name=invoke_callback;namespa... |
+| 46 | SymbolStateChanged | symbol | id=export-37;address=5368713600;address_space=ram;external_identity=;name=mutual_alpha;namespace=... |
+| 47 | SymbolStateChanged | symbol | id=export-38;address=5368713648;address_space=ram;external_identity=;name=mutual_beta;namespace=;... |
+| 48 | SymbolStateChanged | symbol | id=export-39;address=5368713504;address_space=ram;external_identity=;name=overloaded_sum;namespac... |
+| 49 | SymbolStateChanged | symbol | id=export-40;address=5368713520;address_space=ram;external_identity=;name=overloaded_sum_float;na... |
+| 50 | SymbolStateChanged | symbol | id=export-41;address=5368713552;address_space=ram;external_identity=;name=recursive_score;namespa... |
+| 51 | SymbolStateChanged | symbol | id=export-42;address=5368714224;address_space=ram;external_identity=;name=resource_lookup;namespa... |
 | 53 | SymbolStateChanged | symbol | id=export-44;address=5368714016;address_space=ram;external_identity=;name=snapshot_damage;namespa... |
 | 54 | SymbolStateChanged | symbol | id=export-45;address=5368715248;address_space=ram;external_identity=;name=snapshot_eight_argument... |
+| 55 | SymbolStateChanged | symbol | id=export-46;address=5368715280;address_space=ram;external_identity=;name=snapshot_eight_argument... |
+| 56 | SymbolStateChanged | symbol | id=export-47;address=5368713824;address_space=ram;external_identity=;name=sparse_mode;namespace=;... |
+| 57 | SymbolStateChanged | symbol | id=export-48;address=5368713696;address_space=ram;external_identity=;name=switch_mode;namespace=;... |
 | 58 | SymbolStateChanged | symbol | id=export-49;address=5368714352;address_space=ram;external_identity=;name=system_calls;namespace=... |
-| 68 | ListingStateChanged | sleigh | id=instruction-ram-5368715350;space=ram;address=5368715350;length=4;mnemonic=SUB;assembly=RSP,0x6... |
-| 81 | ListingStateChanged | sleigh | id=instruction-ram-5368715415;space=ram;address=5368715415;length=5;mnemonic=CALL;assembly=0x1400... |
-| 90 | ListingStateChanged | sleigh | id=instruction-ram-5368715459;space=ram;address=5368715459;length=2;mnemonic=INC;assembly=EBX;byt... |
-| 95 | ListingStateChanged | sleigh | id=instruction-ram-5368715474;space=ram;address=5368715474;length=5;mnemonic=MOV;assembly=EDX,0x2... |
-| 108 | ListingStateChanged | sleigh | id=instruction-ram-5368715544;space=ram;address=5368715544;length=5;mnemonic=LEA;assembly=RCX,[RS... |
-| 116 | ListingStateChanged | sleigh | id=instruction-ram-5368715585;space=ram;address=5368715585;length=5;mnemonic=MOV;assembly=EDX,0x7... |
-| 119 | ListingStateChanged | sleigh | id=instruction-ram-5368715594;space=ram;address=5368715594;length=6;mnemonic=MOV;assembly=dword p... |
-| 120 | ListingStateChanged | sleigh | id=instruction-ram-5368715600;space=ram;address=5368715600;length=5;mnemonic=CALL;assembly=0x1400... |
-| 131 | ListingStateChanged | sleigh | id=instruction-ram-5368715661;space=ram;address=5368715661;length=7;mnemonic=MOV;assembly=qword p... |
-| 139 | ListingStateChanged | sleigh | id=instruction-ram-5368713332;space=ram;address=5368713332;length=6;mnemonic=MOV;assembly=dword p... |
-| 140 | ListingStateChanged | sleigh | id=instruction-ram-5368713338;space=ram;address=5368713338;length=6;mnemonic=MOV;assembly=EAX,dwo... |
-| 142 | FunctionStateChanged | sleigh | block.0.id=function-5368713328.block.0;block.0.instruction.0=5368713328;block.0.instruction.1=536... |
-| 157 | ListingStateChanged | sleigh | id=instruction-ram-5368714080;space=ram;address=5368714080;length=4;mnemonic=SUB;assembly=RSP,0x2... |
-| 161 | ListingStateChanged | sleigh | id=instruction-ram-5368714095;space=ram;address=5368714095;length=6;mnemonic=MOV;assembly=EAX,dwo... |
-| 162 | ListingStateChanged | sleigh | id=instruction-ram-5368714101;space=ram;address=5368714101;length=2;mnemonic=INC;assembly=EAX;byt... |
-| 164 | ListingStateChanged | sleigh | id=instruction-ram-5368714109;space=ram;address=5368714109;length=4;mnemonic=ADD;assembly=RSP,0x2... |
-| 183 | ListingStateChanged | sleigh | id=instruction-ram-5368714200;space=ram;address=5368714200;length=6;mnemonic=MOV;assembly=dword p... |
-| 185 | ListingStateChanged | sleigh | id=instruction-ram-5368714210;space=ram;address=5368714210;length=1;mnemonic=RET;assembly=;bytes=... |
-| 190 | ListingStateChanged | sleigh | id=instruction-ram-5368714219;space=ram;address=5368714219;length=1;mnemonic=INT3;assembly=;bytes... |
-| 200 | ListingStateChanged | sleigh | id=instruction-ram-5368714143;space=ram;address=5368714143;length=6;mnemonic=MOV;assembly=EAX,dwo... |
-| 218 | ListingStateChanged | sleigh | id=instruction-ram-5368713472;space=ram;address=5368713472;length=6;mnemonic=XOR;assembly=ECX,0xf... |
-| 228 | ListingStateChanged | sleigh | id=instruction-ram-5368714050;space=ram;address=5368714050;length=6;mnemonic=MOV;assembly=EAX,dwo... |
-| 230 | ListingStateChanged | sleigh | id=instruction-ram-5368714061;space=ram;address=5368714061;length=6;mnemonic=MOV;assembly=dword p... |
-| 251 | ListingStateChanged | sleigh | id=instruction-ram-5368714515;space=ram;address=5368714515;length=7;mnemonic=MOV;assembly=R8,qwor... |
-| 268 | ListingStateChanged | sleigh | id=instruction-ram-5368714606;space=ram;address=5368714606;length=5;mnemonic=MOV;assembly=EDX,0x7... |
-| 274 | ListingStateChanged | sleigh | id=instruction-ram-5368714636;space=ram;address=5368714636;length=5;mnemonic=CALL;assembly=0x1400... |
-| 278 | ListingStateChanged | sleigh | id=instruction-ram-5368714653;space=ram;address=5368714653;length=3;mnemonic=AND;assembly=ECX,0x1... |
-| 284 | ListingStateChanged | sleigh | id=instruction-ram-5368714681;space=ram;address=5368714681;length=5;mnemonic=MOV;assembly=EDX,0x5... |
-| 285 | ListingStateChanged | sleigh | id=instruction-ram-5368714686;space=ram;address=5368714686;length=5;mnemonic=LEA;assembly=RCX,[RS... |
-| 286 | ListingStateChanged | sleigh | id=instruction-ram-5368714691;space=ram;address=5368714691;length=3;mnemonic=MOV;assembly=R12D,EA... |
-| 298 | ListingStateChanged | sleigh | id=instruction-ram-5368714749;space=ram;address=5368714749;length=5;mnemonic=CALL;assembly=0x1400... |
-| 302 | ListingStateChanged | sleigh | id=instruction-ram-5368714767;space=ram;address=5368714767;length=5;mnemonic=LEA;assembly=RCX,[RS... |
-| 303 | ListingStateChanged | sleigh | id=instruction-ram-5368714772;space=ram;address=5368714772;length=3;mnemonic=ADD;assembly=R13D,EA... |
-| 307 | ListingStateChanged | sleigh | id=instruction-ram-5368714789;space=ram;address=5368714789;length=3;mnemonic=ADD;assembly=R13D,EA... |
-| 311 | ListingStateChanged | sleigh | id=instruction-ram-5368714811;space=ram;address=5368714811;length=2;mnemonic=MOV;assembly=EDX,EDI... |
-| 327 | ListingStateChanged | sleigh | id=instruction-ram-5368714873;space=ram;address=5368714873;length=2;mnemonic=MOV;assembly=ESI,EAX... |
-| 329 | ListingStateChanged | sleigh | id=instruction-ram-5368714880;space=ram;address=5368714880;length=7;mnemonic=MOV;assembly=EBP,dwo... |
-| 333 | ListingStateChanged | sleigh | id=instruction-ram-5368714901;space=ram;address=5368714901;length=3;mnemonic=CVTDQ2PS;assembly=XM... |
-| 338 | ListingStateChanged | sleigh | id=instruction-ram-5368714917;space=ram;address=5368714917;length=5;mnemonic=CALL;assembly=0x1400... |
-| 350 | ListingStateChanged | sleigh | id=instruction-ram-5368714966;space=ram;address=5368714966;length=2;mnemonic=ADD;assembly=EDI,EBX... |
-| 352 | ListingStateChanged | sleigh | id=instruction-ram-5368714970;space=ram;address=5368714970;length=3;mnemonic=ADD;assembly=EDI,R14... |
-| 362 | ListingStateChanged | sleigh | id=instruction-ram-5368715011;space=ram;address=5368715011;length=5;mnemonic=CALL;assembly=0x1400... |
-| 363 | ListingStateChanged | sleigh | id=instruction-ram-5368715016;space=ram;address=5368715016;length=5;mnemonic=LEA;assembly=RCX,[RS... |
-| 364 | ListingStateChanged | sleigh | id=instruction-ram-5368715021;space=ram;address=5368715021;length=5;mnemonic=CALL;assembly=0x1400... |
-| 373 | ListingStateChanged | sleigh | id=instruction-ram-5368715074;space=ram;address=5368715074;length=2;mnemonic=POP;assembly=R15;byt... |
-| 374 | ListingStateChanged | sleigh | id=instruction-ram-5368715076;space=ram;address=5368715076;length=2;mnemonic=POP;assembly=R14;byt... |
-| 398 | ListingStateChanged | sleigh | id=instruction-ram-5368713318;space=ram;address=5368713318;length=3;mnemonic=ADD;assembly=EAX,0x4... |
-| 401 | FunctionStateChanged | sleigh | block.0.id=function-5368713312.block.0;block.0.instruction.0=5368713312;block.0.instruction.1=536... |
-| 407 | ListingStateChanged | sleigh | id=instruction-ram-5368713890;space=ram;address=5368713890;length=3;mnemonic=JMP;assembly=RAX;byt... |
-| 426 | ListingStateChanged | sleigh | id=instruction-ram-5368713665;space=ram;address=5368713665;length=1;mnemonic=RET;assembly=;bytes=... |
-| 427 | ListingStateChanged | sleigh | id=instruction-ram-5368713666;space=ram;address=5368713666;length=2;mnemonic=DEC;assembly=ECX;byt... |
-| 429 | ListingStateChanged | sleigh | id=instruction-ram-5368713673;space=ram;address=5368713673;length=3;mnemonic=ADD;assembly=EAX,0x2... |
-| 448 | ListingStateChanged | sleigh | id=instruction-ram-5368713570;space=ram;address=5368713570;length=4;mnemonic=ADD;assembly=RSP,0x2... |
-| 451 | ListingStateChanged | sleigh | id=instruction-ram-5368713576;space=ram;address=5368713576;length=2;mnemonic=DEC;assembly=ECX;byt... |
-| 465 | ListingStateChanged | sleigh | id=instruction-ram-5368714255;space=ram;address=5368714255;length=4;mnemonic=MOVUPS;assembly=xmmw... |
-| 471 | ListingStateChanged | sleigh | id=instruction-ram-5368714279;space=ram;address=5368714279;length=4;mnemonic=MOVUPS;assembly=xmmw... |
-| 479 | ListingStateChanged | sleigh | id=instruction-ram-5368714316;space=ram;address=5368714316;length=6;mnemonic=CALL;assembly=qword ... |
-| 486 | ListingStateChanged | sleigh | id=instruction-ram-5368714416;space=ram;address=5368714416;length=4;mnemonic=SUB;assembly=RSP,0x2... |
-| 487 | ListingStateChanged | sleigh | id=instruction-ram-5368714420;space=ram;address=5368714420;length=6;mnemonic=MOV;assembly=ECX,dwo... |
-| 489 | ListingStateChanged | sleigh | id=instruction-ram-5368714432;space=ram;address=5368714432;length=1;mnemonic=INT3;assembly=;bytes... |
-| 502 | ListingStateChanged | sleigh | id=instruction-ram-5368714445;space=ram;address=5368714445;length=1;mnemonic=INT3;assembly=;bytes... |
-| 504 | ListingStateChanged | sleigh | id=instruction-ram-5368714447;space=ram;address=5368714447;length=1;mnemonic=INT3;assembly=;bytes... |
-| 509 | ListingStateChanged | sleigh | id=instruction-ram-5368714026;space=ram;address=5368714026;length=1;mnemonic=RET;assembly=;bytes=... |
-| 513 | ListingStateChanged | sleigh | id=instruction-ram-5368714035;space=ram;address=5368714035;length=1;mnemonic=RET;assembly=;bytes=... |
-| 520 | ListingStateChanged | sleigh | id=instruction-ram-5368715265;space=ram;address=5368715265;length=4;mnemonic=ADD;assembly=EAX,dwo... |
-| 521 | ListingStateChanged | sleigh | id=instruction-ram-5368715269;space=ram;address=5368715269;length=4;mnemonic=ADD;assembly=EAX,dwo... |
-| 538 | ListingStateChanged | sleigh | id=instruction-ram-5368713824;space=ram;address=5368713824;length=3;mnemonic=CMP;assembly=ECX,-0x... |
-| 545 | ListingStateChanged | sleigh | id=instruction-ram-5368713847;space=ram;address=5368713847;length=3;mnemonic=CMOVNZ;assembly=EAX,... |
-| 549 | ListingStateChanged | sleigh | id=instruction-ram-5368713857;space=ram;address=5368713857;length=5;mnemonic=MOV;assembly=EAX,0x1... |
-| 552 | ListingStateChanged | sleigh | id=instruction-ram-5368713696;space=ram;address=5368713696;length=3;mnemonic=CMP;assembly=ECX,0x7... |
-| 559 | ListingStateChanged | sleigh | id=instruction-ram-5368713771;space=ram;address=5368713771;length=5;mnemonic=MOV;assembly=EAX,0xf... |
-| 562 | ListingStateChanged | sleigh | id=instruction-ram-5368714352;space=ram;address=5368714352;length=4;mnemonic=SUB;assembly=RSP,0x2... |
-| 570 | ListingStateChanged | sleigh | id=instruction-ram-5368714394;space=ram;address=5368714394;length=4;mnemonic=ADD;assembly=RSP,0x2... |
-| 571 | ListingStateChanged | sleigh | id=instruction-ram-5368714398;space=ram;address=5368714398;length=1;mnemonic=RET;assembly=;bytes=... |
-| 578 | ListingStateChanged | sleigh | id=instruction-ram-5368713920;space=ram;address=5368713920;length=2;mnemonic=CALL;assembly=qword ... |
-| 581 | ListingStateChanged | sleigh | id=instruction-ram-5368713928;space=ram;address=5368713928;length=2;mnemonic=MOV;assembly=EDI,EAX... |
-| 588 | ListingStateChanged | sleigh | id=instruction-ram-5368713951;space=ram;address=5368713951;length=6;mnemonic=MOV;assembly=dword p... |
-| 605 | ListingStateChanged | sleigh | id=instruction-ram-5368715115;space=ram;address=5368715115;length=3;mnemonic=MOV;assembly=R9D,dwo... |
-| 609 | ListingStateChanged | sleigh | id=instruction-ram-5368715126;space=ram;address=5368715126;length=3;mnemonic=AND;assembly=ECX,0xf... |
-| 612 | ListingStateChanged | sleigh | id=instruction-ram-5368715135;space=ram;address=5368715135;length=2;mnemonic=OR;assembly=ECX,EAX;... |
-| 616 | ListingStateChanged | sleigh | id=instruction-ram-5368715147;space=ram;address=5368715147;length=2;mnemonic=OR;assembly=ECX,EAX;... |
-| 621 | ListingStateChanged | sleigh | id=instruction-ram-5368715161;space=ram;address=5368715161;length=3;mnemonic=MOV;assembly=dword p... |
-| 629 | ListingStateChanged | sleigh | id=instruction-ram-5368715185;space=ram;address=5368715185;length=2;mnemonic=SHR;assembly=ECX,0x1... |
-| 631 | ListingStateChanged | sleigh | id=instruction-ram-5368715190;space=ram;address=5368715190;length=3;mnemonic=AND;assembly=ECX,0x7... |
-| 633 | ListingStateChanged | sleigh | id=instruction-ram-5368715196;space=ram;address=5368715196;length=3;mnemonic=AND;assembly=EAX,0xf... |
-| 638 | ListingStateChanged | sleigh | id=instruction-ram-5368715210;space=ram;address=5368715210;length=3;mnemonic=AND;assembly=EAX,0x7... |
-| 645 | ListingStateChanged | sleigh | id=instruction-ram-5368715230;space=ram;address=5368715230;length=2;mnemonic=ADD;assembly=EAX,ECX... |
-| 649 | FunctionStateChanged | sleigh | block.0.id=function-5368715104.block.0;block.0.instruction.0=5368715104;block.0.instruction.1=536... |
-| 652 | AnalysisRunStateChanged | runtime.analysis | run=analysis-5;status=started; |
+| 61 | SymbolStateChanged | symbol | id=export-52;address=5368715104;address_space=ram;external_identity=;name=update_packet_control_f... |
+| 62 | SymbolStateChanged | symbol | id=import-0;address=5368717312;address_space=ram;external_identity=KERNEL32.dll!GetTickCount;name... |
+| 63 | SymbolStateChanged | symbol | id=import-1;address=5368717320;address_space=ram;external_identity=KERNEL32.dll!ExitProcess;name=... |
+| 64 | SymbolStateChanged | symbol | id=import-2;address=5368717328;address_space=ram;external_identity=KERNEL32.dll!OutputDebugString... |
+| 65 | SymbolStateChanged | symbol | id=import-3;address=5368717344;address_space=ram;external_identity=USER32.dll!LoadStringW;name=Lo... |
+| 66 | ListingChunkPublished | sleigh | version=1;space=ram;module_id=integration-input;scope_start=5368709120;scope_end=5368971263;candi... |
+| 67 | FunctionStateChanged | sleigh | block.0.id=function-5368715344.block.0;block.0.instruction.0=5368715344;block.0.instruction.1=536... |
+| 68 | FunctionStateChanged | sleigh | block.0.id=function-5368713328.block.0;block.0.instruction.0=5368713328;block.0.instruction.1=536... |
+| 69 | FunctionStateChanged | sleigh | block.0.id=function-5368713392.block.0;block.0.instruction.0=5368713392;block.0.instruction.1=536... |
+| 70 | FunctionStateChanged | sleigh | block.0.id=function-5368713408.block.0;block.0.instruction.0=5368713408;block.0.instruction.1=536... |
+| 71 | FunctionStateChanged | sleigh | block.0.id=function-5368713360.block.0;block.0.instruction.0=5368713360;block.0.instruction.1=536... |
+| 72 | FunctionStateChanged | sleigh | block.0.id=function-5368714080.block.0;block.0.instruction.0=5368714080;block.0.instruction.1=536... |
+| 73 | FunctionStateChanged | sleigh | block.0.id=function-5368714176.block.0;block.0.instruction.0=5368714176;block.0.instruction.1=536... |
+| 74 | FunctionStateChanged | sleigh | block.0.id=function-5368714128.block.0;block.0.instruction.0=5368714128;block.0.instruction.1=536... |
+| 75 | FunctionStateChanged | sleigh | block.0.id=function-5368713440.block.0;block.0.instruction.0=5368713440;block.0.instruction.1=536... |
+| 76 | FunctionStateChanged | sleigh | block.0.id=function-5368713472.block.0;block.0.instruction.0=5368713472;block.0.instruction.1=536... |
+| 77 | FunctionStateChanged | sleigh | block.0.id=function-5368713456.block.0;block.0.instruction.0=5368713456;block.0.instruction.1=536... |
+| 78 | FunctionStateChanged | sleigh | block.0.id=function-5368714048.block.0;block.0.instruction.0=5368714048;block.0.instruction_count... |
+| 79 | FunctionStateChanged | sleigh | block.0.id=function-5368714448.block.0;block.0.instruction.0=5368714448;block.0.instruction.1=536... |
+| 80 | FunctionStateChanged | sleigh | block.0.id=function-5368713216.block.0;block.0.instruction.0=5368713216;block.0.instruction.1=536... |
+| 81 | FunctionStateChanged | sleigh | block.0.id=function-5368713248.block.0;block.0.instruction.0=5368713248;block.0.instruction.1=536... |
+| 82 | FunctionStateChanged | sleigh | block.0.id=function-5368713280.block.0;block.0.instruction.0=5368713280;block.0.instruction.1=536... |
+| 83 | FunctionStateChanged | sleigh | block.0.id=function-5368713312.block.0;block.0.instruction.0=5368713312;block.0.instruction.1=536... |
+| 84 | FunctionStateChanged | sleigh | block.0.id=function-5368713872.block.0;block.0.instruction.0=5368713872;block.0.instruction.1=536... |
+| 85 | FunctionStateChanged | sleigh | block.0.id=function-5368713600.block.0;block.0.instruction.0=5368713600;block.0.instruction.1=536... |
+| 86 | FunctionStateChanged | sleigh | block.0.id=function-5368713648.block.0;block.0.instruction.0=5368713648;block.0.instruction.1=536... |
+| 88 | FunctionStateChanged | sleigh | block.0.id=function-5368713520.block.0;block.0.instruction.0=5368713520;block.0.instruction.1=536... |
+| 89 | FunctionStateChanged | sleigh | block.0.id=function-5368713552.block.0;block.0.instruction.0=5368713552;block.0.instruction.1=536... |
+| 90 | FunctionStateChanged | sleigh | block.0.id=function-5368714224.block.0;block.0.instruction.0=5368714224;block.0.instruction.1=536... |
+| 91 | FunctionStateChanged | sleigh | block.0.id=function-5368714416.block.0;block.0.instruction.0=5368714416;block.0.instruction.1=536... |
+| 92 | FunctionStateChanged | sleigh | block.0.id=function-5368714016.block.0;block.0.instruction.0=5368714016;block.0.instruction.1=536... |
+| 93 | FunctionStateChanged | sleigh | block.0.id=function-5368715248.block.0;block.0.instruction.0=5368715248;block.0.instruction.1=536... |
+| 94 | FunctionStateChanged | sleigh | block.0.id=function-5368715280.block.0;block.0.instruction.0=5368715280;block.0.instruction.1=536... |
+| 95 | FunctionStateChanged | sleigh | block.0.id=function-5368713824.block.0;block.0.instruction.0=5368713824;block.0.instruction.1=536... |
+| 96 | FunctionStateChanged | sleigh | block.0.id=function-5368713696.block.0;block.0.instruction.0=5368713696;block.0.instruction.1=536... |
+| 97 | FunctionStateChanged | sleigh | block.0.id=function-5368714352.block.0;block.0.instruction.0=5368714352;block.0.instruction.1=536... |
+| 98 | FunctionStateChanged | sleigh | block.0.id=function-5368713904.block.0;block.0.instruction.0=5368713904;block.0.instruction.1=536... |
+| 99 | FunctionStateChanged | sleigh | block.0.id=function-5368713984.block.0;block.0.instruction.0=5368713984;block.0.instruction.1=536... |
+| 100 | FunctionStateChanged | sleigh | block.0.id=function-5368715104.block.0;block.0.instruction.0=5368715104;block.0.instruction.1=536... |
+| 101 | AnalysisRunStateChanged | runtime.analysis | run=analysis-3;status=started; |
+| 102 | AnalysisRunStateChanged | runtime.analysis | run=analysis-3;status=completed; |
+| 103 | AnalysisRunStateChanged | runtime.analysis | run=analysis-5;status=started; |
+| 104 | AnalysisRunStateChanged | runtime.analysis | run=analysis-5;status=completed; |
+| 105 | AnalysisRunStateChanged | runtime.analysis | run=analysis-7;status=started; |
+| 106 | AnalysisRunStateChanged | runtime.analysis | run=analysis-7;status=completed; |
 
 ### SQLite Memory Regions
 
@@ -588,9 +588,9 @@
 
 | Run | Status | Sequence |
 | --- | --- | --- |
-| analysis-3 | completed | 651 |
-| analysis-5 | completed | 653 |
-| analysis-7 | completed | 655 |
+| analysis-3 | completed | 102 |
+| analysis-5 | completed | 104 |
+| analysis-7 | completed | 106 |
 
 ### SQLite References
 
@@ -683,7 +683,7 @@
 ### `0x140001040` filler_engine_c
 
 - Status: `complete`
-- Read revision: 655
+- Read revision: 106
 - Signature: `C source: void filler_engine_c(void)`
 - Raw instructions: 4
 - Control-flow chars: 48
@@ -725,7 +725,7 @@ void filler_engine_c(void)
 ### `0x1400010f0` callback_rotate
 
 - Status: `complete`
-- Read revision: 655
+- Read revision: 106
 - Signature: `C source: uint4 callback_rotate(uint4 param_1)`
 - Raw instructions: 3
 - Control-flow chars: 48
@@ -766,7 +766,7 @@ uint4 callback_rotate(uint4 param_1)
 ### `0x140001100` callback_mask
 
 - Status: `complete`
-- Read revision: 655
+- Read revision: 106
 - Signature: `C source: uint4 callback_mask(uint4 param_1)`
 - Raw instructions: 4
 - Control-flow chars: 48
@@ -807,7 +807,7 @@ uint4 callback_mask(uint4 param_1)
 ### `0x140001120` overloaded_sum
 
 - Status: `complete`
-- Read revision: 655
+- Read revision: 106
 - Signature: `C source: int4 overloaded_sum(int4 param_1,int4 param_2)`
 - Raw instructions: 3
 - Control-flow chars: 48
@@ -848,7 +848,7 @@ int4 overloaded_sum(int4 param_1,int4 param_2)
 ### `0x140001180` mutual_alpha
 
 - Status: `complete`
-- Read revision: 655
+- Read revision: 106
 - Signature: `C source: int4 mutual_alpha(int4 param_1)`
 - Raw instructions: 11
 - Control-flow chars: 169
@@ -898,7 +898,7 @@ int4 mutual_alpha(int4 param_1)
 ### `0x140001260` sparse_mode
 
 - Status: `complete`
-- Read revision: 655
+- Read revision: 106
 - Signature: `C source: undefined8 sparse_mode(int4 param_1)`
 - Raw instructions: 13
 - Control-flow chars: 449
@@ -962,7 +962,7 @@ undefined8 sparse_mode(int4 param_1)
 ### `0x140001300` update_entity_pointer
 
 - Status: `complete`
-- Read revision: 655
+- Read revision: 106
 - Signature: `C source: undefined8 update_entity_pointer(int8 param_1,int4 param_2)`
 - Raw instructions: 6
 - Control-flow chars: 169
@@ -1012,7 +1012,7 @@ undefined8 update_entity_pointer(int8 param_1,int4 param_2)
 ### `0x140001320` snapshot_damage
 
 - Status: `complete`
-- Read revision: 655
+- Read revision: 106
 - Signature: `C source: int4 snapshot_damage(int8 param_1,int4 param_2)`
 - Raw instructions: 8
 - Control-flow chars: 169
@@ -1061,7 +1061,7 @@ int4 snapshot_damage(int8 param_1,int4 param_2)
 ### `0x140001340` engine_abort
 
 - Status: `complete`
-- Read revision: 655
+- Read revision: 106
 - Signature: `C source: void engine_abort(void)`
 - Raw instructions: 5
 - Control-flow chars: 141
@@ -1107,7 +1107,7 @@ void engine_abort(void)
 ### `0x140001360` abort_path_one
 
 - Status: `complete`
-- Read revision: 655
+- Read revision: 106
 - Signature: `C source: void abort_path_one(void)`
 - Raw instructions: 19
 - Control-flow chars: 169

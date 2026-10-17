@@ -8,6 +8,10 @@ import pe_loader;
 import recode.core;
 import recode.runtime.analysis.read_set_currentness;
 import recode.runtime.project.config;
+import recode.runtime.projections.software_model;
+import recode.runtime.storage.listing.instruction_chunk;
+import recode.runtime.storage.listing.instruction_chunk_publisher;
+import recode.runtime.storage.objects.store;
 import recode.observability.telemetry;
 import std;
 
@@ -131,6 +135,9 @@ export namespace recode::runtime::project::analysis {
 namespace core = recode::core;
 namespace legacy = recode::analyzer;
 namespace telemetry = recode::observability::telemetry;
+namespace listing = recode::runtime::storage::listing;
+namespace storage_objects = recode::runtime::storage::objects;
+namespace projections = recode::runtime::projections;
 
 /// Carries the legacy analyzer outcomes and optional canonical event drafts back to the session commit lane.
 /// The vectors own their contents; event publication remains the caller's responsibility.
@@ -190,13 +197,17 @@ public:
     /// @param expected_primary_byte_size Exact source-byte length of the PE image already loaded by the project session.
     /// @param expected_sla_fingerprint Exact compiled-SLA identity retained by the project's decoder runtime.
     /// @param progress_handler Best-effort observer for input, analyzer, and result-preparation stages.
-    /// @return Executed analyzer identities and direct event drafts, or a diagnostic when loading or execution fails.
+    /// @param object_store Project-local immutable object store used for chunk-first publication.
+    /// @param projection Replayed project model used to find former producer scopes omitted by this rerun.
+    /// @return Executed analyzer identities and bounded direct event drafts, or a loading/execution diagnostic.
     [[nodiscard]] static core::Result<LegacyAnalysisOutput>
     run(const ProjectConfig& config, std::optional<legacy::AnalysisOptions> selected_options,
         const core::CorrelationId& correlation, telemetry::Span& span,
         const core::contracts::AnalysisSnapshot& snapshot, std::string_view expected_primary_sha256,
         std::uint64_t expected_primary_byte_size, std::string_view expected_sla_fingerprint,
-        legacy::AnalysisProgressHandler progress_handler) {
+        legacy::AnalysisProgressHandler progress_handler,
+        const std::shared_ptr<storage_objects::ObjectStore>& object_store,
+        const std::shared_ptr<projections::SoftwareModelProjection>& projection) {
         bool progress_observer_available = static_cast<bool>(progress_handler);
         const auto report_progress = [&](legacy::AnalysisProgressSnapshot progress) {
             if (!progress_observer_available)
@@ -470,7 +481,7 @@ public:
                 return std::unexpected(read_set_fingerprint.error());
             }
             // Preserve legacy Listing/Function semantics by translating them into the durable event model.
-            promoted_mutations.reserve(legacy_context.functions().size() + legacy_context.instructions().size());
+            promoted_mutations.reserve(legacy_context.functions().size());
             std::map<std::string, core::DataTypeDescriptor> signature_types;
             if (snapshot.query)
                 for (auto& type : snapshot.query->data_types())
@@ -673,12 +684,83 @@ public:
                     symbol.data_type = core::DataTypeId{type->second};
                 promoted_mutations.push_back(core::events::symbol_state_changed(config.id, symbol, correlation));
             }
-            for (const auto& [address, record] : legacy_context.instructions()) {
-                const auto native_address = core::Address{core::AddressSpaceId{"ram"}, address};
-                auto instruction = core::materialize_decoded_instruction(record.instruction, native_address);
-                instruction.provenance = "legacy-analyzer";
-                promoted_mutations.push_back(core::events::listing_state_changed(config.id, instruction, correlation));
+            if (!object_store || !projection) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "Legacy listing promotion requires the project object store and replayed scope index");
+                span.fail(error, "listing_chunk_dependencies");
+                return std::unexpected(error);
             }
+            constexpr std::string_view listing_producer{"legacy-analyzer"};
+            constexpr std::string_view listing_candidate{"legacy-profile"};
+            const auto module_id = config.primary_artifact.id.value();
+            const listing::ListingChunkScopeOwner owner{"ram", module_id, std::string{listing_producer},
+                                                         std::string{listing_candidate}};
+            const auto previous_scopes = projection->listing_chunk_scopes(owner);
+            std::set<std::uint64_t> published_scopes;
+            std::vector<core::Instruction> scope_instructions;
+            std::optional<std::uint64_t> active_scope;
+            std::size_t chunk_event_count{};
+            telemetry::Span chunk_span{"analysis.legacy_listing_chunks", telemetry::current_operation_id(),
+                                       telemetry::SpanKind::internal, "analysis"};
+            // Keep the adapter's instruction handoff to one aligned scope while preserving the normal commit lane.
+            const auto flush_scope = [&]() -> core::Result<void> {
+                if (!active_scope || scope_instructions.empty())
+                    return {};
+                const auto scope_start = *active_scope;
+                const auto scope_end = scope_start + listing::instruction_chunk_scope_size - 1U;
+                listing::InstructionChunkHeader header{
+                    core::AddressSpaceId{"ram"}, module_id, scope_start, scope_end, std::string{listing_producer},
+                    std::string{listing_candidate}, std::string{expected_primary_sha256},
+                    legacy_context.decoder_specification_fingerprint()};
+                auto event = listing::publish_instruction_chunk(
+                    *object_store, config.id, header, scope_instructions,
+                    core::events::ListingChunkReplacementSemantics::replace_producer_scope, correlation);
+                if (!event)
+                    return std::unexpected(event.error());
+                // The event remains in the normal session commit batch; publishing the object first makes it safe to
+                // retry or abandon this unlocked analysis attempt without ever recording a dangling reference.
+                promoted_mutations.push_back(std::move(*event));
+                published_scopes.insert(scope_start);
+                ++chunk_event_count;
+                scope_instructions.clear();
+                return {};
+            };
+            for (const auto& [address, record] : legacy_context.instructions()) {
+                auto instruction = core::materialize_decoded_instruction(
+                    record.instruction, core::Address{core::AddressSpaceId{"ram"}, address});
+                instruction.provenance = std::string{listing_producer};
+                const auto scope_start = address - address % listing::instruction_chunk_scope_size;
+                if (active_scope && *active_scope != scope_start) {
+                    if (const auto flushed = flush_scope(); !flushed) {
+                        chunk_span.fail(flushed.error(), "publish_scope");
+                        span.fail(flushed.error(), "publish_listing_chunks");
+                        return std::unexpected(flushed.error());
+                    }
+                }
+                if (!active_scope || *active_scope != scope_start)
+                    active_scope = scope_start;
+                scope_instructions.push_back(std::move(instruction));
+            }
+            if (const auto flushed = flush_scope(); !flushed) {
+                chunk_span.fail(flushed.error(), "publish_final_scope");
+                span.fail(flushed.error(), "publish_listing_chunks");
+                return std::unexpected(flushed.error());
+            }
+            for (const auto old_scope : previous_scopes) {
+                if (published_scopes.contains(old_scope))
+                    continue;
+                promoted_mutations.push_back(core::events::listing_chunk_unpublished(
+                    config.id, "ram", module_id, old_scope,
+                    old_scope + listing::instruction_chunk_scope_size - 1U, listing_candidate, listing_producer,
+                    expected_primary_sha256, legacy_context.decoder_specification_fingerprint(), correlation));
+                ++chunk_event_count;
+            }
+            chunk_span.attribute("recode.storage.listing.chunk_event_count",
+                                 static_cast<std::int64_t>(chunk_event_count));
+            chunk_span.attribute("recode.storage.listing.scope_count",
+                                 static_cast<std::int64_t>(published_scopes.size()));
+            chunk_span.result("bounded_scopes_prepared");
             if (complete_profile) {
                 auto reference_publication = make_complete_reference_publication(
                     config, legacy_context.references(), option_identity.digest, analyzer_set_fingerprint,
