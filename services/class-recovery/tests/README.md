@@ -15,8 +15,8 @@ documentation-only oracles and are never passed to the analyzer.
   grouping, field observations, function-scoped typed discriminator guards, packed XMM lanes, paged
   group/relation/explanation queries, relocation-backed CALLIND discovery and target retraction, constructor-written
   vptr precedence over a conflicting initial image, durable STORE-to-LOAD dispatch paths, reversible client
-  `SameType` and field-layout hypotheses, schema-v22 digest-only source-data inventories and relocation-normalized
-  complete-module identities, schema-v21 source-body byte coverage and mapped ranges, schema-v20 durable
+  `SameType` and field-layout hypotheses, schema-v23 digest-only source-data inventories and relocation-stable
+  whole-image-set identities (with schema-v22 migration), schema-v21 source-body byte coverage and mapped ranges, schema-v20 durable
   node/edge/global-range identity and schema-v19 source image/module mapping, typed function-profile, image-content,
   and policy-manifest snapshot round trips plus schema-v18/v17/v16/v15/v13/v12 compatibility migrations,
   module-relative function anchors across load-base relocation, malformed module-range rejection, route-structured guard snapshots, report
@@ -28,9 +28,19 @@ documentation-only oracles and are never passed to the analyzer.
   duplicate exact relations or identical guard atoms, and relation diagrams name their boundary occurrences.
   `DerivesRelocationNormalizedModuleDataIdentity` verifies a complete 64-byte module at two load bases with mutated
   relocation placeholder bytes, stable RVA-based normalized IDs, exact-byte identity changes, partial coverage,
-  unmapped fallback ranges, schema-v22 persistence, and a paired detailed semantic/Global DFG report. The reports are
+  unmapped fallback ranges, schema-v23 persistence plus schema-v22 migration, and a paired detailed semantic/Global DFG report.
+  `DerivesImageSetIdentityAcrossRelocationFormulaKinds` checks absolute cross-module, place-relative, and image-relative
+  formulas across rebased complete modules, confirms formula and architecture mutations change the derived digest,
+  confirms missing architecture withholds only the set identity, and persists the canonical whole-image-set identity.
+  `UnknownRelocationKeepsImageSetIdentityUnresolved` and
+  `UnmappedRelocationTargetKeepsImageSetIdentityUnresolved` confirm complete bytes cannot make an unknown formula or
+  unmapped absolute target stable.
+  The reports are
   [DerivedRelocationNormalizedModuleDataIdentity](reports/semantic_model/DerivedRelocationNormalizedModuleDataIdentity.md)
-  and [PartialSourceDataInventoryKeepsCoverageUnknown](reports/semantic_model/PartialSourceDataInventoryKeepsCoverageUnknown.md).
+  and [PartialSourceDataInventoryKeepsCoverageUnknown](reports/semantic_model/PartialSourceDataInventoryKeepsCoverageUnknown.md),
+  [RelocationStableDerivedImageSetIdentity](reports/semantic_model/RelocationStableDerivedImageSetIdentity.md),
+  [UnknownRelocationKeepsImageSetIdentityUnresolved](reports/semantic_model/UnknownRelocationKeepsImageSetIdentityUnresolved.md),
+  and [UnmappedRelocationTargetKeepsImageSetIdentityUnresolved](reports/semantic_model/UnmappedRelocationTargetKeepsImageSetIdentityUnresolved.md).
   Their paired raw graph reports are under [reports/global_dfg/control_flow/](reports/global_dfg/control_flow/).
   The S2.6 multiple-inheritance fixture gives one object separate primary and secondary vptr relocations, resolves both
   `CALLIND` paths, follows the secondary receiver through a `this - 0x10` thunk, and requires the complete-object
@@ -76,7 +86,7 @@ documentation-only oracles and are never passed to the analyzer.
   shared abstract view remains incomplete with an explicit lifetime-history frontier.
   `AppliesExternalLifetimeEffectContracts` builds the same graph with exact-address external summaries that forbid
   or permit lifetime termination, verifies the resulting shared versus split field views and boundary frontier,
-  round-trips the contract through schema-v22 persistence, checks span attributes, and emits paired semantic/raw
+  round-trips the contract through schema-v23 persistence, checks span attributes, and emits paired semantic/raw
   reports for both interpretations. Duplicate target summaries are rejected before analysis.
   `PersistsAndValidatesBuildPolicyManifest` round-trips deterministic work/query controls, rejects a changed policy
   row whose digest was not updated, and confirms schema-v15 migration leaves unavailable build settings unspecified.

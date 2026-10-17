@@ -253,9 +253,9 @@ struct SemanticModuleDataIdentity final {
     std::uint64_t relocation_count{};
     /// True only when mapped regions exactly cover every byte in [0, image_size) without gaps.
     bool complete_image_coverage{};
-    /// Relocation-normalized whole-module digest, present only for complete byte coverage.
+    /// Relocation-normalized module digest, present only for complete coverage and stable relocation semantics.
     std::optional<std::string> relocation_normalized_content_id;
-    /// False when an absolute fallback target participates in the module's relocation identity.
+    /// False when an unresolved formula or unmapped relocation target prevents rebasing this identity safely.
     bool identity_is_module_relative{true};
 
     /// Compares complete coverage and derived module identity facts.
@@ -264,7 +264,7 @@ struct SemanticModuleDataIdentity final {
 
 /// Aggregates exact and relocation-normalized Global DFG machine data without retaining source bytes.
 struct SemanticProgramDataManifest final {
-    /// Digest inventory contract version; zero marks a legacy snapshot with no retained source-data rows.
+    /// Digest inventory contract version; zero is absent, one is schema v22, and two adds a derived image-set ID.
     std::uint32_t manifest_version{};
     /// Global DFG image revision captured by the function inventory used for this semantic build.
     std::uint64_t snapshot_version{};
@@ -274,6 +274,8 @@ struct SemanticProgramDataManifest final {
     std::string content_id;
     /// Rebase-comparable identity of known bytes and relocation facts under available source-module mappings.
     std::string relocation_normalized_content_id;
+    /// Whole image-set digest, present only when architecture, complete module bytes, and all relocations are stable.
+    std::optional<std::string> derived_image_set_content_id;
     /// Sum of exact known bytes across all mapped regions; gaps are never counted as zero-filled data.
     std::uint64_t mapped_byte_count{};
     /// Canonically ordered digest-only byte ranges across mapped modules and absolute fallbacks.
@@ -382,16 +384,21 @@ inline bool semantic_program_data_manifest_is_valid(
     // inventory; accepting a half-populated version-zero object would make missing provenance look authoritative.
     if (data.global_dfg_content_id.empty())
         return data.manifest_version == 0U && data.snapshot_version == 0U && data.content_id.empty() &&
-               data.relocation_normalized_content_id.empty() && data.mapped_byte_count == 0U &&
+               data.relocation_normalized_content_id.empty() && !data.derived_image_set_content_id &&
+               data.mapped_byte_count == 0U &&
                data.regions.empty() && data.relocations.empty() && data.modules.empty() &&
                !data.all_modules_fully_covered;
 
     // The Global DFG identity versions, row budgets, and module count are the compatibility boundary for durable data.
-    if (data.manifest_version != 1U ||
+    if ((data.manifest_version != 1U && data.manifest_version != 2U) ||
         !semantic_digest_label_is_valid(data.global_dfg_content_id, "gdf-machine-data-inventory-sha256-v2-") ||
         !semantic_digest_label_is_valid(data.content_id, "psm-source-data-exact-sha256-v1-") ||
         !semantic_digest_label_is_valid(data.relocation_normalized_content_id,
                                         "psm-source-data-normalized-sha256-v1-") ||
+        (data.manifest_version == 1U && data.derived_image_set_content_id) ||
+        (data.derived_image_set_content_id &&
+         !semantic_digest_label_is_valid(*data.derived_image_set_content_id,
+                                         "psm-derived-image-set-sha256-v1-")) ||
         data.regions.size() > maximum_machine_data_rows || data.relocations.size() > maximum_machine_data_rows ||
         data.modules.size() != source_manifest.modules.size() || data.modules.size() > maximum_module_count)
         return false;
@@ -522,14 +529,23 @@ inline bool semantic_program_data_manifest_is_valid(
             if (relocation.place_module_identity != module.module_identity)
                 continue;
             ++relocation_count;
-            if (relocation.absolute_target && !relocation.target_module_identity)
+            if (data.manifest_version == 1U) {
+                // Preserve the schema-v22 interpretation while the v2 manifest tightens unknown-formula handling.
+                if (relocation.absolute_target && !relocation.target_module_identity)
+                    module_relative_identity = false;
+            } else if (relocation.kind == GlobalDfgRelocationKind::unknown || !relocation.absolute_target ||
+                       !relocation.target_module_identity) {
+                // Masking an unknown loader expression is not a stable rebase rule, even with complete bytes.
                 module_relative_identity = false;
+            }
         }
         const bool complete_coverage = continuous && expected_next_rva == module.image_size;
+        const bool has_relocatable_module_digest =
+            complete_coverage && (data.manifest_version == 1U || module_relative_identity);
         // Persisted coverage claims are derived facts and must agree with this reconstruction from exact ranges.
         if (module.covered_byte_count != covered_bytes || module.region_count != region_count ||
             module.relocation_count != relocation_count || module.complete_image_coverage != complete_coverage ||
-            module.relocation_normalized_content_id.has_value() != complete_coverage ||
+            module.relocation_normalized_content_id.has_value() != has_relocatable_module_digest ||
             module.identity_is_module_relative != module_relative_identity ||
             (module.relocation_normalized_content_id &&
              !semantic_digest_label_is_valid(*module.relocation_normalized_content_id,
@@ -538,8 +554,17 @@ inline bool semantic_program_data_manifest_is_valid(
         if (complete_coverage)
             ++complete_module_count;
     }
-    return data.all_modules_fully_covered ==
-           (!data.modules.empty() && complete_module_count == data.modules.size());
+    const bool all_modules_covered = !data.modules.empty() && complete_module_count == data.modules.size();
+    if (data.all_modules_fully_covered != all_modules_covered)
+        return false;
+    if (data.manifest_version == 1U)
+        return !data.derived_image_set_content_id;
+
+    const bool stable_complete_image_set = source_manifest.target_architecture_identity && all_modules_covered &&
+        std::ranges::all_of(data.modules, [](const SemanticModuleDataIdentity& module) {
+            return module.identity_is_module_relative && module.relocation_normalized_content_id.has_value();
+        });
+    return data.derived_image_set_content_id.has_value() == stable_complete_image_set;
 }
 
 /// Records a function's stable identity and the exact body revision used to derive its model observations.

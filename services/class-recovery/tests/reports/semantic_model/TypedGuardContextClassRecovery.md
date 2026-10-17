@@ -7,7 +7,7 @@ Two functions use the same tag comparison text. The model must retain the actual
 | Item | Value |
 |---|---|
 | Program identity | `typed-guard-context-fixture-v1` |
-| Model identity | `psm-model-sha256-v14-627a2b6d5e8e9e8dc33dbe9de83a104effb5bf07731eb075f81cd456aeafe1c9` |
+| Model identity | `psm-model-sha256-v15-40e0351ab9633a6dc4fee84ccfce75df5b835294d5c2131843a2786feb6e8804` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
@@ -31,13 +31,14 @@ Global DFG captures decoded instruction-byte coverage before releasing input bod
 
 ## Derived source-data identity
 
-Global DFG publishes a digest-only inventory of every mapped machine-data region and loader relocation. Exact identities include bytes as loaded; relocation-normalized identities mask only relocation slots and include their formulas separately. A complete module digest is reported only when mapped ranges cover the entire provider-declared image extent without gaps. No source bytes are copied into this PSM manifest.
+Global DFG publishes a digest-only inventory of every mapped machine-data region and loader relocation. Exact identities include bytes as loaded; relocation-normalized identities mask only relocation slots and include their formulas separately. A complete module digest is reported only when mapped ranges cover the entire provider-declared image extent without gaps and its relocation equations have stable mapped coordinates. A whole image-set digest also requires a known target architecture and stable identities for every module. No source bytes are copied into this PSM manifest.
 
 | Inventory fact | Value |
 |---|---|
 | Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v2-3aa93de0fce02f51...` |
 | Exact known source-data identity | `psm-source-data-exact-sha256-v1-d6287425deace9f6...` |
 | Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-c706df3a6b9b44b3...` |
+| Derived complete image-set identity | `unavailable` |
 | Known mapped bytes / regions / relocations | 4 B / 1 / 0 |
 | All provider-mapped modules fully covered | no / unknown coverage |
 

@@ -71,15 +71,18 @@ their direct-call actuals once, and treats their address-calculation dependency 
 related object views remain separate and are never converted to exact-bit or same-object equality by an adjustment.
 Stable function content IDs include the effective ABI calling-convention and machine-effect profiles, Low P-code
 operations, CFG, memory-access layout, and the Global DFG source-body manifest. Function fingerprints use the v4 format;
-new model identities use v14 while legacy snapshots retain their earlier model-identity format.
+new model identities use v15 while legacy snapshots retain their earlier model-identity format.
 The model ID folds canonical model facts through a bounded-memory SHA-256 chain and excludes process-local revision
 counters; equivalent final facts therefore keep the same identity across graph installation order and unrelated image
 revision changes, while a body, ABI/effect profile, field, context, resolved-target, active hypothesis, or observed
 static-image read-content change produces a different identity. Static-image evidence keeps a digest of the exact
 returned chunks, permissions, byte order, and relocation expressions without retaining raw image bytes; the full
 source-data inventory also records exact and relocation-normalized region digests, module coverage, and complete
-module IDs when every declared byte is represented. The semantic snapshot writer emits schema v22 while retaining
-read compatibility with schemas v2-v22. Schema v19 stores an optional
+module IDs when every declared byte is represented and all relocation equations have stable module-relative
+endpoints. A derived whole-image-set identity additionally requires known target architecture and stable identities
+for every complete module; unknown formulas, missing targets, and unmapped targets leave it unavailable. Provider-
+supplied image-set IDs remain separate from this derived identity. The semantic snapshot writer emits schema v23 while
+retaining read compatibility with schemas v2-v23. Schema v19 stores an optional
 provider-supplied target architecture, image-set content identity, and non-overlapping loaded-module mappings.
 Mapped functions retain module identity and RVA, and their function anchors survive load-base changes; the current
 per-function content digest normalizes known address roles and alpha-renames unique temporaries, while unsupported
@@ -87,7 +90,8 @@ absolute constants retain their exact bits. Durable function, operation, value, 
 anchors are persisted as a compact lookup directory; node and edge descriptors omit owner digests already interned
 in the function manifest. Schema v22 persists the pinned digest-only machine-data inventory, exact and relocation-
 normalized range IDs, module-relative relocation coordinates, coverage counts, and derived full-module IDs without
-raw bytes. Function manifests persist
+raw bytes; schema v23 adds the relocation-stable derived image-set identity without replacing the provider ID.
+Function manifests persist
 the exact optional ABI calling-convention, machine-effect, and memory-byte-order facts from each indexed graph;
 schemas before v18 retain those profile facts as unknown. Schema v13 persists address-space-qualified absolute and TLS storage origins plus function-scoped stack-frame
 origins; schema v14 adds exact reaching-store state alternatives at queried access points; schema v15 adds external

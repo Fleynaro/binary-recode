@@ -7,7 +7,7 @@ One external function injects a concrete object pointer into an A-to-B-to-C-to-A
 | Item | Value |
 |---|---|
 | Program identity | `recursive-external-support-v1` |
-| Model identity | `psm-model-sha256-v14-d65c3bfea95109f9c9824bc104d6781da8830bda18140f7856a24210c9dad8fb` |
+| Model identity | `psm-model-sha256-v15-90f595525f3da56da6f561b45e8e3da9de4b828d11cf7c671a5bb0c2b6780471` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 0 |

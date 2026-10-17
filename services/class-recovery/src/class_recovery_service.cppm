@@ -581,7 +581,7 @@ void append_machine_data_relocation_identity(StableIdentityAccumulator& identity
 [[nodiscard]] SemanticProgramDataManifest make_semantic_program_data_manifest(
     const GlobalDfgMachineDataManifest& source, const SemanticProgramSourceManifest& source_manifest) {
     SemanticProgramDataManifest manifest;
-    manifest.manifest_version = 1U;
+    manifest.manifest_version = 2U;
     manifest.snapshot_version = source.snapshot_version;
     manifest.global_dfg_content_id = source.content_id;
     manifest.mapped_byte_count = source.mapped_byte_count;
@@ -673,12 +673,14 @@ void append_machine_data_relocation_identity(StableIdentityAccumulator& identity
         for (const auto& relocation : manifest.relocations) {
             if (relocation.place_module_identity == source_module.module_identity) {
                 module_relocations.push_back(&relocation);
-                if (!relocation.target_module_identity && relocation.absolute_target)
+                // Unknown or unresolved equations cannot justify a load-base-independent image digest.
+                if (relocation.kind == GlobalDfgRelocationKind::unknown || !relocation.absolute_target ||
+                    !relocation.target_module_identity)
                     module.identity_is_module_relative = false;
             }
         }
         module.relocation_count = module_relocations.size();
-        if (module.complete_image_coverage) {
+        if (module.complete_image_coverage && module.identity_is_module_relative) {
             StableIdentityAccumulator module_identity;
             module_identity.component("recode.program_semantic_model.complete_module_image.v1");
             module_identity.component(module.module_identity);
@@ -704,6 +706,24 @@ void append_machine_data_relocation_identity(StableIdentityAccumulator& identity
         std::ranges::all_of(manifest.modules, [](const SemanticModuleDataIdentity& module) {
             return module.complete_image_coverage;
         });
+    const bool stable_complete_image_set = source_manifest.target_architecture_identity &&
+        manifest.all_modules_fully_covered &&
+        std::ranges::all_of(manifest.modules, [](const SemanticModuleDataIdentity& module) {
+            return module.identity_is_module_relative && module.relocation_normalized_content_id.has_value();
+        });
+    if (stable_complete_image_set) {
+        StableIdentityAccumulator image_set_identity;
+        image_set_identity.component("recode.program_semantic_model.derived_image_set.v1");
+        image_set_identity.component(*source_manifest.target_architecture_identity);
+        image_set_identity.integer(manifest.modules.size());
+        for (const auto& module : manifest.modules) {
+            image_set_identity.component(module.module_identity);
+            image_set_identity.integer(module.image_size);
+            image_set_identity.component(*module.relocation_normalized_content_id);
+        }
+        manifest.derived_image_set_content_id =
+            "psm-derived-image-set-sha256-v1-" + image_set_identity.finish();
+    }
     manifest.content_id = make_semantic_data_manifest_content_id(manifest, false);
     manifest.relocation_normalized_content_id = make_semantic_data_manifest_content_id(manifest, true);
     return manifest;
@@ -886,12 +906,15 @@ void populate_source_body_manifest(SemanticFunctionManifest& destination,
 /// @return Versioned identity stable across process order and equivalent Global DFG snapshot revisions.
 [[nodiscard]] std::string make_semantic_model_identity(const ProgramSemanticModel& model) {
     StableIdentityAccumulator identity;
-    const bool has_source_data_manifest = model.data_manifest.manifest_version == 1U;
+    const bool has_source_data_manifest = model.data_manifest.manifest_version == 1U ||
+                                          model.data_manifest.manifest_version == 2U;
+    const bool has_derived_image_set_identity = model.data_manifest.manifest_version == 2U;
     const bool has_source_body_manifest = std::ranges::any_of(
         model.functions, [](const SemanticFunctionManifest& function) {
             return !function.source_body_manifest_id.empty();
         });
-    identity.component(has_source_data_manifest ? "recode.program_semantic_model.identity.v11"
+    identity.component(has_derived_image_set_identity ? "recode.program_semantic_model.identity.v12"
+                       : has_source_data_manifest ? "recode.program_semantic_model.identity.v11"
                        : has_source_body_manifest ? "recode.program_semantic_model.identity.v10"
                                                   : "recode.program_semantic_model.identity.v9");
     identity.component(model.program_identity);
@@ -951,6 +974,11 @@ void populate_source_body_manifest(SemanticFunctionManifest& destination,
             identity.integer(module.identity_is_module_relative ? 1U : 0U);
         }
         identity.integer(model.data_manifest.all_modules_fully_covered ? 1U : 0U);
+        if (has_derived_image_set_identity) {
+            identity.integer(model.data_manifest.derived_image_set_content_id.has_value() ? 1U : 0U);
+            if (model.data_manifest.derived_image_set_content_id)
+                identity.component(*model.data_manifest.derived_image_set_content_id);
+        }
     }
     identity.integer(model.complete ? 1U : 0U);
     identity.integer(model.functions.size());
@@ -1353,7 +1381,8 @@ void populate_source_body_manifest(SemanticFunctionManifest& destination,
     identity.integer(model.statistics.call_input_queries);
     identity.integer(model.statistics.call_output_queries);
     identity.integer(model.statistics.pointer_propagation_depth);
-    const auto model_id_prefix = has_source_data_manifest ? "psm-model-sha256-v14-"
+    const auto model_id_prefix = has_derived_image_set_identity ? "psm-model-sha256-v15-"
+                                : has_source_data_manifest ? "psm-model-sha256-v14-"
                                 : has_source_body_manifest ? "psm-model-sha256-v13-"
                                                            : "psm-model-sha256-v12-";
     return std::string{model_id_prefix} + identity.finish();

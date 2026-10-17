@@ -7,7 +7,7 @@ The same function body and vbptr relocations are analyzed after only the right s
 | Item | Value |
 |---|---|
 | Program identity | `vbtable-diamond-table-mutated-v1` |
-| Model identity | `psm-model-sha256-v14-8a1d9fe20d4546818e2e1c3a5ac0ba0a68e8382465f820c521e9e4e108113dd8` |
+| Model identity | `psm-model-sha256-v15-b1a14f19e294e15e92a704d028f8c69ed1cd8152b0cc7c0534e3cdfdb172e9e6` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 2 |
@@ -31,13 +31,14 @@ Global DFG captures decoded instruction-byte coverage before releasing input bod
 
 ## Derived source-data identity
 
-Global DFG publishes a digest-only inventory of every mapped machine-data region and loader relocation. Exact identities include bytes as loaded; relocation-normalized identities mask only relocation slots and include their formulas separately. A complete module digest is reported only when mapped ranges cover the entire provider-declared image extent without gaps. No source bytes are copied into this PSM manifest.
+Global DFG publishes a digest-only inventory of every mapped machine-data region and loader relocation. Exact identities include bytes as loaded; relocation-normalized identities mask only relocation slots and include their formulas separately. A complete module digest is reported only when mapped ranges cover the entire provider-declared image extent without gaps and its relocation equations have stable mapped coordinates. A whole image-set digest also requires a known target architecture and stable identities for every module. No source bytes are copied into this PSM manifest.
 
 | Inventory fact | Value |
 |---|---|
 | Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v2-bf3bde8be8f0a1bc...` |
 | Exact known source-data identity | `psm-source-data-exact-sha256-v1-9181be32a464db1a...` |
 | Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-352b1503bcbaefa4...` |
+| Derived complete image-set identity | `unavailable` |
 | Known mapped bytes / regions / relocations | 416 B / 3 / 4 |
 | All provider-mapped modules fully covered | no / unknown coverage |
 

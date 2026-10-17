@@ -378,6 +378,8 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                        {"content_id", model.data_manifest.content_id},
                        {"relocation_normalized_content_id",
                         model.data_manifest.relocation_normalized_content_id},
+                       {"derived_image_set_content_id", model.data_manifest.derived_image_set_content_id
+                            ? Json(*model.data_manifest.derived_image_set_content_id) : Json(nullptr)},
                        {"mapped_byte_count", model.data_manifest.mapped_byte_count},
                        {"all_modules_fully_covered", model.data_manifest.all_modules_fully_covered},
                        {"regions", Json::array()}, {"relocations", Json::array()}, {"modules", Json::array()}};
@@ -421,7 +423,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                       ? Json(*module.relocation_normalized_content_id) : Json(nullptr)},
                  {"identity_is_module_relative", module.identity_is_module_relative}});
 
-    Json root{{"schema", 22U},
+    Json root{{"schema", 23U},
               {"model_id", model.model_id},
               {"program_identity", model.program_identity},
               {"source_manifest",
@@ -1603,7 +1605,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                   root.value("schema", 0U) != 16U && root.value("schema", 0U) != 17U &&
                                   root.value("schema", 0U) != 18U && root.value("schema", 0U) != 19U &&
                                   root.value("schema", 0U) != 20U && root.value("schema", 0U) != 21U &&
-                                  root.value("schema", 0U) != 22U))
+                                  root.value("schema", 0U) != 22U && root.value("schema", 0U) != 23U))
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Semantic snapshot schema is missing or unsupported"));
     try {
@@ -1648,6 +1650,15 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
             model.data_manifest.content_id = data.at("content_id").get<std::string>();
             model.data_manifest.relocation_normalized_content_id =
                 data.at("relocation_normalized_content_id").get<std::string>();
+            if (schema >= 23U) {
+                if (!data.contains("derived_image_set_content_id"))
+                    return std::unexpected(Error::make(
+                        DiagnosticCode::invalid_argument,
+                        "Schema-v23 machine-data manifests require a derived image-set identity field"));
+                if (!data.at("derived_image_set_content_id").is_null())
+                    model.data_manifest.derived_image_set_content_id =
+                        data.at("derived_image_set_content_id").get<std::string>();
+            }
             model.data_manifest.mapped_byte_count = data.at("mapped_byte_count").get<std::uint64_t>();
             model.data_manifest.all_modules_fully_covered = data.at("all_modules_fully_covered").get<bool>();
             for (const auto& row : data.at("regions")) {

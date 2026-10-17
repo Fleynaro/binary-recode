@@ -11,7 +11,7 @@ semantic model.
   paged node/group/field/relation explanation queries. Its `apply_user_hypotheses` projection API replaces the full
   client `SameType`/field-layout set while retaining separately marked hypothesis-strength rows beside machine facts.
   Version 4 function fingerprints include ABI and machine-effect profiles, machine graph facts, and digest-only
-  source-body coverage; new version 14 model identities use a bounded-memory digest chain over canonical semantic rows and exclude
+  source-body coverage; new version 15 model identities use a bounded-memory digest chain over canonical semantic rows and exclude
   process-local snapshot counters. Published models pin machine-data image revisions alongside
   graph and call-target revisions. A bounded static-image evaluator follows supported CALLIND target expressions
   through local reaching stores, exact read-only non-executable image loads, and absolute or place-relative
@@ -40,10 +40,12 @@ semantic model.
 - The service obtains one revision-pinned Global DFG machine-data manifest per build. It stores exact and
   relocation-normalized region digests, maps complete ranges and relocation endpoints to module RVAs when possible,
   records absolute fallbacks, and derives a module image ID only after every byte in the provider-declared image range
-  is covered. No image bytes are copied into the PSM. Aggregate spans and lifecycle logs report bounded region,
+  is covered and every relocation equation has stable mapped coordinates. A whole image-set ID additionally requires
+  a known target architecture and stable identities for all modules; unknown relocation formulas stay unresolved.
+  No image bytes are copied into the PSM. Aggregate spans and lifecycle logs report bounded region,
   relocation, byte, and coverage counts.
-- [semantic_snapshot_codec.cppm](semantic_snapshot_codec.cppm) writes deterministic schema-v22 value-only model
-  generations and reads schemas v2-v22 independently of source graph residency. The optional source manifest retains
+- [semantic_snapshot_codec.cppm](semantic_snapshot_codec.cppm) writes deterministic schema-v23 value-only model
+  generations and reads schemas v2-v23 independently of source graph residency. The optional source manifest retains
   target architecture, whole-image-set identity, and canonically ordered module content/mapping facts; mapped function
   manifests record module identity and RVA. Durable node and CFG-edge anchors store only node/edge-local descriptors;
   their function owner is reconstructed from the deduplicated manifest when validating snapshot digests. Snapshot
@@ -53,15 +55,15 @@ semantic model.
   address-space-qualified absolute/TLS and activation-scoped stack-frame origins, complete local
   guard paths (conjunctions within a route, disjunctions across routes), reversible client-hypothesis provenance,
   compact machine-read and indirect-target evidence, per-read static-image content digests without raw bytes, and
-  a digest-only machine-data inventory with exact and relocation-normalized identities, per-module coverage, and
-  mapped relocation targets; operation-level dispatch routes; the service rebuilds
+  a digest-only machine-data inventory with exact and relocation-normalized identities, per-module coverage, stable
+  whole-image-set identities, and mapped relocation targets; operation-level dispatch routes; the service rebuilds
   transient query postings after reload.
 - The build span and required lifecycle log include aggregate typed-guard route, atom, incomplete-route, masked-
   operand, exact address-adjustment, pointer-call prepass, and rebased field-view counts. These stage metrics make path widening, receiver
   rebasing, and mask projection visible without per-operation logs. Static-dispatch feedback rounds, productive rounds,
   and target-expression evaluations are also bounded aggregate telemetry fields.
 - Build policy may include exact-address external lifetime-effect contracts. These contracts are content-qualified in
-  current schema-v22 snapshots and can state that an external target does or does not end existing object lifetimes; memory,
+  current schema-v23 snapshots and can state that an external target does or does not end existing object lifetimes; memory,
   allocation, exception, and return effects remain outside this narrow capability.
 - Typed guard projection recognizes bounded width-preserving COPY/CAST and constant INT_AND chains. It records the
   original compared SSA value and composed operand mask, so a packed discriminator is not reduced to an anonymous

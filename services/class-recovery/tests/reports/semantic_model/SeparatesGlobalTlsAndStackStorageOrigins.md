@@ -7,7 +7,7 @@ The same numeric absolute address is accessed through process-wide memory and an
 | Item | Value |
 |---|---|
 | Program identity | `stress-static-tls-stack-origins-v1` |
-| Model identity | `psm-model-sha256-v14-124d3c415c8a89866767e195e15b19374158eac1ea83ab53ad31a4315153badb` |
+| Model identity | `psm-model-sha256-v15-8ee0cd3f51768112dafa290a05aefdad34dc3c9029a4fbd30de2cee992328291` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
