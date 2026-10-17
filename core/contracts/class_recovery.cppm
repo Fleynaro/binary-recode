@@ -731,6 +731,52 @@ struct SemanticExternalLifetimeEffectContract final {
 /// Bounds trusted external lifetime summaries so malformed clients cannot inflate build or snapshot state.
 inline constexpr std::size_t semantic_external_lifetime_contract_limit{65536U};
 
+/// Persists the deterministic controls that bounded one whole-program model build.
+struct SemanticBuildPolicyManifest final {
+    /// Versioned SHA-256 digest of the fields below; callback objects and live revision counters are excluded.
+    std::string policy_id;
+    /// Maximum function bodies accepted from the pinned graph inventory.
+    std::uint64_t maximum_functions{};
+    /// Maximum source operation and value occurrences retained in staging tables.
+    std::uint64_t maximum_occurrences{};
+    /// Maximum field observations retained before build degradation or failure.
+    std::uint64_t maximum_field_observations{};
+    /// Maximum transparent bit-range and shared-memory queries issued during construction.
+    std::uint64_t maximum_value_flow_queries{};
+    /// Maximum semantic worklist steps used to reach a fixed point.
+    std::uint64_t maximum_work_items{};
+    /// Maximum productive static-dispatch feedback rounds allowed in this build.
+    std::uint32_t maximum_static_dispatch_feedback_rounds{};
+    /// Maximum nested pointer-field loads followed from one object path.
+    std::uint32_t maximum_pointer_depth{};
+    /// Maximum exact value/call transfers used to propagate pointer interpretations.
+    std::uint32_t maximum_pointer_transfer_depth{};
+    /// Maximum SSA definitions visited while normalizing one address expression.
+    std::uint32_t maximum_address_expression_depth{};
+    /// Maximum local/global states visited by each bounded Global DFG query.
+    std::uint64_t query_maximum_visited_states{};
+    /// Maximum matched call depth used by one interprocedural query.
+    std::uint64_t query_maximum_call_depth{};
+    /// Maximum call frames expanded into compatibility call-chain vectors.
+    std::uint64_t query_maximum_materialized_call_chain_depth{};
+    /// Maximum may-alias alternatives retained for one memory query.
+    std::uint64_t query_maximum_alias_candidates{};
+    /// Maximum nested pointer LOADs followed by a Global DFG memory query.
+    std::uint64_t query_maximum_pointer_dereference_depth{};
+    /// Whether Global DFG keeps unresolved effect alternatives explicit.
+    bool query_include_unknown_remainders{};
+    /// Execution boundary used to interpret local and effective input-use proofs.
+    GlobalDfgExitPolicy query_exit_policy{GlobalDfgExitPolicy::all_reachable_paths_including_divergence};
+    /// Algorithm selected for resolving exact return-only relays.
+    GlobalDfgReturnResolutionMode query_return_resolution_mode{
+        GlobalDfgReturnResolutionMode::iterative_relay_summaries};
+    /// Whether work limits publish a partial model with explicit frontiers or fail the build.
+    bool allow_partial_results{};
+
+    /// Compares the full reproducibility-relevant policy snapshot.
+    friend bool operator==(const SemanticBuildPolicyManifest&, const SemanticBuildPolicyManifest&) = default;
+};
+
 /// Owns the compact queryable semantic result for one coherent Global DFG input generation.
 struct ProgramSemanticModel final {
     /// Content-addressed identity of this model and its rule/policy version.
@@ -783,6 +829,8 @@ struct ProgramSemanticModel final {
     std::string rule_set_version{"program-semantic-model.rules.v14"};
     /// Canonically ordered external lifetime summaries that were part of this model's explicit analysis inputs.
     std::vector<SemanticExternalLifetimeEffectContract> external_lifetime_effect_contracts;
+    /// Separate build provenance; absent only for legacy snapshots and excluded from the semantic-fact model ID.
+    std::optional<SemanticBuildPolicyManifest> build_policy_manifest;
 };
 
 /// Rebuilds deterministic compact query postings after model construction or snapshot reload.

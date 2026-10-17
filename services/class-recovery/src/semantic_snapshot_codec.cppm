@@ -32,6 +32,68 @@ using Json = nlohmann::json;
     return Json{{"entity", key.entity.value()}, {"space", key.entry.space.name()}, {"entry", key.entry.offset}};
 }
 
+/// Encodes the deterministic policy controls that governed one semantic-model build.
+/// @param policy Value-only policy snapshot; ephemeral callbacks and revision preconditions are never serialized.
+/// @return JSON object whose digest can be recomputed to detect edited or truncated policy facts.
+[[nodiscard]] Json encode_build_policy_manifest(const SemanticBuildPolicyManifest& policy) {
+    return Json{{"policy_id", policy.policy_id},
+                {"maximum_functions", policy.maximum_functions},
+                {"maximum_occurrences", policy.maximum_occurrences},
+                {"maximum_field_observations", policy.maximum_field_observations},
+                {"maximum_value_flow_queries", policy.maximum_value_flow_queries},
+                {"maximum_work_items", policy.maximum_work_items},
+                {"maximum_static_dispatch_feedback_rounds", policy.maximum_static_dispatch_feedback_rounds},
+                {"maximum_pointer_depth", policy.maximum_pointer_depth},
+                {"maximum_pointer_transfer_depth", policy.maximum_pointer_transfer_depth},
+                {"maximum_address_expression_depth", policy.maximum_address_expression_depth},
+                {"query_maximum_visited_states", policy.query_maximum_visited_states},
+                {"query_maximum_call_depth", policy.query_maximum_call_depth},
+                {"query_maximum_materialized_call_chain_depth",
+                 policy.query_maximum_materialized_call_chain_depth},
+                {"query_maximum_alias_candidates", policy.query_maximum_alias_candidates},
+                {"query_maximum_pointer_dereference_depth", policy.query_maximum_pointer_dereference_depth},
+                {"query_include_unknown_remainders", policy.query_include_unknown_remainders},
+                {"query_exit_policy", std::to_underlying(policy.query_exit_policy)},
+                {"query_return_resolution_mode", std::to_underlying(policy.query_return_resolution_mode)},
+                {"allow_partial_results", policy.allow_partial_results}};
+}
+
+/// Decodes one deterministic build-policy snapshot while rejecting unknown proof and return modes.
+/// @param row JSON object containing all schema-v16 policy controls.
+/// @return Typed policy manifest, or invalid_argument when an enum value or field type is unsupported.
+[[nodiscard]] Result<SemanticBuildPolicyManifest> decode_build_policy_manifest(const Json& row) {
+    const auto exit_policy = row.at("query_exit_policy").get<std::uint8_t>();
+    const auto return_mode = row.at("query_return_resolution_mode").get<std::uint8_t>();
+    if (exit_policy > std::to_underlying(GlobalDfgExitPolicy::all_reachable_paths_including_divergence) ||
+        return_mode > std::to_underlying(GlobalDfgReturnResolutionMode::recursive_reference))
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Semantic build-policy manifest contains an unknown query mode"));
+    SemanticBuildPolicyManifest policy;
+    policy.policy_id = row.at("policy_id").get<std::string>();
+    policy.maximum_functions = row.at("maximum_functions").get<std::uint64_t>();
+    policy.maximum_occurrences = row.at("maximum_occurrences").get<std::uint64_t>();
+    policy.maximum_field_observations = row.at("maximum_field_observations").get<std::uint64_t>();
+    policy.maximum_value_flow_queries = row.at("maximum_value_flow_queries").get<std::uint64_t>();
+    policy.maximum_work_items = row.at("maximum_work_items").get<std::uint64_t>();
+    policy.maximum_static_dispatch_feedback_rounds =
+        row.at("maximum_static_dispatch_feedback_rounds").get<std::uint32_t>();
+    policy.maximum_pointer_depth = row.at("maximum_pointer_depth").get<std::uint32_t>();
+    policy.maximum_pointer_transfer_depth = row.at("maximum_pointer_transfer_depth").get<std::uint32_t>();
+    policy.maximum_address_expression_depth = row.at("maximum_address_expression_depth").get<std::uint32_t>();
+    policy.query_maximum_visited_states = row.at("query_maximum_visited_states").get<std::uint64_t>();
+    policy.query_maximum_call_depth = row.at("query_maximum_call_depth").get<std::uint64_t>();
+    policy.query_maximum_materialized_call_chain_depth =
+        row.at("query_maximum_materialized_call_chain_depth").get<std::uint64_t>();
+    policy.query_maximum_alias_candidates = row.at("query_maximum_alias_candidates").get<std::uint64_t>();
+    policy.query_maximum_pointer_dereference_depth =
+        row.at("query_maximum_pointer_dereference_depth").get<std::uint64_t>();
+    policy.query_include_unknown_remainders = row.at("query_include_unknown_remainders").get<bool>();
+    policy.query_exit_policy = static_cast<GlobalDfgExitPolicy>(exit_policy);
+    policy.query_return_resolution_mode = static_cast<GlobalDfgReturnResolutionMode>(return_mode);
+    policy.allow_partial_results = row.at("allow_partial_results").get<bool>();
+    return policy;
+}
+
 /// Encodes one nullable bit interval using explicit half-open coordinates.
 /// @param range Optional logical range stored on a packed observation.
 /// @return Null when the observation is byte-based, otherwise a begin/end object.
@@ -45,13 +107,16 @@ using Json = nlohmann::json;
 /// @param model Immutable semantic relations and their dense source references.
 /// @return Complete JSON value without graph bodies, pointers, or process-local graph versions.
 [[nodiscard]] Json encode_model_value(const ProgramSemanticModel& model) {
-    Json root{{"schema", 15U},
+    Json root{{"schema", 16U},
               {"model_id", model.model_id},
               {"program_identity", model.program_identity},
               {"complete", model.complete},
               {"target_snapshot_version", model.target_snapshot_version},
               {"machine_data_snapshot_version", model.machine_data_snapshot_version},
-              {"rule_set_version", model.rule_set_version}};
+              {"rule_set_version", model.rule_set_version},
+              {"build_policy_manifest", model.build_policy_manifest
+                                            ? encode_build_policy_manifest(*model.build_policy_manifest)
+                                            : Json(nullptr)}};
     auto& lifetime_contracts = root["external_lifetime_effect_contracts"] = Json::array();
     for (const auto& contract : model.external_lifetime_effect_contracts)
         lifetime_contracts.push_back(Json{{"id", contract.contract_id},
@@ -902,7 +967,8 @@ using Json = nlohmann::json;
                                   root.value("schema", 0U) != 8U && root.value("schema", 0U) != 9U &&
                                   root.value("schema", 0U) != 10U && root.value("schema", 0U) != 11U &&
                                   root.value("schema", 0U) != 12U && root.value("schema", 0U) != 13U &&
-                                  root.value("schema", 0U) != 14U && root.value("schema", 0U) != 15U))
+                                  root.value("schema", 0U) != 14U && root.value("schema", 0U) != 15U &&
+                                  root.value("schema", 0U) != 16U))
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Semantic snapshot schema is missing or unsupported"));
     try {
@@ -926,6 +992,17 @@ using Json = nlohmann::json;
                     recode::core::Address{recode::core::AddressSpaceId{row.at("space").get<std::string>()},
                                           row.at("entry").get<std::uint64_t>()},
                     row.at("may_end_any_object_lifetime").get<bool>()});
+            }
+        }
+        if (schema >= 16U) {
+            if (!root.contains("build_policy_manifest"))
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Schema-v16 semantic snapshots require a build-policy field"));
+            if (!root.at("build_policy_manifest").is_null()) {
+                auto policy = decode_build_policy_manifest(root.at("build_policy_manifest"));
+                if (!policy)
+                    return std::unexpected(policy.error());
+                model.build_policy_manifest = std::move(*policy);
             }
         }
 

@@ -3084,3 +3084,48 @@ Continue the Program Semantic Model plan by auditing P1's durable source identit
 
 #### Final Outcome
 - P1 now has an explicit regression for hashing and reloading a real cyclic PHI, and the existing node-kind, stale-reference, ordering, reload, profile, and cancellation evidence was audited. The P1 gate remains open because complete image-relative anchors, collision evidence, and the source/data/profile/rule/policy manifest are not implemented. This checkpoint is ready to preserve before continuing with the remaining P1 work.
+
+### Milestone start 2026-10-17 18:51 UTC - reproducibility manifest contract
+
+#### Task Statement
+Implement the next P1 slice from the Program Semantic Model plan: expose a durable, queryable build manifest for source graph content, ABI and machine-effect profiles, machine-data facts, analyzer rules, and semantic build policy. Include only stable semantic inputs in canonical model identity, exclude process-local revisions and cancellation callbacks, preserve snapshot validation, and add focused tests for manifest identity and reload behavior.
+
+#### Execution Timeline
+- 2026-10-17 18:51:37 UTC: Started inspecting model/snapshot serialization and the source metadata currently available from Global DFG.
+- 18:52-18:54 UTC: Defined the first bounded slice: persist deterministic build limits and Global DFG query modes separately from semantic-fact identity; defer source/image/data/profile rows whose stable inputs are not yet modeled.
+- 18:54-18:58 UTC: Added the Core contract, service capture/validation, schema-v16 encoding and legacy migration, and a focused snapshot/telemetry test. Updated existing schema helpers and module documentation.
+- 18:58 UTC: First focused wrapper build failed on a C1057 macro-expansion error from over-escaped test strings; corrected the inserted literals.
+- 18:59-19:02 UTC: Rebuilt and ran the focused snapshot/identity checks, followed by the full Class Recovery suite. Reviewed the resulting diff and ran `git diff --check`.
+
+#### Implementation Details
+- Added [`SemanticBuildPolicyManifest`](../core/contracts/class_recovery.cppm) to persist deterministic build limits, static-dispatch and pointer bounds, Global DFG query budgets, unknown-remainder behavior, exit policy, return-resolution mode, and partial-result policy. Its versioned `policy_id` hashes every stored setting.
+- Added an optional build-policy manifest to `ProgramSemanticModel`. It remains separate from semantic-fact identity: two builds that produce the same facts retain the same `model_id`, while different nonbinding policies produce different policy IDs. Process-local revision preconditions and cancellation callbacks are not serialized.
+- [`class_recovery_service.cppm`](../services/class-recovery/src/class_recovery_service.cppm) captures policy at build start, validates the digest before snapshot encoding, validates persisted policy on decode, emits typed diagnostics, and records bounded span attributes for manifest presence and validation failures.
+- [`semantic_snapshot_codec.cppm`](../services/class-recovery/src/semantic_snapshot_codec.cppm) now writes schema v16 and stores the optional manifest. Older schemas migrate with an absent manifest, preserving the fact that their build controls are unknown rather than fabricating defaults.
+- Added [`PersistsAndValidatesBuildPolicyManifest`](../services/class-recovery/tests/class_recovery_tests.cppm): checks exact round-trip, digest integrity, separation of policy and semantic identity, schema-v15 migration, and encode/decode OTel failure/success evidence. Updated schema downgrade helpers, dependent tests, and Class Recovery module/test READMEs.
+- Updated the live plan to record the deterministic build-policy sub-gate as implemented while leaving P1 open for the complete source/image/data/profile/rule manifest and durable image-relative identities.
+
+#### Problems and Resolutions
+- The first focused compile failed with MSVC C1057 because newly added JSON-property test strings were over-escaped inside a GoogleTest macro. Replaced them with ordinary C++ string literals and reran the focused build successfully.
+- Source/image/data/profile metadata is not all available as an authoritative stable input in the current Global DFG contract. In particular, the inspected inventory does not provide module-to-image mapping needed for image-relative identity. The implementation therefore persists only the deterministic controls currently captured by the service and leaves the broader reproducibility manifest gate open; it does not claim the full P1 requirement is satisfied.
+- Git reports its normal LF-to-CRLF working-copy notices for touched files. `git diff --check` found no whitespace errors.
+
+#### Validation
+- Failed first build: ` .\build.bat class_recovery --test --snapshot-mode=verify --gtest_filter=ClassRecoverySnapshotTest.*:ClassRecoveryIdentityTest.*` — exited 1 after about 29.4 s due to the C1057 test-source macro error; no tests ran.
+- Passed focused wrapper after correction: ` .\build.bat class_recovery --test --snapshot-mode=verify --gtest_filter=ClassRecoverySnapshotTest.*:ClassRecoveryIdentityTest.*` — about 105 s including a 29-step rebuild; CTest 2/2 passed in 11.65 s.
+- Passed direct focused executable: ` .\build\services\class-recovery\tests\class_recovery_tests.exe --gtest_filter=ClassRecoverySnapshotTest.*:ClassRecoveryIdentityTest.*` — 9/9 GoogleTests passed in 0.29 s.
+- Passed full owning feature suite: ` .\build.bat class_recovery --test --snapshot-mode=verify` — about 21.99 s total; CTest 2/2 passed (9.20 s tests, 10.49 s Mermaid validation).
+- Passed focused policy-manifest wrapper after adding telemetry assertions: ` .\build.bat class_recovery --test --snapshot-mode=verify --gtest_filter=ClassRecoverySnapshotTest.PersistsAndValidatesBuildPolicyManifest` — about 68 s including incremental module rebuild; CTest 2/2 passed in 9.21 s.
+- Passed direct policy-manifest case: ` .\build\services\class-recovery\tests\class_recovery_tests.exe --gtest_filter=ClassRecoverySnapshotTest.PersistsAndValidatesBuildPolicyManifest` — 1/1 passed in 0.181 s.
+- Passed full owning feature suite again after the final code/test edits: ` .\build.bat class_recovery --test --snapshot-mode=verify` — about 19.17 s total; CTest 2/2 passed (`class_recovery_tests` 7.96 s, Mermaid validation 8.97 s).
+- Passed `git diff --check` in about 0.25 s. No full-project or Global DFG suite was run because this milestone changed Class Recovery contract, service, snapshot codec, tests, and local docs; the complete owning suite covers those changes. No formatter or static analysis was run.
+
+#### Performance and Process Reflection
+- Wall-clock duration was about 11m32s (18:51:37-19:03:09 UTC). Estimated time: roughly 2m30s investigating stable source inputs and policy fields, 3m editing implementation/tests/docs, 4m20s waiting for build and test commands, and 42s diff/report review; estimates are approximate.
+- Ran eight validation invocations: one failed wrapper compile, two focused wrapper invocations, two direct GoogleTest invocations, two full feature-suite invocations, and one diff check. The two full feature runs were retained because one preceded and one followed the final OTel assertion additions. The focused pass directly confirmed the new case and snapshot/identity neighborhood.
+- The first compile retry cost about 29 seconds and was caused by test literal escaping. Incremental module rebuilds took longer than the tests themselves; CMake and dependencies were already initialized and no packages were downloaded. No agents, parallel worktrees, rebases, blocked files, or duplicated edits occurred.
+- For a similar manifest task, inspect every required stable input at the contract boundary before naming the broader manifest complete, then persist one independently verifiable category at a time. That avoids implying that policy provenance alone covers image, data, and profile identity.
+
+#### Final Outcome
+- Completed and tested the deterministic build-policy manifest slice, including snapshot integrity checks, legacy migration behavior, telemetry evidence, and documentation. The worktree passes the full Class Recovery suite and is ready for a checkpoint commit.
+- The complete P1 reproducibility/source manifest remains unfinished: module/image-relative function anchors, explicit operation/value/PHI/edge/global-storage anchors, collision-verification material, separately inspectable ABI/effect profiles, machine-data identities, analyzer rule/input completeness, a separate-process determinism check, and relocated-image remapping remain open. This milestone does not complete the overall Program Semantic Model goal.

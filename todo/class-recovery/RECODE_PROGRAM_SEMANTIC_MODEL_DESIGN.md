@@ -1204,7 +1204,8 @@ Each milestone is a reviewable implementation unit with comments, in-place READM
 - [x] Add the base Core PSM model, query, and build-policy contracts and register the service and its tests.
 - [x] Provide deterministic function/content digests and node-kind-qualified lookup for the current content-qualified local-node references (G01 baseline).
 - [ ] Complete the durable anchor hierarchy with module/image-relative function anchors, explicit operation/value/PHI/edge/global-storage anchors, and retained collision-verification material.
-- [ ] Persist a complete source/data/profile/rule/build-policy manifest; current digests include machine/profile inputs, but the model does not expose a complete reproducibility manifest.
+- [x] Persist deterministic build limits and query modes with a validated policy digest in schema v16; omit cancellation callbacks and process-local revision preconditions.
+- [ ] Complete the source/image/data/profile/rule manifest with explicit architecture and module mapping, independently inspectable profile facts, and source/data content identities.
 - [x] Define and test cancellation and typed build/query error outcomes without publishing a cancelled staging generation.
 
 **Gate:** existing tests prove identity across independent service instances, install order, and portable snapshot reload; reject stale content and distinguish overlapping node namespaces; and resolve a stable PHI reference after hashing a cyclic value flow. The strict gate remains open until a true process-boundary determinism check, relocated-image remapping, complete durable anchors, collision evidence, and reproducibility manifest are implemented and tested.

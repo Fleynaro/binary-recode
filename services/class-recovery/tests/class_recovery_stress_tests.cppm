@@ -38,8 +38,8 @@ using recode::core::FunctionKey;
 using recode::core::PcodeOpcode;
 using recode::core::StorageLocation;
 using recode::services::class_recovery::tests::SemanticReportFunction;
-using recode::services::class_recovery::tests::schema_v12_snapshot_from_v15;
-using recode::services::class_recovery::tests::schema_v13_snapshot_from_v15;
+using recode::services::class_recovery::tests::schema_v12_snapshot_from_v16;
+using recode::services::class_recovery::tests::schema_v13_snapshot_from_v16;
 using recode::services::class_recovery::tests::verify_semantic_reports;
 using namespace recode::services::class_recovery::tests::fixture_oracle;
 namespace telemetry = recode::runtime::telemetry;
@@ -3224,7 +3224,7 @@ TEST(ClassRecoveryStress, SeparatesStaticTlsAndStackStorageOrigins) {
     ASSERT_TRUE(stack_group_view) << stack_group_view.error().message;
     EXPECT_EQ(stack_group_view->origin, model.object_groups[stack_writer_group].origin)
         << "A function-scoped frame origin belongs in the bounded group view returned to clients.";
-    const auto schema_v13_snapshot = schema_v13_snapshot_from_v15(*origin_snapshot);
+    const auto schema_v13_snapshot = schema_v13_snapshot_from_v16(*origin_snapshot);
     ASSERT_TRUE(schema_v13_snapshot)
         << "The schema-v13 migration fixture must remove current memory-state facts while preserving v13 origins.";
     const auto restored_v13_model = semantic_service->decode_snapshot(*schema_v13_snapshot);
@@ -3234,7 +3234,7 @@ TEST(ClassRecoveryStress, SeparatesStaticTlsAndStackStorageOrigins) {
     EXPECT_EQ((*restored_v13_model)->object_groups[global_group].origin,
               model.object_groups[global_group].origin)
         << "Schema 13 includes the origin facts introduced in its own compatibility boundary.";
-    const auto schema_v12_snapshot = schema_v12_snapshot_from_v15(*origin_snapshot);
+    const auto schema_v12_snapshot = schema_v12_snapshot_from_v16(*origin_snapshot);
     ASSERT_TRUE(schema_v12_snapshot)
         << "The v13 object-origin contract must preserve a valid migration path to schema 12.";
     const auto restored_v12_model = semantic_service->decode_snapshot(*schema_v12_snapshot);

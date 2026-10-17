@@ -2027,26 +2027,41 @@ export void verify_semantic_reports(
     return true;
 }
 
+/// Removes only the build-policy manifest to construct the schema-v15 compatibility boundary.
+/// @param snapshot Deterministic schema-v16 JSON emitted by the production semantic snapshot encoder.
+/// @return Schema-v15 bytes with all preexisting facts retained, or no value if the current shape is stale.
+export [[nodiscard]] std::optional<std::string> schema_v15_snapshot_from_v16(std::string snapshot) {
+    if (snapshot.find("\"schema\":16") == std::string::npos ||
+        !erase_json_property(snapshot, "build_policy_manifest"))
+        return std::nullopt;
+    const auto marker = snapshot.find("\"schema\":16");
+    if (marker == std::string::npos)
+        return std::nullopt;
+    snapshot.replace(marker, std::string_view{"\"schema\":16"}.size(), "\"schema\":15");
+    return snapshot;
+}
+
 /// Downgrades the current memory-state schema to v13, whose object views carried origins but no point-state facts.
-/// @param snapshot Deterministic schema-v15 JSON emitted by the production semantic snapshot encoder.
+/// @param snapshot Deterministic schema-v16 JSON emitted by the production semantic snapshot encoder.
 /// @return Compatible schema-v13 bytes without memory-state facts, or no value if the source schema is stale.
-export [[nodiscard]] std::optional<std::string> schema_v13_snapshot_from_v15(std::string snapshot) {
-    if (snapshot.find("\"schema\":15") == std::string::npos ||
+export [[nodiscard]] std::optional<std::string> schema_v13_snapshot_from_v16(std::string snapshot) {
+    if (snapshot.find("\"schema\":16") == std::string::npos ||
+        !erase_json_property(snapshot, "build_policy_manifest") ||
         !erase_json_property(snapshot, "external_lifetime_effect_contracts") ||
         !erase_json_property(snapshot, "memory_state_facts"))
         return std::nullopt;
-    const auto marker = snapshot.find("\"schema\":15");
+    const auto marker = snapshot.find("\"schema\":16");
     if (marker == std::string::npos)
         return std::nullopt;
-    snapshot.replace(marker, std::string_view{"\"schema\":15"}.size(), "\"schema\":13");
+    snapshot.replace(marker, std::string_view{"\"schema\":16"}.size(), "\"schema\":13");
     return snapshot;
 }
 
 /// Downgrades the current schema to v12, whose object views carried no origin or memory-state facts.
-/// @param snapshot Deterministic schema-v15 JSON emitted by the production semantic snapshot encoder.
+/// @param snapshot Deterministic schema-v16 JSON emitted by the production semantic snapshot encoder.
 /// @return Compatible schema-v12 bytes without v13/v14 facts, or no value if the source schema is stale.
-export [[nodiscard]] std::optional<std::string> schema_v12_snapshot_from_v15(std::string snapshot) {
-    auto schema_v13 = schema_v13_snapshot_from_v15(std::move(snapshot));
+export [[nodiscard]] std::optional<std::string> schema_v12_snapshot_from_v16(std::string snapshot) {
+    auto schema_v13 = schema_v13_snapshot_from_v16(std::move(snapshot));
     if (!schema_v13 || !erase_json_property(*schema_v13, "origin"))
         return std::nullopt;
     const auto marker = schema_v13->find("\"schema\":13");
@@ -2057,10 +2072,10 @@ export [[nodiscard]] std::optional<std::string> schema_v12_snapshot_from_v15(std
 }
 
 /// Produces a valid schema-v7 snapshot by removing fields introduced after that compatibility boundary.
-/// @param snapshot Deterministic schema-v15 JSON emitted by the production semantic snapshot encoder.
+/// @param snapshot Deterministic schema-v16 JSON emitted by the production semantic snapshot encoder.
 /// @return A compatible schema-v7 JSON value, or no value if the current encoding shape changed unexpectedly.
-[[nodiscard]] std::optional<std::string> schema_v7_snapshot_from_v15(std::string snapshot) {
-    const auto schema_v12 = schema_v12_snapshot_from_v15(std::move(snapshot));
+[[nodiscard]] std::optional<std::string> schema_v7_snapshot_from_v16(std::string snapshot) {
+    const auto schema_v12 = schema_v12_snapshot_from_v16(std::move(snapshot));
     if (!schema_v12)
         return std::nullopt;
     snapshot = *schema_v12;
@@ -2156,10 +2171,10 @@ export [[nodiscard]] std::optional<std::string> schema_v12_snapshot_from_v15(std
 }
 
 /// Downgrades a current snapshot to schema v10 while preserving all facts that schema v10 understood.
-/// @param snapshot Deterministic schema-v15 JSON emitted by the production encoder.
+/// @param snapshot Deterministic schema-v16 JSON emitted by the production encoder.
 /// @return Valid schema-v10 JSON with schema-v11/v12 additions removed, or no value on shape mismatch.
-[[nodiscard]] std::optional<std::string> schema_v10_snapshot_from_v15(std::string snapshot) {
-    const auto schema_v12 = schema_v12_snapshot_from_v15(std::move(snapshot));
+[[nodiscard]] std::optional<std::string> schema_v10_snapshot_from_v16(std::string snapshot) {
+    const auto schema_v12 = schema_v12_snapshot_from_v16(std::move(snapshot));
     if (!schema_v12)
         return std::nullopt;
     snapshot = *schema_v12;
@@ -2203,10 +2218,10 @@ export [[nodiscard]] std::optional<std::string> schema_v12_snapshot_from_v15(std
 }
 
 /// Produces a schema-v11 snapshot by removing only the v12 observed-layout shape tables and object references.
-/// @param snapshot Deterministic schema-v15 JSON emitted by the production semantic snapshot encoder.
+/// @param snapshot Deterministic schema-v16 JSON emitted by the production semantic snapshot encoder.
 /// @return Valid schema-v11 JSON retaining all earlier projections, or no value when the encoding shape changed.
-[[nodiscard]] std::optional<std::string> schema_v11_snapshot_from_v15(std::string snapshot) {
-    const auto schema_v12 = schema_v12_snapshot_from_v15(std::move(snapshot));
+[[nodiscard]] std::optional<std::string> schema_v11_snapshot_from_v16(std::string snapshot) {
+    const auto schema_v12 = schema_v12_snapshot_from_v16(std::move(snapshot));
     if (!schema_v12)
         return std::nullopt;
     snapshot = *schema_v12;
@@ -2452,7 +2467,7 @@ TEST(ClassRecoveryServiceTest, BuildsAndRoundTripsAnEmptyProgram) {
     // Older durable models called this pointer-transfer metric fixed-point rounds; keep them readable after the
     // contract corrects the name without pretending their stored count came from a global solver.
     auto legacy_schema = *encoded;
-    const auto schema_v12 = schema_v12_snapshot_from_v15(std::move(legacy_schema));
+    const auto schema_v12 = schema_v12_snapshot_from_v16(std::move(legacy_schema));
     ASSERT_TRUE(schema_v12);
     legacy_schema = *schema_v12;
     const auto schema_marker = legacy_schema.find("\"schema\":12");
@@ -2591,7 +2606,7 @@ TEST(ClassRecoveryHypothesisTest, ReplacesAndRemovesSameTypeAndFieldLayoutHypoth
 
     const auto encoded = service->encode_snapshot(**applied);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":15"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":16"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->model_id, (*applied)->model_id);
@@ -2700,7 +2715,7 @@ TEST(ClassRecoverySnapshotTest, PreservesContextAndBitRangeOnStructuredFrontiers
     EXPECT_EQ(restored.bit_range->begin_bit, 3U);
     EXPECT_EQ(restored.bit_range->end_bit, 10U);
 
-    auto prior_schema_result = schema_v12_snapshot_from_v15(*encoded);
+    auto prior_schema_result = schema_v12_snapshot_from_v16(*encoded);
     ASSERT_TRUE(prior_schema_result);
     auto prior_schema = *prior_schema_result;
     const auto schema_marker = prior_schema.find("\"schema\":12");
@@ -2915,6 +2930,107 @@ TEST(ClassRecoveryIdentityTest, MachineEffectProfileChangeInvalidatesFunctionCon
     EXPECT_NE((*original_model)->functions.front().function_content_id,
               (*replacement_model)->functions.front().function_content_id);
     EXPECT_NE((*original_model)->model_id, (*replacement_model)->model_id);
+}
+
+/// Verifies deterministic build controls survive snapshots without being confused with semantic-result identity.
+/// The same small graph is analyzed under two nonbinding work budgets, so its facts stay identical while the
+/// persisted policy fingerprint changes; schema-v15 migration intentionally reports the formerly absent policy as
+/// unknown instead of inventing default settings.
+TEST(ClassRecoverySnapshotTest, PersistsAndValidatesBuildPolicyManifest) {
+    telemetry::SpanCaptureScope spans;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    constexpr std::uint64_t entry = 0x80fe00U;
+    const auto graph = global_dfg->build_function(arithmetic_fixture(entry));
+    ASSERT_TRUE(graph) << graph.error().message;
+
+    ClassRecoveryBuildPolicy first_policy;
+    first_policy.maximum_work_items = 10000000U;
+    first_policy.query.maximum_visited_states = 2048U;
+    first_policy.query.maximum_call_depth = 5U;
+    const auto first_model = service->build(*global_dfg, "policy-manifest-v1", first_policy);
+    ASSERT_TRUE(first_model) << first_model.error().message;
+    ASSERT_TRUE((*first_model)->build_policy_manifest);
+    const auto& captured = *(*first_model)->build_policy_manifest;
+    EXPECT_EQ(captured.maximum_work_items, first_policy.maximum_work_items);
+    EXPECT_EQ(captured.query_maximum_visited_states, first_policy.query.maximum_visited_states);
+    EXPECT_EQ(captured.query_maximum_call_depth, first_policy.query.maximum_call_depth);
+    EXPECT_EQ(captured.query_return_resolution_mode, first_policy.query.return_resolution_mode);
+    EXPECT_TRUE(captured.allow_partial_results);
+    EXPECT_TRUE(captured.policy_id.starts_with("psm-build-policy-sha256-v1-"));
+
+    const auto encoded = service->encode_snapshot(**first_model);
+    ASSERT_TRUE(encoded) << encoded.error().message;
+    EXPECT_NE(encoded->find("\"schema\":16"), std::string::npos);
+    const auto decoded = service->decode_snapshot(*encoded);
+    ASSERT_TRUE(decoded) << decoded.error().message;
+    ASSERT_TRUE((*decoded)->build_policy_manifest);
+    EXPECT_EQ(*(*decoded)->build_policy_manifest, captured)
+        << "Snapshot reload must preserve the exact deterministic analysis controls and their fingerprint.";
+
+    auto equivalent_policy = first_policy;
+    ++equivalent_policy.maximum_work_items;
+    const auto equivalent_model = service->build(*global_dfg, "policy-manifest-v1", equivalent_policy);
+    ASSERT_TRUE(equivalent_model) << equivalent_model.error().message;
+    ASSERT_TRUE((*equivalent_model)->build_policy_manifest);
+    EXPECT_EQ((*equivalent_model)->model_id, (*first_model)->model_id)
+        << "Equivalent published facts keep one semantic model identity even if a nonbinding budget differs.";
+    EXPECT_NE((*equivalent_model)->build_policy_manifest->policy_id, captured.policy_id)
+        << "The separate build-policy identity records how those equal facts were obtained.";
+
+    auto tampered_policy = *encoded;
+    const auto work_limit_marker = tampered_policy.find("\"maximum_work_items\":");
+    ASSERT_NE(work_limit_marker, std::string::npos);
+    const auto work_limit_start = work_limit_marker + std::string_view{"\"maximum_work_items\":"}.size();
+    const auto work_limit_end = tampered_policy.find_first_not_of("0123456789", work_limit_start);
+    ASSERT_NE(work_limit_end, std::string::npos);
+    tampered_policy.replace(work_limit_start, work_limit_end - work_limit_start, "10000001");
+    const auto rejected_tampering = service->decode_snapshot(tampered_policy);
+    ASSERT_FALSE(rejected_tampering);
+    EXPECT_EQ(rejected_tampering.error().code, recode::core::DiagnosticCode::invalid_argument)
+        << "A persisted policy row cannot be edited without also invalidating its manifest digest.";
+
+    auto inconsistent_model = **first_model;
+    ++inconsistent_model.build_policy_manifest->maximum_occurrences;
+    const auto rejected_encoding = service->encode_snapshot(inconsistent_model);
+    ASSERT_FALSE(rejected_encoding);
+    EXPECT_EQ(rejected_encoding.error().code, recode::core::DiagnosticCode::invalid_argument)
+        << "In-memory policy edits must be caught before publishing a snapshot.";
+
+    const auto prior_schema = schema_v15_snapshot_from_v16(*encoded);
+    ASSERT_TRUE(prior_schema);
+    const auto migrated = service->decode_snapshot(*prior_schema);
+    ASSERT_TRUE(migrated) << migrated.error().message;
+    EXPECT_FALSE((*migrated)->build_policy_manifest)
+        << "Schema v15 did not record these controls, so migration must preserve their unknown status.";
+    EXPECT_EQ((*migrated)->model_id, (*first_model)->model_id)
+        << "Adding provenance metadata does not reinterpret the semantic rows in an older snapshot.";
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        if (span.name != "class_recovery.decode_snapshot" || span.outcome != "error")
+            return false;
+        return std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+            return attribute.key == "recode.error.stage" &&
+                   std::get_if<std::string>(&attribute.value) &&
+                   *std::get_if<std::string>(&attribute.value) == "validate_build_policy_manifest";
+        });
+    })) << "Tampered manifest metadata must leave a typed diagnostic on the snapshot boundary span.";
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        if (span.name != "class_recovery.decode_snapshot" || span.outcome != "ok")
+            return false;
+        return std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+            return attribute.key == "class_recovery.build_policy_manifest_present" &&
+                   std::get_if<bool>(&attribute.value) && *std::get_if<bool>(&attribute.value);
+        });
+    })) << "Current snapshot reloads report that deterministic build-policy provenance is available.";
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        if (span.name != "class_recovery.encode_snapshot" || span.outcome != "error")
+            return false;
+        return std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+            return attribute.key == "recode.error.stage" &&
+                   std::get_if<std::string>(&attribute.value) &&
+                   *std::get_if<std::string>(&attribute.value) == "validate_build_policy_manifest";
+        });
+    })) << "The encode span identifies policy-manifest validation failures at the snapshot boundary.";
 }
 
 /// Confirms that snapshot decoding rejects malformed external bytes before any model tables are exposed.
@@ -3175,15 +3291,15 @@ TEST(ClassRecoveryGuardContextIntegration, KeepsTypedDiscriminatorAtomsFunctionS
     EXPECT_EQ(reloaded.guard_alternatives.front().predicates.front().controlling_edge,
               reloaded.typed_predicates.front().controlling_edge);
 
-    EXPECT_NE(encoded->find("\"schema\":15"), std::string::npos);
-    const auto schema_v12 = schema_v12_snapshot_from_v15(*encoded);
+    EXPECT_NE(encoded->find("\"schema\":16"), std::string::npos);
+    const auto schema_v12 = schema_v12_snapshot_from_v16(*encoded);
     ASSERT_TRUE(schema_v12);
     const auto decoded_v12 = service->decode_snapshot(*schema_v12);
     ASSERT_TRUE(decoded_v12) << decoded_v12.error().message;
     EXPECT_TRUE(std::ranges::all_of((*decoded_v12)->object_groups, [](const SemanticObjectGroup& group) {
         return !group.origin;
     })) << "Schema 12 predates durable storage-origin facts, so decoding cannot fabricate them.";
-    const auto schema_v11 = schema_v11_snapshot_from_v15(*encoded);
+    const auto schema_v11 = schema_v11_snapshot_from_v16(*encoded);
     ASSERT_TRUE(schema_v11);
     const auto decoded_v11 = service->decode_snapshot(*schema_v11);
     ASSERT_TRUE(decoded_v11) << decoded_v11.error().message;
@@ -3191,7 +3307,7 @@ TEST(ClassRecoveryGuardContextIntegration, KeepsTypedDiscriminatorAtomsFunctionS
     EXPECT_TRUE(std::ranges::all_of((*decoded_v11)->object_groups, [](const SemanticObjectGroup& group) {
         return !group.observed_layout_shape;
     })) << "Schema 11 reload keeps field evidence but does not fabricate shape candidates.";
-    const auto legacy_snapshot = schema_v7_snapshot_from_v15(*encoded);
+    const auto legacy_snapshot = schema_v7_snapshot_from_v16(*encoded);
     ASSERT_TRUE(legacy_snapshot)
         << "The fixture must remove schema-v8 routes, schema-v9/v10 scalar facts, schema-v11 projections, and schema-v12 layout shapes before it is labelled schema 7.";
     EXPECT_EQ(legacy_snapshot->find("\"guard_alternatives\":"), std::string::npos);
@@ -3425,7 +3541,7 @@ TEST(ClassRecoveryGuardContextIntegration, RetainsMaskedGuardOperandAndConstantM
 
     const auto encoded = service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":15"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":16"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     const auto& restored = (*decoded)->contexts[field->context_id];
@@ -3560,7 +3676,7 @@ TEST(ClassRecoveryAddressExpressionIntegration, ReplacingThunkDeltaRebasesFields
 
     const auto before_snapshot = service->encode_snapshot(*before_model);
     ASSERT_TRUE(before_snapshot) << before_snapshot.error().message;
-    EXPECT_NE(before_snapshot->find("\"schema\":15"), std::string::npos);
+    EXPECT_NE(before_snapshot->find("\"schema\":16"), std::string::npos);
     const auto before_decoded = service->decode_snapshot(*before_snapshot);
     ASSERT_TRUE(before_decoded) << before_decoded.error().message;
     EXPECT_EQ((*before_decoded)->model_id, before_model->model_id)
@@ -3571,7 +3687,7 @@ TEST(ClassRecoveryAddressExpressionIntegration, ReplacingThunkDeltaRebasesFields
     EXPECT_TRUE(std::ranges::any_of((*before_decoded)->relations, [](const SemanticRelationFact& row) {
         return row.kind == SemanticRelationKind::subobject && row.byte_displacement == 0x10;
     })) << "The durable snapshot also retains its normalized positive adjusted-view relation.";
-    const auto legacy_snapshot = schema_v7_snapshot_from_v15(*before_snapshot);
+    const auto legacy_snapshot = schema_v7_snapshot_from_v16(*before_snapshot);
     ASSERT_TRUE(legacy_snapshot);
     EXPECT_EQ(legacy_snapshot->find("byte_displacement"), std::string::npos);
     const auto legacy_model = service->decode_snapshot(*legacy_snapshot);
@@ -3866,7 +3982,7 @@ TEST(ClassRecoveryAddressExpressionIntegration, ComposesAdjustorDeltaAcrossCallA
 
     const auto before_snapshot = service->encode_snapshot(*before_model);
     ASSERT_TRUE(before_snapshot) << before_snapshot.error().message;
-    EXPECT_NE(before_snapshot->find("\"schema\":15"), std::string::npos);
+    EXPECT_NE(before_snapshot->find("\"schema\":16"), std::string::npos);
     const auto before_decoded = service->decode_snapshot(*before_snapshot);
     ASSERT_TRUE(before_decoded) << before_decoded.error().message;
     EXPECT_TRUE(std::ranges::any_of((*before_decoded)->fields, [&](const auto& field) {
@@ -3875,7 +3991,7 @@ TEST(ClassRecoveryAddressExpressionIntegration, ComposesAdjustorDeltaAcrossCallA
                field.projection_actual_occurrence == before_argument->source_occurrence &&
                field.projection_byte_displacement == -0x10;
     })) << "Schema 11 persists the source row, callsite, and exact rebasing delta.";
-    const auto schema_v10 = schema_v10_snapshot_from_v15(*before_snapshot);
+    const auto schema_v10 = schema_v10_snapshot_from_v16(*before_snapshot);
     ASSERT_TRUE(schema_v10);
     const auto decoded_v10 = service->decode_snapshot(*schema_v10);
     ASSERT_TRUE(decoded_v10) << decoded_v10.error().message;

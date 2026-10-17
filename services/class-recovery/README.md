@@ -69,10 +69,13 @@ operations, CFG, and memory-access layout. Function fingerprints use the v2 form
 The model ID folds canonical model facts through a bounded-memory SHA-256 chain and excludes process-local revision
 counters; equivalent final facts therefore keep the same identity across graph installation order and unrelated image
 revision changes, while a body, ABI/effect profile, field, context, resolved-target, or active hypothesis change produces
-a different identity. The semantic snapshot writer emits schema v14 while retaining read compatibility with schemas
-v2-v14. Schema v13 persists address-space-qualified absolute and TLS storage origins plus function-scoped stack-frame
-origins; schema v14 adds exact reaching-store state alternatives at queried access points. Older snapshots reload
-without fabricating facts introduced by later schemas. Schema v11 preserves exact caller-relative field projections with their source field row, callsite, and signed
+a different identity. The semantic snapshot writer emits schema v16 while retaining read compatibility with schemas
+v2-v16. Schema v13 persists address-space-qualified absolute and TLS storage origins plus function-scoped stack-frame
+origins; schema v14 adds exact reaching-store state alternatives at queried access points; schema v15 adds external
+lifetime-effect contracts; schema v16 persists the deterministic build limits and query modes with a separate policy
+digest. The policy manifest excludes callbacks and process-local revision preconditions, and does not alter the semantic
+fact model ID. Older snapshots reload without fabricating facts or settings introduced by later schemas. Schema v11
+preserves exact caller-relative field projections with their source field row, callsite, and signed
 receiver adjustment. Guard contexts preserve disjunctive route alternatives and conjunctive atoms
 per route instead of reducing a nested path to a flat, ambiguous edge list. Typed guard atoms also unwrap bounded
 width-preserving COPY/CAST and constant INT_AND chains, retaining the original SSA source and composed bit mask as

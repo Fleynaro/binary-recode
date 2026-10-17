@@ -458,6 +458,82 @@ private:
     std::uint64_t chunk_count_{};
 };
 
+/// Hashes every reproducibility-relevant build-policy field while omitting callbacks and pinned runtime revisions.
+/// @param policy Captured policy snapshot whose numerical limits and proof modes must be stable across reload.
+/// @return Versioned digest used to detect malformed or stale policy metadata in a semantic snapshot.
+[[nodiscard]] std::string make_build_policy_manifest_id(const SemanticBuildPolicyManifest& policy) {
+    StableIdentityAccumulator identity;
+    identity.component("recode.program_semantic_model.build_policy.v1");
+    identity.integer(policy.maximum_functions);
+    identity.integer(policy.maximum_occurrences);
+    identity.integer(policy.maximum_field_observations);
+    identity.integer(policy.maximum_value_flow_queries);
+    identity.integer(policy.maximum_work_items);
+    identity.integer(policy.maximum_static_dispatch_feedback_rounds);
+    identity.integer(policy.maximum_pointer_depth);
+    identity.integer(policy.maximum_pointer_transfer_depth);
+    identity.integer(policy.maximum_address_expression_depth);
+    identity.integer(policy.query_maximum_visited_states);
+    identity.integer(policy.query_maximum_call_depth);
+    identity.integer(policy.query_maximum_materialized_call_chain_depth);
+    identity.integer(policy.query_maximum_alias_candidates);
+    identity.integer(policy.query_maximum_pointer_dereference_depth);
+    identity.integer(policy.query_include_unknown_remainders ? 1U : 0U);
+    identity.integer(std::to_underlying(policy.query_exit_policy));
+    identity.integer(std::to_underlying(policy.query_return_resolution_mode));
+    identity.integer(policy.allow_partial_results ? 1U : 0U);
+    return "psm-build-policy-sha256-v1-" + identity.finish();
+}
+
+/// Copies only deterministic semantic controls; live cancellation and revision preconditions are build mechanics.
+/// @param policy Caller policy validated before any source graph is acquired.
+/// @return Value-only policy manifest safe to persist with the resulting model generation.
+[[nodiscard]] SemanticBuildPolicyManifest make_build_policy_manifest(const ClassRecoveryBuildPolicy& policy) {
+    SemanticBuildPolicyManifest manifest;
+    manifest.maximum_functions = policy.maximum_functions;
+    manifest.maximum_occurrences = policy.maximum_occurrences;
+    manifest.maximum_field_observations = policy.maximum_field_observations;
+    manifest.maximum_value_flow_queries = policy.maximum_value_flow_queries;
+    manifest.maximum_work_items = policy.maximum_work_items;
+    manifest.maximum_static_dispatch_feedback_rounds = policy.maximum_static_dispatch_feedback_rounds;
+    manifest.maximum_pointer_depth = policy.maximum_pointer_depth;
+    manifest.maximum_pointer_transfer_depth = policy.maximum_pointer_transfer_depth;
+    manifest.maximum_address_expression_depth = policy.maximum_address_expression_depth;
+    manifest.query_maximum_visited_states = policy.query.maximum_visited_states;
+    manifest.query_maximum_call_depth = policy.query.maximum_call_depth;
+    manifest.query_maximum_materialized_call_chain_depth = policy.query.maximum_materialized_call_chain_depth;
+    manifest.query_maximum_alias_candidates = policy.query.maximum_alias_candidates;
+    manifest.query_maximum_pointer_dereference_depth = policy.query.maximum_pointer_dereference_depth;
+    manifest.query_include_unknown_remainders = policy.query.include_unknown_remainders;
+    manifest.query_exit_policy = policy.query.exit_policy;
+    manifest.query_return_resolution_mode = policy.query.return_resolution_mode;
+    manifest.allow_partial_results = policy.allow_partial_results;
+    manifest.policy_id = make_build_policy_manifest_id(manifest);
+    return manifest;
+}
+
+/// Rejects incomplete or modified persisted policy metadata before exposing a decoded model.
+/// @param policy Optional durable build controls from a semantic snapshot; absent denotes a pre-manifest schema.
+/// @return True for legacy absence or for a complete positive-limit policy whose digest matches its fields.
+[[nodiscard]] bool valid_build_policy_manifest(
+    const std::optional<SemanticBuildPolicyManifest>& policy) {
+    if (!policy)
+        return true;
+    const auto& value = *policy;
+    return value.maximum_functions != 0U && value.maximum_occurrences != 0U &&
+           value.maximum_field_observations != 0U && value.maximum_value_flow_queries != 0U &&
+           value.maximum_work_items != 0U && value.maximum_static_dispatch_feedback_rounds != 0U &&
+           value.maximum_pointer_depth != 0U && value.maximum_pointer_transfer_depth != 0U &&
+           value.maximum_address_expression_depth != 0U && value.query_maximum_visited_states != 0U &&
+           value.maximum_static_dispatch_feedback_rounds <= semantic_static_dispatch_feedback_round_limit &&
+           value.query_maximum_call_depth != 0U &&
+           std::to_underlying(value.query_exit_policy) <=
+               std::to_underlying(GlobalDfgExitPolicy::all_reachable_paths_including_divergence) &&
+           std::to_underlying(value.query_return_resolution_mode) <=
+               std::to_underlying(GlobalDfgReturnResolutionMode::recursive_reference) &&
+           value.policy_id == make_build_policy_manifest_id(value);
+}
+
 /// Computes a model identity from stable source content and resolved semantic inputs, excluding mutable epochs.
 /// @param model Fully assembled staging model before query postings are built.
 /// @return Versioned identity stable across process order and equivalent Global DFG snapshot revisions.
@@ -2747,6 +2823,7 @@ public:
 
         auto model = std::make_shared<ProgramSemanticModel>();
         model->program_identity = std::string{program_identity};
+        model->build_policy_manifest = make_build_policy_manifest(policy);
         model->external_lifetime_effect_contracts = policy.external_lifetime_effect_contracts;
         std::ranges::sort(model->external_lifetime_effect_contracts, [](const auto& left, const auto& right) {
             return std::tuple{left.target_entry.space.name(), left.target_entry.offset, left.contract_id} <
@@ -7593,6 +7670,16 @@ public:
     [[nodiscard]] Result<std::string> encode_snapshot(const ProgramSemanticModel& model) const override {
         telemetry::Span span{"class_recovery.encode_snapshot", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "class_recovery"};
+        span.attribute("class_recovery.build_policy_manifest_present",
+                       model.build_policy_manifest.has_value());
+        if (!valid_build_policy_manifest(model.build_policy_manifest)) {
+            const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                           "Semantic build-policy manifest is incomplete or has a stale digest");
+            span.fail(error, "validate_build_policy_manifest");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery",
+                                      "validate_build_policy_manifest", error);
+            return std::unexpected(error);
+        }
         auto encoded = encode_semantic_snapshot(model);
         if (!encoded) {
             span.fail(encoded.error(), "encode_snapshot");
@@ -7619,6 +7706,16 @@ public:
                                       decoded.error());
             return std::unexpected(decoded.error());
         }
+        if (!valid_build_policy_manifest((*decoded)->build_policy_manifest)) {
+            const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                           "Semantic snapshot has an invalid build-policy manifest");
+            span.fail(error, "validate_build_policy_manifest");
+            telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery",
+                                      "validate_build_policy_manifest", error);
+            return std::unexpected(error);
+        }
+        span.attribute("class_recovery.build_policy_manifest_present",
+                       (*decoded)->build_policy_manifest.has_value());
         span.attribute("class_recovery.function_count",
                        static_cast<std::int64_t>((*decoded)->functions.size()));
         span.attribute("class_recovery.field_count", static_cast<std::int64_t>((*decoded)->fields.size()));
