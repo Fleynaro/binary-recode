@@ -8039,6 +8039,12 @@ private:
             !convention_register_effect(*graph.calling_convention_profile, location.storage).first)
             return nullptr;
 
+        // Exceptional and non-returning edges carry control facts that a value-only relay cannot discharge.
+        if (std::ranges::any_of(graph.cfg_edges, [](const GlobalDfgCfgEdge& edge) {
+                return edge.transfer_kind != GlobalDfgControlTransferKind::normal;
+            }))
+            return nullptr;
+
         // Machine-level preservation is stronger than a same-named local register write: this relay cannot
         // manufacture an output for a storage slice that its own established ABI says is preserved.
         if (graph.effect_profile && graph.effect_profile->convention_is_established &&
@@ -8064,8 +8070,7 @@ private:
             call_block->operations.size() != 1U || call_block->operations.front() != call_operation.id ||
             call_block->successors.size() != 1U || return_block->operations.size() != 1U ||
             return_block->operations.front() != return_operation.id || !return_block->successors.empty() ||
-            (call_operation.low_pcode.opcode != PcodeOpcode::call &&
-             call_operation.low_pcode.opcode != PcodeOpcode::call_ind) ||
+            call_operation.low_pcode.opcode != PcodeOpcode::call ||
             return_operation.low_pcode.opcode != PcodeOpcode::return_op ||
             boundary.operation != call_operation.id ||
             boundary.kind != GlobalDfgCallKind::direct || !boundary.direct_target)

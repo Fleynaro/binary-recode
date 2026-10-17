@@ -102,6 +102,17 @@ public:
         return append(operation(PcodeOpcode::call, std::nullopt, {storage("const", target_entry)}), flow);
     }
 
+    /// Appends an indirect call whose target is a Low P-code storage value resolved by an analysis target overlay.
+    /// @param target_value Value containing the function address; constant-space values model a fixed indirect slot.
+    /// @return Assigned address of the indirect-call instruction.
+    std::uint64_t indirect_call(StorageLocation target_value) {
+        FlowInfo flow;
+        flow.kind = FlowKind::indirect_call;
+        flow.indirect_target = target_value;
+        flow.has_fallthrough = true;
+        return append(operation(PcodeOpcode::call_ind, std::nullopt, {std::move(target_value)}), flow);
+    }
+
     /// Appends a terminal Low P-code RETURN operation.
     /// @return Assigned address of the return instruction.
     std::uint64_t return_from_function() {
@@ -1296,6 +1307,237 @@ TEST(GlobalDfgReturnRelaySummaries, PureReturnCycleProducesUnknownWithoutCyclicS
                           std::get<std::string>(attribute.value) == "cycle";
                });
     }));
+}
+
+/// Verifies a direct outer call is not accelerated through an indirect call hidden inside its callee.
+/// The target overlay selects one concrete leaf, and both the iterative default and recursive reference must retain
+/// the same leaf return value and exact relay provenance without claiming the indirect boundary was a direct relay.
+TEST(GlobalDfgReturnRelaySummaries, IndirectInnerCallFallsBackToTheGeneralResolver) {
+    constexpr std::uint64_t leaf_entry = 0x24100U;
+    constexpr std::uint64_t relay_entry = 0x24200U;
+    constexpr std::uint64_t caller_entry = 0x24300U;
+    constexpr std::uint64_t returned_constant = 0x4d31U;
+    const auto rax = storage("register", 0U, 8U);
+    const auto observed = storage("unique", 0x20U, 8U);
+    AbiCallingConventionProfile return_profile;
+    return_profile.id = "indirect-return-relay-v1";
+    return_profile.compiler_spec_id = "fixture-abi";
+    return_profile.return_register_slots.push_back(
+        AbiRegisterSlot{0U, AbiValueClass::integer_or_pointer, rax});
+    return_profile.stack_argument_alignment = 16U;
+
+    LowPcodeFixture leaf_fixture{"indirect_return_leaf", leaf_entry};
+    leaf_fixture.emit(operation(PcodeOpcode::copy, rax, {storage("const", returned_constant, 8U)}));
+    leaf_fixture.return_from_function();
+    auto leaf = leaf_fixture.finish();
+    leaf.calling_convention_profile = return_profile;
+
+    LowPcodeFixture relay_fixture{"indirect_return_relay", relay_entry};
+    relay_fixture.indirect_call(storage("const", leaf_entry, 8U));
+    relay_fixture.return_from_function();
+    auto relay = relay_fixture.finish();
+    relay.calling_convention_profile = return_profile;
+
+    LowPcodeFixture caller_fixture{"indirect_return_caller", caller_entry};
+    caller_fixture.call(relay_entry);
+    caller_fixture.emit(operation(PcodeOpcode::copy, observed, {rax}));
+    caller_fixture.return_from_function();
+    auto caller = caller_fixture.finish();
+    caller.calling_convention_profile = return_profile;
+
+    GlobalDataFlowService service;
+    const auto leaf_graph = service.build_function(leaf);
+    ASSERT_TRUE(leaf_graph);
+    const auto relay_graph = service.build_function(relay);
+    ASSERT_TRUE(relay_graph);
+    const auto caller_graph = service.build_function(caller);
+    ASSERT_TRUE(caller_graph);
+    const auto indirect_call = std::ranges::find((*relay_graph)->call_boundaries, GlobalDfgCallKind::indirect,
+                                                 &GlobalDfgCallBoundary::kind);
+    ASSERT_NE(indirect_call, (*relay_graph)->call_boundaries.end());
+    ASSERT_TRUE(service.update_call_targets(indirect_call->id, {leaf.function.key}, false));
+    const auto* outer_call = find_direct_call(**caller_graph, relay_entry);
+    ASSERT_NE(outer_call, nullptr);
+    const auto outer_call_effect = std::ranges::find_if((*caller_graph)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::call_effect && value.call_site == outer_call->id &&
+               value.storage == rax;
+    });
+    ASSERT_NE(outer_call_effect, (*caller_graph)->values.end());
+    const auto leaf_output = std::ranges::find_if((*leaf_graph)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::operation_output && value.storage == rax;
+    });
+    ASSERT_NE(leaf_output, (*leaf_graph)->values.end());
+    ASSERT_TRUE(leaf_output->defining_operation);
+    const auto leaf_writer = std::ranges::find((*leaf_graph)->operations, *leaf_output->defining_operation,
+                                               &GlobalDfgOperation::id);
+    ASSERT_NE(leaf_writer, (*leaf_graph)->operations.end());
+    ASSERT_EQ(leaf_writer->low_pcode.inputs.size(), 1U);
+    EXPECT_EQ(leaf_writer->low_pcode.inputs.front().offset, returned_constant);
+    telemetry::SpanCaptureScope span_capture;
+    const auto accelerated = service.resolve_call_output(outer_call->id, GlobalDfgLocation{rax, false, {}});
+    ASSERT_TRUE(accelerated);
+    GlobalDfgQueryPolicy recursive_reference_policy;
+    recursive_reference_policy.return_resolution_mode = GlobalDfgReturnResolutionMode::recursive_reference;
+    const auto reference = service.resolve_call_output(
+        outer_call->id, GlobalDfgLocation{rax, false, {}}, recursive_reference_policy);
+    ASSERT_TRUE(reference);
+    EXPECT_FALSE(accelerated->has_unresolved_remainder) << accelerated->incomplete_reason;
+    EXPECT_EQ(accelerated->has_unresolved_remainder, reference->has_unresolved_remainder);
+    EXPECT_EQ(accelerated->incomplete_reason, reference->incomplete_reason);
+    ASSERT_EQ(accelerated->alternatives.size(), 1U);
+    ASSERT_EQ(reference->alternatives.size(), accelerated->alternatives.size());
+    const auto& returned = accelerated->alternatives.front();
+    EXPECT_EQ(returned.value.kind, GlobalDfgValueKind::operation_output);
+    EXPECT_EQ(returned.value.function, std::optional<FunctionKey>{leaf.function.key});
+    EXPECT_EQ(returned.value.graph_version, (*leaf_graph)->graph_version);
+    EXPECT_EQ(returned.value.value_id, leaf_output->id);
+    EXPECT_EQ(returned.value.kind, reference->alternatives.front().value.kind);
+    EXPECT_EQ(returned.value.function, reference->alternatives.front().value.function);
+    EXPECT_EQ(returned.value.graph_version, reference->alternatives.front().value.graph_version);
+    EXPECT_EQ(returned.value.value_id, reference->alternatives.front().value.value_id);
+    EXPECT_EQ(returned.guard, reference->alternatives.front().guard);
+    EXPECT_EQ(returned.certainty, reference->alternatives.front().certainty);
+    EXPECT_EQ(returned.provenance, reference->alternatives.front().provenance);
+    EXPECT_FALSE(returned.provenance.empty());
+    EXPECT_FALSE(std::ranges::any_of(span_capture.spans(), [](const auto& captured) {
+        return captured.name == "global_dfg.solve_return_relay_chain";
+    })) << "The indirect inner boundary must use the general resolver instead of the direct-relay fast path.";
+
+    // The machine report shows that one known indirect candidate returns through the real transit CALL/RETURN body.
+    report::verify_function_report(
+        service, "IndirectInnerCallFallsBackToTheGeneralResolver",
+        "A direct caller invokes a transit function whose only child is a CALLIND with one analysis-owned target. "
+        "The child returns a constant through RAX, and the outer result keeps that exact target and continuation.",
+        {{caller, *caller_graph, {{"register:0x0:8", "RAX"}}, "uint64_t indirect_return_caller(void) {\n"
+                                                               "    return indirect_return_relay();\n"
+                                                               "}"},
+         {relay, *relay_graph, {{"register:0x0:8", "RAX"}}, "uint64_t indirect_return_relay(void) {\n"
+                                                               "    return indirect_target();\n"
+                                                               "}"},
+         {leaf, *leaf_graph, {{"register:0x0:8", "RAX"}}, "uint64_t indirect_return_leaf(void) {\n"
+                                                              "    return 0x4d31;\n"
+                                                              "}"}},
+        {"The caller's RAX result reaches the concrete leaf value through one resolved indirect target.",
+         "The outer direct call does not classify the indirect child boundary as an exact direct relay."},
+        false, {}, {},
+        {GlobalDfgSliceOrigin{caller.function.key, outer_call_effect->id, false, (*caller_graph)->graph_version}});
+}
+
+/// Verifies an explicit exception edge prevents a CALL/RETURN body from entering the value-only relay accelerator.
+/// A provider can model both normal completion and an exceptional transfer from the same call instruction, so the
+/// general resolver must retain the CFG route and its uncertainty even when both paths reach one RETURN block.
+TEST(GlobalDfgReturnRelaySummaries, ExceptionalEdgeDisqualifiesReturnRelaySummary) {
+    constexpr std::uint64_t leaf_entry = 0x24400U;
+    constexpr std::uint64_t relay_entry = 0x24500U;
+    constexpr std::uint64_t caller_entry = 0x24600U;
+    constexpr std::uint64_t returned_constant = 0x8e21U;
+    const auto rax = storage("register", 0U, 8U);
+    const auto observed = storage("unique", 0x20U, 8U);
+    AbiCallingConventionProfile return_profile;
+    return_profile.id = "exceptional-return-relay-v1";
+    return_profile.compiler_spec_id = "fixture-abi";
+    return_profile.return_register_slots.push_back(
+        AbiRegisterSlot{0U, AbiValueClass::integer_or_pointer, rax});
+    return_profile.stack_argument_alignment = 16U;
+
+    LowPcodeFixture leaf_fixture{"exceptional_return_leaf", leaf_entry};
+    leaf_fixture.emit(operation(PcodeOpcode::copy, rax, {storage("const", returned_constant, 8U)}));
+    leaf_fixture.return_from_function();
+    auto leaf = leaf_fixture.finish();
+    leaf.calling_convention_profile = return_profile;
+
+    LowPcodeFixture relay_fixture{"exceptional_return_relay", relay_entry};
+    relay_fixture.call(leaf_entry);
+    relay_fixture.return_from_function();
+    auto relay = relay_fixture.finish();
+    relay.calling_convention_profile = return_profile;
+    relay.explicit_successors.push_back(GlobalDfgControlSuccessor{
+        Address{AddressSpaceId{"ram"}, relay_entry}, Address{AddressSpaceId{"ram"}, relay_entry + 1U},
+        GlobalDfgEdgePredicate::unknown, std::nullopt, "unknown(exceptional_completion)",
+        GlobalDfgControlTransferKind::exceptional});
+
+    LowPcodeFixture caller_fixture{"exceptional_return_caller", caller_entry};
+    caller_fixture.call(relay_entry);
+    caller_fixture.emit(operation(PcodeOpcode::copy, observed, {rax}));
+    caller_fixture.return_from_function();
+    auto caller = caller_fixture.finish();
+    caller.calling_convention_profile = return_profile;
+
+    GlobalDataFlowService service;
+    const auto leaf_graph = service.build_function(leaf);
+    ASSERT_TRUE(leaf_graph);
+    const auto relay_graph = service.build_function(relay);
+    ASSERT_TRUE(relay_graph);
+    const auto caller_graph = service.build_function(caller);
+    ASSERT_TRUE(caller_graph);
+    ASSERT_EQ((*relay_graph)->operations.size(), 2U);
+    const auto exceptional_edge = std::ranges::find_if((*relay_graph)->cfg_edges, [](const auto& edge) {
+        return edge.transfer_kind == GlobalDfgControlTransferKind::exceptional;
+    });
+    ASSERT_NE(exceptional_edge, (*relay_graph)->cfg_edges.end());
+    const auto* outer_call = find_direct_call(**caller_graph, relay_entry);
+    ASSERT_NE(outer_call, nullptr);
+    const auto caller_call_effect = std::ranges::find_if((*caller_graph)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::call_effect && value.call_site == outer_call->id &&
+               value.storage == rax;
+    });
+    ASSERT_NE(caller_call_effect, (*caller_graph)->values.end());
+    const auto leaf_output = std::ranges::find_if((*leaf_graph)->values, [&](const auto& value) {
+        return value.kind == GlobalDfgValueKind::operation_output && value.storage == rax;
+    });
+    ASSERT_NE(leaf_output, (*leaf_graph)->values.end());
+
+    telemetry::SpanCaptureScope span_capture;
+    const auto result = service.resolve_call_output(outer_call->id, GlobalDfgLocation{rax, false, {}});
+    ASSERT_TRUE(result);
+    EXPECT_TRUE(std::ranges::any_of(result->alternatives, [&](const auto& alternative) {
+        return alternative.value.function == std::optional<FunctionKey>{leaf.function.key} &&
+               alternative.value.graph_version == (*leaf_graph)->graph_version &&
+               alternative.value.value_id == leaf_output->id;
+    })) << result->incomplete_reason;
+    GlobalDfgQueryPolicy recursive_reference_policy;
+    recursive_reference_policy.return_resolution_mode = GlobalDfgReturnResolutionMode::recursive_reference;
+    const auto reference = service.resolve_call_output(
+        outer_call->id, GlobalDfgLocation{rax, false, {}}, recursive_reference_policy);
+    ASSERT_TRUE(reference);
+    EXPECT_EQ(result->has_unresolved_remainder, reference->has_unresolved_remainder);
+    EXPECT_EQ(result->incomplete_reason, reference->incomplete_reason);
+    EXPECT_EQ(result->target_snapshot_version, reference->target_snapshot_version);
+    ASSERT_EQ(result->alternatives.size(), reference->alternatives.size());
+    for (std::size_t index = 0U; index < result->alternatives.size(); ++index) {
+        const auto& actual = result->alternatives[index];
+        const auto& expected = reference->alternatives[index];
+        EXPECT_EQ(actual.value.kind, expected.value.kind);
+        EXPECT_EQ(actual.value.function, expected.value.function);
+        EXPECT_EQ(actual.value.graph_version, expected.value.graph_version);
+        EXPECT_EQ(actual.value.value_id, expected.value.value_id);
+        EXPECT_EQ(actual.guard, expected.guard);
+        EXPECT_EQ(actual.certainty, expected.certainty);
+        EXPECT_EQ(actual.provenance, expected.provenance);
+    }
+    EXPECT_FALSE(std::ranges::any_of(span_capture.spans(), [](const auto& captured) {
+        return captured.name == "global_dfg.solve_return_relay_chain";
+    })) << "An exceptional edge must keep the relay on the control-flow-aware general resolver.";
+
+    report::verify_function_report(
+        service, "ExceptionalEdgeDisqualifiesReturnRelaySummary",
+        "A direct caller invokes a CALL/RETURN transit body whose CALL instruction has both normal and explicitly "
+        "exceptional successors to the same continuation. The value resolver must retain the exception-aware graph.",
+        {{caller, *caller_graph, {{"register:0x0:8", "RAX"}}, R"c(uint64_t exceptional_return_caller(void) {
+    return exceptional_return_relay();
+})c"},
+         {relay, *relay_graph, {{"register:0x0:8", "RAX"}}, R"c(uint64_t exceptional_return_relay(void) {
+    // The provider also models an unknown exceptional edge from the call to this continuation.
+    return exceptional_return_leaf();
+})c"},
+         {leaf, *leaf_graph, {{"register:0x0:8", "RAX"}}, R"c(uint64_t exceptional_return_leaf(void) {
+    return 0x8e21;
+})c"}},
+        {"The relay's local graph contains an explicit exceptional edge in addition to its ordinary return path.",
+         "The known callee value remains visible while the fast-path summary is declined."},
+        false, {}, {},
+        {GlobalDfgSliceOrigin{caller.function.key, caller_call_effect->id, false,
+                              (*caller_graph)->graph_version}});
 }
 
 /// Verifies two adjacent calls implicitly transfer the first callee's RAX return into the second callee's entry state.

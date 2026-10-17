@@ -1336,6 +1336,10 @@ TEST(GlobalDfgBoundaryIntegration, TailAdjustorThunkPreservesArgumentsAndReturnF
     EXPECT_TRUE(std::ranges::any_of(returned->alternatives, [&](const auto& alternative) {
         return alternative.value.function == target.function.key && alternative.value.value_id.has_value();
     })) << returned->incomplete_reason;
+    // Tail JMP forwarding has no normal return continuation, so it must remain on the tail-aware general path.
+    EXPECT_FALSE(std::ranges::any_of(spans.spans(), [](const auto& captured) {
+        return captured.name == "global_dfg.solve_return_relay_chain";
+    }));
     const auto target_result = find_output(**target_graph, sum);
     ASSERT_NE(target_result, (*target_graph)->values.end());
     const auto fifth_argument_load = std::ranges::find_if(

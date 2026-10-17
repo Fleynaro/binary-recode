@@ -1588,7 +1588,7 @@ This execution slice took approximately seven minutes from report inspection thr
 
 ### Current outcome
 
-S3.10 now has a machine-grounded hidden-sret plus non-first explicit receiver fixture, separate field ownership, crossed-binding negative assertions, two reports, and passing focused/full Class Recovery VERIFY. It is a fixture slice only: the traversal's explicit memory-effect frontier remains visible, and P0-P12—including the full S1/S2/S3 matrix, virtual-base/table semantics, mutation M0-M21 suite, persistence/eviction, and scale release audit—remain incomplete. The active implementation goal is not complete.
+S3.10 now has a machine-grounded hidden-sret plus non-first explicit receiver fixture, separate field ownership, crossed-binding negative assertions, two reports, and passing focused/full Class Recovery VERIFY. It is a fixture slice only: the traversal's explicit memory-effect frontier remains visible, and P0-P12ï¿½including the full S1/S2/S3 matrix, virtual-base/table semantics, mutation M0-M21 suite, persistence/eviction, and scale release auditï¿½remain incomplete. The active implementation goal is not complete.
 
 ## Execution update - 2026-10-16 19:15 UTC - Rebase preserved Win64 stack-pointer effects after calls
 
@@ -2774,3 +2774,87 @@ Continue the active Program Semantic Model implementation by improving Global DF
 #### Final Outcome
 - This G06 slice is implemented and committed after successful focused validation: exact direct register CALL/RETURN relays resolve iteratively with matched call-site frames, bounded call/state budgets, guards, provenance, no unsupported-cycle self-support, and OTel instrumentation. The 10,000-relay test completes without host-stack growth; all selected reports verify.
 - General recursive value-producing SCCs, branch/indirect return summaries, unified value/memory fixed-point solving, certification invalidation, and broader differential cases remain open. This is not completion of the overall PSM goal; continue with the remaining plan gates.
+### Milestone 2026-10-17 15:08 UTC â€” accelerated return fallback boundaries
+
+#### Task Statement
+Continue P8 after commit `b4e4508b` by checking and testing the iterative return-relay accelerator's boundaries. Ensure indirect calls, tail transfers, and explicit exceptional continuations stay on the general resolver unless the fast-path proof establishes a complete ordinary direct relay. Add focused regressions and reports where current tests do not exercise this interaction, then run affected Global DFG and Class Recovery validation and continue the overall PSM plan.
+
+#### Execution Timeline
+- 15:08 UTC: Began review of the P8 return-relay and G10 exception/noreturn gates from checkpoint `b4e4508b`.
+
+#### Implementation Details
+- Investigation only at milestone start; current fast-path proof is restricted to complete direct CALL/RETURN bodies, while separate tests already cover indirect target overlays, tail transfers, and exception/noreturn CFG routes.
+
+#### Problems and Resolutions
+- The existing edge-case tests do not yet make it clear whether the new accelerator is bypassed for those edge shapes; focused integration assertions are being selected.
+
+#### Validation
+- No commands run for this milestone at start.
+
+#### Performance and Process Reflection
+- Investigation began at 15:08 UTC; build, test, and edit durations will be recorded at milestone closeout.
+
+#### Final Outcome
+- In progress; preserve checkpoint `b4e4508b` and continue with P8 validation coverage.
+### Milestone closeout 2026-10-17 15:26 UTC - return-relay fallback boundaries
+
+#### Execution Timeline
+- 15:08 UTC: Resumed at checkpoint `b4e4508b` and inspected the iterative relay proof, the P8/G10 plan, and existing tail/exception coverage.
+- 15:10-15:14 UTC: Restricted the accelerator to direct `CALL` bodies with only ordinary CFG transfers. Added focused indirect-call and exceptional-edge regressions, made both compare resolver outcomes against the recursive reference, and added a tail-adjustor assertion that the accelerator span is absent.
+- 15:14 UTC: Ran the focused selection in REWRITE mode; both new Markdown reports were generated and the selected tests passed.
+- 15:15 UTC: Mermaid parser accepted 758 diagrams across 83 generated and checked-in reports.
+- 15:16-15:18 UTC: Returned the snapshot cache to VERIFY. CMake reconfigured and rebuilt dependent modules; focused tests passed.
+- 15:19 UTC: The complete Global DFG suite passed.
+- 15:20-15:24 UTC: The Class Recovery service and its tests rebuilt against the changed Global DFG module; both its C++ suite and Mermaid validation passed.
+- 15:26 UTC: Reviewed the new report CFG/traversal sections, documentation diff, and whitespace checks before checkpointing.
+
+#### Implementation Details
+- The return-relay proof in [global_dfg_service.cppm](../../services/global_dfg/src/global_dfg_service.cppm) now declines any graph containing a non-normal CFG transfer and recognizes only direct `CALL` boundaries. `CALLIND`, explicit exceptional/non-returning edges, and tail `JMP` forwarding therefore stay with the general resolver.
+- Added two Low P-code integration cases in [global_dfg_integration_tests.cppm](../../services/global_dfg/tests/global_dfg_integration_tests.cppm). They compare alternatives, guards, certainty, provenance, target snapshot, and unresolved status with the recursive reference; telemetry asserts that the relay-summary span is absent. The existing adjustor thunk case now checks the same fallback boundary for a tail transfer.
+- Added categorized report snapshots for [indirect-call fallback](../../services/global_dfg/tests/reports/control_flow/IndirectInnerCallFallsBackToTheGeneralResolver.md) and [exceptional-edge fallback](../../services/global_dfg/tests/reports/interprocedural/ExceptionalEdgeDisqualifiesReturnRelaySummary.md). The latter source sketch now describes the provider-supplied unknown exceptional edge without suggesting a second Low P-code call.
+- Documented the tested subset and its remaining G10 limits in the [Global DFG test README](../../services/global_dfg/tests/README.md) and [Program Semantic Model plan](../../todo/class-recovery/RECODE_PROGRAM_SEMANTIC_MODEL_DESIGN.md). G10 remains incomplete; this change does not claim broad exceptional-transfer or machine-alias coverage.
+
+#### Problems and Resolutions
+- Earlier iteration attempts in this milestone, before the final focused run, exposed two compile issues (using fixture helpers unavailable in this module and omitting an empty report-argument slot), then a test setup issue (the indirect target overlay retained an unknown remainder), and a report-generation issue (the selected origin had no forward consumer). The fixture now uses the shared Low P-code builder correctly, closes the target set, and observes RAX in the caller. Exact command durations for those earlier attempts were not retained in the compacted command transcript; they were failed iterations of the focused `global_dfg` build/test command, not service-test regressions in the final run.
+- Switching snapshot mode from REWRITE to VERIFY forced a dependency rebuild. This was expected wrapper behavior and not a source failure; the resulting focused verification passed.
+- The Mermaid inspection confirmed both new diagrams render, including the explicitly typed exceptional CFG edge and the CALLIND listed-candidate call route.
+
+#### Validation
+- Passed: `.\build.bat global_dfg --test --snapshot-mode=rewrite --gtest_filter=GlobalDfgReturnRelaySummaries.IndirectInnerCallFallsBackToTheGeneralResolver:GlobalDfgReturnRelaySummaries.ExceptionalEdgeDisqualifiesReturnRelaySummary:GlobalDfgBoundaryIntegration.TailAdjustorThunkPreservesArgumentsAndReturnFrame` (about 30 seconds total including build; CTest 0.23 seconds).
+- Passed: `node .\validate_mermaid_reports.mjs ..\..\..\..\build\test-reports\global_dfg ..\..\..\global_dfg\tests\reports` from `services/class-recovery/tests/mermaid_validation` (about 35 seconds; 758 diagrams in 83 reports).
+- Passed after restoring VERIFY: the same focused `global_dfg` selection (about 79 seconds including the snapshot-mode reconfigure/rebuild; CTest 0.68 seconds).
+- Passed: `.\build.bat global_dfg --test --snapshot-mode=verify` (15.4 seconds total; full suite 12.18 seconds).
+- Passed: `.\build.bat class_recovery --test --snapshot-mode=verify` (about 103 seconds including dependent feature/test recompilation; `class_recovery_tests` 10.25 seconds and `class_recovery_mermaid_validation` 11.75 seconds).
+- `git diff --check` found one extra blank line at EOF in each newly generated report; this is emitted by the existing report writer, so the baselines were kept byte-identical to generated output. The command reported no source whitespace errors. No formatter or static-analysis tool was run, per repository instructions. No full-project test suite was run; the complete affected feature suites and report parser were used.
+
+#### Performance and Process Reflection
+- Wall-clock duration was approximately 18 minutes (15:08-15:26 UTC). Estimates: about 7 minutes for implementation and focused review, 6 minutes for boundary analysis and report validation, and about 4.5 minutes waiting on builds/tests; remaining time covered documentation and checkpoint review.
+- The focused test command ran twice successfully (one REWRITE, one VERIFY). The full Global DFG suite ran once; Class Recovery and its Mermaid suite ran once. Snapshot-mode reconfiguration cost about 79 seconds; Class Recovery recompilation cost about 103 seconds. Mermaid parsing took about 35 seconds. Five earlier focused attempts failed before the final run, as described above; their per-command durations are unavailable in this retained transcript, so no precise retry cost is claimed.
+- There were no agent/worktree conflicts, rebases, package downloads, or duplicated parallel edits. A more efficient loop would keep the snapshot mode at VERIFY during code iteration, and use a targeted REWRITE only after the source sketch and report traversal origins are final; the cache switch caused a rebuild of dependent module targets.
+
+#### Final Outcome
+- The return-summary optimization now has tested conservative boundaries for direct-only linear relays: CALLIND, explicit exceptional/non-returning transfers, and tail JMP are handled by the general control-flow-aware resolver. Both full affected suites pass and the new report diagrams parse.
+- This is a P8 correctness-boundary checkpoint, not completion of G06/G10 or the overall Program Semantic Model. General recursive value-producing SCCs, branch-return summaries, symbolic memory, durable model identity, structured guards, dispatch feedback, and persistence remain planned work.
+
+### Next milestone start 2026-10-17 15:26 UTC - recursive value-return SCC solving
+
+#### Task Statement
+Continue P8/G06 by investigating general recursive value-return behavior beyond exact linear CALL/RETURN relays. Select one bounded, high-value solver improvement that prevents ungrounded cyclic return values from self-supporting, preserves grounded base-case alternatives and call-site context, compares against the recursive reference, and has focused OTel and test-report coverage. Keep broader PSM gates visible rather than claiming the full model is complete.
+
+#### Execution Timeline
+- 15:26 UTC: Began selecting the next G06 slice after the direct-relay fallback-boundary checkpoint.
+
+#### Implementation Details
+- No source changes for the next milestone at start; investigate current recursive return resolver and existing implicit-recursion fixture before choosing the smallest sound change.
+
+#### Problems and Resolutions
+- Investigation and implementation are pending.
+
+#### Validation
+- No commands run for the next milestone at start.
+
+#### Performance and Process Reflection
+- The next milestone began at 15:26 UTC; edit, investigation, build, and test durations will be recorded in its closeout.
+
+#### Final Outcome
+- In progress; the fallback-boundary checkpoint is saved in commit `Guard return relay summaries at control-flow boundaries`.

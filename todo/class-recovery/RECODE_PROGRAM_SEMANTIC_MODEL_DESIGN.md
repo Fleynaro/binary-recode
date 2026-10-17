@@ -121,6 +121,11 @@ Unknown. This is a conservative subset, not completion of G06: general value-pro
 indirect-call return summaries, shared value/memory SCC lattices, certification invalidation, and broader differential
 coverage remain open. P8 must not be marked complete until those cases and the exception/tail-transfer negatives pass.
 
+The return-relay fast path now has explicit negative coverage for a transit `CALLIND`, a modeled exceptional CFG edge,
+and a tail-adjustor `JMP`. The first two compare their result alternatives, guards, certainty, unresolved state, and
+provenance against the recursive reference; all three assert that the relay-summary span is absent. These tests bound
+the current optimization and do not close the broader G10 exceptional-transfer or machine-alias requirements.
+
 G01-G05 and G08 are architectural prerequisites for a durable whole-program model. G06/G07/G10 must land before the associated advanced fixture gates are declared complete. An initial useful model may precede them but must expose the exact missing capability.
 
 G05 must return contextual flow endpoints, not only bare node IDs: source node/range plus call binding, predicate and memory-state handles. A transition also identifies its destination context and boundary substitution. Otherwise two invocations of one static callee can collide when a client reconstructs paths from the returned node list. Existing materialized results remain available for compatibility.
