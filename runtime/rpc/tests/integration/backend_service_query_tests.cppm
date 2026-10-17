@@ -372,8 +372,60 @@ TEST_F(BackendServiceIntegrationTest, ListingQueriesPreserveRowsAndEdges) {
 
     const auto first_page = service().handle(
         "listing/range", object({{"imageId", image}, {"startPosition", std::int64_t{0}}, {"count", std::int64_t{4}}}));
+    // Keep the first few logical row kinds visible if a later range assertion finds no instruction in its page.
+    SCOPED_TRACE(first_page.stringify());
     EXPECT_EQ(first_page.at("startPosition").integer(), 0);
     EXPECT_LE(first_page.at("entries").array().size(), 4U);
+
+    // Chunk queries must expose bounded candidate pages while retaining alternatives that the canonical Listing
+    // presentation intentionally collapses to one selected row per address.
+    const auto candidate_page = service().handle(
+        "listing/candidatePage", object({{"imageId", image}, {"offset", std::int64_t{0}},
+                                           {"limit", std::int64_t{4}}}));
+    EXPECT_EQ(candidate_page.at("direction").string(), "forward");
+    EXPECT_EQ(candidate_page.at("offset").integer(), 0);
+    EXPECT_LE(candidate_page.at("candidates").array().size(), 4U);
+    ASSERT_GT(candidate_page.at("totalCount").integer(), 0)
+        << "the fresh PE project must expose its chunk-backed candidates to lazy listing RPCs";
+    EXPECT_GE(candidate_page.at("totalCount").integer(),
+              static_cast<std::int64_t>(candidate_page.at("candidates").array().size()));
+    if (!candidate_page.at("candidates").array().empty()) {
+        const auto& candidate = candidate_page.at("candidates").array().front();
+        ASSERT_FALSE(candidate.at("candidateId").string().empty());
+        ASSERT_TRUE(candidate.at("instruction").is_object());
+        const auto instruction_address = candidate.at("instruction").at("address").string();
+        auto candidate_range = service().handle(
+            "listing/candidateRange",
+            object({{"imageId", image}, {"addressSpace", "ram"}, {"startOffset", instruction_address},
+                    {"endOffset", instruction_address}, {"offset", std::int64_t{0}}, {"limit", std::int64_t{8}}}));
+        EXPECT_GE(candidate_range.at("totalCount").integer(), 1);
+        const auto candidate_lookup = service().handle(
+            "listing/candidateAddress",
+            object({{"imageId", image}, {"addressSpace", "ram"}, {"offset", instruction_address}}));
+        EXPECT_FALSE(candidate_lookup.at("candidates").array().empty());
+        const auto reverse_candidates = service().handle(
+            "listing/candidatePage",
+            object({{"imageId", image}, {"offset", std::int64_t{0}}, {"limit", std::int64_t{2}},
+                    {"direction", "reverse"}}));
+        EXPECT_EQ(reverse_candidates.at("direction").string(), "reverse");
+        EXPECT_LE(reverse_candidates.at("candidates").array().size(), 2U);
+    }
+    expect_rpc_error(
+        [&] {
+            return service().handle("listing/candidatePage", object({{"imageId", image}, {"offset", std::int64_t{0}},
+                                                                       {"limit", std::int64_t{513}}}));
+        },
+        -32602, "must not exceed 512");
+    // RPC page indexes must reject fractional JSON numbers rather than silently truncating them to another query.
+    expect_rpc_error(
+        [&] { return service().handle("listing/candidatePage", object({{"imageId", image}, {"offset", 1.5},
+                                                                          {"limit", std::int64_t{1}}})); },
+        -32602, "offset must be a non-negative integer");
+    expect_rpc_error(
+        [&] { return service().handle("listing/candidatePage", object({{"imageId", image}, {"offset", std::int64_t{0}},
+                                                                          {"limit", 1.5}})); },
+        -32602, "limit must be a positive integer");
+
     const auto large_page = service().handle(
         "listing/range",
         object({{"imageId", image}, {"startPosition", std::int64_t{0}}, {"count", std::int64_t{4096}}}));
@@ -397,11 +449,17 @@ TEST_F(BackendServiceIntegrationTest, ListingQueriesPreserveRowsAndEdges) {
         break;
     }
     EXPECT_TRUE(found_incoming_xref);
-    const auto first = first_instruction(first_page);
+    const JsonValue* first = nullptr;
+    for (const auto& entry : first_page.at("entries").array())
+        if (entry.at("kind").string() == "instruction") {
+            first = &entry;
+            break;
+        }
+    ASSERT_NE(first, nullptr) << "listing start page did not include an instruction: " << first_page.stringify();
     const auto resolved =
-        service().handle("listing/resolvePosition", object({{"imageId", image}, {"address", first.at("address")}}));
-    EXPECT_EQ(resolved.at("entryId").string(), first.at("id").string());
-    EXPECT_EQ(resolved.at("address").string(), first.at("address").string());
+        service().handle("listing/resolvePosition", object({{"imageId", image}, {"address", first->at("address")}}));
+    EXPECT_EQ(resolved.at("entryId").string(), first->at("id").string());
+    EXPECT_EQ(resolved.at("address").string(), first->at("address").string());
     const auto edges = service().handle(
         "listing/edges",
         object({{"imageId", image}, {"startPosition", std::int64_t{0}}, {"endPosition", info.at("entryCount")}}));

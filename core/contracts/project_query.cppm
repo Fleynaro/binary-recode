@@ -78,6 +78,95 @@ inline constexpr std::size_t maximum_project_model_enumeration_rows{4096U};
 /// Maximum rows a scoped instruction/reference fingerprint may traverse.
 inline constexpr std::size_t maximum_project_model_partition_rows{4096U};
 
+/// Maximum number of instruction candidates a lazy listing query may return in one page.
+inline constexpr std::size_t maximum_listing_query_page_size{512U};
+
+/// Selects the traversal order for lazy instruction-candidate pages.
+enum class ListingQueryDirection : std::uint8_t {
+    /// Visit candidates in ascending address, publication, and candidate order.
+    forward,
+    /// Visit candidates in descending address, publication, and candidate order.
+    reverse
+};
+
+/// Retains the publication identity needed to distinguish alternative decodes at one address.
+struct ListingQueryRecord final {
+    /// Complete decoded compatibility value for this one candidate boundary.
+    Instruction instruction;
+    /// Module whose bytes were decoded for this candidate.
+    std::string module_id;
+    /// Producer that owns the candidate's logical scope.
+    std::string producer_id;
+    /// Stable candidate identity retained when multiple decodes share one address.
+    std::string candidate_identity;
+    /// Immutable publication identity that supplied this candidate's chunk object.
+    std::string publication_identity;
+    /// Event sequence at which this candidate publication became visible.
+    std::uint64_t publication_sequence{};
+};
+
+/// Holds one bounded positional page from the chunk-backed instruction-candidate stream.
+struct ListingQueryPage final {
+    /// Zero-based candidate offset represented by the first returned row in forward order.
+    std::size_t offset{};
+    /// Total active candidate boundaries in the pinned query revision.
+    std::size_t total_count{};
+    /// Traversal direction used to select and order this page.
+    ListingQueryDirection direction{ListingQueryDirection::forward};
+    /// Owned candidate rows, always capped by `maximum_listing_query_page_size`.
+    std::vector<ListingQueryRecord> records;
+    /// True when another candidate exists in the requested traversal direction.
+    bool has_more{};
+};
+
+/// Holds all instruction boundaries overlapping one point and an exact undecoded gap when the point is uncovered.
+struct ListingAddressLookup final {
+    /// Address whose instruction coverage was inspected.
+    Address address;
+    /// Every active candidate whose byte interval contains `address`, including alternatives.
+    std::vector<ListingQueryRecord> candidates;
+    /// Gap bounds when the address lies in a known chunk scope but no candidate covers it.
+    std::optional<AddressRange> undecoded_gap;
+};
+
+/// Validates the exact shape and bounded row count of a lazy listing query page.
+/// @param page Provider result to validate.
+/// @param requested_offset Zero-based candidate offset passed to the provider.
+/// @param requested_limit Maximum candidate count passed to the provider.
+/// @param expected_total Optional total established by an earlier page from the same snapshot.
+/// @return Success for a complete bounded page, or a diagnostic for an invalid page identity or shape.
+[[nodiscard]] inline Result<void> validate_listing_query_page(const ListingQueryPage& page,
+                                                              std::size_t requested_offset,
+                                                              std::size_t requested_limit,
+                                                              std::optional<std::size_t> expected_total = std::nullopt) {
+    if (requested_limit == 0U || requested_limit > maximum_listing_query_page_size)
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "A lazy listing page limit must be from 1 through 512"));
+    if (page.offset != requested_offset || (expected_total && page.total_count != *expected_total) ||
+        requested_offset > page.total_count || page.records.size() > requested_limit ||
+        page.records.size() > page.total_count - requested_offset ||
+        page.has_more != (requested_offset + page.records.size() < page.total_count))
+        return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                           "Lazy listing page identity, total, or continuation state is inconsistent"));
+    return {};
+}
+
+/// Documents a bounded listing read by address space and inclusive byte interval.
+struct ListingQueryRange final {
+    /// Exact address space selected for this read.
+    AddressSpaceId address_space;
+    /// Inclusive lowest byte address to include.
+    std::uint64_t start_offset{};
+    /// Inclusive highest byte address to include.
+    std::uint64_t end_offset_inclusive{};
+    /// Zero-based offset into the sorted matching candidate boundaries.
+    std::size_t offset{};
+    /// Maximum candidates to return, bounded by `maximum_listing_query_page_size`.
+    std::size_t limit{};
+    /// Direction that controls page selection and result ordering.
+    ListingQueryDirection direction{ListingQueryDirection::forward};
+};
+
 /// Holds one bounded page from an exact range or source-address project-model query.
 struct ProjectModelPartitionPage final {
     /// Scoped query family whose rows are returned by this page.
@@ -552,6 +641,58 @@ public:
     /// Returns one instruction at an exact address.
     /// @param address Exact address of the instruction to retrieve.
     [[nodiscard]] virtual std::optional<Instruction> instruction_at(Address address) const = 0;
+
+    /// Returns one instruction only when the pinned project already owns reusable p-code for that address.
+    /// Providers with compact listings can override this method to avoid decoding full snapshots when p-code is absent.
+    /// @param address Exact code address whose persisted p-code may be reused by a decompiler provider.
+    /// @return Instruction with nonempty p-code, or no value when decoding must fall back to the memory provider.
+    [[nodiscard]] virtual std::optional<Instruction> instruction_with_pcode_at(Address address) const {
+        auto instruction = instruction_at(address);
+        if (!instruction || instruction->pcode.operations.empty())
+            return std::nullopt;
+        return instruction;
+    }
+
+    /// Returns a bounded page from the immutable chunk-backed candidate listing.
+    /// @param offset Zero-based candidate offset in the complete address-ordered listing.
+    /// @param limit Maximum candidate count; must be from 1 through 512.
+    /// @param direction Ascending or descending address/candidate traversal.
+    /// @param cancellation Cooperative stop request checked before object reads and while copying rows.
+    /// @return Stable total and bounded alternatives, or unsupported, cancellation, or storage diagnostics.
+    [[nodiscard]] virtual Result<ListingQueryPage> listing_page(std::size_t offset, std::size_t limit,
+                                                                 ListingQueryDirection direction,
+                                                                 std::stop_token cancellation = {}) const {
+        static_cast<void>(offset);
+        static_cast<void>(limit);
+        static_cast<void>(direction);
+        static_cast<void>(cancellation);
+        return std::unexpected(Error::make(DiagnosticCode::unsupported,
+                                           "This project query provider cannot page chunk-backed listing candidates"));
+    }
+
+    /// Reads a bounded address-space-specific interval without collapsing alternative boundaries.
+    /// @param range Inclusive address and page selection contract; `start_offset` must not exceed its end.
+    /// @param cancellation Cooperative stop request checked before object reads and while copying rows.
+    /// @return Stable matching count and bounded candidates, or unsupported, cancellation, or storage diagnostics.
+    [[nodiscard]] virtual Result<ListingQueryPage> listing_range_page(const ListingQueryRange& range,
+                                                                       std::stop_token cancellation = {}) const {
+        static_cast<void>(range);
+        static_cast<void>(cancellation);
+        return std::unexpected(Error::make(DiagnosticCode::unsupported,
+                                           "This project query provider cannot page chunk-backed address ranges"));
+    }
+
+    /// Finds every active instruction candidate covering one byte or reports its known undecoded gap.
+    /// @param address Exact address to inspect, including its address-space identity.
+    /// @param cancellation Cooperative stop request checked before object reads and while inspecting records.
+    /// @return All overlapping candidate boundaries or a gap within a known scope, or a storage diagnostic.
+    [[nodiscard]] virtual Result<ListingAddressLookup> lookup_listing_address(Address address,
+                                                                                std::stop_token cancellation = {}) const {
+        static_cast<void>(address);
+        static_cast<void>(cancellation);
+        return std::unexpected(Error::make(DiagnosticCode::unsupported,
+                                           "This project query provider cannot resolve chunk-backed listing addresses"));
+    }
 
     /// Returns one function at an entry address.
     /// @param address Entry address of the function to retrieve.

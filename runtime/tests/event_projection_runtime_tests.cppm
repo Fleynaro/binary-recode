@@ -150,8 +150,9 @@ TEST(RuntimeInfrastructureTest, SqliteProjectionBatchAggregatesWritesAndTelemetr
     EXPECT_EQ(captured_span_count, 3U);
 
     const auto statistics = projection_store.statement_statistics();
-    EXPECT_EQ(statistics.execution_calls, 41U);
-    EXPECT_EQ(statistics.preparations, 6U);
+    // Versioned listing manifest initialization adds one cached schema statement before the measured event batch.
+    EXPECT_EQ(statistics.execution_calls, 42U);
+    EXPECT_EQ(statistics.preparations, 7U);
     EXPECT_EQ(statistics.cache_hits, 35U);
     EXPECT_EQ(statistics.failure_count, 0U);
 
@@ -336,8 +337,67 @@ TEST(RuntimeInfrastructureTest, ListingChunkPublicationReplacesScopesIdempotentl
     // Publishing an object without committing its event may leave an orphan, but it cannot create visible instructions.
     EXPECT_TRUE(projection->instructions().empty());
     ASSERT_TRUE(coordinator.commit(project, std::span{&*first_draft, 1U}));
+    // The event-history record explains the new manifest effect rather than claiming per-instruction SQL rows exist.
+    const auto publication_history = projection_store->event_history_page(core::events::EventHistoryFilter{
+        .kind = std::string{"ListingChunkPublished"}, .page_size = 10U});
+    ASSERT_TRUE(publication_history) << (publication_history ? "" : publication_history.error().message);
+    ASSERT_EQ(publication_history->items.size(), 1U);
+    EXPECT_NE(publication_history->items.front().description.find("active listing manifest"), std::string::npos);
+    EXPECT_NE(publication_history->items.front().description.find("being duplicated as individual"), std::string::npos);
     ASSERT_EQ(projection->instructions().size(), 2U);
     EXPECT_EQ(projection->instruction_at(original.key.address)->mnemonic, "jmp");
+    // The new chunk path exposes bounded candidate pages instead of writing one SQL instruction row per boundary.
+    auto first_page = projection->listing_page(0U, 1U, core::contracts::ListingQueryDirection::forward);
+    ASSERT_TRUE(first_page) << (first_page ? "" : first_page.error().message);
+    EXPECT_EQ(first_page->total_count, 2U);
+    ASSERT_EQ(first_page->records.size(), 1U);
+    EXPECT_EQ(first_page->records.front().instruction.key.address.offset, instruction_address);
+    const auto listing_connection = storage::SqliteConnection::open_readonly(database_path);
+    ASSERT_TRUE(listing_connection);
+    const auto duplicated_instruction_rows = (*listing_connection)->scalar_u64("SELECT COUNT(*) FROM instructions;");
+    ASSERT_TRUE(duplicated_instruction_rows);
+    EXPECT_EQ(*duplicated_instruction_rows, 0U);
+
+    // A reverse page and an address-space-specific range keep the second wide-address boundary and its bytes intact.
+    auto reverse_page = projection->listing_page(0U, 1U, core::contracts::ListingQueryDirection::reverse);
+    ASSERT_TRUE(reverse_page) << (reverse_page ? "" : reverse_page.error().message);
+    ASSERT_EQ(reverse_page->records.size(), 1U);
+    EXPECT_EQ(reverse_page->records.front().instruction.key.address.offset, second_original.key.address.offset);
+    const core::contracts::ListingQueryRange query_range{
+        core::AddressSpaceId{"ram"}, instruction_address, instruction_address + 6U, 0U, 8U,
+        core::contracts::ListingQueryDirection::forward};
+    auto range_page = projection->listing_range_page(query_range);
+    ASSERT_TRUE(range_page) << (range_page ? "" : range_page.error().message);
+    EXPECT_EQ(range_page->total_count, 2U);
+    const core::contracts::ListingQueryRange reverse_query_range{
+        core::AddressSpaceId{"ram"}, instruction_address, instruction_address + 6U, 0U, 1U,
+        core::contracts::ListingQueryDirection::reverse};
+    auto reverse_range_page = projection->listing_range_page(reverse_query_range);
+    ASSERT_TRUE(reverse_range_page) << (reverse_range_page ? "" : reverse_range_page.error().message);
+    EXPECT_EQ(reverse_range_page->total_count, 2U);
+    ASSERT_EQ(reverse_range_page->records.size(), 1U);
+    EXPECT_EQ(reverse_range_page->records.front().instruction.key.address.offset, second_original.key.address.offset);
+
+    // A point inside a multi-byte instruction resolves its owning boundary; an uncovered byte reports a known gap.
+    auto overlapping = projection->lookup_listing_address(
+        core::Address{core::AddressSpaceId{"ram"}, instruction_address + 2U});
+    ASSERT_TRUE(overlapping) << (overlapping ? "" : overlapping.error().message);
+    ASSERT_EQ(overlapping->candidates.size(), 1U);
+    EXPECT_EQ(overlapping->candidates.front().instruction.key.address.offset, instruction_address);
+    auto gap = projection->lookup_listing_address(
+        core::Address{core::AddressSpaceId{"ram"}, instruction_address + 7U});
+    ASSERT_TRUE(gap) << (gap ? "" : gap.error().message);
+    EXPECT_TRUE(gap->candidates.empty());
+    ASSERT_TRUE(gap->undecoded_gap);
+    EXPECT_EQ(gap->undecoded_gap->start.offset, instruction_address + 7U);
+
+    // Cancellation is observed before a manifest/object read, so a caller never receives a partial page as success.
+    std::stop_source listing_stop;
+    listing_stop.request_stop();
+    const auto cancelled_page = projection->listing_page(
+        0U, 1U, core::contracts::ListingQueryDirection::forward, listing_stop.get_token());
+    ASSERT_FALSE(cancelled_page);
+    EXPECT_EQ(cancelled_page.error().code, core::DiagnosticCode::cancelled);
     const auto flow_connection = storage::SqliteConnection::open(database_path);
     ASSERT_TRUE(flow_connection);
     auto direct_flow_rows = (*flow_connection)->scalar_u64(flow_query);
@@ -443,6 +503,124 @@ TEST(RuntimeInfrastructureTest, ListingChunkPublicationReplacesScopesIdempotentl
     const auto scopes = (*flow_connection)->scalar_u64("SELECT COUNT(*) FROM listing_chunk_scopes;");
     ASSERT_TRUE(scopes);
     EXPECT_EQ(*scopes, 0U);
+
+    // A reader captured before the next scope commit keeps its manifest snapshot even after the writer advances.
+    const auto before_scope_commit = projection->pinned_snapshot();
+    ASSERT_EQ(before_scope_commit->current_revision().value, 5U);
+    const auto next_scope_start = scope_start +
+                                  recode::runtime::storage::listing::instruction_chunk_scope_size;
+    const auto next_scope_end = next_scope_start +
+                                recode::runtime::storage::listing::instruction_chunk_scope_size - 1U;
+    auto next_scope_instruction = original;
+    next_scope_instruction.key = core::InstructionKey{core::EntityId{"listing-chunk-next-scope"},
+                                                      {core::AddressSpaceId{"ram"}, next_scope_start + 9U}};
+    next_scope_instruction.mnemonic = "nop";
+    next_scope_instruction.assembly = "nop";
+    next_scope_instruction.flow = {};
+    const auto next_scope_draft = recode::runtime::storage::listing::publish_instruction_chunk(
+        **object_store, project,
+        recode::runtime::storage::listing::InstructionChunkHeader{
+            core::AddressSpaceId{"ram"}, module_id, next_scope_start, next_scope_end, std::string{producer},
+            std::string{candidate}, input_digest, decoder_fingerprint},
+        std::span{&next_scope_instruction, 1U},
+        core::events::ListingChunkReplacementSemantics::replace_producer_scope, correlation);
+    ASSERT_TRUE(next_scope_draft) << (next_scope_draft ? "" : next_scope_draft.error().message);
+    ASSERT_TRUE(coordinator.commit(project, std::span{&*next_scope_draft, 1U}));
+    const auto old_snapshot_page = before_scope_commit->listing_page(
+        0U, 10U, core::contracts::ListingQueryDirection::forward);
+    ASSERT_TRUE(old_snapshot_page) << (old_snapshot_page ? "" : old_snapshot_page.error().message);
+    EXPECT_EQ(old_snapshot_page->total_count, 0U);
+    const auto current_snapshot_page = projection->listing_page(
+        0U, 10U, core::contracts::ListingQueryDirection::forward);
+    ASSERT_TRUE(current_snapshot_page) << (current_snapshot_page ? "" : current_snapshot_page.error().message);
+    EXPECT_EQ(current_snapshot_page->total_count, 1U);
+    // The address index must jump to the later scope rather than scanning or aliasing the prior one.
+    const auto next_scope_lookup = projection->lookup_listing_address(
+        core::Address{core::AddressSpaceId{"ram"}, next_scope_start + 9U});
+    ASSERT_TRUE(next_scope_lookup) << (next_scope_lookup ? "" : next_scope_lookup.error().message);
+    ASSERT_EQ(next_scope_lookup->candidates.size(), 1U);
+    EXPECT_EQ(next_scope_lookup->candidates.front().instruction.key.address.offset, next_scope_start + 9U);
+    const core::contracts::ListingQueryRange next_scope_range{
+        core::AddressSpaceId{"ram"}, next_scope_start, next_scope_end, 0U, 1U,
+        core::contracts::ListingQueryDirection::forward};
+    const auto next_scope_range_page = projection->listing_range_page(next_scope_range);
+    ASSERT_TRUE(next_scope_range_page) << (next_scope_range_page ? "" : next_scope_range_page.error().message);
+    EXPECT_EQ(next_scope_range_page->total_count, 1U);
+}
+
+/// Verifies 64-bit offsets with equal numeric values remain isolated by their named address-space identity.
+TEST(RuntimeInfrastructureTest, ListingChunkRangeAndPointQueriesKeepAddressSpacesDistinct) {
+    const auto directory = temporary_project_path("listing-chunk-address-spaces");
+    const core::ProjectId project{"listing-chunk-address-space-project"};
+    const core::CorrelationId correlation{"listing-chunk-address-space-correlation"};
+    constexpr std::uint64_t instruction_address{0x100000005ULL};
+    constexpr auto scope_size = recode::runtime::storage::listing::instruction_chunk_scope_size;
+    constexpr auto scope_start = instruction_address - instruction_address % scope_size;
+    constexpr auto scope_end = scope_start + scope_size - 1U;
+    const std::string module{"shared-module"};
+    const std::string input_digest(64U, 'c');
+    const std::string decoder_fingerprint{"decoder-adapter-v1-sha256-" + std::string(64U, 'd')};
+    auto object_store = recode::runtime::storage::objects::ObjectStore::open(directory / "objects");
+    ASSERT_TRUE(object_store) << (object_store ? "" : object_store.error().message);
+    auto log = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(log) << (log ? "" : log.error().message);
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
+        directory / "projection.sqlite", storage::SqliteConnectionOptions{}, *object_store);
+    ASSERT_TRUE(projection_store->open(project));
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project, projection_store, *object_store);
+    auto bus = std::make_shared<event_bus::EventBus>();
+    auto coordinator = projections::ProjectionCoordinator{*log, projection, projection_store, bus};
+
+    core::Instruction ram_instruction;
+    ram_instruction.key = core::InstructionKey{core::EntityId{"listing-ram-wide-address"},
+                                                {core::AddressSpaceId{"ram"}, instruction_address}};
+    ram_instruction.length = 1U;
+    ram_instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0x90U}};
+    ram_instruction.mnemonic = "nop";
+    ram_instruction.assembly = "nop";
+    core::Instruction register_instruction = ram_instruction;
+    register_instruction.key = core::InstructionKey{core::EntityId{"listing-register-wide-address"},
+                                                     {core::AddressSpaceId{"register"}, instruction_address}};
+    register_instruction.mnemonic = "regop";
+    register_instruction.assembly = "regop";
+
+    const auto make_publication = [&](const core::Instruction& instruction, std::string_view producer) {
+        return recode::runtime::storage::listing::publish_instruction_chunk(
+            **object_store, project,
+            recode::runtime::storage::listing::InstructionChunkHeader{
+                instruction.key.address.space, module, scope_start, scope_end, std::string{producer}, "same-offset",
+                input_digest, decoder_fingerprint},
+            std::span{&instruction, 1U}, core::events::ListingChunkReplacementSemantics::replace_producer_scope,
+            correlation);
+    };
+    auto ram_publication = make_publication(ram_instruction, "ram-decoder");
+    ASSERT_TRUE(ram_publication) << (ram_publication ? "" : ram_publication.error().message);
+    auto register_publication = make_publication(register_instruction, "register-decoder");
+    ASSERT_TRUE(register_publication) << (register_publication ? "" : register_publication.error().message);
+    const std::array publications{std::move(*ram_publication), std::move(*register_publication)};
+    ASSERT_TRUE(coordinator.commit(project, publications));
+
+    const auto read_space = [&](std::string_view space) {
+        return projection->listing_range_page(core::contracts::ListingQueryRange{
+            core::AddressSpaceId{std::string{space}}, instruction_address, instruction_address, 0U, 4U,
+            core::contracts::ListingQueryDirection::forward});
+    };
+    auto ram_page = read_space("ram");
+    ASSERT_TRUE(ram_page) << (ram_page ? "" : ram_page.error().message);
+    ASSERT_EQ(ram_page->total_count, 1U);
+    ASSERT_EQ(ram_page->records.size(), 1U);
+    EXPECT_EQ(ram_page->records.front().instruction.key.address.space.name(), "ram");
+    auto register_page = read_space("register");
+    ASSERT_TRUE(register_page) << (register_page ? "" : register_page.error().message);
+    ASSERT_EQ(register_page->total_count, 1U);
+    EXPECT_EQ(register_page->records.front().instruction.key.address.space.name(), "register");
+    auto point = projection->lookup_listing_address(core::Address{core::AddressSpaceId{"register"}, instruction_address});
+    ASSERT_TRUE(point) << (point ? "" : point.error().message);
+    ASSERT_EQ(point->candidates.size(), 1U);
+    EXPECT_EQ(point->candidates.front().instruction.key.entity.value(), "listing-register-wide-address");
+
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
 }
 
 /// Verifies symbol classification and provenance survive event replay, including import rows from the legacy schema.

@@ -285,13 +285,13 @@ protected:
         return analysis_error_.empty();
     }
 
-    /// Runs PDB analysis for only the named snapshot targets when a focused test has no full shared analysis yet.
+    /// Runs PDB analysis for the named snapshot targets even when a broader shared analysis already completed.
     /// @param source_names Exact demangled procedure names whose PE-relative entries should be imported.
-    /// @return True when the requested function entries were analyzed, or when the shared full profile already ran.
+    /// @return True when the requested function entries were analyzed with the snapshot-specific PDB profile.
     /// @throws std::exception If PDB lookup, RPC analysis, or project access fails.
     [[nodiscard]] static bool ensure_snapshot_functions_analyzed(std::span<const std::string_view> source_names) {
-        if (analyzed_)
-            return analysis_error_.empty();
+        // The broad profile does not guarantee that every snapshot target has the exact PDB call graph needed for
+        // stable trace facts, so import these named procedures explicitly regardless of earlier test activity.
         analysis_error_.clear();
         if (source_names.empty()) {
             analysis_error_ = "Focused snapshot analysis requires at least one PDB procedure name";

@@ -79,6 +79,8 @@ export struct SqliteReportData {
     std::vector<std::vector<std::string>> memory_regions;
     std::vector<std::vector<std::string>> functions;
     std::vector<std::vector<std::string>> instructions;
+    /// Active chunk-candidate boundaries declared by the durable SQLite publication manifest.
+    std::uint64_t listing_candidate_count{};
     std::vector<std::vector<std::string>> symbols;
     std::vector<std::vector<std::string>> analysis_runs;
     std::vector<std::vector<std::string>> references;
@@ -181,19 +183,26 @@ export [[nodiscard]] std::expected<SqliteReportData, std::string> read_projectio
     auto instructions = query("SELECT space,address,length,mnemonic,assembly,bytes,instruction_mask,flow_kind,"
                               "flow_fallthrough,flow_terminal,COALESCE(flow_target,''),pcode_count,source_service "
                               "FROM instructions ORDER BY address;");
+    const auto listing_candidate_count = read_sqlite_rows(
+        path,
+        "SELECT COALESCE(SUM(c.entry_count),0) FROM listing_active_publications a "
+        "JOIN listing_chunks c ON c.project_id=a.project_id AND c.publication_id=a.publication_id "
+        "WHERE a.project_id=?;",
+        project);
     auto symbols = query(
         "SELECT COALESCE(space,''),COALESCE(address,''),name,namespace,priority FROM symbols ORDER BY entity_id;");
     auto analysis_runs = query("SELECT run_id,status,sequence FROM analysis_runs ORDER BY sequence,run_id;");
     auto references = query(
         "SELECT source_address,target_address,kind FROM references_projection ORDER BY source_address,target_address;");
     auto data_objects = query("SELECT address,type,value FROM data_objects ORDER BY address;");
-    if (!event_types || !event_records || !memory_regions || !functions || !instructions || !symbols ||
+    if (!event_types || !event_records || !memory_regions || !functions || !instructions || !listing_candidate_count || !symbols ||
         !analysis_runs || !references || !data_objects)
         return std::unexpected(!event_types      ? event_types.error()
                                : !event_records  ? event_records.error()
                                : !memory_regions ? memory_regions.error()
                                : !functions      ? functions.error()
                                : !instructions   ? instructions.error()
+                               : !listing_candidate_count ? listing_candidate_count.error()
                                : !symbols        ? symbols.error()
                                : !analysis_runs  ? analysis_runs.error()
                                : !references     ? references.error()
@@ -203,6 +212,13 @@ export [[nodiscard]] std::expected<SqliteReportData, std::string> read_projectio
     result.memory_regions = std::move(*memory_regions);
     result.functions = std::move(*functions);
     result.instructions = std::move(*instructions);
+    if (listing_candidate_count->empty() || listing_candidate_count->front().empty())
+        return std::unexpected("SQLite listing manifest returned no candidate count");
+    try {
+        result.listing_candidate_count = std::stoull(listing_candidate_count->front().front());
+    } catch (const std::exception& error) {
+        return std::unexpected(std::string("Invalid SQLite listing candidate count: ") + error.what());
+    }
     result.symbols = std::move(*symbols);
     result.analysis_runs = std::move(*analysis_runs);
     result.references = std::move(*references);
@@ -569,7 +585,11 @@ export [[nodiscard]] std::expected<std::string, std::string> generate_report(con
                                   iterator->flow.target ? std::to_string(iterator->flow.target->offset) : "<none>",
                                   iterator->pcode.operations.size()));
     }
-    write_table(output, "SQLite Instructions",
+    output << "### Active Listing Chunk Candidates\n\n"
+           << "- Candidate boundaries: " << input.sqlite.listing_candidate_count << "\n"
+           << "- Chunk-backed instructions are resolved from immutable listing objects; legacy per-instruction rows: "
+           << input.sqlite.instructions.size() << "\n\n";
+    write_table(output, "Legacy SQLite Instructions",
                 {"Space", "Address", "Length", "Mnemonic", "Assembly", "Bytes", "Mask", "Flow", "Fallthrough",
                  "Terminal", "Target", "P-code", "Producer", "Metadata"},
                 sqlite_instructions, limits.max_sqlite_instructions, limits.seed, "sqlite-instructions", limits);
@@ -724,15 +744,20 @@ run_full_pipeline_report(const std::filesystem::path& root, const std::filesyste
         return std::unexpected("SQLite checkpoint does not match the in-memory query revision");
     if (sqlite->functions.size() != functions.size())
         return std::unexpected("SQLite function count does not match the in-memory projection");
-    if (sqlite->instructions.size() != query->instructions().size())
-        return std::unexpected("SQLite instruction count does not match the in-memory projection");
+    const auto listing_candidates = query->listing_page(
+        0U, 1U, core::contracts::ListingQueryDirection::forward);
+    if (!listing_candidates)
+        return std::unexpected("The pinned project query could not read its listing manifest: " +
+                               listing_candidates.error().message);
+    if (sqlite->listing_candidate_count != listing_candidates->total_count)
+        return std::unexpected("SQLite listing candidate count does not match the pinned query manifest");
     if (sqlite->memory_regions.size() != query->memory_regions().size())
         return std::unexpected("SQLite memory-region count does not match the in-memory projection");
     if (sqlite->symbols.size() != query->symbols().size())
         return std::unexpected("SQLite symbol count does not match the in-memory projection");
     if (sqlite->data_objects.size() != query->data_objects().size())
         return std::unexpected("SQLite data-object count does not match the in-memory projection");
-    if (sqlite->functions.empty() || sqlite->instructions.empty() || sqlite->memory_regions.empty() ||
+    if (sqlite->functions.empty() || sqlite->listing_candidate_count == 0U || sqlite->memory_regions.empty() ||
         sqlite->symbols.empty() || sqlite->analysis_runs.empty())
         return std::unexpected("SQLite projection is missing required durable entities");
 

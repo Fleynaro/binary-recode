@@ -22,6 +22,7 @@ set(RECODE_RUNTIME_MODULES
     storage/sqlite/statement.cppm
     storage/reference_projection.cppm
     storage/sqlite_reference_query.cppm
+    storage/sqlite_listing_query.cppm
     storage/sqlite_projection_store.cppm
     projections/software_model/query.cppm
     projections/software_model/model_fingerprint.cppm

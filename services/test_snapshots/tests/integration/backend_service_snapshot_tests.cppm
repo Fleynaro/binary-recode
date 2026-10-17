@@ -460,6 +460,12 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationNativeReportCatalogContain
 #if !defined(RECODE_HAS_TTD_REPLAY)
     GTEST_SKIP() << "Microsoft TTD Replay API is unavailable";
 #else
+    // The source-map regression may leave broad analyzer publications in this shared project; the snapshot catalog
+    // uses a focused PDB import and needs a fresh projection so unrelated candidate instructions cannot shadow it.
+    const auto closed_project = service().handle("project/close", object({}));
+    ASSERT_EQ(closed_project.at("state").string(), "closed") << closed_project.stringify();
+    reopen_after_close();
+
     const auto report_directory = std::filesystem::path{RECODE_RUNTIME_RPC_SOURCE_ROOT} /
                                   "tests/integration/reports/native-function-report-generation";
     const auto report_targets = native_report_trace_targets(report_directory, preferred_image_base());

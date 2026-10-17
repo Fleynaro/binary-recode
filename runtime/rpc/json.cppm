@@ -88,6 +88,12 @@ public:
         return std::holds_alternative<std::int64_t>(storage_) || std::holds_alternative<double>(storage_);
     }
 
+    /// Returns true only when the JSON token is stored as an integer instead of a floating-point number.
+    /// Page offsets and limits use this distinction so `integer()` cannot silently truncate fractional input.
+    [[nodiscard]] bool is_integer() const noexcept {
+        return std::holds_alternative<std::int64_t>(storage_);
+    }
+
     /// Returns a read-only JSON object, or throws when the value is not one.
     [[nodiscard]] const Object& object() const {
         return std::get<Object>(storage_);

@@ -262,6 +262,12 @@ public:
             return listing_rpc_service().listing_info(params);
         if (method == "listing/range")
             return listing_range(params);
+        if (method == "listing/candidatePage")
+            return listing_rpc_service().listing_candidate_page(params);
+        if (method == "listing/candidateRange")
+            return listing_rpc_service().listing_candidate_range(params);
+        if (method == "listing/candidateAddress")
+            return listing_rpc_service().listing_candidate_address(params);
         if (method == "listing/xrefs")
             return listing_rpc_service().listing_xrefs(params);
         if (method == "listing/resolvePosition")
@@ -1185,9 +1191,12 @@ private:
         query_state_.instruction_positions.clear();
         if (!project_state_.facade)
             return;
-        const auto query = project_state_.facade->query();
-        if (!query)
+        const auto live_query = project_state_.facade->query();
+        if (!live_query)
             return;
+        // A background event can commit while the RPC model copies rows; pin all listing snapshots and the chunk
+        // manifest to one matching SQLite checkpoint so a transient revision gap cannot produce headers without rows.
+        const auto query = live_query->pinned_snapshot();
         query_state_.project_query = query;
         query_state_.functions = query->functions();
         for (auto& function : query_state_.functions) {
@@ -1967,6 +1976,25 @@ private:
             [this](const core::FunctionSnapshot& function) { return listing_function(function); },
             [this](const core::Instruction& instruction, const core::FunctionSnapshot* owner) {
                 return instruction_value(instruction, owner);
+            },
+            [this](std::size_t offset, std::size_t limit, core::contracts::ListingQueryDirection direction,
+                   std::stop_token cancellation) {
+                if (!query_state_.project_query)
+                    return core::Result<core::contracts::ListingQueryPage>{std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure, "Project listing query is unavailable"))};
+                return query_state_.project_query->listing_page(offset, limit, direction, cancellation);
+            },
+            [this](const core::contracts::ListingQueryRange& range, std::stop_token cancellation) {
+                if (!query_state_.project_query)
+                    return core::Result<core::contracts::ListingQueryPage>{std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure, "Project listing query is unavailable"))};
+                return query_state_.project_query->listing_range_page(range, cancellation);
+            },
+            [this](core::Address address, std::stop_token cancellation) {
+                if (!query_state_.project_query)
+                    return core::Result<core::contracts::ListingAddressLookup>{std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure, "Project listing query is unavailable"))};
+                return query_state_.project_query->lookup_listing_address(address, cancellation);
             },
             [this](core::Address address, std::size_t offset, std::size_t limit) {
                 if (!query_state_.project_query)

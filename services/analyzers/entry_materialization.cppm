@@ -88,10 +88,11 @@ public:
     }
 
 private:
-    /// Reads the stable total from one bounded page without copying the complete project collection.
+    /// Reads a bounded collection total without copying the complete project collection.
     /// @param snapshot Pinned analysis view whose project-model revision must remain fixed for this count.
-    /// @param kind Function or instruction collection inspected by the entry-materialization invariant.
-    /// @return Exact collection count, or the provider/validation diagnostic when one bounded page is unavailable.
+    /// @param kind Function or instruction collection inspected by the entry-materialization invariant; instruction
+    /// counts prefer active chunk candidates and fall back to the legacy row collection.
+    /// @return Stable collection count, or the provider/validation diagnostic when one bounded page is unavailable.
     [[nodiscard]] static core::Result<std::size_t>
     collection_count(const core::contracts::AnalysisSnapshot& snapshot,
                      core::contracts::ProjectModelEnumerationKind kind) {
@@ -101,6 +102,15 @@ private:
                 "Entry materialization requires a pinned project query",
                 "Capture a pinned project query before running entry materialization."));
         constexpr std::size_t count_page_size{1U};
+        if (kind == core::contracts::ProjectModelEnumerationKind::instructions) {
+            // Chunk-backed publications are the authoritative instruction source after row duplication is removed.
+            const auto candidates = snapshot.query->listing_page(
+                0U, count_page_size, core::contracts::ListingQueryDirection::forward);
+            if (!candidates)
+                return std::unexpected(candidates.error());
+            if (candidates->total_count != 0U)
+                return candidates->total_count;
+        }
         const auto page = snapshot.query->project_model_enumeration_page({kind}, 0U, count_page_size);
         if (!page)
             return std::unexpected(page.error());

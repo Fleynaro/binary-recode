@@ -227,8 +227,10 @@ public:
     decode(std::uint64_t address) const override {
         decode_request_count_.fetch_add(1U, std::memory_order_relaxed);
         if (query_) {
-            if (auto instruction = query_->instruction_at(core::Address{address_space_, address});
-                instruction && !instruction->pcode.operations.empty()) {
+            // Compact listing chunks do not persist p-code, so ask the provider for a p-code-bearing legacy row
+            // directly instead of reconstructing a full listing Instruction before the normal memory fallback.
+            if (auto instruction = query_->instruction_with_pcode_at(core::Address{address_space_, address});
+                instruction) {
                 project_snapshot_hit_count_.fetch_add(1U, std::memory_order_relaxed);
                 core::DecodedInstruction decoded;
                 decoded.address = address;

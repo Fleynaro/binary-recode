@@ -56,6 +56,16 @@ struct ListingRpcContext final {
     std::function<JsonValue(const core::FunctionSnapshot&)> listing_function;
     /// Callback that builds the listing JSON value for an instruction.
     std::function<JsonValue(const core::Instruction&, const core::FunctionSnapshot*)> instruction_value;
+    /// Callback that pulls a bounded page from the active chunk-candidate stream.
+    std::function<core::Result<core::contracts::ListingQueryPage>(
+        std::size_t, std::size_t, core::contracts::ListingQueryDirection, std::stop_token)> listing_candidate_page;
+    /// Callback that pulls one bounded candidate page for an exact address-space interval.
+    std::function<core::Result<core::contracts::ListingQueryPage>(const core::contracts::ListingQueryRange&,
+                                                                  std::stop_token)>
+        listing_candidate_range;
+    /// Callback that resolves overlapping candidate boundaries and a possible undecoded gap at one address.
+    std::function<core::Result<core::contracts::ListingAddressLookup>(core::Address, std::stop_token)>
+        listing_candidate_address;
     /// Callback that copies a bounded source-indexed page from the SQLite reference projection.
     std::function<core::Result<core::ReferencePage>(core::Address, std::size_t, std::size_t)> reference_page_from;
     /// Callback that copies a bounded destination-indexed page from the SQLite reference projection.
@@ -90,6 +100,9 @@ struct ListingRpcContext final {
     /// @param address_formatter Callback that formats an address for the RPC response.
     /// @param function_formatter Callback that converts a function snapshot to its RPC DTO.
     /// @param instruction_formatter Callback that converts an instruction to its RPC DTO.
+    /// @param candidate_page Callback that reads a bounded chunk-candidate page.
+    /// @param candidate_range Callback that reads a bounded chunk-candidate address range.
+    /// @param candidate_address Callback that resolves candidates and a possible gap at one address.
     /// @param source_reference_page Callback that reads a bounded source-indexed SQLite page.
     /// @param target_reference_page Callback that reads a bounded destination-indexed SQLite page.
     /// @param target_reference_pages Callback that reads destination pages for a complete address batch.
@@ -108,6 +121,12 @@ struct ListingRpcContext final {
         std::function<std::string(const core::Address&)> address_formatter,
         std::function<JsonValue(const core::FunctionSnapshot&)> function_formatter,
         std::function<JsonValue(const core::Instruction&, const core::FunctionSnapshot*)> instruction_formatter,
+        std::function<core::Result<core::contracts::ListingQueryPage>(
+            std::size_t, std::size_t, core::contracts::ListingQueryDirection, std::stop_token)> candidate_page,
+        std::function<core::Result<core::contracts::ListingQueryPage>(const core::contracts::ListingQueryRange&,
+                                                                      std::stop_token)> candidate_range,
+        std::function<core::Result<core::contracts::ListingAddressLookup>(core::Address, std::stop_token)>
+            candidate_address,
         std::function<core::Result<core::ReferencePage>(core::Address, std::size_t, std::size_t)> source_reference_page,
         std::function<core::Result<core::ReferencePage>(core::Address, std::size_t, std::size_t)> target_reference_page,
         std::function<core::Result<std::vector<core::ReferencePage>>(std::span<const core::Address>, std::size_t,
@@ -125,6 +144,8 @@ struct ListingRpcContext final {
           service_timestamp(active_service_timestamp), validate_image(std::move(image_validator)),
           parse_address(std::move(address_parser)), address_string(std::move(address_formatter)),
           listing_function(std::move(function_formatter)), instruction_value(std::move(instruction_formatter)),
+          listing_candidate_page(std::move(candidate_page)), listing_candidate_range(std::move(candidate_range)),
+          listing_candidate_address(std::move(candidate_address)),
           reference_page_from(std::move(source_reference_page)), reference_page_to(std::move(target_reference_page)),
           reference_pages_to(std::move(target_reference_pages)),
           reference_pages_from(std::move(source_reference_pages)),
@@ -506,6 +527,114 @@ public:
                        {"version", static_cast<std::int64_t>(context_.listing_version)}});
     }
 
+    /// Returns one bounded page of active chunk candidates, retaining alternative decodes at equal addresses.
+    /// @param params JSON-RPC object with imageId, offset, limit, and optional traversal direction.
+    /// @return Candidate metadata and decoded instructions from the pinned project query revision.
+    /// @throws RpcError If request fields are invalid or the chunk-backed query cannot be read.
+    [[nodiscard]] JsonValue listing_candidate_page(const JsonValue& params) const {
+        telemetry::Span span{"rpc.listing.candidate_page", telemetry::current_operation_id(),
+                             telemetry::SpanKind::server, "rpc"};
+        context_.validate_image(params);
+        const auto offset = nonnegative_index(params, "offset");
+        const auto limit = positive_index(params, "limit");
+        if (limit > core::contracts::maximum_listing_query_page_size)
+            throw RpcError{-32602, "listing candidate limit must not exceed 512"};
+        const auto direction = listing_query_direction(params);
+        auto page = context_.listing_candidate_page(offset, limit, direction, {});
+        if (!page)
+            throw RpcError{-32001, "Unable to read listing candidate page: " + page.error().message};
+        if (const auto valid = core::contracts::validate_listing_query_page(*page, offset, limit); !valid)
+            throw RpcError{-32001, "Listing candidate provider returned an invalid page: " + valid.error().message};
+        span.attribute("recode.listing.candidate.offset", static_cast<std::int64_t>(offset));
+        span.attribute("recode.listing.candidate.limit", static_cast<std::int64_t>(limit));
+        span.attribute("recode.listing.candidate.total_count", static_cast<std::int64_t>(page->total_count));
+        span.attribute("recode.listing.candidate.returned_count", static_cast<std::int64_t>(page->records.size()));
+        span.attribute("recode.listing.candidate.direction",
+                       direction == core::contracts::ListingQueryDirection::forward ? "forward" : "reverse");
+        span.result(page->has_more ? "page_returned_more_candidates" : "page_reached_end");
+        return object({{"imageId", context_.image_id},
+                       {"offset", static_cast<std::int64_t>(offset)},
+                       {"totalCount", static_cast<std::int64_t>(page->total_count)},
+                       {"direction", direction == core::contracts::ListingQueryDirection::forward ? "forward" : "reverse"},
+                       {"hasMore", page->has_more},
+                       {"candidates", listing_candidate_values(page->records)},
+                       {"version", static_cast<std::int64_t>(context_.listing_version)}});
+    }
+
+    /// Returns one bounded range page without collapsing candidate alternatives or address-space identity.
+    /// @param params JSON-RPC object with imageId, addressSpace, startOffset, endOffset, offset, limit, and direction.
+    /// @return All candidate boundaries overlapping the requested inclusive interval, up to the page limit.
+    /// @throws RpcError If the interval or pagination fields are invalid or the provider fails.
+    [[nodiscard]] JsonValue listing_candidate_range(const JsonValue& params) const {
+        telemetry::Span span{"rpc.listing.candidate_range", telemetry::current_operation_id(),
+                             telemetry::SpanKind::server, "rpc"};
+        context_.validate_image(params);
+        const auto address_space = required_string(params, "addressSpace");
+        if (address_space.empty() || address_space.size() > 128U)
+            throw RpcError{-32602, "addressSpace must contain between one and 128 characters"};
+        const auto start = unsigned_offset(params, "startOffset");
+        const auto end = unsigned_offset(params, "endOffset");
+        const auto offset = nonnegative_index(params, "offset");
+        const auto limit = positive_index(params, "limit");
+        if (start > end)
+            throw RpcError{-32602, "listing candidate range startOffset must not exceed endOffset"};
+        if (limit > core::contracts::maximum_listing_query_page_size)
+            throw RpcError{-32602, "listing candidate limit must not exceed 512"};
+        const auto direction = listing_query_direction(params);
+        const core::contracts::ListingQueryRange request{core::AddressSpaceId{address_space}, start, end, offset,
+                                                         limit, direction};
+        auto page = context_.listing_candidate_range(request, {});
+        if (!page)
+            throw RpcError{-32001, "Unable to read listing candidate range: " + page.error().message};
+        if (const auto valid = core::contracts::validate_listing_query_page(*page, offset, limit); !valid)
+            throw RpcError{-32001, "Listing candidate provider returned an invalid range page: " +
+                                       valid.error().message};
+        span.attribute("recode.listing.candidate.range_space", address_space);
+        span.attribute("recode.listing.candidate.range_offset", static_cast<std::int64_t>(offset));
+        span.attribute("recode.listing.candidate.range_limit", static_cast<std::int64_t>(limit));
+        span.attribute("recode.listing.candidate.range_total_count", static_cast<std::int64_t>(page->total_count));
+        span.result(page->has_more ? "range_page_returned_more_candidates" : "range_page_reached_end");
+        return object({{"imageId", context_.image_id},
+                       {"addressSpace", address_space},
+                       {"offset", static_cast<std::int64_t>(offset)},
+                       {"totalCount", static_cast<std::int64_t>(page->total_count)},
+                       {"direction", direction == core::contracts::ListingQueryDirection::forward ? "forward" : "reverse"},
+                       {"hasMore", page->has_more},
+                       {"candidates", listing_candidate_values(page->records)},
+                       {"version", static_cast<std::int64_t>(context_.listing_version)}});
+    }
+
+    /// Returns all chunk candidates covering an address or the bounds of a known undecoded gap.
+    /// @param params JSON-RPC object with imageId, addressSpace, and unsigned decimal or hexadecimal offset.
+    /// @return Overlapping candidate instructions, known gap bounds, and listing version.
+    /// @throws RpcError If address identity is invalid or the provider fails.
+    [[nodiscard]] JsonValue listing_candidate_address(const JsonValue& params) const {
+        telemetry::Span span{"rpc.listing.candidate_address", telemetry::current_operation_id(),
+                             telemetry::SpanKind::server, "rpc"};
+        context_.validate_image(params);
+        const auto address_space = required_string(params, "addressSpace");
+        if (address_space.empty() || address_space.size() > 128U)
+            throw RpcError{-32602, "addressSpace must contain between one and 128 characters"};
+        const core::Address address{core::AddressSpaceId{address_space}, unsigned_offset(params, "offset")};
+        auto lookup = context_.listing_candidate_address(address, {});
+        if (!lookup)
+            throw RpcError{-32001, "Unable to resolve listing candidates: " + lookup.error().message};
+        JsonValue gap{nullptr};
+        if (lookup->undecoded_gap)
+            gap = object({{"startOffset", std::to_string(lookup->undecoded_gap->start.offset)},
+                          {"endOffset", std::to_string(lookup->undecoded_gap->end.offset)}});
+        span.attribute("recode.listing.candidate.address_space", address_space);
+        span.attribute("recode.listing.candidate.address_candidate_count",
+                       static_cast<std::int64_t>(lookup->candidates.size()));
+        span.result(!lookup->candidates.empty() ? "candidate_found" : lookup->undecoded_gap ? "known_gap" : "unmapped");
+        return object({{"imageId", context_.image_id},
+                       {"addressSpace", address_space},
+                       {"offset", std::to_string(address.offset)},
+                       {"candidates", listing_candidate_values(lookup->candidates)},
+                       {"undecodedGap", std::move(gap)},
+                       {"version", static_cast<std::int64_t>(context_.listing_version)}});
+    }
+
     /// Returns one bounded incoming-XREF page from the canonical target-to-source index.
     /// @param params JSON-RPC object containing imageId, address, offset, and limit.
     /// @return Exact typed references, total count, continuation state, and listing version.
@@ -878,6 +1007,81 @@ public:
     }
 
 private:
+    /// Converts one provider page into candidate DTOs without assigning a false unique identity by address.
+    /// @param records Candidate records selected from the pinned manifest page.
+    /// @return Candidate metadata paired with the shared instruction presentation DTO.
+    [[nodiscard]] JsonValue::Array listing_candidate_values(
+        const std::vector<core::contracts::ListingQueryRecord>& records) const {
+        JsonValue::Array candidates;
+        candidates.reserve(records.size());
+        for (const auto& record : records) {
+            candidates.push_back(object({{"candidateId", record.candidate_identity},
+                                         {"moduleId", record.module_id},
+                                         {"producerId", record.producer_id},
+                                         {"publicationId", record.publication_identity},
+                                         {"publicationSequence", static_cast<std::int64_t>(record.publication_sequence)},
+                                         {"instructionLength", static_cast<std::int64_t>(record.instruction.length)},
+                                         {"instruction", context_.instruction_value(record.instruction, nullptr)}}));
+        }
+        return candidates;
+    }
+
+    /// Reads one non-negative JSON integer used for a stable page offset.
+    /// @param params RPC parameter object containing the integer member.
+    /// @param key Required member name.
+    /// @return Validated size_t value, or an invalid-parameter RPC error.
+    [[nodiscard]] static std::size_t nonnegative_index(const JsonValue& params, std::string_view key) {
+        const auto* value = params.find(key);
+        if (value == nullptr || !value->is_integer() || value->integer() < 0)
+            throw RpcError{-32602, std::string{key} + " must be a non-negative integer"};
+        return static_cast<std::size_t>(value->integer());
+    }
+
+    /// Reads one positive JSON integer used for a bounded page size.
+    /// @param params RPC parameter object containing the integer member.
+    /// @param key Required member name.
+    /// @return Positive size_t value, or an invalid-parameter RPC error.
+    [[nodiscard]] static std::size_t positive_index(const JsonValue& params, std::string_view key) {
+        const auto* value = params.find(key);
+        if (value == nullptr || !value->is_integer() || value->integer() <= 0)
+            throw RpcError{-32602, std::string{key} + " must be a positive integer"};
+        return static_cast<std::size_t>(value->integer());
+    }
+
+    /// Parses an unsigned decimal or hexadecimal offset from its string representation without signed truncation.
+    /// @param params RPC parameter object containing the offset string.
+    /// @param key Required member name.
+    /// @return Full-width unsigned address offset, or an invalid-parameter RPC error.
+    [[nodiscard]] static std::uint64_t unsigned_offset(const JsonValue& params, std::string_view key) {
+        const auto* value = params.find(key);
+        if (value == nullptr || !value->is_string() || value->string().empty())
+            throw RpcError{-32602, std::string{key} + " must be a decimal or hexadecimal string"};
+        const auto& text = value->string();
+        const bool hexadecimal = text.starts_with("0x") || text.starts_with("0X");
+        const auto* begin = text.data() + (hexadecimal ? 2U : 0U);
+        std::uint64_t offset{};
+        const auto [end, error] = std::from_chars(begin, text.data() + text.size(), offset, hexadecimal ? 16 : 10);
+        if (begin == text.data() + text.size() || error != std::errc{} || end != text.data() + text.size())
+            throw RpcError{-32602, std::string{key} + " is not a valid unsigned 64-bit offset"};
+        return offset;
+    }
+
+    /// Reads the optional stable traversal direction and rejects unsupported spellings.
+    /// @param params RPC parameter object that may contain direction.
+    /// @return Forward direction when omitted, otherwise the exact requested direction.
+    [[nodiscard]] static core::contracts::ListingQueryDirection listing_query_direction(const JsonValue& params) {
+        const auto* direction = params.find("direction");
+        if (direction == nullptr)
+            return core::contracts::ListingQueryDirection::forward;
+        if (!direction->is_string())
+            throw RpcError{-32602, "direction must be 'forward' or 'reverse'"};
+        if (direction->string() == "forward")
+            return core::contracts::ListingQueryDirection::forward;
+        if (direction->string() == "reverse")
+            return core::contracts::ListingQueryDirection::reverse;
+        throw RpcError{-32602, "direction must be 'forward' or 'reverse'"};
+    }
+
     /// Project callbacks and listing version used by listing RPC methods.
     ListingRpcContext context_;
 

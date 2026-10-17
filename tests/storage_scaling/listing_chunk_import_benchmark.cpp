@@ -5,7 +5,12 @@ import std;
 
 import recode.core;
 import recode.core.events.code;
+import recode.runtime.event_bus;
 import recode.runtime.event_store.log;
+import recode.runtime.projections.coordinator;
+import recode.runtime.projections.software_model;
+import recode.runtime.storage.projection;
+import recode.runtime.storage.sqlite_connection;
 import recode.runtime.storage.listing.instruction_chunk;
 import recode.runtime.storage.listing.instruction_chunk_publisher;
 import recode.runtime.storage.objects.store;
@@ -15,6 +20,9 @@ namespace {
 namespace core = recode::core;
 namespace events = recode::core::events;
 namespace event_store = recode::runtime::event_store;
+namespace event_bus = recode::runtime::event_bus;
+namespace projections = recode::runtime::projections;
+namespace storage = recode::runtime::storage;
 namespace listing = recode::runtime::storage::listing;
 namespace objects = recode::runtime::storage::objects;
 
@@ -188,15 +196,74 @@ validate_history(objects::ObjectStore& store, std::span<const core::events::Even
     return std::pair{object_bytes, checked_records};
 }
 
+/// Rebuilds the production projection and traverses its pinned chunk query without collecting whole-project rows.
+/// @param log Reopened authoritative event log containing the generated chunk publications.
+/// @param object_store Verified immutable object source referenced by the log.
+/// @param project Project identity applied to the replay and query snapshot.
+/// @param database_path Build-tree SQLite projection path dedicated to this scale run.
+/// @param instruction_count Exact sorted candidate count expected from the manifest.
+/// @return The largest returned page, always at most 512 for success, or the first replay/query diagnostic.
+[[nodiscard]] core::Result<std::size_t> validate_lazy_traversal(std::shared_ptr<event_store::AppendOnlyLog> log,
+                                                                std::shared_ptr<objects::ObjectStore> object_store,
+                                                                const core::ProjectId& project,
+                                                                const std::filesystem::path& database_path,
+                                                                std::uint64_t instruction_count) {
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
+        database_path, storage::SqliteConnectionOptions{}, object_store);
+    if (const auto opened = projection_store->open(project); !opened)
+        return std::unexpected(opened.error());
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(
+        project, projection_store, std::move(object_store));
+    auto bus = std::make_shared<event_bus::EventBus>();
+    auto coordinator = projections::ProjectionCoordinator{std::move(log), projection, projection_store, std::move(bus)};
+    if (const auto rebuilt = coordinator.rebuild(project); !rebuilt)
+        return std::unexpected(rebuilt.error());
+    const auto query = projection->pinned_snapshot();
+    std::size_t offset{};
+    std::size_t maximum_page_rows{};
+    std::uint64_t checked_records{};
+    constexpr std::uint64_t base_address{0x140000000ULL};
+    constexpr auto page_limit = core::contracts::maximum_listing_query_page_size;
+    while (true) {
+        const auto page = query->listing_page(offset, page_limit, core::contracts::ListingQueryDirection::forward);
+        if (!page)
+            return std::unexpected(page.error());
+        if (page->total_count != instruction_count || page->offset != offset || page->records.empty() ||
+            page->records.size() > page_limit)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt,
+                "Lazy listing traversal returned an inconsistent total or a non-bounded page"));
+        maximum_page_rows = std::max(maximum_page_rows, page->records.size());
+        for (const auto& record : page->records) {
+            const auto expected_address = base_address + checked_records;
+            if (record.instruction.key.address.space.name() != "ram" ||
+                record.instruction.key.address.offset != expected_address || record.instruction.length != 1U)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "Lazy listing traversal lost sorted 64-bit address order or changed a boundary"));
+            ++checked_records;
+        }
+        offset += page->records.size();
+        if (!page->has_more)
+            break;
+    }
+    if (checked_records != instruction_count)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "Lazy listing traversal did not visit every active boundary"));
+    return maximum_page_rows;
+}
+
 /// Writes the non-machine-specific result summary next to the generated benchmark project.
 /// @param path Build-tree destination for the scale report.
 /// @param instruction_count Total generated listing records validated after log reopen.
 /// @param event_count Number of durable chunk publication envelopes.
 /// @param object_bytes Total canonical bytes referenced by the chunk events.
+/// @param traversal_page_rows Maximum candidate count retained by one lazy-query page.
 /// @param elapsed_milliseconds Time spent generating, publishing, reopening, and validating this workload.
 /// @return Success after the complete JSON report is flushed to disk.
 [[nodiscard]] bool write_report(const std::filesystem::path& path, std::uint64_t instruction_count,
                                 std::uint64_t event_count, std::uint64_t object_bytes,
+                                std::size_t traversal_page_rows,
                                 double elapsed_milliseconds) {
     std::ofstream report(path, std::ios::binary | std::ios::trunc);
     if (!report)
@@ -208,8 +275,10 @@ validate_history(objects::ObjectStore& store, std::span<const core::events::Even
            << static_cast<double>(event_count) / static_cast<double>(instruction_count) << ",\n"
            << "  \"object_canonical_bytes\": " << object_bytes << ",\n"
            << "  \"verified_exact_queries\": " << instruction_count << ",\n"
+           << "  \"lazy_traversal_records\": " << instruction_count << ",\n"
+           << "  \"maximum_lazy_page_rows\": " << traversal_page_rows << ",\n"
            << "  \"elapsed_milliseconds\": " << elapsed_milliseconds << ",\n"
-           << "  \"query_oracle\": \"exact ListingStateChanged compatibility payload\"\n}\n";
+           << "  \"query_oracle\": \"pinned SQLite chunk-candidate traversal plus exact ListingStateChanged compatibility payload\"\n}\n";
     report.flush();
     return report.good();
 }
@@ -320,15 +389,23 @@ validate_history(objects::ObjectStore& store, std::span<const core::events::Even
         std::cerr << "Reopened listing history disagreed with the publication summary\n";
         return 1;
     }
+    const auto traversal = validate_lazy_traversal(*reopened_log, *object_store, project,
+                                                   run_directory / "projection.sqlite", options.instruction_count);
+    if (!traversal) {
+        std::cerr << "Lazy listing traversal validation failed: " << traversal.error().message << '\n';
+        return 1;
+    }
     const auto finished = std::chrono::steady_clock::now();
     const auto elapsed = std::chrono::duration<double, std::milli>(finished - started).count();
     const auto report_path = run_directory / "listing-chunk-import.json";
-    if (!write_report(report_path, options.instruction_count, chunk_event_count, canonical_object_bytes, elapsed)) {
+    if (!write_report(report_path, options.instruction_count, chunk_event_count, canonical_object_bytes, *traversal,
+                      elapsed)) {
         std::cerr << "Could not write the listing chunk scale report\n";
         return 1;
     }
     std::cout << "Validated " << options.instruction_count << " listing instructions as " << chunk_event_count
               << " durable chunk events; exact query snapshots=" << validated->second
+              << "; max lazy page rows=" << *traversal
               << "; report=" << report_path.generic_string() << '\n';
     return 0;
 }

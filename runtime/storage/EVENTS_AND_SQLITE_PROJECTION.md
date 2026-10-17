@@ -191,16 +191,32 @@ applied_events records application, not payload. projection_events is a local pa
 | Table | Main contents | Events that change it |
 |---|---|---|
 | memory_regions | entity_id, space, range, name, readable/writable/executable | MemoryStateChanged upsert |
-| instructions | entity_id, address/space, length, text/bytes, mask, flow, p-code count, source | ListingStateChanged upsert |
+| instructions | Legacy entity_id, address/space, length, text/bytes, mask, flow, p-code count, source | ListingStateChanged upsert; new chunk publications do not add per-instruction rows |
 | functions | entity_id, space, entry/end, name/status/source | FunctionStateChanged upsert |
 | symbols | entity_id, space/address, name, namespace, priority | SymbolStateChanged upsert |
 | analysis_runs | run_id, current status, latest sequence | AnalysisRunStateChanged upsert |
 | data_types | entity_id, name/kind/size, full payload, sequence revision | TypeStateChanged upsert; TypeRemoved delete |
 | data_type_files | entity_id, relative_path, full payload, sequence revision | TypeFileStateChanged upsert; TypeFileRemoved delete |
 | references_projection | entity_id, producer/scope, typed source/target facts, provenance, event ordering | AnalyzerReferenceSetStateChanged scoped replacement; ListingStateChanged direct call/jump materialization |
+| listing_scopes | Project/binary module, producer, address space, aligned bounds, scope version, visibility, provenance | Current chunk-backed scope resolution; schema version recorded in listing_schema_versions |
+| listing_chunks | Publication and candidate identity, object reference, entry count, publication sequence | Immutable chunk-object metadata referenced by active publications |
+| listing_active_publications | Active publication per project/scope/candidate with address sort key | Replaced atomically by ListingChunkPublished or invalidation reducers; indexed by project, scope, address space, and start key |
+| listing_chunk_scopes | Compatibility ownership mapping from producer/candidate scope to object identity | Retained while old ownership readers and cleanup logic migrate to the active manifest |
+| listing_schema_versions | Project-local listing manifest schema version | Guards additive schema evolution and refuses unsupported future versions |
 | data_objects | entity_id, address, type, value | Table exists, but current sqlite_projection_store.cppm has no INSERT/UPDATE/DELETE reducer |
 
 data_objects should be distinguished from instructions. The domain and in-memory query model know DataObject, but the current SQLite event reducer has no registered DataObjectStateChanged (or equivalent) event. The table declaration alone does not show that the current pipeline writes rows there.
+
+Chunk-backed listing publications use the schema-versioned `listing_scopes`, `listing_chunks`, and
+`listing_active_publications` manifest alongside the legacy `listing_chunk_scopes` ownership index. The manifest maps
+active producer/candidate publications to immutable object references, scope versions, visibility, provenance, and
+publication sequence. `sqlite_listing_query.cppm` pins a read-only transaction at the projection checkpoint, verifies
+objects on demand, and returns bounded forward/reverse pages, inclusive address-space range reads, or every candidate
+interval covering one point. It preserves overlapping alternatives and reports a scope-local undecoded gap. New chunk
+records do not create per-instruction `instructions` rows; old `ListingStateChanged` events continue to populate that
+legacy read view. Chunk reduction still extracts direct calls and jumps into `references_projection` in the same write
+transaction. RPC exposes the candidate provider through `listing/candidatePage`, `listing/candidateRange`, and
+`listing/candidateAddress`.
 
 ### 6.3. History, search, and payload inspection
 

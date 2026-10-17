@@ -33,6 +33,14 @@ keeping the event-backed rows and synchronization owned by the parent
   fallthrough relation. Live reference reads use a short read-only transaction
   separate from the projection writer. Pinned project snapshots hold an SQLite
   read transaction whose checkpoint matches the captured software-model revision.
+  The project query also exposes cancellation-aware lazy listing pages, reverse
+  traversal, exact address-space range pages, and overlapping point lookup.
+  [`../../storage/sqlite_listing_query.cppm`](../../storage/sqlite_listing_query.cppm)
+  reads the active schema-versioned chunk manifest and retains at most one
+  bounded scope group in its object cache. RPC consumers can use the matching
+  candidate page/range/address methods without requesting a complete chunk
+  expansion. Candidate identity and publication sequence remain visible so
+  alternative decodes at one address are not collapsed.
   Complete promoted legacy profiles also commit one scoped replacement event
   for analyzer-discovered data/scalar/stack/external references. Its producer
   fingerprint binds the loaded PE/Sleigh inputs and effective complete profile;

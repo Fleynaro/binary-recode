@@ -12,6 +12,7 @@ import recode.core.events.event;
 import recode.core.events.symbol;
 import recode.runtime.storage.projection;
 import recode.runtime.storage.sqlite_reference_query;
+import recode.runtime.storage.sqlite_listing_query;
 import recode.runtime.storage.objects.store;
 import recode.runtime.storage.listing.instruction_chunk_publisher;
 import recode.runtime.projections.software_model.query;
@@ -50,6 +51,7 @@ namespace model_query = recode::runtime::projections::software_model::query;
 namespace model_fingerprint = recode::runtime::projections::software_model;
 namespace listing = recode::runtime::storage::listing;
 namespace storage_objects = recode::runtime::storage::objects;
+namespace storage_listing = recode::runtime::storage;
 
 /// Decodes the hexadecimal byte representation persisted by ListingStateChanged.
 /// @param encoded Encoded event record to validate or append.
@@ -266,6 +268,7 @@ public:
         span.attribute("recode.projection.input_event_count", static_cast<std::int64_t>(events.size()));
         std::scoped_lock lock(mutex_);
         instructions_.clear();
+        instruction_sequences_.clear();
         listing_chunk_scopes_.clear();
         functions_.clear();
         regions_.clear();
@@ -301,6 +304,7 @@ public:
         std::scoped_lock lock(mutex_);
         // Keep readers pinned to either the old complete view or the rebuilt view while history is streamed.
         instructions_.clear();
+        instruction_sequences_.clear();
         listing_chunk_scopes_.clear();
         functions_.clear();
         regions_.clear();
@@ -346,7 +350,7 @@ public:
     [[nodiscard]] std::shared_ptr<const core::contracts::IProjectQuery> pinned_snapshot() const override {
         telemetry::Span span{"projection.query_snapshot", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "analysis"};
-        constexpr std::size_t maximum_revision_retries{3U};
+        constexpr std::size_t maximum_revision_retries{16U};
         for (std::size_t attempt = 0U; attempt < maximum_revision_retries; ++attempt) {
             auto snapshot = std::make_shared<SoftwareModelProjection>(project_, reference_store_, object_store_);
             {
@@ -354,6 +358,7 @@ public:
                 snapshot->revision_ = revision_;
                 snapshot->applied_events_ = applied_events_;
                 snapshot->instructions_ = instructions_;
+                snapshot->instruction_sequences_ = instruction_sequences_;
                 snapshot->listing_chunk_scopes_ = listing_chunk_scopes_;
                 snapshot->functions_ = functions_;
                 snapshot->regions_ = regions_;
@@ -362,22 +367,28 @@ public:
                 snapshot->type_files_ = type_files_;
                 snapshot->last_modified_at_ = last_modified_at_;
             }
-            // SQLite commits before the reducer advances its revision. If a commit crossed the copy window, release
-            // the reducer lock and recapture after it advances instead of pinning mismatched reference rows.
+            // One read transaction must pin both SQL providers: separate connections can straddle a later commit even
+            // after a reference snapshot already matched this in-memory revision.
             if (reference_store_) {
-                auto reference_snapshot = reference_store_->reference_snapshot(snapshot->revision_);
-                if (reference_snapshot) {
-                    snapshot->pinned_reference_query_ = std::move(*reference_snapshot);
+                auto read_snapshot = reference_store_->query_snapshot(snapshot->revision_);
+                if (read_snapshot) {
+                    snapshot->pinned_reference_query_ = std::move(read_snapshot->references);
+                    snapshot->pinned_listing_query_ = std::move(read_snapshot->listing);
+                    snapshot->listing_query_error_ = std::move(read_snapshot->listing_error);
                     span.attribute("recode.projection.snapshot_retry_count", static_cast<std::int64_t>(attempt));
-                    span.attribute("recode.projection.snapshot_status", "captured");
-                    span.result("captured");
+                    span.attribute("recode.projection.snapshot_status",
+                                   snapshot->listing_query_error_ ? "captured_with_listing_error" : "captured");
+                    span.result(snapshot->listing_query_error_ ? "snapshot_captured_with_listing_error" : "captured");
                     return std::shared_ptr<const core::contracts::IProjectQuery>{std::move(snapshot)};
                 }
-                snapshot->reference_query_error_ = reference_snapshot.error();
-                const bool revision_mismatch = reference_snapshot.error().message.find("different revisions") !=
-                                              std::string::npos;
+                snapshot->reference_query_error_ = read_snapshot.error();
+                snapshot->listing_query_error_ = read_snapshot.error();
+                const bool revision_mismatch = read_snapshot.error().message.find("different revisions") !=
+                                               std::string::npos;
                 if (revision_mismatch && attempt + 1U < maximum_revision_retries) {
-                    std::this_thread::yield();
+                    // A committed SQLite batch precedes its in-memory reducer update; give that short handoff window
+                    // time to close before copying a replacement snapshot instead of spinning on the stale revision.
+                    std::this_thread::sleep_for(std::chrono::milliseconds{1});
                     continue;
                 }
             } else {
@@ -549,7 +560,115 @@ public:
     /// Returns a copy of one exact instruction.
     /// @param address Exact address of the instruction to retrieve.
     [[nodiscard]] std::optional<core::Instruction> instruction_at(core::Address address) const override {
-        return model_query::SoftwareModelQuery::instruction_at(query_context(), address);
+        auto legacy = model_query::SoftwareModelQuery::instruction_at(query_context(), address);
+        if (!reference_store_)
+            return legacy;
+        std::uint64_t legacy_sequence{};
+        {
+            std::shared_lock lock(mutex_);
+            const auto found = instruction_sequences_.find(address);
+            if (found != instruction_sequences_.end())
+                legacy_sequence = found->second;
+        }
+        auto query = listing_query_handle();
+        if (!query) {
+            log_listing_query_failure("instruction_at", query.error());
+            return legacy;
+        }
+        auto lookup = (*query)->lookup(address);
+        if (!lookup) {
+            log_listing_query_failure("instruction_at", lookup.error());
+            return legacy;
+        }
+        if (lookup->candidates.empty())
+            return legacy;
+        const auto selected = std::ranges::max_element(
+            lookup->candidates, {}, &core::contracts::ListingQueryRecord::publication_sequence);
+        return legacy && legacy_sequence >= selected->publication_sequence
+                   ? legacy
+                   : std::optional<core::Instruction>{selected->instruction};
+    }
+
+    /// Returns reusable legacy p-code only when no newer active chunk publication shadows that address.
+    /// @param address Exact code address whose already computed p-code may be reused during decompilation.
+    /// @return Instruction with nonempty p-code, or empty when the caller should decode from immutable memory bytes.
+    [[nodiscard]] std::optional<core::Instruction> instruction_with_pcode_at(core::Address address) const override {
+        auto legacy = model_query::SoftwareModelQuery::instruction_at(query_context(), address);
+        if (!legacy || legacy->pcode.operations.empty())
+            return std::nullopt;
+        if (!reference_store_)
+            return legacy;
+        std::uint64_t legacy_sequence{};
+        {
+            std::shared_lock lock(mutex_);
+            const auto found = instruction_sequences_.find(address);
+            if (found != instruction_sequences_.end())
+                legacy_sequence = found->second;
+        }
+        auto query = listing_query_handle();
+        if (!query) {
+            log_listing_query_failure("instruction_with_pcode_at", query.error());
+            return std::nullopt;
+        }
+        auto chunk_sequence = (*query)->latest_publication_sequence_covering(address);
+        if (!chunk_sequence) {
+            log_listing_query_failure("instruction_with_pcode_at", chunk_sequence.error());
+            return std::nullopt;
+        }
+        // The current chunk format stores listing facts but no p-code operations, so a newer boundary must decode
+        // from the pinned memory provider instead of reusing a stale legacy value at the same byte.
+        return !*chunk_sequence || legacy_sequence >= **chunk_sequence ? legacy : std::nullopt;
+    }
+
+    /// Returns one bounded page from the active chunk candidate stream in stable address order.
+    /// @param offset Zero-based candidate position, counted from the selected traversal end.
+    /// @param limit Maximum candidate count; the provider rejects values above 512.
+    /// @param direction Ascending or descending address/candidate traversal.
+    /// @param cancellation Cooperative stop request checked by the SQLite and object reader.
+    /// @return Stable count and bounded candidate values, or a storage, validation, or cancellation diagnostic.
+    [[nodiscard]] core::Result<core::contracts::ListingQueryPage>
+    listing_page(std::size_t offset, std::size_t limit, core::contracts::ListingQueryDirection direction,
+                 std::stop_token cancellation = {}) const override {
+        auto query = listing_query_handle();
+        if (!query)
+            return std::unexpected(query.error());
+        return (*query)->page(offset, limit, direction, cancellation);
+    }
+
+    /// Returns one bounded page for an exact address-space range, preserving all alternatives and overlaps.
+    /// @param range Inclusive address and page selection contract.
+    /// @param cancellation Cooperative stop request checked by the SQLite and object reader.
+    /// @return Stable matching count and bounded candidates, or a storage, validation, or cancellation diagnostic.
+    [[nodiscard]] core::Result<core::contracts::ListingQueryPage>
+    listing_range_page(const core::contracts::ListingQueryRange& range,
+                       std::stop_token cancellation = {}) const override {
+        auto query = listing_query_handle();
+        if (!query)
+            return std::unexpected(query.error());
+        return (*query)->range_page(range, cancellation);
+    }
+
+    /// Finds every chunk candidate covering an address and reports a known local undecoded gap.
+    /// @param address Exact address-space identity and unsigned offset to inspect.
+    /// @param cancellation Cooperative stop request checked by the SQLite and object reader.
+    /// @return Alternatives or known gap bounds, or a storage or cancellation diagnostic.
+    [[nodiscard]] core::Result<core::contracts::ListingAddressLookup>
+    lookup_listing_address(core::Address address, std::stop_token cancellation = {}) const override {
+        if (!reference_store_) {
+            core::contracts::ListingAddressLookup result;
+            result.address = address;
+            const auto legacy = model_query::SoftwareModelQuery::instruction_at(query_context(), address);
+            if (legacy) {
+                result.candidates.push_back(core::contracts::ListingQueryRecord{
+                    *legacy, {}, legacy->provenance, legacy->provenance, legacy->key.entity.value(),
+                    current_revision().value});
+            }
+            return result;
+        }
+        auto query = listing_query_handle();
+        if (!query)
+            return std::unexpected(query.error());
+        return (*query)->lookup(address, cancellation);
     }
 
     /// Returns a copy of one function at its entry.
@@ -571,13 +690,116 @@ public:
 
     /// Returns all instruction snapshots in address order.
     [[nodiscard]] std::vector<core::Instruction> instructions() const override {
-        return model_query::SoftwareModelQuery::instructions(query_context());
+        telemetry::Span span{"projection.listing.compatibility_materialize", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "analysis"};
+        span.attribute("recode.projection.revision", static_cast<std::int64_t>(current_revision().value));
+        if (!reference_store_) {
+            auto result = model_query::SoftwareModelQuery::instructions(query_context());
+            span.attribute("recode.projection.listing.materialized_instruction_count",
+                           static_cast<std::int64_t>(result.size()));
+            span.result("legacy_materialized");
+            return result;
+        }
+        std::map<core::Address, std::pair<std::uint64_t, core::Instruction>> selected;
+        {
+            std::shared_lock lock(mutex_);
+            for (const auto& [address, instruction] : instructions_) {
+                const auto sequence = instruction_sequences_.find(address);
+                selected.emplace(address, std::pair{sequence == instruction_sequences_.end() ? 0U : sequence->second,
+                                                    instruction});
+            }
+        }
+        bool query_succeeded = true;
+        auto query = listing_query_handle();
+        if (!query) {
+            log_listing_query_failure("instructions", query.error());
+            query_succeeded = false;
+        } else {
+            std::size_t offset{};
+            while (true) {
+                auto page = (*query)->page(offset, core::contracts::maximum_listing_query_page_size,
+                                           core::contracts::ListingQueryDirection::forward);
+                if (!page) {
+                    log_listing_query_failure("instructions", page.error());
+                    query_succeeded = false;
+                    break;
+                }
+                for (auto& record : page->records) {
+                    auto& current = selected[record.instruction.key.address];
+                    if (record.publication_sequence >= current.first)
+                        current = {record.publication_sequence, std::move(record.instruction)};
+                }
+                offset += page->records.size();
+                if (!page->has_more || page->records.empty())
+                    break;
+            }
+        }
+        std::vector<core::Instruction> result;
+        result.reserve(selected.size());
+        for (auto& [address, value] : selected) {
+            static_cast<void>(address);
+            result.push_back(std::move(value.second));
+        }
+        span.attribute("recode.projection.listing.materialized_instruction_count",
+                       static_cast<std::int64_t>(result.size()));
+        span.result(query_succeeded ? "chunk_candidates_materialized" : "materialized_with_query_failure");
+        return result;
     }
 
     /// Copies only instructions within the requested normalized ranges under one projection lock.
     /// @param ranges Address ranges that bound the operation.
     [[nodiscard]] std::vector<core::Instruction> instructions_in(const core::AddressRangeSet& ranges) const override {
-        return model_query::SoftwareModelQuery::instructions_in(query_context(), ranges);
+        if (!reference_store_)
+            return model_query::SoftwareModelQuery::instructions_in(query_context(), ranges);
+        std::map<core::Address, std::pair<std::uint64_t, core::Instruction>> selected;
+        {
+            std::shared_lock lock(mutex_);
+            // Seek directly to each normalized range so one function query does not scan every legacy instruction
+            // retained in a large project-wide map.
+            for (const auto& range : ranges.ranges()) {
+                auto instruction = instructions_.lower_bound(range.start);
+                while (instruction != instructions_.end() && instruction->first.space == range.start.space &&
+                       instruction->first.offset <= range.end.offset) {
+                    const auto sequence = instruction_sequences_.find(instruction->first);
+                    selected.emplace(instruction->first,
+                                     std::pair{sequence == instruction_sequences_.end() ? 0U : sequence->second,
+                                               instruction->second});
+                    ++instruction;
+                }
+            }
+        }
+        auto query = listing_query_handle();
+        if (!query) {
+            log_listing_query_failure("instructions_in", query.error());
+        } else {
+            for (const auto& range : ranges.ranges()) {
+                core::contracts::ListingQueryRange request{range.start.space, range.start.offset, range.end.offset, 0U,
+                                                            core::contracts::maximum_listing_query_page_size,
+                                                            core::contracts::ListingQueryDirection::forward};
+                while (true) {
+                    auto page = (*query)->range_page(request);
+                    if (!page) {
+                        log_listing_query_failure("instructions_in", page.error());
+                        break;
+                    }
+                    for (auto& record : page->records) {
+                        auto& current = selected[record.instruction.key.address];
+                        if (record.publication_sequence >= current.first)
+                            current = {record.publication_sequence, std::move(record.instruction)};
+                    }
+                    request.offset += page->records.size();
+                    if (!page->has_more || page->records.empty())
+                        break;
+                }
+            }
+        }
+        std::vector<core::Instruction> result;
+        result.reserve(selected.size());
+        for (auto& [address, value] : selected) {
+            static_cast<void>(address);
+            result.push_back(std::move(value.second));
+        }
+        return result;
     }
 
     /// Returns current data objects; data events can be added without changing this read contract.
@@ -965,6 +1187,16 @@ private:
                                                    std::string{core::diagnostic_code_name(error.code)}}});
     }
 
+    /// Reports lazy listing failures from legacy methods that cannot return a `Result` under their old signatures.
+    /// @param operation Stable listing lookup name used for bounded telemetry grouping.
+    /// @param error Storage, cancellation, or decoding diagnostic returned by the checked query path.
+    static void log_listing_query_failure(std::string_view operation, const core::Error& error) {
+        telemetry::log(telemetry::Severity::error, "analysis", "SQLite listing query failed",
+                       std::array{telemetry::Field{"recode.listing.query.operation", std::string{operation}},
+                                  telemetry::Field{"recode.error.code",
+                                                   std::string{core::diagnostic_code_name(error.code)}}});
+    }
+
     /// Returns the pinned SQLite reader or the live store reader used by this projection view.
     /// @return Reader whose lifetime is bounded by this query call or snapshot, or a storage configuration error.
     [[nodiscard]] core::Result<std::shared_ptr<storage::SqliteReferenceQuery>> reference_query_handle() const {
@@ -980,6 +1212,24 @@ private:
             return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
                                                      "SQLite reference projection is not open"));
         return query;
+    }
+
+    /// Returns the pinned listing reader or opens one for this projection's exact current revision.
+    /// @return Reader whose transaction pins active chunk visibility, or a storage/revision diagnostic.
+    [[nodiscard]] core::Result<std::shared_ptr<storage_listing::SqliteListingQuery>> listing_query_handle() const {
+        if (listing_query_error_)
+            return std::unexpected(*listing_query_error_);
+        if (pinned_listing_query_)
+            return pinned_listing_query_;
+        if (!reference_store_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                    "Project query has no SQLite listing manifest"));
+        core::Revision revision;
+        {
+            std::shared_lock lock(mutex_);
+            revision = revision_;
+        }
+        return reference_store_->listing_snapshot(revision);
     }
 
     /// Copies one complete address bucket through bounded pages so callers do not retain a project-wide index.
@@ -1057,8 +1307,10 @@ private:
                 const auto address = current->first;
                 const bool owned_by_producer = current->second.provenance == metadata->owner.producer_id;
                 ++current;
-                if (owned_by_producer)
+                if (owned_by_producer) {
                     erase_row(instructions_, address, journal);
+                    erase_row(instruction_sequences_, address, journal);
+                }
             }
         };
         // A producer replacement retires every candidate claim for the same logical module scope.
@@ -1097,8 +1349,21 @@ private:
         if (!chunk)
             return std::unexpected(chunk.error());
         std::vector<core::Instruction> instructions;
-        instructions.reserve(chunk->records().size());
+        if (!reference_store_)
+            instructions.reserve(chunk->records().size());
         for (const auto& record : chunk->records()) {
+            if (reference_store_) {
+                // Durable projects validate snapshot boundaries and flow fields in the SQLite event transaction.
+                // Keep replay lazy by checking only that the required compatibility extension exists here; decoding
+                // every extension into a temporary Instruction would expand the whole chunk just to discard it.
+                if (const auto payload = listing::listing_snapshot_payload(record); !payload)
+                    return std::unexpected(payload.error());
+                // Preserve the legacy map's last-writer rule without constructing a temporary Instruction value.
+                const core::Address address{address_space, record.address_offset};
+                erase_row(instructions_, address, journal);
+                erase_row(instruction_sequences_, address, journal);
+                continue;
+            }
             auto payload = listing::listing_snapshot_payload(record);
             if (!payload)
                 return std::unexpected(payload.error());
@@ -1116,11 +1381,12 @@ private:
             erase_owned_rows();
             erase_scope_ownership();
         }
-        // The compatibility map has one row per address. Deterministic record order and event sequence therefore
-        // select its visible candidate while the immutable chunk retains every alternative for the lazy provider.
+        // Detached projections have no durable manifest, so retain their bounded test/local compatibility view;
+        // persistent projects resolve chunk rows lazily and keep only legacy point events in this map.
         for (auto& instruction : instructions) {
             const auto address = instruction.key.address;
             replace_row(instructions_, address, std::move(instruction), journal);
+            replace_row(instruction_sequences_, address, event.global_sequence, journal);
         }
         auto scopes = listing_chunk_scopes_.contains(metadata->owner)
                           ? listing_chunk_scopes_.at(metadata->owner)
@@ -1470,6 +1736,7 @@ private:
             instruction.provenance = event.source_service;
             const auto instruction_address = instruction.key.address;
             replace_row(instructions_, instruction_address, std::move(instruction), journal);
+            replace_row(instruction_sequences_, instruction_address, event.global_sequence, journal);
         } else if (event.event_type == "FunctionStateChanged") {
             auto id = require("id");
             auto space = require("space");
@@ -1767,6 +2034,8 @@ private:
     std::set<core::EventId> applied_events_;
     /// Decoded instructions that make up the represented function or range.
     std::map<core::Address, core::Instruction> instructions_;
+    /// Event sequence used to resolve a legacy point row against a newer or older chunk publication.
+    std::map<core::Address, std::uint64_t> instruction_sequences_;
     /// Current chunk publications indexed by exact producer/candidate owner and aligned scope.
     std::map<listing::ListingChunkScopeOwner, std::set<std::uint64_t>> listing_chunk_scopes_;
     /// Projected function records owned or indexed by this value.
@@ -1781,8 +2050,12 @@ private:
     std::shared_ptr<storage_objects::ObjectStore> object_store_;
     /// Read transaction pinned to this snapshot's exact project revision, when this query is immutable.
     std::shared_ptr<storage::SqliteReferenceQuery> pinned_reference_query_;
+    /// Listing manifest and current-scope cache pinned to this snapshot's exact project revision.
+    std::shared_ptr<storage_listing::SqliteListingQuery> pinned_listing_query_;
     /// Snapshot creation failure retained so reference reads report a revision mismatch instead of returning mixed data.
     std::optional<core::Error> reference_query_error_;
+    /// Snapshot creation failure retained so listing reads do not report mixed active publications.
+    std::optional<core::Error> listing_query_error_;
     /// Current data-type descriptors indexed by stable type identity.
     std::map<std::string, core::DataTypeDescriptor> types_;
     /// Generated data-type file bindings indexed by file identity.

@@ -9,6 +9,7 @@ import recode.core.events.event;
 import recode.runtime.storage.sqlite_connection;
 import recode.runtime.storage.reference_projection;
 import recode.runtime.storage.sqlite_reference_query;
+import recode.runtime.storage.sqlite_listing_query;
 import recode.runtime.storage.objects.store;
 import recode.runtime.storage.listing.instruction_chunk;
 import recode.runtime.storage.listing.instruction_chunk_publisher;
@@ -19,6 +20,16 @@ export namespace recode::runtime::storage {
 namespace core = recode::core;
 namespace telemetry = recode::observability::telemetry;
 namespace storage_objects = recode::runtime::storage::objects;
+
+/// Couples reference and listing readers to the same SQLite transaction so one query snapshot cannot mix checkpoints.
+struct SqliteProjectQuerySnapshot final {
+    /// Reference projection reader sharing the snapshot's read-only connection.
+    std::shared_ptr<SqliteReferenceQuery> references;
+    /// Chunk manifest reader sharing the snapshot's read-only connection when the project owns an object store.
+    std::shared_ptr<SqliteListingQuery> listing;
+    /// Optional listing-reader limitation for legacy projects without chunk-object storage.
+    std::optional<core::Error> listing_error;
+};
 
 /// Persists a replaceable projection checkpoint and applied-event identity in SQLite.
 class SqliteProjectionStore final : public core::contracts::IProjectionStore {
@@ -87,6 +98,24 @@ public:
             "publication_id TEXT NOT NULL,PRIMARY KEY(project_id,space,module_id,producer_id,candidate_id,scope_start));"
             "CREATE INDEX IF NOT EXISTS listing_chunk_scopes_owner ON listing_chunk_scopes(project_id,space,module_id,"
             "producer_id,scope_start);"
+            "CREATE TABLE IF NOT EXISTS listing_schema_versions(project_id TEXT PRIMARY KEY,schema_version INTEGER NOT NULL);"
+            "CREATE TABLE IF NOT EXISTS listing_scopes(project_id TEXT NOT NULL,space TEXT NOT NULL,module_id TEXT NOT NULL,"
+            "producer_id TEXT NOT NULL,scope_start TEXT NOT NULL,scope_start_key TEXT NOT NULL,scope_end TEXT NOT NULL,"
+            "scope_version TEXT NOT NULL,visible INTEGER NOT NULL,provenance TEXT NOT NULL,"
+            "PRIMARY KEY(project_id,space,module_id,producer_id,scope_start));"
+            "CREATE TABLE IF NOT EXISTS listing_chunks(project_id TEXT NOT NULL,publication_id TEXT NOT NULL,"
+            "candidate_id TEXT NOT NULL,object_id TEXT NOT NULL,object_namespace TEXT NOT NULL,object_schema INTEGER NOT NULL,"
+            "object_byte_length TEXT NOT NULL,entry_count INTEGER NOT NULL,publication_sequence TEXT NOT NULL,"
+            "PRIMARY KEY(project_id,publication_id));"
+            "CREATE TABLE IF NOT EXISTS listing_active_publications(project_id TEXT NOT NULL,space TEXT NOT NULL,"
+            "module_id TEXT NOT NULL,producer_id TEXT NOT NULL,candidate_id TEXT NOT NULL,scope_start TEXT NOT NULL,"
+            "scope_start_key TEXT NOT NULL,publication_id TEXT NOT NULL,"
+            "PRIMARY KEY(project_id,space,module_id,producer_id,candidate_id,scope_start));"
+            "CREATE INDEX IF NOT EXISTS listing_scopes_address ON listing_scopes(project_id,space,scope_start_key,scope_end);"
+            "CREATE INDEX IF NOT EXISTS listing_active_scope ON listing_active_publications(project_id,space,"
+            "scope_start_key);"
+            "CREATE INDEX IF NOT EXISTS listing_active_owner ON listing_active_publications(project_id,module_id,producer_id,scope_start);"
+            "CREATE INDEX IF NOT EXISTS listing_chunks_publication ON listing_chunks(project_id,publication_id);"
             "CREATE TABLE IF NOT EXISTS functions(entity_id TEXT PRIMARY KEY, space TEXT NOT NULL, entry_address "
             "INTEGER NOT NULL, end_address INTEGER NOT NULL, name TEXT NOT NULL, status TEXT NOT NULL, "
             "source_service TEXT NOT NULL);"
@@ -107,6 +136,40 @@ public:
             span.attribute("recode.storage.sqlite.failure_stage", "create_schema");
             span.fail(schema.error(), "create_schema");
             return std::unexpected(schema.error());
+        }
+        constexpr std::int64_t listing_schema_version{1};
+        const std::vector<SqliteParameter> listing_version_values{project.value(), listing_schema_version};
+        if (const auto versioned = connection_->execute_cached(
+                "INSERT INTO listing_schema_versions(project_id,schema_version) VALUES(?,?) "
+                "ON CONFLICT(project_id) DO NOTHING;",
+                listing_version_values);
+            !versioned) {
+            span.attribute("recode.storage.sqlite.failure_stage", "initialize_listing_schema_version");
+            span.fail(versioned.error(), "initialize_listing_schema_version");
+            return std::unexpected(versioned.error());
+        }
+        const std::vector<std::string> listing_version_key{project.value()};
+        const auto stored_listing_version = connection_->scalar_u64(
+            "SELECT schema_version FROM listing_schema_versions WHERE project_id=?;", listing_version_key);
+        if (!stored_listing_version || *stored_listing_version > listing_schema_version) {
+            const auto error = stored_listing_version
+                                   ? core::Error::make(core::DiagnosticCode::unsupported,
+                                                       "SQLite listing manifest schema is newer than this backend")
+                                   : stored_listing_version.error();
+            span.attribute("recode.storage.sqlite.failure_stage", "validate_listing_schema_version");
+            span.fail(error, "validate_listing_schema_version");
+            return std::unexpected(error);
+        }
+        if (*stored_listing_version < listing_schema_version) {
+            const std::vector<SqliteParameter> migrate_listing_version{listing_schema_version, project.value()};
+            if (const auto migrated = connection_->execute_cached(
+                    "UPDATE listing_schema_versions SET schema_version=? WHERE project_id=?;",
+                    migrate_listing_version);
+                !migrated) {
+                span.attribute("recode.storage.sqlite.failure_stage", "migrate_listing_schema_version");
+                span.fail(migrated.error(), "migrate_listing_schema_version");
+                return std::unexpected(migrated.error());
+            }
         }
         // Older databases may still have only the original placeholder columns, so migrate this replaceable view
         // before event replay attempts to insert complete producer-owned rows.
@@ -424,6 +487,128 @@ public:
         return std::make_shared<SqliteReferenceQuery>(std::move(*connection));
     }
 
+    /// Opens an immutable listing manifest view for one exact software-model checkpoint.
+    /// @param revision Revision captured by the software-model query snapshot being constructed.
+    /// @return Reader that pins active scope visibility and object references, or a revision/storage diagnostic.
+    [[nodiscard]] core::Result<std::shared_ptr<SqliteListingQuery>> listing_snapshot(core::Revision revision) const {
+        telemetry::Span span{"storage.sqlite_listing.snapshot", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_ ? project_->value() : std::string{});
+        span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision.value));
+        if (!project_ || !object_store_) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "A chunk-backed listing snapshot requires an open project and immutable object store");
+            span.fail(error, "validate_store");
+            return std::unexpected(error);
+        }
+        auto connection = SqliteConnection::open_readonly(path_);
+        if (!connection) {
+            span.fail(connection.error(), "open_reader");
+            return std::unexpected(connection.error());
+        }
+        if (const auto begun = (*connection)->execute("BEGIN;"); !begun) {
+            span.fail(begun.error(), "begin_read_transaction");
+            return std::unexpected(begun.error());
+        }
+        const std::vector<std::string> values{project_->value()};
+        const auto rows = (*connection)->query_text_rows(
+            "SELECT sequence FROM projection_checkpoint WHERE project_id=?;", values);
+        if (!rows) {
+            span.fail(rows.error(), "read_checkpoint");
+            return std::unexpected(rows.error());
+        }
+        std::uint64_t checkpoint{};
+        if (!rows->empty()) {
+            const auto& text = rows->front().front();
+            const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), checkpoint);
+            if (error != std::errc{} || end != text.data() + text.size()) {
+                const auto diagnostic = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                          "SQLite listing snapshot has an invalid checkpoint");
+                span.fail(diagnostic, "decode_checkpoint");
+                return std::unexpected(diagnostic);
+            }
+        }
+        if (checkpoint != revision.value) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::projection_failure,
+                "SQLite listing manifest and software-model snapshot have different revisions",
+                "Retry the query after the active project commit has finished.");
+            span.attribute("recode.storage.sqlite.listing_snapshot_checkpoint",
+                           static_cast<std::int64_t>(checkpoint));
+            span.fail(error, "revision_mismatch");
+            return std::unexpected(error);
+        }
+        span.result("pinned");
+        return std::make_shared<SqliteListingQuery>(std::move(*connection), object_store_, *project_, revision);
+    }
+
+    /// Opens both read providers from one SQLite transaction at the software-model checkpoint.
+    /// @param revision Revision captured by the software-model snapshot being constructed.
+    /// @return Coherent reference/listing readers, or a checkpoint, storage, or database diagnostic.
+    [[nodiscard]] core::Result<SqliteProjectQuerySnapshot> query_snapshot(core::Revision revision) const {
+        telemetry::Span span{"storage.sqlite_projection.query_snapshot", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_ ? project_->value() : std::string{});
+        span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision.value));
+        if (!project_) {
+            const auto error = core::Error::make(core::DiagnosticCode::projection_failure,
+                                                 "SQLite query snapshot requires an open project store");
+            span.fail(error, "validate_store");
+            return std::unexpected(error);
+        }
+        auto connection = SqliteConnection::open_readonly(path_);
+        if (!connection) {
+            span.fail(connection.error(), "open_reader");
+            return std::unexpected(connection.error());
+        }
+        if (const auto begun = (*connection)->execute("BEGIN;"); !begun) {
+            span.fail(begun.error(), "begin_read_transaction");
+            return std::unexpected(begun.error());
+        }
+        const std::vector<std::string> values{project_->value()};
+        const auto rows = (*connection)->query_text_rows(
+            "SELECT sequence FROM projection_checkpoint WHERE project_id=?;", values);
+        if (!rows) {
+            span.fail(rows.error(), "read_checkpoint");
+            return std::unexpected(rows.error());
+        }
+        std::uint64_t checkpoint{};
+        if (!rows->empty()) {
+            const auto& text = rows->front().front();
+            const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), checkpoint);
+            if (error != std::errc{} || end != text.data() + text.size()) {
+                const auto diagnostic = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                          "SQLite query snapshot has an invalid checkpoint");
+                span.fail(diagnostic, "decode_checkpoint");
+                return std::unexpected(diagnostic);
+            }
+        }
+        if (checkpoint != revision.value) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::projection_failure,
+                "SQLite query projection and software-model snapshot have different revisions (checkpoint " +
+                    std::to_string(checkpoint) + ", model " + std::to_string(revision.value) + ")",
+                "Retry the query after the active project commit has finished.");
+            span.attribute("recode.storage.sqlite.query_snapshot_checkpoint", static_cast<std::int64_t>(checkpoint));
+            span.fail(error, "revision_mismatch");
+            return std::unexpected(error);
+        }
+
+        SqliteProjectQuerySnapshot snapshot;
+        snapshot.references = std::make_shared<SqliteReferenceQuery>(*connection);
+        if (!object_store_) {
+            // Old projects have no chunk manifests; their legacy instruction snapshot remains the compatible view.
+            snapshot.listing_error = core::Error::make(
+                core::DiagnosticCode::resource_unavailable,
+                "A chunk-backed listing snapshot requires an open immutable object store");
+        } else {
+            snapshot.listing = std::make_shared<SqliteListingQuery>(*connection, object_store_, *project_, revision);
+        }
+        span.result(snapshot.listing_error ? "pinned_with_legacy_listing" : "pinned");
+        return snapshot;
+    }
+
 private:
     /// Upserts one compatibility listing row and its derived direct-flow reference in the active event transaction.
     /// @param event Owning committed event whose source and sequence define deterministic projection ordering.
@@ -488,6 +673,58 @@ private:
                                                                   std::uint64_t scope_start,
                                                                   std::uint64_t scope_end_inclusive,
                                                                   std::uint64_t sequence) {
+        if (object_store_) {
+            const std::vector<std::string> manifest_values{project_->value(), owner.address_space, owner.module_id,
+                                                           owner.producer_id};
+            const auto prior_chunks = connection_->query_text_rows(
+                "SELECT scope_start,object_id,object_namespace,object_schema,object_byte_length "
+                "FROM listing_chunk_scopes WHERE project_id=? AND space=? AND module_id=? AND producer_id=?;",
+                manifest_values);
+            if (!prior_chunks)
+                return std::unexpected(prior_chunks.error());
+            for (const auto& row : *prior_chunks) {
+                if (row.size() != 5U)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure,
+                        "Listing chunk cleanup query returned an unexpected manifest row shape"));
+                std::uint64_t prior_start{};
+                const auto [start_end, start_error] =
+                    std::from_chars(row[0].data(), row[0].data() + row[0].size(), prior_start);
+                if (start_error != std::errc{} || start_end != row[0].data() + row[0].size())
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                             "Listing chunk cleanup found an invalid scope start"));
+                if (prior_start < scope_start || prior_start > scope_end_inclusive)
+                    continue;
+                std::uint64_t object_schema{};
+                std::uint64_t object_length{};
+                const auto [schema_end, schema_error] =
+                    std::from_chars(row[3].data(), row[3].data() + row[3].size(), object_schema);
+                const auto [length_end, length_error] =
+                    std::from_chars(row[4].data(), row[4].data() + row[4].size(), object_length);
+                if (schema_error != std::errc{} || schema_end != row[3].data() + row[3].size() || object_schema == 0U ||
+                    object_schema > std::numeric_limits<std::uint32_t>::max() || length_error != std::errc{} ||
+                    length_end != row[4].data() + row[4].size() || object_length == 0U)
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                             "Listing chunk cleanup found an invalid object reference"));
+                const storage_objects::ObjectReference object{
+                    storage_objects::ObjectId{row[1]}, row[2], static_cast<std::uint32_t>(object_schema), object_length};
+                if (const auto verified = object_store_->verify(object); !verified)
+                    return std::unexpected(verified.error());
+                const auto bytes = object_store_->read_range(object, 0U, object.byte_length);
+                if (!bytes)
+                    return std::unexpected(bytes.error());
+                const auto byte_span = std::span{reinterpret_cast<const std::byte*>(bytes->data()), bytes->size()};
+                auto prior_chunk = listing::InstructionChunk::deserialize(byte_span);
+                if (!prior_chunk)
+                    return std::unexpected(prior_chunk.error());
+                for (const auto& record : prior_chunk->records())
+                    if (const auto removed_flow = persist_listing_flow_reference(
+                            *connection_, owner.address_space, std::to_string(record.address_offset), "0", {},
+                            owner.producer_id, sequence);
+                        !removed_flow)
+                        return removed_flow;
+            }
+        }
         const auto signed_max = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
         if (scope_end_inclusive <= signed_max) {
             const std::vector<SqliteParameter> flow_values{owner.address_space, owner.producer_id, owner.address_space,
@@ -557,6 +794,31 @@ private:
                 !cleared)
                 return cleared;
         }
+        std::string active_delete_sql =
+            "DELETE FROM listing_active_publications WHERE project_id=? AND space=? AND module_id=? AND producer_id=? "
+            "AND scope_start_key BETWEEN ? AND ?";
+        std::vector<SqliteParameter> active_delete_values{
+            project_->value(), metadata->owner.address_space, metadata->owner.module_id, metadata->owner.producer_id,
+            padded_decimal(metadata->scope_start), padded_decimal(metadata->scope_end_inclusive)};
+        if (!replace_producer_scope && !unpublish) {
+            active_delete_sql += " AND candidate_id=?";
+            active_delete_values.emplace_back(metadata->owner.candidate_identity);
+        }
+        if (const auto removed = connection_->execute_cached(active_delete_sql, active_delete_values); !removed)
+            return std::unexpected(removed.error());
+        const std::vector<SqliteParameter> scope_visibility_values{
+            sqlite_integer_or_text(std::to_string(event.global_sequence)), project_->value(), metadata->owner.address_space,
+            metadata->owner.module_id, metadata->owner.producer_id, padded_decimal(metadata->scope_start),
+            padded_decimal(metadata->scope_end_inclusive)};
+        if (const auto updated = connection_->execute_cached(
+                "UPDATE listing_scopes SET scope_version=?,visible=CASE WHEN EXISTS(SELECT 1 FROM "
+                "listing_active_publications a WHERE a.project_id=listing_scopes.project_id AND "
+                "a.space=listing_scopes.space AND a.module_id=listing_scopes.module_id AND "
+                "a.producer_id=listing_scopes.producer_id AND a.scope_start=listing_scopes.scope_start) THEN 1 ELSE 0 END "
+                "WHERE project_id=? AND space=? AND module_id=? AND producer_id=? AND scope_start_key BETWEEN ? AND ?;",
+                scope_visibility_values);
+            !updated)
+            return std::unexpected(updated.error());
         std::string delete_sql =
             "DELETE FROM listing_chunk_scopes WHERE project_id=? AND space=? AND module_id=? AND producer_id=? AND "
             "scope_start=?";
@@ -570,6 +832,12 @@ private:
         }
         if (const auto removed = connection_->execute_cached(delete_sql, delete_values); !removed)
             return std::unexpected(removed.error());
+        if (const auto removed_orphans = connection_->execute_cached(
+                "DELETE FROM listing_chunks WHERE project_id=? AND publication_id NOT IN "
+                "(SELECT publication_id FROM listing_active_publications WHERE project_id=?);",
+                std::vector<SqliteParameter>{project_->value(), project_->value()});
+            !removed_orphans)
+            return std::unexpected(removed_orphans.error());
         if (unpublish)
             return {};
         if (!object_store_)
@@ -580,7 +848,7 @@ private:
         auto chunk = listing::load_instruction_chunk(*object_store_, event);
         if (!chunk)
             return std::unexpected(chunk.error());
-        // Verify each compatibility snapshot still names the compact record boundary before it updates SQL rows.
+        // Verify each compatibility snapshot still names the compact boundary before extracting its direct-flow fact.
         for (const auto& record : chunk->records()) {
             auto snapshot = listing::listing_snapshot_payload(record);
             if (!snapshot)
@@ -602,10 +870,59 @@ private:
                 parsed_address != record.address_offset || parsed_length != record.length)
                 return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
                                                          "Chunk listing snapshot disagrees with its boundary record"));
-            if (const auto persisted = persist_listing_snapshot(event, fields); !persisted)
-                return persisted;
+            const auto flow_kind = fields.find("flow_kind");
+            const auto flow_target = fields.find("flow_target");
+            if (flow_kind == fields.end())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "Chunk listing snapshot is missing its flow kind"));
+            if (const auto flow = persist_listing_flow_reference(
+                    *connection_, metadata->owner.address_space, address->second, flow_kind->second,
+                    flow_target == fields.end() ? std::string_view{} : std::string_view{flow_target->second},
+                    event.source_service, event.global_sequence);
+                !flow)
+                return flow;
         }
         const auto& object = *metadata->object;
+        const std::vector<SqliteParameter> chunk_values{
+            project_->value(), metadata->publication_identity, metadata->owner.candidate_identity,
+            object.object_id.value(), object.object_namespace, static_cast<std::int64_t>(object.schema_version),
+            std::to_string(object.byte_length), static_cast<std::int64_t>(metadata->entry_count),
+            sqlite_integer_or_text(std::to_string(event.global_sequence))};
+        if (const auto stored_chunk = connection_->execute_cached(
+                "INSERT INTO listing_chunks(project_id,publication_id,candidate_id,object_id,object_namespace,"
+                "object_schema,object_byte_length,entry_count,publication_sequence) VALUES(?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(project_id,publication_id) DO UPDATE SET candidate_id=excluded.candidate_id,"
+                "object_id=excluded.object_id,object_namespace=excluded.object_namespace,"
+                "object_schema=excluded.object_schema,object_byte_length=excluded.object_byte_length,"
+                "entry_count=excluded.entry_count,publication_sequence=excluded.publication_sequence;",
+                chunk_values);
+            !stored_chunk)
+            return std::unexpected(stored_chunk.error());
+        const std::vector<SqliteParameter> scope_manifest_values{
+            project_->value(), metadata->owner.address_space, metadata->owner.module_id, metadata->owner.producer_id,
+            std::to_string(metadata->scope_start), padded_decimal(metadata->scope_start),
+            std::to_string(metadata->scope_end_inclusive), sqlite_integer_or_text(std::to_string(event.global_sequence)),
+            std::int64_t{1}, event.source_service};
+        if (const auto stored_scope = connection_->execute_cached(
+                "INSERT INTO listing_scopes(project_id,space,module_id,producer_id,scope_start,scope_start_key,scope_end,"
+                "scope_version,visible,provenance) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(project_id,space,module_id,"
+                "producer_id,scope_start) DO UPDATE SET scope_start_key=excluded.scope_start_key,scope_end=excluded.scope_end,"
+                "scope_version=excluded.scope_version,visible=1,provenance=excluded.provenance;",
+                scope_manifest_values);
+            !stored_scope)
+            return std::unexpected(stored_scope.error());
+        const std::vector<SqliteParameter> active_values{
+            project_->value(), metadata->owner.address_space, metadata->owner.module_id,
+            metadata->owner.producer_id, metadata->owner.candidate_identity, std::to_string(metadata->scope_start),
+            padded_decimal(metadata->scope_start), metadata->publication_identity};
+        if (const auto activated = connection_->execute_cached(
+                "INSERT INTO listing_active_publications(project_id,space,module_id,producer_id,candidate_id,scope_start,"
+                "scope_start_key,publication_id) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(project_id,space,module_id,producer_id,"
+                "candidate_id,scope_start) DO UPDATE SET scope_start_key=excluded.scope_start_key,"
+                "publication_id=excluded.publication_id;",
+                active_values);
+            !activated)
+            return std::unexpected(activated.error());
         const std::vector<SqliteParameter> scope_values{
             project_->value(), metadata->owner.address_space, metadata->owner.module_id,
             metadata->owner.producer_id, metadata->owner.candidate_identity,
@@ -1962,18 +2279,20 @@ private:
             const auto space = readable_field("space");
             const auto start = readable_field("scope_start");
             const auto end = readable_field("scope_end");
-            description = "Published an immutable instruction chunk";
+            description = "Published an immutable instruction chunk into the active listing manifest";
             if (!count.empty())
                 description += " containing " + count;
             if (!space.empty() && !start.empty() && !end.empty())
                 description += " for " + space + " address scope " + start + " through " + end;
             const auto semantics = field("replacement_semantics");
             if (semantics == "replace_producer_scope")
-                description += ". This replaces the producer's prior listing claim in that scope.";
+                description += ". This replaces the producer's prior visible candidate claims in that scope.";
             else if (semantics == "add_candidate")
-                description += ". This adds a candidate claim while retaining other candidate claims.";
+                description += ". This adds a visible candidate while retaining other candidate claims.";
             else
-                description += ". The recorded replacement semantics are unsupported by this presenter.";
+            description += ". The recorded replacement semantics are unsupported by this presenter.";
+            description += " Chunk records stay in the immutable object store instead of being duplicated as individual "
+                           "legacy instruction rows; direct call and jump facts remain in the reference projection.";
         } else if (event.event_type == "ListingChunkUnpublished") {
             const auto space = readable_field("space");
             const auto start = readable_field("scope_start");
@@ -1981,7 +2300,9 @@ private:
             description = "Invalidated the producer's instruction chunk claim";
             if (!space.empty() && !start.empty() && !end.empty())
                 description += " for " + space + " address scope " + start + " through " + end;
-            description += ". Instructions and direct-flow facts owned by that claim were removed from the current projection.";
+            description += ". The active manifest no longer exposes that claim, and its owned direct-flow facts were "
+                           "removed from the reference projection. Durable publication and invalidation events remain "
+                           "available in project history.";
         } else if (event.event_type == "FunctionStateChanged") {
             const auto name = readable_field("name");
             const auto instructions = count_phrase(field("instruction_start_count"), "instruction start",
