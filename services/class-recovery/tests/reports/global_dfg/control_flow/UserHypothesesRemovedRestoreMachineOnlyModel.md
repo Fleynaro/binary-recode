@@ -19,7 +19,7 @@ class CALL_F1 reportFunction;
 
 ## Analysis-owned target view
 
-Interprocedural queries use immutable view `psm-model-sha256-v12-47ededabe6653e9f7a7e865404cbdb05bd3a27452e96743a0fddc2ab402ef387` (epoch 1) pinned to Global DFG target revision 2. This view supplies the call graph and traversal queries without publishing derived rows into the shared target registry.
+Interprocedural queries use immutable view `psm-model-sha256-v12-7c5ccf1430850e9d25ff964eaebf64425e2b717632f8b9d25d03c7d5d83cd026` (epoch 1) pinned to Global DFG target revision 2. This view supplies the call graph and traversal queries without publishing derived rows into the shared target registry.
 
 ## Analysis boundary
 

@@ -7,8 +7,8 @@ One CALLIND executes in a loop. Its writable target slot is initialized from an 
 | Item | Value |
 |---|---|
 | Program identity | `late-may-target-invalidates-guarantee-v1` |
-| Model identity | `psm-model-sha256-v12-976ffb676bd3f9560e2c65caa2c9a3c2867f2c1ae698327f829c9d0b4cb1b05e` |
-| Rule set | `program-semantic-model.rules.v14` |
+| Model identity | `psm-model-sha256-v12-bc1699b3aa2bdff04458f3762dfcb578ce9e6c1875d32cccf2af8ffb3f493f65` |
+| Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -40,8 +40,8 @@ This section records bounded local reaching-store and image evidence used to eva
 
 | Read | CALLIND expression | Address | Width | Mapped | Permissions | Relocation | Content digest | Resolution |
 |---|---|---|---:|---:|---|---|---|---|
-| F2/O7 | F2/O13 | `ram:0x8a0200` | 8 bytes | 8 / 8 bytes | read-only, non-executable | absolute | `sha256:b3a1ec626030...` | absolute relocation |
-| F2/O22 | F2/O13 | `ram:0x8a0300` | 8 bytes | 8 / 8 bytes | not read-only, non-executable | none | `sha256:4e460a456bcf...` | unresolved |
+| F2/O7 | F2/O13 | `ram:0x8a0200` | 8 bytes | 8 / 8 bytes | read-only, non-executable | absolute | `sha256:a91650fde1a7...` | absolute relocation |
+| F2/O22 | F2/O13 | `ram:0x8a0300` | 8 bytes | 8 / 8 bytes | not read-only, non-executable | none | `sha256:60c218e3385d...` | unresolved |
 
 ```mermaid
 flowchart LR
@@ -263,10 +263,10 @@ Content interpretations are machine-use candidates attached to the field's logic
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | 0 | 4 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
 | G1 | 0 | 8 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
-| G1 | 0 | 8 bytes | whole access |  | write | unknown (no typed use) | `(true && value:v3[unique:14037256:4] == const:1:4)` | must | machine observation |
+| G1 | 0 | 8 bytes | whole access |  | write | unknown (no typed use) | `(true && value:v3[unique:slot1:4] == const:1:4)` | must | machine observation |
 | G2 | 0 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | must | machine observation |
 | G2 | 0 | 4 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
-| G3 | 0 | 8 bytes | whole access |  | read | unknown (no typed use) | `(true && value:v3[unique:14037256:4] == const:1:4)` | must | machine observation |
+| G3 | 0 | 8 bytes | whole access |  | read | unknown (no typed use) | `(true && value:v3[unique:slot1:4] == const:1:4)` | must | machine observation |
 | G4 | 8 | 4 bytes | whole access |  | read | unknown (no typed use) | `unknown(cfg_path)` | unknown | machine observation |
 | G5 | 0 | 8 bytes | whole access |  | read | unknown (no typed use) | `unknown(cfg_path)` | unknown | machine observation |
 
@@ -337,7 +337,7 @@ Each row keeps the callee's local observation and shows a caller-relative field 
 
 | Callee field observation | Caller field view | Call binding | Invocation context |
 |---|---|---|---|
-| late_may_target_mutator_B O2 / G0 +0x0 / 4 bytes | — | late_may_target_driver O8 -> late_may_target_mutator_B O2 | C10 / late_may_target_driver / `callsite(psm-function-sha256-v1-8d8c10fdb7ced5cb839957e44b3260040252fdb8945d811c21fbae57eb0a6324,op=13) && (unknown(widened:(true && value:v3[unique:14037256:4] == const:1:4)))` |
+| late_may_target_mutator_B O2 / G0 +0x0 / 4 bytes | — | late_may_target_driver O8 -> late_may_target_mutator_B O2 | C10 / late_may_target_driver / `callsite(psm-function-sha256-v1-8d8c10fdb7ced5cb839957e44b3260040252fdb8945d811c21fbae57eb0a6324,op=13) && (unknown(widened:(true && value:v3[unique:slot1:4] == const:1:4)))` |
 
 ## Typed guard atoms
 
@@ -487,16 +487,16 @@ flowchart LR
 | PHI alternative | PHI alternative | O60 | unspecified | O60 | unspecified | 7 | `true` | may | 60 |
 | PHI alternative | PHI alternative | O41 | unspecified | O61 | unspecified | 8 | `true` | may | 61 |
 | PHI alternative | PHI alternative | O51 | unspecified | O61 | unspecified | 9 | `true` | may | 61 |
-| call argument | call argument transfer | O44 | [0,64) | O4 | [0,64) | 10 | `unknown(widened:(true && value:v3[unique:14037256:4] == const:1:4))` | unknown | 26 |
-| exact bits | call argument transfer | O44 | [0,64) | O4 | [0,64) | 10 | `unknown(widened:(true && value:v3[unique:14037256:4] == const:1:4))` | unknown | 26 |
-| call return | call return transfer | O47 | [0,64) | O37 | [0,64) | 11 | `target(late_may_target_mutator_B@ram:14037504) && unknown(widened:(true && value:v3[unique:14037256:4] == const:1:4))` | unknown | 26 |
-| exact bits | call return transfer | O47 | [0,64) | O37 | [0,64) | 11 | `target(late_may_target_mutator_B@ram:14037504) && unknown(widened:(true && value:v3[unique:14037256:4] == const:1:4))` | unknown | 26 |
-| call return | call return transfer | O43 | [0,64) | O37 | [0,64) | 11 | `target(late_may_target_mutator_B@ram:14037504) && unknown(widened:(true && value:v3[unique:14037256:4] == const:1:4))` | unknown | 26 |
-| exact bits | call return transfer | O43 | [0,64) | O37 | [0,64) | 11 | `target(late_may_target_mutator_B@ram:14037504) && unknown(widened:(true && value:v3[unique:14037256:4] == const:1:4))` | unknown | 26 |
-| call return | call return transfer | O47 | [0,64) | O37 | [0,64) | 12 | `target(late_may_target_preserving_A@ram:14037248) && unknown(widened:(true && value:v3[unique:14037256:4] == const:1:4))` | unknown | 26 |
-| exact bits | call return transfer | O47 | [0,64) | O37 | [0,64) | 12 | `target(late_may_target_preserving_A@ram:14037248) && unknown(widened:(true && value:v3[unique:14037256:4] == const:1:4))` | unknown | 26 |
-| call return | call return transfer | O43 | [0,64) | O37 | [0,64) | 12 | `target(late_may_target_preserving_A@ram:14037248) && unknown(widened:(true && value:v3[unique:14037256:4] == const:1:4))` | unknown | 26 |
-| exact bits | call return transfer | O43 | [0,64) | O37 | [0,64) | 12 | `target(late_may_target_preserving_A@ram:14037248) && unknown(widened:(true && value:v3[unique:14037256:4] == const:1:4))` | unknown | 26 |
+| call argument | call argument transfer | O44 | [0,64) | O4 | [0,64) | 10 | `unknown(widened:(true && value:v3[unique:slot1:4] == const:1:4))` | unknown | 26 |
+| exact bits | call argument transfer | O44 | [0,64) | O4 | [0,64) | 10 | `unknown(widened:(true && value:v3[unique:slot1:4] == const:1:4))` | unknown | 26 |
+| call return | call return transfer | O47 | [0,64) | O37 | [0,64) | 11 | `target(late_may_target_mutator_B@ram:14037504) && unknown(widened:(true && value:v3[unique:slot1:4] == const:1:4))` | unknown | 26 |
+| exact bits | call return transfer | O47 | [0,64) | O37 | [0,64) | 11 | `target(late_may_target_mutator_B@ram:14037504) && unknown(widened:(true && value:v3[unique:slot1:4] == const:1:4))` | unknown | 26 |
+| call return | call return transfer | O43 | [0,64) | O37 | [0,64) | 11 | `target(late_may_target_mutator_B@ram:14037504) && unknown(widened:(true && value:v3[unique:slot1:4] == const:1:4))` | unknown | 26 |
+| exact bits | call return transfer | O43 | [0,64) | O37 | [0,64) | 11 | `target(late_may_target_mutator_B@ram:14037504) && unknown(widened:(true && value:v3[unique:slot1:4] == const:1:4))` | unknown | 26 |
+| call return | call return transfer | O47 | [0,64) | O37 | [0,64) | 12 | `target(late_may_target_preserving_A@ram:14037248) && unknown(widened:(true && value:v3[unique:slot1:4] == const:1:4))` | unknown | 26 |
+| exact bits | call return transfer | O47 | [0,64) | O37 | [0,64) | 12 | `target(late_may_target_preserving_A@ram:14037248) && unknown(widened:(true && value:v3[unique:slot1:4] == const:1:4))` | unknown | 26 |
+| call return | call return transfer | O43 | [0,64) | O37 | [0,64) | 12 | `target(late_may_target_preserving_A@ram:14037248) && unknown(widened:(true && value:v3[unique:slot1:4] == const:1:4))` | unknown | 26 |
+| exact bits | call return transfer | O43 | [0,64) | O37 | [0,64) | 12 | `target(late_may_target_preserving_A@ram:14037248) && unknown(widened:(true && value:v3[unique:slot1:4] == const:1:4))` | unknown | 26 |
 | same object | exact identity | O52 | [0,64) | O42 | [0,64) | - | `true` | must | 22 |
 | address expression / delta +0 bytes | address calculation | O4 | unspecified | O3 | unspecified | 0 | `true` | must | 0 |
 | address expression / delta +0 bytes | address calculation | O52 | unspecified | O38 | unspecified | 2 | `true` | must | 14 |

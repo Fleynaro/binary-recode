@@ -7,8 +7,8 @@ Composed whole-program fixture: two discriminator-based object families and two 
 | Item | Value |
 |---|---|
 | Program identity | `program-semantic-model-mega-fixture-v1` |
-| Model identity | `psm-model-sha256-v12-f1f11ccf37cb2ff065c438480f8c289190273e5d84b0233b764df45b2d22d2ac` |
-| Rule set | `program-semantic-model.rules.v14` |
+| Model identity | `psm-model-sha256-v12-4bbab56dcf3f8e114c672d3072a41176c6bda2810353c29c1644cad46cbe1f93` |
+| Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 14 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -755,9 +755,9 @@ Content interpretations are machine-use candidates attached to the field's logic
 | G3 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G4 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G5 | 8 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | must | machine observation |
-| G6 | 32 | 8 bytes | whole access |  | read | integer (64 bits, must) | `(true && value:v3[unique:9576712:4] == const:3:4)` | must | machine observation |
+| G6 | 32 | 8 bytes | whole access |  | read | integer (64 bits, must) | `(true && value:v3[unique:slot1:4] == const:3:4)` | must | machine observation |
 | G7 | 8 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | must | machine observation |
-| G8 | 88 | 4 bytes | whole access |  | read | integer (32 bits, must) | `(true && value:v3[unique:9511176:4] == const:2:4)` | must | machine observation |
+| G8 | 88 | 4 bytes | whole access |  | read | integer (32 bits, must) | `(true && value:v3[unique:slot1:4] == const:2:4)` | must | machine observation |
 | G9 | 32 | 8 bytes | whole access |  | write | data pointer (64 bits, may, C23: callsite(psm-function-sha256-v1-7ac855b7f546f646ccebd3cdf78734155ff1abcaf7b5d523b9cf01ee214966d5,op=4) && (true)) | `true` | must | machine observation |
 | G10 | 16 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C9: true)<br/>data pointer (unspecified width, must, C61: (true && value:v3[unique:9507080:4] == const:1:4)) | `(true && value:v3[unique:9507080:4] == const:1:4)` | must | machine observation |
 | G10 | 24 | 8 bytes | whole access |  | read | unknown (no typed use) | `(true && value:v3[unique:9507080:4] == const:1:4)` | must | machine observation |
@@ -776,9 +776,9 @@ Content interpretations are machine-use candidates attached to the field's logic
 | G14 | 0 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G14 | 8 | 8 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
 | G15 | 8 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | must | machine observation |
-| G16 | 80 | 8 bytes | whole access |  | read | integer (64 bits, must) | `(true && value:v3[unique:9507080:4] == const:1:4)` | must | machine observation |
+| G16 | 80 | 8 bytes | whole access |  | read | integer (64 bits, must) | `(true && value:v3[unique:slot1:4] == const:1:4)` | must | machine observation |
 | G17 | 8 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | must | machine observation |
-| G18 | 36 | 4 bytes | whole access |  | read | floating point (32 bits, must) | `(true && value:v3[unique:9580808:4] == const:4:4)` | must | machine observation |
+| G18 | 36 | 4 bytes | whole access |  | read | floating point (32 bits, must) | `(true && value:v3[unique:slot1:4] == const:4:4)` | must | machine observation |
 
 ## Observed layout-shape candidates
 
@@ -885,12 +885,12 @@ Each row records a machine-supported interpretation use. Pointer rows constrain 
 | `O69 (psm_recursive_C / V2)` | data pointer | 64 bits | must | C3 / `true` | `O64 (psm_recursive_C / op2)` |
 | `O94 (psm_weapon_guarded_caller / V8)` | data pointer | 64 bits | must | C4 / `true` | `O78 (psm_weapon_guarded_caller / op2)` |
 | `O88 (psm_weapon_guarded_caller / V2)` | data pointer | 64 bits | must | C4 / `true` | `O78 (psm_weapon_guarded_caller / op2)` |
-| `O87 (psm_weapon_guarded_caller / V1)` | data pointer | 64 bits | must | C5 / `(true && value:v3[unique:9576712:4] == const:3:4)` | `O84 (psm_weapon_guarded_caller / op8)` |
-| `O91 (psm_weapon_guarded_caller / V5)` | data pointer | 64 bits | must | C5 / `(true && value:v3[unique:9576712:4] == const:3:4)` | `O84 (psm_weapon_guarded_caller / op8)` |
+| `O87 (psm_weapon_guarded_caller / V1)` | data pointer | 64 bits | must | C5 / `(true && value:v3[unique:slot1:4] == const:3:4)` | `O84 (psm_weapon_guarded_caller / op8)` |
+| `O91 (psm_weapon_guarded_caller / V5)` | data pointer | 64 bits | must | C5 / `(true && value:v3[unique:slot1:4] == const:3:4)` | `O84 (psm_weapon_guarded_caller / op8)` |
 | `O119 (psm_ped_guarded_caller / V8)` | data pointer | 64 bits | must | C6 / `true` | `O103 (psm_ped_guarded_caller / op2)` |
 | `O113 (psm_ped_guarded_caller / V2)` | data pointer | 64 bits | must | C6 / `true` | `O103 (psm_ped_guarded_caller / op2)` |
-| `O112 (psm_ped_guarded_caller / V1)` | data pointer | 64 bits | must | C7 / `(true && value:v3[unique:9511176:4] == const:2:4)` | `O109 (psm_ped_guarded_caller / op8)` |
-| `O116 (psm_ped_guarded_caller / V5)` | data pointer | 64 bits | must | C7 / `(true && value:v3[unique:9511176:4] == const:2:4)` | `O109 (psm_ped_guarded_caller / op8)` |
+| `O112 (psm_ped_guarded_caller / V1)` | data pointer | 64 bits | must | C7 / `(true && value:v3[unique:slot1:4] == const:2:4)` | `O109 (psm_ped_guarded_caller / op8)` |
+| `O116 (psm_ped_guarded_caller / V5)` | data pointer | 64 bits | must | C7 / `(true && value:v3[unique:slot1:4] == const:2:4)` | `O109 (psm_ped_guarded_caller / op8)` |
 | `O136 (psm_stack_pointer_caller / V4)` | data pointer | 64 bits | must | C8 / `true` | `O130 (psm_stack_pointer_caller / op3)` |
 | `O134 (psm_stack_pointer_caller / V2)` | data pointer | 64 bits | must | C8 / `true` | `O130 (psm_stack_pointer_caller / op3)` |
 | `O170 (psm_shared_object_reader / V15)` | data pointer | 64 bits | must | C9 / `true` | `O142 (psm_shared_object_reader / op2)` |
@@ -915,12 +915,12 @@ Each row records a machine-supported interpretation use. Pointer rows constrain 
 | `O226 (psm_standalone_configuration / V3)` | data pointer | 64 bits | must | C12 / `true` | `O222 (psm_standalone_configuration / op4)` |
 | `O249 (psm_vehicle_guarded_caller / V8)` | data pointer | 64 bits | must | C13 / `true` | `O233 (psm_vehicle_guarded_caller / op2)` |
 | `O243 (psm_vehicle_guarded_caller / V2)` | data pointer | 64 bits | must | C13 / `true` | `O233 (psm_vehicle_guarded_caller / op2)` |
-| `O242 (psm_vehicle_guarded_caller / V1)` | data pointer | 64 bits | must | C14 / `(true && value:v3[unique:9507080:4] == const:1:4)` | `O239 (psm_vehicle_guarded_caller / op8)` |
-| `O246 (psm_vehicle_guarded_caller / V5)` | data pointer | 64 bits | must | C14 / `(true && value:v3[unique:9507080:4] == const:1:4)` | `O239 (psm_vehicle_guarded_caller / op8)` |
+| `O242 (psm_vehicle_guarded_caller / V1)` | data pointer | 64 bits | must | C14 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O239 (psm_vehicle_guarded_caller / op8)` |
+| `O246 (psm_vehicle_guarded_caller / V5)` | data pointer | 64 bits | must | C14 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O239 (psm_vehicle_guarded_caller / op8)` |
 | `O274 (psm_tool_guarded_caller / V8)` | data pointer | 64 bits | must | C15 / `true` | `O258 (psm_tool_guarded_caller / op2)` |
 | `O268 (psm_tool_guarded_caller / V2)` | data pointer | 64 bits | must | C15 / `true` | `O258 (psm_tool_guarded_caller / op2)` |
-| `O267 (psm_tool_guarded_caller / V1)` | data pointer | 64 bits | must | C16 / `(true && value:v3[unique:9580808:4] == const:4:4)` | `O264 (psm_tool_guarded_caller / op8)` |
-| `O271 (psm_tool_guarded_caller / V5)` | data pointer | 64 bits | must | C16 / `(true && value:v3[unique:9580808:4] == const:4:4)` | `O264 (psm_tool_guarded_caller / op8)` |
+| `O267 (psm_tool_guarded_caller / V1)` | data pointer | 64 bits | must | C16 / `(true && value:v3[unique:slot1:4] == const:4:4)` | `O264 (psm_tool_guarded_caller / op8)` |
+| `O271 (psm_tool_guarded_caller / V5)` | data pointer | 64 bits | must | C16 / `(true && value:v3[unique:slot1:4] == const:4:4)` | `O264 (psm_tool_guarded_caller / op8)` |
 | `O5 (psm_unknown_guard_caller / V3)` | code pointer | unspecified | must | - | `O1 (psm_unknown_guard_caller / op2)` |
 | `O33 (psm_recursive_A / V3)` | boolean | 8 bits | must | - | `O25 (psm_recursive_A / op3)` |
 | `O32 (psm_recursive_A / V2)` | integer | 32 bits | must | - | `O25 (psm_recursive_A / op3)` |
@@ -956,23 +956,23 @@ Each row records a machine-supported interpretation use. Pointer rows constrain 
 | `O272 (psm_tool_guarded_caller / V6)` | floating point | 32 bits | must | - | `O265 (psm_tool_guarded_caller / op9)` |
 | `O280 (psm_tool_guarded_caller / V14)` | code pointer | unspecified | must | - | `O262 (psm_tool_guarded_caller / op6)` |
 | `O133 (psm_stack_pointer_caller / V1)` | data pointer | 64 bits | may | C23 / `callsite(psm-function-sha256-v1-7ac855b7f546f646ccebd3cdf78734155ff1abcaf7b5d523b9cf01ee214966d5,op=4) && (true)` | `O131 (psm_stack_pointer_caller / op4)` |
-| `O190 (psm_recursive_B / V5)` | data pointer | 64 bits | may | C18 / `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:9523464:4] != const:0:4)` | `O27 (psm_recursive_A / op5)` |
+| `O190 (psm_recursive_B / V5)` | data pointer | 64 bits | may | C18 / `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:slot1:4] != const:0:4)` | `O27 (psm_recursive_A / op5)` |
 | `O72 (psm_recursive_C / V5)` | data pointer | 64 bits | may | C19 / `callsite(psm-function-sha256-v1-4f3e21ad86516777a5124c8d08505d8749e2a03da5387e0ed6f13e54eb412597,op=3) && (true)` | `O65 (psm_recursive_C / op3)` |
-| `O94 (psm_weapon_guarded_caller / V8)` | data pointer | 64 bits | may | C21 / `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:9576712:4] == const:3:4)` | `O82 (psm_weapon_guarded_caller / op6)` |
-| `O274 (psm_tool_guarded_caller / V8)` | data pointer | 64 bits | may | C27 / `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:9580808:4] == const:4:4)` | `O262 (psm_tool_guarded_caller / op6)` |
+| `O94 (psm_weapon_guarded_caller / V8)` | data pointer | 64 bits | may | C21 / `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:slot1:4] == const:3:4)` | `O82 (psm_weapon_guarded_caller / op6)` |
+| `O274 (psm_tool_guarded_caller / V8)` | data pointer | 64 bits | may | C27 / `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:slot1:4] == const:4:4)` | `O262 (psm_tool_guarded_caller / op6)` |
 | `O35 (psm_recursive_A / V5)` | data pointer | 64 bits | may | C19 / `callsite(psm-function-sha256-v1-4f3e21ad86516777a5124c8d08505d8749e2a03da5387e0ed6f13e54eb412597,op=3) && (true)` | `O65 (psm_recursive_C / op3)` |
 | `O190 (psm_recursive_B / V5)` | data pointer | 64 bits | may | C24 / `callsite(psm-function-sha256-v1-961ddf7a9654ae1992c293f33572db6a835b1c0f375fe73d09ddab27251c19e2,op=3) && (true)` | `O183 (psm_recursive_B / op3)` |
-| `O57 (psm_shared_device_reader / V8)` | data pointer | 64 bits | may | C21 / `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:9576712:4] == const:3:4)` | `O82 (psm_weapon_guarded_caller / op6)` |
-| `O170 (psm_shared_object_reader / V15)` | data pointer | 64 bits | may | C22 / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:9511176:4] == const:2:4)` | `O107 (psm_ped_guarded_caller / op6)` |
+| `O57 (psm_shared_device_reader / V8)` | data pointer | 64 bits | may | C21 / `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:slot1:4] == const:3:4)` | `O82 (psm_weapon_guarded_caller / op6)` |
+| `O170 (psm_shared_object_reader / V15)` | data pointer | 64 bits | may | C22 / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | `O107 (psm_ped_guarded_caller / op6)` |
 | `O162 (psm_shared_object_reader / V7)` | data pointer | 64 bits | must | C9 / `true` | `O150 (psm_shared_object_reader / op10)` |
 | `O166 (psm_shared_object_reader / V11)` | data pointer | 64 bits | must | C9 / `true` | `O153 (psm_shared_object_reader / op13)` |
 | `O4 (psm_unknown_guard_caller / V2)` | data pointer | 64 bits | may | C17 / `callsite(psm-function-sha256-v1-0046ffaffefdd7c4176415501461e62b8a82d13834b58333b06d8fa8e1b46b31,op=2) && (true)` | `O1 (psm_unknown_guard_caller / op2)` |
-| `O119 (psm_ped_guarded_caller / V8)` | data pointer | 64 bits | may | C22 / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:9511176:4] == const:2:4)` | `O107 (psm_ped_guarded_caller / op6)` |
-| `O249 (psm_vehicle_guarded_caller / V8)` | data pointer | 64 bits | may | C26 / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:9507080:4] == const:1:4)` | `O237 (psm_vehicle_guarded_caller / op6)` |
-| `O35 (psm_recursive_A / V5)` | data pointer | 64 bits | may | C18 / `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:9523464:4] != const:0:4)` | `O27 (psm_recursive_A / op5)` |
+| `O119 (psm_ped_guarded_caller / V8)` | data pointer | 64 bits | may | C22 / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | `O107 (psm_ped_guarded_caller / op6)` |
+| `O249 (psm_vehicle_guarded_caller / V8)` | data pointer | 64 bits | may | C26 / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | `O237 (psm_vehicle_guarded_caller / op6)` |
+| `O35 (psm_recursive_A / V5)` | data pointer | 64 bits | may | C18 / `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:slot1:4] != const:0:4)` | `O27 (psm_recursive_A / op5)` |
 | `O72 (psm_recursive_C / V5)` | data pointer | 64 bits | may | C24 / `callsite(psm-function-sha256-v1-961ddf7a9654ae1992c293f33572db6a835b1c0f375fe73d09ddab27251c19e2,op=3) && (true)` | `O183 (psm_recursive_B / op3)` |
-| `O170 (psm_shared_object_reader / V15)` | data pointer | 64 bits | may | C26 / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:9507080:4] == const:1:4)` | `O237 (psm_vehicle_guarded_caller / op6)` |
-| `O57 (psm_shared_device_reader / V8)` | data pointer | 64 bits | may | C27 / `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:9580808:4] == const:4:4)` | `O262 (psm_tool_guarded_caller / op6)` |
+| `O170 (psm_shared_object_reader / V15)` | data pointer | 64 bits | may | C26 / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | `O237 (psm_vehicle_guarded_caller / op6)` |
+| `O57 (psm_shared_device_reader / V8)` | data pointer | 64 bits | may | C27 / `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:slot1:4] == const:4:4)` | `O262 (psm_tool_guarded_caller / op6)` |
 | `O135 (psm_stack_pointer_caller / V3)` | data pointer | 64 bits | may | C23 / `callsite(psm-function-sha256-v1-7ac855b7f546f646ccebd3cdf78734155ff1abcaf7b5d523b9cf01ee214966d5,op=4) && (true)` | `O128 (psm_stack_pointer_caller / op1)` |
 | `O14 (psm_stack_pointer_callee / V2)` | data pointer | 64 bits | may | C23 / `callsite(psm-function-sha256-v1-7ac855b7f546f646ccebd3cdf78734155ff1abcaf7b5d523b9cf01ee214966d5,op=4) && (true)` | `O131 (psm_stack_pointer_caller / op4)` |
 | `O187 (psm_recursive_B / V2)` | data pointer | 64 bits | may | C10 / `true` | `O182 (psm_recursive_B / op2)` |
@@ -1003,43 +1003,43 @@ Each row records a machine-supported interpretation use. Pointer rows constrain 
 | `O249 (psm_vehicle_guarded_caller / V8)` | data pointer | 64 bits | may | C13 / `true` | `O233 (psm_vehicle_guarded_caller / op2)` |
 | `O14 (psm_stack_pointer_callee / V2)` | data pointer | 64 bits | may | C0 / `true` | `O10 (psm_stack_pointer_callee / op4)` |
 | `O15 (psm_stack_pointer_callee / V3)` | data pointer | 64 bits | may | C23 / `callsite(psm-function-sha256-v1-7ac855b7f546f646ccebd3cdf78734155ff1abcaf7b5d523b9cf01ee214966d5,op=4) && (true)` | `O9 (psm_stack_pointer_callee / op3)` |
-| `O31 (psm_recursive_A / V1)` | data pointer | 64 bits | may | C18 / `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:9523464:4] != const:0:4)` | `O23 (psm_recursive_A / op1)` |
+| `O31 (psm_recursive_A / V1)` | data pointer | 64 bits | may | C18 / `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:slot1:4] != const:0:4)` | `O23 (psm_recursive_A / op1)` |
 | `O31 (psm_recursive_A / V1)` | data pointer | 64 bits | may | C19 / `callsite(psm-function-sha256-v1-4f3e21ad86516777a5124c8d08505d8749e2a03da5387e0ed6f13e54eb412597,op=3) && (true)` | `O23 (psm_recursive_A / op1)` |
-| `O50 (psm_shared_device_reader / V1)` | data pointer | 64 bits | may | C21 / `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:9576712:4] == const:3:4)` | `O42 (psm_shared_device_reader / op1)` |
-| `O50 (psm_shared_device_reader / V1)` | data pointer | 64 bits | may | C27 / `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:9580808:4] == const:4:4)` | `O42 (psm_shared_device_reader / op1)` |
-| `O54 (psm_shared_device_reader / V5)` | data pointer | 64 bits | may | C21 / `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:9576712:4] == const:3:4)` | `O46 (psm_shared_device_reader / op5)` |
-| `O54 (psm_shared_device_reader / V5)` | data pointer | 64 bits | may | C27 / `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:9580808:4] == const:4:4)` | `O46 (psm_shared_device_reader / op5)` |
+| `O50 (psm_shared_device_reader / V1)` | data pointer | 64 bits | may | C21 / `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:slot1:4] == const:3:4)` | `O42 (psm_shared_device_reader / op1)` |
+| `O50 (psm_shared_device_reader / V1)` | data pointer | 64 bits | may | C27 / `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:slot1:4] == const:4:4)` | `O42 (psm_shared_device_reader / op1)` |
+| `O54 (psm_shared_device_reader / V5)` | data pointer | 64 bits | may | C21 / `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:slot1:4] == const:3:4)` | `O46 (psm_shared_device_reader / op5)` |
+| `O54 (psm_shared_device_reader / V5)` | data pointer | 64 bits | may | C27 / `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:slot1:4] == const:4:4)` | `O46 (psm_shared_device_reader / op5)` |
 | `O69 (psm_recursive_C / V2)` | data pointer | 64 bits | may | C19 / `callsite(psm-function-sha256-v1-4f3e21ad86516777a5124c8d08505d8749e2a03da5387e0ed6f13e54eb412597,op=3) && (true)` | `O63 (psm_recursive_C / op1)` |
 | `O69 (psm_recursive_C / V2)` | data pointer | 64 bits | may | C24 / `callsite(psm-function-sha256-v1-961ddf7a9654ae1992c293f33572db6a835b1c0f375fe73d09ddab27251c19e2,op=3) && (true)` | `O63 (psm_recursive_C / op1)` |
-| `O88 (psm_weapon_guarded_caller / V2)` | data pointer | 64 bits | may | C21 / `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:9576712:4] == const:3:4)` | `O77 (psm_weapon_guarded_caller / op1)` |
-| `O91 (psm_weapon_guarded_caller / V5)` | data pointer | 64 bits | must | C36 / `(true && value:v3[unique:9576712:4] == const:3:4)` | `O83 (psm_weapon_guarded_caller / op7)` |
-| `O87 (psm_weapon_guarded_caller / V1)` | data pointer | 64 bits | must | C36 / `(true && value:v3[unique:9576712:4] == const:3:4)` | `O83 (psm_weapon_guarded_caller / op7)` |
-| `O113 (psm_ped_guarded_caller / V2)` | data pointer | 64 bits | may | C22 / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:9511176:4] == const:2:4)` | `O102 (psm_ped_guarded_caller / op1)` |
-| `O116 (psm_ped_guarded_caller / V5)` | data pointer | 64 bits | must | C39 / `(true && value:v3[unique:9511176:4] == const:2:4)` | `O108 (psm_ped_guarded_caller / op7)` |
-| `O112 (psm_ped_guarded_caller / V1)` | data pointer | 64 bits | must | C39 / `(true && value:v3[unique:9511176:4] == const:2:4)` | `O108 (psm_ped_guarded_caller / op7)` |
+| `O88 (psm_weapon_guarded_caller / V2)` | data pointer | 64 bits | may | C21 / `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:slot1:4] == const:3:4)` | `O77 (psm_weapon_guarded_caller / op1)` |
+| `O91 (psm_weapon_guarded_caller / V5)` | data pointer | 64 bits | must | C36 / `(true && value:v3[unique:slot1:4] == const:3:4)` | `O83 (psm_weapon_guarded_caller / op7)` |
+| `O87 (psm_weapon_guarded_caller / V1)` | data pointer | 64 bits | must | C36 / `(true && value:v3[unique:slot1:4] == const:3:4)` | `O83 (psm_weapon_guarded_caller / op7)` |
+| `O113 (psm_ped_guarded_caller / V2)` | data pointer | 64 bits | may | C22 / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | `O102 (psm_ped_guarded_caller / op1)` |
+| `O116 (psm_ped_guarded_caller / V5)` | data pointer | 64 bits | must | C39 / `(true && value:v3[unique:slot1:4] == const:2:4)` | `O108 (psm_ped_guarded_caller / op7)` |
+| `O112 (psm_ped_guarded_caller / V1)` | data pointer | 64 bits | must | C39 / `(true && value:v3[unique:slot1:4] == const:2:4)` | `O108 (psm_ped_guarded_caller / op7)` |
 | `O156 (psm_shared_object_reader / V1)` | data pointer | 64 bits | may | C17 / `callsite(psm-function-sha256-v1-0046ffaffefdd7c4176415501461e62b8a82d13834b58333b06d8fa8e1b46b31,op=2) && (true)` | `O141 (psm_shared_object_reader / op1)` |
-| `O156 (psm_shared_object_reader / V1)` | data pointer | 64 bits | may | C22 / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:9511176:4] == const:2:4)` | `O141 (psm_shared_object_reader / op1)` |
-| `O156 (psm_shared_object_reader / V1)` | data pointer | 64 bits | may | C26 / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:9507080:4] == const:1:4)` | `O141 (psm_shared_object_reader / op1)` |
+| `O156 (psm_shared_object_reader / V1)` | data pointer | 64 bits | may | C22 / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | `O141 (psm_shared_object_reader / op1)` |
+| `O156 (psm_shared_object_reader / V1)` | data pointer | 64 bits | may | C26 / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | `O141 (psm_shared_object_reader / op1)` |
 | `O158 (psm_shared_object_reader / V3)` | data pointer | 64 bits | may | C17 / `callsite(psm-function-sha256-v1-0046ffaffefdd7c4176415501461e62b8a82d13834b58333b06d8fa8e1b46b31,op=2) && (true)` | `O143 (psm_shared_object_reader / op3)` |
-| `O158 (psm_shared_object_reader / V3)` | data pointer | 64 bits | may | C22 / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:9511176:4] == const:2:4)` | `O143 (psm_shared_object_reader / op3)` |
-| `O158 (psm_shared_object_reader / V3)` | data pointer | 64 bits | may | C26 / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:9507080:4] == const:1:4)` | `O143 (psm_shared_object_reader / op3)` |
+| `O158 (psm_shared_object_reader / V3)` | data pointer | 64 bits | may | C22 / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | `O143 (psm_shared_object_reader / op3)` |
+| `O158 (psm_shared_object_reader / V3)` | data pointer | 64 bits | may | C26 / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | `O143 (psm_shared_object_reader / op3)` |
 | `O162 (psm_shared_object_reader / V7)` | data pointer | 64 bits | may | C17 / `callsite(psm-function-sha256-v1-0046ffaffefdd7c4176415501461e62b8a82d13834b58333b06d8fa8e1b46b31,op=2) && (true)` | `O147 (psm_shared_object_reader / op7)` |
-| `O162 (psm_shared_object_reader / V7)` | data pointer | 64 bits | may | C22 / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:9511176:4] == const:2:4)` | `O147 (psm_shared_object_reader / op7)` |
-| `O162 (psm_shared_object_reader / V7)` | data pointer | 64 bits | may | C26 / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:9507080:4] == const:1:4)` | `O147 (psm_shared_object_reader / op7)` |
+| `O162 (psm_shared_object_reader / V7)` | data pointer | 64 bits | may | C22 / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | `O147 (psm_shared_object_reader / op7)` |
+| `O162 (psm_shared_object_reader / V7)` | data pointer | 64 bits | may | C26 / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | `O147 (psm_shared_object_reader / op7)` |
 | `O166 (psm_shared_object_reader / V11)` | data pointer | 64 bits | may | C17 / `callsite(psm-function-sha256-v1-0046ffaffefdd7c4176415501461e62b8a82d13834b58333b06d8fa8e1b46b31,op=2) && (true)` | `O151 (psm_shared_object_reader / op11)` |
-| `O166 (psm_shared_object_reader / V11)` | data pointer | 64 bits | may | C22 / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:9511176:4] == const:2:4)` | `O151 (psm_shared_object_reader / op11)` |
-| `O166 (psm_shared_object_reader / V11)` | data pointer | 64 bits | may | C26 / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:9507080:4] == const:1:4)` | `O151 (psm_shared_object_reader / op11)` |
-| `O187 (psm_recursive_B / V2)` | data pointer | 64 bits | may | C18 / `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:9523464:4] != const:0:4)` | `O181 (psm_recursive_B / op1)` |
+| `O166 (psm_shared_object_reader / V11)` | data pointer | 64 bits | may | C22 / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | `O151 (psm_shared_object_reader / op11)` |
+| `O166 (psm_shared_object_reader / V11)` | data pointer | 64 bits | may | C26 / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | `O151 (psm_shared_object_reader / op11)` |
+| `O187 (psm_recursive_B / V2)` | data pointer | 64 bits | may | C18 / `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:slot1:4] != const:0:4)` | `O181 (psm_recursive_B / op1)` |
 | `O187 (psm_recursive_B / V2)` | data pointer | 64 bits | may | C24 / `callsite(psm-function-sha256-v1-961ddf7a9654ae1992c293f33572db6a835b1c0f375fe73d09ddab27251c19e2,op=3) && (true)` | `O181 (psm_recursive_B / op1)` |
-| `O243 (psm_vehicle_guarded_caller / V2)` | data pointer | 64 bits | may | C26 / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:9507080:4] == const:1:4)` | `O232 (psm_vehicle_guarded_caller / op1)` |
-| `O246 (psm_vehicle_guarded_caller / V5)` | data pointer | 64 bits | must | C54 / `(true && value:v3[unique:9507080:4] == const:1:4)` | `O238 (psm_vehicle_guarded_caller / op7)` |
-| `O242 (psm_vehicle_guarded_caller / V1)` | data pointer | 64 bits | must | C54 / `(true && value:v3[unique:9507080:4] == const:1:4)` | `O238 (psm_vehicle_guarded_caller / op7)` |
-| `O268 (psm_tool_guarded_caller / V2)` | data pointer | 64 bits | may | C27 / `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:9580808:4] == const:4:4)` | `O257 (psm_tool_guarded_caller / op1)` |
-| `O271 (psm_tool_guarded_caller / V5)` | data pointer | 64 bits | must | C57 / `(true && value:v3[unique:9580808:4] == const:4:4)` | `O263 (psm_tool_guarded_caller / op7)` |
-| `O267 (psm_tool_guarded_caller / V1)` | data pointer | 64 bits | must | C57 / `(true && value:v3[unique:9580808:4] == const:4:4)` | `O263 (psm_tool_guarded_caller / op7)` |
+| `O243 (psm_vehicle_guarded_caller / V2)` | data pointer | 64 bits | may | C26 / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | `O232 (psm_vehicle_guarded_caller / op1)` |
+| `O246 (psm_vehicle_guarded_caller / V5)` | data pointer | 64 bits | must | C54 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O238 (psm_vehicle_guarded_caller / op7)` |
+| `O242 (psm_vehicle_guarded_caller / V1)` | data pointer | 64 bits | must | C54 / `(true && value:v3[unique:slot1:4] == const:1:4)` | `O238 (psm_vehicle_guarded_caller / op7)` |
+| `O268 (psm_tool_guarded_caller / V2)` | data pointer | 64 bits | may | C27 / `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:slot1:4] == const:4:4)` | `O257 (psm_tool_guarded_caller / op1)` |
+| `O271 (psm_tool_guarded_caller / V5)` | data pointer | 64 bits | must | C57 / `(true && value:v3[unique:slot1:4] == const:4:4)` | `O263 (psm_tool_guarded_caller / op7)` |
+| `O267 (psm_tool_guarded_caller / V1)` | data pointer | 64 bits | must | C57 / `(true && value:v3[unique:slot1:4] == const:4:4)` | `O263 (psm_tool_guarded_caller / op7)` |
 | `O167 (psm_shared_object_reader / V12)` | data pointer | 64 bits | may | C17 / `callsite(psm-function-sha256-v1-0046ffaffefdd7c4176415501461e62b8a82d13834b58333b06d8fa8e1b46b31,op=2) && (true)` | `O152 (psm_shared_object_reader / op12)` |
-| `O167 (psm_shared_object_reader / V12)` | data pointer | 64 bits | may | C22 / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:9511176:4] == const:2:4)` | `O152 (psm_shared_object_reader / op12)` |
-| `O167 (psm_shared_object_reader / V12)` | data pointer | 64 bits | may | C26 / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:9507080:4] == const:1:4)` | `O152 (psm_shared_object_reader / op12)` |
+| `O167 (psm_shared_object_reader / V12)` | data pointer | 64 bits | may | C22 / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | `O152 (psm_shared_object_reader / op12)` |
+| `O167 (psm_shared_object_reader / V12)` | data pointer | 64 bits | may | C26 / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | `O152 (psm_shared_object_reader / op12)` |
 | `O51 (psm_shared_device_reader / V2)` | data pointer | unspecified | must | C59 / `(true && value:v3[unique:9576712:4] == const:3:4)` | `O43 (psm_shared_device_reader / op2)` |
 | `O159 (psm_shared_object_reader / V4)` | data pointer | unspecified | must | C61 / `(true && value:v3[unique:9507080:4] == const:1:4)` | `O144 (psm_shared_object_reader / op4)` |
 
@@ -1051,24 +1051,24 @@ Each row keeps the callee's local observation and shows a caller-relative field 
 |---|---|---|---|
 | psm_stack_pointer_callee O4 / G0 +0x30 / 8 bytes | — | psm_stack_pointer_caller O1 -> psm_stack_pointer_callee O2 | C23 / psm_stack_pointer_caller / `callsite(psm-function-sha256-v1-7ac855b7f546f646ccebd3cdf78734155ff1abcaf7b5d523b9cf01ee214966d5,op=4) && (true)` |
 | psm_recursive_A O2 / G1 +0x8 / 4 bytes | — | psm_recursive_C O5 -> psm_recursive_A O5 | C19 / psm_recursive_C / `callsite(psm-function-sha256-v1-4f3e21ad86516777a5124c8d08505d8749e2a03da5387e0ed6f13e54eb412597,op=3) && (true)` |
-| psm_shared_device_reader O2 / G2 +0x10 / 8 bytes | — | psm_weapon_guarded_caller O8 -> psm_shared_device_reader O8 | C21 / psm_weapon_guarded_caller / `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:9576712:4] == const:3:4)` |
-| psm_shared_device_reader O2 / G2 +0x10 / 8 bytes | — | psm_tool_guarded_caller O8 -> psm_shared_device_reader O8 | C27 / psm_tool_guarded_caller / `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:9580808:4] == const:4:4)` |
-| psm_shared_device_reader O6 / G2 +0x18 / 8 bytes | — | psm_weapon_guarded_caller O8 -> psm_shared_device_reader O8 | C21 / psm_weapon_guarded_caller / `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:9576712:4] == const:3:4)` |
-| psm_shared_device_reader O6 / G2 +0x18 / 8 bytes | — | psm_tool_guarded_caller O8 -> psm_shared_device_reader O8 | C27 / psm_tool_guarded_caller / `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:9580808:4] == const:4:4)` |
+| psm_shared_device_reader O2 / G2 +0x10 / 8 bytes | — | psm_weapon_guarded_caller O8 -> psm_shared_device_reader O8 | C21 / psm_weapon_guarded_caller / `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:slot1:4] == const:3:4)` |
+| psm_shared_device_reader O2 / G2 +0x10 / 8 bytes | — | psm_tool_guarded_caller O8 -> psm_shared_device_reader O8 | C27 / psm_tool_guarded_caller / `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:slot1:4] == const:4:4)` |
+| psm_shared_device_reader O6 / G2 +0x18 / 8 bytes | — | psm_weapon_guarded_caller O8 -> psm_shared_device_reader O8 | C21 / psm_weapon_guarded_caller / `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:slot1:4] == const:3:4)` |
+| psm_shared_device_reader O6 / G2 +0x18 / 8 bytes | — | psm_tool_guarded_caller O8 -> psm_shared_device_reader O8 | C27 / psm_tool_guarded_caller / `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:slot1:4] == const:4:4)` |
 | psm_recursive_C O2 / G4 +0x20 / 4 bytes | — | psm_recursive_B O5 -> psm_recursive_C O5 | C24 / psm_recursive_B / `callsite(psm-function-sha256-v1-961ddf7a9654ae1992c293f33572db6a835b1c0f375fe73d09ddab27251c19e2,op=3) && (true)` |
 | psm_shared_object_reader O2 / G10 +0x18 / 8 bytes | — | psm_unknown_guard_caller O2 -> psm_shared_object_reader O15 | C17 / psm_unknown_guard_caller / `callsite(psm-function-sha256-v1-0046ffaffefdd7c4176415501461e62b8a82d13834b58333b06d8fa8e1b46b31,op=2) && (true)` |
-| psm_shared_object_reader O2 / G10 +0x18 / 8 bytes | — | psm_ped_guarded_caller O8 -> psm_shared_object_reader O15 | C22 / psm_ped_guarded_caller / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:9511176:4] == const:2:4)` |
-| psm_shared_object_reader O2 / G10 +0x18 / 8 bytes | — | psm_vehicle_guarded_caller O8 -> psm_shared_object_reader O15 | C26 / psm_vehicle_guarded_caller / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:9507080:4] == const:1:4)` |
+| psm_shared_object_reader O2 / G10 +0x18 / 8 bytes | — | psm_ped_guarded_caller O8 -> psm_shared_object_reader O15 | C22 / psm_ped_guarded_caller / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` |
+| psm_shared_object_reader O2 / G10 +0x18 / 8 bytes | — | psm_vehicle_guarded_caller O8 -> psm_shared_object_reader O15 | C26 / psm_vehicle_guarded_caller / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` |
 | psm_shared_object_reader O4 / G10 +0x10 / 8 bytes | — | psm_unknown_guard_caller O2 -> psm_shared_object_reader O15 | C17 / psm_unknown_guard_caller / `callsite(psm-function-sha256-v1-0046ffaffefdd7c4176415501461e62b8a82d13834b58333b06d8fa8e1b46b31,op=2) && (true)` |
-| psm_shared_object_reader O4 / G10 +0x10 / 8 bytes | — | psm_ped_guarded_caller O8 -> psm_shared_object_reader O15 | C22 / psm_ped_guarded_caller / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:9511176:4] == const:2:4)` |
-| psm_shared_object_reader O4 / G10 +0x10 / 8 bytes | — | psm_vehicle_guarded_caller O8 -> psm_shared_object_reader O15 | C26 / psm_vehicle_guarded_caller / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:9507080:4] == const:1:4)` |
+| psm_shared_object_reader O4 / G10 +0x10 / 8 bytes | — | psm_ped_guarded_caller O8 -> psm_shared_object_reader O15 | C22 / psm_ped_guarded_caller / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` |
+| psm_shared_object_reader O4 / G10 +0x10 / 8 bytes | — | psm_vehicle_guarded_caller O8 -> psm_shared_object_reader O15 | C26 / psm_vehicle_guarded_caller / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` |
 | psm_shared_object_reader O10 / G10 +0x40 / 4 bytes | — | psm_unknown_guard_caller O2 -> psm_shared_object_reader O15 | C17 / psm_unknown_guard_caller / `callsite(psm-function-sha256-v1-0046ffaffefdd7c4176415501461e62b8a82d13834b58333b06d8fa8e1b46b31,op=2) && (true)` |
-| psm_shared_object_reader O10 / G10 +0x40 / 4 bytes | — | psm_ped_guarded_caller O8 -> psm_shared_object_reader O15 | C22 / psm_ped_guarded_caller / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:9511176:4] == const:2:4)` |
-| psm_shared_object_reader O10 / G10 +0x40 / 4 bytes | — | psm_vehicle_guarded_caller O8 -> psm_shared_object_reader O15 | C26 / psm_vehicle_guarded_caller / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:9507080:4] == const:1:4)` |
+| psm_shared_object_reader O10 / G10 +0x40 / 4 bytes | — | psm_ped_guarded_caller O8 -> psm_shared_object_reader O15 | C22 / psm_ped_guarded_caller / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` |
+| psm_shared_object_reader O10 / G10 +0x40 / 4 bytes | — | psm_vehicle_guarded_caller O8 -> psm_shared_object_reader O15 | C26 / psm_vehicle_guarded_caller / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` |
 | psm_shared_object_reader O13 / G10 +0x38 / 4 bytes | — | psm_unknown_guard_caller O2 -> psm_shared_object_reader O15 | C17 / psm_unknown_guard_caller / `callsite(psm-function-sha256-v1-0046ffaffefdd7c4176415501461e62b8a82d13834b58333b06d8fa8e1b46b31,op=2) && (true)` |
-| psm_shared_object_reader O13 / G10 +0x38 / 4 bytes | — | psm_ped_guarded_caller O8 -> psm_shared_object_reader O15 | C22 / psm_ped_guarded_caller / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:9511176:4] == const:2:4)` |
-| psm_shared_object_reader O13 / G10 +0x38 / 4 bytes | — | psm_vehicle_guarded_caller O8 -> psm_shared_object_reader O15 | C26 / psm_vehicle_guarded_caller / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:9507080:4] == const:1:4)` |
-| psm_recursive_B O2 / G12 +0x18 / 4 bytes | — | psm_recursive_A O5 -> psm_recursive_B O5 | C18 / psm_recursive_A / `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:9523464:4] != const:0:4)` |
+| psm_shared_object_reader O13 / G10 +0x38 / 4 bytes | — | psm_ped_guarded_caller O8 -> psm_shared_object_reader O15 | C22 / psm_ped_guarded_caller / `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` |
+| psm_shared_object_reader O13 / G10 +0x38 / 4 bytes | — | psm_vehicle_guarded_caller O8 -> psm_shared_object_reader O15 | C26 / psm_vehicle_guarded_caller / `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` |
+| psm_recursive_B O2 / G12 +0x18 / 4 bytes | — | psm_recursive_A O5 -> psm_recursive_B O5 | C18 / psm_recursive_A / `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:slot1:4] != const:0:4)` |
 
 ## Typed guard atoms
 
@@ -1614,9 +1614,9 @@ flowchart LR
 | address expression / delta +24 bytes | address calculation | O57 | unspecified | O54 | unspecified | 2 | `true` | must | 47 |
 | address expression / delta +32 bytes | address calculation | O72 | unspecified | O69 | unspecified | 3 | `true` | must | 64 |
 | address expression / delta +8 bytes | address calculation | O94 | unspecified | O88 | unspecified | 4 | `true` | must | 78 |
-| address expression / delta +32 bytes | address calculation | O87 | unspecified | O91 | unspecified | 5 | `(true && value:v3[unique:9576712:4] == const:3:4)` | must | 84 |
+| address expression / delta +32 bytes | address calculation | O87 | unspecified | O91 | unspecified | 5 | `(true && value:v3[unique:slot1:4] == const:3:4)` | must | 84 |
 | address expression / delta +8 bytes | address calculation | O119 | unspecified | O113 | unspecified | 6 | `true` | must | 103 |
-| address expression / delta +88 bytes | address calculation | O112 | unspecified | O116 | unspecified | 7 | `(true && value:v3[unique:9511176:4] == const:2:4)` | must | 109 |
+| address expression / delta +88 bytes | address calculation | O112 | unspecified | O116 | unspecified | 7 | `(true && value:v3[unique:slot1:4] == const:2:4)` | must | 109 |
 | address expression / delta +32 bytes | address calculation | O136 | unspecified | O134 | unspecified | 8 | `true` | must | 130 |
 | address expression / delta +24 bytes | address calculation | O170 | unspecified | O156 | unspecified | 9 | `true` | must | 142 |
 | address expression / delta +16 bytes | address calculation | O170 | unspecified | O158 | unspecified | 9 | `true` | must | 144 |
@@ -1630,9 +1630,9 @@ flowchart LR
 | address expression / delta +0 bytes | address calculation | O227 | unspecified | O224 | unspecified | 12 | `true` | must | 220 |
 | address expression / delta +8 bytes | address calculation | O227 | unspecified | O226 | unspecified | 12 | `true` | must | 222 |
 | address expression / delta +8 bytes | address calculation | O249 | unspecified | O243 | unspecified | 13 | `true` | must | 233 |
-| address expression / delta +80 bytes | address calculation | O242 | unspecified | O246 | unspecified | 14 | `(true && value:v3[unique:9507080:4] == const:1:4)` | must | 239 |
+| address expression / delta +80 bytes | address calculation | O242 | unspecified | O246 | unspecified | 14 | `(true && value:v3[unique:slot1:4] == const:1:4)` | must | 239 |
 | address expression / delta +8 bytes | address calculation | O274 | unspecified | O268 | unspecified | 15 | `true` | must | 258 |
-| address expression / delta +36 bytes | address calculation | O267 | unspecified | O271 | unspecified | 16 | `(true && value:v3[unique:9580808:4] == const:4:4)` | must | 264 |
+| address expression / delta +36 bytes | address calculation | O267 | unspecified | O271 | unspecified | 16 | `(true && value:v3[unique:slot1:4] == const:4:4)` | must | 264 |
 | exact bits | exact identity | O135 | [0,64) | O133 | [0,64) | - | `true` | must | 128 |
 | exact bits | extraction | O205 | [32,64) | O206 | [0,32) | - | `true` | must | 197 |
 | exact bits | composition | O205 | [0,32) | O208 | [0,32) | - | `true` | must | 199 |
@@ -1786,37 +1786,37 @@ flowchart LR
 | computed dependency | computed | O282 | unspecified | O273 | unspecified | - | `true` | may | 265 |
 | call argument | call argument transfer | O4 | [0,64) | O170 | [0,64) | 17 | `true` | may | 1 |
 | exact bits | call argument transfer | O4 | [0,64) | O170 | [0,64) | 17 | `true` | may | 1 |
-| call argument | call argument transfer | O35 | [0,64) | O190 | [0,64) | 18 | `value:v2[unique:9523464:4] != const:0:4` | may | 27 |
-| exact bits | call argument transfer | O35 | [0,64) | O190 | [0,64) | 18 | `value:v2[unique:9523464:4] != const:0:4` | may | 27 |
+| call argument | call argument transfer | O35 | [0,64) | O190 | [0,64) | 18 | `value:v2[unique:slot1:4] != const:0:4` | may | 27 |
+| exact bits | call argument transfer | O35 | [0,64) | O190 | [0,64) | 18 | `value:v2[unique:slot1:4] != const:0:4` | may | 27 |
 | call argument | call argument transfer | O72 | [0,64) | O35 | [0,64) | 19 | `true` | may | 65 |
 | exact bits | call argument transfer | O72 | [0,64) | O35 | [0,64) | 19 | `true` | may | 65 |
 | call return | call return transfer | O34 | [0,64) | O68 | [0,64) | 20 | `(target(psm_recursive_A@ram:9523200) && (true && value:v2[unique:9523464:4] == const:0:4))` | may | 65 |
 | exact bits | call return transfer | O34 | [0,64) | O68 | [0,64) | 20 | `(target(psm_recursive_A@ram:9523200) && (true && value:v2[unique:9523464:4] == const:0:4))` | may | 65 |
-| call argument | call argument transfer | O94 | [0,64) | O57 | [0,64) | 21 | `value:v3[unique:9576712:4] == const:3:4` | may | 82 |
-| exact bits | call argument transfer | O94 | [0,64) | O57 | [0,64) | 21 | `value:v3[unique:9576712:4] == const:3:4` | may | 82 |
-| call argument | call argument transfer | O119 | [0,64) | O170 | [0,64) | 22 | `value:v3[unique:9511176:4] == const:2:4` | may | 107 |
-| exact bits | call argument transfer | O119 | [0,64) | O170 | [0,64) | 22 | `value:v3[unique:9511176:4] == const:2:4` | may | 107 |
+| call argument | call argument transfer | O94 | [0,64) | O57 | [0,64) | 21 | `value:v3[unique:slot1:4] == const:3:4` | may | 82 |
+| exact bits | call argument transfer | O94 | [0,64) | O57 | [0,64) | 21 | `value:v3[unique:slot1:4] == const:3:4` | may | 82 |
+| call argument | call argument transfer | O119 | [0,64) | O170 | [0,64) | 22 | `value:v3[unique:slot1:4] == const:2:4` | may | 107 |
+| exact bits | call argument transfer | O119 | [0,64) | O170 | [0,64) | 22 | `value:v3[unique:slot1:4] == const:2:4` | may | 107 |
 | call argument | call argument transfer | O133 | [0,64) | O14 | [0,64) | 23 | `true` | may | 131 |
 | exact bits | call argument transfer | O133 | [0,64) | O14 | [0,64) | 23 | `true` | may | 131 |
 | call argument | call argument transfer | O190 | [0,64) | O72 | [0,64) | 24 | `true` | may | 183 |
 | exact bits | call argument transfer | O190 | [0,64) | O72 | [0,64) | 24 | `true` | may | 183 |
 | call return | call return transfer | O34 | [0,64) | O186 | [0,64) | 25 | `(target(psm_recursive_C@ram:9531392) && (target(psm_recursive_A@ram:9523200) && (true && value:v2[unique:9523464:4] == const:0:4)))` | may | 183 |
 | exact bits | call return transfer | O34 | [0,64) | O186 | [0,64) | 25 | `(target(psm_recursive_C@ram:9531392) && (target(psm_recursive_A@ram:9523200) && (true && value:v2[unique:9523464:4] == const:0:4)))` | may | 183 |
-| call argument | call argument transfer | O249 | [0,64) | O170 | [0,64) | 26 | `value:v3[unique:9507080:4] == const:1:4` | may | 237 |
-| exact bits | call argument transfer | O249 | [0,64) | O170 | [0,64) | 26 | `value:v3[unique:9507080:4] == const:1:4` | may | 237 |
-| call argument | call argument transfer | O274 | [0,64) | O57 | [0,64) | 27 | `value:v3[unique:9580808:4] == const:4:4` | may | 262 |
-| exact bits | call argument transfer | O274 | [0,64) | O57 | [0,64) | 27 | `value:v3[unique:9580808:4] == const:4:4` | may | 262 |
+| call argument | call argument transfer | O249 | [0,64) | O170 | [0,64) | 26 | `value:v3[unique:slot1:4] == const:1:4` | may | 237 |
+| exact bits | call argument transfer | O249 | [0,64) | O170 | [0,64) | 26 | `value:v3[unique:slot1:4] == const:1:4` | may | 237 |
+| call argument | call argument transfer | O274 | [0,64) | O57 | [0,64) | 27 | `value:v3[unique:slot1:4] == const:4:4` | may | 262 |
+| exact bits | call argument transfer | O274 | [0,64) | O57 | [0,64) | 27 | `value:v3[unique:slot1:4] == const:4:4` | may | 262 |
 | same object | exact identity | O135 | [0,64) | O133 | [0,64) | - | `true` | must | 128 |
 | same object | exact identity | O4 | [0,64) | O3 | [0,64) | - | `true` | must | 0 |
 | same object | call argument transfer | O4 | [0,64) | O170 | [0,64) | 17 | `true` | may | 1 |
-| same object | call argument transfer | O35 | [0,64) | O190 | [0,64) | 18 | `value:v2[unique:9523464:4] != const:0:4` | may | 27 |
+| same object | call argument transfer | O35 | [0,64) | O190 | [0,64) | 18 | `value:v2[unique:slot1:4] != const:0:4` | may | 27 |
 | same object | call argument transfer | O72 | [0,64) | O35 | [0,64) | 19 | `true` | may | 65 |
-| same object | call argument transfer | O94 | [0,64) | O57 | [0,64) | 21 | `value:v3[unique:9576712:4] == const:3:4` | may | 82 |
-| same object | call argument transfer | O119 | [0,64) | O170 | [0,64) | 22 | `value:v3[unique:9511176:4] == const:2:4` | may | 107 |
+| same object | call argument transfer | O94 | [0,64) | O57 | [0,64) | 21 | `value:v3[unique:slot1:4] == const:3:4` | may | 82 |
+| same object | call argument transfer | O119 | [0,64) | O170 | [0,64) | 22 | `value:v3[unique:slot1:4] == const:2:4` | may | 107 |
 | same object | call argument transfer | O133 | [0,64) | O14 | [0,64) | 23 | `true` | may | 131 |
 | same object | call argument transfer | O190 | [0,64) | O72 | [0,64) | 24 | `true` | may | 183 |
-| same object | call argument transfer | O249 | [0,64) | O170 | [0,64) | 26 | `value:v3[unique:9507080:4] == const:1:4` | may | 237 |
-| same object | call argument transfer | O274 | [0,64) | O57 | [0,64) | 27 | `value:v3[unique:9580808:4] == const:4:4` | may | 262 |
+| same object | call argument transfer | O249 | [0,64) | O170 | [0,64) | 26 | `value:v3[unique:slot1:4] == const:1:4` | may | 237 |
+| same object | call argument transfer | O274 | [0,64) | O57 | [0,64) | 27 | `value:v3[unique:slot1:4] == const:4:4` | may | 262 |
 | subobject / delta +48 bytes | address calculation | O14 | unspecified | O15 | unspecified | 0 | `true` | must | 10 |
 | subobject / delta +8 bytes | address calculation | O35 | unspecified | O31 | unspecified | 1 | `true` | must | 24 |
 | subobject / delta +16 bytes | address calculation | O57 | unspecified | O50 | unspecified | 2 | `true` | must | 43 |
@@ -1824,9 +1824,9 @@ flowchart LR
 | subobject / delta +24 bytes | address calculation | O57 | unspecified | O54 | unspecified | 2 | `true` | must | 47 |
 | subobject / delta +32 bytes | address calculation | O72 | unspecified | O69 | unspecified | 3 | `true` | must | 64 |
 | subobject / delta +8 bytes | address calculation | O94 | unspecified | O88 | unspecified | 4 | `true` | must | 78 |
-| subobject / delta +32 bytes | address calculation | O87 | unspecified | O91 | unspecified | 5 | `(true && value:v3[unique:9576712:4] == const:3:4)` | must | 84 |
+| subobject / delta +32 bytes | address calculation | O87 | unspecified | O91 | unspecified | 5 | `(true && value:v3[unique:slot1:4] == const:3:4)` | must | 84 |
 | subobject / delta +8 bytes | address calculation | O119 | unspecified | O113 | unspecified | 6 | `true` | must | 103 |
-| subobject / delta +88 bytes | address calculation | O112 | unspecified | O116 | unspecified | 7 | `(true && value:v3[unique:9511176:4] == const:2:4)` | must | 109 |
+| subobject / delta +88 bytes | address calculation | O112 | unspecified | O116 | unspecified | 7 | `(true && value:v3[unique:slot1:4] == const:2:4)` | must | 109 |
 | subobject / delta +32 bytes | address calculation | O136 | unspecified | O134 | unspecified | 8 | `true` | must | 130 |
 | subobject / delta +24 bytes | address calculation | O170 | unspecified | O156 | unspecified | 9 | `true` | must | 142 |
 | subobject / delta +16 bytes | address calculation | O170 | unspecified | O158 | unspecified | 9 | `true` | must | 144 |
@@ -1839,120 +1839,120 @@ flowchart LR
 | subobject / delta +112 bytes | address calculation | O211 | unspecified | O209 | unspecified | 11 | `true` | must | 201 |
 | subobject / delta +8 bytes | address calculation | O227 | unspecified | O226 | unspecified | 12 | `true` | must | 222 |
 | subobject / delta +8 bytes | address calculation | O249 | unspecified | O243 | unspecified | 13 | `true` | must | 233 |
-| subobject / delta +80 bytes | address calculation | O242 | unspecified | O246 | unspecified | 14 | `(true && value:v3[unique:9507080:4] == const:1:4)` | must | 239 |
+| subobject / delta +80 bytes | address calculation | O242 | unspecified | O246 | unspecified | 14 | `(true && value:v3[unique:slot1:4] == const:1:4)` | must | 239 |
 | subobject / delta +8 bytes | address calculation | O274 | unspecified | O268 | unspecified | 15 | `true` | must | 258 |
-| subobject / delta +36 bytes | address calculation | O267 | unspecified | O271 | unspecified | 16 | `(true && value:v3[unique:9580808:4] == const:4:4)` | must | 264 |
+| subobject / delta +36 bytes | address calculation | O267 | unspecified | O271 | unspecified | 16 | `(true && value:v3[unique:slot1:4] == const:4:4)` | must | 264 |
 | address expression / delta +48 bytes | address calculation | O14 | unspecified | O15 | unspecified | 0 | `true` | must | 9 |
 | address expression / delta +48 bytes | address calculation | O14 | unspecified | O15 | unspecified | 23 | `callsite(psm-function-sha256-v1-7ac855b7f546f646ccebd3cdf78734155ff1abcaf7b5d523b9cf01ee214966d5,op=4) && (true)` | may | 9 |
 | address expression / delta +8 bytes | address calculation | O35 | unspecified | O31 | unspecified | 1 | `true` | must | 23 |
-| address expression / delta +8 bytes | address calculation | O35 | unspecified | O31 | unspecified | 18 | `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:9523464:4] != const:0:4)` | may | 23 |
+| address expression / delta +8 bytes | address calculation | O35 | unspecified | O31 | unspecified | 18 | `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:slot1:4] != const:0:4)` | may | 23 |
 | address expression / delta +8 bytes | address calculation | O35 | unspecified | O31 | unspecified | 19 | `callsite(psm-function-sha256-v1-4f3e21ad86516777a5124c8d08505d8749e2a03da5387e0ed6f13e54eb412597,op=3) && (true)` | may | 23 |
 | address expression / delta +16 bytes | address calculation | O57 | unspecified | O50 | unspecified | 2 | `true` | must | 42 |
-| address expression / delta +16 bytes | address calculation | O57 | unspecified | O50 | unspecified | 21 | `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:9576712:4] == const:3:4)` | may | 42 |
-| address expression / delta +16 bytes | address calculation | O57 | unspecified | O50 | unspecified | 27 | `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:9580808:4] == const:4:4)` | may | 42 |
+| address expression / delta +16 bytes | address calculation | O57 | unspecified | O50 | unspecified | 21 | `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:slot1:4] == const:3:4)` | may | 42 |
+| address expression / delta +16 bytes | address calculation | O57 | unspecified | O50 | unspecified | 27 | `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:slot1:4] == const:4:4)` | may | 42 |
 | address expression / delta +32 bytes | address calculation | O51 | unspecified | O52 | unspecified | 2 | `true` | must | 44 |
 | address expression / delta +24 bytes | address calculation | O57 | unspecified | O54 | unspecified | 2 | `true` | must | 46 |
-| address expression / delta +24 bytes | address calculation | O57 | unspecified | O54 | unspecified | 21 | `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:9576712:4] == const:3:4)` | may | 46 |
-| address expression / delta +24 bytes | address calculation | O57 | unspecified | O54 | unspecified | 27 | `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:9580808:4] == const:4:4)` | may | 46 |
+| address expression / delta +24 bytes | address calculation | O57 | unspecified | O54 | unspecified | 21 | `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:slot1:4] == const:3:4)` | may | 46 |
+| address expression / delta +24 bytes | address calculation | O57 | unspecified | O54 | unspecified | 27 | `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:slot1:4] == const:4:4)` | may | 46 |
 | address expression / delta +32 bytes | address calculation | O72 | unspecified | O69 | unspecified | 3 | `true` | must | 63 |
 | address expression / delta +32 bytes | address calculation | O72 | unspecified | O69 | unspecified | 19 | `callsite(psm-function-sha256-v1-4f3e21ad86516777a5124c8d08505d8749e2a03da5387e0ed6f13e54eb412597,op=3) && (true)` | may | 63 |
 | address expression / delta +32 bytes | address calculation | O72 | unspecified | O69 | unspecified | 24 | `callsite(psm-function-sha256-v1-961ddf7a9654ae1992c293f33572db6a835b1c0f375fe73d09ddab27251c19e2,op=3) && (true)` | may | 63 |
 | address expression / delta +8 bytes | address calculation | O94 | unspecified | O88 | unspecified | 4 | `true` | must | 77 |
-| address expression / delta +8 bytes | address calculation | O94 | unspecified | O88 | unspecified | 21 | `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:9576712:4] == const:3:4)` | may | 77 |
-| address expression / delta +32 bytes | address calculation | O87 | unspecified | O91 | unspecified | 36 | `(true && value:v3[unique:9576712:4] == const:3:4)` | must | 83 |
+| address expression / delta +8 bytes | address calculation | O94 | unspecified | O88 | unspecified | 21 | `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:slot1:4] == const:3:4)` | may | 77 |
+| address expression / delta +32 bytes | address calculation | O87 | unspecified | O91 | unspecified | 36 | `(true && value:v3[unique:slot1:4] == const:3:4)` | must | 83 |
 | address expression / delta +8 bytes | address calculation | O119 | unspecified | O113 | unspecified | 6 | `true` | must | 102 |
-| address expression / delta +8 bytes | address calculation | O119 | unspecified | O113 | unspecified | 22 | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:9511176:4] == const:2:4)` | may | 102 |
-| address expression / delta +88 bytes | address calculation | O112 | unspecified | O116 | unspecified | 39 | `(true && value:v3[unique:9511176:4] == const:2:4)` | must | 108 |
+| address expression / delta +8 bytes | address calculation | O119 | unspecified | O113 | unspecified | 22 | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | may | 102 |
+| address expression / delta +88 bytes | address calculation | O112 | unspecified | O116 | unspecified | 39 | `(true && value:v3[unique:slot1:4] == const:2:4)` | must | 108 |
 | address expression / delta +32 bytes | address calculation | O136 | unspecified | O134 | unspecified | 8 | `true` | must | 129 |
 | address expression / delta +24 bytes | address calculation | O170 | unspecified | O156 | unspecified | 9 | `true` | must | 141 |
 | address expression / delta +24 bytes | address calculation | O170 | unspecified | O156 | unspecified | 17 | `callsite(psm-function-sha256-v1-0046ffaffefdd7c4176415501461e62b8a82d13834b58333b06d8fa8e1b46b31,op=2) && (true)` | may | 141 |
-| address expression / delta +24 bytes | address calculation | O170 | unspecified | O156 | unspecified | 22 | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:9511176:4] == const:2:4)` | may | 141 |
-| address expression / delta +24 bytes | address calculation | O170 | unspecified | O156 | unspecified | 26 | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:9507080:4] == const:1:4)` | may | 141 |
+| address expression / delta +24 bytes | address calculation | O170 | unspecified | O156 | unspecified | 22 | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | may | 141 |
+| address expression / delta +24 bytes | address calculation | O170 | unspecified | O156 | unspecified | 26 | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | may | 141 |
 | address expression / delta +16 bytes | address calculation | O170 | unspecified | O158 | unspecified | 9 | `true` | must | 143 |
 | address expression / delta +16 bytes | address calculation | O170 | unspecified | O158 | unspecified | 17 | `callsite(psm-function-sha256-v1-0046ffaffefdd7c4176415501461e62b8a82d13834b58333b06d8fa8e1b46b31,op=2) && (true)` | may | 143 |
-| address expression / delta +16 bytes | address calculation | O170 | unspecified | O158 | unspecified | 22 | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:9511176:4] == const:2:4)` | may | 143 |
-| address expression / delta +16 bytes | address calculation | O170 | unspecified | O158 | unspecified | 26 | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:9507080:4] == const:1:4)` | may | 143 |
+| address expression / delta +16 bytes | address calculation | O170 | unspecified | O158 | unspecified | 22 | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | may | 143 |
+| address expression / delta +16 bytes | address calculation | O170 | unspecified | O158 | unspecified | 26 | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | may | 143 |
 | address expression / delta +32 bytes | address calculation | O159 | unspecified | O160 | unspecified | 9 | `true` | must | 145 |
 | address expression / delta +64 bytes | address calculation | O170 | unspecified | O162 | unspecified | 9 | `true` | must | 147 |
 | address expression / delta +64 bytes | address calculation | O170 | unspecified | O162 | unspecified | 17 | `callsite(psm-function-sha256-v1-0046ffaffefdd7c4176415501461e62b8a82d13834b58333b06d8fa8e1b46b31,op=2) && (true)` | may | 147 |
-| address expression / delta +64 bytes | address calculation | O170 | unspecified | O162 | unspecified | 22 | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:9511176:4] == const:2:4)` | may | 147 |
-| address expression / delta +64 bytes | address calculation | O170 | unspecified | O162 | unspecified | 26 | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:9507080:4] == const:1:4)` | may | 147 |
+| address expression / delta +64 bytes | address calculation | O170 | unspecified | O162 | unspecified | 22 | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | may | 147 |
+| address expression / delta +64 bytes | address calculation | O170 | unspecified | O162 | unspecified | 26 | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | may | 147 |
 | address expression / delta +48 bytes | address calculation | O170 | unspecified | O166 | unspecified | 9 | `true` | must | 151 |
 | address expression / delta +48 bytes | address calculation | O170 | unspecified | O166 | unspecified | 17 | `callsite(psm-function-sha256-v1-0046ffaffefdd7c4176415501461e62b8a82d13834b58333b06d8fa8e1b46b31,op=2) && (true)` | may | 151 |
-| address expression / delta +48 bytes | address calculation | O170 | unspecified | O166 | unspecified | 22 | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:9511176:4] == const:2:4)` | may | 151 |
-| address expression / delta +48 bytes | address calculation | O170 | unspecified | O166 | unspecified | 26 | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:9507080:4] == const:1:4)` | may | 151 |
+| address expression / delta +48 bytes | address calculation | O170 | unspecified | O166 | unspecified | 22 | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | may | 151 |
+| address expression / delta +48 bytes | address calculation | O170 | unspecified | O166 | unspecified | 26 | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | may | 151 |
 | address expression / delta +8 bytes | address calculation | O166 | unspecified | O167 | unspecified | 9 | `true` | must | 152 |
 | address expression / delta +8 bytes | address calculation | O166 | unspecified | O167 | unspecified | 17 | `callsite(psm-function-sha256-v1-0046ffaffefdd7c4176415501461e62b8a82d13834b58333b06d8fa8e1b46b31,op=2) && (true)` | may | 152 |
-| address expression / delta +8 bytes | address calculation | O166 | unspecified | O167 | unspecified | 22 | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:9511176:4] == const:2:4)` | may | 152 |
-| address expression / delta +8 bytes | address calculation | O166 | unspecified | O167 | unspecified | 26 | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:9507080:4] == const:1:4)` | may | 152 |
+| address expression / delta +8 bytes | address calculation | O166 | unspecified | O167 | unspecified | 22 | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | may | 152 |
+| address expression / delta +8 bytes | address calculation | O166 | unspecified | O167 | unspecified | 26 | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | may | 152 |
 | address expression / delta +24 bytes | address calculation | O190 | unspecified | O187 | unspecified | 10 | `true` | must | 181 |
-| address expression / delta +24 bytes | address calculation | O190 | unspecified | O187 | unspecified | 18 | `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:9523464:4] != const:0:4)` | may | 181 |
+| address expression / delta +24 bytes | address calculation | O190 | unspecified | O187 | unspecified | 18 | `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:slot1:4] != const:0:4)` | may | 181 |
 | address expression / delta +24 bytes | address calculation | O190 | unspecified | O187 | unspecified | 24 | `callsite(psm-function-sha256-v1-961ddf7a9654ae1992c293f33572db6a835b1c0f375fe73d09ddab27251c19e2,op=3) && (true)` | may | 181 |
 | address expression / delta +96 bytes | address calculation | O211 | unspecified | O204 | unspecified | 11 | `true` | must | 195 |
 | address expression / delta +112 bytes | address calculation | O211 | unspecified | O209 | unspecified | 11 | `true` | must | 200 |
 | address expression / delta +0 bytes | address calculation | O227 | unspecified | O224 | unspecified | 12 | `true` | must | 219 |
 | address expression / delta +8 bytes | address calculation | O227 | unspecified | O226 | unspecified | 12 | `true` | must | 221 |
 | address expression / delta +8 bytes | address calculation | O249 | unspecified | O243 | unspecified | 13 | `true` | must | 232 |
-| address expression / delta +8 bytes | address calculation | O249 | unspecified | O243 | unspecified | 26 | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:9507080:4] == const:1:4)` | may | 232 |
-| address expression / delta +80 bytes | address calculation | O242 | unspecified | O246 | unspecified | 54 | `(true && value:v3[unique:9507080:4] == const:1:4)` | must | 238 |
+| address expression / delta +8 bytes | address calculation | O249 | unspecified | O243 | unspecified | 26 | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | may | 232 |
+| address expression / delta +80 bytes | address calculation | O242 | unspecified | O246 | unspecified | 54 | `(true && value:v3[unique:slot1:4] == const:1:4)` | must | 238 |
 | address expression / delta +8 bytes | address calculation | O274 | unspecified | O268 | unspecified | 15 | `true` | must | 257 |
-| address expression / delta +8 bytes | address calculation | O274 | unspecified | O268 | unspecified | 27 | `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:9580808:4] == const:4:4)` | may | 257 |
-| address expression / delta +36 bytes | address calculation | O267 | unspecified | O271 | unspecified | 57 | `(true && value:v3[unique:9580808:4] == const:4:4)` | must | 263 |
+| address expression / delta +8 bytes | address calculation | O274 | unspecified | O268 | unspecified | 27 | `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:slot1:4] == const:4:4)` | may | 257 |
+| address expression / delta +36 bytes | address calculation | O267 | unspecified | O271 | unspecified | 57 | `(true && value:v3[unique:slot1:4] == const:4:4)` | must | 263 |
 | subobject / delta +48 bytes | address calculation | O14 | unspecified | O15 | unspecified | 0 | `true` | must | 9 |
 | subobject / delta +48 bytes | address calculation | O14 | unspecified | O15 | unspecified | 23 | `callsite(psm-function-sha256-v1-7ac855b7f546f646ccebd3cdf78734155ff1abcaf7b5d523b9cf01ee214966d5,op=4) && (true)` | may | 9 |
 | subobject / delta +8 bytes | address calculation | O35 | unspecified | O31 | unspecified | 1 | `true` | must | 23 |
-| subobject / delta +8 bytes | address calculation | O35 | unspecified | O31 | unspecified | 18 | `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:9523464:4] != const:0:4)` | may | 23 |
+| subobject / delta +8 bytes | address calculation | O35 | unspecified | O31 | unspecified | 18 | `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:slot1:4] != const:0:4)` | may | 23 |
 | subobject / delta +8 bytes | address calculation | O35 | unspecified | O31 | unspecified | 19 | `callsite(psm-function-sha256-v1-4f3e21ad86516777a5124c8d08505d8749e2a03da5387e0ed6f13e54eb412597,op=3) && (true)` | may | 23 |
 | subobject / delta +16 bytes | address calculation | O57 | unspecified | O50 | unspecified | 2 | `true` | must | 42 |
-| subobject / delta +16 bytes | address calculation | O57 | unspecified | O50 | unspecified | 21 | `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:9576712:4] == const:3:4)` | may | 42 |
-| subobject / delta +16 bytes | address calculation | O57 | unspecified | O50 | unspecified | 27 | `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:9580808:4] == const:4:4)` | may | 42 |
+| subobject / delta +16 bytes | address calculation | O57 | unspecified | O50 | unspecified | 21 | `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:slot1:4] == const:3:4)` | may | 42 |
+| subobject / delta +16 bytes | address calculation | O57 | unspecified | O50 | unspecified | 27 | `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:slot1:4] == const:4:4)` | may | 42 |
 | subobject / delta +32 bytes | address calculation | O51 | unspecified | O52 | unspecified | 2 | `true` | must | 44 |
 | subobject / delta +24 bytes | address calculation | O57 | unspecified | O54 | unspecified | 2 | `true` | must | 46 |
-| subobject / delta +24 bytes | address calculation | O57 | unspecified | O54 | unspecified | 21 | `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:9576712:4] == const:3:4)` | may | 46 |
-| subobject / delta +24 bytes | address calculation | O57 | unspecified | O54 | unspecified | 27 | `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:9580808:4] == const:4:4)` | may | 46 |
+| subobject / delta +24 bytes | address calculation | O57 | unspecified | O54 | unspecified | 21 | `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:slot1:4] == const:3:4)` | may | 46 |
+| subobject / delta +24 bytes | address calculation | O57 | unspecified | O54 | unspecified | 27 | `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:slot1:4] == const:4:4)` | may | 46 |
 | subobject / delta +32 bytes | address calculation | O72 | unspecified | O69 | unspecified | 3 | `true` | must | 63 |
 | subobject / delta +32 bytes | address calculation | O72 | unspecified | O69 | unspecified | 19 | `callsite(psm-function-sha256-v1-4f3e21ad86516777a5124c8d08505d8749e2a03da5387e0ed6f13e54eb412597,op=3) && (true)` | may | 63 |
 | subobject / delta +32 bytes | address calculation | O72 | unspecified | O69 | unspecified | 24 | `callsite(psm-function-sha256-v1-961ddf7a9654ae1992c293f33572db6a835b1c0f375fe73d09ddab27251c19e2,op=3) && (true)` | may | 63 |
 | subobject / delta +8 bytes | address calculation | O94 | unspecified | O88 | unspecified | 4 | `true` | must | 77 |
-| subobject / delta +8 bytes | address calculation | O94 | unspecified | O88 | unspecified | 21 | `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:9576712:4] == const:3:4)` | may | 77 |
-| subobject / delta +32 bytes | address calculation | O87 | unspecified | O91 | unspecified | 36 | `(true && value:v3[unique:9576712:4] == const:3:4)` | must | 83 |
+| subobject / delta +8 bytes | address calculation | O94 | unspecified | O88 | unspecified | 21 | `callsite(psm-function-sha256-v1-65e4199addabb968515773c63b325a159e55905b60836a7fc05bae157ef72fa5,op=6) && (value:v3[unique:slot1:4] == const:3:4)` | may | 77 |
+| subobject / delta +32 bytes | address calculation | O87 | unspecified | O91 | unspecified | 36 | `(true && value:v3[unique:slot1:4] == const:3:4)` | must | 83 |
 | subobject / delta +8 bytes | address calculation | O119 | unspecified | O113 | unspecified | 6 | `true` | must | 102 |
-| subobject / delta +8 bytes | address calculation | O119 | unspecified | O113 | unspecified | 22 | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:9511176:4] == const:2:4)` | may | 102 |
-| subobject / delta +88 bytes | address calculation | O112 | unspecified | O116 | unspecified | 39 | `(true && value:v3[unique:9511176:4] == const:2:4)` | must | 108 |
+| subobject / delta +8 bytes | address calculation | O119 | unspecified | O113 | unspecified | 22 | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | may | 102 |
+| subobject / delta +88 bytes | address calculation | O112 | unspecified | O116 | unspecified | 39 | `(true && value:v3[unique:slot1:4] == const:2:4)` | must | 108 |
 | subobject / delta +32 bytes | address calculation | O136 | unspecified | O134 | unspecified | 8 | `true` | must | 129 |
 | subobject / delta +24 bytes | address calculation | O170 | unspecified | O156 | unspecified | 9 | `true` | must | 141 |
 | subobject / delta +24 bytes | address calculation | O170 | unspecified | O156 | unspecified | 17 | `callsite(psm-function-sha256-v1-0046ffaffefdd7c4176415501461e62b8a82d13834b58333b06d8fa8e1b46b31,op=2) && (true)` | may | 141 |
-| subobject / delta +24 bytes | address calculation | O170 | unspecified | O156 | unspecified | 22 | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:9511176:4] == const:2:4)` | may | 141 |
-| subobject / delta +24 bytes | address calculation | O170 | unspecified | O156 | unspecified | 26 | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:9507080:4] == const:1:4)` | may | 141 |
+| subobject / delta +24 bytes | address calculation | O170 | unspecified | O156 | unspecified | 22 | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | may | 141 |
+| subobject / delta +24 bytes | address calculation | O170 | unspecified | O156 | unspecified | 26 | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | may | 141 |
 | subobject / delta +16 bytes | address calculation | O170 | unspecified | O158 | unspecified | 9 | `true` | must | 143 |
 | subobject / delta +16 bytes | address calculation | O170 | unspecified | O158 | unspecified | 17 | `callsite(psm-function-sha256-v1-0046ffaffefdd7c4176415501461e62b8a82d13834b58333b06d8fa8e1b46b31,op=2) && (true)` | may | 143 |
-| subobject / delta +16 bytes | address calculation | O170 | unspecified | O158 | unspecified | 22 | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:9511176:4] == const:2:4)` | may | 143 |
-| subobject / delta +16 bytes | address calculation | O170 | unspecified | O158 | unspecified | 26 | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:9507080:4] == const:1:4)` | may | 143 |
+| subobject / delta +16 bytes | address calculation | O170 | unspecified | O158 | unspecified | 22 | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | may | 143 |
+| subobject / delta +16 bytes | address calculation | O170 | unspecified | O158 | unspecified | 26 | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | may | 143 |
 | subobject / delta +32 bytes | address calculation | O159 | unspecified | O160 | unspecified | 9 | `true` | must | 145 |
 | subobject / delta +64 bytes | address calculation | O170 | unspecified | O162 | unspecified | 9 | `true` | must | 147 |
 | subobject / delta +64 bytes | address calculation | O170 | unspecified | O162 | unspecified | 17 | `callsite(psm-function-sha256-v1-0046ffaffefdd7c4176415501461e62b8a82d13834b58333b06d8fa8e1b46b31,op=2) && (true)` | may | 147 |
-| subobject / delta +64 bytes | address calculation | O170 | unspecified | O162 | unspecified | 22 | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:9511176:4] == const:2:4)` | may | 147 |
-| subobject / delta +64 bytes | address calculation | O170 | unspecified | O162 | unspecified | 26 | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:9507080:4] == const:1:4)` | may | 147 |
+| subobject / delta +64 bytes | address calculation | O170 | unspecified | O162 | unspecified | 22 | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | may | 147 |
+| subobject / delta +64 bytes | address calculation | O170 | unspecified | O162 | unspecified | 26 | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | may | 147 |
 | subobject / delta +48 bytes | address calculation | O170 | unspecified | O166 | unspecified | 9 | `true` | must | 151 |
 | subobject / delta +48 bytes | address calculation | O170 | unspecified | O166 | unspecified | 17 | `callsite(psm-function-sha256-v1-0046ffaffefdd7c4176415501461e62b8a82d13834b58333b06d8fa8e1b46b31,op=2) && (true)` | may | 151 |
-| subobject / delta +48 bytes | address calculation | O170 | unspecified | O166 | unspecified | 22 | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:9511176:4] == const:2:4)` | may | 151 |
-| subobject / delta +48 bytes | address calculation | O170 | unspecified | O166 | unspecified | 26 | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:9507080:4] == const:1:4)` | may | 151 |
+| subobject / delta +48 bytes | address calculation | O170 | unspecified | O166 | unspecified | 22 | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | may | 151 |
+| subobject / delta +48 bytes | address calculation | O170 | unspecified | O166 | unspecified | 26 | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | may | 151 |
 | subobject / delta +8 bytes | address calculation | O166 | unspecified | O167 | unspecified | 9 | `true` | must | 152 |
 | subobject / delta +8 bytes | address calculation | O166 | unspecified | O167 | unspecified | 17 | `callsite(psm-function-sha256-v1-0046ffaffefdd7c4176415501461e62b8a82d13834b58333b06d8fa8e1b46b31,op=2) && (true)` | may | 152 |
-| subobject / delta +8 bytes | address calculation | O166 | unspecified | O167 | unspecified | 22 | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:9511176:4] == const:2:4)` | may | 152 |
-| subobject / delta +8 bytes | address calculation | O166 | unspecified | O167 | unspecified | 26 | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:9507080:4] == const:1:4)` | may | 152 |
+| subobject / delta +8 bytes | address calculation | O166 | unspecified | O167 | unspecified | 22 | `callsite(psm-function-sha256-v1-664ba2ccb1dbae99e0a8420a6b4a46138d88f3914a1873031510f6f17f7daaf4,op=6) && (value:v3[unique:slot1:4] == const:2:4)` | may | 152 |
+| subobject / delta +8 bytes | address calculation | O166 | unspecified | O167 | unspecified | 26 | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | may | 152 |
 | subobject / delta +24 bytes | address calculation | O190 | unspecified | O187 | unspecified | 10 | `true` | must | 181 |
-| subobject / delta +24 bytes | address calculation | O190 | unspecified | O187 | unspecified | 18 | `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:9523464:4] != const:0:4)` | may | 181 |
+| subobject / delta +24 bytes | address calculation | O190 | unspecified | O187 | unspecified | 18 | `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:slot1:4] != const:0:4)` | may | 181 |
 | subobject / delta +24 bytes | address calculation | O190 | unspecified | O187 | unspecified | 24 | `callsite(psm-function-sha256-v1-961ddf7a9654ae1992c293f33572db6a835b1c0f375fe73d09ddab27251c19e2,op=3) && (true)` | may | 181 |
 | subobject / delta +96 bytes | address calculation | O211 | unspecified | O204 | unspecified | 11 | `true` | must | 195 |
 | subobject / delta +112 bytes | address calculation | O211 | unspecified | O209 | unspecified | 11 | `true` | must | 200 |
 | subobject / delta +8 bytes | address calculation | O227 | unspecified | O226 | unspecified | 12 | `true` | must | 221 |
 | subobject / delta +8 bytes | address calculation | O249 | unspecified | O243 | unspecified | 13 | `true` | must | 232 |
-| subobject / delta +8 bytes | address calculation | O249 | unspecified | O243 | unspecified | 26 | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:9507080:4] == const:1:4)` | may | 232 |
-| subobject / delta +80 bytes | address calculation | O242 | unspecified | O246 | unspecified | 54 | `(true && value:v3[unique:9507080:4] == const:1:4)` | must | 238 |
+| subobject / delta +8 bytes | address calculation | O249 | unspecified | O243 | unspecified | 26 | `callsite(psm-function-sha256-v1-fb1afedc1f56a6190bc59940feba6f97171e576e1141466197c3319b7e84d653,op=6) && (value:v3[unique:slot1:4] == const:1:4)` | may | 232 |
+| subobject / delta +80 bytes | address calculation | O242 | unspecified | O246 | unspecified | 54 | `(true && value:v3[unique:slot1:4] == const:1:4)` | must | 238 |
 | subobject / delta +8 bytes | address calculation | O274 | unspecified | O268 | unspecified | 15 | `true` | must | 257 |
-| subobject / delta +8 bytes | address calculation | O274 | unspecified | O268 | unspecified | 27 | `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:9580808:4] == const:4:4)` | may | 257 |
-| subobject / delta +36 bytes | address calculation | O267 | unspecified | O271 | unspecified | 57 | `(true && value:v3[unique:9580808:4] == const:4:4)` | must | 263 |
+| subobject / delta +8 bytes | address calculation | O274 | unspecified | O268 | unspecified | 27 | `callsite(psm-function-sha256-v1-fb7afe19f77041d273b61263706724604974811d70d171d6b0db1879e82cca5d,op=6) && (value:v3[unique:slot1:4] == const:4:4)` | may | 257 |
+| subobject / delta +36 bytes | address calculation | O267 | unspecified | O271 | unspecified | 57 | `(true && value:v3[unique:slot1:4] == const:4:4)` | must | 263 |
 
 ## Independent machine oracle
 

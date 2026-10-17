@@ -7,8 +7,8 @@ The same payload load is reachable through a direct first-tag match or a second-
 | Item | Value |
 |---|---|
 | Program identity | `guard-route-disjunction-v1` |
-| Model identity | `psm-model-sha256-v12-37b0a555f54d1765032457c3e641e97fb6c1b728021b6f4e5444a5002383a967` |
-| Rule set | `program-semantic-model.rules.v14` |
+| Model identity | `psm-model-sha256-v12-9c116ddc1d17d0b873214d641ff53a0947c57d460c11788a412debe0fc77a8ad` |
+| Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -106,8 +106,8 @@ Content interpretations are machine-use candidates attached to the field's logic
 | Owner | Byte offset | Physical width | Logical bits | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | 8 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | must | machine observation |
-| G0 | 12 | 4 bytes | whole access |  | read | integer (32 bits, must) | `(true && value:v2[unique:8503560:4] != const:1:4)` | must | machine observation |
-| G1 | 16 | 4 bytes | whole access |  | read | unknown (no typed use) | `(((true && value:v2[unique:8503560:4] != const:1:4) && value:v5[unique:8503576:4] == const:2:4) &#124;&#124; (true && value:v2[unique:8503560:4] == const:1:4))` | must | machine observation |
+| G0 | 12 | 4 bytes | whole access |  | read | integer (32 bits, must) | `(true && value:v2[unique:slot1:4] != const:1:4)` | must | machine observation |
+| G1 | 16 | 4 bytes | whole access |  | read | unknown (no typed use) | `(((true && value:v2[unique:slot1:4] != const:1:4) && value:v5[unique:slot4:4] == const:2:4) &#124;&#124; (true && value:v2[unique:slot1:4] == const:1:4))` | must | machine observation |
 
 ## Observed layout-shape candidates
 
@@ -146,23 +146,23 @@ Each row records a machine-supported interpretation use. Pointer rows constrain 
 |---|---|---:|---|---|---|
 | `O22 (typed_guard_disjunction / V10)` | data pointer | 64 bits | must | C0 / `true` | `O1 (typed_guard_disjunction / op2)` |
 | `O13 (typed_guard_disjunction / V1)` | data pointer | 64 bits | must | C0 / `true` | `O1 (typed_guard_disjunction / op2)` |
-| `O22 (typed_guard_disjunction / V10)` | data pointer | 64 bits | must | C1 / `(true && value:v2[unique:8503560:4] != const:1:4)` | `O5 (typed_guard_disjunction / op6)` |
-| `O16 (typed_guard_disjunction / V4)` | data pointer | 64 bits | must | C1 / `(true && value:v2[unique:8503560:4] != const:1:4)` | `O5 (typed_guard_disjunction / op6)` |
-| `O30 (typed_guard_disjunction / V18)` | data pointer | 64 bits | must | C2 / `(((true && value:v2[unique:8503560:4] != const:1:4) && value:v5[unique:8503576:4] == const:2:4) &#124;&#124; (true && value:v2[unique:8503560:4] == const:1:4))` | `O10 (typed_guard_disjunction / op11)` |
-| `O19 (typed_guard_disjunction / V7)` | data pointer | 64 bits | must | C2 / `(((true && value:v2[unique:8503560:4] != const:1:4) && value:v5[unique:8503576:4] == const:2:4) &#124;&#124; (true && value:v2[unique:8503560:4] == const:1:4))` | `O10 (typed_guard_disjunction / op11)` |
+| `O22 (typed_guard_disjunction / V10)` | data pointer | 64 bits | must | C1 / `(true && value:v2[unique:slot1:4] != const:1:4)` | `O5 (typed_guard_disjunction / op6)` |
+| `O16 (typed_guard_disjunction / V4)` | data pointer | 64 bits | must | C1 / `(true && value:v2[unique:slot1:4] != const:1:4)` | `O5 (typed_guard_disjunction / op6)` |
+| `O30 (typed_guard_disjunction / V18)` | data pointer | 64 bits | must | C2 / `(((true && value:v2[unique:slot1:4] != const:1:4) && value:v5[unique:slot4:4] == const:2:4) &#124;&#124; (true && value:v2[unique:slot1:4] == const:1:4))` | `O10 (typed_guard_disjunction / op11)` |
+| `O19 (typed_guard_disjunction / V7)` | data pointer | 64 bits | must | C2 / `(((true && value:v2[unique:slot1:4] != const:1:4) && value:v5[unique:slot4:4] == const:2:4) &#124;&#124; (true && value:v2[unique:slot1:4] == const:1:4))` | `O10 (typed_guard_disjunction / op11)` |
 | `O15 (typed_guard_disjunction / V3)` | boolean | 8 bits | must | - | `O2 (typed_guard_disjunction / op3)` |
 | `O14 (typed_guard_disjunction / V2)` | integer | 32 bits | must | - | `O2 (typed_guard_disjunction / op3)` |
 | `O15 (typed_guard_disjunction / V3)` | boolean | 8 bits | must | - | `O3 (typed_guard_disjunction / op4)` |
 | `O18 (typed_guard_disjunction / V6)` | boolean | 8 bits | must | - | `O6 (typed_guard_disjunction / op7)` |
 | `O17 (typed_guard_disjunction / V5)` | integer | 32 bits | must | - | `O6 (typed_guard_disjunction / op7)` |
 | `O18 (typed_guard_disjunction / V6)` | boolean | 8 bits | must | - | `O7 (typed_guard_disjunction / op8)` |
-| `O13 (typed_guard_disjunction / V1)` | data pointer | 64 bits | must | C1 / `(true && value:v2[unique:8503560:4] != const:1:4)` | `O0 (typed_guard_disjunction / op1)` |
-| `O16 (typed_guard_disjunction / V4)` | data pointer | 64 bits | must | C7 / `(true && value:v2[unique:8503560:4] != const:1:4)` | `O4 (typed_guard_disjunction / op5)` |
-| `O16 (typed_guard_disjunction / V4)` | data pointer | 64 bits | must | C8 / `(true && value:v2[unique:8503560:4] != const:1:4)` | `O4 (typed_guard_disjunction / op5)` |
-| `O22 (typed_guard_disjunction / V10)` | data pointer | 64 bits | must | C7 / `(true && value:v2[unique:8503560:4] != const:1:4)` | `O4 (typed_guard_disjunction / op5)` |
-| `O22 (typed_guard_disjunction / V10)` | data pointer | 64 bits | must | C8 / `(true && value:v2[unique:8503560:4] != const:1:4)` | `O4 (typed_guard_disjunction / op5)` |
-| `O19 (typed_guard_disjunction / V7)` | data pointer | 64 bits | must | C10 / `(((true && value:v2[unique:8503560:4] != const:1:4) && value:v5[unique:8503576:4] == const:2:4) &#124;&#124; (true && value:v2[unique:8503560:4] == const:1:4))` | `O9 (typed_guard_disjunction / op10)` |
-| `O30 (typed_guard_disjunction / V18)` | data pointer | 64 bits | must | C10 / `(((true && value:v2[unique:8503560:4] != const:1:4) && value:v5[unique:8503576:4] == const:2:4) &#124;&#124; (true && value:v2[unique:8503560:4] == const:1:4))` | `O9 (typed_guard_disjunction / op10)` |
+| `O13 (typed_guard_disjunction / V1)` | data pointer | 64 bits | must | C1 / `(true && value:v2[unique:slot1:4] != const:1:4)` | `O0 (typed_guard_disjunction / op1)` |
+| `O16 (typed_guard_disjunction / V4)` | data pointer | 64 bits | must | C7 / `(true && value:v2[unique:slot1:4] != const:1:4)` | `O4 (typed_guard_disjunction / op5)` |
+| `O16 (typed_guard_disjunction / V4)` | data pointer | 64 bits | must | C8 / `(true && value:v2[unique:slot1:4] != const:1:4)` | `O4 (typed_guard_disjunction / op5)` |
+| `O22 (typed_guard_disjunction / V10)` | data pointer | 64 bits | must | C7 / `(true && value:v2[unique:slot1:4] != const:1:4)` | `O4 (typed_guard_disjunction / op5)` |
+| `O22 (typed_guard_disjunction / V10)` | data pointer | 64 bits | must | C8 / `(true && value:v2[unique:slot1:4] != const:1:4)` | `O4 (typed_guard_disjunction / op5)` |
+| `O19 (typed_guard_disjunction / V7)` | data pointer | 64 bits | must | C10 / `(((true && value:v2[unique:slot1:4] != const:1:4) && value:v5[unique:slot4:4] == const:2:4) &#124;&#124; (true && value:v2[unique:slot1:4] == const:1:4))` | `O9 (typed_guard_disjunction / op10)` |
+| `O30 (typed_guard_disjunction / V18)` | data pointer | 64 bits | must | C10 / `(((true && value:v2[unique:slot1:4] != const:1:4) && value:v5[unique:slot4:4] == const:2:4) &#124;&#124; (true && value:v2[unique:slot1:4] == const:1:4))` | `O9 (typed_guard_disjunction / op10)` |
 
 ## Typed guard atoms
 
@@ -258,8 +258,8 @@ flowchart LR
 | Relation | Transformation | From | Source bits | To | Destination bits | Context | Guard | Strength | Boundary |
 |---|---|---:|---|---:|---|---:|---|---|---:|
 | address expression / delta +8 bytes | address calculation | O22 | unspecified | O13 | unspecified | 0 | `true` | must | 1 |
-| address expression / delta +12 bytes | address calculation | O22 | unspecified | O16 | unspecified | 1 | `(true && value:v2[unique:8503560:4] != const:1:4)` | must | 5 |
-| address expression / delta +16 bytes | address calculation | O30 | unspecified | O19 | unspecified | 2 | `(((true && value:v2[unique:8503560:4] != const:1:4) && value:v5[unique:8503576:4] == const:2:4) || (true && value:v2[unique:8503560:4] == const:1:4))` | must | 10 |
+| address expression / delta +12 bytes | address calculation | O22 | unspecified | O16 | unspecified | 1 | `(true && value:v2[unique:slot1:4] != const:1:4)` | must | 5 |
+| address expression / delta +16 bytes | address calculation | O30 | unspecified | O19 | unspecified | 2 | `(((true && value:v2[unique:slot1:4] != const:1:4) && value:v5[unique:slot4:4] == const:2:4) || (true && value:v2[unique:slot1:4] == const:1:4))` | must | 10 |
 | computed dependency | address calculation | O22 | unspecified | O13 | unspecified | - | `true` | may | 0 |
 | computed dependency | address calculation | O23 | unspecified | O13 | unspecified | - | `true` | may | 0 |
 | computed dependency | memory load | O24 | unspecified | O14 | unspecified | - | `true` | may | 1 |
@@ -277,21 +277,21 @@ flowchart LR
 | computed dependency | memory load | O24 | unspecified | O20 | unspecified | - | `true` | may | 10 |
 | computed dependency | memory load | O19 | unspecified | O20 | unspecified | - | `true` | may | 10 |
 | exact bits | exact identity | O20 | [0,32) | O21 | [0,32) | - | `true` | must | 11 |
-| PHI alternative | PHI alternative | O22 | unspecified | O30 | unspecified | 3 | `value:v2[unique:8503560:4] == const:1:4` | may | 30 |
-| PHI alternative | PHI alternative | O22 | unspecified | O30 | unspecified | 4 | `value:v5[unique:8503576:4] == const:2:4` | may | 30 |
+| PHI alternative | PHI alternative | O22 | unspecified | O30 | unspecified | 3 | `value:v2[unique:slot1:4] == const:1:4` | may | 30 |
+| PHI alternative | PHI alternative | O22 | unspecified | O30 | unspecified | 4 | `value:v5[unique:slot4:4] == const:2:4` | may | 30 |
 | subobject / delta +8 bytes | address calculation | O22 | unspecified | O13 | unspecified | 0 | `true` | must | 1 |
-| subobject / delta +12 bytes | address calculation | O22 | unspecified | O16 | unspecified | 1 | `(true && value:v2[unique:8503560:4] != const:1:4)` | must | 5 |
-| subobject / delta +16 bytes | address calculation | O30 | unspecified | O19 | unspecified | 2 | `(((true && value:v2[unique:8503560:4] != const:1:4) && value:v5[unique:8503576:4] == const:2:4) || (true && value:v2[unique:8503560:4] == const:1:4))` | must | 10 |
+| subobject / delta +12 bytes | address calculation | O22 | unspecified | O16 | unspecified | 1 | `(true && value:v2[unique:slot1:4] != const:1:4)` | must | 5 |
+| subobject / delta +16 bytes | address calculation | O30 | unspecified | O19 | unspecified | 2 | `(((true && value:v2[unique:slot1:4] != const:1:4) && value:v5[unique:slot4:4] == const:2:4) || (true && value:v2[unique:slot1:4] == const:1:4))` | must | 10 |
 | address expression / delta +8 bytes | address calculation | O22 | unspecified | O13 | unspecified | 0 | `true` | must | 0 |
-| address expression / delta +8 bytes | address calculation | O22 | unspecified | O13 | unspecified | 1 | `(true && value:v2[unique:8503560:4] != const:1:4)` | must | 0 |
-| address expression / delta +12 bytes | address calculation | O22 | unspecified | O16 | unspecified | 7 | `(true && value:v2[unique:8503560:4] != const:1:4)` | must | 4 |
-| address expression / delta +12 bytes | address calculation | O22 | unspecified | O16 | unspecified | 8 | `(true && value:v2[unique:8503560:4] != const:1:4)` | must | 4 |
-| address expression / delta +16 bytes | address calculation | O30 | unspecified | O19 | unspecified | 10 | `(((true && value:v2[unique:8503560:4] != const:1:4) && value:v5[unique:8503576:4] == const:2:4) || (true && value:v2[unique:8503560:4] == const:1:4))` | must | 9 |
+| address expression / delta +8 bytes | address calculation | O22 | unspecified | O13 | unspecified | 1 | `(true && value:v2[unique:slot1:4] != const:1:4)` | must | 0 |
+| address expression / delta +12 bytes | address calculation | O22 | unspecified | O16 | unspecified | 7 | `(true && value:v2[unique:slot1:4] != const:1:4)` | must | 4 |
+| address expression / delta +12 bytes | address calculation | O22 | unspecified | O16 | unspecified | 8 | `(true && value:v2[unique:slot1:4] != const:1:4)` | must | 4 |
+| address expression / delta +16 bytes | address calculation | O30 | unspecified | O19 | unspecified | 10 | `(((true && value:v2[unique:slot1:4] != const:1:4) && value:v5[unique:slot4:4] == const:2:4) || (true && value:v2[unique:slot1:4] == const:1:4))` | must | 9 |
 | subobject / delta +8 bytes | address calculation | O22 | unspecified | O13 | unspecified | 0 | `true` | must | 0 |
-| subobject / delta +8 bytes | address calculation | O22 | unspecified | O13 | unspecified | 1 | `(true && value:v2[unique:8503560:4] != const:1:4)` | must | 0 |
-| subobject / delta +12 bytes | address calculation | O22 | unspecified | O16 | unspecified | 7 | `(true && value:v2[unique:8503560:4] != const:1:4)` | must | 4 |
-| subobject / delta +12 bytes | address calculation | O22 | unspecified | O16 | unspecified | 8 | `(true && value:v2[unique:8503560:4] != const:1:4)` | must | 4 |
-| subobject / delta +16 bytes | address calculation | O30 | unspecified | O19 | unspecified | 10 | `(((true && value:v2[unique:8503560:4] != const:1:4) && value:v5[unique:8503576:4] == const:2:4) || (true && value:v2[unique:8503560:4] == const:1:4))` | must | 9 |
+| subobject / delta +8 bytes | address calculation | O22 | unspecified | O13 | unspecified | 1 | `(true && value:v2[unique:slot1:4] != const:1:4)` | must | 0 |
+| subobject / delta +12 bytes | address calculation | O22 | unspecified | O16 | unspecified | 7 | `(true && value:v2[unique:slot1:4] != const:1:4)` | must | 4 |
+| subobject / delta +12 bytes | address calculation | O22 | unspecified | O16 | unspecified | 8 | `(true && value:v2[unique:slot1:4] != const:1:4)` | must | 4 |
+| subobject / delta +16 bytes | address calculation | O30 | unspecified | O19 | unspecified | 10 | `(((true && value:v2[unique:slot1:4] != const:1:4) && value:v5[unique:slot4:4] == const:2:4) || (true && value:v2[unique:slot1:4] == const:1:4))` | must | 9 |
 
 ## Independent machine oracle
 

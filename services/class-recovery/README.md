@@ -65,24 +65,27 @@ their direct-call actuals once, and treats their address-calculation dependency 
 `INT_ADD`/`PTRADD`/`PTRSUB` steps are retained as contextual address-expression relations across the call boundary;
 related object views remain separate and are never converted to exact-bit or same-object equality by an adjustment.
 Stable function content IDs include the effective ABI calling-convention and machine-effect profiles, Low P-code
-operations, CFG, and memory-access layout. Function fingerprints use the v2 format; model identities use the v12 format.
+operations, CFG, and memory-access layout. Function fingerprints use the v3 format; model identities use the v12 format.
 The model ID folds canonical model facts through a bounded-memory SHA-256 chain and excludes process-local revision
 counters; equivalent final facts therefore keep the same identity across graph installation order and unrelated image
 revision changes, while a body, ABI/effect profile, field, context, resolved-target, active hypothesis, or observed
 static-image read-content change produces a different identity. Static-image evidence keeps a digest of the exact
 returned chunks, permissions, byte order, and relocation expressions without retaining raw image bytes. The semantic
-snapshot writer emits schema v19 while retaining read compatibility with schemas v2-v19. Schema v19 stores an optional
+snapshot writer emits schema v20 while retaining read compatibility with schemas v2-v20. Schema v19 stores an optional
 provider-supplied target architecture, image-set content identity, and non-overlapping loaded-module mappings.
 Mapped functions retain module identity and RVA, and their function anchors survive load-base changes; the current
-per-function content digest still includes absolute Low P-code addresses, so content-qualified node handles and full
-model IDs remain specific to that mapped generation. Function manifests persist
+per-function content digest normalizes known address roles and alpha-renames unique temporaries, while unsupported
+absolute constants retain their exact bits. Durable function, operation, value, CFG-edge, and static-global-range
+anchors are persisted as a compact lookup directory; node and edge descriptors omit owner digests already interned
+in the function manifest. Function manifests persist
 the exact optional ABI calling-convention, machine-effect, and memory-byte-order facts from each indexed graph;
 schemas before v18 retain those profile facts as unknown. Schema v13 persists address-space-qualified absolute and TLS storage origins plus function-scoped stack-frame
 origins; schema v14 adds exact reaching-store state alternatives at queried access points; schema v15 adds external
 lifetime-effect contracts; schema v16 persists the deterministic build limits and query modes with a separate policy
 digest. The policy manifest excludes callbacks and process-local revision preconditions, and does not alter the semantic
 fact model ID. Schema v17 adds per-read static-image content digests to the semantic identity and snapshot provenance.
-Schema v18 adds typed per-function profile rows; schema v19 adds the source image mapping manifest. Older snapshots reload without fabricating facts or settings
+Schema v18 adds typed per-function profile rows; schema v19 adds the source image mapping manifest; schema v20 adds
+durable operation/value, CFG-edge, and static-global-range identities. Older snapshots reload without fabricating facts or settings
 introduced by later schemas. Schema v11
 preserves exact caller-relative field projections with their source field row, callsite, and signed
 receiver adjustment. Guard contexts preserve disjunctive route alternatives and conjunctive atoms

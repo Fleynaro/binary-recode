@@ -7,8 +7,8 @@ The same object address receives base and derived vptr stores, dispatches the de
 | Item | Value |
 |---|---|
 | Program identity | `ordered-vptr-lifetimes-v1` |
-| Model identity | `psm-model-sha256-v12-ff02d1c9323ab1d9eaa19b8bb93fcd6a52ea6f2a9e9d220e0c46e2393aee003e` |
-| Rule set | `program-semantic-model.rules.v14` |
+| Model identity | `psm-model-sha256-v12-6d8331c24a7faabcccd74cb92ef9cd59c67ff34e7d3f469df7e5ee7ff7c8ef02` |
+| Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -71,10 +71,10 @@ This section records bounded local reaching-store and image evidence used to eva
 
 | Read | CALLIND expression | Address | Width | Mapped | Permissions | Relocation | Content digest | Resolution |
 |---|---|---|---:|---:|---|---|---|---|
-| F7/O6 | F7/O8 | `ram:0x880208` | 8 bytes | 8 / 8 bytes | read-only, non-executable | absolute | `sha256:f9fcf19e8432...` | absolute relocation |
-| F7/O12 | F7/O14 | `ram:0x880200` | 8 bytes | 8 / 8 bytes | read-only, non-executable | absolute | `sha256:968ecf6e2b80...` | absolute relocation |
-| F7/O18 | F7/O20 | `ram:0x880100` | 8 bytes | 8 / 8 bytes | read-only, non-executable | absolute | `sha256:171e97e5b68a...` | absolute relocation |
-| F7/O30 | F7/O32 | `ram:0x880308` | 8 bytes | 8 / 8 bytes | read-only, non-executable | absolute | `sha256:424a6a3b3307...` | absolute relocation |
+| F7/O6 | F7/O8 | `ram:0x880208` | 8 bytes | 8 / 8 bytes | read-only, non-executable | absolute | `sha256:9860684f0c44...` | absolute relocation |
+| F7/O12 | F7/O14 | `ram:0x880200` | 8 bytes | 8 / 8 bytes | read-only, non-executable | absolute | `sha256:917af1e8fcda...` | absolute relocation |
+| F7/O18 | F7/O20 | `ram:0x880100` | 8 bytes | 8 / 8 bytes | read-only, non-executable | absolute | `sha256:b78f553c3d89...` | absolute relocation |
+| F7/O30 | F7/O32 | `ram:0x880308` | 8 bytes | 8 / 8 bytes | read-only, non-executable | absolute | `sha256:5544bad8dbad...` | absolute relocation |
 
 ```mermaid
 flowchart LR

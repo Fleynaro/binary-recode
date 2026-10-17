@@ -1208,6 +1208,7 @@ Each milestone is a reviewable implementation unit with comments, in-place READM
 - [x] Persist a stable digest for each successful static-image read, including returned chunk bytes and relocation metadata, without storing raw image bytes (schema v17).
 - [x] Persist independently inspectable per-function ABI argument/return slots, machine-effect/register-write rules, and known memory byte order in schema v18.
 - [x] Accept and persist provider-supplied target architecture, image-set content ID, and validated non-overlapping module mappings; derive module-relative function anchors and record each mapped function RVA (schema v19).
+- [x] Persist content-addressed operation/value anchors, CFG-edge anchors, and module-relative or absolute static-memory range identities; rebuild stable lookup postings on snapshot reload (schema v20).
 - [ ] Complete the source/image/data/profile/rule manifest with source-body mapping and whole-image/source-data content identities beyond caller-supplied IDs and bounded static-read digests.
 - [x] Define and test cancellation and typed build/query error outcomes without publishing a cancelled staging generation.
 

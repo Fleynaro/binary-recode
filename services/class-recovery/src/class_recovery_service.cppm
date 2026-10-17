@@ -44,6 +44,8 @@ struct FunctionWork final {
     std::uint32_t function_index{};
     /// Content-independent function key digest.
     std::string function_anchor;
+    /// Canonical function-anchor preimage retained once for collision checking and snapshot validation.
+    std::string function_anchor_material;
     /// Stable source module assigned by the optional image map, absent when no module contains the entry.
     std::optional<std::string> module_identity;
     /// Module-relative function entry retained independently of the process-specific load base.
@@ -54,6 +56,14 @@ struct FunctionWork final {
     std::map<GlobalDfgId, std::uint32_t> value_occurrences;
     /// Map from each local P-code operation to its compact model occurrence.
     std::map<GlobalDfgId, std::uint32_t> operation_occurrences;
+    /// Durable operation digests used by SSA values and CFG edges without copying operation records.
+    std::map<GlobalDfgId, std::string> operation_anchors;
+    /// Stability quality paired with each operation digest for derived SSA identity summaries.
+    std::map<GlobalDfgId, SemanticIdentityStability> operation_identity_stability;
+    /// Durable SSA value digests used by cross-node provenance links.
+    std::map<GlobalDfgId, std::string> value_anchors;
+    /// Per-function alpha-renaming slots used to remove relocation-dependent unique-space IDs from display guards.
+    std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint32_t> unique_storage_slots;
     /// Map from each function-local memory access to its corresponding field row, when recovered.
     std::map<GlobalDfgId, std::uint32_t> field_indexes;
     /// Pre-call candidates and their original certainty for ABI-preserved stack-pointer effects.
@@ -462,16 +472,48 @@ private:
     std::uint64_t chunk_count_{};
 };
 
+/// Adds one mapped address as module identity plus RVA, falling back to an exact address-space-qualified address.
+/// @param identity Bounded content accumulator receiving the framed location facts.
+/// @param source_manifest Validated mappings that distinguish process load bases from image-relative coordinates.
+/// @param address Address being included in a durable semantic digest.
+/// @return No value; mapped locations are relocation stable and unmapped locations remain explicitly absolute.
+void append_source_address_identity(StableIdentityAccumulator& identity,
+                                   const SemanticProgramSourceManifest& source_manifest,
+                                   const Address& address) {
+    if (const auto* module = semantic_module_for_address(source_manifest, address)) {
+        identity.component("module-relative-address");
+        identity.component(module->module_identity);
+        identity.component(module->image_content_id);
+        identity.component(address.space.name());
+        identity.integer(address.offset - module->load_base.offset);
+        return;
+    }
+    identity.component("absolute-address");
+    identity.component(address.space.name());
+    identity.integer(address.offset);
+}
+
+/// Encodes one source address into an orderable key matching the semantic model's relocation rules.
+/// @param source_manifest Validated module mappings for the analyzed image set.
+/// @param address Address used as a deterministic sort key before hashing.
+/// @return Length-framed mapped-coordinate or absolute-coordinate identity bytes.
+[[nodiscard]] std::string source_address_identity_key(
+    const SemanticProgramSourceManifest& source_manifest, const Address& address) {
+    StableIdentityAccumulator identity;
+    append_source_address_identity(identity, source_manifest, address);
+    return identity.finish();
+}
+
 /// Computes content provenance for one bounded image read without retaining its bytes in the semantic model.
 /// @param read Exact revision-pinned chunks and relocation records returned by Global DFG.
+/// @param source_manifest Validated mappings that allow image reads and relocation expressions to survive ASLR.
 /// @return Versioned SHA-256 digest over the request, byte coverage, chunk bytes and metadata, and relocations.
 /// @post Equal machine-image evidence produces the same digest regardless of process-local image revision.
 [[nodiscard]] std::string make_machine_data_read_content_id(
-    const GlobalDfgMachineDataReadResult& read) {
+    const GlobalDfgMachineDataReadResult& read, const SemanticProgramSourceManifest& source_manifest) {
     StableIdentityAccumulator identity;
     identity.component("recode.program_semantic_model.machine_data_read.v1");
-    identity.component(read.start.space.name());
-    identity.integer(read.start.offset);
+    append_source_address_identity(identity, source_manifest, read.start);
     identity.integer(read.requested_size);
     identity.integer(read.mapped_byte_count);
     identity.integer(read.complete ? 1U : 0U);
@@ -491,26 +533,24 @@ private:
     // The provider promises address ordered relocations for a read, but sorting here keeps identity canonical even
     // if another conforming provider chooses a different enumeration order for overlapping relocation records.
     auto relocations = read.relocations;
-    const auto relocation_key = [](const GlobalDfgMachineDataRelocation& relocation) {
-        return std::tuple{relocation.place.space.name(), relocation.place.offset, relocation.width_bytes,
+    const auto relocation_key = [&](const GlobalDfgMachineDataRelocation& relocation) {
+        return std::tuple{source_address_identity_key(source_manifest, relocation.place), relocation.width_bytes,
                           std::to_underlying(relocation.kind), relocation.target.has_value(),
-                          relocation.target ? relocation.target->space.name() : std::string{},
-                          relocation.target ? relocation.target->offset : 0U, relocation.addend};
+                          relocation.target ? source_address_identity_key(source_manifest, *relocation.target)
+                                            : std::string{},
+                          relocation.addend};
     };
     std::ranges::sort(relocations, [&](const auto& left, const auto& right) {
         return relocation_key(left) < relocation_key(right);
     });
     identity.integer(relocations.size());
     for (const auto& relocation : relocations) {
-        identity.component(relocation.place.space.name());
-        identity.integer(relocation.place.offset);
+        append_source_address_identity(identity, source_manifest, relocation.place);
         identity.integer(relocation.width_bytes);
         identity.integer(std::to_underlying(relocation.kind));
         identity.integer(relocation.target.has_value() ? 1U : 0U);
-        if (relocation.target) {
-            identity.component(relocation.target->space.name());
-            identity.integer(relocation.target->offset);
-        }
+        if (relocation.target)
+            append_source_address_identity(identity, source_manifest, *relocation.target);
         identity.component(std::to_string(relocation.addend));
     }
     return "psm-image-read-sha256-v1-" + identity.finish();
@@ -597,7 +637,7 @@ private:
 /// @return Versioned identity stable across process order and equivalent Global DFG snapshot revisions.
 [[nodiscard]] std::string make_semantic_model_identity(const ProgramSemanticModel& model) {
     StableIdentityAccumulator identity;
-    identity.component("recode.program_semantic_model.identity.v8");
+    identity.component("recode.program_semantic_model.identity.v9");
     identity.component(model.program_identity);
     identity.component(model.rule_set_version);
     if (model.source_manifest.target_architecture_identity || model.source_manifest.image_set_content_id ||
@@ -699,6 +739,9 @@ private:
         identity.integer(occurrence.exact_value_group);
         identity.integer(occurrence.semantic_domain);
     }
+    // Durable lookup directories are derived acceleration structures. Their source facts already participate in the
+    // model identity through function content, operations, relations, and field provenance, so they must not change
+    // semantic identity during migration from snapshots written before these directories existed.
     identity.integer(model.exact_value_groups.size());
     for (const auto& group : model.exact_value_groups) {
         identity.integer(group.id);
@@ -722,8 +765,7 @@ private:
     identity.integer(model.machine_data_reads.size());
     for (const auto& read : model.machine_data_reads) {
         identity.integer(read.load_occurrence);
-        identity.component(read.address.space.name());
-        identity.integer(read.address.offset);
+        append_source_address_identity(identity, model.source_manifest, read.address);
         identity.integer(read.width_bytes);
         identity.integer(read.mapped_byte_count);
         identity.integer(read.read_only ? 1U : 0U);
@@ -753,10 +795,8 @@ private:
         for (const auto function_index : target.candidate_function_indexes)
             identity.integer(function_index);
         identity.integer(target.candidate_entries.size());
-        for (const auto& address : target.candidate_entries) {
-            identity.component(address.space.name());
-            identity.integer(address.offset);
-        }
+        for (const auto& address : target.candidate_entries)
+            append_source_address_identity(identity, model.source_manifest, address);
         identity.integer(target.value_flow_edges.size());
         for (const auto& edge : target.value_flow_edges) {
             identity.integer(edge.source_occurrence);
@@ -772,8 +812,7 @@ private:
         identity.integer(model.external_lifetime_effect_contracts.size());
         for (const auto& contract : model.external_lifetime_effect_contracts) {
             identity.component(contract.contract_id);
-            identity.component(contract.target_entry.space.name());
-            identity.integer(contract.target_entry.offset);
+            append_source_address_identity(identity, model.source_manifest, contract.target_entry);
             identity.integer(contract.may_end_any_object_lifetime ? 1U : 0U);
         }
     }
@@ -815,10 +854,8 @@ private:
             identity.integer(std::to_underlying(group.origin->kind));
             identity.integer(std::to_underlying(group.origin->strength));
             identity.integer(group.origin->address ? 1U : 0U);
-            if (group.origin->address) {
-                identity.component(group.origin->address->space.name());
-                identity.integer(group.origin->address->offset);
-            }
+            if (group.origin->address)
+                append_source_address_identity(identity, model.source_manifest, *group.origin->address);
             identity.integer(group.origin->function_scope
                                  ? static_cast<std::uint64_t>(*group.origin->function_scope) + 1U
                                  : 0U);
@@ -1120,19 +1157,8 @@ template <typename Fact>
     const ProgramSemanticModel& model, const StableGlobalDfgNodeRef& node) {
     if (node.function_anchor.empty() || node.function_content_id.empty() || node.global_memory)
         return std::nullopt;
-    const auto function = std::ranges::find(model.functions, node.function_anchor,
-                                            &SemanticFunctionManifest::function_anchor);
-    if (function == model.functions.end() || function->function_content_id != node.function_content_id)
-        return std::nullopt;
-    const auto function_index = static_cast<std::uint32_t>(function - model.functions.begin());
-    const auto key = std::tuple{function_index, node.kind, node.local_id};
-    const auto found = std::ranges::lower_bound(
-        model.node_index, key, {}, [](const SemanticNodeIndexEntry& entry) {
-            return std::tuple{entry.function_index, entry.kind, entry.local_id};
-        });
-    if (found == model.node_index.end() ||
-        std::tie(found->function_index, found->kind, found->local_id) != key ||
-        found->occurrence_index >= model.occurrences.size())
+    const auto* found = find_semantic_node_identity(model, node);
+    if (!found || found->occurrence_index >= model.occurrences.size())
         return std::nullopt;
     return found->occurrence_index;
 }
@@ -1150,27 +1176,91 @@ void append_storage(std::string& destination, const std::optional<StorageLocatio
     append_integer(destination, storage->size);
 }
 
-/// Builds a stable function anchor from its project entity and address-space-qualified entry.
+/// Assigns deterministic alpha-renaming slots to function-local temporary ranges in first-use order.
+/// @param graph Immutable body whose temporary varnodes may contain producer-local or relocation-dependent offsets.
+/// @return Exact storage-range to canonical-slot map shared by operation and SSA identity construction.
+[[nodiscard]] std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint32_t>
+make_unique_storage_slots(const GlobalDfgLocalGraph& graph) {
+    std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint32_t> slots;
+    const auto add = [&](const StorageLocation& storage) {
+        if (storage.space.name() == "unique")
+            slots.try_emplace(std::pair{storage.offset, storage.size}, static_cast<std::uint32_t>(slots.size()));
+    };
+    for (const auto& operation : graph.operations) {
+        if (operation.low_pcode.output)
+            add(*operation.low_pcode.output);
+        for (const auto& input : operation.low_pcode.inputs)
+            add(input);
+    }
+    return slots;
+}
+
+/// Rewrites unique-space coordinates in bounded display expressions using the same alpha-renaming as node anchors.
+/// @param expression Guard or relation text produced by Global DFG for one function-local graph.
+/// @param unique_slots Exact function-local temporary ranges paired with their deterministic first-use slot.
+/// @return Display text whose temporary names remain stable when a function is relocated in memory.
+[[nodiscard]] std::string normalize_unique_storage_text(
+    std::string expression,
+    const std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint32_t>& unique_slots) {
+    for (const auto& [range, slot] : unique_slots) {
+        const auto [offset, size] = range;
+        const auto original = "unique:" + std::to_string(offset) + ":" + std::to_string(size);
+        const auto normalized = "unique:slot" + std::to_string(slot) + ":" + std::to_string(size);
+        std::size_t position{};
+        while ((position = expression.find(original, position)) != std::string::npos) {
+            expression.replace(position, original.size(), normalized);
+            position += normalized.size();
+        }
+    }
+    return expression;
+}
+
+/// Appends one graph storage slice while alpha-renaming unique-space temporaries by their canonical first-use slot.
+/// @param destination Canonical identity bytes under construction.
+/// @param storage Optional graph storage range to encode.
+/// @param unique_slots Per-function first-use map created from the complete ordered P-code body.
+/// @return No value; absent storage and unmapped ranges retain their exact typed coordinates.
+void append_graph_storage(std::string& destination, const std::optional<StorageLocation>& storage,
+                          const std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint32_t>& unique_slots) {
+    if (!storage) {
+        append_component(destination, "no-storage");
+        return;
+    }
+    if (storage->space.name() == "unique") {
+        const auto slot = unique_slots.find({storage->offset, storage->size});
+        if (slot != unique_slots.end()) {
+            append_component(destination, "unique-temporary-slot");
+            append_integer(destination, slot->second);
+            append_integer(destination, storage->size);
+            return;
+        }
+    }
+    append_component(destination, storage->space.name());
+    append_integer(destination, storage->offset);
+    append_integer(destination, storage->size);
+}
+
+/// Encodes an unmapped function identity from its owner entity and address-space-qualified entry.
 /// @param function Function identity retained by the source graph.
-/// @return Versioned SHA-256 digest independent of graph allocation and graph revision.
-[[nodiscard]] std::string make_function_anchor(const FunctionKey& function) {
+/// @return Exact length-framed canonical preimage used for digesting and collision verification.
+[[nodiscard]] std::string make_function_anchor_material(const FunctionKey& function) {
     std::string canonical{"recode.class_recovery.function_anchor.v1"};
     append_component(canonical, function.entity.value());
     append_component(canonical, function.entry.space.name());
     append_integer(canonical, function.entry.offset);
-    return "psm-function-sha256-v1-" + recode::core::hypothesis_digest_hex(canonical);
+    return canonical;
 }
 
-/// Builds a relocation-aware function anchor when an explicit source module mapping covers its entry.
+/// Encodes a function anchor using module identity and RVA when the provider mapped its entry.
 /// @param function Function identity retained by the source graph.
 /// @param source_manifest Provider-supplied architecture and loaded-module map validated for this model build.
-/// @return A module-relative digest when mapped, or the legacy absolute-address digest when mapping is unavailable.
+/// @return Exact canonical material for a relocation-aware anchor, or legacy material when unmapped.
 /// @post The function's EntityId remains a body-owner discriminator for aliases at one mapped entry.
-[[nodiscard]] std::string make_function_anchor(
+[[nodiscard]] std::string make_function_anchor_material(
     const FunctionKey& function, const SemanticProgramSourceManifest& source_manifest) {
     const auto* module = semantic_module_for_address(source_manifest, function.entry);
     if (!module)
-        return make_function_anchor(function);
+        return make_function_anchor_material(function);
 
     // The provider's stable module identity and RVA survive load-base changes; EntityId disambiguates aliases.
     std::string canonical{"recode.class_recovery.function_anchor.v2"};
@@ -1182,7 +1272,320 @@ void append_storage(std::string& destination, const std::optional<StorageLocatio
     append_component(canonical, function.entry.space.name());
     append_integer(canonical, function.entry.offset - module->load_base.offset);
     append_component(canonical, function.entity.value());
-    return "psm-function-sha256-v2-" + recode::core::hypothesis_digest_hex(canonical);
+    return canonical;
+}
+
+/// Produces the externally visible function digest from its exact canonical material.
+/// @param function Function key whose identity is being named.
+/// @param source_manifest Validated source mappings used to select absolute or module-relative identity.
+/// @return Versioned SHA-256 digest consumed by durable node references.
+[[nodiscard]] std::string make_function_anchor(
+    const FunctionKey& function, const SemanticProgramSourceManifest& source_manifest) {
+    const auto material = make_function_anchor_material(function, source_manifest);
+    const auto version = semantic_module_for_address(source_manifest, function.entry) ? "v2" : "v1";
+    return std::string{"psm-function-sha256-"} + version + "-" +
+           recode::core::hypothesis_digest_hex(material);
+}
+
+/// Appends one address in module-relative, function-relative, or exact absolute form.
+/// @param destination Canonical identity bytes under construction.
+/// @param address Address observed in the current graph generation.
+/// @param function Owner function used for stable local offsets when no module map applies.
+/// @param source_manifest Validated provider mappings used to remove process-specific load bases.
+/// @return True when a module or function-relative coordinate was available; false for an absolute fallback.
+[[nodiscard]] bool append_relocatable_address(std::string& destination, const Address& address,
+                                               const FunctionKey& function,
+                                               const SemanticProgramSourceManifest& source_manifest) {
+    if (const auto* module = semantic_module_for_address(source_manifest, address)) {
+        append_component(destination, "module-rva");
+        append_component(destination, module->module_identity);
+        append_component(destination, module->image_content_id);
+        append_component(destination, address.space.name());
+        append_integer(destination, address.offset - module->load_base.offset);
+        return true;
+    }
+    if (address.space == function.entry.space && address.offset >= function.entry.offset) {
+        append_component(destination, "function-relative");
+        append_component(destination, address.space.name());
+        append_integer(destination, address.offset - function.entry.offset);
+        return true;
+    }
+    append_component(destination, "absolute-address");
+    append_component(destination, address.space.name());
+    append_integer(destination, address.offset);
+    return false;
+}
+
+/// Identifies P-code operands whose constant bits encode a memory or control target instead of an ordinary scalar.
+/// @param opcode Low P-code operation consuming the operand.
+/// @param ordinal Zero-based ordered input position.
+/// @return True only for operand roles with address semantics in the canonical P-code contract.
+[[nodiscard]] bool pcode_operand_is_address(PcodeOpcode opcode, std::size_t ordinal) {
+    switch (opcode) {
+    case PcodeOpcode::branch:
+    case PcodeOpcode::cbranch:
+    case PcodeOpcode::branch_ind:
+    case PcodeOpcode::call:
+    case PcodeOpcode::call_ind:
+        return ordinal == 0U;
+    case PcodeOpcode::load:
+    case PcodeOpcode::store:
+        return ordinal == 1U;
+    default:
+        return false;
+    }
+}
+
+/// Appends an operand using module-relative coordinates only for explicit P-code address roles.
+/// @param destination Canonical identity bytes under construction.
+/// @param operation Low P-code operation that consumes the operand.
+/// @param ordinal Ordered input position of storage.
+/// @param storage Input storage description retained by the original P-code.
+/// @param function Owner function used to choose the address space for constant targets.
+/// @param source_manifest Validated provider mappings used to normalize mapped addresses.
+/// @param unique_slots Per-function alpha-renaming map for temporary-space ranges.
+/// @return No value; every operand remains represented even when its interpretation is unresolved.
+void append_pcode_operand(std::string& destination, const GlobalDfgOperation& operation,
+                          std::size_t ordinal, const StorageLocation& storage,
+                          const FunctionKey& function,
+                          const SemanticProgramSourceManifest& source_manifest,
+                          const std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint32_t>& unique_slots) {
+    if (pcode_operand_is_address(operation.low_pcode.opcode, ordinal) && storage.space.name() == "const") {
+        const Address target{function.entry.space, storage.offset};
+        if (const auto* module = semantic_module_for_address(source_manifest, target)) {
+            append_component(destination, "mapped-address-operand");
+            append_component(destination, module->module_identity);
+            append_component(destination, module->image_content_id);
+            append_component(destination, target.space.name());
+            append_integer(destination, target.offset - module->load_base.offset);
+            append_integer(destination, storage.size);
+            return;
+        }
+    }
+    append_component(destination, "storage-operand");
+    append_graph_storage(destination, std::optional<StorageLocation>{storage}, unique_slots);
+}
+
+/// Encodes the machine-derived operation shape independently of graph-local SSA allocation.
+/// @param destination Canonical operation identity being assembled.
+/// @param operation P-code operation and its exact ordered operands.
+/// @param function Function owner used for address-role interpretation.
+/// @param source_manifest Validated mapped-image facts for address normalization.
+/// @param unique_slots Per-function alpha-renaming map for temporary-space ranges.
+/// @return No value; operation identity preserves opcode, width, order, memory space, and volatility.
+void append_pcode_fingerprint(std::string& destination, const GlobalDfgOperation& operation,
+                              const FunctionKey& function,
+                              const SemanticProgramSourceManifest& source_manifest,
+                              const std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint32_t>& unique_slots) {
+    append_integer(destination, std::to_underlying(operation.low_pcode.opcode));
+    append_graph_storage(destination, operation.low_pcode.output, unique_slots);
+    append_integer(destination, operation.low_pcode.inputs.size());
+    for (std::size_t ordinal = 0; ordinal < operation.low_pcode.inputs.size(); ++ordinal)
+        append_pcode_operand(destination, operation, ordinal, operation.low_pcode.inputs[ordinal],
+                             function, source_manifest, unique_slots);
+    if (operation.low_pcode.memory_space)
+        append_component(destination, operation.low_pcode.memory_space->name());
+    else
+        append_component(destination, "no-memory-space");
+    append_component(destination, operation.low_pcode.volatile_access ? "volatile" : "ordinary");
+    append_component(destination, operation.synthetic ? "synthetic" : "machine");
+}
+
+/// Builds one versioned digest from exact framed node facts and their function owner.
+/// Keeps the per-node persisted descriptor separate from its transient full preimage so function digests are not
+/// repeated in every identity-directory row.
+struct DurableNodeIdentityMaterial final {
+    /// Versioned public digest retained in the compact node-index row.
+    std::string anchor;
+    /// Node-specific canonical descriptor; the owning function and node kind are interned elsewhere.
+    std::string canonical_identity;
+    /// Full framed digest preimage used only while verifying collisions during model construction.
+    std::string collision_material;
+};
+
+/// Builds one versioned digest from exact framed node facts and their function owner.
+/// @param function_anchor Stable owner-function digest.
+/// @param kind Value or operation namespace for this node.
+/// @param node_material Node-specific canonical facts, excluding graph-local row order.
+/// @return Public digest, compact node descriptor, and transient full collision-verification preimage.
+[[nodiscard]] DurableNodeIdentityMaterial make_node_identity(
+    std::string_view function_anchor, SemanticNodeKind kind, std::string node_material) {
+    std::string canonical{"recode.class_recovery.node_identity.v1"};
+    append_component(canonical, function_anchor);
+    append_integer(canonical, std::to_underlying(kind));
+    append_component(canonical, node_material);
+    auto anchor = "psm-node-sha256-v1-" + recode::core::hypothesis_digest_hex(canonical);
+    return DurableNodeIdentityMaterial{std::move(anchor), std::move(node_material), std::move(canonical)};
+}
+
+/// Creates a stable operation identity from its source-relative coordinate and original P-code fingerprint.
+/// @param function_anchor Durable identity of the owning function.
+/// @param graph Local graph providing the operation's function-relative address frame.
+/// @param operation Exact P-code operation whose identity is being derived.
+/// @param source_manifest Validated mapped-image coordinates for absolute address operands.
+/// @param unique_slots Per-function alpha-renaming map for temporary-space ranges.
+/// @return Stable operation digest, compact node descriptor, and identity stability classification.
+[[nodiscard]] std::pair<DurableNodeIdentityMaterial, SemanticIdentityStability> make_operation_identity(
+    std::string_view function_anchor, const GlobalDfgLocalGraph& graph,
+    const GlobalDfgOperation& operation, const SemanticProgramSourceManifest& source_manifest,
+    const std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint32_t>& unique_slots) {
+    std::string node_material{"operation"};
+    const bool relative_address = append_relocatable_address(
+        node_material, operation.instruction_address, graph.function, source_manifest);
+    bool address_operands_relocatable = true;
+    for (std::size_t ordinal = 0; ordinal < operation.low_pcode.inputs.size(); ++ordinal) {
+        const auto& storage = operation.low_pcode.inputs[ordinal];
+        if (!pcode_operand_is_address(operation.low_pcode.opcode, ordinal) ||
+            storage.space.name() != "const")
+            continue;
+        const Address target{graph.function.entry.space, storage.offset};
+        if (!semantic_module_for_address(source_manifest, target)) {
+            address_operands_relocatable = false;
+            break;
+        }
+    }
+    append_integer(node_material, operation.pcode_ordinal);
+    append_pcode_fingerprint(node_material, operation, graph.function, source_manifest, unique_slots);
+    auto identity = make_node_identity(function_anchor, SemanticNodeKind::operation, std::move(node_material));
+    // An unmapped address is still useful inside one image generation, but clients must not reuse it across ASLR.
+    const auto stability = relative_address && address_operands_relocatable
+                               ? SemanticIdentityStability::canonical
+                               : SemanticIdentityStability::absolute_fallback;
+    return {std::move(identity), stability};
+}
+
+/// Creates a value identity through its defining operation, entry storage, constant bits, or PHI join location.
+/// @param function_anchor Durable identity of the owning function.
+/// @param graph Local graph containing the value and its nonrecursive defining coordinates.
+/// @param value SSA value whose stable definition role is being encoded.
+/// @param operation_anchors Previously derived operation anchors keyed by current graph-local operation ID.
+/// @param operation_stability Stability quality associated with each defining operation anchor.
+/// @param source_manifest Validated module mappings used to normalize PHI block coordinates.
+/// @param unique_slots Per-function alpha-renaming map for temporary-space ranges.
+/// @return Stable value digest, compact node descriptor, and identity stability classification.
+[[nodiscard]] std::pair<DurableNodeIdentityMaterial, SemanticIdentityStability> make_value_identity(
+    std::string_view function_anchor, const GlobalDfgLocalGraph& graph, const GlobalDfgValue& value,
+    const std::map<GlobalDfgId, std::string>& operation_anchors,
+    const std::map<GlobalDfgId, SemanticIdentityStability>& operation_stability,
+    const SemanticProgramSourceManifest& source_manifest,
+    const std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint32_t>& unique_slots) {
+    std::string node_material{"value"};
+    append_integer(node_material, std::to_underlying(value.kind));
+    if (value.defining_operation) {
+        const auto operation = operation_anchors.find(*value.defining_operation);
+        if (operation != operation_anchors.end()) {
+            append_component(node_material, "defined-by-operation");
+            append_component(node_material, operation->second);
+            append_graph_storage(node_material, value.storage, unique_slots);
+            if (value.call_site)
+                append_component(node_material, "call-effect");
+            auto identity = make_node_identity(function_anchor, SemanticNodeKind::value, std::move(node_material));
+            const auto stability = operation_stability.find(*value.defining_operation);
+            return {std::move(identity),
+                    stability == operation_stability.end() ? SemanticIdentityStability::local_fallback
+                                                           : stability->second};
+        }
+    }
+
+    if (value.kind == GlobalDfgValueKind::local_entry && value.storage) {
+        append_component(node_material, "function-entry-storage");
+        append_graph_storage(node_material, value.storage, unique_slots);
+        auto identity = make_node_identity(function_anchor, SemanticNodeKind::value, std::move(node_material));
+        return {std::move(identity), SemanticIdentityStability::canonical};
+    }
+    if (value.kind == GlobalDfgValueKind::constant && value.storage && value.constant_value) {
+        bool has_address_use{};
+        bool every_address_use_is_mapped = true;
+        std::optional<std::string> address_module_identity;
+        std::optional<std::string> address_image_content_id;
+        std::optional<std::uint64_t> address_rva;
+        std::string address_space;
+        for (const auto& operation : graph.operations) {
+            const auto use_count = std::min(operation.inputs.size(), operation.low_pcode.inputs.size());
+            for (std::size_t ordinal = 0; ordinal < use_count; ++ordinal) {
+                if (operation.inputs[ordinal] != value.id ||
+                    !pcode_operand_is_address(operation.low_pcode.opcode, ordinal))
+                    continue;
+                has_address_use = true;
+                if (operation.low_pcode.inputs[ordinal].space.name() != "const") {
+                    every_address_use_is_mapped = false;
+                    continue;
+                }
+                const Address target{graph.function.entry.space, *value.constant_value};
+                const auto* module = semantic_module_for_address(source_manifest, target);
+                if (!module) {
+                    every_address_use_is_mapped = false;
+                    continue;
+                }
+                const auto rva = target.offset - module->load_base.offset;
+                if ((address_module_identity && *address_module_identity != module->module_identity) ||
+                    (address_image_content_id && *address_image_content_id != module->image_content_id) ||
+                    (address_rva && *address_rva != rva) ||
+                    (!address_space.empty() && address_space != target.space.name())) {
+                    every_address_use_is_mapped = false;
+                    continue;
+                }
+                address_module_identity = module->module_identity;
+                address_image_content_id = module->image_content_id;
+                address_rva = rva;
+                address_space = target.space.name();
+            }
+        }
+        if (has_address_use && every_address_use_is_mapped && address_module_identity &&
+            address_image_content_id && address_rva) {
+            append_component(node_material, "mapped-address-constant");
+            append_component(node_material, *address_module_identity);
+            append_component(node_material, *address_image_content_id);
+            append_component(node_material, address_space);
+            append_integer(node_material, *address_rva);
+            append_integer(node_material, value.storage->size);
+            auto identity = make_node_identity(function_anchor, SemanticNodeKind::value, std::move(node_material));
+            return {std::move(identity), SemanticIdentityStability::canonical};
+        }
+        append_component(node_material, "constant-bit-vector");
+        append_graph_storage(node_material, value.storage, unique_slots);
+        append_integer(node_material, *value.constant_value);
+        auto identity = make_node_identity(function_anchor, SemanticNodeKind::value, std::move(node_material));
+        return {std::move(identity), has_address_use ? SemanticIdentityStability::absolute_fallback
+                                                     : SemanticIdentityStability::canonical};
+    }
+    if (value.kind == GlobalDfgValueKind::phi && value.storage && !value.phi_incoming_edges.empty()) {
+        const GlobalDfgCfgEdge* join_edge = nullptr;
+        bool one_join_block = true;
+        for (const auto edge_id : value.phi_incoming_edges) {
+            const auto edge = std::ranges::find(graph.cfg_edges, edge_id, &GlobalDfgCfgEdge::id);
+            if (edge == graph.cfg_edges.end() || !edge->destination) {
+                one_join_block = false;
+                break;
+            }
+            if (!join_edge)
+                join_edge = &*edge;
+            else if (*join_edge->destination != *edge->destination) {
+                one_join_block = false;
+                break;
+            }
+        }
+        if (one_join_block && join_edge) {
+            const auto block = std::ranges::find(graph.blocks, *join_edge->destination, &GlobalDfgBlock::id);
+            if (block != graph.blocks.end() && !block->instructions.empty()) {
+                append_component(node_material, "phi-join");
+                const bool relative_address = append_relocatable_address(
+                    node_material, block->instructions.front(), graph.function, source_manifest);
+                append_graph_storage(node_material, value.storage, unique_slots);
+                auto identity = make_node_identity(function_anchor, SemanticNodeKind::value,
+                                                   std::move(node_material));
+                return {std::move(identity), relative_address ? SemanticIdentityStability::canonical
+                                                              : SemanticIdentityStability::absolute_fallback};
+            }
+        }
+    }
+
+    // Unknown or malformed producer values still receive a collision-safe generation-local key instead of vanishing.
+    append_component(node_material, "local-graph-fallback");
+    append_integer(node_material, value.id);
+    append_graph_storage(node_material, value.storage, unique_slots);
+    auto identity = make_node_identity(function_anchor, SemanticNodeKind::value, std::move(node_material));
+    return {std::move(identity), SemanticIdentityStability::local_fallback};
 }
 
 /// Composes exact range mappings so field recovery can see through chains such as shift, mask, and INSERT.
@@ -1208,7 +1611,9 @@ void append_storage(std::string& destination, const std::optional<StorageLocatio
             return std::string{"global/"} + location.memory_space + "/" +
                    std::to_string(location.start_address) + "/" + std::to_string(location.size_bytes);
         }
-        return make_function_anchor(node.function) + "/" + std::to_string(node.graph_version) + "/" +
+        return "psm-function-sha256-v1-" +
+               recode::core::hypothesis_digest_hex(make_function_anchor_material(node.function)) + "/" +
+               std::to_string(node.graph_version) + "/" +
                (node.is_operation ? "operation/" : "value/") + std::to_string(node.id);
     };
     std::map<std::string, std::vector<const GlobalDfgValueFlowTransition*>, std::less<>> outgoing;
@@ -1355,6 +1760,12 @@ void append_storage(std::string& destination, const std::optional<StorageLocatio
     return projections;
 }
 
+/// Declares checked address arithmetic before the content fingerprint that needs to normalize static memory ranges.
+/// @param base Unsigned P-code address bits before applying normalized_offset.
+/// @param addend Signed byte displacement from the base.
+/// @return Exact non-overflowing address or no value when the address leaves uint64_t.
+[[nodiscard]] std::optional<std::uint64_t> add_signed_address(std::uint64_t base, std::int64_t addend);
+
 /// Hashes canonical low-level graph contents and source architecture while excluding process-local revisions.
 /// @param graph Immutable local graph whose provenance identity is being established.
 /// @param source_manifest Validated architecture and module mappings captured by the current model build.
@@ -1363,11 +1774,10 @@ void append_storage(std::string& destination, const std::optional<StorageLocatio
     const GlobalDfgLocalGraph& graph, const SemanticProgramSourceManifest& source_manifest) {
     const auto* mapped_module = semantic_module_for_address(source_manifest, graph.function.entry);
     const bool has_source_identity = source_manifest.target_architecture_identity.has_value() || mapped_module;
-    std::string canonical{has_source_identity ? "recode.class_recovery.function_content.v3"
-                                              : "recode.class_recovery.function_content.v2"};
+    std::string canonical{has_source_identity ? "recode.class_recovery.function_content.v4"
+                                              : "recode.class_recovery.function_content.v3"};
     append_integer(canonical, graph.schema_version);
-    append_component(canonical, graph.function.entry.space.name());
-    append_integer(canonical, graph.function.entry.offset);
+    (void)append_relocatable_address(canonical, graph.function.entry, graph.function, source_manifest);
     if (has_source_identity) {
         append_integer(canonical, source_manifest.target_architecture_identity.has_value() ? 1U : 0U);
         if (source_manifest.target_architecture_identity)
@@ -1459,37 +1869,83 @@ void append_storage(std::string& destination, const std::optional<StorageLocatio
     } else {
         append_component(canonical, "no-machine-effect-profile");
     }
+    const auto unique_slots = make_unique_storage_slots(graph);
     for (const auto& operation : graph.operations) {
-        append_component(canonical, recode::core::format_address(operation.instruction_address));
+        (void)append_relocatable_address(canonical, operation.instruction_address,
+                                         graph.function, source_manifest);
         append_integer(canonical, operation.pcode_ordinal);
-        append_integer(canonical, std::to_underlying(operation.low_pcode.opcode));
-        append_storage(canonical, operation.low_pcode.output);
-        append_integer(canonical, operation.low_pcode.inputs.size());
-        for (const auto& input : operation.low_pcode.inputs)
-            append_storage(canonical, input);
-        if (operation.low_pcode.memory_space)
-            append_component(canonical, operation.low_pcode.memory_space->name());
-        else
-            append_component(canonical, "no-memory-space");
-        append_component(canonical, operation.low_pcode.volatile_access ? "volatile" : "ordinary");
-        append_component(canonical, operation.synthetic ? "synthetic" : "machine");
+        append_pcode_fingerprint(canonical, operation, graph.function, source_manifest, unique_slots);
     }
     for (const auto& edge : graph.cfg_edges) {
         append_integer(canonical, edge.source);
         append_integer(canonical, edge.outgoing_ordinal);
         append_component(canonical, edge.destination ? std::to_string(*edge.destination) : "unresolved");
+        if (edge.external_target)
+            (void)append_relocatable_address(canonical, *edge.external_target, graph.function, source_manifest);
+        else
+            append_component(canonical, "no-external-target");
+        append_integer(canonical, edge.incoming_ordinal.has_value() ? 1U : 0U);
+        if (edge.incoming_ordinal)
+            append_integer(canonical, *edge.incoming_ordinal);
         append_integer(canonical, std::to_underlying(edge.predicate));
-        append_component(canonical, edge.guard_expression);
+        append_integer(canonical, std::to_underlying(edge.transfer_kind));
+        append_integer(canonical, edge.case_value.has_value() ? 1U : 0U);
+        if (edge.case_value)
+            append_integer(canonical, *edge.case_value);
+        append_component(canonical, edge.is_back_edge ? "back-edge" : "forward-edge");
     }
     for (const auto& access : graph.memory_accesses) {
         append_integer(canonical, access.operation);
         append_integer(canonical, access.size_bytes);
         append_component(canonical, access.is_write ? "write" : "read");
         append_component(canonical, access.volatile_access ? "volatile" : "ordinary");
-        append_storage(canonical, access.normalized_base);
+        if (access.normalized_base) {
+            if (access.normalized_base->space.name() == "const" && access.memory_space &&
+                access.normalized_offset) {
+                const auto start = add_signed_address(access.normalized_base->offset,
+                                                      *access.normalized_offset);
+                if (start) {
+                    const Address address{*access.memory_space, *start};
+                    if (const auto* module = semantic_module_for_address(source_manifest, address);
+                        module && address.offset - module->load_base.offset <= module->image_size &&
+                        access.size_bytes <= module->image_size -
+                                                 (address.offset - module->load_base.offset)) {
+                        append_component(canonical, "module-relative-memory-range");
+                        append_component(canonical, module->module_identity);
+                        append_component(canonical, module->image_content_id);
+                        append_component(canonical, address.space.name());
+                        append_integer(canonical, address.offset - module->load_base.offset);
+                        append_integer(canonical, access.size_bytes);
+                    } else {
+                        append_component(canonical, "absolute-memory-range");
+                        append_component(canonical, address.space.name());
+                        append_integer(canonical, address.offset);
+                        append_integer(canonical, access.size_bytes);
+                    }
+                    append_component(canonical, "constant-address-normalized");
+                    continue;
+                }
+            }
+            const Address base{recode::core::AddressSpaceId{access.normalized_base->space.name()},
+                               access.normalized_base->offset};
+            if (const auto* module = semantic_module_for_address(source_manifest, base);
+                module && access.normalized_base->size <= module->image_size -
+                          (base.offset - module->load_base.offset)) {
+                append_component(canonical, "module-relative-storage");
+                append_component(canonical, module->module_identity);
+                append_component(canonical, module->image_content_id);
+                append_component(canonical, base.space.name());
+                append_integer(canonical, base.offset - module->load_base.offset);
+                append_integer(canonical, access.normalized_base->size);
+            } else {
+                append_storage(canonical, access.normalized_base);
+            }
+        } else {
+            append_storage(canonical, access.normalized_base);
+        }
         append_component(canonical, access.normalized_offset ? std::to_string(*access.normalized_offset) : "unknown");
     }
-    return "psm-function-content-sha256-v2-" + recode::core::hypothesis_digest_hex(canonical);
+    return "psm-function-content-sha256-v3-" + recode::core::hypothesis_digest_hex(canonical);
 }
 
 /// Converts a constant bit-vector to its signed value at the storage width without undefined shifts.
@@ -1647,6 +2103,7 @@ struct StaticDispatchEvaluation final {
 /// @param graph Immutable local graph whose SSA definitions and memory accesses provide the expression.
 /// @param root_value SSA value consumed as the CALLIND target.
 /// @param global_dfg Authoritative revision-pinned service supplying mapped bytes and relocations.
+/// @param source_manifest Validated image mappings used to hash read and relocation addresses by RVA.
 /// @param image_revision Machine-data revision captured with the original function inventory.
 /// @param target_revision Coherent target-overlay revision required by the local reaching-memory query.
 /// @param maximum_depth Maximum nested SSA definitions followed before the result becomes unresolved.
@@ -1655,7 +2112,8 @@ struct StaticDispatchEvaluation final {
 /// @return Exact candidate scalar alternatives, image-read provenance, and an explicit resolution status.
 [[nodiscard]] StaticDispatchEvaluation evaluate_static_dispatch_target(
     const GlobalDfgLocalGraph& graph, GlobalDfgId root_value,
-    IGlobalDataFlowService& global_dfg, std::uint64_t image_revision, std::uint64_t target_revision,
+    IGlobalDataFlowService& global_dfg, const SemanticProgramSourceManifest& source_manifest,
+    std::uint64_t image_revision, std::uint64_t target_revision,
     std::uint32_t maximum_depth, std::uint64_t maximum_states,
     std::shared_ptr<const GlobalDfgQueryAnalysisTargetOverlay> target_overlay = {}) {
     constexpr std::size_t maximum_alternatives = 64U;
@@ -1964,7 +2422,7 @@ struct StaticDispatchEvaluation final {
                     result.reads.push_back(std::move(trace));
                     continue;
                 }
-                trace.image_content_id = make_machine_data_read_content_id(*read);
+                trace.image_content_id = make_machine_data_read_content_id(*read, source_manifest);
                 trace.mapped_byte_count = read->mapped_byte_count;
                 bool every_byte_read_only = true;
                 bool any_mapped_chunk = false;
@@ -3014,6 +3472,8 @@ public:
             const auto& graph = *graph_result;
             FunctionWork item;
             item.graph = graph;
+            item.unique_storage_slots = make_unique_storage_slots(*graph);
+            item.function_anchor_material = make_function_anchor_material(graph->function, canonical_source_manifest);
             item.function_anchor = make_function_anchor(graph->function, canonical_source_manifest);
             if (const auto* module = semantic_module_for_address(canonical_source_manifest,
                                                                  graph->function.entry)) {
@@ -3077,6 +3537,12 @@ public:
         }
 
         std::uint64_t consumed_work{};
+        std::map<std::string, std::string, std::less<>> canonical_identity_by_node_anchor;
+        telemetry::Span identity_span{"class_recovery.build_durable_identity_index",
+                                      telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                      "class_recovery"};
+        identity_span.attribute("class_recovery.identity_function_count",
+                                static_cast<std::int64_t>(work.size()));
         for (std::size_t function_index = 0; function_index < work.size(); ++function_index) {
             if (policy.is_cancelled && policy.is_cancelled()) {
                 const auto error = Error::make(DiagnosticCode::cancelled,
@@ -3098,6 +3564,7 @@ public:
             SemanticFunctionManifest function_manifest;
             function_manifest.function = graph.function;
             function_manifest.function_anchor = item.function_anchor;
+            function_manifest.function_anchor_material = item.function_anchor_material;
             function_manifest.function_content_id = item.content_id;
             function_manifest.module_identity = item.module_identity;
             function_manifest.module_relative_entry = item.module_relative_entry;
@@ -3107,13 +3574,39 @@ public:
             function_manifest.machine_effect_profile = graph.effect_profile;
             function_manifest.memory_big_endian = graph.memory_big_endian;
             model->functions.push_back(std::move(function_manifest));
+
+            // Operation anchors are derived first because output values, call effects, and CFG edges refer to them.
+            const auto& unique_slots = item.unique_storage_slots;
+            for (const auto& operation : graph.operations) {
+                auto [identity, stability] = make_operation_identity(
+                    item.function_anchor, graph, operation, canonical_source_manifest, unique_slots);
+                const auto [existing, inserted] = canonical_identity_by_node_anchor.emplace(
+                    identity.anchor, identity.collision_material);
+                if (!inserted) {
+                    const auto error = Error::make(
+                        DiagnosticCode::conflict,
+                        existing->second == identity.collision_material
+                            ? "Two Global DFG operations share one canonical durable identity"
+                            : "A durable operation digest collision was detected while building the semantic model");
+                    identity_span.fail(error, "operation_identity_collision");
+                    span.fail(error, "operation_identity_collision");
+                    telemetry::log_diagnostic(telemetry::Severity::error, "class_recovery",
+                                              "build_operation_identity", error);
+                    return std::unexpected(error);
+                }
+                item.operation_anchors.emplace(operation.id, std::move(identity.anchor));
+                item.operation_identity_stability.emplace(operation.id, stability);
+            }
             for (const auto& operation : graph.operations) {
                 const auto occurrence = static_cast<std::uint32_t>(model->occurrences.size());
                 item.operation_occurrences.emplace(operation.id, occurrence);
                 model->occurrences.push_back(SemanticOccurrence{
                     item.function_index, SemanticNodeKind::operation, operation.id});
+                auto [identity, stability] = make_operation_identity(
+                    item.function_anchor, graph, operation, canonical_source_manifest, unique_slots);
                 model->node_index.push_back(SemanticNodeIndexEntry{
-                    item.function_index, SemanticNodeKind::operation, operation.id, occurrence});
+                    item.function_index, SemanticNodeKind::operation, operation.id, occurrence,
+                    std::move(identity.anchor), std::move(identity.canonical_identity), stability});
                 ++model->statistics.operations_scanned;
                 ++consumed_work;
             }
@@ -3122,8 +3615,27 @@ public:
                 item.value_occurrences.emplace(value.id, occurrence);
                 model->occurrences.push_back(SemanticOccurrence{
                     item.function_index, SemanticNodeKind::value, value.id});
+                auto [identity, stability] = make_value_identity(
+                    item.function_anchor, graph, value, item.operation_anchors,
+                    item.operation_identity_stability, canonical_source_manifest, unique_slots);
+                const auto [existing, inserted] = canonical_identity_by_node_anchor.emplace(
+                    identity.anchor, identity.collision_material);
+                if (!inserted) {
+                    const auto error = Error::make(
+                        DiagnosticCode::conflict,
+                        existing->second == identity.collision_material
+                            ? "Two Global DFG values share one canonical durable identity"
+                            : "A durable value digest collision was detected while building the semantic model");
+                    identity_span.fail(error, "value_identity_collision");
+                    span.fail(error, "value_identity_collision");
+                    telemetry::log_diagnostic(telemetry::Severity::error, "class_recovery",
+                                              "build_value_identity", error);
+                    return std::unexpected(error);
+                }
+                item.value_anchors.emplace(value.id, identity.anchor);
                 model->node_index.push_back(SemanticNodeIndexEntry{
-                    item.function_index, SemanticNodeKind::value, value.id, occurrence});
+                    item.function_index, SemanticNodeKind::value, value.id, occurrence,
+                    std::move(identity.anchor), std::move(identity.canonical_identity), stability});
                 ++model->statistics.values_scanned;
                 ++consumed_work;
             }
@@ -3133,6 +3645,181 @@ public:
             return std::tie(left.function_index, left.kind, left.local_id) <
                    std::tie(right.function_index, right.kind, right.local_id);
         });
+
+        // Persist exact CFG edge identities separately from block-local edge numbers; outgoing ordinals distinguish
+        // parallel routes even when both target the same block.
+        std::map<std::string, std::string, std::less<>> canonical_edge_material_by_anchor;
+        std::map<std::string, std::uint32_t, std::less<>> global_storage_record_by_material;
+        std::map<std::string, std::string, std::less<>> canonical_storage_material_by_anchor;
+        for (const auto& item : work) {
+            const auto& graph = *item.graph;
+            const auto append_block = [&](std::string& destination, GlobalDfgId block_id) {
+                const auto block = std::ranges::find(graph.blocks, block_id, &GlobalDfgBlock::id);
+                if (block == graph.blocks.end() || block->instructions.empty()) {
+                    append_component(destination, "missing-block-coordinate");
+                    append_integer(destination, block_id);
+                    return SemanticIdentityStability::local_fallback;
+                }
+                return append_relocatable_address(destination, block->instructions.front(),
+                                                  graph.function, canonical_source_manifest)
+                           ? SemanticIdentityStability::canonical
+                           : SemanticIdentityStability::absolute_fallback;
+            };
+            const auto combine_stability = [](SemanticIdentityStability left,
+                                              SemanticIdentityStability right) {
+                if (left == SemanticIdentityStability::local_fallback ||
+                    right == SemanticIdentityStability::local_fallback)
+                    return SemanticIdentityStability::local_fallback;
+                if (left == SemanticIdentityStability::absolute_fallback ||
+                    right == SemanticIdentityStability::absolute_fallback)
+                    return SemanticIdentityStability::absolute_fallback;
+                return SemanticIdentityStability::canonical;
+            };
+            for (const auto& edge : graph.cfg_edges) {
+                std::string edge_material{"edge"};
+                auto edge_stability = append_block(edge_material, edge.source);
+                if (edge.destination) {
+                    append_component(edge_material, "local-destination");
+                    edge_stability = combine_stability(edge_stability,
+                                                       append_block(edge_material, *edge.destination));
+                } else if (edge.external_target) {
+                    append_component(edge_material, "external-destination");
+                    const auto target_stability = append_relocatable_address(
+                                                      edge_material, *edge.external_target,
+                                                      graph.function, canonical_source_manifest)
+                                                      ? SemanticIdentityStability::canonical
+                                                      : SemanticIdentityStability::absolute_fallback;
+                    edge_stability = combine_stability(edge_stability, target_stability);
+                } else {
+                    append_component(edge_material, "unresolved-destination");
+                }
+                append_integer(edge_material, edge.outgoing_ordinal);
+                append_integer(edge_material, edge.incoming_ordinal.has_value() ? 1U : 0U);
+                if (edge.incoming_ordinal)
+                    append_integer(edge_material, *edge.incoming_ordinal);
+                append_integer(edge_material, std::to_underlying(edge.predicate));
+                append_integer(edge_material, std::to_underlying(edge.transfer_kind));
+                append_integer(edge_material, edge.case_value.has_value() ? 1U : 0U);
+                if (edge.case_value)
+                    append_integer(edge_material, *edge.case_value);
+                append_component(edge_material, edge.is_back_edge ? "back-edge" : "forward-edge");
+                std::string canonical{"recode.class_recovery.cfg_edge.v1"};
+                append_component(canonical, item.function_anchor);
+                append_component(canonical, edge_material);
+                const auto anchor = "psm-cfg-edge-sha256-v1-" +
+                                    recode::core::hypothesis_digest_hex(canonical);
+                const auto [existing, inserted] = canonical_edge_material_by_anchor.emplace(anchor, canonical);
+                if (!inserted) {
+                    const auto error = Error::make(
+                        DiagnosticCode::conflict,
+                        existing->second == canonical
+                            ? "Two CFG edges share one canonical durable identity"
+                            : "A durable CFG edge digest collision was detected while building the semantic model");
+                    identity_span.fail(error, "cfg_edge_identity_collision");
+                    span.fail(error, "cfg_edge_identity_collision");
+                    telemetry::log_diagnostic(telemetry::Severity::error, "class_recovery",
+                                              "build_cfg_edge_identity", error);
+                    return std::unexpected(error);
+                }
+                model->cfg_edge_identities.push_back(SemanticCfgEdgeIdentity{
+                    item.function_index, edge.id, anchor, std::move(edge_material), edge_stability});
+            }
+
+            // Only absolute RAM ranges or explicitly mapped image ranges become global-storage identities; stack,
+            // register, unique, and symbolic pointer-relative accesses remain owned by their local object views.
+            for (const auto& access : graph.memory_accesses) {
+                if (!access.memory_space || !access.normalized_base || !access.normalized_offset ||
+                    access.normalized_base->space.name() != "const" || access.size_bytes == 0U)
+                    continue;
+                const auto start = add_signed_address(access.normalized_base->offset, *access.normalized_offset);
+                if (!start || access.size_bytes > std::numeric_limits<std::uint64_t>::max() - *start)
+                    continue;
+                // A constant P-code address is expressed in the operation's RAM space; its `const` storage is only
+                // the encoding location of the address bits and must not become the memory address space itself.
+                const Address address{*access.memory_space, *start};
+                const auto* module = semantic_module_for_address(canonical_source_manifest, address);
+                const bool full_module_range = module && access.size_bytes <=
+                    module->image_size - (address.offset - module->load_base.offset);
+                if (!full_module_range && address.space.name() != "ram")
+                    continue;
+                const auto operation_occurrence = item.operation_occurrences.find(access.operation);
+                if (operation_occurrence == item.operation_occurrences.end())
+                    continue;
+
+                std::string canonical{"recode.class_recovery.global_storage.v1"};
+                if (full_module_range) {
+                    append_component(canonical, "module-relative");
+                    append_component(canonical, module->module_identity);
+                    append_component(canonical, module->image_content_id);
+                    append_component(canonical, address.space.name());
+                    append_integer(canonical, address.offset - module->load_base.offset);
+                } else {
+                    append_component(canonical, "absolute-ram");
+                    append_component(canonical, address.space.name());
+                    append_integer(canonical, address.offset);
+                }
+                append_integer(canonical, access.size_bytes);
+                const auto anchor = "psm-global-storage-sha256-v1-" +
+                                    recode::core::hypothesis_digest_hex(canonical);
+                const auto [collision, inserted] = canonical_storage_material_by_anchor.emplace(anchor, canonical);
+                if (!inserted && collision->second != canonical) {
+                    const auto error = Error::make(
+                        DiagnosticCode::conflict,
+                        "A durable global-storage digest collision was detected while building the semantic model");
+                    identity_span.fail(error, "global_storage_identity_collision");
+                    span.fail(error, "global_storage_identity_collision");
+                    telemetry::log_diagnostic(telemetry::Severity::error, "class_recovery",
+                                              "build_global_storage_identity", error);
+                    return std::unexpected(error);
+                }
+                auto storage_row = global_storage_record_by_material.find(canonical);
+                if (storage_row == global_storage_record_by_material.end()) {
+                    SemanticGlobalStorageIdentity identity;
+                    identity.stable_anchor = anchor;
+                    identity.canonical_identity = canonical;
+                    identity.memory_space = address.space.name();
+                    identity.absolute_start = address.offset;
+                    identity.size_bytes = access.size_bytes;
+                    if (full_module_range) {
+                        identity.module_identity = module->module_identity;
+                        identity.module_relative_start = address.offset - module->load_base.offset;
+                        identity.stability = SemanticIdentityStability::canonical;
+                    } else {
+                        identity.stability = SemanticIdentityStability::absolute_fallback;
+                    }
+                    const auto new_index = static_cast<std::uint32_t>(model->global_storage_identities.size());
+                    model->global_storage_identities.push_back(std::move(identity));
+                    storage_row = global_storage_record_by_material.emplace(std::move(canonical), new_index).first;
+                }
+                model->global_storage_identities[storage_row->second].access_operation_occurrences.push_back(
+                    operation_occurrence->second);
+            }
+        }
+        for (auto& storage : model->global_storage_identities) {
+            std::ranges::sort(storage.access_operation_occurrences);
+            storage.access_operation_occurrences.erase(
+                std::unique(storage.access_operation_occurrences.begin(), storage.access_operation_occurrences.end()),
+                storage.access_operation_occurrences.end());
+        }
+        const auto local_fallback_identity_count = std::ranges::count_if(
+            model->node_index, [](const SemanticNodeIndexEntry& entry) {
+                return entry.stability == SemanticIdentityStability::local_fallback;
+            });
+        const auto absolute_fallback_identity_count = std::ranges::count_if(
+            model->node_index, [](const SemanticNodeIndexEntry& entry) {
+                return entry.stability == SemanticIdentityStability::absolute_fallback;
+            });
+        identity_span.attribute("class_recovery.identity_node_count",
+                                static_cast<std::int64_t>(model->node_index.size()));
+        identity_span.attribute("class_recovery.identity_local_fallback_count",
+                                static_cast<std::int64_t>(local_fallback_identity_count));
+        identity_span.attribute("class_recovery.identity_absolute_fallback_count",
+                                static_cast<std::int64_t>(absolute_fallback_identity_count));
+        identity_span.attribute("class_recovery.identity_cfg_edge_count",
+                                static_cast<std::int64_t>(model->cfg_edge_identities.size()));
+        identity_span.attribute("class_recovery.identity_global_storage_count",
+                                static_cast<std::int64_t>(model->global_storage_identities.size()));
+        identity_span.result("ok");
 
         // Local graph uncertainty is a model frontier even when every observed LOAD/STORE can be normalized.
         // Keeping it beside the source branch makes later field/type projections unable to mistake an incomplete
@@ -4272,7 +4959,7 @@ public:
                         evaluation = runtime_address_evaluations.emplace(
                             address.root_value,
                             evaluate_static_dispatch_target(
-                                graph, address.root_value, global_dfg,
+                                graph, address.root_value, global_dfg, canonical_source_manifest,
                                 inventory.machine_data_snapshot_version,
                                 inventory.target_snapshot_version,
                                 policy.maximum_address_expression_depth,
@@ -4486,7 +5173,7 @@ public:
                                     if (base_load == graph.memory_accesses.end())
                                         return;
                                     const auto parent_evaluation = evaluate_static_dispatch_target(
-                                        graph, parent_value, global_dfg,
+                                        graph, parent_value, global_dfg, canonical_source_manifest,
                                         inventory.machine_data_snapshot_version,
                                         inventory.target_snapshot_version,
                                         policy.maximum_address_expression_depth,
@@ -5536,7 +6223,7 @@ public:
                         }
                         ++static_dispatch_feedback_evaluation_count;
                         const auto evaluated = evaluate_static_dispatch_target(
-                            *caller.graph, *call.target_value, global_dfg,
+                            *caller.graph, *call.target_value, global_dfg, canonical_source_manifest,
                             inventory.machine_data_snapshot_version, inventory.target_snapshot_version,
                             policy.maximum_pointer_depth, policy.maximum_work_items, analysis_target_overlay);
                         // An expression with no concrete scalar contributes no candidate, but its unresolved state
@@ -5608,7 +6295,7 @@ public:
                         continue;
                     ++static_dispatch_queries;
                     auto evaluated = evaluate_static_dispatch_target(
-                        *caller.graph, *call.target_value, global_dfg,
+                        *caller.graph, *call.target_value, global_dfg, canonical_source_manifest,
                         inventory.machine_data_snapshot_version, inventory.target_snapshot_version,
                         policy.maximum_pointer_depth,
                         policy.maximum_work_items, analysis_target_overlay);
@@ -6850,6 +7537,39 @@ public:
         // union its provenance before hashing or indexing, so staged discovery is idempotent for clients.
         const auto [removed_relation_facts, removed_type_evidence] = canonicalize_semantic_facts(*model);
         derive_observed_layout_shapes(*model);
+        // Global DFG's human-readable guard expressions name unique-space allocations directly. Replacing those
+        // values with per-function alpha slots keeps both reports and the semantic fingerprint stable under ASLR.
+        std::vector<const FunctionWork*> function_work_by_index(model->functions.size());
+        for (const auto& item : work)
+            if (item.function_index < function_work_by_index.size())
+                function_work_by_index[item.function_index] = &item;
+        const auto normalize_guard = [&](std::uint32_t function_index, std::string& guard) {
+            if (function_index < function_work_by_index.size() && function_work_by_index[function_index])
+                guard = normalize_unique_storage_text(
+                    std::move(guard), function_work_by_index[function_index]->unique_storage_slots);
+        };
+        for (auto& field : model->fields) {
+            if (field.operation_occurrence < model->occurrences.size())
+                normalize_guard(model->occurrences[field.operation_occurrence].function_index, field.guard);
+        }
+        for (auto& fact : model->memory_state_facts) {
+            if (fact.access_operation_occurrence >= model->occurrences.size())
+                continue;
+            const auto function_index = model->occurrences[fact.access_operation_occurrence].function_index;
+            for (auto& alternative : fact.alternatives)
+                normalize_guard(function_index, alternative.guard);
+        }
+        for (auto& relation : model->relations) {
+            auto function_index = relation.source_occurrence < model->occurrences.size()
+                                      ? model->occurrences[relation.source_occurrence].function_index
+                                      : std::numeric_limits<std::uint32_t>::max();
+            if (relation.context_id < model->contexts.size() &&
+                model->contexts[relation.context_id].function_index < function_work_by_index.size())
+                function_index = model->contexts[relation.context_id].function_index;
+            normalize_guard(function_index, relation.guard);
+        }
+        for (auto& context : model->contexts)
+            normalize_guard(context.function_index, context.predicate);
         // Publish and fingerprint the same final completeness state; intermediate scans may have accumulated a
         // frontier without yet clearing the optimistic seed flag.
         model->complete = model->complete && model->frontiers.empty();
@@ -6871,6 +7591,16 @@ public:
                        static_cast<std::int64_t>(model->source_manifest.modules.size()));
         span.attribute("class_recovery.module_relative_function_count",
                        static_cast<std::int64_t>(module_relative_function_count));
+        span.attribute("class_recovery.durable_node_identity_count",
+                       static_cast<std::int64_t>(model->node_index.size()));
+        span.attribute("class_recovery.local_fallback_identity_count",
+                       static_cast<std::int64_t>(local_fallback_identity_count));
+        span.attribute("class_recovery.absolute_fallback_identity_count",
+                       static_cast<std::int64_t>(absolute_fallback_identity_count));
+        span.attribute("class_recovery.cfg_edge_identity_count",
+                       static_cast<std::int64_t>(model->cfg_edge_identities.size()));
+        span.attribute("class_recovery.global_storage_identity_count",
+                       static_cast<std::int64_t>(model->global_storage_identities.size()));
         span.attribute("class_recovery.operation_count", static_cast<std::int64_t>(model->statistics.operations_scanned));
         span.attribute("class_recovery.value_count", static_cast<std::int64_t>(model->statistics.values_scanned));
         span.attribute("class_recovery.machine_data_snapshot_version",
@@ -6919,7 +7649,7 @@ public:
         telemetry::log_required(
             model->complete ? telemetry::Severity::info : telemetry::Severity::warning, "class_recovery",
             model->complete ? "Program Semantic Model build completed" : "Program Semantic Model build has frontiers",
-            std::array<telemetry::Field, 30>{
+            std::array<telemetry::Field, 35>{
                 telemetry::Field{"function_count", static_cast<std::int64_t>(model->statistics.functions_scanned)},
                 telemetry::Field{"machine_profile_function_count",
                                  static_cast<std::int64_t>(machine_profile_function_count)},
@@ -6927,6 +7657,16 @@ public:
                                  static_cast<std::int64_t>(model->source_manifest.modules.size())},
                 telemetry::Field{"module_relative_function_count",
                                  static_cast<std::int64_t>(module_relative_function_count)},
+                telemetry::Field{"durable_node_identity_count",
+                                 static_cast<std::int64_t>(model->node_index.size())},
+                telemetry::Field{"local_fallback_identity_count",
+                                 static_cast<std::int64_t>(local_fallback_identity_count)},
+                telemetry::Field{"absolute_fallback_identity_count",
+                                 static_cast<std::int64_t>(absolute_fallback_identity_count)},
+                telemetry::Field{"cfg_edge_identity_count",
+                                 static_cast<std::int64_t>(model->cfg_edge_identities.size())},
+                telemetry::Field{"global_storage_identity_count",
+                                 static_cast<std::int64_t>(model->global_storage_identities.size())},
                 telemetry::Field{"field_count", static_cast<std::int64_t>(model->fields.size())},
                 telemetry::Field{"object_group_count", static_cast<std::int64_t>(model->object_groups.size())},
                 telemetry::Field{"memory_state_fact_count",
@@ -7152,18 +7892,8 @@ public:
             span.fail(error, "validate_node_query");
             return std::unexpected(error);
         }
-        const auto function = std::ranges::find(model.functions, node.function_anchor,
-                                                &SemanticFunctionManifest::function_anchor);
-        if (function == model.functions.end() || function->function_content_id != node.function_content_id)
-            return std::vector<SemanticNodeViews>{};
-        const auto function_index = static_cast<std::uint32_t>(function - model.functions.begin());
-        const auto key = std::tuple{function_index, node.kind, node.local_id};
-        const auto found = std::ranges::lower_bound(
-            model.node_index, key, {}, [](const SemanticNodeIndexEntry& entry) {
-                return std::tuple{entry.function_index, entry.kind, entry.local_id};
-            });
-        if (found == model.node_index.end() ||
-            std::tie(found->function_index, found->kind, found->local_id) != key)
+        const auto* found = find_semantic_node_identity(model, node);
+        if (!found || found->occurrence_index >= model.occurrences.size())
             return std::vector<SemanticNodeViews>{};
 
         const auto occurrence_index = found->occurrence_index;
@@ -7636,19 +8366,8 @@ public:
         SemanticExplanation explanation;
         explanation.node = node;
         explanation.views = *views;
-        const auto function = std::ranges::find(model.functions, node.function_anchor,
-                                                &SemanticFunctionManifest::function_anchor);
-        if (function == model.functions.end() || function->function_content_id != node.function_content_id) {
-            span.result("source_missing");
-            return explanation;
-        }
-        const auto function_index = static_cast<std::uint32_t>(function - model.functions.begin());
-        const auto key = std::tuple{function_index, node.kind, node.local_id};
-        const auto indexed = std::ranges::lower_bound(model.node_index, key, {}, [](const auto& entry) {
-            return std::tuple{entry.function_index, entry.kind, entry.local_id};
-        });
-        if (indexed == model.node_index.end() ||
-            std::tie(indexed->function_index, indexed->kind, indexed->local_id) != key) {
+        const auto* indexed = find_semantic_node_identity(model, node);
+        if (!indexed || indexed->occurrence_index >= model.occurrences.size()) {
             span.result("source_missing");
             return explanation;
         }

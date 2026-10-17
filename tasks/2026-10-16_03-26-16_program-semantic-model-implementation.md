@@ -3276,3 +3276,55 @@ After saving the per-function machine-profile work at commit `6f3bdff6`, continu
 - Completed this milestone: schema-v19 source manifests, validated provider module mappings, inspectable function RVAs, module-relative function anchors, target-aware function content IDs, report visibility, and telemetry counters are implemented and verified. Old snapshots without these inputs retain unknown/absent source facts.
 - Validation evidence: all 76 Class Recovery GoogleTests pass in final VERIFY, Mermaid report validation passes, and `git diff --check` passes.
 - The overall PSM objective and P1 gate remain active. Function content IDs still contain absolute addresses; full relocated node remapping, the rest of the durable anchor hierarchy, collision-verification material, source-body/image-data identities, process-boundary determinism, and later PSM phases remain unfinished.
+
+### Milestone start 2026-10-17 20:52 UTC - durable node and edge anchor hierarchy
+
+#### Task Statement
+Continue after checkpoint `9e2586f7` by implementing the next P1 identity layer from the design: durable canonical identities for Low P-code operations, SSA values (including cyclic PHIs and sparse entries), CFG edges, and global storage. Persist compact identity records with enough canonical verification material to reject anchor collisions, map those anchors back to the current graph-local IDs, and test determinism across graph installation order, snapshot reload, and address relocation where the source mapping permits it. Preserve content-generation checks so a changed function body cannot silently reuse stale references. This milestone is not allowed to claim full process-boundary or relocated-node stability until its metamorphic tests demonstrate it.
+
+#### Execution Timeline
+- 2026-10-17 20:52 UTC: Confirmed checkpoint commit `9e2586f7` and a clean worktree; began mapping the design's required node/edge anchors to current Global DFG fields.
+- 2026-10-17 20:56-21:16 UTC: Implemented durable operation/value, CFG-edge, and static global-range identities, schema-v20 persistence, relocation normalization, query postings, and validation tests. Updated the rules-v15 reports after the service output changed.
+- 2026-10-17 21:16-21:24 UTC: Ran focused relocation/migration and global-range tests, then full Class Recovery REWRITE and VERIFY; reviewed the final contract/codec/service diffs and found one stale README function-fingerprint version reference.
+- 2026-10-17 21:25 UTC: Corrected the README version reference, recorded the milestone results, and prepared a savepoint commit before continuing the P1 identity/manifest work.
+
+#### Implementation Details
+- Added `SemanticIdentityStability`, durable node anchors, CFG-edge identities, static global-storage identities, and stable-reference contracts to [`core/contracts/class_recovery.cppm`](../core/contracts/class_recovery.cppm). The directory rows retain compact canonical descriptors and make the stability tier explicit: canonical, absolute-address fallback, or graph-local fallback.
+- Added per-function alpha-renaming of `unique` storage for Low P-code operation/value identity and guard presentation. Operation descriptors use relative instruction coordinates, P-code ordinal, and canonical operation content; value descriptors distinguish definitions, entry storage, constants, PHI joins, and explicit local fallbacks without recursively hashing cyclic PHI inputs.
+- Added function-content identity normalization for mapped direct-address memory accesses and role-qualified address constants. Only P-code roles that explicitly encode addresses are converted to module-relative coordinates, preserving equal-bit scalar constants as scalar values.
+- Added CFG-edge descriptors that distinguish parallel routes and retain collision-verifiable canonical material. Added static global-range identities for direct constant-address memory accesses, deduplicated by address-space-qualified canonical range and mapped module/RVA where available.
+- Added stable lookup postings for node, edge, and storage directories. Local IDs remain efficient within a generation; durable references resolve through stable anchors and still validate the owning function content generation.
+- Extended snapshot schema to v20 with compact persisted identity directories and validation that reconstructs each digest from its owner manifest plus descriptor. The decoder continues to accept prior schema versions and rejects malformed enum states, duplicate/colliding identities, invalid ranges, and tampered descriptors.
+- Kept derived identity directories and function-anchor verification material out of semantic `model_id` calculation, preserving fact identity across legacy snapshot migration. Added an explicit `absolute_fallback` stability value rather than presenting an unmapped absolute address as relocation-stable.
+- Added relocation and snapshot tests for operation/value/edge anchors and a dedicated mapped global-storage relocation test. Updated stress expectations, integration test helpers, service/test documentation, the P1 checklist, and affected rules-v15 Markdown baselines.
+- Updated [`services/class-recovery/README.md`](../services/class-recovery/README.md) to describe the actual function-content fingerprint v3 format and current schema-v20 support.
+
+#### Problems and Resolutions
+- Initial codec compilation failed because the module did not directly import the digest helper; added the explicit import.
+- A follow-up compilation found a stale call to the old function-anchor signature; the graph-local traversal key now uses the legacy unmapped anchor material directly.
+- Another focused compile found that the canonical source manifest was not threaded into static-dispatch evaluation; added it to the evaluator contract and all call sites.
+- The first relocation checks found address constants, unique-space guard text, and direct static LOAD/STORE ranges still leaked absolute addresses into identities. Normalized only those address-bearing roles and alpha-renamed temporary storage. Scalar constants remain unchanged.
+- An initial test then found the auxiliary stable-identity directories had been included in semantic model hashing. Removed those derived directories from `model_id` so schema migration and relocation do not change semantic identity solely because lookup indexes were added.
+- Golden report diffs were expected after the rule-set version advanced to v15 and stable guard text was normalized; the reports were regenerated in REWRITE and then independently checked in VERIFY.
+- Final documentation review found the service README still called function fingerprints v2 even though the implementation emits v3; corrected before commit.
+
+#### Validation
+- Failed compile, ` .\build.bat class_recovery --test --snapshot-mode=verify --gtest_filter=ClassRecoveryIdentityTest.ModuleRelativeFunctionAnchorSurvivesLoadBaseRelocation:ClassRecoverySnapshotTest.PersistsAndValidatesBuildPolicyManifest`: about 18.4 s; missing direct digest-helper import. Fixed and rebuilt.
+- Failed compile, same focused wrapper after the import fix: about 27.2 s; stale `make_function_anchor` call. Fixed graph-local traversal-key construction.
+- Failed focused compile: about 7.5 s; static-dispatch evaluator lacked the canonical source-manifest parameter. Threaded the manifest through the evaluator and its call sites.
+- Passed focused relocation plus policy migration wrapper: ` .\build.bat class_recovery --test --snapshot-mode=verify --gtest_filter=ClassRecoveryIdentityTest.ModuleRelativeFunctionAnchorSurvivesLoadBaseRelocation:ClassRecoverySnapshotTest.PersistsAndValidatesBuildPolicyManifest`; both CTest targets passed, including Mermaid validation (about 80 s total).
+- Passed focused mapped-global and relocation wrapper: ` .\build.bat class_recovery --test --snapshot-mode=verify --gtest_filter=ClassRecoveryIdentityTest.MappedGlobalStorageAnchorsSurviveImageRelocation:ClassRecoveryIdentityTest.ModuleRelativeFunctionAnchorSurvivesLoadBaseRelocation`; both CTest targets passed (about 70 s total; CTest about 8.60 s).
+- Passed full snapshot rewrite: ` .\build.bat class_recovery --test --snapshot-mode=rewrite`; Class Recovery tests and Mermaid validation passed (about 69 s total; CTest about 16.34 s).
+- Passed full snapshot verification: ` .\build.bat class_recovery --test --snapshot-mode=verify`; Class Recovery tests and Mermaid validation passed (about 89 s total; CTest about 18.79 s).
+- Passed `git diff --check`; Git emitted only the repository's existing LF-to-CRLF working-copy notices. The README correction is text-only and does not change test behavior.
+- No full-project build, unrelated service suites, formatter, or static analysis was run. Validation stayed on the owning Class Recovery target and all of its report/Mermaid checks.
+
+#### Performance and Process Reflection
+- Wall-clock time for this continuation was about 34 minutes from the milestone start (20:52 UTC) to final review (21:26 UTC). Approximate effort split: 6 minutes design/contract inspection, 16 minutes implementation and test/debug fixes, 9 minutes build/test waits, and 3 minutes report/diff review. Build timings are measured; the activity split is estimated from command boundaries.
+- Ran seven wrapper builds: three compile failures (about 18.4 s, 27.2 s, and 7.5 s), two focused passing checks (about 80 s and 70 s), one full REWRITE (about 69 s), and one full VERIFY (about 89 s). The final broad pass was appropriate because snapshot schema migration and report baselines changed across the owning suite.
+- Four validations reached CTest; each also exercised Mermaid report parsing. The full test executable and Mermaid validator passed on both REWRITE and VERIFY. Snapshot-mode switching caused rebuild/reconfiguration time; no unrelated full-project checks were repeated.
+- No parallel-agent, worktree, rebase, or source-edit conflicts occurred. A faster iteration would have checked all signature call sites before the first build and run the focused compile immediately after threading source-manifest parameters, but the final full rewrite/verify pair was needed to validate all persisted reports.
+
+#### Final Outcome
+- Completed this milestone: content-addressed operation/value, CFG-edge, and static global-range identity directories are persisted in schema v20, validated on reload, indexed for lookup, and tested across mapped relocation, snapshot round-trip, and malformed identity data. Current Class Recovery GoogleTests and Mermaid report validation pass in both REWRITE and final VERIFY.
+- This savepoint does not complete P1: the complete source/body/image/data/profile/rule manifest, image-set identity derivation beyond provider IDs, deterministic seed scan/fallback coverage, and fully durable process-independent references for all unmapped sources remain open. Later solver and scaling milestones also remain.

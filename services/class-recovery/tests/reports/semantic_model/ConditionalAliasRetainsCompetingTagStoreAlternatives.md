@@ -7,8 +7,8 @@ An exact `p.kind = 1` write and historical equality branch precede a conditional
 | Item | Value |
 |---|---|
 | Program identity | `stress-conditional-alias-tag-v1` |
-| Model identity | `psm-model-sha256-v12-c4ce1b06f540830bc9f45e0b6f621810c97d99892b7fe123766bcda075e90583` |
-| Rule set | `program-semantic-model.rules.v14` |
+| Model identity | `psm-model-sha256-v12-5294e39ca15cbf7029b6dceea686d479f6a81d5166c4ae7db7da6ef3a7e2957b` |
+| Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -119,8 +119,8 @@ Content interpretations are machine-use candidates attached to the field's logic
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | 0 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | must | machine observation |
 | G0 | 0 | 4 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
-| G1 | 0 | 4 bytes | whole access |  | write | unknown (no typed use) | `(((true && value:v2[unique:10619912:4] == const:1:4) && register:72:1 != 0) &#124;&#124; ((true && value:v2[unique:10619912:4] == const:1:4) && register:72:1 == 0))` | must | machine observation |
-| G2 | 8 | 8 bytes | whole access |  | read | unknown (no typed use) | `(((true && value:v2[unique:10619912:4] == const:1:4) && register:72:1 != 0) &#124;&#124; ((true && value:v2[unique:10619912:4] == const:1:4) && register:72:1 == 0))` | must | machine observation |
+| G1 | 0 | 4 bytes | whole access |  | write | unknown (no typed use) | `(((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 != 0) &#124;&#124; ((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 == 0))` | must | machine observation |
+| G2 | 8 | 8 bytes | whole access |  | read | unknown (no typed use) | `(((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 != 0) &#124;&#124; ((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 == 0))` | must | machine observation |
 
 ## Observed layout-shape candidates
 
@@ -164,19 +164,19 @@ Each row records a machine-supported interpretation use. Pointer rows constrain 
 | `O15 (conditional_alias_tag / V1)` | data pointer | 64 bits | must | C0 / `true` | `O1 (conditional_alias_tag / op2)` |
 | `O22 (conditional_alias_tag / V8)` | data pointer | 64 bits | must | C0 / `true` | `O2 (conditional_alias_tag / op3)` |
 | `O15 (conditional_alias_tag / V1)` | data pointer | 64 bits | must | C0 / `true` | `O2 (conditional_alias_tag / op3)` |
-| `O30 (conditional_alias_tag / V16)` | data pointer | 64 bits | must | C1 / `(((true && value:v2[unique:10619912:4] == const:1:4) && register:72:1 != 0) &#124;&#124; ((true && value:v2[unique:10619912:4] == const:1:4) && register:72:1 == 0))` | `O11 (conditional_alias_tag / op12)` |
-| `O19 (conditional_alias_tag / V5)` | data pointer | 64 bits | must | C1 / `(((true && value:v2[unique:10619912:4] == const:1:4) && register:72:1 != 0) &#124;&#124; ((true && value:v2[unique:10619912:4] == const:1:4) && register:72:1 == 0))` | `O11 (conditional_alias_tag / op12)` |
-| `O33 (conditional_alias_tag / V19)` | data pointer | 64 bits | must | C1 / `(((true && value:v2[unique:10619912:4] == const:1:4) && register:72:1 != 0) &#124;&#124; ((true && value:v2[unique:10619912:4] == const:1:4) && register:72:1 == 0))` | `O13 (conditional_alias_tag / op14)` |
-| `O20 (conditional_alias_tag / V6)` | data pointer | 64 bits | must | C1 / `(((true && value:v2[unique:10619912:4] == const:1:4) && register:72:1 != 0) &#124;&#124; ((true && value:v2[unique:10619912:4] == const:1:4) && register:72:1 == 0))` | `O13 (conditional_alias_tag / op14)` |
+| `O30 (conditional_alias_tag / V16)` | data pointer | 64 bits | must | C1 / `(((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 != 0) &#124;&#124; ((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 == 0))` | `O11 (conditional_alias_tag / op12)` |
+| `O19 (conditional_alias_tag / V5)` | data pointer | 64 bits | must | C1 / `(((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 != 0) &#124;&#124; ((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 == 0))` | `O11 (conditional_alias_tag / op12)` |
+| `O33 (conditional_alias_tag / V19)` | data pointer | 64 bits | must | C1 / `(((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 != 0) &#124;&#124; ((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 == 0))` | `O13 (conditional_alias_tag / op14)` |
+| `O20 (conditional_alias_tag / V6)` | data pointer | 64 bits | must | C1 / `(((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 != 0) &#124;&#124; ((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 == 0))` | `O13 (conditional_alias_tag / op14)` |
 | `O17 (conditional_alias_tag / V3)` | boolean | 8 bits | must | - | `O3 (conditional_alias_tag / op4)` |
 | `O16 (conditional_alias_tag / V2)` | integer | 32 bits | must | - | `O3 (conditional_alias_tag / op4)` |
 | `O17 (conditional_alias_tag / V3)` | boolean | 8 bits | must | - | `O4 (conditional_alias_tag / op5)` |
 | `O28 (conditional_alias_tag / V14)` | boolean | 8 bits | must | - | `O6 (conditional_alias_tag / op7)` |
 | `O18 (conditional_alias_tag / V4)` | data pointer | 64 bits | must | C0 / `true` | `O8 (conditional_alias_tag / op9)` |
-| `O19 (conditional_alias_tag / V5)` | data pointer | 64 bits | must | C8 / `(((true && value:v2[unique:10619912:4] == const:1:4) && register:72:1 != 0) &#124;&#124; ((true && value:v2[unique:10619912:4] == const:1:4) && register:72:1 == 0))` | `O10 (conditional_alias_tag / op11)` |
-| `O30 (conditional_alias_tag / V16)` | data pointer | 64 bits | must | C8 / `(((true && value:v2[unique:10619912:4] == const:1:4) && register:72:1 != 0) &#124;&#124; ((true && value:v2[unique:10619912:4] == const:1:4) && register:72:1 == 0))` | `O10 (conditional_alias_tag / op11)` |
-| `O20 (conditional_alias_tag / V6)` | data pointer | 64 bits | must | C10 / `(((true && value:v2[unique:10619912:4] == const:1:4) && register:72:1 != 0) &#124;&#124; ((true && value:v2[unique:10619912:4] == const:1:4) && register:72:1 == 0))` | `O12 (conditional_alias_tag / op13)` |
-| `O33 (conditional_alias_tag / V19)` | data pointer | 64 bits | must | C10 / `(((true && value:v2[unique:10619912:4] == const:1:4) && register:72:1 != 0) &#124;&#124; ((true && value:v2[unique:10619912:4] == const:1:4) && register:72:1 == 0))` | `O12 (conditional_alias_tag / op13)` |
+| `O19 (conditional_alias_tag / V5)` | data pointer | 64 bits | must | C8 / `(((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 != 0) &#124;&#124; ((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 == 0))` | `O10 (conditional_alias_tag / op11)` |
+| `O30 (conditional_alias_tag / V16)` | data pointer | 64 bits | must | C8 / `(((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 != 0) &#124;&#124; ((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 == 0))` | `O10 (conditional_alias_tag / op11)` |
+| `O20 (conditional_alias_tag / V6)` | data pointer | 64 bits | must | C10 / `(((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 != 0) &#124;&#124; ((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 == 0))` | `O12 (conditional_alias_tag / op13)` |
+| `O33 (conditional_alias_tag / V19)` | data pointer | 64 bits | must | C10 / `(((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 != 0) &#124;&#124; ((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 == 0))` | `O12 (conditional_alias_tag / op13)` |
 
 ## Typed guard atoms
 
@@ -271,8 +271,8 @@ flowchart LR
 |---|---|---:|---|---:|---|---:|---|---|---:|
 | address expression / delta +0 bytes | address calculation | O22 | unspecified | O15 | unspecified | 0 | `true` | must | 1 |
 | address expression / delta +0 bytes | address calculation | O22 | unspecified | O15 | unspecified | 0 | `true` | must | 2 |
-| address expression / delta +0 bytes | address calculation | O30 | unspecified | O19 | unspecified | 1 | `(((true && value:v2[unique:10619912:4] == const:1:4) && register:72:1 != 0) || ((true && value:v2[unique:10619912:4] == const:1:4) && register:72:1 == 0))` | must | 11 |
-| address expression / delta +8 bytes | address calculation | O33 | unspecified | O20 | unspecified | 1 | `(((true && value:v2[unique:10619912:4] == const:1:4) && register:72:1 != 0) || ((true && value:v2[unique:10619912:4] == const:1:4) && register:72:1 == 0))` | must | 13 |
+| address expression / delta +0 bytes | address calculation | O30 | unspecified | O19 | unspecified | 1 | `(((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 != 0) || ((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 == 0))` | must | 11 |
+| address expression / delta +8 bytes | address calculation | O33 | unspecified | O20 | unspecified | 1 | `(((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 != 0) || ((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 == 0))` | must | 13 |
 | computed dependency | address calculation | O22 | unspecified | O15 | unspecified | - | `true` | may | 0 |
 | computed dependency | address calculation | O23 | unspecified | O15 | unspecified | - | `true` | may | 0 |
 | computed dependency | memory load | O24 | unspecified | O16 | unspecified | - | `true` | may | 2 |
@@ -291,11 +291,11 @@ flowchart LR
 | PHI alternative | PHI alternative | O22 | unspecified | O33 | unspecified | 4 | `true` | may | 33 |
 | PHI alternative | PHI alternative | O22 | unspecified | O33 | unspecified | 5 | `true` | may | 33 |
 | same object | exact identity | O22 | [0,64) | O18 | [0,64) | - | `true` | must | 8 |
-| subobject / delta +8 bytes | address calculation | O33 | unspecified | O20 | unspecified | 1 | `(((true && value:v2[unique:10619912:4] == const:1:4) && register:72:1 != 0) || ((true && value:v2[unique:10619912:4] == const:1:4) && register:72:1 == 0))` | must | 13 |
+| subobject / delta +8 bytes | address calculation | O33 | unspecified | O20 | unspecified | 1 | `(((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 != 0) || ((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 == 0))` | must | 13 |
 | address expression / delta +0 bytes | address calculation | O22 | unspecified | O15 | unspecified | 0 | `true` | must | 0 |
-| address expression / delta +0 bytes | address calculation | O30 | unspecified | O19 | unspecified | 8 | `(((true && value:v2[unique:10619912:4] == const:1:4) && register:72:1 != 0) || ((true && value:v2[unique:10619912:4] == const:1:4) && register:72:1 == 0))` | must | 10 |
-| address expression / delta +8 bytes | address calculation | O33 | unspecified | O20 | unspecified | 10 | `(((true && value:v2[unique:10619912:4] == const:1:4) && register:72:1 != 0) || ((true && value:v2[unique:10619912:4] == const:1:4) && register:72:1 == 0))` | must | 12 |
-| subobject / delta +8 bytes | address calculation | O33 | unspecified | O20 | unspecified | 10 | `(((true && value:v2[unique:10619912:4] == const:1:4) && register:72:1 != 0) || ((true && value:v2[unique:10619912:4] == const:1:4) && register:72:1 == 0))` | must | 12 |
+| address expression / delta +0 bytes | address calculation | O30 | unspecified | O19 | unspecified | 8 | `(((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 != 0) || ((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 == 0))` | must | 10 |
+| address expression / delta +8 bytes | address calculation | O33 | unspecified | O20 | unspecified | 10 | `(((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 != 0) || ((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 == 0))` | must | 12 |
+| subobject / delta +8 bytes | address calculation | O33 | unspecified | O20 | unspecified | 10 | `(((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 != 0) || ((true && value:v2[unique:slot1:4] == const:1:4) && register:72:1 == 0))` | must | 12 |
 
 ## Independent machine oracle
 

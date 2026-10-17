@@ -7,8 +7,8 @@ The Win64 call interface places a scalar in RCX and the object pointer in RDX. T
 | Item | Value |
 |---|---|
 | Program identity | `S3.10_non_first_pointer_argument` |
-| Model identity | `psm-model-sha256-v12-a39586bab65149ed474eba8cba447ef1dbb1261ced61e183d0b9cb1b1b453724` |
-| Rule set | `program-semantic-model.rules.v14` |
+| Model identity | `psm-model-sha256-v12-f68b350524da9b751c1e0314b75f6bbd7dffc561eac7e1bd5d7b1a5ba93ac71c` |
+| Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

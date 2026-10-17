@@ -7,8 +7,8 @@ Two unrelated machine entry values have identical four-byte read layouts. The mo
 | Item | Value |
 |---|---|
 | Program identity | `S1.16_same_layout_different_types` |
-| Model identity | `psm-model-sha256-v12-55c1816bc2f11126e5c81743aca308b1edb911dfab34aac978bd69e0e191a828` |
-| Rule set | `program-semantic-model.rules.v14` |
+| Model identity | `psm-model-sha256-v12-f0c66683fcbadd64d584f79686e02196d06ef9e7871fe40399a7afbd48487df2` |
+| Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

@@ -7,8 +7,8 @@ A loop carries a record pointer through an exact back-edge PHI, reads a field at
 | Item | Value |
 |---|---|
 | Program identity | `stress-loop-carried-pointer-v1` |
-| Model identity | `psm-model-sha256-v12-26836b92e8445a94de5c2fc79e424c6e955643bc053bef4e365f65d0d7216ebb` |
-| Rule set | `program-semantic-model.rules.v14` |
+| Model identity | `psm-model-sha256-v12-d572141290ad4f548ff94a04e1375901244fd6b657ff0b513dbe0c07801efa09` |
+| Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

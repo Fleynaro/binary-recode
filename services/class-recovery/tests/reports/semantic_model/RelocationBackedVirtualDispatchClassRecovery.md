@@ -7,8 +7,8 @@ A receiver vptr and a vtable slot are loaded from a read-only image region. Exac
 | Item | Value |
 |---|---|
 | Program identity | `relocation-virtual-dispatch-fixture-v1` |
-| Model identity | `psm-model-sha256-v12-5aaebb7b5e3a072eca9f9a24dafabd47bbfb311858f6a75180b30d07d0f13e57` |
-| Rule set | `program-semantic-model.rules.v14` |
+| Model identity | `psm-model-sha256-v12-428d63267006bf642d622fcb79e53e2acfc80087c5f10262e8d95a413dbf63df` |
+| Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -42,10 +42,10 @@ This section records bounded local reaching-store and image evidence used to eva
 
 | Read | CALLIND expression | Address | Width | Mapped | Permissions | Relocation | Content digest | Resolution |
 |---|---|---|---:|---:|---|---|---|---|
-| F2/O1 | F2/O4 | `ram:0xa00000` | 8 bytes | 8 / 8 bytes | read-only, non-executable | absolute | `sha256:d84a7245a149...` | absolute relocation |
-| F2/O3 | F2/O4 | `ram:0xa00108` | 8 bytes | 8 / 8 bytes | read-only, non-executable | absolute | `sha256:82cd0733bcf1...` | absolute relocation |
-| F3/O1 | F3/O6 | `ram:0xa00200` | 8 bytes | 8 / 8 bytes | read-only, non-executable | absolute | `sha256:c2409cd9f520...` | absolute relocation |
-| F3/O3 | F3/O6 | `ram:0xa00308` | 4 bytes | 4 / 4 bytes | read-only, non-executable | relative-to-place | `sha256:daab06402c8f...` | place-relative relocation |
+| F2/O1 | F2/O4 | `ram:0xa00000` | 8 bytes | 8 / 8 bytes | read-only, non-executable | absolute | `sha256:23af5253ad9a...` | absolute relocation |
+| F2/O3 | F2/O4 | `ram:0xa00108` | 8 bytes | 8 / 8 bytes | read-only, non-executable | absolute | `sha256:f9e3d499e911...` | absolute relocation |
+| F3/O1 | F3/O6 | `ram:0xa00200` | 8 bytes | 8 / 8 bytes | read-only, non-executable | absolute | `sha256:f370c09e6c90...` | absolute relocation |
+| F3/O3 | F3/O6 | `ram:0xa00308` | 4 bytes | 4 / 4 bytes | read-only, non-executable | relative-to-place | `sha256:3cd63eb24dec...` | place-relative relocation |
 
 ```mermaid
 flowchart LR

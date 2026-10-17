@@ -7,8 +7,8 @@ An image-backed first CALLIND resolves to A. A writes B's entry address to a glo
 | Item | Value |
 |---|---|
 | Program identity | `vtable-feedback-two-step-v1` |
-| Model identity | `psm-model-sha256-v12-1272f7de846826d3c20897ba858f2c045e8911c2a8b44f37240293c630c42062` |
-| Rule set | `program-semantic-model.rules.v14` |
+| Model identity | `psm-model-sha256-v12-433b5a0919ddbd0a57966bc8ae0322316bd95e26553072d6d3536b0243bab6a2` |
+| Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -41,8 +41,8 @@ This section records bounded local reaching-store and image evidence used to eva
 
 | Read | CALLIND expression | Address | Width | Mapped | Permissions | Relocation | Content digest | Resolution |
 |---|---|---|---:|---:|---|---|---|---|
-| F2/O2 | F2/O3 | `ram:0x8a0000` | 8 bytes | 8 / 8 bytes | read-only, non-executable | absolute | `sha256:47a1a28ec7db...` | absolute relocation |
-| F2/O5 | F2/O6 | `ram:0x8a0100` | 8 bytes | 8 / 8 bytes | not read-only, non-executable | none | `sha256:daba5b1376de...` | unresolved |
+| F2/O2 | F2/O3 | `ram:0x8a0000` | 8 bytes | 8 / 8 bytes | read-only, non-executable | absolute | `sha256:7910e511b86b...` | absolute relocation |
+| F2/O5 | F2/O6 | `ram:0x8a0100` | 8 bytes | 8 / 8 bytes | not read-only, non-executable | none | `sha256:ea5ce6498490...` | unresolved |
 
 ```mermaid
 flowchart LR

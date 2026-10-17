@@ -7,8 +7,8 @@ The caller installs a runtime vptr with a local STORE, reloads it, then dispatch
 | Item | Value |
 |---|---|
 | Program identity | `constructor-local-vptr-fixture-v1` |
-| Model identity | `psm-model-sha256-v12-dc978d2e873278e649b1122c776a5b2552e09865ee4ac71166c5cb13776c4d48` |
-| Rule set | `program-semantic-model.rules.v14` |
+| Model identity | `psm-model-sha256-v12-fc0e175605612c90bf2378210059f59a2cfbf9a7d91adb9ae6a7de4fe3e4ff8a` |
+| Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -40,7 +40,7 @@ This section records bounded local reaching-store and image evidence used to eva
 
 | Read | CALLIND expression | Address | Width | Mapped | Permissions | Relocation | Content digest | Resolution |
 |---|---|---|---:|---:|---|---|---|---|
-| F2/O5 | F2/O6 | `ram:0xa60008` | 8 bytes | 8 / 8 bytes | read-only, non-executable | absolute | `sha256:d162f12be360...` | absolute relocation |
+| F2/O5 | F2/O6 | `ram:0xa60008` | 8 bytes | 8 / 8 bytes | read-only, non-executable | absolute | `sha256:8223b036e492...` | absolute relocation |
 
 ```mermaid
 flowchart LR

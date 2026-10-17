@@ -15,7 +15,7 @@ documentation-only oracles and are never passed to the analyzer.
   grouping, field observations, function-scoped typed discriminator guards, packed XMM lanes, paged
   group/relation/explanation queries, relocation-backed CALLIND discovery and target retraction, constructor-written
   vptr precedence over a conflicting initial image, durable STORE-to-LOAD dispatch paths, reversible client
-  `SameType` and field-layout hypotheses, schema-v19 source image/module mapping, typed function-profile, image-content,
+  `SameType` and field-layout hypotheses, schema-v20 durable node/edge/global-range identity and schema-v19 source image/module mapping, typed function-profile, image-content,
   and policy-manifest snapshot round trips plus schema-v18/v17/v16/v15/v13/v12 compatibility migrations,
   module-relative function anchors across load-base relocation, malformed module-range rejection, route-structured guard snapshots, report
   snapshots, and telemetry. Its guard-route case distinguishes OR across routes from AND within a route, and checks
@@ -68,7 +68,7 @@ documentation-only oracles and are never passed to the analyzer.
   shared abstract view remains incomplete with an explicit lifetime-history frontier.
   `AppliesExternalLifetimeEffectContracts` builds the same graph with exact-address external summaries that forbid
   or permit lifetime termination, verifies the resulting shared versus split field views and boundary frontier,
-  round-trips the contract through schema-v19 persistence, checks span attributes, and emits paired semantic/raw
+  round-trips the contract through schema-v20 persistence, checks span attributes, and emits paired semantic/raw
   reports for both interpretations. Duplicate target summaries are rejected before analysis.
   `PersistsAndValidatesBuildPolicyManifest` round-trips deterministic work/query controls, rejects a changed policy
   row whose digest was not updated, and confirms schema-v15 migration leaves unavailable build settings unspecified.

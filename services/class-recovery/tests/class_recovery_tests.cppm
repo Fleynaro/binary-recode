@@ -1768,6 +1768,35 @@ export void verify_semantic_reports(
     return input;
 }
 
+/// Builds one function that reads and writes fixed image addresses through explicit RAM-space P-code operands.
+/// @param load_base Process-specific base of the mapped image; code and data move by the same relocation delta.
+/// @return Low P-code fixture with two static ranges whose module-relative identities should survive ASLR.
+[[nodiscard]] GlobalDfgFunctionInput mapped_static_access_fixture(std::uint64_t load_base) {
+    using recode::services::global_dfg::tests::function_input;
+    using recode::services::global_dfg::tests::instruction;
+    using recode::services::global_dfg::tests::memory_space;
+    using recode::services::global_dfg::tests::operation;
+    using recode::services::global_dfg::tests::return_flow;
+    using recode::services::global_dfg::tests::storage;
+    constexpr std::uint64_t function_rva = 0x1000U;
+    constexpr std::uint64_t source_rva = 0x4000U;
+    constexpr std::uint64_t destination_rva = 0x5000U;
+    const auto name = std::string{"mapped_static_access"};
+    const auto entry = load_base + function_rva;
+    const auto loaded = storage("unique", entry + 0x100U, 8U);
+    return function_input(name, "ram", entry, {
+        instruction(name, recode::core::Address{recode::core::AddressSpaceId{"ram"}, entry}, {
+            operation(recode::core::PcodeOpcode::load, loaded,
+                      {storage("const", 1U, 8U), storage("const", load_base + source_rva, 8U)},
+                      memory_space("ram")),
+            operation(recode::core::PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), storage("const", load_base + destination_rva, 8U), loaded},
+                      memory_space("ram")),
+            operation(recode::core::PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+}
+
 /// Builds one pointer-field reader whose access operation can anchor a reversible layout hypothesis.
 /// @param function_name Stable local function identity used in source and durable node references.
 /// @param entry Unique code address that separates function content and Low-P-code temporary identities.
@@ -2171,10 +2200,35 @@ export void verify_semantic_reports(
     return true;
 }
 
-/// Removes module-relative source mappings before converting the current model to schema v18.
+/// Removes durable node/edge/storage identity directories to reproduce the schema-v19 compatibility boundary.
+/// @param snapshot Deterministic schema-v20 JSON emitted by the production semantic snapshot encoder.
+/// @return Schema-v19 bytes with module mappings retained and new identity fields removed, or no value when stale.
+export [[nodiscard]] std::optional<std::string> schema_v19_snapshot_from_v20(std::string snapshot) {
+    if (snapshot.find("\"schema\":20") == std::string::npos ||
+        !erase_json_property(snapshot, "cfg_edge_identities") ||
+        !erase_json_property(snapshot, "global_storage_identities") ||
+        !erase_json_property(snapshot, "anchor_material") ||
+        !erase_json_property(snapshot, "stable_anchor") ||
+        !erase_json_property(snapshot, "canonical_identity") ||
+        !erase_json_property(snapshot, "stability"))
+        return std::nullopt;
+    const auto marker = snapshot.find("\"schema\":20");
+    if (marker == std::string::npos)
+        return std::nullopt;
+    snapshot.replace(marker, std::string_view{"\"schema\":20"}.size(), "\"schema\":19");
+    return snapshot;
+}
+
+/// Removes module-relative source mappings before converting schema v19 to schema v18.
 /// @param snapshot Deterministic schema-v19 JSON emitted by the production semantic snapshot encoder.
 /// @return Schema-v18 bytes with all earlier fields retained, or no value when the source shape is stale.
 export [[nodiscard]] std::optional<std::string> schema_v18_snapshot_from_v19(std::string snapshot) {
+    if (snapshot.find("\"schema\":20") != std::string::npos) {
+        auto schema_v19 = schema_v19_snapshot_from_v20(std::move(snapshot));
+        if (!schema_v19)
+            return std::nullopt;
+        snapshot = std::move(*schema_v19);
+    }
     if (snapshot.find("\"schema\":19") == std::string::npos ||
         !erase_json_property(snapshot, "source_manifest") ||
         !erase_json_property(snapshot, "module_identity") ||
@@ -2191,7 +2245,8 @@ export [[nodiscard]] std::optional<std::string> schema_v18_snapshot_from_v19(std
 /// @param snapshot Deterministic schema-v19 JSON emitted by the production semantic snapshot encoder.
 /// @return Schema-v17 bytes with all pre-v18 fields retained, or no value when the source shape is stale.
 export [[nodiscard]] std::optional<std::string> schema_v17_snapshot_from_v18(std::string snapshot) {
-    if (snapshot.find("\"schema\":19") != std::string::npos) {
+    if (snapshot.find("\"schema\":20") != std::string::npos ||
+        snapshot.find("\"schema\":19") != std::string::npos) {
         auto schema_v18 = schema_v18_snapshot_from_v19(std::move(snapshot));
         if (!schema_v18)
             return std::nullopt;
@@ -2213,7 +2268,8 @@ export [[nodiscard]] std::optional<std::string> schema_v17_snapshot_from_v18(std
 /// @param snapshot Deterministic schema-v19 JSON emitted by the production semantic snapshot encoder.
 /// @return Schema-v16 bytes with all prior fields retained, or no value when the source shape is stale.
 export [[nodiscard]] std::optional<std::string> schema_v16_snapshot_from_v17(std::string snapshot) {
-    if (snapshot.find("\"schema\":19") != std::string::npos ||
+    if (snapshot.find("\"schema\":20") != std::string::npos ||
+        snapshot.find("\"schema\":19") != std::string::npos ||
         snapshot.find("\"schema\":18") != std::string::npos) {
         auto schema_v17 = schema_v17_snapshot_from_v18(std::move(snapshot));
         if (!schema_v17)
@@ -2808,7 +2864,7 @@ TEST(ClassRecoveryHypothesisTest, ReplacesAndRemovesSameTypeAndFieldLayoutHypoth
 
     const auto encoded = service->encode_snapshot(**applied);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":19"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":20"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->model_id, (*applied)->model_id);
@@ -2989,9 +3045,9 @@ TEST(ClassRecoveryIdentityTest, EquivalentModelsIgnoreUnrelatedMachineDataRevisi
         << "Inventory insertion order and a process-local image revision are coherence details, not model content.";
 }
 
-/// Verifies explicit module mappings produce RVA-based function anchors while keeping source-body generation exact.
-/// Relocation changes the function's current absolute content digest, so this test proves anchor stability only and
-/// deliberately requires the content-qualified node identity and complete model identity to remain distinct.
+/// Verifies explicit module mappings make the complete local identity hierarchy independent of an ASLR load base.
+/// The fixture exercises branch targets, unique-space temporaries, CFG edges, SSA values, snapshot reload, and stale
+/// body rejection so no graph-local allocation detail can leak into a relocated semantic identity.
 TEST(ClassRecoveryIdentityTest, ModuleRelativeFunctionAnchorSurvivesLoadBaseRelocation) {
     telemetry::SpanCaptureScope spans;
     auto first_global_dfg = recode::services::global_dfg::make_global_dfg_service();
@@ -3001,8 +3057,10 @@ TEST(ClassRecoveryIdentityTest, ModuleRelativeFunctionAnchorSurvivesLoadBaseRelo
     constexpr std::uint64_t image_size = 0x20000U;
     constexpr std::uint64_t first_base = 0x400000U;
     constexpr std::uint64_t second_base = 0x700000U;
-    const auto first_graph = first_global_dfg->build_function(arithmetic_fixture(first_base + relative_entry));
-    const auto second_graph = second_global_dfg->build_function(arithmetic_fixture(second_base + relative_entry));
+    const auto first_graph = first_global_dfg->build_function(
+        typed_guard_field_fixture("relocatable_guard", first_base + relative_entry));
+    const auto second_graph = second_global_dfg->build_function(
+        typed_guard_field_fixture("relocatable_guard", second_base + relative_entry));
     ASSERT_TRUE(first_graph) << first_graph.error().message;
     ASSERT_TRUE(second_graph) << second_graph.error().message;
 
@@ -3033,8 +3091,33 @@ TEST(ClassRecoveryIdentityTest, ModuleRelativeFunctionAnchorSurvivesLoadBaseRelo
     const auto& first_function = (*first_model)->functions.front();
     const auto& second_function = (*second_model)->functions.front();
     EXPECT_EQ(first_function.function_anchor, second_function.function_anchor);
-    EXPECT_NE(first_function.function_content_id, second_function.function_content_id);
-    EXPECT_NE((*first_model)->model_id, (*second_model)->model_id);
+    EXPECT_EQ(first_function.function_anchor_material, second_function.function_anchor_material);
+    EXPECT_EQ(first_function.function_content_id, second_function.function_content_id);
+    EXPECT_EQ((*first_model)->model_id, (*second_model)->model_id);
+    ASSERT_EQ((*first_model)->node_index.size(), (*second_model)->node_index.size());
+    for (std::size_t index = 0; index < (*first_model)->node_index.size(); ++index) {
+        EXPECT_EQ((*first_model)->node_index[index].stable_anchor,
+                  (*second_model)->node_index[index].stable_anchor);
+        EXPECT_EQ((*first_model)->node_index[index].canonical_identity,
+                  (*second_model)->node_index[index].canonical_identity);
+    }
+    ASSERT_EQ((*first_model)->cfg_edge_identities.size(), (*second_model)->cfg_edge_identities.size());
+    ASSERT_FALSE((*first_model)->cfg_edge_identities.empty())
+        << "The branch fixture must exercise persistent exact CFG-edge anchors.";
+    for (std::uint32_t index = 0; index < (*first_model)->cfg_edge_identities.size(); ++index) {
+        EXPECT_EQ((*first_model)->cfg_edge_identities[index].stable_anchor,
+                  (*second_model)->cfg_edge_identities[index].stable_anchor);
+        const auto edge_ref = stable_cfg_edge_reference(**first_model, index);
+        ASSERT_TRUE(edge_ref) << edge_ref.error().message;
+        EXPECT_EQ(resolve_stable_cfg_edge(**second_model, *edge_ref),
+                  std::optional<GlobalDfgId>{(*second_model)->cfg_edge_identities[index].local_id});
+    }
+    const auto first_node_ref = stable_node_reference(**first_model, 0U);
+    ASSERT_TRUE(first_node_ref) << first_node_ref.error().message;
+    const auto explanation_after_relocation = service->explain(**second_model, *first_node_ref);
+    ASSERT_TRUE(explanation_after_relocation) << explanation_after_relocation.error().message;
+    EXPECT_TRUE(explanation_after_relocation->source_present)
+        << "A stable node anchor must resolve into the relocated graph generation.";
     EXPECT_EQ(first_function.module_identity, std::optional<std::string>{"main-image-instance"});
     EXPECT_EQ(first_function.module_relative_entry, std::optional<std::uint64_t>{relative_entry});
     EXPECT_EQ((*first_model)->source_manifest.modules.front().load_base.offset, first_base);
@@ -3067,12 +3150,20 @@ TEST(ClassRecoveryIdentityTest, ModuleRelativeFunctionAnchorSurvivesLoadBaseRelo
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":19"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":20"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->source_manifest, (*first_model)->source_manifest);
     EXPECT_EQ((*decoded)->functions.front().module_identity, first_function.module_identity);
     EXPECT_EQ((*decoded)->functions.front().module_relative_entry, first_function.module_relative_entry);
+    EXPECT_EQ((*decoded)->functions.front().function_anchor_material, first_function.function_anchor_material);
+    ASSERT_EQ((*decoded)->node_index.size(), (*first_model)->node_index.size());
+    EXPECT_EQ((*decoded)->node_index.front().stable_anchor, (*first_model)->node_index.front().stable_anchor);
+    ASSERT_EQ((*decoded)->cfg_edge_identities.size(), (*first_model)->cfg_edge_identities.size());
+    const auto reloaded_edge_ref = stable_cfg_edge_reference(**decoded, 0U);
+    ASSERT_TRUE(reloaded_edge_ref) << reloaded_edge_ref.error().message;
+    EXPECT_EQ(resolve_stable_cfg_edge(**decoded, *reloaded_edge_ref),
+              std::optional<GlobalDfgId>{(*decoded)->cfg_edge_identities.front().local_id});
     const std::array<std::string, 0U> no_expected_report_rows{};
     const auto rendered_report = render_semantic_model_report(
         "ModuleRelativeFunctionAnchor", "A relocated module demonstrates RVA function identity.",
@@ -3092,6 +3183,80 @@ TEST(ClassRecoveryIdentityTest, ModuleRelativeFunctionAnchorSurvivesLoadBaseRelo
     const auto mismatched_snapshot = service->encode_snapshot(mismatched_model);
     EXPECT_FALSE(mismatched_snapshot)
         << "A function's retained RVA must agree with the module range containing its absolute entry.";
+
+    auto collision_model = **first_model;
+    collision_model.node_index.front().canonical_identity += "tampered";
+    EXPECT_FALSE(service->encode_snapshot(collision_model))
+        << "Snapshots must reject a stable digest whose persisted collision-verification bytes no longer match.";
+}
+
+/// Verifies static global ranges retain module-relative identities across load-base changes and snapshot reload.
+/// The fixture uses constant RAM addresses so register- or stack-relative object fields cannot satisfy the assertions.
+TEST(ClassRecoveryIdentityTest, MappedGlobalStorageAnchorsSurviveImageRelocation) {
+    auto first_global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto second_global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    constexpr std::uint64_t image_size = 0x20000U;
+    constexpr std::uint64_t first_base = 0x500000U;
+    constexpr std::uint64_t second_base = 0x900000U;
+    const auto first_input = mapped_static_access_fixture(first_base);
+    const auto second_input = mapped_static_access_fixture(second_base);
+    const auto first_graph = first_global_dfg->build_function(first_input);
+    const auto second_graph = second_global_dfg->build_function(second_input);
+    ASSERT_TRUE(first_graph) << first_graph.error().message;
+    ASSERT_TRUE(second_graph) << second_graph.error().message;
+
+    // The image identity and content stay fixed while only the process load base changes.
+    const auto make_source_manifest = [image_size](std::uint64_t load_base) {
+        SemanticProgramSourceManifest source;
+        source.target_architecture_identity = "x86_64-windows-msvc-v1";
+        source.image_set_content_id = "sha256:mapped-global-storage-fixture";
+        source.modules.push_back(SemanticModuleImageMapping{
+            "mapped-global-storage-image", "sha256:mapped-global-storage-image",
+            recode::core::Address{recode::core::AddressSpaceId{"ram"}, load_base}, image_size});
+        return source;
+    };
+    const auto first_model = service->build(*first_global_dfg, "mapped-global-storage-v1", {},
+                                            make_source_manifest(first_base));
+    const auto second_model = service->build(*second_global_dfg, "mapped-global-storage-v1", {},
+                                             make_source_manifest(second_base));
+    ASSERT_TRUE(first_model) << first_model.error().message;
+    ASSERT_TRUE(second_model) << second_model.error().message;
+    ASSERT_EQ((*first_model)->global_storage_identities.size(), 2U);
+    ASSERT_EQ((*second_model)->global_storage_identities.size(), 2U);
+    EXPECT_EQ((*first_model)->model_id, (*second_model)->model_id);
+    for (std::uint32_t index = 0; index < (*first_model)->global_storage_identities.size(); ++index) {
+        const auto& first = (*first_model)->global_storage_identities[index];
+        const auto& second = (*second_model)->global_storage_identities[index];
+        EXPECT_EQ(first.stable_anchor, second.stable_anchor);
+        EXPECT_EQ(first.canonical_identity, second.canonical_identity);
+        EXPECT_EQ(first.module_relative_start, second.module_relative_start);
+        EXPECT_EQ(first.stability, SemanticIdentityStability::canonical);
+        EXPECT_NE(first.absolute_start, second.absolute_start);
+
+        const auto reference = stable_global_storage_reference(**first_model, index);
+        ASSERT_TRUE(reference) << reference.error().message;
+        EXPECT_EQ(resolve_stable_global_storage(**second_model, *reference), std::optional<std::uint32_t>{index});
+    }
+
+    const auto encoded = service->encode_snapshot(**first_model);
+    ASSERT_TRUE(encoded) << encoded.error().message;
+    const auto decoded = service->decode_snapshot(*encoded);
+    ASSERT_TRUE(decoded) << decoded.error().message;
+    const auto reloaded_reference = stable_global_storage_reference(**first_model, 0U);
+    ASSERT_TRUE(reloaded_reference) << reloaded_reference.error().message;
+    EXPECT_EQ(resolve_stable_global_storage(**decoded, *reloaded_reference), std::optional<std::uint32_t>{0U});
+
+    // Altering the compact descriptor must invalidate its digest instead of silently rebinding to another range.
+    auto tampered = *encoded;
+    const auto storage_directory = tampered.find("\"global_storage_identities\"");
+    ASSERT_NE(storage_directory, std::string::npos);
+    const auto descriptor = tampered.find("\"canonical_identity\":\"", storage_directory);
+    ASSERT_NE(descriptor, std::string::npos);
+    const auto descriptor_value = descriptor + std::string_view{"\"canonical_identity\":\""}.size();
+    ASSERT_LT(descriptor_value, tampered.size());
+    tampered[descriptor_value] = tampered[descriptor_value] == 'g' ? 'x' : 'g';
+    EXPECT_FALSE(service->decode_snapshot(tampered));
 }
 
 /// Verifies malformed source maps fail before graph discovery instead of assigning ambiguous function ownership.
@@ -3317,7 +3482,7 @@ TEST(ClassRecoverySnapshotTest, PersistsInspectableFunctionMachineProfiles) {
 
     const auto encoded = service->encode_snapshot(**model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":19"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":20"), std::string::npos);
     EXPECT_NE(encoded->find("\"calling_convention_profile\""), std::string::npos);
     EXPECT_NE(encoded->find("\"machine_effect_profile\""), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
@@ -3413,7 +3578,7 @@ TEST(ClassRecoverySnapshotTest, PersistsAndValidatesBuildPolicyManifest) {
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":19"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":20"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     ASSERT_TRUE((*decoded)->build_policy_manifest);
@@ -3743,7 +3908,7 @@ TEST(ClassRecoveryGuardContextIntegration, KeepsTypedDiscriminatorAtomsFunctionS
     EXPECT_EQ(reloaded.guard_alternatives.front().predicates.front().controlling_edge,
               reloaded.typed_predicates.front().controlling_edge);
 
-    EXPECT_NE(encoded->find("\"schema\":19"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":20"), std::string::npos);
     const auto schema_v12 = schema_v12_snapshot_from_v17(*encoded);
     ASSERT_TRUE(schema_v12);
     const auto decoded_v12 = service->decode_snapshot(*schema_v12);
@@ -3993,7 +4158,7 @@ TEST(ClassRecoveryGuardContextIntegration, RetainsMaskedGuardOperandAndConstantM
 
     const auto encoded = service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":19"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":20"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     const auto& restored = (*decoded)->contexts[field->context_id];
@@ -4128,7 +4293,7 @@ TEST(ClassRecoveryAddressExpressionIntegration, ReplacingThunkDeltaRebasesFields
 
     const auto before_snapshot = service->encode_snapshot(*before_model);
     ASSERT_TRUE(before_snapshot) << before_snapshot.error().message;
-    EXPECT_NE(before_snapshot->find("\"schema\":19"), std::string::npos);
+    EXPECT_NE(before_snapshot->find("\"schema\":20"), std::string::npos);
     const auto before_decoded = service->decode_snapshot(*before_snapshot);
     ASSERT_TRUE(before_decoded) << before_decoded.error().message;
     EXPECT_EQ((*before_decoded)->model_id, before_model->model_id)
@@ -4434,7 +4599,7 @@ TEST(ClassRecoveryAddressExpressionIntegration, ComposesAdjustorDeltaAcrossCallA
 
     const auto before_snapshot = service->encode_snapshot(*before_model);
     ASSERT_TRUE(before_snapshot) << before_snapshot.error().message;
-    EXPECT_NE(before_snapshot->find("\"schema\":19"), std::string::npos);
+    EXPECT_NE(before_snapshot->find("\"schema\":20"), std::string::npos);
     const auto before_decoded = service->decode_snapshot(*before_snapshot);
     ASSERT_TRUE(before_decoded) << before_decoded.error().message;
     EXPECT_TRUE(std::ranges::any_of((*before_decoded)->fields, [&](const auto& field) {

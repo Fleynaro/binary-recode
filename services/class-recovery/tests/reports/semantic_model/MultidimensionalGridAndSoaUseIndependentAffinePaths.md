@@ -7,8 +7,8 @@ A two-dimensional array access carries independent row and column strides before
 | Item | Value |
 |---|---|
 | Program identity | `s1-11-grid-and-soa-v1` |
-| Model identity | `psm-model-sha256-v12-d771ad3d1a3e03b2079d0608846422807504c25b96037ba489b8769d296604cc` |
-| Rule set | `program-semantic-model.rules.v14` |
+| Model identity | `psm-model-sha256-v12-07eb2e1b13728c10fae7453b8021cfe1a342a234e7eb67777197972525e50467` |
+| Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

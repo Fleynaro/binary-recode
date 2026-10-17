@@ -7,8 +7,8 @@ The payload read is guarded by a mask comparison over the packed flags field. Th
 | Item | Value |
 |---|---|
 | Program identity | `masked-guard-operand-v1` |
-| Model identity | `psm-model-sha256-v12-6dfa41546e7f89d3222f0ce4314dd922bf7e31ce4a7687215ec8976db45dd101` |
-| Rule set | `program-semantic-model.rules.v14` |
+| Model identity | `psm-model-sha256-v12-695a565fcf7217a01825231cab55edefd5bab260ae5dfc4067253fd275366b4d` |
+| Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -97,7 +97,7 @@ Content interpretations are machine-use candidates attached to the field's logic
 | Owner | Byte offset | Physical width | Logical bits | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | 8 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | must | machine observation |
-| G0 | 16 | 4 bytes | whole access |  | read | unknown (no typed use) | `(true && value:v4[unique:8507664:4] == const:8:4)` | must | machine observation |
+| G0 | 16 | 4 bytes | whole access |  | read | unknown (no typed use) | `(true && value:v4[unique:slot3:4] == const:8:4)` | must | machine observation |
 
 ## Observed layout-shape candidates
 
@@ -133,8 +133,8 @@ Each row records a machine-supported interpretation use. Pointer rows constrain 
 |---|---|---:|---|---|---|
 | `O19 (typed_mask_guard / V9)` | data pointer | 64 bits | must | C0 / `true` | `O1 (typed_mask_guard / op2)` |
 | `O11 (typed_mask_guard / V1)` | data pointer | 64 bits | must | C0 / `true` | `O1 (typed_mask_guard / op2)` |
-| `O19 (typed_mask_guard / V9)` | data pointer | 64 bits | must | C1 / `(true && value:v4[unique:8507664:4] == const:8:4)` | `O8 (typed_mask_guard / op9)` |
-| `O16 (typed_mask_guard / V6)` | data pointer | 64 bits | must | C1 / `(true && value:v4[unique:8507664:4] == const:8:4)` | `O8 (typed_mask_guard / op9)` |
+| `O19 (typed_mask_guard / V9)` | data pointer | 64 bits | must | C1 / `(true && value:v4[unique:slot3:4] == const:8:4)` | `O8 (typed_mask_guard / op9)` |
+| `O16 (typed_mask_guard / V6)` | data pointer | 64 bits | must | C1 / `(true && value:v4[unique:slot3:4] == const:8:4)` | `O8 (typed_mask_guard / op9)` |
 | `O13 (typed_mask_guard / V3)` | integer | 32 bits | must | - | `O2 (typed_mask_guard / op3)` |
 | `O12 (typed_mask_guard / V2)` | integer | 32 bits | must | - | `O2 (typed_mask_guard / op3)` |
 | `O14 (typed_mask_guard / V4)` | integer | 32 bits | must | - | `O3 (typed_mask_guard / op4)` |
@@ -142,11 +142,11 @@ Each row records a machine-supported interpretation use. Pointer rows constrain 
 | `O15 (typed_mask_guard / V5)` | boolean | 8 bits | must | - | `O4 (typed_mask_guard / op5)` |
 | `O14 (typed_mask_guard / V4)` | integer | 32 bits | must | - | `O4 (typed_mask_guard / op5)` |
 | `O15 (typed_mask_guard / V5)` | boolean | 8 bits | must | - | `O5 (typed_mask_guard / op6)` |
-| `O11 (typed_mask_guard / V1)` | data pointer | 64 bits | must | C1 / `(true && value:v4[unique:8507664:4] == const:8:4)` | `O0 (typed_mask_guard / op1)` |
-| `O16 (typed_mask_guard / V6)` | data pointer | 64 bits | must | C4 / `(true && value:v4[unique:8507664:4] == const:8:4)` | `O7 (typed_mask_guard / op8)` |
-| `O16 (typed_mask_guard / V6)` | data pointer | 64 bits | must | C5 / `(true && value:v4[unique:8507664:4] == const:8:4)` | `O7 (typed_mask_guard / op8)` |
-| `O19 (typed_mask_guard / V9)` | data pointer | 64 bits | must | C4 / `(true && value:v4[unique:8507664:4] == const:8:4)` | `O7 (typed_mask_guard / op8)` |
-| `O19 (typed_mask_guard / V9)` | data pointer | 64 bits | must | C5 / `(true && value:v4[unique:8507664:4] == const:8:4)` | `O7 (typed_mask_guard / op8)` |
+| `O11 (typed_mask_guard / V1)` | data pointer | 64 bits | must | C1 / `(true && value:v4[unique:slot3:4] == const:8:4)` | `O0 (typed_mask_guard / op1)` |
+| `O16 (typed_mask_guard / V6)` | data pointer | 64 bits | must | C4 / `(true && value:v4[unique:slot3:4] == const:8:4)` | `O7 (typed_mask_guard / op8)` |
+| `O16 (typed_mask_guard / V6)` | data pointer | 64 bits | must | C5 / `(true && value:v4[unique:slot3:4] == const:8:4)` | `O7 (typed_mask_guard / op8)` |
+| `O19 (typed_mask_guard / V9)` | data pointer | 64 bits | must | C4 / `(true && value:v4[unique:slot3:4] == const:8:4)` | `O7 (typed_mask_guard / op8)` |
+| `O19 (typed_mask_guard / V9)` | data pointer | 64 bits | must | C5 / `(true && value:v4[unique:slot3:4] == const:8:4)` | `O7 (typed_mask_guard / op8)` |
 
 ## Typed guard atoms
 
@@ -215,7 +215,7 @@ flowchart LR
 | Relation | Transformation | From | Source bits | To | Destination bits | Context | Guard | Strength | Boundary |
 |---|---|---:|---|---:|---|---:|---|---|---:|
 | address expression / delta +8 bytes | address calculation | O19 | unspecified | O11 | unspecified | 0 | `true` | must | 1 |
-| address expression / delta +16 bytes | address calculation | O19 | unspecified | O16 | unspecified | 1 | `(true && value:v4[unique:8507664:4] == const:8:4)` | must | 8 |
+| address expression / delta +16 bytes | address calculation | O19 | unspecified | O16 | unspecified | 1 | `(true && value:v4[unique:slot3:4] == const:8:4)` | must | 8 |
 | exact bits | mask | O12 | [0,4) | O13 | [0,4) | - | `true` | must | 2 |
 | exact bits | mask | O13 | [2,4) | O14 | [2,4) | - | `true` | must | 3 |
 | computed dependency | unresolved mapping | O14 | [2,4) | O15 | [0,8) | - | `true` | must | 4 |
@@ -235,15 +235,15 @@ flowchart LR
 | computed dependency | memory load | O16 | unspecified | O17 | unspecified | - | `true` | may | 8 |
 | exact bits | exact identity | O17 | [0,32) | O18 | [0,32) | - | `true` | must | 9 |
 | subobject / delta +8 bytes | address calculation | O19 | unspecified | O11 | unspecified | 0 | `true` | must | 1 |
-| subobject / delta +16 bytes | address calculation | O19 | unspecified | O16 | unspecified | 1 | `(true && value:v4[unique:8507664:4] == const:8:4)` | must | 8 |
+| subobject / delta +16 bytes | address calculation | O19 | unspecified | O16 | unspecified | 1 | `(true && value:v4[unique:slot3:4] == const:8:4)` | must | 8 |
 | address expression / delta +8 bytes | address calculation | O19 | unspecified | O11 | unspecified | 0 | `true` | must | 0 |
-| address expression / delta +8 bytes | address calculation | O19 | unspecified | O11 | unspecified | 1 | `(true && value:v4[unique:8507664:4] == const:8:4)` | must | 0 |
-| address expression / delta +16 bytes | address calculation | O19 | unspecified | O16 | unspecified | 4 | `(true && value:v4[unique:8507664:4] == const:8:4)` | must | 7 |
-| address expression / delta +16 bytes | address calculation | O19 | unspecified | O16 | unspecified | 5 | `(true && value:v4[unique:8507664:4] == const:8:4)` | must | 7 |
+| address expression / delta +8 bytes | address calculation | O19 | unspecified | O11 | unspecified | 1 | `(true && value:v4[unique:slot3:4] == const:8:4)` | must | 0 |
+| address expression / delta +16 bytes | address calculation | O19 | unspecified | O16 | unspecified | 4 | `(true && value:v4[unique:slot3:4] == const:8:4)` | must | 7 |
+| address expression / delta +16 bytes | address calculation | O19 | unspecified | O16 | unspecified | 5 | `(true && value:v4[unique:slot3:4] == const:8:4)` | must | 7 |
 | subobject / delta +8 bytes | address calculation | O19 | unspecified | O11 | unspecified | 0 | `true` | must | 0 |
-| subobject / delta +8 bytes | address calculation | O19 | unspecified | O11 | unspecified | 1 | `(true && value:v4[unique:8507664:4] == const:8:4)` | must | 0 |
-| subobject / delta +16 bytes | address calculation | O19 | unspecified | O16 | unspecified | 4 | `(true && value:v4[unique:8507664:4] == const:8:4)` | must | 7 |
-| subobject / delta +16 bytes | address calculation | O19 | unspecified | O16 | unspecified | 5 | `(true && value:v4[unique:8507664:4] == const:8:4)` | must | 7 |
+| subobject / delta +8 bytes | address calculation | O19 | unspecified | O11 | unspecified | 1 | `(true && value:v4[unique:slot3:4] == const:8:4)` | must | 0 |
+| subobject / delta +16 bytes | address calculation | O19 | unspecified | O16 | unspecified | 4 | `(true && value:v4[unique:slot3:4] == const:8:4)` | must | 7 |
+| subobject / delta +16 bytes | address calculation | O19 | unspecified | O16 | unspecified | 5 | `(true && value:v4[unique:slot3:4] == const:8:4)` | must | 7 |
 
 ## Independent machine oracle
 

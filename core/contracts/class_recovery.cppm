@@ -23,6 +23,16 @@ enum class SemanticNodeKind : std::uint8_t {
     global_memory,
 };
 
+/// States which source coordinates a durable anchor depends on and whether it survives process relocation.
+enum class SemanticIdentityStability : std::uint8_t {
+    /// The anchor uses typed graph facts and module- or function-relative coordinates.
+    canonical,
+    /// Required source facts were missing, so a graph-local allocation ID participates in the anchor.
+    local_fallback,
+    /// An absolute image address participates because no provider mapping can relocate it safely.
+    absolute_fallback,
+};
+
 /// Classifies a semantic relation without collapsing unrelated analysis meanings into one equivalence relation.
 enum class SemanticRelationKind : std::uint8_t {
     /// Selected source and destination bits are proven equal under the attached range map.
@@ -119,6 +129,8 @@ struct StableGlobalDfgNodeRef final {
     GlobalDfgId local_id{};
     /// Absolute range for a shared memory vertex; absent for function-local nodes.
     std::optional<GlobalDfgGlobalMemoryLocation> global_memory;
+    /// Canonical node digest used to rebind the node after local IDs change; empty only for legacy snapshots.
+    std::string node_anchor;
 
     /// Compares the complete durable identity, including node category and content generation.
     friend bool operator==(const StableGlobalDfgNodeRef&, const StableGlobalDfgNodeRef&) = default;
@@ -211,6 +223,8 @@ struct SemanticFunctionManifest final {
     FunctionKey function;
     /// Stable digest of module-relative identity when mapped, otherwise address-space-qualified absolute identity.
     std::string function_anchor;
+    /// Exact framed preimage of function_anchor, retained once per function for collision verification.
+    std::string function_anchor_material;
     /// Full digest of canonical operations, ranges, and graph schema used to validate node references.
     std::string function_content_id;
     /// Stable loaded-module identity when the source manifest maps this function entry.
@@ -264,6 +278,70 @@ struct SemanticNodeIndexEntry final {
     GlobalDfgId local_id{};
     /// Occurrence row returned for this stable function/content/node tuple.
     std::uint32_t occurrence_index{};
+    /// Versioned digest of the canonical operation/value identity, absent in migrated legacy snapshots.
+    std::string stable_anchor;
+    /// Compact node-specific descriptor; owner function and node kind are reconstructed for digest validation.
+    std::string canonical_identity;
+    /// Whether the canonical material avoided graph-local identity fallbacks.
+    SemanticIdentityStability stability{SemanticIdentityStability::local_fallback};
+};
+
+/// Maps one local CFG edge ordinal to a canonical, collision-verifiable edge identity.
+struct SemanticCfgEdgeIdentity final {
+    /// Function manifest index owning the local CFG edge.
+    std::uint32_t function_index{};
+    /// Current graph-local edge ID, meaningful only with the function content generation.
+    GlobalDfgId local_id{};
+    /// Versioned digest over function identity and exact source/target edge occurrence facts.
+    std::string stable_anchor;
+    /// Compact edge descriptor; the owner function is reconstructed for digest validation after reload.
+    std::string canonical_identity;
+    /// Whether both block endpoints and source coordinates were canonically identified.
+    SemanticIdentityStability stability{SemanticIdentityStability::local_fallback};
+};
+
+/// Names an absolute or module-relative static storage range observed by one or more machine accesses.
+struct SemanticGlobalStorageIdentity final {
+    /// Versioned digest of the canonical module-relative or address-space-qualified range.
+    std::string stable_anchor;
+    /// Exact framed digest preimage retained for collision verification and provenance audits.
+    std::string canonical_identity;
+    /// Address space containing the represented bytes.
+    std::string memory_space;
+    /// Stable mapped module identity when the range falls inside a provider-supplied image mapping.
+    std::optional<std::string> module_identity;
+    /// Module-relative first byte when module_identity is present.
+    std::optional<std::uint64_t> module_relative_start;
+    /// Absolute first byte in the current image generation; retained for source display and legacy resolution.
+    std::uint64_t absolute_start{};
+    /// Number of bytes in the half-open storage range.
+    std::uint64_t size_bytes{};
+    /// Whether the range anchor uses module-relative coordinates or an absolute-address fallback.
+    SemanticIdentityStability stability{SemanticIdentityStability::absolute_fallback};
+    /// Source operation occurrences that accessed this interned range.
+    std::vector<std::uint32_t> access_operation_occurrences;
+};
+
+/// Resolves one durable CFG edge through the current Program Semantic Model generation.
+struct StableGlobalDfgEdgeRef final {
+    /// Stable owner-function identity used to find the current manifest row.
+    std::string function_anchor;
+    /// Exact current local-body content ID; rejects rebinding after body or ABI changes.
+    std::string function_content_id;
+    /// Canonical CFG edge occurrence digest, distinct for parallel outgoing and incoming routes.
+    std::string edge_anchor;
+    /// Graph-local edge ID retained as a compatibility fallback for older snapshots.
+    GlobalDfgId local_id{};
+};
+
+/// Names a deduplicated static storage range without depending on the current graph installation or load base.
+struct StableGlobalStorageRef final {
+    /// Versioned content digest of the module-relative or exact absolute range.
+    std::string storage_anchor;
+    /// Exact canonical range preimage used to reject digest collisions and stale references.
+    std::string canonical_identity;
+    /// Indicates whether the reference survives image relocation or depends on an absolute address.
+    SemanticIdentityStability stability{SemanticIdentityStability::absolute_fallback};
 };
 
 /// Stores members whose selected machine bits are proven identical in the represented model.
@@ -782,6 +860,12 @@ struct SemanticModelQueryIndex final {
     std::vector<SemanticOccurrencePosting> machine_data_reads_by_occurrence;
     /// Indirect target facts grouped by the CALLIND operation occurrence.
     std::vector<SemanticOccurrencePosting> indirect_call_targets_by_occurrence;
+    /// Node-index rows ordered by durable function/node identity for local-ID-independent rebinding.
+    std::vector<std::uint32_t> stable_node_index_rows;
+    /// CFG edge-directory rows ordered by durable function/edge identity for local-ID-independent rebinding.
+    std::vector<std::uint32_t> stable_cfg_edge_index_rows;
+    /// Global-storage rows ordered by durable range identity for bounded lookup.
+    std::vector<std::uint32_t> stable_global_storage_index_rows;
 };
 
 /// Aggregates source coverage and bounded work counters for one immutable model generation.
@@ -886,6 +970,10 @@ struct ProgramSemanticModel final {
     std::vector<SemanticOccurrence> occurrences;
     /// Content-sorted node lookup index; references are qualified by the function manifest.
     std::vector<SemanticNodeIndexEntry> node_index;
+    /// Durable CFG edge directory; function-local edge IDs resolve only with their function content generation.
+    std::vector<SemanticCfgEdgeIdentity> cfg_edge_identities;
+    /// Interned module-relative or absolute static ranges used by global-memory observations.
+    std::vector<SemanticGlobalStorageIdentity> global_storage_identities;
     /// Components whose selected machine bits are proven identical.
     std::vector<SemanticExactValueGroup> exact_value_groups;
     /// Policy-defined semantic quantity relations that may include computed updates.
@@ -923,7 +1011,7 @@ struct ProgramSemanticModel final {
     /// Global DFG machine-image revision used by image reads and virtual-target hypotheses.
     std::uint64_t machine_data_snapshot_version{};
     /// Versioned analyzer rule vocabulary used to create this model's derived relations.
-    std::string rule_set_version{"program-semantic-model.rules.v14"};
+    std::string rule_set_version{"program-semantic-model.rules.v15"};
     /// Canonically ordered external lifetime summaries that were part of this model's explicit analysis inputs.
     std::vector<SemanticExternalLifetimeEffectContract> external_lifetime_effect_contracts;
     /// Separate build provenance; absent only for legacy snapshots and excluded from the semantic-fact model ID.
@@ -936,6 +1024,35 @@ struct ProgramSemanticModel final {
 inline void rebuild_semantic_query_index(ProgramSemanticModel& model) {
     SemanticModelQueryIndex index;
     index.model_id = model.model_id;
+    for (std::uint32_t row_index = 0; row_index < model.node_index.size(); ++row_index)
+        if (!model.node_index[row_index].stable_anchor.empty())
+            index.stable_node_index_rows.push_back(row_index);
+    std::ranges::sort(index.stable_node_index_rows, [&](std::uint32_t left, std::uint32_t right) {
+        const auto& left_row = model.node_index[left];
+        const auto& right_row = model.node_index[right];
+        return std::tuple{model.functions[left_row.function_index].function_anchor,
+                          left_row.stable_anchor, left_row.kind} <
+               std::tuple{model.functions[right_row.function_index].function_anchor,
+                          right_row.stable_anchor, right_row.kind};
+    });
+    for (std::uint32_t row_index = 0; row_index < model.cfg_edge_identities.size(); ++row_index)
+        if (!model.cfg_edge_identities[row_index].stable_anchor.empty())
+            index.stable_cfg_edge_index_rows.push_back(row_index);
+    std::ranges::sort(index.stable_cfg_edge_index_rows, [&](std::uint32_t left, std::uint32_t right) {
+        const auto& left_row = model.cfg_edge_identities[left];
+        const auto& right_row = model.cfg_edge_identities[right];
+        return std::tuple{model.functions[left_row.function_index].function_anchor,
+                          left_row.stable_anchor} <
+               std::tuple{model.functions[right_row.function_index].function_anchor,
+                          right_row.stable_anchor};
+    });
+    for (std::uint32_t row_index = 0; row_index < model.global_storage_identities.size(); ++row_index)
+        if (!model.global_storage_identities[row_index].stable_anchor.empty())
+            index.stable_global_storage_index_rows.push_back(row_index);
+    std::ranges::sort(index.stable_global_storage_index_rows, [&](std::uint32_t left, std::uint32_t right) {
+        return model.global_storage_identities[left].stable_anchor <
+               model.global_storage_identities[right].stable_anchor;
+    });
     for (std::uint32_t group_index = 0; group_index < model.object_groups.size(); ++group_index)
         for (const auto root : model.object_groups[group_index].root_occurrences)
             index.object_groups_by_root.push_back(SemanticOccurrencePosting{root, group_index});
@@ -1007,6 +1124,49 @@ inline void rebuild_semantic_query_index(ProgramSemanticModel& model) {
     model.query_index = std::move(index);
 }
 
+/// Resolves a durable node reference through the generation-qualified identity directory.
+/// @param model Model whose function manifest and node indexes own the referenced identity.
+/// @param node Stable reference produced for an earlier or current model generation.
+/// @return Matching node-index row, or nullptr for stale, absent, or legacy-unanchored identities.
+[[nodiscard]] inline const SemanticNodeIndexEntry* find_semantic_node_identity(
+    const ProgramSemanticModel& model, const StableGlobalDfgNodeRef& node) {
+    if (node.function_anchor.empty() || node.function_content_id.empty())
+        return nullptr;
+    const auto function = std::ranges::find(model.functions, node.function_anchor,
+                                            &SemanticFunctionManifest::function_anchor);
+    if (function == model.functions.end() || function->function_content_id != node.function_content_id)
+        return nullptr;
+    const auto function_index = static_cast<std::uint32_t>(function - model.functions.begin());
+    if (!node.node_anchor.empty() && !model.query_index.stable_node_index_rows.empty()) {
+        const auto key = std::tuple{function->function_anchor, node.node_anchor, node.kind};
+        const auto found = std::ranges::lower_bound(
+            model.query_index.stable_node_index_rows, key, {}, [&](std::uint32_t row_index) {
+                const auto& row = model.node_index[row_index];
+                return std::tuple{model.functions[row.function_index].function_anchor,
+                                  row.stable_anchor, row.kind};
+            });
+        if (found == model.query_index.stable_node_index_rows.end())
+            return nullptr;
+        const auto& row = model.node_index[*found];
+        if (std::tuple{model.functions[row.function_index].function_anchor, row.stable_anchor, row.kind} != key ||
+            row.function_index != function_index)
+            return nullptr;
+        return &row;
+    }
+
+    // Legacy references without a node digest remain resolvable only by their content-qualified local ID.
+    const auto local_key = std::tuple{function_index, node.kind, node.local_id};
+    const auto found = std::ranges::lower_bound(
+        model.node_index, local_key, {}, [](const SemanticNodeIndexEntry& row) {
+            return std::tuple{row.function_index, row.kind, row.local_id};
+        });
+    if (found == model.node_index.end() ||
+        std::tie(found->function_index, found->kind, found->local_id) != local_key ||
+        (!node.node_anchor.empty() && found->stable_anchor != node.node_anchor))
+        return nullptr;
+    return &*found;
+}
+
 /// Builds the stable source reference represented by one model occurrence.
 /// @param model Model whose function manifest and occurrence table own the requested row.
 /// @param occurrence_index Dense row in ProgramSemanticModel::occurrences.
@@ -1022,8 +1182,109 @@ inline void rebuild_semantic_query_index(ProgramSemanticModel& model) {
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Semantic occurrence references a missing function manifest"));
     const auto& function = model.functions[occurrence.function_index];
+    const auto key = std::tuple{occurrence.function_index, occurrence.kind, occurrence.local_id};
+    const auto found = std::ranges::lower_bound(
+        model.node_index, key, {}, [](const SemanticNodeIndexEntry& entry) {
+            return std::tuple{entry.function_index, entry.kind, entry.local_id};
+        });
+    if (found == model.node_index.end() ||
+        std::tie(found->function_index, found->kind, found->local_id) != key ||
+        found->occurrence_index != occurrence_index)
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Semantic occurrence has no canonical node-index row"));
     return StableGlobalDfgNodeRef{function.function_anchor, function.function_content_id,
-                                  occurrence.kind, occurrence.local_id, std::nullopt};
+                                  occurrence.kind, occurrence.local_id, std::nullopt, found->stable_anchor};
+}
+
+/// Builds a content-qualified reference for one persisted CFG edge identity.
+/// @param model Model owning the edge identity and its function manifest.
+/// @param edge_index Dense row in ProgramSemanticModel::cfg_edge_identities.
+/// @return Stable edge reference or invalid_argument if the directory row is inconsistent.
+[[nodiscard]] inline Result<StableGlobalDfgEdgeRef> stable_cfg_edge_reference(
+    const ProgramSemanticModel& model, std::uint32_t edge_index) {
+    if (edge_index >= model.cfg_edge_identities.size())
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Semantic CFG edge index is outside the model"));
+    const auto& edge = model.cfg_edge_identities[edge_index];
+    if (edge.function_index >= model.functions.size() || edge.stable_anchor.empty())
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Semantic CFG edge identity is incomplete"));
+    const auto& function = model.functions[edge.function_index];
+    return StableGlobalDfgEdgeRef{function.function_anchor, function.function_content_id,
+                                  edge.stable_anchor, edge.local_id};
+}
+
+/// Resolves a durable CFG edge reference to its current function-local edge ID.
+/// @param model Model generation that owns the edge directory and current content manifests.
+/// @param edge Stable edge reference produced for an earlier or current model generation.
+/// @return Current local edge ID when owner content and canonical edge identity still match; otherwise no value.
+[[nodiscard]] inline std::optional<GlobalDfgId> resolve_stable_cfg_edge(
+    const ProgramSemanticModel& model, const StableGlobalDfgEdgeRef& edge) {
+    if (edge.function_anchor.empty() || edge.function_content_id.empty())
+        return std::nullopt;
+    const auto function = std::ranges::find(model.functions, edge.function_anchor,
+                                            &SemanticFunctionManifest::function_anchor);
+    if (function == model.functions.end() || function->function_content_id != edge.function_content_id)
+        return std::nullopt;
+    const auto key = std::tuple{function->function_anchor, edge.edge_anchor};
+    if (!edge.edge_anchor.empty() && !model.query_index.stable_cfg_edge_index_rows.empty()) {
+        const auto found = std::ranges::lower_bound(
+            model.query_index.stable_cfg_edge_index_rows, key, {}, [&](std::uint32_t row_index) {
+                const auto& row = model.cfg_edge_identities[row_index];
+                return std::tuple{model.functions[row.function_index].function_anchor, row.stable_anchor};
+            });
+        if (found == model.query_index.stable_cfg_edge_index_rows.end())
+            return std::nullopt;
+        const auto& row = model.cfg_edge_identities[*found];
+        if (std::tuple{model.functions[row.function_index].function_anchor, row.stable_anchor} != key ||
+            row.function_index != static_cast<std::uint32_t>(function - model.functions.begin()))
+            return std::nullopt;
+        return row.local_id;
+    }
+
+    const auto function_index = static_cast<std::uint32_t>(function - model.functions.begin());
+    const auto found = std::ranges::find_if(model.cfg_edge_identities, [&](const auto& row) {
+        return row.function_index == function_index && row.local_id == edge.local_id;
+    });
+    if (found == model.cfg_edge_identities.end() ||
+        (!edge.edge_anchor.empty() && found->stable_anchor != edge.edge_anchor))
+        return std::nullopt;
+    return found->local_id;
+}
+
+/// Creates a durable reference for one interned global-storage identity.
+/// @param model Model owning the canonical global-storage directory.
+/// @param storage_index Dense row in ProgramSemanticModel::global_storage_identities.
+/// @return Stable content-addressed range reference or invalid_argument for an absent/invalid row.
+[[nodiscard]] inline Result<StableGlobalStorageRef> stable_global_storage_reference(
+    const ProgramSemanticModel& model, std::uint32_t storage_index) {
+    if (storage_index >= model.global_storage_identities.size())
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Semantic global-storage index is outside the model"));
+    const auto& storage = model.global_storage_identities[storage_index];
+    if (storage.stable_anchor.empty() || storage.canonical_identity.empty())
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Semantic global-storage identity is incomplete"));
+    return StableGlobalStorageRef{storage.stable_anchor, storage.canonical_identity, storage.stability};
+}
+
+/// Resolves one global-storage reference after snapshot reload or image relocation.
+/// @param model Model whose current range directory is queried.
+/// @param storage Stable range reference containing both its digest and collision-verification material.
+/// @return Current directory row when both canonical identity components match; otherwise no value.
+[[nodiscard]] inline std::optional<std::uint32_t> resolve_stable_global_storage(
+    const ProgramSemanticModel& model, const StableGlobalStorageRef& storage) {
+    const auto& rows = model.query_index.stable_global_storage_index_rows;
+    const auto found = std::ranges::lower_bound(rows, storage.storage_anchor, {}, [&](std::uint32_t row_index) {
+        return model.global_storage_identities[row_index].stable_anchor;
+    });
+    if (found == rows.end())
+        return std::nullopt;
+    const auto& row = model.global_storage_identities[*found];
+    if (row.stable_anchor != storage.storage_anchor || row.canonical_identity != storage.canonical_identity ||
+        row.stability != storage.stability)
+        return std::nullopt;
+    return *found;
 }
 
 /// Bounds whole-program model construction and controls whether recoverable frontiers may be published.

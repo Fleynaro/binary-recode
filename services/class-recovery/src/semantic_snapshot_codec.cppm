@@ -14,6 +14,7 @@ import recode.core.contracts.class_recovery;
 import recode.core.contracts.global_dfg;
 import recode.core.diagnostics;
 import recode.core.function;
+import recode.core.hypothesis;
 import recode.core.identifiers;
 import recode.core.storage_location;
 
@@ -39,6 +40,65 @@ using Json = nlohmann::json;
     return std::ranges::all_of(digest, [](char character) {
         return (character >= '0' && character <= '9') || (character >= 'a' && character <= 'f');
     });
+}
+
+/// Verifies a versioned identity digest against its retained canonical preimage.
+/// @param value Persisted digest string including its versioned type prefix.
+/// @param prefix Identity category/version prefix expected by the table.
+/// @param canonical_material Exact length-framed preimage retained for collision verification.
+/// @return True only when the digest suffix exactly matches the stable project SHA-256 implementation.
+[[nodiscard]] bool valid_identity_digest(std::string_view value, std::string_view prefix,
+                                         std::string_view canonical_material) {
+    if (!value.starts_with(prefix) || value.size() != prefix.size() + 64U)
+        return false;
+    const auto digest = value.substr(prefix.size());
+    return std::ranges::all_of(digest, [](char character) {
+               return (character >= '0' && character <= '9') || (character >= 'a' && character <= 'f');
+           }) && recode::core::hypothesis_digest_hex(canonical_material) == digest;
+}
+
+/// Appends one byte-length-framed identity component using the service's canonical encoding.
+/// @param destination Canonical identity material under construction.
+/// @param value Exact UTF-8 component bytes.
+/// @return No value; the byte length prevents concatenation ambiguity.
+void append_identity_component(std::string& destination, std::string_view value) {
+    destination.append(std::to_string(value.size()));
+    destination.push_back(':');
+    destination.append(value);
+}
+
+/// Appends one invariant decimal integer using the service's canonical identity framing.
+/// @param destination Canonical identity material under construction.
+/// @param value Unsigned identity fact to encode.
+/// @return No value; the decimal representation is length-framed through append_identity_component.
+void append_identity_integer(std::string& destination, std::uint64_t value) {
+    append_identity_component(destination, std::to_string(value));
+}
+
+/// Rebuilds the exact source identity material expected for one persisted function manifest.
+/// @param function Function key and provider mapping facts retained by the snapshot.
+/// @param source_manifest Canonical image mappings that determine whether this function uses an RVA anchor.
+/// @return Exact v1 absolute or v2 module-relative function-anchor preimage.
+[[nodiscard]] std::string expected_function_anchor_material(
+    const SemanticFunctionManifest& function, const SemanticProgramSourceManifest& source_manifest) {
+    const auto* module = semantic_module_for_address(source_manifest, function.function.entry);
+    if (!module) {
+        std::string canonical{"recode.class_recovery.function_anchor.v1"};
+        append_identity_component(canonical, function.function.entity.value());
+        append_identity_component(canonical, function.function.entry.space.name());
+        append_identity_integer(canonical, function.function.entry.offset);
+        return canonical;
+    }
+    std::string canonical{"recode.class_recovery.function_anchor.v2"};
+    append_identity_integer(canonical, source_manifest.target_architecture_identity.has_value() ? 1U : 0U);
+    if (source_manifest.target_architecture_identity)
+        append_identity_component(canonical, *source_manifest.target_architecture_identity);
+    append_identity_component(canonical, module->module_identity);
+    append_identity_component(canonical, module->image_content_id);
+    append_identity_component(canonical, function.function.entry.space.name());
+    append_identity_integer(canonical, function.function.entry.offset - module->load_base.offset);
+    append_identity_component(canonical, function.function.entity.value());
+    return canonical;
 }
 
 /// Encodes a function key as address-space-qualified bytes rather than display text.
@@ -300,7 +360,7 @@ using Json = nlohmann::json;
 /// @param model Immutable semantic relations and their dense source references.
 /// @return Complete JSON value without graph bodies, pointers, or process-local graph versions.
 [[nodiscard]] Json encode_model_value(const ProgramSemanticModel& model) {
-    Json root{{"schema", 19U},
+    Json root{{"schema", 20U},
               {"model_id", model.model_id},
               {"program_identity", model.program_identity},
               {"source_manifest",
@@ -336,6 +396,7 @@ using Json = nlohmann::json;
     for (const auto& function : model.functions)
         functions.push_back(Json{{"key", encode_function_key(function.function)},
                                  {"anchor", function.function_anchor},
+                                 {"anchor_material", function.function_anchor_material},
                                  {"content", function.function_content_id},
                                  {"module_identity", function.module_identity
                                                           ? Json(*function.module_identity) : Json(nullptr)},
@@ -364,7 +425,32 @@ using Json = nlohmann::json;
         node_index.push_back(Json{{"function", entry.function_index},
                                   {"kind", std::to_underlying(entry.kind)},
                                   {"local_id", entry.local_id},
-                                  {"occurrence", entry.occurrence_index}});
+                                  {"occurrence", entry.occurrence_index},
+                                  {"stable_anchor", entry.stable_anchor},
+                                  {"canonical_identity", entry.canonical_identity},
+                                  {"stability", std::to_underlying(entry.stability)}});
+
+    auto& cfg_edge_identities = root["cfg_edge_identities"] = Json::array();
+    for (const auto& edge : model.cfg_edge_identities)
+        cfg_edge_identities.push_back(Json{{"function", edge.function_index}, {"local_id", edge.local_id},
+                                           {"stable_anchor", edge.stable_anchor},
+                                           {"canonical_identity", edge.canonical_identity},
+                                           {"stability", std::to_underlying(edge.stability)}});
+
+    auto& global_storage_identities = root["global_storage_identities"] = Json::array();
+    for (const auto& storage : model.global_storage_identities)
+        global_storage_identities.push_back(Json{{"stable_anchor", storage.stable_anchor},
+                                                 {"canonical_identity", storage.canonical_identity},
+                                                 {"memory_space", storage.memory_space},
+                                                 {"module_identity", storage.module_identity
+                                                      ? Json(*storage.module_identity) : Json(nullptr)},
+                                                 {"module_relative_start", storage.module_relative_start
+                                                      ? Json(*storage.module_relative_start) : Json(nullptr)},
+                                                 {"absolute_start", storage.absolute_start},
+                                                 {"size_bytes", storage.size_bytes},
+                                                 {"stability", std::to_underlying(storage.stability)},
+                                                 {"access_operation_occurrences",
+                                                  storage.access_operation_occurrences}});
 
     auto& exact_groups = root["exact_value_groups"] = Json::array();
     for (const auto& group : model.exact_value_groups)
@@ -668,10 +754,25 @@ using Json = nlohmann::json;
     if (model.external_lifetime_effect_contracts.size() > semantic_external_lifetime_contract_limit)
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Semantic snapshot exceeds the external lifetime contract limit"));
+    std::map<std::string, std::string, std::less<>> function_material_by_anchor;
     for (const auto& function : model.functions) {
         if (function.function_anchor.empty() || function.function_content_id.empty())
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Semantic function manifest has an empty stable identity"));
+        if (!function.function_anchor_material.empty()) {
+            const auto prefix = function.function_anchor.starts_with("psm-function-sha256-v2-")
+                                    ? std::string_view{"psm-function-sha256-v2-"}
+                                    : std::string_view{"psm-function-sha256-v1-"};
+            if (function.function_anchor_material != expected_function_anchor_material(function, model.source_manifest) ||
+                !valid_identity_digest(function.function_anchor, prefix, function.function_anchor_material))
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Semantic function anchor fails source-map or canonical digest validation"));
+            const auto [previous, inserted] = function_material_by_anchor.emplace(
+                function.function_anchor, function.function_anchor_material);
+            if (!inserted && previous->second != function.function_anchor_material)
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Semantic function anchor digest collision is present in snapshot"));
+        }
         const auto* mapped_module = semantic_module_for_address(model.source_manifest, function.function.entry);
         if ((mapped_module &&
              (function.module_identity != mapped_module->module_identity || !function.module_relative_entry ||
@@ -720,11 +821,45 @@ using Json = nlohmann::json;
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Semantic occurrence references a missing semantic domain"));
     }
+    std::map<std::string, std::string, std::less<>> node_material_by_anchor;
     for (std::size_t index = 0; index < model.node_index.size(); ++index) {
         const auto& entry = model.node_index[index];
         if (entry.function_index >= model.functions.size() || entry.occurrence_index >= model.occurrences.size())
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                "Semantic node index contains an out-of-range handle"));
+        const auto& occurrence = model.occurrences[entry.occurrence_index];
+        if ((entry.kind != SemanticNodeKind::value && entry.kind != SemanticNodeKind::operation) ||
+            occurrence.function_index != entry.function_index || occurrence.kind != entry.kind ||
+            occurrence.local_id != entry.local_id)
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Semantic node identity directory disagrees with its occurrence row"));
+        if (entry.stable_anchor.empty() != entry.canonical_identity.empty())
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Semantic node anchor and verification material must be present together"));
+        if (!entry.stable_anchor.empty()) {
+            std::string expected_node_material{"recode.class_recovery.node_identity.v1"};
+            append_identity_component(expected_node_material,
+                                      model.functions[entry.function_index].function_anchor);
+            append_identity_integer(expected_node_material, std::to_underlying(entry.kind));
+            append_identity_component(expected_node_material, entry.canonical_identity);
+            const auto expected_node_role = entry.kind == SemanticNodeKind::operation
+                                                ? std::string_view{"operation"}
+                                                : std::string_view{"value"};
+            if (!entry.canonical_identity.starts_with(expected_node_role) ||
+                !valid_identity_digest(entry.stable_anchor, "psm-node-sha256-v1-", expected_node_material) ||
+                std::to_underlying(entry.stability) >
+                    std::to_underlying(SemanticIdentityStability::absolute_fallback))
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Semantic node anchor fails canonical digest validation"));
+            const auto [previous, inserted] = node_material_by_anchor.emplace(
+                entry.stable_anchor, expected_node_material);
+            if (!inserted)
+                return std::unexpected(Error::make(
+                    DiagnosticCode::invalid_argument,
+                    previous->second == expected_node_material
+                        ? "Semantic node identity directory contains a duplicate canonical anchor"
+                        : "Semantic node identity directory contains a digest collision"));
+        }
         if (index > 0U) {
             const auto& previous = model.node_index[index - 1U];
             if (std::tie(previous.function_index, previous.kind, previous.local_id) >=
@@ -732,6 +867,100 @@ using Json = nlohmann::json;
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                    "Semantic node index is not strictly sorted"));
         }
+    }
+    std::set<std::pair<std::uint32_t, GlobalDfgId>> cfg_edge_keys;
+    std::map<std::string, std::string, std::less<>> cfg_edge_material_by_anchor;
+    for (const auto& edge : model.cfg_edge_identities) {
+        if (edge.function_index >= model.functions.size() || edge.local_id == 0U ||
+            edge.stable_anchor.empty() || edge.canonical_identity.empty() ||
+            std::to_underlying(edge.stability) > std::to_underlying(SemanticIdentityStability::absolute_fallback) ||
+            !cfg_edge_keys.emplace(edge.function_index, edge.local_id).second ||
+            !edge.canonical_identity.starts_with("edge"))
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Semantic CFG edge identity is invalid or duplicated"));
+        std::string expected_edge_material{"recode.class_recovery.cfg_edge.v1"};
+        append_identity_component(expected_edge_material,
+                                  model.functions[edge.function_index].function_anchor);
+        append_identity_component(expected_edge_material, edge.canonical_identity);
+        if (!valid_identity_digest(edge.stable_anchor, "psm-cfg-edge-sha256-v1-", expected_edge_material))
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Semantic CFG edge anchor fails canonical digest validation"));
+        const auto [previous, inserted] = cfg_edge_material_by_anchor.emplace(edge.stable_anchor,
+                                                                               expected_edge_material);
+        if (!inserted)
+            return std::unexpected(Error::make(
+                DiagnosticCode::invalid_argument,
+                previous->second == expected_edge_material
+                    ? "Semantic CFG edge directory contains a duplicate canonical anchor"
+                    : "Semantic CFG edge directory contains a digest collision"));
+    }
+    std::map<std::string, std::string, std::less<>> global_storage_material_by_anchor;
+    std::set<std::string, std::less<>> global_storage_canonical_materials;
+    for (const auto& storage : model.global_storage_identities) {
+        if (storage.memory_space.empty() || storage.size_bytes == 0U ||
+            storage.absolute_start > std::numeric_limits<std::uint64_t>::max() - storage.size_bytes ||
+            storage.module_identity.has_value() != storage.module_relative_start.has_value() ||
+            storage.stable_anchor.empty() || storage.canonical_identity.empty() ||
+            std::to_underlying(storage.stability) >
+                std::to_underlying(SemanticIdentityStability::absolute_fallback) ||
+            !valid_identity_digest(storage.stable_anchor, "psm-global-storage-sha256-v1-",
+                                   storage.canonical_identity) ||
+            !global_storage_canonical_materials.insert(storage.canonical_identity).second)
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Semantic global-storage identity is invalid or duplicated"));
+        if (storage.module_identity) {
+            const auto module = std::ranges::find(model.source_manifest.modules, *storage.module_identity,
+                                                  &SemanticModuleImageMapping::module_identity);
+            if (module == model.source_manifest.modules.end() ||
+                module->load_base.space.name() != storage.memory_space ||
+                *storage.module_relative_start > module->image_size ||
+                storage.size_bytes > module->image_size - *storage.module_relative_start ||
+                module->load_base.offset > std::numeric_limits<std::uint64_t>::max() -
+                                               *storage.module_relative_start ||
+                storage.absolute_start != module->load_base.offset + *storage.module_relative_start ||
+                storage.stability != SemanticIdentityStability::canonical)
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Semantic global-storage range disagrees with its module mapping"));
+        } else if (storage.memory_space != "ram" || storage.module_relative_start ||
+                   storage.stability != SemanticIdentityStability::absolute_fallback) {
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Unmapped semantic global storage must use an absolute RAM range"));
+        }
+        std::string expected_storage_material{"recode.class_recovery.global_storage.v1"};
+        if (storage.module_identity) {
+            const auto module = std::ranges::find(model.source_manifest.modules, *storage.module_identity,
+                                                  &SemanticModuleImageMapping::module_identity);
+            append_identity_component(expected_storage_material, "module-relative");
+            append_identity_component(expected_storage_material, storage.module_identity.value());
+            append_identity_component(expected_storage_material, module->image_content_id);
+            append_identity_component(expected_storage_material, storage.memory_space);
+            append_identity_integer(expected_storage_material, *storage.module_relative_start);
+        } else {
+            append_identity_component(expected_storage_material, "absolute-ram");
+            append_identity_component(expected_storage_material, storage.memory_space);
+            append_identity_integer(expected_storage_material, storage.absolute_start);
+        }
+        append_identity_integer(expected_storage_material, storage.size_bytes);
+        if (storage.canonical_identity != expected_storage_material)
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Semantic global-storage preimage disagrees with its range fields"));
+        for (std::size_t access_index = 0;
+             access_index < storage.access_operation_occurrences.size(); ++access_index) {
+            const auto occurrence_index = storage.access_operation_occurrences[access_index];
+            if (occurrence_index >= model.occurrences.size() ||
+                model.occurrences[occurrence_index].kind != SemanticNodeKind::operation ||
+                (access_index > 0U && storage.access_operation_occurrences[access_index - 1U] >= occurrence_index))
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Semantic global-storage source operations are invalid or unsorted"));
+        }
+        const auto [previous, inserted] = global_storage_material_by_anchor.emplace(
+            storage.stable_anchor, storage.canonical_identity);
+        if (!inserted)
+            return std::unexpected(Error::make(
+                DiagnosticCode::invalid_argument,
+                previous->second == storage.canonical_identity
+                    ? "Semantic global-storage directory contains a duplicate canonical anchor"
+                    : "Semantic global-storage directory contains a digest collision"));
     }
     for (std::size_t index = 0; index < model.exact_value_groups.size(); ++index) {
         const auto& group = model.exact_value_groups[index];
@@ -1215,7 +1444,8 @@ using Json = nlohmann::json;
                                   root.value("schema", 0U) != 12U && root.value("schema", 0U) != 13U &&
                                   root.value("schema", 0U) != 14U && root.value("schema", 0U) != 15U &&
                                   root.value("schema", 0U) != 16U && root.value("schema", 0U) != 17U &&
-                                  root.value("schema", 0U) != 18U && root.value("schema", 0U) != 19U))
+                                  root.value("schema", 0U) != 18U && root.value("schema", 0U) != 19U &&
+                                  root.value("schema", 0U) != 20U))
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Semantic snapshot schema is missing or unsupported"));
     try {
@@ -1284,6 +1514,13 @@ using Json = nlohmann::json;
             function_manifest.function = std::move(function);
             function_manifest.function_anchor = row.at("anchor").get<std::string>();
             function_manifest.function_content_id = row.at("content").get<std::string>();
+            if (schema >= 20U) {
+                if (!row.contains("anchor_material"))
+                    return std::unexpected(Error::make(
+                        DiagnosticCode::invalid_argument,
+                        "Schema-v20 function manifests require anchor collision-verification material"));
+                function_manifest.function_anchor_material = row.at("anchor_material").get<std::string>();
+            }
             if (schema >= 19U) {
                 if (!row.contains("module_identity") || !row.contains("module_relative_entry"))
                     return std::unexpected(Error::make(
@@ -1334,9 +1571,61 @@ using Json = nlohmann::json;
             if (kind > std::to_underlying(SemanticNodeKind::global_memory))
                 return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                                    "Semantic node index contains an unknown node kind"));
-            model.node_index.push_back(SemanticNodeIndexEntry{
+            SemanticNodeIndexEntry entry{
                 row.at("function").get<std::uint32_t>(), static_cast<SemanticNodeKind>(kind),
-                row.at("local_id").get<GlobalDfgId>(), row.at("occurrence").get<std::uint32_t>()});
+                row.at("local_id").get<GlobalDfgId>(), row.at("occurrence").get<std::uint32_t>()};
+            if (schema >= 20U) {
+                if (!row.contains("stable_anchor") || !row.contains("canonical_identity") ||
+                    !row.contains("stability"))
+                    return std::unexpected(Error::make(
+                        DiagnosticCode::invalid_argument,
+                        "Schema-v20 node-index rows require canonical identity records"));
+                const auto stability = row.at("stability").get<std::uint8_t>();
+                if (stability > std::to_underlying(SemanticIdentityStability::absolute_fallback))
+                    return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                       "Semantic node identity has an unknown stability value"));
+                entry.stable_anchor = row.at("stable_anchor").get<std::string>();
+                entry.canonical_identity = row.at("canonical_identity").get<std::string>();
+                entry.stability = static_cast<SemanticIdentityStability>(stability);
+            }
+            model.node_index.push_back(std::move(entry));
+        }
+        if (schema >= 20U) {
+            if (!root.contains("cfg_edge_identities") || !root.at("cfg_edge_identities").is_array() ||
+                !root.contains("global_storage_identities") || !root.at("global_storage_identities").is_array())
+                return std::unexpected(Error::make(
+                    DiagnosticCode::invalid_argument,
+                    "Schema-v20 snapshots require CFG edge and global-storage identity directories"));
+            for (const auto& row : root.at("cfg_edge_identities")) {
+                const auto stability = row.at("stability").get<std::uint8_t>();
+                if (stability > std::to_underlying(SemanticIdentityStability::absolute_fallback))
+                    return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                       "Semantic CFG edge identity has an unknown stability value"));
+                model.cfg_edge_identities.push_back(SemanticCfgEdgeIdentity{
+                    row.at("function").get<std::uint32_t>(), row.at("local_id").get<GlobalDfgId>(),
+                    row.at("stable_anchor").get<std::string>(), row.at("canonical_identity").get<std::string>(),
+                    static_cast<SemanticIdentityStability>(stability)});
+            }
+            for (const auto& row : root.at("global_storage_identities")) {
+                SemanticGlobalStorageIdentity storage;
+                storage.stable_anchor = row.at("stable_anchor").get<std::string>();
+                storage.canonical_identity = row.at("canonical_identity").get<std::string>();
+                storage.memory_space = row.at("memory_space").get<std::string>();
+                if (!row.at("module_identity").is_null())
+                    storage.module_identity = row.at("module_identity").get<std::string>();
+                if (!row.at("module_relative_start").is_null())
+                    storage.module_relative_start = row.at("module_relative_start").get<std::uint64_t>();
+                storage.absolute_start = row.at("absolute_start").get<std::uint64_t>();
+                storage.size_bytes = row.at("size_bytes").get<std::uint64_t>();
+                const auto stability = row.at("stability").get<std::uint8_t>();
+                if (stability > std::to_underlying(SemanticIdentityStability::absolute_fallback))
+                    return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                       "Semantic global-storage identity has an unknown stability value"));
+                storage.stability = static_cast<SemanticIdentityStability>(stability);
+                storage.access_operation_occurrences =
+                    row.at("access_operation_occurrences").get<std::vector<std::uint32_t>>();
+                model.global_storage_identities.push_back(std::move(storage));
+            }
         }
         for (const auto& row : root.at("exact_value_groups"))
             model.exact_value_groups.push_back(
@@ -1790,6 +2079,7 @@ using Json = nlohmann::json;
         auto valid = validate_model_handles(model);
         if (!valid)
             return std::unexpected(valid.error());
+        rebuild_semantic_query_index(model);
         return model;
     } catch (const std::exception&) {
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
