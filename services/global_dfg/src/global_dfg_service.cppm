@@ -7505,7 +7505,7 @@ private:
         return result;
     }
 
-    /// Reports one finite-domain result from the reachable call-graph storage-preservation analysis.
+    /// Reports one finite-domain result from a reachable call-graph preservation analysis.
     struct TargetPreservationSummary final {
         /// True only when every reachable candidate and modeled path preserves the requested slice.
         bool preserves{};
@@ -7673,6 +7673,222 @@ private:
         return result;
     }
 
+    /// Solves whether a complete known call closure can change any byte in one P-code memory space.
+    /// A descending function worklist lets a no-write recursive SCC prove preservation while any local write,
+    /// unknown effect, incomplete CFG, or unresolved call target retracts the fact before it reaches callers.
+    /// @param function Candidate callee whose post-call memory relation is being summarized.
+    /// @param memory_space Requested P-code address space; no value asks for preservation across every space.
+    /// @param maximum_visited_functions Shared query-state allowance for distinct reachable function summaries.
+    /// @param query_policy Target view whose closure and cache identity must remain consistent for this summary.
+    /// @return Revision-keyed preservation fact, bounded work cost, cache status, and any incompleteness reason.
+    [[nodiscard]] TargetPreservationSummary target_preserves_memory_space_locked(
+        const FunctionKey& function, const std::optional<AddressSpaceId>& memory_space,
+        std::size_t maximum_visited_functions, const GlobalDfgQueryPolicy& query_policy) const {
+        struct FunctionSummary final {
+            /// True only when this function has no reachable memory write or unresolved memory effect.
+            bool locally_preserving{};
+            /// Known complete callees whose memory effects must also preserve the queried address space.
+            std::vector<std::string> callees;
+        };
+        TargetPreservationSummary result;
+        telemetry::Span span{"global_dfg.solve_recursive_memory_preservation", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "global_dfg"};
+        span.attribute("recode.global_dfg.memory_summary.memory_space_known", memory_space.has_value());
+        // One finalizer keeps span fields and lifecycle logs consistent across cache, budget, and fixed-point paths.
+        const auto finish = [&](std::string_view outcome) {
+            span.attribute("recode.global_dfg.memory_summary.visited_functions",
+                           static_cast<std::int64_t>(result.visited_functions));
+            span.attribute("recode.global_dfg.memory_summary.cache_hit", result.cache_hit);
+            span.attribute("recode.global_dfg.memory_summary.preserves", result.preserves);
+            span.attribute("recode.global_dfg.memory_summary.incomplete_reason",
+                           result.incomplete_reason.empty() ? "none" : result.incomplete_reason);
+            span.result(outcome);
+            const auto severity = outcome == "ok" ? telemetry::Severity::debug : telemetry::Severity::warning;
+            telemetry::log(severity, "global_dfg",
+                           "Recursive memory preservation summary completed",
+                           std::array{telemetry::Field{"recode.global_dfg.memory_summary.outcome",
+                                                       std::string{outcome}},
+                                      telemetry::Field{"recode.global_dfg.memory_summary.preserves",
+                                                       result.preserves},
+                                      telemetry::Field{"recode.global_dfg.memory_summary.cache_hit",
+                                                       result.cache_hit},
+                                      telemetry::Field{"recode.global_dfg.memory_summary.visited_functions",
+                                                       static_cast<std::int64_t>(result.visited_functions)},
+                                      telemetry::Field{"recode.global_dfg.memory_summary.incomplete_reason",
+                                                       result.incomplete_reason.empty() ? "none"
+                                                                                        : result.incomplete_reason}});
+            return result;
+        };
+
+        const auto root_key = function_key(function);
+        const auto root = functions_.find(root_key);
+        if (root == functions_.end()) {
+            result.incomplete_reason = "candidate_graph_unavailable";
+            return finish("partial");
+        }
+        if (maximum_visited_functions == 0U) {
+            result.incomplete_reason = "call_summary_state_budget";
+            return finish("partial");
+        }
+
+        // The dependency signature pins body revisions and exact target overlays so a changed SCC cannot reuse a
+        // stale no-write fact. The dedicated memory cache keeps its key domain disjoint from register-slice keys.
+        const auto dependency_signature = target_dependency_signature_locked(*root->second, query_policy);
+        const auto memory_space_key = memory_space ? memory_space->name() : std::string{"*"};
+        const auto cache_key = root_key + "/memory-space:" + memory_space_key + "/" + dependency_signature;
+        {
+            std::lock_guard cache_lock{memory_preservation_cache_mutex_};
+            const auto cached = memory_preservation_cache_.find(cache_key);
+            if (cached != memory_preservation_cache_.end()) {
+                result.preserves = cached->second;
+                result.visited_functions = 1U;
+                result.cache_hit = true;
+                return finish("ok");
+            }
+        }
+
+        std::unordered_map<std::string, FunctionSummary> summaries;
+        std::deque<std::string> pending{root_key};
+        while (!pending.empty()) {
+            auto current_key = std::move(pending.front());
+            pending.pop_front();
+            if (summaries.contains(current_key))
+                continue;
+            if (result.visited_functions >= maximum_visited_functions) {
+                result.incomplete_reason = "call_summary_state_budget";
+                return finish("partial");
+            }
+            ++result.visited_functions;
+            const auto graph = functions_.find(current_key);
+            if (graph == functions_.end()) {
+                summaries.emplace(std::move(current_key), FunctionSummary{false, {}});
+                continue;
+            }
+
+            const auto& local = *graph->second;
+            FunctionSummary summary;
+            const auto reachable_blocks = reachable_block_ids(local);
+            std::unordered_map<GlobalDfgId, const GlobalDfgCallBoundary*> calls_by_operation;
+            for (const auto& boundary : local.call_boundaries)
+                calls_by_operation.emplace(boundary.operation, &boundary);
+
+            // A post-call summary needs at least one modeled normal exit; known non-returning functions and
+            // unbounded loops have no ordinary memory state to return to the caller.
+            const bool has_normal_exit = std::ranges::any_of(local.blocks, [&](const GlobalDfgBlock& block) {
+                if (!reachable_blocks.contains(block.id))
+                    return false;
+                if (block.successors.empty())
+                    return true;
+                return std::ranges::any_of(local.call_boundaries, [&](const GlobalDfgCallBoundary& boundary) {
+                    return boundary.block == block.id && boundary.kind == GlobalDfgCallKind::tail;
+                });
+            });
+            const auto source_input = source_inputs_.find(current_key);
+            const bool function_marked_non_returning = source_input != source_inputs_.end() &&
+                                                        source_input->second.function.no_return;
+            const bool entry_is_known_non_returning = known_no_return_entry_keys_.contains(function_entry_key(
+                local.function.entry.space.name(), local.function.entry.offset));
+            // Non-returning targets have no ordinary post-call value, even when their reachable body has no STORE.
+            summary.locally_preserving = !function_marked_non_returning && !entry_is_known_non_returning &&
+                                         !local.cfg_incomplete && !local.has_unmodeled_control_flow && has_normal_exit;
+
+            for (const auto& operation : local.operations) {
+                const auto semantics = recode::core::pcode_operation_semantics(operation.low_pcode.opcode);
+                const auto block = local.operation_blocks.find(operation.id);
+                if (block == local.operation_blocks.end()) {
+                    // Missing block ownership is not evidence that an opaque effect or call is unreachable.
+                    if (semantics.effects.unknown_effect || semantics.effects.writes_memory ||
+                        semantics.effects.may_call || operation.low_pcode.volatile_access)
+                        summary.locally_preserving = false;
+                    continue;
+                }
+                if (!reachable_blocks.contains(block->second))
+                    continue;
+                const auto boundary = calls_by_operation.find(operation.id);
+                const bool known_call = boundary != calls_by_operation.end() && semantics.effects.may_call;
+                const bool memory_space_matches = !memory_space || !operation.low_pcode.memory_space ||
+                                                  operation.low_pcode.memory_space == memory_space;
+
+                // A volatile access can have externally observable memory effects even when its P-code opcode is a
+                // read, so it is a barrier only in the queried space (or when the producer omitted the space).
+                if (operation.low_pcode.volatile_access && memory_space_matches)
+                    summary.locally_preserving = false;
+                // A recognized call is summarized through its complete target set below; treating CALL's generic
+                // opaque effect bit as an unknown write here would prevent every recursive call SCC from converging.
+                if (known_call)
+                    continue;
+                if (semantics.effects.unknown_effect ||
+                    (semantics.effects.writes_memory && memory_space_matches) || semantics.effects.may_call)
+                    summary.locally_preserving = false;
+            }
+
+            for (const auto& nested_call : local.call_boundaries) {
+                if (!local.operation_blocks.contains(nested_call.operation) ||
+                    !reachable_blocks.contains(local.operation_blocks.at(nested_call.operation)))
+                    continue;
+                const auto [nested_targets, residual, revision] =
+                    target_keys_locked(nested_call.id, nested_call, &query_policy);
+                static_cast<void>(revision);
+                if (nested_targets.empty() || residual)
+                    summary.locally_preserving = false;
+                for (const auto& nested_target_key : nested_targets) {
+                    if (!functions_.contains(nested_target_key)) {
+                        summary.locally_preserving = false;
+                        continue;
+                    }
+                    summary.callees.push_back(nested_target_key);
+                    pending.push_back(nested_target_key);
+                }
+            }
+            summaries.emplace(std::move(current_key), std::move(summary));
+        }
+
+        // Preservation is a greatest fixed point: each graph starts with its local no-write fact, then an unsafe
+        // callee removes that fact from every dependent caller. A pure cycle therefore stabilizes as preserving.
+        std::unordered_map<std::string, bool> preserves;
+        std::unordered_map<std::string, std::vector<std::string>> callers_by_callee;
+        std::deque<std::string> unsafe_functions;
+        for (const auto& [current_key, summary] : summaries) {
+            preserves.emplace(current_key, summary.locally_preserving);
+            if (!summary.locally_preserving)
+                unsafe_functions.push_back(current_key);
+            for (const auto& callee_key : summary.callees)
+                callers_by_callee[callee_key].push_back(current_key);
+        }
+        while (!unsafe_functions.empty()) {
+            auto unsafe_key = std::move(unsafe_functions.front());
+            unsafe_functions.pop_front();
+            const auto callers = callers_by_callee.find(unsafe_key);
+            if (callers == callers_by_callee.end())
+                continue;
+            for (const auto& caller_key : callers->second) {
+                auto caller_state = preserves.find(caller_key);
+                if (caller_state == preserves.end() || !caller_state->second)
+                    continue;
+                caller_state->second = false;
+                unsafe_functions.push_back(caller_key);
+            }
+        }
+        const auto root_state = preserves.find(root_key);
+        result.preserves = root_state != preserves.end() && root_state->second;
+
+        // Only completed facts enter the fixed-size cache; budget-limited closure discovery cannot poison a later
+        // query whose shared state allowance is larger.
+        constexpr std::size_t maximum_preservation_cache_entries = 512U;
+        {
+            std::lock_guard cache_lock{memory_preservation_cache_mutex_};
+            if (!memory_preservation_cache_.contains(cache_key)) {
+                if (memory_preservation_cache_order_.size() >= maximum_preservation_cache_entries) {
+                    memory_preservation_cache_.erase(memory_preservation_cache_order_.front());
+                    memory_preservation_cache_order_.pop_front();
+                }
+                memory_preservation_cache_order_.push_back(cache_key);
+            }
+            memory_preservation_cache_.insert_or_assign(cache_key, result.preserves);
+        }
+        return finish("ok");
+    }
+
     /// Resolves a requested storage slice at every modeled terminating exit of one known function.
     /// @param graph Immutable callee graph whose exit state is queried.
     /// @param location Exact register or memory location whose state is requested.
@@ -7838,13 +8054,6 @@ private:
         };
 
         if (location.memory_contents) {
-            if (call_depth >= recursive_call_depth_limit(policy)) {
-                result.has_unresolved_remainder = true;
-                result.incomplete_reason = "call_depth_budget";
-                append_alternative(result, unknown_alternative(call.graph->function, location.storage,
-                                                               "memory summary call-depth budget was exhausted"));
-                return result;
-            }
             /// Combines one callee's known write fragments with the pre-call bytes they leave untouched.
             /// @param callee_alternative Partial fragment map that reaches the callee's incoming memory.
             /// @param caller_alternative Exact caller-side value or complete fragment map before the call.
@@ -7950,6 +8159,80 @@ private:
                                                                    "callee graph is unavailable for memory summary"));
                     continue;
                 }
+
+                // A recursive no-write summary can answer memory queries without following a cycle through nested
+                // exits. This remains valid at the explicit call-depth ceiling because the summary itself is an
+                // iterative, separately budgeted fixed point over the complete candidate closure.
+                const auto remaining_summary_states = policy.maximum_visited_states -
+                    std::min(result.visited_states, policy.maximum_visited_states);
+                auto memory_preservation = target_preserves_memory_space_locked(
+                    target->second->function, location.memory_space, remaining_summary_states, policy);
+                accumulate_nested_cost(memory_preservation.visited_functions);
+                if (memory_preservation.cache_hit)
+                    ++result.summary_cache_hits;
+                if (memory_preservation.preserves) {
+                    const auto remaining_caller_states = policy.maximum_visited_states -
+                        std::min(result.visited_states, policy.maximum_visited_states);
+                    if (remaining_caller_states == 0U) {
+                        result.has_unresolved_remainder = true;
+                        if (result.incomplete_reason.empty())
+                            result.incomplete_reason = "visited_state_budget";
+                        append_alternative(result, unknown_alternative(
+                            call.graph->function, location.storage,
+                            "query budget stopped reading caller memory preserved by the recursive callee closure"));
+                        continue;
+                    }
+                    auto caller_policy = policy;
+                    caller_policy.maximum_visited_states = remaining_caller_states;
+                    std::set<std::string> caller_calls = active_calls;
+                    auto caller_state = resolve_local_locked(
+                        *call.graph,
+                        GlobalDfgProgramPoint{call.boundary->operation, GlobalDfgPointPosition::before,
+                                              call.graph->graph_version},
+                        location, caller_policy, caller_calls, call_depth);
+                    if (!caller_state) {
+                        result.has_unresolved_remainder = true;
+                        if (result.incomplete_reason.empty())
+                            result.incomplete_reason = "caller_memory_base_resolution_failed";
+                        append_alternative(result, unknown_alternative(
+                            call.graph->function, location.storage,
+                            "caller memory before the write-free recursive closure could not be resolved"));
+                        continue;
+                    }
+                    accumulate_nested_cost(caller_state->visited_states);
+                    result.summary_cache_hits += caller_state->summary_cache_hits;
+                    const auto target_guard = "target(" + target_key + ")";
+                    for (auto alternative : caller_state->alternatives) {
+                        alternative.guard = target_guard + " && " + alternative.guard;
+                        alternative.provenance.push_back(GlobalDfgNodeRef{
+                            call.graph->function, call.graph->graph_version, call.boundary->operation, true});
+                        append_alternative(result, std::move(alternative));
+                    }
+                    result.has_unresolved_remainder = result.has_unresolved_remainder ||
+                                                      caller_state->has_unresolved_remainder;
+                    if (result.incomplete_reason.empty() && !caller_state->incomplete_reason.empty())
+                        result.incomplete_reason = caller_state->incomplete_reason;
+                    continue;
+                }
+                if (memory_preservation.incomplete_reason == "call_summary_state_budget") {
+                    result.has_unresolved_remainder = true;
+                    if (result.incomplete_reason.empty())
+                        result.incomplete_reason = memory_preservation.incomplete_reason;
+                    append_alternative(result, unknown_alternative(
+                        call.graph->function, location.storage,
+                        "recursive memory effects exceeded the shared call-summary state budget"));
+                    continue;
+                }
+                if (call_depth >= recursive_call_depth_limit(policy)) {
+                    result.has_unresolved_remainder = true;
+                    if (result.incomplete_reason.empty())
+                        result.incomplete_reason = "call_depth_budget";
+                    append_alternative(result, unknown_alternative(
+                        call.graph->function, location.storage,
+                        "memory summary call-depth budget was exhausted before effects could be resolved"));
+                    continue;
+                }
+
                 const auto reachable_blocks = reachable_block_ids(*target->second);
                 auto target_memory_location = location;
                 bool target_stores_proven_disjoint = false;
@@ -11373,12 +11656,18 @@ private:
     mutable std::unordered_map<std::string, GlobalDfgResolutionResult> resolution_cache_;
     /// FIFO eviction order bounds cached result memory under varied client queries.
     mutable std::deque<std::string> resolution_cache_order_;
-    /// Serializes access to completed call-graph storage-preservation summaries.
+    /// Serializes access to completed register-slice preservation summaries.
     mutable std::mutex target_preservation_cache_mutex_;
-    /// Bounded facts keyed by exact storage and the reachable graph/target revision closure.
+    /// Bounded preservation facts keyed by exact register slice and reachable graph/target revisions.
     mutable std::unordered_map<std::string, bool> target_preservation_cache_;
     /// FIFO eviction order for preservation facts whose dependency signatures are no longer queried.
     mutable std::deque<std::string> target_preservation_cache_order_;
+    /// Serializes access to complete recursive memory-space summaries.
+    mutable std::mutex memory_preservation_cache_mutex_;
+    /// Bounded no-write facts keyed by memory space and reachable graph/target revisions.
+    mutable std::unordered_map<std::string, bool> memory_preservation_cache_;
+    /// FIFO eviction order for memory summaries whose dependency signatures are no longer queried.
+    mutable std::deque<std::string> memory_preservation_cache_order_;
     /// Process-local monotonically increasing graph revision allocator.
     std::atomic<std::uint64_t> next_graph_version_{1U};
     /// Monotonic target-set revision source independent from graph revisions.

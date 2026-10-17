@@ -114,7 +114,11 @@ clients reconstruct the exact call-site path with `materialize_slice_call_contex
 Edge/frontier deduplication includes the context ID so two invocations of one static callee cannot collapse merely
 because their endpoints and omitted compatibility chains match. Nested recursive call-summary expansion has a
 stack-safety ceiling of 256; an explicit slice worklist can still follow a deeper route and marks unresolved
-return-summary branches partial.
+return-summary branches partial. Call-output memory queries also solve a bounded, revision-pinned no-write summary
+over the complete reachable callee closure. A recursive component with complete targets and no writes or unknown
+effects in the queried P-code memory space can return the caller's pre-call bytes without unrolling its cycle. A local
+STORE, volatile access, unresolved target, non-returning function, incomplete CFG, or opaque effect prevents that
+shortcut; the ordinary memory resolver keeps its prior conservative behavior.
 `forward_slice_many` and `backward_slice_many` accept multiple roots and run them through one worklist and one
 context-sensitive visited set. They return the same union of per-root dependencies while avoiding repeated visits to
 shared cones; their common state budget and target snapshot apply to the whole batch. Existing single-root methods

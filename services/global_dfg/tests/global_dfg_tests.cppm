@@ -4550,6 +4550,144 @@ TEST(GlobalDfgMemory, KnownCalleeStoreInvalidatesCallerMemoryValue) {
     }));
 }
 
+/// Verifies recursive call cycles preserve caller memory only when every reachable SCC member is write-free.
+/// The positive case must converge despite a shallow call-depth bound; the negative case rejects a cycle containing
+/// one local STORE so an apparent recursive fixed point cannot justify reusing caller bytes.
+TEST(GlobalDfgMemory, RecursiveNoWriteSccPreservesCallerMemoryAndWriterRemainsUnknown) {
+    constexpr std::uint64_t read_first_entry = 0x4b00U;
+    constexpr std::uint64_t read_second_entry = 0x4b10U;
+    constexpr std::uint64_t write_first_entry = 0x4b20U;
+    constexpr std::uint64_t write_second_entry = 0x4b30U;
+    constexpr std::uint64_t root_entry = 0x4b40U;
+    constexpr std::uint64_t memory_address = 0x700U;
+    const auto memory_location = GlobalDfgLocation{storage("const", memory_address, 4U), true,
+                                                   AddressSpaceId{"ram"}};
+
+    /// Builds one recursive call member with an optional write to the queried address space.
+    /// @param name Stable fixture label used for every instruction identity in this member.
+    /// @param entry Entry address that identifies this isolated function graph.
+    /// @param target Direct target address of the next recursive member.
+    /// @param writes_memory True when this member overwrites the queried RAM range before recursing.
+    /// @return Low-P-code function with one recursive call and one normal exit.
+    const auto make_member = [&](std::string name, std::uint64_t entry, std::uint64_t target,
+                                 bool writes_memory) {
+        FlowInfo call_flow;
+        call_flow.kind = FlowKind::call;
+        call_flow.target = Address{AddressSpaceId{"ram"}, target};
+        call_flow.has_fallthrough = true;
+        std::vector<Instruction> instructions;
+        if (writes_memory) {
+            instructions.push_back(one_operation_instruction(
+                name, "ram", entry,
+                operation(PcodeOpcode::store, std::nullopt,
+                          {storage("const", 1U), storage("const", memory_address, 8U),
+                           storage("const", 0x99U, 4U)}, memory_space("ram"))));
+        }
+        const auto call_address = entry + (writes_memory ? 1U : 0U);
+        instructions.push_back(one_operation_instruction(
+            name, "ram", call_address,
+            operation(PcodeOpcode::call, std::nullopt, {storage("const", target)}), call_flow));
+        instructions.push_back(one_operation_instruction(
+            name, "ram", call_address + 1U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}), return_flow()));
+        return function_input(name, "ram", entry, std::move(instructions));
+    };
+
+    /// Builds a caller that seeds a global range before invoking one recursive component.
+    /// @param name Stable fixture label used in the caller's instruction identities.
+    /// @param entry Entry address separating this caller from other fixture graphs.
+    /// @param target Direct entry address of the recursive component under test.
+    /// @return Caller whose memory state can be queried at the call boundary.
+    const auto make_root = [&](std::string name, std::uint64_t entry, std::uint64_t target) {
+        FlowInfo call_flow;
+        call_flow.kind = FlowKind::call;
+        call_flow.target = Address{AddressSpaceId{"ram"}, target};
+        call_flow.has_fallthrough = true;
+        return function_input(
+            name, "ram", entry,
+            {one_operation_instruction(name, "ram", entry,
+                                       operation(PcodeOpcode::store, std::nullopt,
+                                                 {storage("const", 1U), storage("const", memory_address, 8U),
+                                                  storage("const", 0x77U, 4U)}, memory_space("ram"))),
+             one_operation_instruction(name, "ram", entry + 1U,
+                                       operation(PcodeOpcode::call, std::nullopt,
+                                                 {storage("const", target)}), call_flow),
+             one_operation_instruction(name, "ram", entry + 2U,
+                                       operation(PcodeOpcode::return_op, std::nullopt,
+                                                 {storage("const", 0U)}), return_flow())});
+    };
+
+    const std::array inputs{
+        make_member("recursive_read_first", read_first_entry, read_second_entry, false),
+        make_member("recursive_read_second", read_second_entry, read_first_entry, false),
+        make_member("recursive_write_first", write_first_entry, write_second_entry, false),
+        make_member("recursive_write_second", write_second_entry, write_first_entry, true),
+        make_root("recursive_memory_root", root_entry, read_first_entry),
+        make_root("recursive_memory_writer_root", root_entry + 0x10U, write_first_entry)};
+    GlobalDataFlowService service;
+    telemetry::SpanCaptureScope spans;
+    const auto published = service.build_functions(inputs);
+    ASSERT_TRUE(published) << published.error().message;
+    ASSERT_EQ(published->size(), inputs.size());
+
+    /// Finds the root call by matching its raw direct target, keeping test assertions independent of generated IDs.
+    /// @param graph Published graph whose call boundaries are inspected.
+    /// @param target Direct entry address of the selected recursive component.
+    /// @return Stable call-site ID or an empty string if the fixture did not publish the expected boundary.
+    const auto root_call = [&](const GlobalDfgLocalGraph& graph, std::uint64_t target) {
+        const auto call = find_direct_call(graph, target);
+        return call ? call->id : std::string{};
+    };
+    const auto read_root = std::ranges::find_if(*published, [](const auto& graph) {
+        return graph->function.entry.offset == root_entry;
+    });
+    const auto write_root = std::ranges::find_if(*published, [](const auto& graph) {
+        return graph->function.entry.offset == root_entry + 0x10U;
+    });
+    ASSERT_NE(read_root, published->end());
+    ASSERT_NE(write_root, published->end());
+    const auto read_call = root_call(**read_root, read_first_entry);
+    const auto write_call = root_call(**write_root, write_first_entry);
+    ASSERT_FALSE(read_call.empty());
+    ASSERT_FALSE(write_call.empty());
+
+    GlobalDfgQueryPolicy shallow_policy;
+    shallow_policy.maximum_call_depth = 1U;
+    const auto preserved = service.resolve_call_output(read_call, memory_location, shallow_policy);
+    ASSERT_TRUE(preserved);
+    EXPECT_FALSE(preserved->has_unresolved_remainder) << preserved->incomplete_reason;
+    ASSERT_EQ(preserved->alternatives.size(), 1U);
+    EXPECT_EQ(preserved->alternatives.front().value.kind, GlobalDfgValueKind::constant);
+    EXPECT_EQ(preserved->alternatives.front().value.constant_value, 0x77U);
+    EXPECT_FALSE(preserved->alternatives.front().provenance.empty());
+    const auto cached_preserved = service.resolve_call_output(read_call, memory_location, shallow_policy);
+    ASSERT_TRUE(cached_preserved);
+    EXPECT_FALSE(cached_preserved->has_unresolved_remainder) << cached_preserved->incomplete_reason;
+    EXPECT_GT(cached_preserved->summary_cache_hits, 0U)
+        << "A completed recursive no-write fact should be reused under the same graph and target revisions";
+
+    const auto clobbered = service.resolve_call_output(write_call, memory_location, shallow_policy);
+    ASSERT_TRUE(clobbered);
+    EXPECT_TRUE(clobbered->has_unresolved_remainder);
+    EXPECT_TRUE(std::ranges::any_of(clobbered->alternatives, [](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::unknown;
+    })) << "A STORE anywhere in the recursive closure must block caller-memory preservation";
+
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const auto& span) {
+        return span.name == "global_dfg.solve_recursive_memory_preservation";
+    })) << "Recursive memory summary solving must remain observable at the aggregate boundary";
+
+    // Replacing the direct target with the writing SCC changes the reachable dependency signature and must retract
+    // the old no-write proof instead of reusing a cache entry produced for the read-only component.
+    ASSERT_TRUE(service.update_call_targets(read_call, {inputs[2U].function.key}, false));
+    const auto after_target_change = service.resolve_call_output(read_call, memory_location, shallow_policy);
+    ASSERT_TRUE(after_target_change);
+    EXPECT_TRUE(after_target_change->has_unresolved_remainder);
+    EXPECT_TRUE(std::ranges::any_of(after_target_change->alternatives, [](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::unknown;
+    }));
+}
+
 /// Verifies predecessor-aware memory resolution returns a guarded source for each branch-local must-alias store.
 /// The join has no single dominating store, so retaining both edge-specific contents protects conditional memory flow.
 TEST(GlobalDfgMemory, DiamondJoinRetainsBothGuardedStores) {

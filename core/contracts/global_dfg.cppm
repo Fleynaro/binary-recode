@@ -732,7 +732,7 @@ struct GlobalDfgResolutionResult final {
     bool has_unresolved_remainder{};
     /// Number of unique states examined by the bounded resolver.
     std::size_t visited_states{};
-    /// Number of call-graph storage-preservation summaries served from the revision-keyed cache.
+    /// Number of register-slice or memory-effect preservation summaries served from the revision-keyed cache.
     std::size_t summary_cache_hits{};
     /// Stable reason code for an incomplete result, or empty when no budget/remainder was hit.
     std::string incomplete_reason;

@@ -26,8 +26,13 @@ The source modules implement a Low P-code-only function graph builder and a read
   address expressions into one symbolic base and signed displacement, so routes such as `p + 0x20 - 4` match
   `p + 0x1c` without conflating distinct dynamic bases. Register-preservation summaries use a descending worklist over the
   reachable call graph, with bounded cache entries keyed by transitive graph and target revisions; recursive cycles
-  converge unless a member writes the queried storage. Value-specific output and MemorySSA still use bounded
-  recursive queries. Global slices preserve storage/call/guard context and return typed dependency edges. Its
+  converge unless a member writes the queried storage. Call-output memory queries also use a separate bounded
+  no-write fixed point over the reachable call closure, keyed by P-code memory space and graph/target revisions; a
+  complete recursive SCC with no local writes or unknown effects can preserve caller memory without recursive exit
+  expansion. Any store in the queried space, volatile access, unresolved target, incomplete CFG, non-returning
+  target, or opaque effect keeps the conservative resolver path. Value-specific output and other MemorySSA queries
+  still use bounded recursive resolution. Global slices preserve storage/call/guard context and return typed
+  dependency edges. Its
   `backward_value_flow` and `forward_value_flow` queries additionally propagate selected bit intervals through
   reviewed P-code transfer rules, range-projected memory components, and resolver-proven call argument/return links.
   They keep arithmetic influence separate from bit equality, preserve P-code/memory/call witnesses, and use the

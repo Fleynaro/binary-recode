@@ -2622,3 +2622,87 @@ Implement an iterative Global DFG input-summary solver that converges across rec
 - Added explicit telemetry assertions to the large mutual-recursion test: the component-index span reports 2,000 functions and one SCC before and after consumer removal. The focused case passed (command 51.5 seconds including dependent module rebuild; CTest 0.44 seconds).
 - Re-ran .\build.bat global_dfg --test --snapshot-mode=verify after that test-only change; all 161 GoogleTests passed (CTest 7.80 seconds; wrapper 10.34 seconds). The full Class Recovery VERIFY run remains applicable because no Global DFG service or Class Recovery source changed after it.
 - Final G06 checkpoint wall time is approximately 38 minutes. Build/test command durations total approximately 10 minutes 30 seconds; investigation, editing, report inspection, and final review account for about 27 minutes 30 seconds by subtraction. No broad project suite, formatter, or static-analysis command was run.
+
+## Milestone 2026-10-17 14:02 UTC - Continue G06 with recursive return and memory effects
+
+### Task Statement
+
+Continue the Program Semantic Model implementation by extending the recently stabilized recursive input-summary work to remaining recursive call/value/memory effects and matched continuation paths described by G06/P8. Preserve caller/callsite identity, explicit uncertainty for unresolved targets and budgets, and exact route evidence. Add focused regression tests and update snapshots only after reviewing graph changes.
+
+### Execution Timeline
+
+- 2026-10-17 14:02 UTC: Began immediately after checkpoint commit 912e863f. Inspect P8, current return/memory summary solvers, recursion limits, and existing regressions to select the next implementation slice.
+
+### Implementation Details
+
+- Investigation in progress.
+
+### Problems and Resolutions
+
+- No new issue identified yet.
+### Milestone 2026-10-17 14:12 UTC - Add recursive no-write memory summaries
+
+#### Task Statement
+Extend the G06 recursive summary work beyond input-use and register preservation. Add a bounded, revision-pinned interprocedural memory-effect summary so recursive call closures with complete targets and no relevant writes can preserve the caller's memory value. Keep unknown writes, residual targets, non-returning functions, incomplete control flow, and state-budget limits conservative. Add focused positive and negative tests and telemetry, then validate the Global DFG and dependent Class Recovery suites.
+
+#### Execution Timeline
+- 14:02 UTC: Confirmed checkpoint commit `912e863f` and inspected memory resolution, register-preservation fixed points, P-code effect classifications, and current memory tests.
+- 14:07 UTC: Added a positive no-write mutual-recursion test and a negative recursive writer test.
+- 14:08-14:09 UTC: First focused build failed after about 94 seconds because the new fixture tried to read a display name from `FunctionKey`; changed fixture lookup to use distinct entry addresses and fixed the root-builder arguments.
+- 14:10 UTC: Added the iterative memory-space preservation solver, caller-state shortcut, cache reuse, and structured span/log fields.
+- 14:11 UTC: The focused Global DFG test passed after about 64 seconds of incremental C++ module compilation and execution.
+- 14:12 UTC: Tightened the summary to reject non-returning functions and functions without a modeled normal exit; checking the final focused suites remains in progress.
+
+#### Implementation Details
+- Added `target_preserves_memory_space_locked` in [global_dfg_service.cppm](../services/global_dfg/src/global_dfg_service.cppm). It discovers only reachable call targets, rejects residual targets and opaque/volatile/write effects in the selected P-code memory space, and computes a descending fixed point so a write-free recursive SCC converges without host recursion.
+- The memory summary cache shares the bounded 512-entry preservation cache with a disjoint `memory-space:` key namespace and includes the transitive graph/target revision signature. Budget-limited discovery is never cached.
+- `resolve_call_output_locked` now checks the complete memory-space summary before applying its recursive call-depth cutoff. A proven no-write closure resolves the caller's pre-call memory and retains target guard and call-site provenance. Calls with an unproven effect keep the existing conservative resolver path.
+- Added `RecursiveNoWriteSccPreservesCallerMemoryAndWriterRemainsUnknown` in [global_dfg_tests.cppm](../services/global_dfg/tests/global_dfg_tests.cppm). It checks a mutual-recursion closure with `maximum_call_depth=1`, then verifies that adding a STORE in a recursive member produces Unknown rather than caller-memory reuse.
+- Added aggregate span `global_dfg.solve_recursive_memory_preservation` and a bounded structured debug record for outcome, completion reason, cache status, and visited-function count.
+- Updated [Global DFG README](../services/global_dfg/README.md) and [source-module README](../services/global_dfg/src/README.md) with the summary contract and conservative boundaries.
+
+#### Problems and Resolutions
+- The first test build exposed an invalid assumption that `FunctionKey` carries a display name. The function name belongs to `FunctionSnapshot`; the fixture now uses unique entry offsets to identify the two callers.
+- Review found that a write-free infinite loop or known non-returning target must not produce a post-call memory value. The summary now requires a reachable normal exit and rejects `function.no_return` before it can prove preservation.
+- Review also found that an effectful operation without a CFG block mapping must not be silently treated as unreachable; missing ownership now invalidates preservation for opaque effects, writes, calls, or volatile operations.
+
+#### Validation
+- Failed command: `build.bat global_dfg --test --snapshot-mode=verify --gtest_filter=GlobalDfgMemory.RecursiveNoWriteSccPreservesCallerMemoryAndWriterRemainsUnknown`; the first attempt failed at test compilation due to the `FunctionKey.name` assumption. The command ran about 94 seconds, mostly module compilation.
+- Passed command: same focused Global DFG build/test after correcting the fixture and adding the summary implementation; CTest passed `global_dfg_tests` in 0.42 seconds after about 64 seconds of incremental module compilation.
+- `git diff --check` passed before the final no-return/normal-exit tightening; final focused Global DFG and Class Recovery verification are still pending.
+
+#### Performance and Process Reflection
+- Wall-clock time for this milestone is approximately 10 minutes so far (14:02-14:12 UTC). Editing, code inspection, and test setup were interleaved; exact split is not separately measured.
+- The first C++ module build reconfigured CMake and spent most time rebuilding imported module dependencies; the second build reused the configured tree but still rebuilt dependent test modules. Each build invocation was made once for its outcome.
+- No parallel agents or worktree conflicts occurred. A more effective next loop is to finish the fixture's final shape before compiling, because the first attempt spent roughly 94 seconds compiling before finding the test-only field mistake.
+
+#### Final Outcome
+- The recursive memory no-write summary and focused regression fixture are implemented. This milestone is not complete until the final Global DFG suite, dependent Class Recovery suite, diff review, and report update pass. The broader G06 work, including recursive return/effect summaries and raw-versus-generated differential coverage, remains open.
+### Milestone closeout 2026-10-17 14:27 UTC
+
+#### Execution Timeline Update
+- 14:12 UTC: The first full Global DFG build after adding the no-return guard failed because `GlobalDfgLocalGraph::function` is a `FunctionKey` and does not carry function metadata. Switched to the service's alias-safe no-return index; a final review also added the exact source-function no-return fact for mixed aliases.
+- 14:14-14:17 UTC: Full Global DFG and Class Recovery suites passed after the no-return correction.
+- 14:17-14:19 UTC: Added cache-hit and call-target-change invalidation assertions to the recursive memory fixture; the full Global DFG test target passed.
+- 14:19-14:23 UTC: Separated memory-summary cache storage from register summaries, updated the `summary_cache_hits` contract comment, and reran both Global DFG and Class Recovery suites successfully.
+- 14:23-14:27 UTC: Raised partial-summary lifecycle logs to WARN, repeated both suites, reviewed the final diff, and ran `git diff --check` successfully.
+
+#### Validation Update
+- `.\build.bat global_dfg --test --snapshot-mode=verify` was run six times during this milestone: one compile failure at about 8 seconds due to the incorrect `FunctionKey.no_return` access, followed by five successful CTest runs. The final run took about 90 seconds including incremental module compilation; `global_dfg_tests` passed in 8.36 seconds.
+- The focused `.\build.bat global_dfg --test --snapshot-mode=verify --gtest_filter=GlobalDfgMemory.RecursiveNoWriteSccPreservesCallerMemoryAndWriterRemainsUnknown` was run twice: the first compilation failed after about 94 seconds due to the fixture's `FunctionKey.name` assumption; the corrected run passed after about 64 seconds of incremental module compilation and test execution.
+- `.\build.bat class_recovery --test --snapshot-mode=verify` was run four times, all passed. The final run took about 81 seconds including rebuilding dependent C++ modules; `class_recovery_tests` passed in 9.60 seconds and `class_recovery_mermaid_validation` passed in 11.56 seconds.
+- `git diff --check` passed. Its only messages were Git's expected LF-to-CRLF working-copy warnings for the edited test and task report.
+- Formatting and static-analysis wrappers were not run, in accordance with the repository's explicit instruction not to run them unless requested. The full-project test suite was not run because this milestone changes Global DFG call-output memory resolution and its direct Class Recovery consumer only.
+
+#### Performance and Process Reflection Update
+- This milestone took about 25 minutes wall-clock from the 14:02 checkpoint to 14:27 UTC. Roughly 17 minutes were spent waiting for repeated C++ module builds and test runs, about 6 minutes investigating/editing, and about 2 minutes reviewing and recording results; these are estimates from tool durations and timestamps.
+- Two compile failures cost about 102 seconds total. One came from using display-name metadata on `FunctionKey`; the second came from assuming local graph keys carried no-return metadata. Both were corrected before the final successful runs.
+- Validation was repeated four times for Class Recovery and six times for the full Global DFG target as the service contract, cache separation, fixture assertions, and final no-return/logging guards changed. The repeated builds were directly tied to those changes; a single final run could not have validated earlier intermediate logic as it evolved.
+- The first build also reconfigured the existing CMake tree and verified the already-installed vcpkg packages. No package download, worktree conflict, rebase, or blocked-file delay occurred. No parallel agents were used.
+- For a similar change, finalizing the fixture and edge-case contract before compiling would avoid the two test-shape retries. The module build dominates elapsed time, so separate source-only edits from contract/BMI edits and reserve one full dependent-suite pass for the stable final version.
+
+#### Final Outcome Update
+- Completed this milestone: recursive no-write memory closures now converge iteratively, return caller pre-call memory under a complete bounded proof, cache results separately from register summaries, invalidate facts through graph/target revisions, preserve target guards and call-site provenance, and emit spans plus structured completion/failure logs.
+- Regression coverage now checks positive mutual recursion under a shallow call-depth bound, a recursive writer that must remain Unknown, cache reuse, and proof invalidation when the root target changes to the writing SCC.
+- Final relevant suites pass: full Global DFG CTest target and both Class Recovery CTest targets, including Mermaid validation.
+- This is a conservative memory-space summary: any relevant STORE blocks the shortcut, even when a range-specific alias proof could show it is disjoint. Recursive return-value/memory-fragment summaries, matched continuation solving, and raw-versus-generated differential coverage remain open in G06/P8; the overall Program Semantic Model goal is therefore still in progress.
