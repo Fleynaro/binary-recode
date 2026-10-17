@@ -443,6 +443,112 @@ export [[nodiscard]] std::string render_semantic_model_report(
                    << (contract.may_end_any_object_lifetime ? "yes" : "no") << " |\n";
         output << "\n";
     }
+    std::vector<std::size_t> profiled_functions;
+    for (std::size_t index = 0U; index < model.functions.size(); ++index) {
+        const auto& function = model.functions[index];
+        if (function.calling_convention_profile || function.machine_effect_profile || function.memory_big_endian)
+            profiled_functions.push_back(index);
+    }
+    if (!profiled_functions.empty()) {
+        /// Formats one profile storage row without resolving processor names or guessing register aliases.
+        /// @param storage Exact byte-addressed storage copied from the source graph profile.
+        /// @return Stable address-space, offset, and byte-width label.
+        const auto profile_storage_label = [](const recode::core::StorageLocation& storage) {
+            return storage.space.name() + ":0x" + std::format("{:x}", storage.offset) + ":" +
+                   std::to_string(storage.size);
+        };
+        /// Renders one slot collection while preserving logical positions and physical value classes.
+        /// @param slots ABI register alternatives captured for arguments or return values.
+        /// @return Compact list of ordinal, value class, and exact physical storage rows.
+        const auto profile_slot_label = [&](std::span<const recode::core::AbiRegisterSlot> slots) {
+            std::string rendered;
+            for (const auto& slot : slots) {
+                if (!rendered.empty())
+                    rendered += ", ";
+                std::string_view value_class{"unknown"};
+                switch (slot.value_class) {
+                    case recode::core::AbiValueClass::integer_or_pointer: value_class = "integer/pointer"; break;
+                    case recode::core::AbiValueClass::floating_point: value_class = "floating"; break;
+                    case recode::core::AbiValueClass::vector: value_class = "vector"; break;
+                }
+                rendered += std::format("{}:{}@{}", slot.ordinal, value_class,
+                                        profile_storage_label(slot.storage));
+            }
+            return rendered.empty() ? std::string{"none"} : rendered;
+        };
+        /// Renders an ordered list of preserved or volatile physical ranges.
+        /// @param storage_ranges Exact machine ranges classified by the captured call-effect profile.
+        /// @return Comma-separated storage labels or `none` when no ranges were supplied.
+        const auto profile_storage_list = [&](std::span<const recode::core::StorageLocation> storage_ranges) {
+            std::string rendered;
+            for (const auto& storage : storage_ranges) {
+                if (!rendered.empty())
+                    rendered += ", ";
+                rendered += profile_storage_label(storage);
+            }
+            return rendered.empty() ? std::string{"none"} : rendered;
+        };
+        output << "## Captured per-function machine profiles\n\n"
+                  "These are the exact ABI, call-effect, and byte-order facts retained from each source graph. They "
+                  "are machine inputs, not inferred source-language prototypes. Storage labels use `space:offset:size` "
+                  "in bytes.\n\n"
+                  "| Function | Memory byte order | ABI calling convention | Machine call effects |\n"
+                  "|---|---|---|---|\n";
+        const auto sampled_profiles = sample_indexes(profiled_functions.size());
+        for (const auto sample_index : sampled_profiles) {
+            const auto& function = model.functions[profiled_functions[sample_index]];
+            const auto& key = function.function;
+            std::string abi_text{"unknown"};
+            if (function.calling_convention_profile) {
+                const auto& profile = *function.calling_convention_profile;
+                std::string preserved;
+                for (const auto& storage : profile.callee_preserved_registers) {
+                    if (!preserved.empty())
+                        preserved += ", ";
+                    preserved += profile_storage_label(storage);
+                }
+                abi_text = std::format(
+                    "{} ({})<br/>arguments: {}<br/>returns: {}<br/>preserved: {}<br/>shadow: {} B; "
+                    "first stack argument: +{} B; alignment: {} B; variadic FP mirror: {}",
+                    profile.id, profile.compiler_spec_id,
+                    profile_slot_label(profile.argument_register_slots),
+                    profile_slot_label(profile.return_register_slots),
+                    preserved.empty() ? std::string{"none"} : preserved, profile.shadow_space_bytes,
+                    profile.first_stack_argument_offset_from_entry_sp, profile.stack_argument_alignment,
+                    profile.variadic_float_register_mirror ? "yes" : "no");
+            }
+            std::string effect_text{"unknown"};
+            if (function.machine_effect_profile) {
+                const auto& profile = *function.machine_effect_profile;
+                std::string write_rules;
+                for (const auto& rule : profile.register_write_rules) {
+                    if (!write_rules.empty())
+                        write_rules += ", ";
+                    const auto mode = rule.mode == GlobalDfgRegisterWriteMode::zero_extend_high_bits
+                                          ? "zero extend" : "preserve unwritten";
+                    write_rules += profile_storage_label(rule.written_storage) + " -> " +
+                                   profile_storage_label(rule.full_storage) + " (" + mode + ")";
+                }
+                effect_text = std::format(
+                    "{}; established: {}; return address: {} B; stack pointer: {}; preserved: {}; volatile: {}; "
+                    "register writes: {}",
+                    profile.id, profile.convention_is_established ? "yes" : "no",
+                    profile.return_address_size ? std::to_string(*profile.return_address_size) : "unknown",
+                    profile.stack_pointer ? profile_storage_label(*profile.stack_pointer) : "unknown",
+                    profile_storage_list(profile.preserved_storage), profile_storage_list(profile.volatile_storage),
+                    write_rules.empty() ? std::string{"none"} : write_rules);
+            }
+            const auto byte_order = function.memory_big_endian
+                                        ? (*function.memory_big_endian ? "big-endian" : "little-endian")
+                                        : "unknown";
+            output << "| `" << escape_markdown_table_cell(key.entity.value()) << "` at `"
+                   << escape_markdown_table_cell(recode::core::format_address(key.entry)) << "` | " << byte_order
+                   << " | " << escape_markdown_table_cell(abi_text) << " | "
+                   << escape_markdown_table_cell(effect_text) << " |\n";
+        }
+        emit_sampling_note(profiled_functions.size(), sampled_profiles.size());
+        output << "\n";
+    }
     output << "The source sketches below are independent fixture explanations. Only the raw Low P-code and graph "
               "records supply machine evidence. Stable node IDs are function-content-qualified in the model even "
               "though the report shortens them for readability.\n\n";
@@ -2034,10 +2140,32 @@ export void verify_semantic_reports(
     return true;
 }
 
+/// Removes typed function profiles to construct the immediately preceding schema-v17 boundary.
+/// @param snapshot Deterministic schema-v18 JSON emitted by the production semantic snapshot encoder.
+/// @return Schema-v17 bytes with all prior fields retained, or no value when the source shape is stale.
+export [[nodiscard]] std::optional<std::string> schema_v17_snapshot_from_v18(std::string snapshot) {
+    if (snapshot.find("\"schema\":18") == std::string::npos ||
+        !erase_json_property(snapshot, "calling_convention_profile") ||
+        !erase_json_property(snapshot, "machine_effect_profile") ||
+        !erase_json_property(snapshot, "memory_big_endian"))
+        return std::nullopt;
+    const auto marker = snapshot.find("\"schema\":18");
+    if (marker == std::string::npos)
+        return std::nullopt;
+    snapshot.replace(marker, std::string_view{"\"schema\":18"}.size(), "\"schema\":17");
+    return snapshot;
+}
+
 /// Removes machine-data content identities to construct the immediately preceding schema-v16 boundary.
-/// @param snapshot Deterministic schema-v17 JSON emitted by the production semantic snapshot encoder.
+/// @param snapshot Deterministic schema-v18 JSON emitted by the production semantic snapshot encoder.
 /// @return Schema-v16 bytes with all prior fields retained, or no value when the source shape is stale.
 export [[nodiscard]] std::optional<std::string> schema_v16_snapshot_from_v17(std::string snapshot) {
+    if (snapshot.find("\"schema\":18") != std::string::npos) {
+        auto schema_v17 = schema_v17_snapshot_from_v18(std::move(snapshot));
+        if (!schema_v17)
+            return std::nullopt;
+        snapshot = std::move(*schema_v17);
+    }
     if (snapshot.find("\"schema\":17") == std::string::npos ||
         !erase_json_property(snapshot, "image_content_id"))
         return std::nullopt;
@@ -2626,7 +2754,7 @@ TEST(ClassRecoveryHypothesisTest, ReplacesAndRemovesSameTypeAndFieldLayoutHypoth
 
     const auto encoded = service->encode_snapshot(**applied);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":17"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":18"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->model_id, (*applied)->model_id);
@@ -2952,6 +3080,116 @@ TEST(ClassRecoveryIdentityTest, MachineEffectProfileChangeInvalidatesFunctionCon
     EXPECT_NE((*original_model)->model_id, (*replacement_model)->model_id);
 }
 
+/// Verifies ABI, machine-effect, and byte-order assumptions remain directly queryable after graph eviction.
+/// The graph's content digest alone is not an inspectable substitute for the concrete rules clients need to review.
+TEST(ClassRecoverySnapshotTest, PersistsInspectableFunctionMachineProfiles) {
+    telemetry::SpanCaptureScope spans;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    const auto abi_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(abi_result) << abi_result.error().message;
+    ASSERT_TRUE(abi_result->has_value());
+
+    constexpr std::uint64_t entry = 0x80faf0U;
+    auto input = arithmetic_fixture(entry);
+    input.calling_convention_profile = **abi_result;
+    input.memory_big_endian = false;
+    GlobalDfgMachineEffectProfile effect_profile;
+    effect_profile.id = "fixture-machine-effect-v1";
+    effect_profile.return_address_size = 8U;
+    effect_profile.stack_pointer = StorageLocation{"register", 0x20U, 8U};
+    effect_profile.preserved_storage.push_back(StorageLocation{"register", 0x30U, 8U});
+    effect_profile.volatile_storage.push_back(StorageLocation{"register", 0x08U, 8U});
+    effect_profile.register_write_rules.push_back(GlobalDfgRegisterWriteRule{
+        StorageLocation{"register", 0x08U, 4U}, StorageLocation{"register", 0x08U, 8U},
+        GlobalDfgRegisterWriteMode::zero_extend_high_bits});
+    effect_profile.convention_is_established = true;
+    input.effect_profile = effect_profile;
+    const auto graph = global_dfg->build_function(input);
+    ASSERT_TRUE(graph) << graph.error().message;
+
+    const auto model = service->build(*global_dfg, "inspectable-machine-profile-v1");
+    ASSERT_TRUE(model) << model.error().message;
+    ASSERT_EQ((*model)->functions.size(), 1U);
+    const auto& manifest = (*model)->functions.front();
+    ASSERT_TRUE(manifest.calling_convention_profile);
+    ASSERT_TRUE(manifest.machine_effect_profile);
+    ASSERT_TRUE(manifest.memory_big_endian.has_value());
+    EXPECT_EQ(*manifest.calling_convention_profile, **abi_result);
+    EXPECT_EQ(*manifest.memory_big_endian, false);
+    EXPECT_EQ(manifest.machine_effect_profile->id, effect_profile.id);
+    EXPECT_EQ(manifest.machine_effect_profile->return_address_size, effect_profile.return_address_size);
+    EXPECT_EQ(manifest.machine_effect_profile->stack_pointer, effect_profile.stack_pointer);
+    EXPECT_EQ(manifest.machine_effect_profile->preserved_storage, effect_profile.preserved_storage);
+    EXPECT_EQ(manifest.machine_effect_profile->volatile_storage, effect_profile.volatile_storage);
+    ASSERT_EQ(manifest.machine_effect_profile->register_write_rules.size(), 1U);
+    EXPECT_EQ(manifest.machine_effect_profile->register_write_rules.front().written_storage,
+              effect_profile.register_write_rules.front().written_storage);
+    EXPECT_EQ(manifest.machine_effect_profile->register_write_rules.front().full_storage,
+              effect_profile.register_write_rules.front().full_storage);
+    EXPECT_EQ(manifest.machine_effect_profile->register_write_rules.front().mode,
+              effect_profile.register_write_rules.front().mode);
+    EXPECT_TRUE(manifest.machine_effect_profile->convention_is_established);
+
+    const auto encoded = service->encode_snapshot(**model);
+    ASSERT_TRUE(encoded) << encoded.error().message;
+    EXPECT_NE(encoded->find("\"schema\":18"), std::string::npos);
+    EXPECT_NE(encoded->find("\"calling_convention_profile\""), std::string::npos);
+    EXPECT_NE(encoded->find("\"machine_effect_profile\""), std::string::npos);
+    const auto decoded = service->decode_snapshot(*encoded);
+    ASSERT_TRUE(decoded) << decoded.error().message;
+    ASSERT_EQ((*decoded)->functions.size(), 1U);
+    const auto& restored = (*decoded)->functions.front();
+    EXPECT_EQ(restored.calling_convention_profile, manifest.calling_convention_profile);
+    EXPECT_EQ(restored.memory_big_endian, manifest.memory_big_endian);
+    ASSERT_TRUE(restored.machine_effect_profile);
+    EXPECT_EQ(restored.machine_effect_profile->id, manifest.machine_effect_profile->id);
+    EXPECT_EQ(restored.machine_effect_profile->return_address_size,
+              manifest.machine_effect_profile->return_address_size);
+    EXPECT_EQ(restored.machine_effect_profile->stack_pointer, manifest.machine_effect_profile->stack_pointer);
+    EXPECT_EQ(restored.machine_effect_profile->preserved_storage,
+              manifest.machine_effect_profile->preserved_storage);
+    EXPECT_EQ(restored.machine_effect_profile->volatile_storage,
+              manifest.machine_effect_profile->volatile_storage);
+    ASSERT_EQ(restored.machine_effect_profile->register_write_rules.size(),
+              manifest.machine_effect_profile->register_write_rules.size());
+    for (std::size_t index = 0U; index < restored.machine_effect_profile->register_write_rules.size(); ++index) {
+        const auto& actual = restored.machine_effect_profile->register_write_rules[index];
+        const auto& expected = manifest.machine_effect_profile->register_write_rules[index];
+        EXPECT_EQ(actual.written_storage, expected.written_storage);
+        EXPECT_EQ(actual.full_storage, expected.full_storage);
+        EXPECT_EQ(actual.mode, expected.mode);
+    }
+    EXPECT_EQ(restored.machine_effect_profile->convention_is_established,
+              manifest.machine_effect_profile->convention_is_established);
+
+    auto prior_schema = schema_v17_snapshot_from_v18(*encoded);
+    ASSERT_TRUE(prior_schema);
+    const auto migrated = service->decode_snapshot(*prior_schema);
+    ASSERT_TRUE(migrated) << migrated.error().message;
+    ASSERT_EQ((*migrated)->functions.size(), 1U);
+    EXPECT_FALSE((*migrated)->functions.front().calling_convention_profile);
+    EXPECT_FALSE((*migrated)->functions.front().machine_effect_profile);
+    EXPECT_FALSE((*migrated)->functions.front().memory_big_endian.has_value())
+        << "Schema v17 had no typed machine-profile manifest, so migration must preserve that absence as unknown.";
+
+    auto malformed = *encoded;
+    const auto invalid_id = malformed.find("fixture-machine-effect-v1");
+    ASSERT_NE(invalid_id, std::string::npos);
+    malformed.replace(invalid_id, std::string_view{"fixture-machine-effect-v1"}.size(), "");
+    EXPECT_FALSE(service->decode_snapshot(malformed))
+        << "A snapshot cannot retain a present machine-effect profile with no stable profile identity.";
+    const auto build_span = std::ranges::find(spans.spans(), "class_recovery.build",
+                                              &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(build_span, spans.spans().end());
+    const auto profile_count = std::ranges::find(build_span->attributes,
+                                                 "class_recovery.machine_profile_function_count",
+                                                 &telemetry::Field::key);
+    ASSERT_NE(profile_count, build_span->attributes.end());
+    ASSERT_NE(std::get_if<std::int64_t>(&profile_count->value), nullptr);
+    EXPECT_EQ(*std::get_if<std::int64_t>(&profile_count->value), 1);
+}
+
 /// Verifies deterministic build controls survive snapshots without being confused with semantic-result identity.
 /// The same small graph is analyzed under two nonbinding work budgets, so its facts stay identical while the
 /// persisted policy fingerprint changes; schema-v15 migration intentionally reports the formerly absent policy as
@@ -2981,7 +3219,7 @@ TEST(ClassRecoverySnapshotTest, PersistsAndValidatesBuildPolicyManifest) {
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":17"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":18"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     ASSERT_TRUE((*decoded)->build_policy_manifest);
@@ -3311,7 +3549,7 @@ TEST(ClassRecoveryGuardContextIntegration, KeepsTypedDiscriminatorAtomsFunctionS
     EXPECT_EQ(reloaded.guard_alternatives.front().predicates.front().controlling_edge,
               reloaded.typed_predicates.front().controlling_edge);
 
-    EXPECT_NE(encoded->find("\"schema\":17"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":18"), std::string::npos);
     const auto schema_v12 = schema_v12_snapshot_from_v17(*encoded);
     ASSERT_TRUE(schema_v12);
     const auto decoded_v12 = service->decode_snapshot(*schema_v12);
@@ -3561,7 +3799,7 @@ TEST(ClassRecoveryGuardContextIntegration, RetainsMaskedGuardOperandAndConstantM
 
     const auto encoded = service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":17"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":18"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     const auto& restored = (*decoded)->contexts[field->context_id];
@@ -3696,7 +3934,7 @@ TEST(ClassRecoveryAddressExpressionIntegration, ReplacingThunkDeltaRebasesFields
 
     const auto before_snapshot = service->encode_snapshot(*before_model);
     ASSERT_TRUE(before_snapshot) << before_snapshot.error().message;
-    EXPECT_NE(before_snapshot->find("\"schema\":17"), std::string::npos);
+    EXPECT_NE(before_snapshot->find("\"schema\":18"), std::string::npos);
     const auto before_decoded = service->decode_snapshot(*before_snapshot);
     ASSERT_TRUE(before_decoded) << before_decoded.error().message;
     EXPECT_EQ((*before_decoded)->model_id, before_model->model_id)
@@ -4002,7 +4240,7 @@ TEST(ClassRecoveryAddressExpressionIntegration, ComposesAdjustorDeltaAcrossCallA
 
     const auto before_snapshot = service->encode_snapshot(*before_model);
     ASSERT_TRUE(before_snapshot) << before_snapshot.error().message;
-    EXPECT_NE(before_snapshot->find("\"schema\":17"), std::string::npos);
+    EXPECT_NE(before_snapshot->find("\"schema\":18"), std::string::npos);
     const auto before_decoded = service->decode_snapshot(*before_snapshot);
     ASSERT_TRUE(before_decoded) << before_decoded.error().message;
     EXPECT_TRUE(std::ranges::any_of((*before_decoded)->fields, [&](const auto& field) {

@@ -7,7 +7,7 @@ The target body was removed while the caller still names its entry. That address
 | Item | Value |
 |---|---|
 | Program identity | `late-indirect-body-v1` |
-| Model identity | `psm-model-sha256-v12-311babdd5d7d3ed085ab2ae52e2bda8931205e126738a5bb60068116fcea82f5` |
+| Model identity | `psm-model-sha256-v12-22a07fa85ce2db610e6204863e1bd07904b6b92aae868bfe209a535961b18fa8` |
 | Rule set | `program-semantic-model.rules.v14` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
@@ -17,6 +17,14 @@ The target body was removed while the caller still names its entry. That address
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
 | Relations / fields / type uses / frontiers | 1 / 0 / 1 / 1 |
+
+## Captured per-function machine profiles
+
+These are the exact ABI, call-effect, and byte-order facts retained from each source graph. They are machine inputs, not inferred source-language prototypes. Storage labels use `space:offset:size` in bytes.
+
+| Function | Memory byte order | ABI calling convention | Machine call effects |
+|---|---|---|---|
+| `late_body_dispatch_caller` at `ram:0x929000` | unknown | microsoft-x64.windows.v1 (windows)<br/>arguments: 0:integer/pointer@register:0x8:8, 0:floating@register:0x100:8, 1:integer/pointer@register:0x10:8, 1:floating@register:0x108:8, 2:integer/pointer@register:0x40:8, 2:floating@register:0x110:8, 3:integer/pointer@register:0x48:8, 3:floating@register:0x118:8<br/>returns: 0:integer/pointer@register:0x0:8, 0:floating@register:0x100:8, 0:vector@register:0x100:16<br/>preserved: register:0x18:8, register:0x20:8, register:0x28:8, register:0x30:8, register:0x38:8, register:0x60:8, register:0x68:8, register:0x70:8, register:0x78:8, register:0x130:16, register:0x138:16, register:0x140:16, register:0x148:16, register:0x150:16, register:0x158:16, register:0x160:16, register:0x168:16, register:0x170:16, register:0x178:16<br/>shadow: 32 B; first stack argument: +40 B; alignment: 8 B; variadic FP mirror: yes | unknown |
 
 The source sketches below are independent fixture explanations. Only the raw Low P-code and graph records supply machine evidence. Stable node IDs are function-content-qualified in the model even though the report shortens them for readability.
 

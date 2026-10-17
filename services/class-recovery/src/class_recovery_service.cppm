@@ -604,6 +604,70 @@ private:
         identity.integer(function.operation_count);
         identity.integer(function.value_count);
     }
+    if (std::ranges::any_of(model.functions, [](const SemanticFunctionManifest& function) {
+            return function.calling_convention_profile.has_value() || function.machine_effect_profile.has_value() ||
+                   function.memory_big_endian.has_value();
+        })) {
+        // These typed copies make the effective machine assumptions independently inspectable after graph eviction;
+        // bind their exact serialized values into model identity so edited profile rows cannot retain an old ID.
+        identity.component("function-machine-profiles.v1");
+        identity.integer(model.functions.size());
+        const auto append_storage = [&](const StorageLocation& storage) {
+            identity.component(storage.space.name());
+            identity.integer(storage.offset);
+            identity.integer(storage.size);
+        };
+        for (const auto& function : model.functions) {
+            identity.integer(function.calling_convention_profile.has_value() ? 1U : 0U);
+            if (function.calling_convention_profile) {
+                const auto& profile = *function.calling_convention_profile;
+                identity.component(profile.id);
+                identity.component(profile.compiler_spec_id);
+                const auto append_abi_slots = [&](std::span<const recode::core::AbiRegisterSlot> slots) {
+                    identity.integer(slots.size());
+                    for (const auto& slot : slots) {
+                        identity.integer(slot.ordinal);
+                        identity.integer(std::to_underlying(slot.value_class));
+                        append_storage(slot.storage);
+                    }
+                };
+                append_abi_slots(profile.argument_register_slots);
+                append_abi_slots(profile.return_register_slots);
+                identity.integer(profile.callee_preserved_registers.size());
+                for (const auto& storage : profile.callee_preserved_registers)
+                    append_storage(storage);
+                identity.integer(profile.shadow_space_bytes);
+                identity.integer(profile.first_stack_argument_offset_from_entry_sp);
+                identity.integer(profile.stack_argument_alignment);
+                identity.integer(profile.variadic_float_register_mirror ? 1U : 0U);
+            }
+            identity.integer(function.machine_effect_profile.has_value() ? 1U : 0U);
+            if (function.machine_effect_profile) {
+                const auto& profile = *function.machine_effect_profile;
+                identity.component(profile.id);
+                identity.integer(profile.return_address_size.has_value() ? 1U : 0U);
+                if (profile.return_address_size)
+                    identity.integer(*profile.return_address_size);
+                identity.integer(profile.stack_pointer.has_value() ? 1U : 0U);
+                if (profile.stack_pointer)
+                    append_storage(*profile.stack_pointer);
+                identity.integer(profile.preserved_storage.size());
+                for (const auto& storage : profile.preserved_storage)
+                    append_storage(storage);
+                identity.integer(profile.volatile_storage.size());
+                for (const auto& storage : profile.volatile_storage)
+                    append_storage(storage);
+                identity.integer(profile.register_write_rules.size());
+                for (const auto& rule : profile.register_write_rules) {
+                    append_storage(rule.written_storage);
+                    append_storage(rule.full_storage);
+                    identity.integer(std::to_underlying(rule.mode));
+                }
+                identity.integer(profile.convention_is_established ? 1U : 0U);
+            }
+            identity.integer(function.memory_big_endian ? (*function.memory_big_endian ? 2U : 1U) : 0U);
+        }
+    }
     identity.integer(model.occurrences.size());
     for (const auto& occurrence : model.occurrences) {
         identity.integer(occurrence.function_index);
@@ -2942,7 +3006,8 @@ public:
             }
             model->functions.push_back(SemanticFunctionManifest{
                 graph.function, item.function_anchor, item.content_id,
-                graph.operations.size(), graph.values.size()});
+                graph.operations.size(), graph.values.size(), graph.calling_convention_profile,
+                graph.effect_profile, graph.memory_big_endian});
             for (const auto& operation : graph.operations) {
                 const auto occurrence = static_cast<std::uint32_t>(model->occurrences.size());
                 item.operation_occurrences.emplace(operation.id, occurrence);
@@ -6691,6 +6756,13 @@ public:
         model->model_id = make_semantic_model_identity(*model);
         rebuild_semantic_query_index(*model);
         span.attribute("class_recovery.function_count", static_cast<std::int64_t>(model->statistics.functions_scanned));
+        const auto machine_profile_function_count = std::ranges::count_if(
+            model->functions, [](const SemanticFunctionManifest& function) {
+                return function.calling_convention_profile.has_value() || function.machine_effect_profile.has_value() ||
+                       function.memory_big_endian.has_value();
+            });
+        span.attribute("class_recovery.machine_profile_function_count",
+                       static_cast<std::int64_t>(machine_profile_function_count));
         span.attribute("class_recovery.operation_count", static_cast<std::int64_t>(model->statistics.operations_scanned));
         span.attribute("class_recovery.value_count", static_cast<std::int64_t>(model->statistics.values_scanned));
         span.attribute("class_recovery.machine_data_snapshot_version",
@@ -6739,8 +6811,10 @@ public:
         telemetry::log_required(
             model->complete ? telemetry::Severity::info : telemetry::Severity::warning, "class_recovery",
             model->complete ? "Program Semantic Model build completed" : "Program Semantic Model build has frontiers",
-            std::array<telemetry::Field, 27>{
+            std::array<telemetry::Field, 28>{
                 telemetry::Field{"function_count", static_cast<std::int64_t>(model->statistics.functions_scanned)},
+                telemetry::Field{"machine_profile_function_count",
+                                 static_cast<std::int64_t>(machine_profile_function_count)},
                 telemetry::Field{"field_count", static_cast<std::int64_t>(model->fields.size())},
                 telemetry::Field{"object_group_count", static_cast<std::int64_t>(model->object_groups.size())},
                 telemetry::Field{"memory_state_fact_count",

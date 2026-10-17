@@ -5,6 +5,7 @@
 export module recode.core.contracts.class_recovery;
 
 import std;
+import recode.core.abi_calling_convention;
 import recode.core.address;
 import recode.core.diagnostics;
 import recode.core.function;
@@ -135,6 +136,12 @@ struct SemanticFunctionManifest final {
     std::uint64_t operation_count{};
     /// Number of source values scanned while creating the model.
     std::uint64_t value_count{};
+    /// Exact resolved register and stack convention facts, when the source graph carries an established profile.
+    std::optional<recode::core::AbiCallingConventionProfile> calling_convention_profile;
+    /// Exact call-preservation, stack, and register-alias rules captured for this function graph.
+    std::optional<GlobalDfgMachineEffectProfile> machine_effect_profile;
+    /// Data byte order used to interpret memory-to-value bit ranges; absent means the provider did not establish it.
+    std::optional<bool> memory_big_endian;
 };
 
 /// Names one half-open bit interval in a source value or physical memory container.

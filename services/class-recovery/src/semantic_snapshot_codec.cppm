@@ -8,11 +8,14 @@ module;
 export module recode.service.class_recovery.snapshot_codec;
 
 import std;
+import recode.core.abi_calling_convention;
 import recode.core.address;
 import recode.core.contracts.class_recovery;
+import recode.core.contracts.global_dfg;
 import recode.core.diagnostics;
 import recode.core.function;
 import recode.core.identifiers;
+import recode.core.storage_location;
 
 export namespace recode::services::class_recovery::detail {
 
@@ -43,6 +46,183 @@ using Json = nlohmann::json;
 /// @return JSON object with entity, entry-space name, and entry offset.
 [[nodiscard]] Json encode_function_key(const recode::core::FunctionKey& key) {
     return Json{{"entity", key.entity.value()}, {"space", key.entry.space.name()}, {"entry", key.entry.offset}};
+}
+
+/// Encodes one physical byte range using its address-space identity and exact width.
+/// @param storage Machine storage fact captured by the source graph profile.
+/// @return JSON object preserving the full byte-addressed range.
+[[nodiscard]] Json encode_storage(const recode::core::StorageLocation& storage) {
+    return Json{{"space", storage.space.name()}, {"offset", storage.offset}, {"size", storage.size}};
+}
+
+/// Decodes a checked physical byte range from one function profile.
+/// @param row Storage JSON object with a space name, offset, and byte width.
+/// @return Valid nonempty storage, or invalid_argument for malformed or overflowing ranges.
+[[nodiscard]] Result<recode::core::StorageLocation> decode_storage(const Json& row) {
+    const auto space = row.at("space").get<std::string>();
+    const auto offset = row.at("offset").get<std::uint64_t>();
+    const auto size = row.at("size").get<std::uint64_t>();
+    if (space.empty() || size == 0U || size > std::numeric_limits<std::uint32_t>::max() ||
+        size > std::numeric_limits<std::uint64_t>::max() - offset)
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Function machine profile contains an invalid storage range"));
+    return recode::core::StorageLocation{space, offset, static_cast<std::uint32_t>(size)};
+}
+
+/// Encodes a resolved ABI profile as inspectable logical slots and physical storage ranges.
+/// @param profile Convention facts retained from the immutable Global DFG graph.
+/// @return JSON object containing every argument/return alternative and stack rule.
+[[nodiscard]] Json encode_abi_profile(const recode::core::AbiCallingConventionProfile& profile) {
+    const auto encode_slots = [](std::span<const recode::core::AbiRegisterSlot> slots) {
+        Json encoded = Json::array();
+        for (const auto& slot : slots)
+            encoded.push_back(Json{{"ordinal", slot.ordinal}, {"value_class", std::to_underlying(slot.value_class)},
+                                   {"storage", encode_storage(slot.storage)}});
+        return encoded;
+    };
+    Json preserved = Json::array();
+    for (const auto& storage : profile.callee_preserved_registers)
+        preserved.push_back(encode_storage(storage));
+    return Json{{"id", profile.id}, {"compiler_spec_id", profile.compiler_spec_id},
+                {"argument_register_slots", encode_slots(profile.argument_register_slots)},
+                {"return_register_slots", encode_slots(profile.return_register_slots)},
+                {"callee_preserved_registers", std::move(preserved)},
+                {"shadow_space_bytes", profile.shadow_space_bytes},
+                {"first_stack_argument_offset_from_entry_sp", profile.first_stack_argument_offset_from_entry_sp},
+                {"stack_argument_alignment", profile.stack_argument_alignment},
+                {"variadic_float_register_mirror", profile.variadic_float_register_mirror}};
+}
+
+/// Decodes and validates all resolved ABI slot alternatives retained by a function manifest.
+/// @param row ABI profile JSON object from a schema-v18 function row.
+/// @return Valid resolved convention facts, or invalid_argument for an unknown slot class or malformed profile.
+[[nodiscard]] Result<recode::core::AbiCallingConventionProfile> decode_abi_profile(const Json& row) {
+    recode::core::AbiCallingConventionProfile profile;
+    profile.id = row.at("id").get<std::string>();
+    profile.compiler_spec_id = row.at("compiler_spec_id").get<std::string>();
+    const auto decode_slots = [](const Json& encoded,
+                                 std::vector<recode::core::AbiRegisterSlot>& destination) -> Result<void> {
+        if (!encoded.is_array() || encoded.size() > recode::core::maximum_abi_register_slots)
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Function ABI profile exceeds the slot limit"));
+        for (const auto& slot_row : encoded) {
+            const auto value_class = slot_row.at("value_class").get<std::uint64_t>();
+            if (value_class > std::to_underlying(recode::core::AbiValueClass::vector))
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Function ABI profile contains an unknown value class"));
+            auto storage = decode_storage(slot_row.at("storage"));
+            if (!storage)
+                return std::unexpected(storage.error());
+            destination.push_back(recode::core::AbiRegisterSlot{
+                slot_row.at("ordinal").get<std::uint32_t>(),
+                static_cast<recode::core::AbiValueClass>(value_class), std::move(*storage)});
+        }
+        return {};
+    };
+    if (auto decoded = decode_slots(row.at("argument_register_slots"), profile.argument_register_slots); !decoded)
+        return std::unexpected(decoded.error());
+    if (auto decoded = decode_slots(row.at("return_register_slots"), profile.return_register_slots); !decoded)
+        return std::unexpected(decoded.error());
+    const auto& preserved = row.at("callee_preserved_registers");
+    if (!preserved.is_array() || preserved.size() > recode::core::maximum_abi_register_slots)
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Function ABI profile exceeds the preserved-register limit"));
+    for (const auto& encoded : preserved) {
+        auto storage = decode_storage(encoded);
+        if (!storage)
+            return std::unexpected(storage.error());
+        profile.callee_preserved_registers.push_back(std::move(*storage));
+    }
+    profile.shadow_space_bytes = row.at("shadow_space_bytes").get<std::uint32_t>();
+    profile.first_stack_argument_offset_from_entry_sp =
+        row.at("first_stack_argument_offset_from_entry_sp").get<std::uint32_t>();
+    profile.stack_argument_alignment = row.at("stack_argument_alignment").get<std::uint32_t>();
+    profile.variadic_float_register_mirror = row.at("variadic_float_register_mirror").get<bool>();
+    if (auto valid = recode::core::validate_abi_calling_convention_profile(profile); !valid)
+        return std::unexpected(valid.error());
+    return profile;
+}
+
+/// Encodes the caller/callee machine-state rules required to interpret effects across function boundaries.
+/// @param profile Captured call-preservation and register-composition facts.
+/// @return JSON object with explicit stack, preserved/volatile, and narrow-register-write rules.
+[[nodiscard]] Json encode_effect_profile(const GlobalDfgMachineEffectProfile& profile) {
+    Json preserved = Json::array();
+    Json volatile_storage = Json::array();
+    Json write_rules = Json::array();
+    for (const auto& storage : profile.preserved_storage)
+        preserved.push_back(encode_storage(storage));
+    for (const auto& storage : profile.volatile_storage)
+        volatile_storage.push_back(encode_storage(storage));
+    for (const auto& rule : profile.register_write_rules)
+        write_rules.push_back(Json{{"written_storage", encode_storage(rule.written_storage)},
+                                   {"full_storage", encode_storage(rule.full_storage)},
+                                   {"mode", std::to_underlying(rule.mode)}});
+    return Json{{"id", profile.id},
+                {"return_address_size", profile.return_address_size ? Json(*profile.return_address_size) : Json(nullptr)},
+                {"stack_pointer", profile.stack_pointer ? encode_storage(*profile.stack_pointer) : Json(nullptr)},
+                {"preserved_storage", std::move(preserved)}, {"volatile_storage", std::move(volatile_storage)},
+                {"register_write_rules", std::move(write_rules)},
+                {"convention_is_established", profile.convention_is_established}};
+}
+
+/// Decodes a machine-effect profile while rejecting malformed storage and unsupported register-write semantics.
+/// @param row Effect profile JSON object from a schema-v18 function row.
+/// @return Typed machine-state rules, or invalid_argument for invalid bounds, ranges, or enum values.
+[[nodiscard]] Result<GlobalDfgMachineEffectProfile> decode_effect_profile(const Json& row) {
+    GlobalDfgMachineEffectProfile profile;
+    profile.id = row.at("id").get<std::string>();
+    if (profile.id.empty() || profile.id.size() > 256U)
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Function effect profile has an invalid identity"));
+    if (!row.at("return_address_size").is_null()) {
+        const auto size = row.at("return_address_size").get<std::uint32_t>();
+        if (size == 0U)
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Function effect profile has a zero return-address width"));
+        profile.return_address_size = size;
+    }
+    if (!row.at("stack_pointer").is_null()) {
+        auto storage = decode_storage(row.at("stack_pointer"));
+        if (!storage)
+            return std::unexpected(storage.error());
+        profile.stack_pointer = std::move(*storage);
+    }
+    const auto decode_storage_list = [&](std::string_view key, std::vector<recode::core::StorageLocation>& target) {
+        const auto& encoded = row.at(key);
+        if (!encoded.is_array() || encoded.size() > 4096U)
+            return false;
+        for (const auto& item : encoded) {
+            auto storage = decode_storage(item);
+            if (!storage)
+                return false;
+            target.push_back(std::move(*storage));
+        }
+        return true;
+    };
+    if (!decode_storage_list("preserved_storage", profile.preserved_storage) ||
+        !decode_storage_list("volatile_storage", profile.volatile_storage))
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Function effect profile contains invalid or excessive storage ranges"));
+    const auto& encoded_rules = row.at("register_write_rules");
+    if (!encoded_rules.is_array() || encoded_rules.size() > 4096U)
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Function effect profile exceeds the register-write-rule limit"));
+    for (const auto& item : encoded_rules) {
+        const auto mode = item.at("mode").get<std::uint64_t>();
+        if (mode > std::to_underlying(GlobalDfgRegisterWriteMode::zero_extend_high_bits))
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Function effect profile contains an unknown write mode"));
+        auto written = decode_storage(item.at("written_storage"));
+        auto full = decode_storage(item.at("full_storage"));
+        if (!written || !full)
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Function effect profile contains an invalid register-write range"));
+        profile.register_write_rules.push_back(GlobalDfgRegisterWriteRule{
+            std::move(*written), std::move(*full), static_cast<GlobalDfgRegisterWriteMode>(mode)});
+    }
+    profile.convention_is_established = row.at("convention_is_established").get<bool>();
+    return profile;
 }
 
 /// Encodes the deterministic policy controls that governed one semantic-model build.
@@ -120,7 +300,7 @@ using Json = nlohmann::json;
 /// @param model Immutable semantic relations and their dense source references.
 /// @return Complete JSON value without graph bodies, pointers, or process-local graph versions.
 [[nodiscard]] Json encode_model_value(const ProgramSemanticModel& model) {
-    Json root{{"schema", 17U},
+    Json root{{"schema", 18U},
               {"model_id", model.model_id},
               {"program_identity", model.program_identity},
               {"complete", model.complete},
@@ -143,7 +323,13 @@ using Json = nlohmann::json;
                                  {"anchor", function.function_anchor},
                                  {"content", function.function_content_id},
                                  {"operations", function.operation_count},
-                                 {"values", function.value_count}});
+                                 {"values", function.value_count},
+                                 {"calling_convention_profile", function.calling_convention_profile
+                                      ? encode_abi_profile(*function.calling_convention_profile) : Json(nullptr)},
+                                 {"machine_effect_profile", function.machine_effect_profile
+                                      ? encode_effect_profile(*function.machine_effect_profile) : Json(nullptr)},
+                                 {"memory_big_endian", function.memory_big_endian
+                                      ? Json(*function.memory_big_endian) : Json(nullptr)}});
 
     auto& occurrences = root["occurrences"] = Json::array();
     for (const auto& occurrence : model.occurrences)
@@ -459,6 +645,19 @@ using Json = nlohmann::json;
     if (model.external_lifetime_effect_contracts.size() > semantic_external_lifetime_contract_limit)
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Semantic snapshot exceeds the external lifetime contract limit"));
+    for (const auto& function : model.functions) {
+        if (function.function_anchor.empty() || function.function_content_id.empty())
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Semantic function manifest has an empty stable identity"));
+        if (function.calling_convention_profile &&
+            !decode_abi_profile(encode_abi_profile(*function.calling_convention_profile)))
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Semantic function manifest has an invalid ABI profile"));
+        if (function.machine_effect_profile &&
+            !decode_effect_profile(encode_effect_profile(*function.machine_effect_profile)))
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Semantic function manifest has an invalid machine effect profile"));
+    }
     std::optional<std::tuple<std::string, std::uint64_t, std::string>> previous_lifetime_contract;
     std::set<std::string, std::less<>> lifetime_contract_ids;
     std::set<std::pair<std::string, std::uint64_t>> lifetime_contract_targets;
@@ -983,7 +1182,8 @@ using Json = nlohmann::json;
                                   root.value("schema", 0U) != 10U && root.value("schema", 0U) != 11U &&
                                   root.value("schema", 0U) != 12U && root.value("schema", 0U) != 13U &&
                                   root.value("schema", 0U) != 14U && root.value("schema", 0U) != 15U &&
-                                  root.value("schema", 0U) != 16U && root.value("schema", 0U) != 17U))
+                                  root.value("schema", 0U) != 16U && root.value("schema", 0U) != 17U &&
+                                  root.value("schema", 0U) != 18U))
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Semantic snapshot schema is missing or unsupported"));
     try {
@@ -1027,9 +1227,31 @@ using Json = nlohmann::json;
                 recode::core::EntityId{key.at("entity").get<std::string>()},
                 recode::core::Address{recode::core::AddressSpaceId{key.at("space").get<std::string>()},
                                       key.at("entry").get<std::uint64_t>()}};
-            model.functions.push_back(SemanticFunctionManifest{
+            SemanticFunctionManifest function_manifest{
                 std::move(function), row.at("anchor").get<std::string>(), row.at("content").get<std::string>(),
-                row.at("operations").get<std::uint64_t>(), row.at("values").get<std::uint64_t>()});
+                row.at("operations").get<std::uint64_t>(), row.at("values").get<std::uint64_t>()};
+            if (schema >= 18U) {
+                if (!row.contains("calling_convention_profile") || !row.contains("machine_effect_profile") ||
+                    !row.contains("memory_big_endian"))
+                    return std::unexpected(Error::make(
+                        DiagnosticCode::invalid_argument,
+                        "Schema-v18 function manifests require explicit machine-profile fields"));
+                if (!row.at("calling_convention_profile").is_null()) {
+                    auto profile = decode_abi_profile(row.at("calling_convention_profile"));
+                    if (!profile)
+                        return std::unexpected(profile.error());
+                    function_manifest.calling_convention_profile = std::move(*profile);
+                }
+                if (!row.at("machine_effect_profile").is_null()) {
+                    auto profile = decode_effect_profile(row.at("machine_effect_profile"));
+                    if (!profile)
+                        return std::unexpected(profile.error());
+                    function_manifest.machine_effect_profile = std::move(*profile);
+                }
+                if (!row.at("memory_big_endian").is_null())
+                    function_manifest.memory_big_endian = row.at("memory_big_endian").get<bool>();
+            }
+            model.functions.push_back(std::move(function_manifest));
         }
         for (const auto& row : root.at("occurrences")) {
             const auto kind = row.at("kind").get<std::uint8_t>();
@@ -1295,14 +1517,14 @@ using Json = nlohmann::json;
                     if (!row.contains("image_content_id"))
                         return std::unexpected(Error::make(
                             DiagnosticCode::invalid_argument,
-                            "Schema-v17 machine-data reads require an image-content identity field"));
+                            "Schema-v17-or-newer machine-data reads require an image-content identity field"));
                     if (!row.at("image_content_id").is_null())
                         image_content_id = row.at("image_content_id").get<std::string>();
                     if (resolution != std::to_underlying(SemanticMachineDataReadResolution::unresolved) &&
                         !image_content_id)
                         return std::unexpected(Error::make(
                             DiagnosticCode::invalid_argument,
-                            "Resolved schema-v17 machine-data reads require their source-content identity"));
+                            "Resolved schema-v17-or-newer machine-data reads require their source-content identity"));
                 }
                 model.machine_data_reads.push_back(SemanticMachineDataReadFact{
                     row.at("load_occurrence").get<std::uint32_t>(),
