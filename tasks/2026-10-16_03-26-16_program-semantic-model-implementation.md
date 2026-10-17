@@ -2926,3 +2926,45 @@ Continue P8/G06 after checkpoint `551c314e`. Audit the guarded `A -> B -> C -> A
 - The iterative recursive-return summary now reports the base COPY and all boundaries in the recursive cycle `A -> B -> C -> A`, recorded inner-to-outer as `C -> A`, `B -> C`, and `A -> B`, while preserving its bounded Unknown recursive route. The semantic alternatives, guards, certainty, and completeness agree with the recursive-reference mode.
 - The Global DFG and dependent Class Recovery test suites pass. Commit this bounded correctness fix before continuing with the remaining Program Semantic Model gates.
 - This closes only the differential recursive-return provenance slice. General recursive value/memory SCC solving and the broader PSM design remain incomplete.
+
+### Milestone start 2026-10-17 16:15 UTC - guarded branch returns through relays
+
+#### Task Statement
+Continue P8/G06 by validating a branch-returning leaf behind an exact call/return relay chain. Preserve each mutually exclusive RAX value with its typed CFG guard and matched call-site provenance, compare the iterative summary with the recursive reference, and add a reviewed integration report with traversal evidence.
+
+#### Execution Timeline
+- 16:15 UTC: Started the branch-return summary fixture after closing the recursive leaf-provenance differential.
+- 18:22 UTC: Resumed after an approximately 127-minute conversation interruption; rechecked the worktree and confirmed only the execution report was modified before continuing.
+- 18:22-18:24 UTC: Added a three-function Low P-code fixture with a zero/nonzero return diamond, call-effect traversal assertions, telemetry checks, recursive-reference comparison, and a categorized Markdown report.
+- 18:24-18:25 UTC: Corrected the snapshot's observation wording, ran REWRITE then VERIFY, passed the complete Global DFG suite, and parsed all categorized Mermaid reports.
+
+#### Implementation Details
+- Added `PreservesGuardedBranchReturnsThroughTransitRelay` to [global_dfg_integration_tests.cppm](../../services/global_dfg/tests/global_dfg_integration_tests.cppm). `guarded_return_caller` calls the exact CALL/RETURN-only `guarded_return_relay`; its leaf compares RCX with zero and returns either `0x42` or `0x21` in RAX through two incoming CFG edges.
+- The test compares iterative return summaries with recursive-reference semantics, checking both guarded values, certainty, completeness, call-boundary provenance order, and the summary span's matched-frame count. It also traverses from the caller's real call-effect value in both directions and asserts both producer-to-relay paths, relay-to-caller return edges, and the post-call consumer edge.
+- Added [GuardedBranchReturnsThroughTransitRelay.md](../../services/global_dfg/tests/reports/interprocedural/GuardedBranchReturnsThroughTransitRelay.md), which visualizes the two branch-specific values and their distinct guards in the backward traversal graph, plus the caller's forward consumer. Updated the [Global DFG test README](../../services/global_dfg/tests/README.md) with this P8 coverage.
+
+#### Problems and Resolutions
+- The first focused run failed because the fixture assertion read `inputs` from the output-value metadata row, which does not duplicate operation operands. The actual Low P-code input list belongs to the defining operation; the assertion now inspects that operation and confirms it consumes the call-effect value.
+- After strengthening traversal checks, VERIFY correctly rejected a one-line query-observation change in the new report. The generated-vs-baseline diff showed only the intended wording replacement from generic `A -> B -> C` labels to the fixture's real function names. The baseline was refreshed in REWRITE and immediately rechecked in VERIFY.
+- Changing snapshot mode caused the wrapper to reconfigure and rebuild Global DFG test dependencies. The installed vcpkg packages were reused; no package download or dependency change occurred.
+
+#### Validation
+- Failed first focused build/test: `.\build.bat global_dfg --test --snapshot-mode=verify --gtest_filter=GlobalDfgReturnRelaySummaries.PreservesGuardedBranchReturnsThroughTransitRelay`; about 84 seconds including CMake/vcpkg reconfiguration and module rebuild, CTest 0.49 seconds. The failure was a test assertion reading operands from the wrong graph record; graph analysis itself was not failing.
+- Passed focused follow-up after checking the defining COPY operation: same command, about 22 seconds total; CTest 0.20 seconds.
+- Passed initial Mermaid validation: `node .\validate_mermaid_reports.mjs ..\..\..\..\build\test-reports\global_dfg ..\..\..\global_dfg\tests\reports` from `services/class-recovery/tests/mermaid_validation`; 820 diagrams in 89 reports parsed in 22.3 seconds.
+- Passed initial complete `.\build.bat global_dfg --test --snapshot-mode=verify` after adding the fixture (10.1 seconds total; CTest 8.08 seconds).
+- Failed focused VERIFY after the test gained stronger traversal assertions (18.6 seconds); only the intentional report observation wording differed at line 50. `git diff --no-index --unified=3 -- <baseline> <generated>` confirmed this single-line difference.
+- Passed focused REWRITE: `.\build.bat global_dfg --test --snapshot-mode=rewrite --gtest_filter=GlobalDfgReturnRelaySummaries.PreservesGuardedBranchReturnsThroughTransitRelay` (about 50.5 seconds including the snapshot-mode reconfigure; CTest 0.44 seconds).
+- Passed focused VERIFY after returning to the default mode: same filter with `--snapshot-mode=verify` (about 49.9 seconds including reconfigure; CTest 0.15 seconds).
+- Passed final complete `.\build.bat global_dfg --test --snapshot-mode=verify` (8.7 seconds total; CTest 6.77 seconds).
+- Passed final Mermaid validation after report regeneration; 820 diagrams across 89 reports parsed in 3.6 seconds. No service code or golden outside this new report changed in the milestone.
+
+#### Performance and Process Reflection
+- Observed wall-clock duration was approximately 130 minutes (16:15-18:25 UTC). The conversation was interrupted for about 127 minutes between initial planning and resumed implementation; this is elapsed wait time, not active development. After resuming, fixture/test/report edits and review took an estimated 7 minutes; builds, CTest, and Mermaid validation waited about 4.5 minutes. The remaining small variance is attributable to tool-call and report-edit time that was not separately timed.
+- The focused test ran five times: two failing iterations (wrong operand record, then intentional report snapshot difference) and three passing iterations (initial focused, REWRITE, and VERIFY). The full Global DFG suite ran twice, with both executions passing; final suite runtime was 6.77 seconds. Mermaid validation ran twice and parsed all diagrams both times. Switching VERIFY -> REWRITE -> VERIFY caused two dependency reconfigurations and roughly 100 seconds of build wait; this was required to refresh and then prove the reviewed baseline.
+- No parallel agents, worktree conflicts, rebases, or package installation were involved. The initial assertion could have been avoided by following the graph's operation/value ownership boundary before writing the consumer check. The report wording diff was inspected before replacement, avoiding an unrelated snapshot rewrite.
+
+#### Final Outcome
+- Branch-returning leaves behind exact transit-only relay functions now preserve both mutually exclusive RAX definitions, their RCX guards, and the matched producer -> relay -> caller provenance route. The new report shows each backward route separately and the forward continuation to the real caller use.
+- The focused test, full Global DFG suite, and Mermaid validation all pass in VERIFY mode. The branch-return summary subcase of G06 has direct integration coverage; recursive value/memory SCC lattices, deterministic widening/certification, and full P8 remain incomplete.
+- Previous checkpoint `fd6f6f49` is preserved. Commit this branch-return test and report before continuing to another P8/G10 gate.

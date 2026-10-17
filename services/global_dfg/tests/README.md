@@ -102,7 +102,9 @@ fragments, contextual tag filtering, persistence, scale, telemetry, and report o
   target-overlay updates from one exact leaf to two leaves and then two leaves plus a residual unknown target are
   compared with the recursive reference and rendered as call-graph/traversal reports. Exceptional or non-returning
   CFG transfers and tail JMP bodies remain outside the value-only shortcut, with differential fallback coverage for
-  explicit exceptional edges and a tail-adjustor case that stays on the tail-aware resolver.
+  explicit exceptional edges and a tail-adjustor case that stays on the tail-aware resolver. A guarded branch-return
+  leaf behind a transit relay keeps both constant alternatives tied to their distinct RCX == 0 / RCX != 0 paths, and
+  its `GuardedBranchReturnsThroughTransitRelay` report visualizes each branch-specific return route.
 - [global_dfg_bit_range_integration_tests.cppm](global_dfg_bit_range_integration_tests.cppm) is a separate integration
   module for operation-transparent range traversal. Its SIMD fixtures cover explicit little- and big-endian mapping
   from a 16-byte XMM STORE to a four-byte lane at offset `+4`, and verify that absent byte-order metadata leaves the
