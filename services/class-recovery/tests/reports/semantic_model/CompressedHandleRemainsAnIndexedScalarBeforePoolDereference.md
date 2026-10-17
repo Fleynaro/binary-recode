@@ -7,7 +7,7 @@ A four-byte compressed handle is zero-extended, scaled by the fixed pool-entry s
 | Item | Value |
 |---|---|
 | Program identity | `S3.5_compressed_pool_handle` |
-| Model identity | `psm-model-sha256-v13-7e83332fd27c7d3a313e193ad2100cf0b4f7edaacedd2dfef8b043018de7d7b3` |
+| Model identity | `psm-model-sha256-v14-9678b294f1653f77ca4a18812a09612c6f3b59f681667422938a5e7132fc9ebe` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |

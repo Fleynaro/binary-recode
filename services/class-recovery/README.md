@@ -60,25 +60,34 @@ Every model also pins the Global DFG machine-data image epoch alongside its grap
 static-image observations can identify the exact bytes and relocation map used during analysis. Bounded indirect
 target discovery reads only complete read-only non-executable mappings or exact supported relocation expressions;
 its replaceable call-target contributions preserve residual Unknown and are recomputed after graph or image changes.
+The build also captures the full digest-only Global DFG machine-data inventory. Exact IDs retain loaded-byte content,
+while relocation-normalized IDs mask loader-owned slots and include their formulas separately; ranges and both
+relocation endpoints use module RVAs when mapped and explicit absolute coordinates otherwise. Per-module coverage
+must exactly span the provider-declared image before the model exposes a whole-image digest. Partial data stays
+queryable as known evidence and never fills missing bytes with zeroes.
 Before value grouping, the analyzer identifies ABI register formals that the callee actually dereferences, resolves
 their direct-call actuals once, and treats their address-calculation dependency cones as pointer views. Exact signed
 `INT_ADD`/`PTRADD`/`PTRSUB` steps are retained as contextual address-expression relations across the call boundary;
 related object views remain separate and are never converted to exact-bit or same-object equality by an adjustment.
 Stable function content IDs include the effective ABI calling-convention and machine-effect profiles, Low P-code
 operations, CFG, memory-access layout, and the Global DFG source-body manifest. Function fingerprints use the v4 format;
-new model identities use v13 while legacy snapshots retain their earlier model-identity format.
+new model identities use v14 while legacy snapshots retain their earlier model-identity format.
 The model ID folds canonical model facts through a bounded-memory SHA-256 chain and excludes process-local revision
 counters; equivalent final facts therefore keep the same identity across graph installation order and unrelated image
 revision changes, while a body, ABI/effect profile, field, context, resolved-target, active hypothesis, or observed
 static-image read-content change produces a different identity. Static-image evidence keeps a digest of the exact
-returned chunks, permissions, byte order, and relocation expressions without retaining raw image bytes. The semantic
-snapshot writer emits schema v21 while retaining read compatibility with schemas v2-v21. Schema v19 stores an optional
+returned chunks, permissions, byte order, and relocation expressions without retaining raw image bytes; the full
+source-data inventory also records exact and relocation-normalized region digests, module coverage, and complete
+module IDs when every declared byte is represented. The semantic snapshot writer emits schema v22 while retaining
+read compatibility with schemas v2-v22. Schema v19 stores an optional
 provider-supplied target architecture, image-set content identity, and non-overlapping loaded-module mappings.
 Mapped functions retain module identity and RVA, and their function anchors survive load-base changes; the current
 per-function content digest normalizes known address roles and alpha-renames unique temporaries, while unsupported
 absolute constants retain their exact bits. Durable function, operation, value, CFG-edge, and static-global-range
 anchors are persisted as a compact lookup directory; node and edge descriptors omit owner digests already interned
-in the function manifest. Function manifests persist
+in the function manifest. Schema v22 persists the pinned digest-only machine-data inventory, exact and relocation-
+normalized range IDs, module-relative relocation coordinates, coverage counts, and derived full-module IDs without
+raw bytes. Function manifests persist
 the exact optional ABI calling-convention, machine-effect, and memory-byte-order facts from each indexed graph;
 schemas before v18 retain those profile facts as unknown. Schema v13 persists address-space-qualified absolute and TLS storage origins plus function-scoped stack-frame
 origins; schema v14 adds exact reaching-store state alternatives at queried access points; schema v15 adds external

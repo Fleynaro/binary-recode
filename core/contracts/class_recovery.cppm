@@ -185,6 +185,110 @@ struct SemanticProgramSourceManifest final {
     friend bool operator==(const SemanticProgramSourceManifest&, const SemanticProgramSourceManifest&) = default;
 };
 
+/// Retains one digest-only mapped byte range and its relocation-normalized identity coordinates.
+struct SemanticMachineDataRegionIdentity final {
+    /// Current address-space-qualified start used to connect the digest to runtime Global DFG reads.
+    Address absolute_start;
+    /// Stable module instance when the entire region lies within one source image mapping.
+    std::optional<std::string> module_identity;
+    /// Start RVA when module_identity is present; absent for explicit absolute-address fallback ranges.
+    std::optional<std::uint64_t> module_relative_start;
+    /// Number of exact bytes represented by both content digests.
+    std::uint64_t size_bytes{};
+    /// Digest of exact loader-visible bytes, including any relocation placeholder bytes.
+    std::string content_id;
+    /// Digest with relocation slots masked; relocation records carry their separate loader semantics.
+    std::string relocation_normalized_content_id;
+    /// Whether the image mapping marked these bytes read-only; this does not guarantee runtime immutability.
+    bool read_only{};
+    /// Whether the image mapping marked these bytes executable.
+    bool executable{};
+    /// Optional target byte order supplied for this region.
+    std::optional<bool> memory_big_endian;
+    /// Whether durable identity can use a module RVA or requires this generation's absolute address.
+    SemanticIdentityStability stability{SemanticIdentityStability::absolute_fallback};
+
+    /// Compares source coordinates, exact and normalized digests, and all mapped-region metadata.
+    friend bool operator==(const SemanticMachineDataRegionIdentity&,
+                           const SemanticMachineDataRegionIdentity&) = default;
+};
+
+/// Preserves one loader relocation with mapped coordinates where the source image manifest permits them.
+struct SemanticMachineDataRelocationIdentity final {
+    /// Current absolute address of the relocation's first byte.
+    Address absolute_place;
+    /// Stable place module when the complete relocated span is mapped inside one source module.
+    std::optional<std::string> place_module_identity;
+    /// Place RVA when place_module_identity is present; otherwise the exact absolute place remains authoritative.
+    std::optional<std::uint64_t> place_module_relative;
+    /// Width of the encoded relocation expression in bytes.
+    std::uint8_t width_bytes{};
+    /// Current absolute target when the loader resolved one; absent for unresolved relocation expressions.
+    std::optional<Address> absolute_target;
+    /// Stable target module when the resolved target address is inside a source image mapping.
+    std::optional<std::string> target_module_identity;
+    /// Target RVA when target_module_identity is present; absent for unmapped or unresolved targets.
+    std::optional<std::uint64_t> target_module_relative;
+    /// Signed loader addend applied after the relocation expression.
+    std::int64_t addend{};
+    /// Formula class required to interpret the relocation without guessing from stored placeholder bytes.
+    GlobalDfgRelocationKind kind{GlobalDfgRelocationKind::unknown};
+
+    /// Compares exact relocation facts and both stable and current-generation coordinates.
+    friend bool operator==(const SemanticMachineDataRelocationIdentity&,
+                           const SemanticMachineDataRelocationIdentity&) = default;
+};
+
+/// Summarizes byte coverage and the digest available for one mapped source module.
+struct SemanticModuleDataIdentity final {
+    /// Stable module instance key shared with SemanticProgramSourceManifest.
+    std::string module_identity;
+    /// Expected half-open source image extent supplied by the image provider.
+    std::uint64_t image_size{};
+    /// Number of non-overlapping known bytes mapped into this module.
+    std::uint64_t covered_byte_count{};
+    /// Number of Global DFG regions fully mapped to this module.
+    std::uint64_t region_count{};
+    /// Number of relocation records whose complete place range maps to this module.
+    std::uint64_t relocation_count{};
+    /// True only when mapped regions exactly cover every byte in [0, image_size) without gaps.
+    bool complete_image_coverage{};
+    /// Relocation-normalized whole-module digest, present only for complete byte coverage.
+    std::optional<std::string> relocation_normalized_content_id;
+    /// False when an absolute fallback target participates in the module's relocation identity.
+    bool identity_is_module_relative{true};
+
+    /// Compares complete coverage and derived module identity facts.
+    friend bool operator==(const SemanticModuleDataIdentity&, const SemanticModuleDataIdentity&) = default;
+};
+
+/// Aggregates exact and relocation-normalized Global DFG machine data without retaining source bytes.
+struct SemanticProgramDataManifest final {
+    /// Digest inventory contract version; zero marks a legacy snapshot with no retained source-data rows.
+    std::uint32_t manifest_version{};
+    /// Global DFG image revision captured by the function inventory used for this semantic build.
+    std::uint64_t snapshot_version{};
+    /// Exact Global DFG inventory digest, retained as provider provenance rather than a portable model identity.
+    std::string global_dfg_content_id;
+    /// Content identity of all known source-data rows, including exact loaded bytes and explicit address fallbacks.
+    std::string content_id;
+    /// Rebase-comparable identity of known bytes and relocation facts under available source-module mappings.
+    std::string relocation_normalized_content_id;
+    /// Sum of exact known bytes across all mapped regions; gaps are never counted as zero-filled data.
+    std::uint64_t mapped_byte_count{};
+    /// Canonically ordered digest-only byte ranges across mapped modules and absolute fallbacks.
+    std::vector<SemanticMachineDataRegionIdentity> regions;
+    /// Canonically ordered relocation facts with both module-relative and current absolute coordinates.
+    std::vector<SemanticMachineDataRelocationIdentity> relocations;
+    /// One coverage row for every module in the source manifest, including modules with no known bytes.
+    std::vector<SemanticModuleDataIdentity> modules;
+    /// True only when at least one mapped module exists and every mapped module has complete byte coverage.
+    bool all_modules_fully_covered{};
+
+    /// Compares all derived source-data facts while keeping the process-local snapshot pin explicit.
+    friend bool operator==(const SemanticProgramDataManifest&, const SemanticProgramDataManifest&) = default;
+};
+
 /// Validates bounded module identities and non-overlapping address ranges in canonical order.
 /// @param manifest Source image facts supplied to a semantic-model build or loaded from a snapshot.
 /// @return True when optional identities and every module mapping are valid and deterministically ordered.
@@ -236,6 +340,206 @@ inline const SemanticModuleImageMapping* semantic_module_for_address(
             return &module;
     }
     return nullptr;
+}
+
+/// Finds the unique source module that contains every byte in one nonempty half-open range.
+/// @param manifest Canonically validated module mappings for one semantic-model generation.
+/// @param start Address of the first byte in the candidate range.
+/// @param size_bytes Number of bytes that must fit inside the same module mapping.
+/// @return The containing module, or null when the range crosses or misses every mapped image.
+inline const SemanticModuleImageMapping* semantic_module_for_range(
+    const SemanticProgramSourceManifest& manifest, const Address& start, std::uint64_t size_bytes) {
+    if (size_bytes == 0U)
+        return nullptr;
+    const auto* module = semantic_module_for_address(manifest, start);
+    if (!module)
+        return nullptr;
+    const auto relative = start.offset - module->load_base.offset;
+    return relative <= module->image_size && size_bytes <= module->image_size - relative ? module : nullptr;
+}
+
+/// Validates the bounded digest vocabulary used by derived source-data rows.
+/// @param value Persisted digest text to check.
+/// @param prefix Exact digest category and version required for this row.
+/// @return True only when prefix is followed by exactly one lowercase SHA-256 hexadecimal value.
+inline bool semantic_digest_label_is_valid(std::string_view value, std::string_view prefix) {
+    if (!value.starts_with(prefix) || value.size() != prefix.size() + 64U)
+        return false;
+    return std::ranges::all_of(value.substr(prefix.size()), [](char character) {
+        return (character >= '0' && character <= '9') || (character >= 'a' && character <= 'f');
+    });
+}
+
+/// Validates derived machine-data provenance and its agreement with the source module map.
+/// @param data Digest-only machine data and relocation facts loaded from or staged for the semantic model.
+/// @param source_manifest Canonical module mappings used to map exact ranges and expected image extents.
+/// @return True for a consistent legacy-empty manifest or a fully canonical current data inventory.
+inline bool semantic_program_data_manifest_is_valid(
+    const SemanticProgramDataManifest& data, const SemanticProgramSourceManifest& source_manifest) {
+    constexpr std::size_t maximum_machine_data_rows = 1'000'000U;
+    constexpr std::size_t maximum_module_count = 4096U;
+    // Schema migrations deliberately preserve a distinct empty representation until current snapshots carry a source
+    // inventory; accepting a half-populated version-zero object would make missing provenance look authoritative.
+    if (data.global_dfg_content_id.empty())
+        return data.manifest_version == 0U && data.snapshot_version == 0U && data.content_id.empty() &&
+               data.relocation_normalized_content_id.empty() && data.mapped_byte_count == 0U &&
+               data.regions.empty() && data.relocations.empty() && data.modules.empty() &&
+               !data.all_modules_fully_covered;
+
+    // The Global DFG identity versions, row budgets, and module count are the compatibility boundary for durable data.
+    if (data.manifest_version != 1U ||
+        !semantic_digest_label_is_valid(data.global_dfg_content_id, "gdf-machine-data-inventory-sha256-v2-") ||
+        !semantic_digest_label_is_valid(data.content_id, "psm-source-data-exact-sha256-v1-") ||
+        !semantic_digest_label_is_valid(data.relocation_normalized_content_id,
+                                        "psm-source-data-normalized-sha256-v1-") ||
+        data.regions.size() > maximum_machine_data_rows || data.relocations.size() > maximum_machine_data_rows ||
+        data.modules.size() != source_manifest.modules.size() || data.modules.size() > maximum_module_count)
+        return false;
+
+    using RegionKey = std::tuple<std::uint32_t, std::string, std::uint64_t, std::string, std::uint64_t>;
+    const auto region_key = [](const SemanticMachineDataRegionIdentity& region) -> RegionKey {
+        return {region.module_identity ? 0U : 1U, region.module_identity.value_or(std::string{}),
+                region.module_relative_start.value_or(0U), region.absolute_start.space.name(),
+                region.absolute_start.offset};
+    };
+    std::uint64_t byte_count{};
+    std::optional<RegionKey> previous_region_key;
+    std::vector<const SemanticMachineDataRegionIdentity*> absolute_regions;
+    absolute_regions.reserve(data.regions.size());
+    for (const auto& region : data.regions) {
+        const auto key = region_key(region);
+        // Reject malformed extents and unstable row ordering before using any range arithmetic or module lookup.
+        if (region.absolute_start.space.name().empty() || region.size_bytes == 0U ||
+            region.absolute_start.offset > std::numeric_limits<std::uint64_t>::max() - region.size_bytes ||
+            !semantic_digest_label_is_valid(region.content_id, "gdf-machine-data-region-sha256-v1-") ||
+            !semantic_digest_label_is_valid(region.relocation_normalized_content_id,
+                                             "gdf-machine-data-region-relocation-normalized-sha256-v1-") ||
+            (previous_region_key && *previous_region_key >= key) ||
+            region.size_bytes > std::numeric_limits<std::uint64_t>::max() - byte_count)
+            return false;
+        const auto* module = semantic_module_for_range(source_manifest, region.absolute_start, region.size_bytes);
+        // A row is canonical only when its entire byte range fits one module and its RVA exactly matches that map;
+        // ranges that cross mapping boundaries must remain explicit absolute fallbacks.
+        if ((module && (region.module_identity != module->module_identity || !region.module_relative_start ||
+                        *region.module_relative_start != region.absolute_start.offset - module->load_base.offset ||
+                        region.stability != SemanticIdentityStability::canonical)) ||
+            (!module && (region.module_identity || region.module_relative_start ||
+                         region.stability != SemanticIdentityStability::absolute_fallback)))
+            return false;
+        byte_count += region.size_bytes;
+        previous_region_key = key;
+        absolute_regions.push_back(&region);
+    }
+    std::ranges::sort(absolute_regions, [](const auto* left, const auto* right) {
+        return std::tuple{left->absolute_start.space.name(), left->absolute_start.offset} <
+               std::tuple{right->absolute_start.space.name(), right->absolute_start.offset};
+    });
+    for (std::size_t index = 1U; index < absolute_regions.size(); ++index) {
+        const auto* previous = absolute_regions[index - 1U];
+        const auto* current = absolute_regions[index];
+        // Canonical RVA order alone cannot detect overlap between a mapped row and an absolute fallback row.
+        if (previous->absolute_start.space == current->absolute_start.space &&
+            previous->absolute_start.offset + previous->size_bytes > current->absolute_start.offset)
+            return false;
+    }
+    if (byte_count != data.mapped_byte_count)
+        return false;
+
+    using RelocationKey = std::tuple<std::uint32_t, std::string, std::uint64_t, std::string, std::uint64_t,
+                                     std::uint8_t>;
+    const auto relocation_key = [](const SemanticMachineDataRelocationIdentity& relocation) -> RelocationKey {
+        return {relocation.place_module_identity ? 0U : 1U, relocation.place_module_identity.value_or(std::string{}),
+                relocation.place_module_relative.value_or(0U), relocation.absolute_place.space.name(),
+                relocation.absolute_place.offset, relocation.width_bytes};
+    };
+    std::optional<RelocationKey> previous_relocation_key;
+    for (const auto& relocation : data.relocations) {
+        const auto key = relocation_key(relocation);
+        // Keep the loader expression bounded and stable before checking place/target mapping metadata.
+        if (relocation.absolute_place.space.name().empty() || relocation.width_bytes == 0U ||
+            relocation.width_bytes > 16U ||
+            relocation.absolute_place.offset >
+                std::numeric_limits<std::uint64_t>::max() - relocation.width_bytes ||
+            std::to_underlying(relocation.kind) > std::to_underlying(GlobalDfgRelocationKind::unknown) ||
+            (relocation.kind != GlobalDfgRelocationKind::unknown && !relocation.absolute_target) ||
+            (previous_relocation_key && *previous_relocation_key >= key))
+            return false;
+        const auto* place_module =
+            semantic_module_for_range(source_manifest, relocation.absolute_place, relocation.width_bytes);
+        // Relocation places are mapped only when their complete encoded span belongs to one source image.
+        if ((place_module && (relocation.place_module_identity != place_module->module_identity ||
+                              !relocation.place_module_relative ||
+                              *relocation.place_module_relative !=
+                                  relocation.absolute_place.offset - place_module->load_base.offset)) ||
+            (!place_module && (relocation.place_module_identity || relocation.place_module_relative)))
+            return false;
+        if (relocation.absolute_target) {
+            const auto* target_module = semantic_module_for_address(source_manifest, *relocation.absolute_target);
+            // The target's RVA is supplementary; retain the current address whenever no source mapping owns it.
+            if ((target_module && (relocation.target_module_identity != target_module->module_identity ||
+                                   !relocation.target_module_relative ||
+                                   *relocation.target_module_relative !=
+                                       relocation.absolute_target->offset - target_module->load_base.offset)) ||
+                (!target_module && (relocation.target_module_identity || relocation.target_module_relative)))
+                return false;
+        } else if (relocation.target_module_identity || relocation.target_module_relative) {
+            return false;
+        }
+        previous_relocation_key = key;
+    }
+
+    if (data.modules.size() != source_manifest.modules.size())
+        return false;
+    std::uint64_t complete_module_count{};
+    for (std::size_t module_index = 0; module_index < data.modules.size(); ++module_index) {
+        const auto& module = data.modules[module_index];
+        const auto& expected = source_manifest.modules[module_index];
+        if (module.module_identity != expected.module_identity || module.image_size != expected.image_size)
+            return false;
+        std::uint64_t covered_bytes{};
+        std::uint64_t expected_next_rva{};
+        std::uint64_t region_count{};
+        bool continuous = true;
+        for (const auto& region : data.regions) {
+            if (region.module_identity != module.module_identity)
+                continue;
+            ++region_count;
+            if (region.size_bytes > std::numeric_limits<std::uint64_t>::max() - covered_bytes)
+                return false;
+            covered_bytes += region.size_bytes;
+            // Any skipped RVA makes whole-image identity unavailable; do not treat a gap as zero-filled bytes.
+            if (!region.module_relative_start || *region.module_relative_start != expected_next_rva) {
+                continuous = false;
+            } else if (region.size_bytes > std::numeric_limits<std::uint64_t>::max() - expected_next_rva) {
+                return false;
+            } else {
+                expected_next_rva += region.size_bytes;
+            }
+        }
+        std::uint64_t relocation_count{};
+        bool module_relative_identity = true;
+        for (const auto& relocation : data.relocations) {
+            if (relocation.place_module_identity != module.module_identity)
+                continue;
+            ++relocation_count;
+            if (relocation.absolute_target && !relocation.target_module_identity)
+                module_relative_identity = false;
+        }
+        const bool complete_coverage = continuous && expected_next_rva == module.image_size;
+        // Persisted coverage claims are derived facts and must agree with this reconstruction from exact ranges.
+        if (module.covered_byte_count != covered_bytes || module.region_count != region_count ||
+            module.relocation_count != relocation_count || module.complete_image_coverage != complete_coverage ||
+            module.relocation_normalized_content_id.has_value() != complete_coverage ||
+            module.identity_is_module_relative != module_relative_identity ||
+            (module.relocation_normalized_content_id &&
+             !semantic_digest_label_is_valid(*module.relocation_normalized_content_id,
+                                             "psm-derived-module-image-sha256-v1-")))
+            return false;
+        if (complete_coverage)
+            ++complete_module_count;
+    }
+    return data.all_modules_fully_covered ==
+           (!data.modules.empty() && complete_module_count == data.modules.size());
 }
 
 /// Records a function's stable identity and the exact body revision used to derive its model observations.
@@ -999,6 +1303,8 @@ struct ProgramSemanticModel final {
     std::string program_identity;
     /// Explicit target architecture and loaded-module mappings supplied by the source provider.
     SemanticProgramSourceManifest source_manifest;
+    /// Derived digest-only byte and relocation inventory read from the exact pinned Global DFG image revision.
+    SemanticProgramDataManifest data_manifest;
     /// Function manifest used to resolve dense occurrence indexes and provenance.
     std::vector<SemanticFunctionManifest> functions;
     /// Deduplicated references to source graph nodes; no entry stores a graph pointer.

@@ -7,7 +7,7 @@ Two functions use the same tag comparison text. The model must retain the actual
 | Item | Value |
 |---|---|
 | Program identity | `typed-guard-context-fixture-v1` |
-| Model identity | `psm-model-sha256-v13-d8cbf3cf9da475bc27e5a0ec708d78a1d3df7e583b387f0f2ec1218a3d6b448f` |
+| Model identity | `psm-model-sha256-v14-627a2b6d5e8e9e8dc33dbe9de83a104effb5bf07731eb075f81cd456aeafe1c9` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
@@ -28,6 +28,24 @@ Global DFG captures decoded instruction-byte coverage before releasing input bod
 |---|---:|---:|---|---|---:|
 | `typed_guard_first` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
 | `typed_guard_second` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+
+## Derived source-data identity
+
+Global DFG publishes a digest-only inventory of every mapped machine-data region and loader relocation. Exact identities include bytes as loaded; relocation-normalized identities mask only relocation slots and include their formulas separately. A complete module digest is reported only when mapped ranges cover the entire provider-declared image extent without gaps. No source bytes are copied into this PSM manifest.
+
+| Inventory fact | Value |
+|---|---|
+| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v2-3aa93de0fce02f51...` |
+| Exact known source-data identity | `psm-source-data-exact-sha256-v1-d6287425deace9f6...` |
+| Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-c706df3a6b9b44b3...` |
+| Known mapped bytes / regions / relocations | 4 B / 1 / 0 |
+| All provider-mapped modules fully covered | no / unknown coverage |
+
+### Mapped source-data ranges
+
+| Start | Size | Exact byte digest | Relocation-normalized digest | Permissions | Byte order | Coordinate stability |
+|---|---:|---|---|---|---|---|
+| `ram:0x81a000 (absolute fallback)` | 4 B | `gdf-machine-data-region-sha256-v1-67abdd721024f0ff...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-3f38c8d054a0f292...` | read-only, non-executable | little-endian | absolute fallback |
 
 The source sketches below are independent fixture explanations. Only the raw Low P-code and graph records supply machine evidence. Stable node IDs are function-content-qualified in the model even though the report shortens them for readability.
 

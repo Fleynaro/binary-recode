@@ -7,7 +7,7 @@ A callee's memory use identifies a pointer interpretation that flows across two 
 | Item | Value |
 |---|---|
 | Program identity | `contextual-pointer-call-fixture-v1` |
-| Model identity | `psm-model-sha256-v13-93aac71aa9ebcfa54a6f6a5503f77bd853a87782c1a3c8b91f047481853c7fcd` |
+| Model identity | `psm-model-sha256-v14-71ba559a9a8a4533eddf85409c7654f07a553fdc1cfed6e1c3907ee187f09d92` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |

@@ -51,7 +51,10 @@ The source modules implement a Low P-code-only function graph builder and a read
   and frontiers in bounded output pages. Its cache estimates retained pending states, visited keys, LOAD resolutions,
   raw-slice evidence, and accumulated transitions; cursors reject replay, foreign services, direction changes, and
   changed source graph revisions. Sessions retain no graph-body handles and can be released early. The materialized
-  range-flow APIs remain available for one-shot callers.
+  range-flow APIs remain available for one-shot callers. The service also exposes a revision-pinned digest-only
+  machine-data inventory: each region has an exact-byte digest and a second digest with validated relocation slots
+  zero-filled, while canonical relocation records preserve place, width, formula, target, and addend. Inventory
+  queries never return raw region bytes and report bounded counts in telemetry.
 - [global_dfg_snapshot_codec.cppm](global_dfg_snapshot_codec.cppm) owns schema-versioned JSON encoding and decoding
   for portable source snapshots, call-target overlays, and mapped machine data/relocations; it serializes canonical
   Low P-code inputs and image facts, then rebuilds derived graph IDs and alias-safe no-return caller edges for direct

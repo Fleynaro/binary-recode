@@ -7,7 +7,7 @@ A fixed machine-image object has a primary vptr at +0x00 and a secondary vptr at
 | Item | Value |
 |---|---|
 | Program identity | `multiple-inheritance-secondary-vptr-v1` |
-| Model identity | `psm-model-sha256-v13-b01fe258962b9a530b2a4e6bacea2eb2aec8fa79f48c2256057fe8a645c20792` |
+| Model identity | `psm-model-sha256-v14-12566a3dbc1af15997271e0916ed186f483cc2f316ec237957c4c10a952a0e9c` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 6 |
 | Global DFG machine-data epoch | 1 |
@@ -31,6 +31,33 @@ Global DFG captures decoded instruction-byte coverage before releasing input bod
 | `mi_primary_virtual_call` | 0 / 5 | 0 B | partial | `unavailable` | 0 |
 | `mi_secondary_virtual_call` | 0 / 5 | 0 B | partial | `unavailable` | 0 |
 | `mi_get_health` | 0 / 3 | 0 B | partial | `unavailable` | 0 |
+
+## Derived source-data identity
+
+Global DFG publishes a digest-only inventory of every mapped machine-data region and loader relocation. Exact identities include bytes as loaded; relocation-normalized identities mask only relocation slots and include their formulas separately. A complete module digest is reported only when mapped ranges cover the entire provider-declared image extent without gaps. No source bytes are copied into this PSM manifest.
+
+| Inventory fact | Value |
+|---|---|
+| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v2-d8d70983f5138096...` |
+| Exact known source-data identity | `psm-source-data-exact-sha256-v1-8eaa483a12fd3dd9...` |
+| Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-16092582a63c034c...` |
+| Known mapped bytes / regions / relocations | 768 B / 1 / 4 |
+| All provider-mapped modules fully covered | no / unknown coverage |
+
+### Mapped source-data ranges
+
+| Start | Size | Exact byte digest | Relocation-normalized digest | Permissions | Byte order | Coordinate stability |
+|---|---:|---|---|---|---|---|
+| `ram:0xc00000 (absolute fallback)` | 768 B | `gdf-machine-data-region-sha256-v1-ef115a0e0c15cdc4...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-1d8cd9263d172458...` | read-only, non-executable | little-endian | absolute fallback |
+
+### Loader relocation facts
+
+| Place | Width | Formula | Target | Addend |
+|---|---:|---|---|---:|
+| `ram:0xc00000 (absolute fallback)` | 8 B | absolute | `ram:0xc00100 (absolute fallback)` | 0 |
+| `ram:0xc00010 (absolute fallback)` | 8 B | absolute | `ram:0xc00200 (absolute fallback)` | 0 |
+| `ram:0xc00100 (absolute fallback)` | 8 B | absolute | `ram:0xc20000 (absolute fallback)` | 0 |
+| `ram:0xc00200 (absolute fallback)` | 8 B | absolute | `ram:0xc21000 (absolute fallback)` | 0 |
 
 ## Captured per-function machine profiles
 

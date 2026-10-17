@@ -9,6 +9,7 @@ import recode.core.address;
 import recode.core.address_space;
 import recode.core.diagnostics;
 import recode.core.function;
+import recode.core.hypothesis;
 import recode.core.pcode;
 import recode.core.pcode_opcode;
 import recode.core.storage_location;
@@ -24,6 +25,7 @@ using recode::core::AddressSpaceId;
 using recode::core::DiagnosticCode;
 using recode::core::Error;
 using recode::core::FunctionKey;
+using recode::core::hypothesis_digest_hex;
 using recode::core::PcodeOpcode;
 using recode::core::Result;
 using recode::core::StorageLocation;
@@ -34,6 +36,187 @@ namespace telemetry = recode::runtime::telemetry;
 /// The slice worklist can track long parent-linked routes, but nested summary helpers still use host recursion; this
 /// cap turns excessive summary expansion into an explicit incomplete result before it can exhaust the process stack.
 inline constexpr std::size_t maximum_recursive_call_resolution_depth = 256U;
+
+/// Appends one length-prefixed inventory field so binary and textual components cannot alias.
+/// @param destination Canonical machine-data identity material under construction.
+/// @param value Exact bytes or text component to append.
+void append_machine_data_identity_component(std::string& destination, std::string_view value) {
+    destination.append(std::to_string(value.size()));
+    destination.push_back(':');
+    destination.append(value);
+}
+
+/// Appends one unsigned range coordinate using the stable decimal wire-independent representation.
+/// @param destination Canonical machine-data identity material under construction.
+/// @param value Address, count, or width to append.
+void append_machine_data_identity_integer(std::string& destination, std::uint64_t value) {
+    const auto encoded = std::to_string(value);
+    append_machine_data_identity_component(destination, encoded);
+}
+
+/// Folds an exact byte stream into a fixed-size SHA-256 chain without copying a whole image region.
+/// Relocation slots are zero-filled before reaching this accumulator so the result can be compared across rebases;
+/// the associated relocation expressions remain separate canonical facts in the inventory.
+class MachineDataDigestChain final {
+public:
+    /// Initializes a domain-separated accumulator for one region's relocation-normalized byte stream.
+    MachineDataDigestChain() : state_("recode.global_dfg.machine_data_normalized_bytes.v1") {
+        buffer_.reserve(chunk_capacity);
+    }
+
+    /// Appends exact non-relocation bytes while preserving their order and bounded scratch usage.
+    /// @param bytes Source bytes that are not covered by a loader relocation.
+    void append(std::span<const std::uint8_t> bytes) {
+        while (!bytes.empty()) {
+            const auto available = chunk_capacity - buffer_.size();
+            const auto count = std::min(available, bytes.size());
+            buffer_.insert(buffer_.end(), bytes.begin(), bytes.begin() + static_cast<std::ptrdiff_t>(count));
+            bytes = bytes.subspan(count);
+            byte_count_ += count;
+            // Fixed-size chunks keep peak scratch memory independent of the image region size.
+            if (buffer_.size() == chunk_capacity)
+                flush_chunk();
+        }
+    }
+
+    /// Appends zero bytes for a relocation slot whose value is represented by its loader expression.
+    /// @param count Number of relocated bytes to mask in the normalized byte stream.
+    void append_relocation_mask(std::size_t count) {
+        while (count != 0U) {
+            const auto available = chunk_capacity - buffer_.size();
+            const auto appended = std::min(available, count);
+            buffer_.insert(buffer_.end(), appended, 0U);
+            count -= appended;
+            byte_count_ += appended;
+            // Flush on the same boundaries as ordinary input so normalized hashes remain streaming and deterministic.
+            if (buffer_.size() == chunk_capacity)
+                flush_chunk();
+        }
+    }
+
+    /// Completes the deterministic digest after adding any final partial chunk.
+    /// @return Full lowercase SHA-256 hex digest for the exact-length normalized byte stream.
+    [[nodiscard]] std::string finish() {
+        if (!buffer_.empty())
+            flush_chunk();
+        std::string final_material{"recode.global_dfg.machine_data_normalized_finish.v1"};
+        append_machine_data_identity_component(final_material, state_);
+        append_machine_data_identity_integer(final_material, chunk_count_);
+        append_machine_data_identity_integer(final_material, byte_count_);
+        return hypothesis_digest_hex(final_material);
+    }
+
+private:
+    /// Maximum temporary byte buffer retained while hashing one large mapped region.
+    static constexpr std::size_t chunk_capacity = 64U * 1024U;
+
+    /// Folds one full or final chunk into the rolling digest state.
+    void flush_chunk() {
+        const auto chunk_digest = hypothesis_digest_hex(std::span<const std::uint8_t>{buffer_});
+        std::string next_state{"recode.global_dfg.machine_data_normalized_step.v1"};
+        append_machine_data_identity_component(next_state, state_);
+        append_machine_data_identity_component(next_state, chunk_digest);
+        append_machine_data_identity_integer(next_state, chunk_count_);
+        state_ = hypothesis_digest_hex(next_state);
+        ++chunk_count_;
+        buffer_.clear();
+    }
+
+    /// Fixed-size rolling digest state for all chunks already consumed.
+    std::string state_;
+    /// At most one fixed-size chunk of exact or masked bytes.
+    std::vector<std::uint8_t> buffer_;
+    /// Number of bytes represented, including masked relocation positions.
+    std::uint64_t byte_count_{};
+    /// Number of fixed-size digest chunks already folded into state_.
+    std::uint64_t chunk_count_{};
+};
+
+/// Hashes one region while replacing every validated relocation slot with zero bytes.
+/// @param region Exact mapped region whose raw bytes remain owned by the Global DFG service.
+/// @param relocations Address-sorted relocations that belong to region's address space.
+/// @return Stable digest for all non-relocation bytes and zero-filled relocation spans.
+[[nodiscard]] std::string relocation_normalized_region_digest(
+    const GlobalDfgMachineDataRegion& region, std::span<const GlobalDfgMachineDataRelocation> relocations) {
+    MachineDataDigestChain digest;
+    const auto region_begin = region.start.offset;
+    const auto region_end = region_begin + region.bytes.size();
+    auto cursor = region_begin;
+    for (const auto& relocation : relocations) {
+        // The caller supplies one address-space group; relocations outside this region belong to another digest row.
+        if (relocation.place.offset < region_begin || relocation.place.offset >= region_end)
+            continue;
+        const auto relocation_begin = relocation.place.offset;
+        const auto relocation_end = relocation_begin + relocation.width_bytes;
+        const auto begin_index = static_cast<std::size_t>(cursor - region_begin);
+        const auto relocation_index = static_cast<std::size_t>(relocation_begin - region_begin);
+        digest.append(std::span<const std::uint8_t>{region.bytes}.subspan(begin_index,
+                                                                          relocation_index - begin_index));
+        digest.append_relocation_mask(relocation.width_bytes);
+        // Advance past the relocation slot so its original loaded bytes never enter the normalized stream.
+        cursor = relocation_end;
+    }
+    const auto tail_index = static_cast<std::size_t>(cursor - region_begin);
+    digest.append(std::span<const std::uint8_t>{region.bytes}.subspan(tail_index));
+    return std::string{"gdf-machine-data-region-relocation-normalized-sha256-v1-"} + digest.finish();
+}
+
+/// Computes a digest-only view of every published machine-data region and relocation.
+/// @param regions All validated non-overlapping regions, grouped and sorted by address space.
+/// @param relocations All validated loader expressions, grouped and sorted by place address.
+/// @return Canonically ordered metadata and content digests with no copy of source bytes.
+[[nodiscard]] GlobalDfgMachineDataManifest make_machine_data_manifest(
+    const std::map<std::string, std::vector<GlobalDfgMachineDataRegion>, std::less<>>& regions,
+    const std::map<std::string, std::vector<GlobalDfgMachineDataRelocation>, std::less<>>& relocations) {
+    GlobalDfgMachineDataManifest manifest;
+    std::string identity_material{"recode.global_dfg.machine_data_manifest.v2"};
+    for (const auto& [space_name, space_regions] : regions) {
+        const auto relocation_group = relocations.find(space_name);
+        const std::span<const GlobalDfgMachineDataRelocation> space_relocations =
+            relocation_group == relocations.end()
+                ? std::span<const GlobalDfgMachineDataRelocation>{}
+                : std::span<const GlobalDfgMachineDataRelocation>{relocation_group->second};
+        for (const auto& region : space_regions) {
+            const auto content_id = std::string{"gdf-machine-data-region-sha256-v1-"} +
+                hypothesis_digest_hex(std::span<const std::uint8_t>{region.bytes});
+            const auto relocation_normalized_content_id =
+                relocation_normalized_region_digest(region, space_relocations);
+            const auto size_bytes = static_cast<std::uint64_t>(region.bytes.size());
+            manifest.regions.push_back(GlobalDfgMachineDataRegionIdentity{
+                region.start, size_bytes, content_id, relocation_normalized_content_id,
+                region.read_only, region.executable, region.memory_big_endian});
+            manifest.mapped_byte_count += size_bytes;
+
+            append_machine_data_identity_component(identity_material, space_name);
+            append_machine_data_identity_integer(identity_material, region.start.offset);
+            append_machine_data_identity_integer(identity_material, size_bytes);
+            append_machine_data_identity_component(identity_material, content_id);
+            append_machine_data_identity_component(identity_material, relocation_normalized_content_id);
+            append_machine_data_identity_integer(identity_material, region.read_only ? 1U : 0U);
+            append_machine_data_identity_integer(identity_material, region.executable ? 1U : 0U);
+            append_machine_data_identity_integer(
+                identity_material, region.memory_big_endian ? (*region.memory_big_endian ? 2U : 1U) : 0U);
+        }
+    }
+    for (const auto& [space_name, space_relocations] : relocations) {
+        for (const auto& relocation : space_relocations) {
+            manifest.relocations.push_back(relocation);
+            append_machine_data_identity_component(identity_material, space_name);
+            append_machine_data_identity_integer(identity_material, relocation.place.offset);
+            append_machine_data_identity_integer(identity_material, relocation.width_bytes);
+            append_machine_data_identity_integer(identity_material, std::to_underlying(relocation.kind));
+            append_machine_data_identity_integer(identity_material, relocation.target.has_value() ? 1U : 0U);
+            if (relocation.target) {
+                append_machine_data_identity_component(identity_material, relocation.target->space.name());
+                append_machine_data_identity_integer(identity_material, relocation.target->offset);
+            }
+            append_machine_data_identity_component(identity_material, std::to_string(relocation.addend));
+        }
+    }
+    manifest.content_id = std::string{"gdf-machine-data-inventory-sha256-v2-"} +
+                          hypothesis_digest_hex(identity_material);
+    return manifest;
+}
 
 /// Produces one project-local key for a function identity and its code entry.
 /// @param function Stable function entity and entry address to encode.
@@ -1834,11 +2017,37 @@ public:
             relocations_by_space[relocation.place.space.name()].push_back(std::move(relocation));
         }
 
+        std::uint64_t mapped_byte_count{};
+        for (const auto& [space_name, space_regions] : regions_by_space) {
+            static_cast<void>(space_name);
+            for (const auto& region : space_regions) {
+                const auto size_bytes = static_cast<std::uint64_t>(region.bytes.size());
+                if (size_bytes > std::numeric_limits<std::uint64_t>::max() - mapped_byte_count) {
+                    const auto error = Error::make(
+                        DiagnosticCode::invalid_argument,
+                        "Machine-data inventory byte count overflows its portable size field",
+                        "Publish a representable image-data inventory or split it across independent services.");
+                    span.fail(error, "validate_inventory_size");
+                    return std::unexpected(error);
+                }
+                mapped_byte_count += size_bytes;
+            }
+        }
+        auto machine_data_manifest = make_machine_data_manifest(regions_by_space, relocations_by_space);
+        if (machine_data_manifest.mapped_byte_count != mapped_byte_count) {
+            const auto error = Error::make(DiagnosticCode::conflict,
+                                           "Machine-data inventory identity has an inconsistent byte total");
+            span.fail(error, "build_inventory_identity");
+            return std::unexpected(error);
+        }
+
         {
             std::unique_lock lock{mutex_};
             machine_data_regions_by_space_.swap(regions_by_space);
             machine_data_relocations_by_space_.swap(relocations_by_space);
+            machine_data_manifest_ = std::move(machine_data_manifest);
             ++machine_data_snapshot_version_;
+            machine_data_manifest_.snapshot_version = machine_data_snapshot_version_;
             // A semantic build pins this shared revision so it cannot mix old graphs with new image facts.
             ++target_snapshot_version_;
         }
@@ -1847,13 +2056,50 @@ public:
                        static_cast<std::int64_t>(relocations.size()));
         span.attribute("recode.global_dfg.machine_data_snapshot_version",
                        static_cast<std::int64_t>(machine_data_snapshot_version_));
+        span.attribute("recode.global_dfg.machine_data.mapped_byte_count",
+                       static_cast<std::int64_t>(std::min<std::uint64_t>(mapped_byte_count,
+                           static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
         span.result("ok");
         telemetry::log(telemetry::Severity::info, "global_dfg", "Machine-data image view replaced",
                        std::array{telemetry::Field{"recode.global_dfg.machine_data_region_count",
                                                    static_cast<std::int64_t>(regions.size())},
                                   telemetry::Field{"recode.global_dfg.machine_data_relocation_count",
-                                                   static_cast<std::int64_t>(relocations.size())}});
+                                                   static_cast<std::int64_t>(relocations.size())},
+                                  telemetry::Field{"recode.global_dfg.machine_data.mapped_byte_count",
+                                                   static_cast<std::int64_t>(std::min<std::uint64_t>(
+                                                       mapped_byte_count, static_cast<std::uint64_t>(
+                                                           std::numeric_limits<std::int64_t>::max())))}});
         return machine_data_snapshot_version_;
+    }
+
+    /// Returns the complete published image-data inventory without returning or duplicating its raw bytes.
+    /// @param expected_snapshot_version Optional service revision captured before semantic analysis began.
+    /// @return Digest-only ranges, exact relocations, aggregate content identity, and coherent snapshot revision.
+    /// @errors Returns conflict when the machine-data revision changed after the caller captured its pin.
+    [[nodiscard]] Result<GlobalDfgMachineDataManifest> get_machine_data_manifest(
+        std::optional<std::uint64_t> expected_snapshot_version = {}) const override {
+        telemetry::Span span{"global_dfg.query.get_machine_data_manifest", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "global_dfg"};
+        std::shared_lock lock{mutex_};
+        if (expected_snapshot_version && *expected_snapshot_version != machine_data_snapshot_version_) {
+            const auto error = stale_revision_error("machine-data", *expected_snapshot_version,
+                                                     machine_data_snapshot_version_);
+            span.fail(error, "stale_image_revision");
+            return std::unexpected(error);
+        }
+        auto manifest = machine_data_manifest_;
+        manifest.snapshot_version = machine_data_snapshot_version_;
+        span.attribute("recode.global_dfg.machine_data_snapshot_version",
+                       static_cast<std::int64_t>(manifest.snapshot_version));
+        span.attribute("recode.global_dfg.machine_data_region_count",
+                       static_cast<std::int64_t>(manifest.regions.size()));
+        span.attribute("recode.global_dfg.machine_data_relocation_count",
+                       static_cast<std::int64_t>(manifest.relocations.size()));
+        span.attribute("recode.global_dfg.machine_data.mapped_byte_count",
+                       static_cast<std::int64_t>(std::min<std::uint64_t>(manifest.mapped_byte_count,
+                           static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+        span.result("ok");
+        return manifest;
     }
 
     /// Reads mapped bytes by address interval while preserving unmapped gaps and loader relocations.
@@ -2619,6 +2865,7 @@ public:
         global_memory_accesses_by_space_.swap(staged.global_memory_accesses_by_space_);
         machine_data_regions_by_space_.swap(staged.machine_data_regions_by_space_);
         machine_data_relocations_by_space_.swap(staged.machine_data_relocations_by_space_);
+        std::swap(machine_data_manifest_, staged.machine_data_manifest_);
         options_ = std::move(staged.options_);
         next_graph_version_.store(staged.next_graph_version_.load(std::memory_order_relaxed),
                                   std::memory_order_relaxed);
@@ -2634,6 +2881,7 @@ public:
             target_sets_.at(site).version = ++next_target_revision_;
         target_snapshot_version_ = previous_target_snapshot + 1U;
         machine_data_snapshot_version_ = previous_machine_data_version + 1U;
+        machine_data_manifest_.snapshot_version = machine_data_snapshot_version_;
         {
             std::lock_guard cache_lock{resolution_cache_mutex_};
             resolution_cache_.clear();
@@ -12012,6 +12260,8 @@ private:
     /// Loader relocation expressions indexed in the same address-space order as their mapped image locations.
     std::map<std::string, std::vector<GlobalDfgMachineDataRelocation>, std::less<>>
         machine_data_relocations_by_space_;
+    /// Digest-only complete inventory rebuilt atomically whenever mapped machine data is replaced or restored.
+    GlobalDfgMachineDataManifest machine_data_manifest_{make_machine_data_manifest({}, {})};
     /// Serializes replacement of call-graph SCC labels while read queries keep their immutable snapshot handle.
     mutable std::mutex function_call_components_mutex_;
     /// Latest structural call-graph components, keyed by stable graph-body pointers and pinned target view.

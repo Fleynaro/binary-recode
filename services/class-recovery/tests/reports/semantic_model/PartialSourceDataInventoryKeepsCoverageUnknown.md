@@ -1,0 +1,227 @@
+# PartialSourceDataInventoryKeepsCoverageUnknown
+
+Keep known image fragments and unmapped fallback bytes visible without inventing a whole-module identity.
+
+## Analysis manifest
+
+| Item | Value |
+|---|---|
+| Program identity | `derived-data-partial-v1` |
+| Model identity | `psm-model-sha256-v14-3fa3af856b1c4c87a7bc06407e05363c1c4c007bb90a80ab5b183f3af7b0e1f8` |
+| Rule set | `program-semantic-model.rules.v15` |
+| Global DFG target epoch | 2 |
+| Global DFG machine-data epoch | 1 |
+| Completeness | complete |
+| Functions / operations / values | 1 / 3 / 5 |
+| Memory accesses / transparent queries | 0 / 0 |
+| Current memory-state facts | 0 |
+| Call input / return queries | 0 / 0 |
+| Relations / fields / type uses / frontiers | 5 / 0 / 2 / 0 |
+| Source instructions / exact encodings / observed bytes | 1 / 0 / 0 B |
+| Source-body ranges / complete function encodings | 0 / 0 |
+
+## Provider-supplied source image mapping
+
+This section records only source metadata explicitly supplied to the build. Load bases describe the current image mapping; function anchors use module-relative entries when available.
+
+| Target architecture | Image-set content ID |
+|---|---|
+| `x86_64-windows-msvc-v1` | `sha256:derived-data-identity-fixture` |
+
+| Module identity | Image content ID | Current load base | Mapped size |
+|---|---|---:|---:|
+| `derived-data-image` | `sha256:provider-image-id` | `ram:0xab000` | 64 B |
+
+| Function entity | Module identity | Entry RVA |
+|---|---|---:|
+| `counter_update` | `derived-data-image` | `0x4` |
+
+## Source-body provenance
+
+Global DFG captures decoded instruction-byte coverage before releasing input bodies. Reports and snapshots retain only digests and address ranges, never raw encodings. A complete-body digest exists only when every in-scope instruction has exactly its declared number of bytes. Mapped ranges use module RVAs; unmapped ranges retain explicit absolute coordinates.
+
+| Function | Exact instructions / total | Observed bytes | Coverage | Complete body digest | Ranges |
+|---|---:|---:|---|---|---:|
+| `counter_update` | 0 / 1 | 0 B | partial | `unavailable` | 0 |
+
+## Derived source-data identity
+
+Global DFG publishes a digest-only inventory of every mapped machine-data region and loader relocation. Exact identities include bytes as loaded; relocation-normalized identities mask only relocation slots and include their formulas separately. A complete module digest is reported only when mapped ranges cover the entire provider-declared image extent without gaps. No source bytes are copied into this PSM manifest.
+
+| Inventory fact | Value |
+|---|---|
+| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v2-16b8c068f5593d41...` |
+| Exact known source-data identity | `psm-source-data-exact-sha256-v1-cb09d01f55b5bb44...` |
+| Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-0531811d39d43497...` |
+| Known mapped bytes / regions / relocations | 8 B / 2 / 0 |
+| All provider-mapped modules fully covered | no / unknown coverage |
+
+### Module coverage and derived image identities
+
+Coverage counts only exact mapped regions. Partial rows retain their known-byte inventory identity, but do not claim a whole-image digest.
+
+| Module | Known bytes / image size | Regions | Relocations | Coverage | Derived normalized image ID | Identity stability |
+|---|---:|---:|---:|---|---|---|
+| `derived-data-image` | 4 / 64 B | 1 | 0 | partial | `unavailable` | module-relative |
+
+### Mapped source-data ranges
+
+| Start | Size | Exact byte digest | Relocation-normalized digest | Permissions | Byte order | Coordinate stability |
+|---|---:|---|---|---|---|---|
+| `derived-data-image+0x8` | 4 B | `gdf-machine-data-region-sha256-v1-9f64a747e1b97f13...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-41afe8fde4843084...` | read-only, non-executable | little-endian | module-relative |
+| `ram:0xac000 (absolute fallback)` | 4 B | `gdf-machine-data-region-sha256-v1-55e5509f80529982...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-f17226765e94ea57...` | read-only, non-executable | little-endian | absolute fallback |
+
+The source sketches below are independent fixture explanations. Only the raw Low P-code and graph records supply machine evidence. Stable node IDs are function-content-qualified in the model even though the report shortens them for readability.
+
+## Machine-image fixture inputs
+
+These bytes and relocation formulas were installed in the shared Global DFG image snapshot. They are machine evidence used by checked LOAD evaluation; the source sketch does not provide their values.
+
+| Fixture owner | Start | Size | Bytes | Permissions | Byte order |
+|---|---|---:|---|---|---|
+| counter_update | `ram:0xab008` | 4 | `01020304` | read-only, non-executable | little-endian |
+| counter_update | `ram:0xac000` | 4 | `05060708` | read-only, non-executable | little-endian |
+
+## Function counter_update
+
+Entry: `ram:0xab004`; graph revision: 1; operations: 3; values: 5.
+
+### Independent source-model oracle
+
+```c
+void inspect_partial_image(void) { /* incomplete mapping fixture */ }
+```
+
+### Input Low P-code
+
+| Address | P-code ordinal | Operation | Output | Inputs |
+|---|---:|---|---|---|
+| ram:0xab004 | 0 | COPY | unique:0xab104:4 | register:0x10:4 |
+| ram:0xab004 | 1 | INT_ADD | unique:0xab108:4 | unique:0xab104:4, const:0x1:4 |
+| ram:0xab004 | 2 | COPY | register:0x0:4 | unique:0xab108:4 |
+
+### Local CFG
+
+```mermaid
+flowchart TD
+  ENTRY_F0([function entry])
+  B_F0_1["block 1"]
+  ENTRY_F0 -->|entry e1| B_F0_1
+```
+
+| Edge | Source | Destination | Guard | Back edge |
+|---:|---:|---:|---|---|
+| 1 | entry | 1 | `true` | no |
+
+### Memory observations
+
+| Access | Operation | Width | Kind | Normalized offset | Unknown effect |
+|---:|---:|---:|---|---:|---|
+
+## Exact value groups
+
+Exact groups contain only full-width bit identities; computed arithmetic remains a relation and does not become bit equality.
+
+| Group | Members |
+|---:|---|
+| 0 | O3 (F0/V1), O6 (F0/V4) |
+| 1 | O4 (F0/V2), O5 (F0/V3) |
+
+## Semantic quantity domains
+
+| Domain | Members | Rules |
+|---:|---|---|
+| 0 | O3, O4, O5, O6 | `copy.same-width.bits.v1`, `integer.constant.quantity_update.v1` |
+
+## Recovered field observations
+
+Content interpretations are machine-use candidates attached to the field's logical value. They do not claim a source declaration; packed lane rows refer to the exact value reached by composing bit ranges through extraction and insertion operations. Projected rows are contextual index views of an existing memory observation, not additional LOAD or STORE instructions.
+
+| Owner | Byte offset | Physical width | Logical bits | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
+|---:|---:|---:|---|---|---|---|---|---|---|
+
+## Observed layout-shape candidates
+
+Shapes deduplicate identical machine-observed slot signatures for downstream analysis. Their member object groups remain distinct: matching offsets, widths, packed ranges, strides, and use categories do not prove nominal type identity, allocation identity, or a complete source declaration.
+
+| Shape | Member object views | Slots | All members free of known frontiers | Observed slots | Supporting field rows |
+|---:|---|---:|---|---|---|
+| - | No observed-layout signatures | 0 | - | - | - |
+
+## Object origin evidence
+
+Origins identify the machine-supported storage region for each candidate view. An absolute address does not prove the extent or source name of an aggregate; an explicit TLS space describes a per-thread template; a stack-frame origin is scoped to one function activation and is not a heap object. Unknown origins remain explicit.
+
+| Object view | Origin | Address | Function activation scope | Strength |
+|---:|---|---|---|---|
+| - | No candidate object views | - | - | - |
+
+## Current memory state at access points
+
+Each row describes bytes immediately before the selected field access. Branch predicates in the context column retain historical reachability; the reaching STORE alternatives separately identify the memory epoch and value currently present. A complete row means every modeled path agreed on the current value, while each alternative still preserves its own provenance and route.
+
+| Owner | State range | Before access | Current state | Reaching STORE epoch | Context | Complete |
+|---:|---|---|---|---|---|---|
+| - | No exact current-state fact was established | - | - | - | - | - |
+
+## Type-use evidence
+
+Each row records a machine-supported interpretation use. Pointer rows constrain the address value; they do not claim a pointee type. Context and provenance keep conditional or interprocedural uses separate.
+
+| Subject occurrence | Use | Width | Strength | Context | Provenance occurrence |
+|---|---|---:|---|---|---|
+| `O4 (counter_update / V2)` | integer | 32 bits | must | - | `O1 (counter_update / op2)` |
+| `O3 (counter_update / V1)` | integer | 32 bits | must | - | `O1 (counter_update / op2)` |
+
+## Typed guard atoms
+
+Path rows are disjunctive alternatives and atoms inside one path are conjunctive. Atoms retain value occurrences and exact local CFG edges; an incomplete path is not a proof of exhaustive whole-program type alternatives.
+
+| Context | Path | Path complete | Function scope | Subject | Alternative group | CFG edge | Predicate | Left value (bits) | Right value (bits) | Compare op | Certainty |
+|---:|---:|---|---:|---:|---:|---:|---|---|---|---:|---|
+| - | - | - | - | - | - | - | No typed edge atoms | - | - | - | unknown |
+
+## Context-qualified relation graph
+
+Relation direction follows source-to-dependent data flow. Exact ranges remain in source-to-destination coordinates; computed transforms are never shown as copies. Solid edges represent must-exact bit or constant-address or byte-relative view mappings, while dashed edges represent computed or less certain relations. Range labels use begin..end shorthand for half-open bit intervals.
+
+```mermaid
+flowchart LR
+  O3["F0 / V1"]
+  O4["F0 / V2"]
+  O5["F0 / V3"]
+  O6["F0 / V4"]
+  O7["F0 / V5"]
+  O6 -->|exact bits / exact identity / 0..32 to 0..32 / c- / boundary O0| O3
+  O3 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O1| O4
+  O3 -.->|semantic quantity / computed / unspecified to unspecified / c- / boundary O1| O4
+  O7 -.->|computed dependency / computed / unspecified to unspecified / c- / boundary O1| O4
+  O4 -->|exact bits / exact identity / 0..32 to 0..32 / c- / boundary O2| O5
+```
+
+| Relation | Transformation | From | Source bits | To | Destination bits | Context | Guard | Strength | Boundary |
+|---|---|---:|---|---:|---|---:|---|---|---:|
+| exact bits | exact identity | O6 | [0,32) | O3 | [0,32) | - | `true` | must | 0 |
+| computed dependency | computed | O3 | unspecified | O4 | unspecified | - | `true` | may | 1 |
+| semantic quantity | computed | O3 | unspecified | O4 | unspecified | - | `true` | hypothesis | 1 |
+| computed dependency | computed | O7 | unspecified | O4 | unspecified | - | `true` | may | 1 |
+| exact bits | exact identity | O4 | [0,32) | O5 | [0,32) | - | `true` | must | 2 |
+
+## Independent machine oracle
+
+### MUST
+
+- The mapped module coverage remains partial and has no derived whole-image ID.
+- The out-of-module range is retained with its absolute address fallback.
+
+### MAY
+
+- No candidate projection expected.
+
+### MUST NOT
+
+- Partial bytes are not presented as a complete image.
+
+## Unresolved frontiers
+
+No unresolved frontiers were returned.

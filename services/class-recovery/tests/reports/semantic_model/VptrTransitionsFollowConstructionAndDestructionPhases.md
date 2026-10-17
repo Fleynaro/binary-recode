@@ -7,7 +7,7 @@ The same object address receives base and derived vptr stores, dispatches the de
 | Item | Value |
 |---|---|
 | Program identity | `ordered-vptr-lifetimes-v1` |
-| Model identity | `psm-model-sha256-v13-03cab836f56e89ee135667c288a78cb3aa89202cba50edb3650fbeb44253a894` |
+| Model identity | `psm-model-sha256-v14-86dab572908e591818ddd0604ac7330fd97e5e07a564b9f8949aaa3e253e4940` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
@@ -34,6 +34,41 @@ Global DFG captures decoded instruction-byte coverage before releasing input bod
 | `entity_virtual_destructor` | 0 / 4 | 0 B | partial | `unavailable` | 0 |
 | `stale_image_virtual_method` | 0 / 4 | 0 B | partial | `unavailable` | 0 |
 | `construct_destroy_reuse_image` | 0 / 33 | 0 B | partial | `unavailable` | 0 |
+
+## Derived source-data identity
+
+Global DFG publishes a digest-only inventory of every mapped machine-data region and loader relocation. Exact identities include bytes as loaded; relocation-normalized identities mask only relocation slots and include their formulas separately. A complete module digest is reported only when mapped ranges cover the entire provider-declared image extent without gaps. No source bytes are copied into this PSM manifest.
+
+| Inventory fact | Value |
+|---|---|
+| Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v2-ca87c3b96e93fe49...` |
+| Exact known source-data identity | `psm-source-data-exact-sha256-v1-da48edae5a36e2ea...` |
+| Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-22681a27fb517ebc...` |
+| Known mapped bytes / regions / relocations | 128 B / 5 / 8 |
+| All provider-mapped modules fully covered | no / unknown coverage |
+
+### Mapped source-data ranges
+
+| Start | Size | Exact byte digest | Relocation-normalized digest | Permissions | Byte order | Coordinate stability |
+|---|---:|---|---|---|---|---|
+| `ram:0x840000 (absolute fallback)` | 64 B | `gdf-machine-data-region-sha256-v1-f5a5fd42d16a2030...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-724e1ef9e32f1116...` | writable, non-executable | little-endian | absolute fallback |
+| `ram:0x880000 (absolute fallback)` | 16 B | `gdf-machine-data-region-sha256-v1-374708fff7719dd5...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-4ad93ba01709e333...` | read-only, non-executable | little-endian | absolute fallback |
+| `ram:0x880100 (absolute fallback)` | 16 B | `gdf-machine-data-region-sha256-v1-374708fff7719dd5...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-4ad93ba01709e333...` | read-only, non-executable | little-endian | absolute fallback |
+| `ram:0x880200 (absolute fallback)` | 16 B | `gdf-machine-data-region-sha256-v1-374708fff7719dd5...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-4ad93ba01709e333...` | read-only, non-executable | little-endian | absolute fallback |
+| `ram:0x880300 (absolute fallback)` | 16 B | `gdf-machine-data-region-sha256-v1-374708fff7719dd5...` | `gdf-machine-data-region-relocation-normalized-sha256-v1-4ad93ba01709e333...` | read-only, non-executable | little-endian | absolute fallback |
+
+### Loader relocation facts
+
+| Place | Width | Formula | Target | Addend |
+|---|---:|---|---|---:|
+| `ram:0x840000 (absolute fallback)` | 8 B | absolute | `ram:0x880000 (absolute fallback)` | 0 |
+| `ram:0x880008 (absolute fallback)` | 8 B | absolute | `ram:0xd51000 (absolute fallback)` | 0 |
+| `ram:0x880100 (absolute fallback)` | 8 B | absolute | `ram:0xd51100 (absolute fallback)` | 0 |
+| `ram:0x880108 (absolute fallback)` | 8 B | absolute | `ram:0xd51000 (absolute fallback)` | 0 |
+| `ram:0x880200 (absolute fallback)` | 8 B | absolute | `ram:0xd51200 (absolute fallback)` | 0 |
+| `ram:0x880208 (absolute fallback)` | 8 B | absolute | `ram:0xd51300 (absolute fallback)` | 0 |
+| `ram:0x880300 (absolute fallback)` | 8 B | absolute | `ram:0xd51100 (absolute fallback)` | 0 |
+| `ram:0x880308 (absolute fallback)` | 8 B | absolute | `ram:0xd51400 (absolute fallback)` | 0 |
 
 ## Captured per-function machine profiles
 

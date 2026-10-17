@@ -372,7 +372,56 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
 /// @param model Immutable semantic relations and their dense source references.
 /// @return Complete JSON value without graph bodies, pointers, or process-local graph versions.
 [[nodiscard]] Json encode_model_value(const ProgramSemanticModel& model) {
-    Json root{{"schema", 21U},
+    Json data_manifest{{"manifest_version", model.data_manifest.manifest_version},
+                       {"snapshot_version", model.data_manifest.snapshot_version},
+                       {"global_dfg_content_id", model.data_manifest.global_dfg_content_id},
+                       {"content_id", model.data_manifest.content_id},
+                       {"relocation_normalized_content_id",
+                        model.data_manifest.relocation_normalized_content_id},
+                       {"mapped_byte_count", model.data_manifest.mapped_byte_count},
+                       {"all_modules_fully_covered", model.data_manifest.all_modules_fully_covered},
+                       {"regions", Json::array()}, {"relocations", Json::array()}, {"modules", Json::array()}};
+    for (const auto& region : model.data_manifest.regions)
+        data_manifest["regions"].push_back(
+            Json{{"space", region.absolute_start.space.name()},
+                 {"absolute_start", region.absolute_start.offset},
+                 {"module_identity", region.module_identity ? Json(*region.module_identity) : Json(nullptr)},
+                 {"module_relative_start", region.module_relative_start ? Json(*region.module_relative_start)
+                                                                         : Json(nullptr)},
+                 {"size_bytes", region.size_bytes}, {"content_id", region.content_id},
+                 {"relocation_normalized_content_id", region.relocation_normalized_content_id},
+                 {"read_only", region.read_only}, {"executable", region.executable},
+                 {"memory_big_endian", region.memory_big_endian ? Json(*region.memory_big_endian) : Json(nullptr)},
+                 {"stability", std::to_underlying(region.stability)}});
+    for (const auto& relocation : model.data_manifest.relocations) {
+        const auto encode_address = [](const recode::core::Address& address) {
+            return Json{{"space", address.space.name()}, {"offset", address.offset}};
+        };
+        data_manifest["relocations"].push_back(
+            Json{{"place", encode_address(relocation.absolute_place)},
+                 {"place_module_identity", relocation.place_module_identity
+                                                ? Json(*relocation.place_module_identity) : Json(nullptr)},
+                 {"place_module_relative", relocation.place_module_relative
+                                                ? Json(*relocation.place_module_relative) : Json(nullptr)},
+                 {"width_bytes", relocation.width_bytes},
+                 {"target", relocation.absolute_target ? encode_address(*relocation.absolute_target) : Json(nullptr)},
+                 {"target_module_identity", relocation.target_module_identity
+                                                 ? Json(*relocation.target_module_identity) : Json(nullptr)},
+                 {"target_module_relative", relocation.target_module_relative
+                                                 ? Json(*relocation.target_module_relative) : Json(nullptr)},
+                 {"addend", relocation.addend}, {"kind", std::to_underlying(relocation.kind)}});
+    }
+    for (const auto& module : model.data_manifest.modules)
+        data_manifest["modules"].push_back(
+            Json{{"module_identity", module.module_identity}, {"image_size", module.image_size},
+                 {"covered_byte_count", module.covered_byte_count}, {"region_count", module.region_count},
+                 {"relocation_count", module.relocation_count},
+                 {"complete_image_coverage", module.complete_image_coverage},
+                 {"relocation_normalized_content_id", module.relocation_normalized_content_id
+                      ? Json(*module.relocation_normalized_content_id) : Json(nullptr)},
+                 {"identity_is_module_relative", module.identity_is_module_relative}});
+
+    Json root{{"schema", 22U},
               {"model_id", model.model_id},
               {"program_identity", model.program_identity},
               {"source_manifest",
@@ -386,6 +435,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
               {"complete", model.complete},
               {"target_snapshot_version", model.target_snapshot_version},
               {"machine_data_snapshot_version", model.machine_data_snapshot_version},
+              {"data_manifest", std::move(data_manifest)},
               {"rule_set_version", model.rule_set_version},
               {"build_policy_manifest", model.build_policy_manifest
                                             ? encode_build_policy_manifest(*model.build_policy_manifest)
@@ -784,6 +834,12 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
     if (!semantic_program_source_manifest_is_valid(model.source_manifest))
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Semantic snapshot source manifest is invalid or non-canonical"));
+    if (!semantic_program_data_manifest_is_valid(model.data_manifest, model.source_manifest) ||
+        (!model.data_manifest.global_dfg_content_id.empty() &&
+         model.data_manifest.snapshot_version != model.machine_data_snapshot_version))
+        return std::unexpected(Error::make(
+            DiagnosticCode::invalid_argument,
+            "Semantic snapshot machine-data manifest is invalid, stale, or inconsistent with its source mapping"));
     if (model.external_lifetime_effect_contracts.size() > semantic_external_lifetime_contract_limit)
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Semantic snapshot exceeds the external lifetime contract limit"));
@@ -1546,7 +1602,8 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                   root.value("schema", 0U) != 14U && root.value("schema", 0U) != 15U &&
                                   root.value("schema", 0U) != 16U && root.value("schema", 0U) != 17U &&
                                   root.value("schema", 0U) != 18U && root.value("schema", 0U) != 19U &&
-                                  root.value("schema", 0U) != 20U && root.value("schema", 0U) != 21U))
+                                  root.value("schema", 0U) != 20U && root.value("schema", 0U) != 21U &&
+                                  root.value("schema", 0U) != 22U))
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Semantic snapshot schema is missing or unsupported"));
     try {
@@ -1579,6 +1636,77 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
         model.target_snapshot_version = root.at("target_snapshot_version").get<std::uint64_t>();
         if (root.contains("machine_data_snapshot_version"))
             model.machine_data_snapshot_version = root.at("machine_data_snapshot_version").get<std::uint64_t>();
+        if (schema >= 22U) {
+            if (!root.contains("data_manifest") || !root.at("data_manifest").is_object())
+                return std::unexpected(Error::make(
+                    DiagnosticCode::invalid_argument,
+                    "Schema-v22 semantic snapshots require a digest-only machine-data manifest"));
+            const auto& data = root.at("data_manifest");
+            model.data_manifest.manifest_version = data.at("manifest_version").get<std::uint32_t>();
+            model.data_manifest.snapshot_version = data.at("snapshot_version").get<std::uint64_t>();
+            model.data_manifest.global_dfg_content_id = data.at("global_dfg_content_id").get<std::string>();
+            model.data_manifest.content_id = data.at("content_id").get<std::string>();
+            model.data_manifest.relocation_normalized_content_id =
+                data.at("relocation_normalized_content_id").get<std::string>();
+            model.data_manifest.mapped_byte_count = data.at("mapped_byte_count").get<std::uint64_t>();
+            model.data_manifest.all_modules_fully_covered = data.at("all_modules_fully_covered").get<bool>();
+            for (const auto& row : data.at("regions")) {
+                SemanticMachineDataRegionIdentity region;
+                region.absolute_start = recode::core::Address{
+                    recode::core::AddressSpaceId{row.at("space").get<std::string>()},
+                    row.at("absolute_start").get<std::uint64_t>()};
+                if (!row.at("module_identity").is_null())
+                    region.module_identity = row.at("module_identity").get<std::string>();
+                if (!row.at("module_relative_start").is_null())
+                    region.module_relative_start = row.at("module_relative_start").get<std::uint64_t>();
+                region.size_bytes = row.at("size_bytes").get<std::uint64_t>();
+                region.content_id = row.at("content_id").get<std::string>();
+                region.relocation_normalized_content_id =
+                    row.at("relocation_normalized_content_id").get<std::string>();
+                region.read_only = row.at("read_only").get<bool>();
+                region.executable = row.at("executable").get<bool>();
+                if (!row.at("memory_big_endian").is_null())
+                    region.memory_big_endian = row.at("memory_big_endian").get<bool>();
+                region.stability = static_cast<SemanticIdentityStability>(row.at("stability").get<std::uint8_t>());
+                model.data_manifest.regions.push_back(std::move(region));
+            }
+            const auto decode_address = [](const Json& row) {
+                return recode::core::Address{recode::core::AddressSpaceId{row.at("space").get<std::string>()},
+                                             row.at("offset").get<std::uint64_t>()};
+            };
+            for (const auto& row : data.at("relocations")) {
+                SemanticMachineDataRelocationIdentity relocation;
+                relocation.absolute_place = decode_address(row.at("place"));
+                if (!row.at("place_module_identity").is_null())
+                    relocation.place_module_identity = row.at("place_module_identity").get<std::string>();
+                if (!row.at("place_module_relative").is_null())
+                    relocation.place_module_relative = row.at("place_module_relative").get<std::uint64_t>();
+                relocation.width_bytes = row.at("width_bytes").get<std::uint8_t>();
+                if (!row.at("target").is_null())
+                    relocation.absolute_target = decode_address(row.at("target"));
+                if (!row.at("target_module_identity").is_null())
+                    relocation.target_module_identity = row.at("target_module_identity").get<std::string>();
+                if (!row.at("target_module_relative").is_null())
+                    relocation.target_module_relative = row.at("target_module_relative").get<std::uint64_t>();
+                relocation.addend = row.at("addend").get<std::int64_t>();
+                relocation.kind = static_cast<GlobalDfgRelocationKind>(row.at("kind").get<std::uint8_t>());
+                model.data_manifest.relocations.push_back(std::move(relocation));
+            }
+            for (const auto& row : data.at("modules")) {
+                SemanticModuleDataIdentity module;
+                module.module_identity = row.at("module_identity").get<std::string>();
+                module.image_size = row.at("image_size").get<std::uint64_t>();
+                module.covered_byte_count = row.at("covered_byte_count").get<std::uint64_t>();
+                module.region_count = row.at("region_count").get<std::uint64_t>();
+                module.relocation_count = row.at("relocation_count").get<std::uint64_t>();
+                module.complete_image_coverage = row.at("complete_image_coverage").get<bool>();
+                if (!row.at("relocation_normalized_content_id").is_null())
+                    module.relocation_normalized_content_id =
+                        row.at("relocation_normalized_content_id").get<std::string>();
+                module.identity_is_module_relative = row.at("identity_is_module_relative").get<bool>();
+                model.data_manifest.modules.push_back(std::move(module));
+            }
+        }
         model.rule_set_version = root.at("rule_set_version").get<std::string>();
         if (model.model_id.empty() || model.program_identity.empty() || model.rule_set_version.empty())
             return std::unexpected(Error::make(DiagnosticCode::invalid_argument,

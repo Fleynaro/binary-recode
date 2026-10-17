@@ -7,7 +7,7 @@ Two callsites invoke the same scalar helper with distinct constants. The helper 
 | Item | Value |
 |---|---|
 | Program identity | `two-scalar-callsite-fixture-v1` |
-| Model identity | `psm-model-sha256-v13-6e9854c0951b095a01aaf36c6691e8cc6ebd0bf3c420cd68d68258f6c71e815f` |
+| Model identity | `psm-model-sha256-v14-8d7456f7d270cbdb5995238f2cb810932d7897dba4a3da60d9357e5788053606` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |

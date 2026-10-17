@@ -15,7 +15,9 @@ documentation-only oracles and are never passed to the analyzer.
   grouping, field observations, function-scoped typed discriminator guards, packed XMM lanes, paged
   group/relation/explanation queries, relocation-backed CALLIND discovery and target retraction, constructor-written
   vptr precedence over a conflicting initial image, durable STORE-to-LOAD dispatch paths, reversible client
-  `SameType` and field-layout hypotheses, schema-v21 digest-only source-body byte coverage and mapped ranges, schema-v20 durable node/edge/global-range identity and schema-v19 source image/module mapping, typed function-profile, image-content,
+  `SameType` and field-layout hypotheses, schema-v22 digest-only source-data inventories and relocation-normalized
+  complete-module identities, schema-v21 source-body byte coverage and mapped ranges, schema-v20 durable
+  node/edge/global-range identity and schema-v19 source image/module mapping, typed function-profile, image-content,
   and policy-manifest snapshot round trips plus schema-v18/v17/v16/v15/v13/v12 compatibility migrations,
   module-relative function anchors across load-base relocation, malformed module-range rejection, route-structured guard snapshots, report
   snapshots, and telemetry. Its guard-route case distinguishes OR across routes from AND within a route, and checks
@@ -24,6 +26,12 @@ documentation-only oracles and are never passed to the analyzer.
   back to the original field LOAD, preserves the composed mask across snapshots, and retains the branch-local route.
   The disjunctive-guard and signed-address cases also assert canonical fact rows: repeated staging passes must not
   duplicate exact relations or identical guard atoms, and relation diagrams name their boundary occurrences.
+  `DerivesRelocationNormalizedModuleDataIdentity` verifies a complete 64-byte module at two load bases with mutated
+  relocation placeholder bytes, stable RVA-based normalized IDs, exact-byte identity changes, partial coverage,
+  unmapped fallback ranges, schema-v22 persistence, and a paired detailed semantic/Global DFG report. The reports are
+  [DerivedRelocationNormalizedModuleDataIdentity](reports/semantic_model/DerivedRelocationNormalizedModuleDataIdentity.md)
+  and [PartialSourceDataInventoryKeepsCoverageUnknown](reports/semantic_model/PartialSourceDataInventoryKeepsCoverageUnknown.md).
+  Their paired raw graph reports are under [reports/global_dfg/control_flow/](reports/global_dfg/control_flow/).
   The S2.6 multiple-inheritance fixture gives one object separate primary and secondary vptr relocations, resolves both
   `CALLIND` paths, follows the secondary receiver through a `this - 0x10` thunk, and requires the complete-object
   `health + 0x20` read. Its model report distinguishes the may-strength `SubobjectAt(+0x10)` route from exact pointer
@@ -68,7 +76,7 @@ documentation-only oracles and are never passed to the analyzer.
   shared abstract view remains incomplete with an explicit lifetime-history frontier.
   `AppliesExternalLifetimeEffectContracts` builds the same graph with exact-address external summaries that forbid
   or permit lifetime termination, verifies the resulting shared versus split field views and boundary frontier,
-  round-trips the contract through schema-v21 persistence, checks span attributes, and emits paired semantic/raw
+  round-trips the contract through schema-v22 persistence, checks span attributes, and emits paired semantic/raw
   reports for both interpretations. Duplicate target summaries are rejected before analysis.
   `PersistsAndValidatesBuildPolicyManifest` round-trips deterministic work/query controls, rejects a changed policy
   row whose digest was not updated, and confirms schema-v15 migration leaves unavailable build settings unspecified.

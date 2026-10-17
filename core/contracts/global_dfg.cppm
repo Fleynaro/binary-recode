@@ -1602,6 +1602,54 @@ struct GlobalDfgMachineDataRelocation final {
     std::int64_t addend{};
     /// Formula class required to interpret target and addend without guessing from placeholder bytes.
     GlobalDfgRelocationKind kind{GlobalDfgRelocationKind::unknown};
+
+    /// Compares the exact loader expression used in the mapped image.
+    /// @param left First relocation record.
+    /// @param right Second relocation record.
+    /// @return True only when place, width, target, addend, and formula are identical.
+    friend bool operator==(const GlobalDfgMachineDataRelocation&, const GlobalDfgMachineDataRelocation&) = default;
+};
+
+/// Describes one mapped image region by content digest and access metadata without exposing its bytes.
+struct GlobalDfgMachineDataRegionIdentity final {
+    /// First address represented by the exact byte region in the current image mapping.
+    Address start;
+    /// Number of bytes covered by this region; adjacent regions remain separate observations.
+    std::uint64_t size_bytes{};
+    /// SHA-256 digest of the exact region bytes, independent of address and permissions.
+    std::string content_id;
+    /// Digest after zero-filling relocation slots so image bytes can be compared across load-base changes.
+    /// The relocation expressions remain separate facts and must be included by consumers that derive image IDs.
+    std::string relocation_normalized_content_id;
+    /// Whether the image marks the region non-writable; this does not prove runtime immutability.
+    bool read_only{};
+    /// Whether the image marks the region executable.
+    bool executable{};
+    /// Optional data byte order supplied by the loader for this exact region.
+    std::optional<bool> memory_big_endian;
+
+    /// Compares every digest and range fact represented by the metadata-only row.
+    friend bool operator==(const GlobalDfgMachineDataRegionIdentity&,
+                           const GlobalDfgMachineDataRegionIdentity&) = default;
+};
+
+/// Pins the complete machine-data inventory currently published by one Global DFG service instance.
+/// The rows cover every region and relocation stored by this service, not necessarily every byte of an executable
+/// image. Consumers must compare the rows with their module mappings before claiming whole-image coverage.
+struct GlobalDfgMachineDataManifest final {
+    /// Monotone service-local revision used only to reject races during a larger semantic build.
+    std::uint64_t snapshot_version{};
+    /// Content digest of all exact region bytes, range metadata, permissions, byte order, and relocations.
+    std::string content_id;
+    /// Sum of all published region bytes; regions are validated non-overlapping before publication.
+    std::uint64_t mapped_byte_count{};
+    /// Canonically address-sorted region identities; no source bytes are retained in this return value.
+    std::vector<GlobalDfgMachineDataRegionIdentity> regions;
+    /// Canonically address-sorted loader relocation expressions stored with the regions.
+    std::vector<GlobalDfgMachineDataRelocation> relocations;
+
+    /// Compares deterministic inventory facts while including the service-local pin version.
+    friend bool operator==(const GlobalDfgMachineDataManifest&, const GlobalDfgMachineDataManifest&) = default;
 };
 
 /// Identifies one contiguous mapped part of a checked read without inventing bytes for gaps.
@@ -1725,6 +1773,13 @@ public:
     [[nodiscard]] virtual Result<std::uint64_t> replace_machine_data(
         std::vector<GlobalDfgMachineDataRegion> regions,
         std::vector<GlobalDfgMachineDataRelocation> relocations = {}) = 0;
+
+    /// Returns the complete published machine-data inventory as digests and relocation metadata, without bytes.
+    /// @param expected_snapshot_version Optional revision captured with the function inventory for coherence.
+    /// @return Stable range/content identities for every stored region plus the exact machine-data snapshot pin.
+    /// @errors Returns invalid_argument when the current image revision differs from the requested pin.
+    [[nodiscard]] virtual Result<GlobalDfgMachineDataManifest> get_machine_data_manifest(
+        std::optional<std::uint64_t> expected_snapshot_version = {}) const = 0;
 
     /// Reads mapped machine-data bytes without filling unmapped gaps or resolving unknown relocation formulas.
     /// @param start First address in the read range.

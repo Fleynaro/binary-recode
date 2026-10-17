@@ -7219,6 +7219,87 @@ TEST(GlobalDfgMachineData, ReadsMappedChunksAndPreservesRelocations) {
     })) << "Image gaps must be reflected as partial coverage without exposing raw bytes in telemetry.";
 }
 
+/// Verifies the service can expose every installed data range as digest-only provenance under one revision pin.
+/// Input order is canonicalized, byte or relocation mutations change the inventory digest, and stale callers fail.
+TEST(GlobalDfgMachineData, PublishesDeterministicDigestOnlyInventory) {
+    telemetry::SpanCaptureScope spans;
+    GlobalDataFlowService service;
+    const GlobalDfgMachineDataRegion first_region{Address{AddressSpaceId{"ram"}, 0xa100U},
+                                                  {0x01U, 0x02U, 0x03U, 0x04U,
+                                                   0x05U, 0x06U, 0x07U, 0x08U}, true, false, false};
+    const GlobalDfgMachineDataRegion second_region{Address{AddressSpaceId{"ram"}, 0xa110U},
+                                                   {0x10U, 0x20U, 0x30U, 0x40U}, false, true, false};
+    const GlobalDfgMachineDataRelocation relocation{Address{AddressSpaceId{"ram"}, 0xa100U}, 4U,
+                                                    Address{AddressSpaceId{"ram"}, 0xb200U}, 8,
+                                                    GlobalDfgRelocationKind::absolute};
+
+    const auto published = service.replace_machine_data({second_region, first_region}, {relocation});
+    ASSERT_TRUE(published);
+    const auto initial = service.get_machine_data_manifest(*published);
+    ASSERT_TRUE(initial);
+    EXPECT_EQ(initial->snapshot_version, *published);
+    EXPECT_EQ(initial->mapped_byte_count, 12U);
+    ASSERT_EQ(initial->regions.size(), 2U);
+    EXPECT_EQ(initial->regions.front().start.offset, 0xa100U)
+        << "The manifest orders regions by address instead of by provider insertion order.";
+    EXPECT_TRUE(initial->regions.front().content_id.starts_with("gdf-machine-data-region-sha256-v1-"));
+    EXPECT_TRUE(initial->regions.front().relocation_normalized_content_id.starts_with(
+        "gdf-machine-data-region-relocation-normalized-sha256-v1-"));
+    EXPECT_EQ(initial->regions.front().size_bytes, 8U);
+    ASSERT_EQ(initial->relocations.size(), 1U);
+    EXPECT_EQ(initial->relocations.front(), relocation);
+    const auto initial_content_id = initial->content_id;
+    EXPECT_TRUE(initial_content_id.starts_with("gdf-machine-data-inventory-sha256-v2-"));
+    const auto initial_normalized_region_id = initial->regions.front().relocation_normalized_content_id;
+
+    const auto reordered = service.replace_machine_data({first_region, second_region}, {relocation});
+    ASSERT_TRUE(reordered);
+    const auto reordered_manifest = service.get_machine_data_manifest(*reordered);
+    ASSERT_TRUE(reordered_manifest);
+    EXPECT_EQ(reordered_manifest->content_id, initial_content_id)
+        << "Equivalent bytes and relocations produce one inventory identity independent of insertion order.";
+    const auto stale = service.get_machine_data_manifest(*published);
+    EXPECT_FALSE(stale);
+    EXPECT_EQ(stale.error().code, DiagnosticCode::invalid_argument)
+        << "Snapshot mismatch uses the service's established stale-revision diagnostic category.";
+
+    auto changed_region = first_region;
+    changed_region.bytes.front() ^= 0xffU;
+    ASSERT_TRUE(service.replace_machine_data({changed_region, second_region}, {relocation}));
+    const auto changed_bytes_manifest = service.get_machine_data_manifest();
+    ASSERT_TRUE(changed_bytes_manifest);
+    EXPECT_NE(changed_bytes_manifest->content_id, initial_content_id)
+        << "Exact mapped source-byte mutation changes the complete inventory identity.";
+    EXPECT_EQ(changed_bytes_manifest->regions.front().relocation_normalized_content_id,
+              initial_normalized_region_id)
+        << "Changes confined to loader-owned relocation bytes do not perturb the normalized byte digest.";
+
+    auto changed_unrelocated_byte = first_region;
+    changed_unrelocated_byte.bytes.back() ^= 0xffU;
+    ASSERT_TRUE(service.replace_machine_data({changed_unrelocated_byte, second_region}, {relocation}));
+    const auto changed_unrelocated_manifest = service.get_machine_data_manifest();
+    ASSERT_TRUE(changed_unrelocated_manifest);
+    EXPECT_NE(changed_unrelocated_manifest->regions.front().relocation_normalized_content_id,
+              initial_normalized_region_id)
+        << "Mutations outside relocation slots remain visible in the rebase-comparable digest.";
+
+    auto changed_relocation = relocation;
+    changed_relocation.addend += 1;
+    ASSERT_TRUE(service.replace_machine_data({first_region, second_region}, {changed_relocation}));
+    const auto changed_relocation_manifest = service.get_machine_data_manifest();
+    ASSERT_TRUE(changed_relocation_manifest);
+    EXPECT_NE(changed_relocation_manifest->content_id, initial_content_id)
+        << "Loader relocation semantics are part of image-data identity even when placeholder bytes match.";
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        if (span.name != "global_dfg.query.get_machine_data_manifest" || span.outcome != "ok")
+            return false;
+        return std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+            return field.key == "recode.global_dfg.machine_data_region_count" &&
+                   std::get_if<std::int64_t>(&field.value) && *std::get_if<std::int64_t>(&field.value) == 2;
+        });
+    })) << "The inventory query span exposes bounded counts without high-cardinality identities or source bytes.";
+}
+
 /// Measures indexed queries on a million-node local graph and a separate 128-function/127-call chain.
 /// Cold/warm cache behavior, shared call-graph traversal, and process memory are recorded outside golden reports.
 TEST(GlobalDfgScale, MillionNodeIndexedQueries) {

@@ -7,7 +7,7 @@ A second semantic build was cancelled while indexing the second of three functio
 | Item | Value |
 |---|---|
 | Program identity | `cancel-preserves-generation-v1` |
-| Model identity | `psm-model-sha256-v13-9715a85ee0036199a5d95fe5e28013ba81498651e278d6c7367f4ebf479ac6cc` |
+| Model identity | `psm-model-sha256-v14-e5cdb57ed44db0d9c8e08abec47206559edbaeab0f372d5bb18c27dbdaae2234` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
