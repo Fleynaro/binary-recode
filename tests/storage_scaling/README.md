@@ -22,7 +22,16 @@ runner builds bounded batches instead of retaining a full generated workload in 
   index against a SQLite composite primary-key index with a 4,096-key recent cache. It reports lower-bound RAM object
   bytes and SQLite file bytes, and writes a separate JSON report under the build tree. The comparison database is an
   isolated prototype; it is not used as append authority.
+- [`projection_apply_benchmark.cpp`](projection_apply_benchmark.cpp) compares batch staging against populated model
+  size while concurrent checkpoint reads observe only complete revision boundaries. It records sampled working-set,
+  apply-time, and checkpoint-latency measurements as build-tree JSON.
 - [`CMakeLists.txt`](CMakeLists.txt) builds the fixture library, standalone benchmark, and CTest fixture suite.
+
+The projection apply measurement populates a large symbol model, then changes a bounded number of existing rows while
+a concurrent reader checks that revisions never expose a partial batch. A 1 ms process working-set sampler captures
+transient staging; JSON output stays under the build tree. Build the focused storage_scaling target, then run the
+executable with --rows=100000 --changes=1024 and repeat with --rows=1000000 --changes=1024 to compare touched-row cost
+with a full-model-sized population.
 
 ## Build, dependencies, and tests
 

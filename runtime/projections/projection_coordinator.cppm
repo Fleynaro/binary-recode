@@ -254,6 +254,8 @@ private:
                                    telemetry::SpanKind::internal, "projections"};
         apply_span.attribute("recode.projection.commit.event_count",
                              static_cast<std::int64_t>(append->batch.events.size()));
+        // The event log and SQLite projection are already durable. Do not pass caller cancellation into this step:
+        // the visible in-memory head must catch up to the same revision or report a recoverable projection failure.
         if (const auto applied = projection_->apply_batch(append->batch.events); !applied) {
             apply_span.fail(applied.error().message);
             return std::unexpected(record_commit_failure(applied.error(), "projection_apply", true, span));

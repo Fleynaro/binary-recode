@@ -8,6 +8,7 @@ import recode.core.events.event;
 import recode.core.contracts.event_store;
 import recode.core.identifiers;
 import recode.core.diagnostics;
+import recode.core.contracts.operation;
 
 export namespace recode::core::contracts {
 
@@ -23,8 +24,11 @@ public:
 
     /// Applies a committed batch in global-sequence order as one complete query-head transition.
     /// @param events Committed event envelopes considered by this operation.
-    /// On failure, implementations must preserve the complete prior state and checkpoint.
-    [[nodiscard]] virtual Result<void> apply_batch(std::span<const events::EventEnvelope> events) = 0;
+    /// @param cancellation Optional cooperative stop request observed before and between event reductions.
+    /// @return Success after the entire batch is visible, or a diagnostic after preserving the prior state and
+    /// checkpoint. A cancellation request rolls back the complete batch.
+    [[nodiscard]] virtual Result<void> apply_batch(std::span<const events::EventEnvelope> events,
+                                                   CancellationToken cancellation = {}) = 0;
 
     /// Returns the last event sequence applied to the projection.
     [[nodiscard]] virtual Revision checkpoint() const = 0;

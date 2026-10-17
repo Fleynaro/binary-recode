@@ -83,6 +83,15 @@ goal was created for this work.
   [T01 execution report](2026-10-16_22-54-42_t01-index-event-dedup.md).
 - T02 replaces whole-file event-log recovery and `records_` retention with bounded frame scanning and local offsets, adds count/byte-bounded history visitation and projection rebuild, and publishes large operations through ordered atomic chunks with same-key retry of a committed prefix. EventBus subscription lookup is project-indexed and snapshots only that project's actual callbacks per envelope, preserving unsubscribe behavior inside a batch. Its 1M append benchmark measured 102,072,320 bytes peak working set versus T01's 1,123,446,784 bytes. The child-process matrix now covers frame header, payload prefix, pre-flush, and post-flush termination. Details, limitations, command failures, and timings are in the [T02 execution report](2026-10-16_23-42-44_t02-stream-bound-history.md).
 
+## T03 Completion Summary
+
+T03 replaces whole-model copies during projection apply with a node-handle rollback journal, catches reducer exceptions,
+supports cooperative cancellation at event boundaries, and documents atomic pinned-snapshot publication. For a matched
+1,024-row update, the 1M-row model measurement fell from 1.60 s and about 695 MB sampled working-set growth to 20.8 ms
+and about 0.58 MB; at 100K rows it fell from 139 ms/about 69.7 MB to 13.6 ms/about 0.10 MB. The full serial backend
+suite passed 62/62. A 10M-row model was not run because of host memory limits. See the [T03 execution report]
+(2026-10-17_00-47-44_t03-next-storage-scaling-step.md) for timing, limitations, and validation details.
+
 ## Problems and Resolutions
 
 - The first focused build attempts exposed source-structure and test-cleanup errors; these were fixed within T00 and
@@ -96,6 +105,9 @@ goal was created for this work.
   benchmark was repeated after the suite and its metrics were immediately copied into the checked baseline document.
 - Two patch-context failures, one PowerShell parser failure, and one shell-quoted search failure made no source edits;
   each was retried with a narrower command or current-file context. Detailed diagnostics are in the T00 report.
+- The first T03 full backend build stopped on a transient Windows file lock during applocal linking; no matching process
+  remained afterward. The incremental retry completed the build and all tests. A separate temporary stale-object
+  measurement was discarded after checking source and object timestamps, then repeated after a forced source rebuild.
 
 ## Validation
 
@@ -123,6 +135,12 @@ goal was created for this work.
 
 T02 focused runtime/project tests passed, as did the 100K/1M append and recovery benchmarks. The first focused runtime run after adding the final pre-flush crash case failed only because its reviewed Markdown snapshot had not yet been updated; after updating it, the focused test passed. Final review added an EventBus unsubscribe regression test, which passed focused runtime validation. The third serial `cmd /c "set CTEST_PARALLEL_LEVEL=1 && build.bat all --test > build\t02-full-backend-serial.log 2>&1"` gate passed 62/62; CTest time was 312.97 seconds. Its log is at [`build/t02-full-backend-serial.log`](../build/t02-full-backend-serial.log).
 
+T03 focused runtime tests passed with exception rollback, cancellation, and concurrent snapshot checks. The full serial
+backend gate passed 62/62; CTest took 327.91 seconds. Its log is at
+[`build/t03-full-backend-serial-retry1.log`](../build/t03-full-backend-serial-retry1.log). The first full command
+failed before CTest on a transient applocal file lock; details are in the
+[T03 report](2026-10-17_00-47-44_t03-next-storage-scaling-step.md).
+
 ## Performance and Process Reflection
 
 - Elapsed time from task start at 22:23:46 UTC to the current T00 review at approximately 22:52 UTC is about 28
@@ -149,6 +167,8 @@ T02 focused runtime/project tests passed, as did the 100K/1M append and recovery
 
 T02 took about 64 minutes from 23:42:44 to 00:46:55 UTC. Approximate allocation was 7 minutes investigation, 14 minutes implementation/test authoring, 8 minutes focused build/test work, 28 minutes across three full build-and-test gates, 3 minutes benchmarks, and 4 minutes final review/report/commit; estimates overlap and are rounded. All three gates passed 62/62 with CTest times of 362.35, 379.23, and 312.97 seconds. One focused run took 16.85 seconds to expose a stale golden snapshot; updating it resolved the issue. The unsubscribe regression passed in a 21.70-second focused run. No worktree or agent conflicts occurred. The command runner's 30-second yield limit required bounded continuations for the final gate.
 
+T03 took about 41 minutes from 00:47:44 UTC through its scoped commit and clean-worktree verification. Approximate allocation was 7 minutes investigation, 10 minutes implementation and test authoring, 19 minutes build/test waiting, 2 minutes benchmark execution, and 3 minutes reporting and final review. One full backend gate failed before CTest on a transient Windows applocal file lock; the incremental retry passed all 62 tests in 327.91 seconds. The focused runtime suite passed, and the benchmark ran 11 times. There were no worktree, rebase, or parallel-agent conflicts.
+
 ## Final Outcome
 
-T00 is complete in commit `9bc8de9b`, T01 is complete in commit `a7f1531b` (`perf(events): index idempotency checks`), and T02 is complete in commit `perf(events): stream and bound history processing`. The T02 report is [here](2026-10-16_23-42-44_t02-stream-bound-history.md); its final 62/62 backend gate passed and the worktree was verified clean. T03 is now beginning; T03–T26 remain outstanding.
+T00 is complete in commit `9bc8de9b`, T01 is complete in commit `a7f1531b` (`perf(events): index idempotency checks`), T02 is complete in commit `dffa1f6f` (`perf(events): stream and bound history processing`), and T03 implementation, documentation, benchmark, and full 62/62 backend validation are complete in the scoped T03 commit. The [T03 report](2026-10-17_00-47-44_t03-next-storage-scaling-step.md) records its limitations and results. T04–T26 remain outstanding.

@@ -257,6 +257,171 @@ TEST(RuntimeInfrastructureTest, SymbolEventsPreserveClassificationAcrossReplay) 
     EXPECT_EQ(restored_legacy_import->address->offset, imported.address->offset);
 }
 
+/// Confirms a malformed priority throws after an earlier row replacement, while the batch journal restores its row,
+/// event identity, and revision so the same valid event can be retried.
+TEST(RuntimeInfrastructureTest, ProjectionBatchReducerExceptionRollsBackPriorRows) {
+    const core::ProjectId project{"projection-exception-rollback-project"};
+    const core::CorrelationId correlation{"projection-exception-rollback-correlation"};
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project);
+    core::Symbol original;
+    original.id = core::EntityId{"projection-exception-symbol"};
+    original.name = "before-batch";
+    core::DataTypeDescriptor type;
+    type.id = "projection-exception-type";
+    type.name = "ExceptionType";
+    type.kind = core::DataTypeKind::structure;
+    type.size = 4U;
+    type.alignment = 4U;
+    core::DataTypeFileBinding type_file;
+    type_file.id = "projection-exception-type-file";
+    type_file.relative_path = "types/exception-type.h";
+    type_file.type_ids = {type.id};
+    const std::array seed{
+        make_projection_test_envelope(
+            core::events::symbol_state_changed(project, original, correlation), 1U, "projection-exception-seed"),
+        make_projection_test_envelope(
+            core::events::type_state_changed(project, type, correlation), 2U, "projection-exception-type-seed"),
+        make_projection_test_envelope(
+            core::events::type_file_state_changed(project, type_file, correlation), 3U,
+            "projection-exception-file-seed"),
+    };
+    ASSERT_TRUE(projection->apply_batch(seed));
+
+    auto replacement = original;
+    replacement.name = "tentative-batch-value";
+    const auto first = make_projection_test_envelope(
+        core::events::symbol_state_changed(project, replacement, correlation), 4U, "projection-exception-first");
+    const auto removal = make_projection_test_envelope(
+        core::events::type_removed(project, type.id, correlation), 5U, "projection-exception-type-removal");
+    auto malformed = make_projection_test_envelope(
+        core::events::symbol_state_changed(project, replacement, correlation), 6U, "projection-exception-second");
+    auto fields = core::events::decode_fields(malformed.payload);
+    fields["priority"] = "not-a-number";
+    malformed.payload = core::events::encode_fields(fields);
+    malformed.payload_length = malformed.payload.size();
+    malformed.checksum = core::events::checksum(malformed.payload);
+    const std::array batch{first, removal, malformed};
+
+    const auto applied = projection->apply_batch(batch);
+    ASSERT_FALSE(applied);
+    EXPECT_EQ(applied.error().code, core::DiagnosticCode::projection_failure);
+    EXPECT_EQ(projection->checkpoint().value, 3U);
+    const auto restored_symbols = projection->symbols();
+    const auto restored = std::ranges::find_if(restored_symbols, [&](const core::Symbol& symbol) {
+        return symbol.id == original.id;
+    });
+    ASSERT_NE(restored, restored_symbols.end());
+    EXPECT_EQ(restored->name, "before-batch");
+    const auto restored_types = projection->data_types();
+    ASSERT_EQ(restored_types.size(), 1U);
+    EXPECT_EQ(restored_types.front().id, type.id);
+    const auto restored_type_files = projection->data_type_files();
+    ASSERT_EQ(restored_type_files.size(), 1U);
+    ASSERT_EQ(restored_type_files.front().type_ids.size(), 1U);
+    EXPECT_EQ(restored_type_files.front().type_ids.front(), type.id);
+
+    // Retrying both successful prefixes proves rollback removed their event IDs and restored dependent type rows.
+    ASSERT_TRUE(projection->apply(first));
+    EXPECT_EQ(projection->checkpoint().value, 4U);
+    const auto retried_symbols = projection->symbols();
+    const auto retried = std::ranges::find_if(retried_symbols, [&](const core::Symbol& symbol) {
+        return symbol.id == original.id;
+    });
+    ASSERT_NE(retried, retried_symbols.end());
+    EXPECT_EQ(retried->name, "tentative-batch-value");
+    ASSERT_TRUE(projection->apply(removal));
+    EXPECT_EQ(projection->checkpoint().value, 5U);
+    EXPECT_TRUE(projection->data_types().empty());
+    const auto removed_type_files = projection->data_type_files();
+    ASSERT_EQ(removed_type_files.size(), 1U);
+    EXPECT_TRUE(removed_type_files.front().type_ids.empty());
+}
+
+/// Confirms a pre-cancelled projection batch returns the cancellation category without publishing any row or revision.
+TEST(RuntimeInfrastructureTest, ProjectionBatchCancellationPreservesPriorRevision) {
+    const core::ProjectId project{"projection-cancelled-batch-project"};
+    const core::CorrelationId correlation{"projection-cancelled-batch-correlation"};
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project);
+    core::Symbol first_symbol;
+    first_symbol.id = core::EntityId{"projection-cancelled-symbol-one"};
+    first_symbol.name = "first";
+    core::Symbol second_symbol;
+    second_symbol.id = core::EntityId{"projection-cancelled-symbol-two"};
+    second_symbol.name = "second";
+    const std::array batch{
+        make_projection_test_envelope(core::events::symbol_state_changed(project, first_symbol, correlation), 1U,
+                                      "projection-cancelled-first"),
+        make_projection_test_envelope(core::events::symbol_state_changed(project, second_symbol, correlation), 2U,
+                                      "projection-cancelled-second"),
+    };
+    core::contracts::OperationControl operation;
+    operation.request_cancel();
+
+    const auto applied = projection->apply_batch(batch, operation.cancellation());
+    ASSERT_FALSE(applied);
+    EXPECT_EQ(applied.error().code, core::DiagnosticCode::cancelled);
+    EXPECT_EQ(projection->checkpoint().value, 0U);
+    EXPECT_TRUE(projection->symbols().empty());
+}
+
+/// Runs a multi-row batch beside repeated immutable queries and accepts only complete revision-one or revision-N views.
+TEST(RuntimeInfrastructureTest, ProjectionSnapshotsObserveOnlyCompleteBatchRevisions) {
+    constexpr std::size_t batch_size{512U};
+    const core::ProjectId project{"projection-concurrent-snapshots-project"};
+    const core::CorrelationId correlation{"projection-concurrent-snapshots-correlation"};
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project);
+    core::Symbol initial;
+    initial.id = core::EntityId{"projection-snapshot-initial"};
+    initial.name = "initial";
+    ASSERT_TRUE(projection->apply(make_projection_test_envelope(
+        core::events::symbol_state_changed(project, initial, correlation), 1U, "projection-snapshot-initial-event")));
+
+    std::vector<core::events::EventEnvelope> batch;
+    batch.reserve(batch_size);
+    for (std::size_t index = 0U; index < batch_size; ++index) {
+        core::Symbol symbol;
+        symbol.id = core::EntityId{"projection-snapshot-batch-" + std::to_string(index)};
+        symbol.name = "batch-" + std::to_string(index);
+        batch.push_back(make_projection_test_envelope(
+            core::events::symbol_state_changed(project, symbol, correlation), index + 2U,
+            "projection-snapshot-event-" + std::to_string(index)));
+    }
+
+    std::atomic_bool stop_reader{};
+    std::atomic_bool inconsistent_snapshot{};
+    std::atomic<std::uint64_t> snapshot_count{};
+    std::latch reader_ready{1U};
+    std::thread reader([&] {
+        reader_ready.count_down();
+        while (!stop_reader.load(std::memory_order_acquire)) {
+            const auto snapshot = projection->pinned_snapshot();
+            const auto revision = snapshot->current_revision().value;
+            const auto symbol_count = snapshot->symbols().size();
+            // A snapshot may contain the prior or new revision, but its rows and revision must always match.
+            if ((revision == 1U && symbol_count != 1U) ||
+                (revision == batch_size + 1U && symbol_count != batch_size + 1U) ||
+                (revision != 1U && revision != batch_size + 1U))
+                inconsistent_snapshot.store(true, std::memory_order_relaxed);
+            snapshot_count.fetch_add(1U, std::memory_order_relaxed);
+            std::this_thread::yield();
+        }
+    });
+    reader_ready.wait();
+    while (snapshot_count.load(std::memory_order_relaxed) == 0U)
+        std::this_thread::yield();
+    core::Result<void> writer_result;
+    std::thread writer([&] { writer_result = projection->apply_batch(batch); });
+    writer.join();
+    stop_reader.store(true, std::memory_order_release);
+    reader.join();
+
+    ASSERT_TRUE(writer_result);
+    EXPECT_FALSE(inconsistent_snapshot.load(std::memory_order_relaxed));
+    EXPECT_GT(snapshot_count.load(std::memory_order_relaxed), 0U);
+    EXPECT_EQ(projection->checkpoint().value, batch_size + 1U);
+    EXPECT_EQ(projection->symbols().size(), batch_size + 1U);
+}
+
 /// Verifies one captured project query keeps model rows and its revision fixed across later commits.
 TEST(RuntimeInfrastructureTest, ProjectQuerySnapshotPinsAllModelReadsToOneRevision) {
     const auto directory = temporary_project_path("project-query-snapshot");

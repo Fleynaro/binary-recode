@@ -21,20 +21,21 @@ enum class OperationStatus : std::uint8_t { queued, running, completed, cancelle
 /// Provides a thread-safe read-only cancellation query.
 class CancellationToken final {
 public:
-    /// Constructs a token that is not cancelled.
-    CancellationToken() : cancelled_(std::make_shared<std::atomic_bool>(false)) {}
+    /// Constructs a non-cancelable token without allocating shared operation state.
+    CancellationToken() = default;
 
     /// Constructs a token observing shared cancellation state.
     /// @param state Shared atomic cancellation flag observed by this token.
     explicit CancellationToken(std::shared_ptr<std::atomic_bool> state) : cancelled_(std::move(state)) {}
 
-    /// Reports whether cancellation has been requested.
+    /// Reports whether cancellation has been requested; an empty token is a non-cancelable operation.
+    /// @return True when shared operation state is stopped, otherwise false.
     [[nodiscard]] bool stop_requested() const noexcept {
-        return cancelled_->load(std::memory_order_acquire);
+        return cancelled_ && cancelled_->load(std::memory_order_acquire);
     }
 
 private:
-    /// Shared atomic flag set when this token is cancelled.
+    /// Shared cancellation flag, empty when this token represents non-cancelable work.
     std::shared_ptr<std::atomic_bool> cancelled_;
 };
 

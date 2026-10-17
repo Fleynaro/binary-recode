@@ -149,48 +149,96 @@ public:
         return apply_batch(std::span{&event, 1});
     }
 
-    /// Applies a batch atomically, restoring the prior copy on a validation failure.
+    /// Applies a batch atomically and journals only rows changed by its event reducers.
     /// @param events Committed event envelopes considered by this operation.
-    [[nodiscard]] core::Result<void> apply_batch(std::span<const core::events::EventEnvelope> events) override {
+    /// @param cancellation Cooperative stop request observed before and between event reducers; an empty token never
+    /// requests cancellation.
+    /// @return Success after the complete revision transition, or a diagnostic after rolling the entire batch back.
+    [[nodiscard]] core::Result<void> apply_batch(std::span<const core::events::EventEnvelope> events,
+                                                core::contracts::CancellationToken cancellation = {}) override {
         telemetry::Span span{"projection.apply_batch", telemetry::current_operation_id(), telemetry::SpanKind::internal,
                              "analysis"};
         span.attribute("recode.project.id", project_.value());
         span.attribute("recode.projection.input_event_count", static_cast<std::int64_t>(events.size()));
         std::scoped_lock lock(mutex_);
-        const auto instructions = instructions_;
-        const auto functions = functions_;
-        const auto regions = regions_;
-        const auto symbols = symbols_;
-        const auto types = types_;
-        const auto type_files = type_files_;
-        const auto last_modified_at = last_modified_at_;
-        const auto applied = applied_events_;
-        const auto revision = revision_;
-        // Idempotent appends can splice older event identities into a new draft batch. Applying in caller order
-        // would advance the revision watermark past an older, still-unprojected event before that event is visited.
-        std::vector<const core::events::EventEnvelope*> ordered_events;
-        ordered_events.reserve(events.size());
-        for (const auto& event : events)
-            ordered_events.push_back(&event);
-        std::ranges::stable_sort(ordered_events, {}, [](const auto* event) { return event->global_sequence; });
-        for (std::size_t event_index = 0; event_index < ordered_events.size(); ++event_index) {
-            const auto* event = ordered_events[event_index];
-            if (const auto result = apply_locked(*event); !result) {
-                instructions_ = instructions;
-                functions_ = functions;
-                regions_ = regions;
-                symbols_ = symbols;
-                types_ = types;
-                type_files_ = type_files;
-                last_modified_at_ = last_modified_at;
-                applied_events_ = applied;
-                revision_ = revision;
-                span.attribute("recode.projection.failure_event_index", static_cast<std::int64_t>(event_index));
-                span.attribute("recode.event.id", event->event_id.value());
-                span.attribute("recode.event.type", event->event_type);
-                span.fail(result.error(), "event_projection_apply");
-                return std::unexpected(result.error());
+        const auto previous_revision = revision_;
+        ChangeJournal journal;
+        std::size_t event_index{};
+        const core::events::EventEnvelope* active_event{};
+        // Readers remain blocked until both the rows and this revision are either committed or fully restored.
+        const auto rollback = [&] {
+            journal.rollback();
+            revision_ = previous_revision;
+        };
+        const auto cancellation_error = [] {
+            return core::Error::make(core::DiagnosticCode::cancelled,
+                                     "Projection batch was cancelled before its revision transition completed");
+        };
+        try {
+            if (cancellation.stop_requested()) {
+                rollback();
+                span.result("cancelled_before_apply");
+                return std::unexpected(cancellation_error());
             }
+            // Idempotent appends can splice older event identities into a new draft batch. Sorting before reduction
+            // preserves the monotonic revision watermark while keeping equal-sequence input order deterministic.
+            std::vector<const core::events::EventEnvelope*> ordered_events;
+            ordered_events.reserve(events.size());
+            for (const auto& event : events)
+                ordered_events.push_back(&event);
+            std::ranges::stable_sort(ordered_events, {}, [](const auto* event) { return event->global_sequence; });
+            for (event_index = 0U; event_index < ordered_events.size(); ++event_index) {
+                active_event = ordered_events[event_index];
+                if (cancellation.stop_requested()) {
+                    // A completed prefix is still unpublished, so cancellation removes it as one revision transition.
+                    rollback();
+                    span.attribute("recode.projection.failure_event_index", static_cast<std::int64_t>(event_index));
+                    span.result("cancelled_between_events");
+                    return std::unexpected(cancellation_error());
+                }
+                if (const auto result = apply_locked(*active_event, &journal); !result) {
+                    rollback();
+                    span.attribute("recode.projection.failure_event_index", static_cast<std::int64_t>(event_index));
+                    span.attribute("recode.event.id", active_event->event_id.value());
+                    span.attribute("recode.event.type", active_event->event_type);
+                    span.fail(result.error(), "event_projection_apply");
+                    return std::unexpected(result.error());
+                }
+            }
+            if (cancellation.stop_requested()) {
+                // Observe cancellation requested during the last reducer before publishing the new revision.
+                rollback();
+                span.attribute("recode.projection.failure_event_index", static_cast<std::int64_t>(event_index));
+                span.result("cancelled_after_apply");
+                return std::unexpected(cancellation_error());
+            }
+            journal.commit();
+        } catch (const std::exception&) {
+            rollback();
+            const auto error = core::Error::make(
+                core::DiagnosticCode::projection_failure,
+                "Projection reducer threw while applying a committed event",
+                "Inspect the committed event and retry projection replay; the prior query revision was restored.");
+            if (active_event) {
+                span.attribute("recode.projection.failure_event_index", static_cast<std::int64_t>(event_index));
+                span.attribute("recode.event.id", active_event->event_id.value());
+                span.attribute("recode.event.type", active_event->event_type);
+            }
+            span.fail(error, "event_projection_exception");
+            return std::unexpected(error);
+        } catch (...) {
+            rollback();
+            const auto error = core::Error::make(
+                core::DiagnosticCode::projection_failure,
+                "Projection reducer raised an unknown exception while applying a committed event",
+                "Inspect the committed event and retry projection replay; the prior query revision was restored.");
+            if (active_event) {
+                span.attribute("recode.projection.failure_event_index", static_cast<std::int64_t>(event_index));
+                span.attribute("recode.event.id", active_event->event_id.value());
+                span.attribute("recode.event.type", active_event->event_type);
+            }
+            span.fail(error, "event_projection_exception");
+            return std::unexpected(error);
         }
         span.attribute("recode.projection.final_revision", static_cast<std::int64_t>(revision_.value));
         span.result("applied");
@@ -725,6 +773,167 @@ public:
     }
 
 private:
+    /// Owns one reversible associative-container change without cloning unrelated projection rows.
+    class UndoAction {
+    public:
+        /// Releases a polymorphic undo record through its journal owner.
+        virtual ~UndoAction() = default;
+
+        /// Reverses one already captured container mutation without allocating a replacement node.
+        virtual void undo() noexcept = 0;
+    };
+
+    /// Retains a changed row's prior map or set node so rollback can restore its exact value and stable key.
+    /// @tparam Container Ordered map or set whose extracted nodes use the same allocator when restored.
+    template <typename Container> class RestoreNode final : public UndoAction {
+    public:
+        /// Creates an inactive undo record before the associated container is mutated.
+        /// @param container Container that owns the changed key.
+        /// @param key Stable key copied before any row mutation begins.
+        RestoreNode(Container& container, const typename Container::key_type& key)
+            : container_(&container), key_(key) {}
+
+        /// Captures the old node and activates restoration for both replacements and removals.
+        /// @param previous Prior node extracted from the owning container; empty means the key was absent.
+        void capture(typename Container::node_type previous) noexcept {
+            previous_ = std::move(previous);
+            active_ = true;
+        }
+
+        /// Activates removal of a newly inserted set member during rollback.
+        void activate() noexcept {
+            active_ = true;
+        }
+
+        /// Removes the replacement row and restores the original same-allocator node when one existed.
+        void undo() noexcept override {
+            if (!active_)
+                return;
+            container_->erase(key_);
+            if (!previous_.empty()) {
+                const auto restored = container_->insert(std::move(previous_));
+                // A live row here would mean a later journal action was not reversed before this original node.
+                if (!restored.inserted)
+                    std::terminate();
+            }
+            active_ = false;
+        }
+
+    private:
+        /// Container whose mutation this record reverses.
+        Container* container_;
+        /// Key used to remove a replacement before the prior node is reinserted.
+        typename Container::key_type key_;
+        /// Extracted original value, retaining its allocation and mapped object identity.
+        typename Container::node_type previous_;
+        /// Whether the container changed after the record was safely installed in the journal.
+        bool active_{};
+    };
+
+    /// Reverses reducer mutations in last-in-first-out order while the projection write lock remains held.
+    class ChangeJournal final {
+    public:
+        /// Rolls back automatically when a batch exits without an explicit commit.
+        ~ChangeJournal() {
+            rollback();
+        }
+
+        /// Allocates and registers a key-specific undo record before the caller mutates its container.
+        /// @tparam Container Ordered map or set participating in one projection batch.
+        /// @param container Container whose next change must be reversible.
+        /// @param key Stable key copied before the mutation starts.
+        /// @return The installed undo record that captures the prior node or inserted-member state.
+        template <typename Container>
+        RestoreNode<Container>& record(Container& container, const typename Container::key_type& key) {
+            auto action = std::make_unique<RestoreNode<Container>>(container, key);
+            auto* installed = action.get();
+            actions_.push_back(std::move(action));
+            return *installed;
+        }
+
+        /// Restores every captured row in reverse mutation order and disables destructor rollback.
+        void rollback() noexcept {
+            // Explicit rollback may be followed by scope exit; finished_ prevents a second restoration pass.
+            if (finished_)
+                return;
+            // Later changes can replace or erase nodes captured by earlier actions, so reverse order rebuilds each
+            // exact prior map/set state without allocating replacement nodes.
+            for (auto action = actions_.rbegin(); action != actions_.rend(); ++action)
+                (*action)->undo();
+            actions_.clear();
+            finished_ = true;
+        }
+
+        /// Keeps all applied rows and releases retained old nodes when this batch scope exits.
+        void commit() noexcept {
+            finished_ = true;
+        }
+
+    private:
+        /// Per-change records; storage grows with reducer writes in this batch, not with the full model size.
+        std::vector<std::unique_ptr<UndoAction>> actions_;
+        /// Distinguishes a published batch from one that still requires rollback.
+        bool finished_{};
+    };
+
+    /// Replaces a row directly during rebuild or records its prior node during an atomic live batch.
+    /// @tparam Map Ordered model map keyed by stable row identity.
+    /// @param rows Map that owns the row.
+    /// @param key Stable identity whose value is being replaced.
+    /// @param value Fully decoded replacement value moved into the map.
+    /// @param journal Batch journal, or null during exclusive full-history rebuild.
+    template <typename Map>
+    static void replace_row(Map& rows, const typename Map::key_type& key, typename Map::mapped_type value,
+                            ChangeJournal* journal) {
+        if (!journal) {
+            rows.insert_or_assign(key, std::move(value));
+            return;
+        }
+        auto& undo = journal->record(rows, key);
+        undo.capture(rows.extract(key));
+        const auto inserted = rows.emplace(key, std::move(value));
+        // Extraction under the exclusive projection lock makes a comparator-equal key impossible at this point.
+        if (!inserted.second)
+            throw std::logic_error("Projection row replacement collided with an existing stable key");
+    }
+
+    /// Removes one row directly during rebuild or retains its original node for batch rollback.
+    /// @tparam Map Ordered model map keyed by stable row identity.
+    /// @param rows Map that owns the row.
+    /// @param key Stable identity whose value is being removed.
+    /// @param journal Batch journal, or null during exclusive full-history rebuild.
+    template <typename Map>
+    static void erase_row(Map& rows, const typename Map::key_type& key, ChangeJournal* journal) {
+        const auto existing = rows.find(key);
+        if (existing == rows.end())
+            return;
+        if (!journal) {
+            rows.erase(existing);
+            return;
+        }
+        auto& undo = journal->record(rows, key);
+        undo.capture(rows.extract(existing));
+    }
+
+    /// Inserts one idempotency member directly during rebuild or journals its removal for batch rollback.
+    /// @tparam Set Ordered identity set owned by the projection.
+    /// @param rows Set that records a successfully applied event identity.
+    /// @param key Event identity to insert after the reducer succeeds.
+    /// @param journal Batch journal, or null during exclusive full-history rebuild.
+    template <typename Set>
+    static void insert_member(Set& rows, const typename Set::key_type& key, ChangeJournal* journal) {
+        if (!journal) {
+            rows.insert(key);
+            return;
+        }
+        if (rows.contains(key))
+            return;
+        auto& undo = journal->record(rows, key);
+        const auto inserted = rows.insert(key);
+        if (inserted.second)
+            undo.activate();
+    }
+
     /// Reports failures from compatibility lookups that cannot return a `Result` under the legacy query contract.
     /// @param operation Stable lookup name used for bounded telemetry grouping.
     /// @param error Storage or decoding diagnostic returned by the checked query path.
@@ -811,7 +1020,10 @@ private:
 
     /// Applies one event while the projection mutex is held.
     /// @param event Committed event envelope to encode, apply, or inspect.
-    [[nodiscard]] core::Result<void> apply_locked(const core::events::EventEnvelope& event) {
+    /// @param journal Batch rollback journal, or null when rebuilding an unpublished projection from history.
+    /// @return Success after the event transition, or the first project, sequence, or payload diagnostic.
+    [[nodiscard]] core::Result<void> apply_locked(const core::events::EventEnvelope& event,
+                                                  ChangeJournal* journal = nullptr) {
         if (event.project != project_)
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "Projection received an event for another project"));
@@ -862,14 +1074,24 @@ private:
             auto id = require("id");
             if (!id)
                 return std::unexpected(id.error());
-            types_.erase(*id);
-            for (auto& [unused, file] : type_files_)
-                file.type_ids.erase(std::remove(file.type_ids.begin(), file.type_ids.end(), *id), file.type_ids.end());
+            erase_row(types_, *id, journal);
+            for (auto binding = type_files_.begin(); binding != type_files_.end();) {
+                const auto current = binding++;
+                if (std::ranges::find(current->second.type_ids, *id) == current->second.type_ids.end())
+                    continue;
+                // Type removal updates only bindings that actually mention the type, preserving every unrelated row.
+                auto replacement = current->second;
+                replacement.type_ids.erase(
+                    std::remove(replacement.type_ids.begin(), replacement.type_ids.end(), *id),
+                    replacement.type_ids.end());
+                const auto binding_id = current->first;
+                replace_row(type_files_, binding_id, std::move(replacement), journal);
+            }
         } else if (event.event_type == "TypeFileRemoved") {
             auto id = require("id");
             if (!id)
                 return std::unexpected(id.error());
-            type_files_.erase(*id);
+            erase_row(type_files_, *id, journal);
         } else if (event.event_type == "TypeStateChanged") {
             if (event.schema_version == 1) {
                 auto id = require("id");
@@ -884,9 +1106,10 @@ private:
                 legacy.kind = core::DataTypeKind::unknown;
                 legacy.size = static_cast<std::uint32_t>(*size);
                 legacy.alignment = legacy.size == 0 ? 1 : std::min<std::uint32_t>(legacy.size, 8);
-                types_[legacy.id] = std::move(legacy);
-                last_modified_at_[event.aggregate_id] = event.created_at;
-                applied_events_.insert(event.event_id);
+                const auto legacy_id = legacy.id;
+                replace_row(types_, legacy_id, std::move(legacy), journal);
+                replace_row(last_modified_at_, event.aggregate_id, event.created_at, journal);
+                insert_member(applied_events_, event.event_id, journal);
                 revision_ = core::Revision{event.global_sequence};
                 return {};
             }
@@ -1024,7 +1247,8 @@ private:
                 }
                 type.function_signature = std::move(signature);
             }
-            types_[type.id] = std::move(type);
+            const auto type_id = type.id;
+            replace_row(types_, type_id, std::move(type), journal);
         } else if (event.event_type == "TypeFileStateChanged") {
             auto id = require("id");
             auto path = require("relative_path");
@@ -1049,7 +1273,8 @@ private:
                         core::Error::make(core::DiagnosticCode::event_corrupt, "Type-file event is missing a member"));
                 file.type_ids.push_back(iterator->second);
             }
-            type_files_[file.id] = std::move(file);
+            const auto file_id = file.id;
+            replace_row(type_files_, file_id, std::move(file), journal);
         } else if (event.event_type == "MemoryStateChanged") {
             auto id = require("id");
             auto space = require("space");
@@ -1068,7 +1293,8 @@ private:
             region.permissions.readable = fields.contains("r") && fields.at("r") == "1";
             region.permissions.writable = fields.contains("w") && fields.at("w") == "1";
             region.permissions.executable = fields.contains("x") && fields.at("x") == "1";
-            regions_[region.id] = std::move(region);
+            const auto region_id = region.id;
+            replace_row(regions_, region_id, std::move(region), journal);
         } else if (event.event_type == "ListingStateChanged") {
             auto id = require("id");
             auto space = require("space");
@@ -1122,7 +1348,8 @@ private:
             instruction.assembly = std::move(*assembly);
             instruction.pcode.instruction = instruction.key.address;
             instruction.provenance = event.source_service;
-            instructions_[instruction.key.address] = std::move(instruction);
+            const auto instruction_address = instruction.key.address;
+            replace_row(instructions_, instruction_address, std::move(instruction), journal);
         } else if (event.event_type == "FunctionStateChanged") {
             auto id = require("id");
             auto space = require("space");
@@ -1328,7 +1555,8 @@ private:
                 }
                 function.signature = std::move(signature);
             }
-            functions_[function.key.entry] = std::move(function);
+            const auto function_entry = function.key.entry;
+            replace_row(functions_, function_entry, std::move(function), journal);
         } else if (event.event_type == "SymbolStateChanged") {
             if (event.schema_version != 1U && event.schema_version != 2U && event.schema_version != core::events::symbol_event_schema_version)
                 return std::unexpected(
@@ -1400,10 +1628,11 @@ private:
                 if (!serialized_data_type->empty())
                     symbol.data_type = core::DataTypeId{*serialized_data_type};
             }
-            symbols_[symbol.id] = std::move(symbol);
+            const auto symbol_id = symbol.id;
+            replace_row(symbols_, symbol_id, std::move(symbol), journal);
         }
-        last_modified_at_[event.aggregate_id] = event.created_at;
-        applied_events_.insert(event.event_id);
+        replace_row(last_modified_at_, event.aggregate_id, event.created_at, journal);
+        insert_member(applied_events_, event.event_id, journal);
         revision_ = core::Revision{event.global_sequence};
         return {};
     }

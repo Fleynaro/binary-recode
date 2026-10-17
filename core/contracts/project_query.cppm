@@ -477,10 +477,13 @@ public:
     virtual ~IProjectQuery() = default;
 
     /// Returns the revision represented by this query view.
+    /// @return Revision whose complete entity state and query results this provider exposes.
     [[nodiscard]] virtual Revision current_revision() const = 0;
 
-    /// Captures an immutable query view whose project rows share one revision.
+    /// Captures an immutable query view whose revision and every project row come from one published boundary.
     /// @return Shared query snapshot that remains unchanged after later projection commits.
+    /// @pre Implementations capture revision and model rows under one publication boundary and never expose a batch
+    /// while it is being reduced or rolled back.
     [[nodiscard]] virtual std::shared_ptr<const IProjectQuery> pinned_snapshot() const = 0;
 
     /// Recomputes one exact row or complete scoped project-model token, including stable empty-query tokens.
