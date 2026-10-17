@@ -2473,3 +2473,71 @@ Continue the active Program Semantic Model implementation after the user's instr
 - The no-return metadata slice is implemented, alias-conservative, incremental for single-function returnability changes, persistent through v4 input snapshots, and covered by focused and full service tests. Conditional-call fallthrough and explicit exceptional routes remain conservative and separately represented.
 - Both affected service test suites pass in VERIFY mode; all generated Mermaid reports pass validation. The no-return report now shows the concrete target address and unreachable code accurately.
 - This milestone is ready for a checkpoint commit. The overall Program Semantic Model goal is still incomplete: indirect-call no-return closure, recursive type/layout solver work, remaining design fixture gates, durable graph eviction, and the broader scale/release audit remain outstanding.
+
+
+## Milestone 2026-10-17 12:15 UTC - Resume transparent bit-range worklists
+
+### Execution Timeline
+
+- 2026-10-17 12:15 UTC: Began the next G05 acceptance slice after checkpoint 02be9f68. The prior API can page completed bit-range results, but it still materializes the full traversal before returning the first page.
+
+### Implementation Details
+
+- Initial investigation: identify the current transparent value-flow traversal kernel, retained page-session contracts, and the minimum cursor state needed to pause/resume transformation exploration without changing one-shot query semantics.
+
+### Problems and Resolutions
+
+- No implementation issue is known at this point. The primary design constraint is to keep each page bounded by traversal work and retained bytes while preserving exact range/context identity and reporting budget/cursor expiry as explicit frontiers.
+
+#### Correction and completion
+
+- Source inspection showed that the initial 12:15 assumption was stale: `value_flow_page` already checkpoints and resumes the transparent value-flow worklist, and enforces the requested per-page work-item budget. The retained checkpoint includes the semantic frontier and visited state, so pages do not merely slice a fully materialized result.
+- The design document already records this under G05 and P2, and the existing `GlobalDfgValueFlowPage.PreservesTransitionsAcrossGraphPublication` coverage verifies one-work-item continuation and exact transition reconstruction. The full Global DFG snapshot-VERIFY run completed successfully in the preceding no-return milestone, covering this regression.
+- No source changes were needed for G05 in this milestone. The next implementation step is to select a still-open plan gate after inspecting its current code and tests; G06 iterative recursive value/memory summary solving is a candidate, not yet assumed to be absent in every sub-area.
+- Correction: the initial framing of this milestone was incorrect. The implemented `value_flow_page` already pauses and resumes the transparent bit-range worklist under a per-page work-item budget; this was confirmed directly in `global_dfg_service.cppm`, and existing tests assert bounded work and exact continuation. G05/P2 already document this capability, and the preceding full Global DFG VERIFY run covered it. No G05 implementation change is required here; investigation is closed as a stale-assumption correction.
+## Milestone 2026-10-17 12:20 UTC - Recognize exact constant-target CALLIND no-return facts
+
+### Task Statement
+
+Extend the just-committed direct no-return CFG handling to the sound, narrowly provable `CALLIND` case where the Low P-code target operand is itself an exact constant and the installed entry catalog proves every alias at that address is no-return. Preserve the normal continuation for register-computed, unresolved, alias-conflicted, or returning targets. Add focused tests and update the service documentation and implementation plan without claiming general indirect-target closure.
+
+### Execution Timeline
+
+- 2026-10-17 12:20 UTC: Started after checkpoint `02be9f68`, while reconciling the stale G05 investigation note. Source and plan review showed the service already indexes a constant indirect call as an exact entry-dependent caller, but the CFG builder's no-return matcher only considered `CALL`.
+
+### Implementation Details
+
+- Planned narrow change: let the existing alias-safe returnability proof accept exact constant targets from `CALLIND`; reuse the existing dependent-caller rebuild path and preserve ordinary fallthrough for nonconstant indirect targets.
+
+### Problems and Resolutions
+
+- Pending implementation and validation.
+### Implementation Details (completed)
+
+- `services/global_dfg/src/global_dfg_builder.cppm` now accepts `PcodeOpcode::call_ind` in the no-return matcher only when its first Low P-code operand is a constant. The exact address still passes through the existing all-aliases-no-return catalog, and the existing direct-entry reverse index rebuilds callers when returnability changes. A register-computed target remains unresolved.
+- `services/global_dfg/tests/global_dfg_tests.cppm` adds `KnownConstantIndirectNoReturnTargetRebuildsCallerConservatively`, covering initial fallthrough, a typed terminal edge with exact external target, metadata toggle restoring fallthrough, computed-target conservatism, conflicting function aliases, and the build span's `non_returning_call_count`.
+- Updated `services/global_dfg/src/README.md` and marked this exact-constant subgate in P8 of `todo/class-recovery/RECODE_PROGRAM_SEMANTIC_MODEL_DESIGN.md`. G10 remains open because dynamically resolved closed target sets and unsupported indirect effects still need their own context-safe handling.
+
+### Problems and Resolutions
+
+- The first filtered build invocation returned a running command session, but the wrapper code did not print its session ID. I checked the live Ninja/CMake processes rather than starting another build; once they exited, the exact filtered test was rerun and passed. After adding the span assertion, the user-interrupted invocation was independently confirmed as passed in `build/Testing/Temporary/LastTest.log`; no build or test process remained live.
+- No code, snapshot, compiler, or Mermaid failures occurred. `build.bat` reconfigured CMake/vcpkg and rescanned many module dependencies; this cost time but completed successfully.
+
+### Validation
+
+- `.\build.bat global_dfg --test --gtest_filter=GlobalDfgLocalGraph.KnownConstantIndirectNoReturnTargetRebuildsCallerConservatively --snapshot-mode=verify` — passed once with captured wrapper output (3.6 s); the final rerun after adding the telemetry assertion was interrupted at the wrapper level, but the authoritative `LastTest.log` records the selected test as passed in 0.08 s / 5 ms GoogleTest time.
+- `.\build.bat global_dfg --test --snapshot-mode=verify` — passed twice, before and after the final telemetry assertion; the final CTest run took 9.75 s and the wrapper took 22.43 s including CMake/vcpkg reconfiguration.
+- `.\build.bat class_recovery --test --snapshot-mode=verify` — passed after the behavior change; GoogleTest took 10.33 s and Mermaid report validation took 9.60 s (CTest 19.96 s; wrapper/rebuild approximately 97 s). The later edits only added a test assertion and documentation comment, so this dependent suite did not need a third run.
+- `git diff --check` — passed under the repository's configured line endings.
+- No repository-wide build or tests were run; validation covered the directly changed Global DFG target and its Class Recovery dependent suite.
+
+### Performance and Process Reflection
+
+- The UTC interval from milestone start (12:20) to this report update (13:21) is approximately 61 minutes. Tool logs show about 2 minutes 46 seconds of build/test command time: the initially unobserved focused build (~10 s), captured focused run (3.6 s), two full Global DFG runs (~11 s and 22.4 s), one Class Recovery rebuild/test (~97 s), and the user-interrupted focused wrapper (~22.2 s). The final focused result was read from the CTest log. Active investigation and editing are estimated at about 6 minutes; the rest of the elapsed interval is not attributable to source work from the available tool timestamps and includes interruption/idle gaps.
+- The Class Recovery rebuild was repeated once only because this modified a transitive Global DFG module interface; its full VERIFY run also checked all generated semantic and raw reports plus Mermaid syntax. The Global DFG full suite ran twice because the final test update added an explicit span assertion after the first full run.
+- No format or static-analysis command was run. The initial session-ID handling mistake cost one rerun and was corrected by checking process state and the authoritative CTest log.
+
+### Final Outcome
+
+- Exact constant-target `CALLIND` now follows the alias-safe no-return CFG rule, with evidence for both the positive route and the computed-target/alias-conflict negatives. Relevant Global DFG and Class Recovery suites pass in VERIFY mode.
+- General closure over analysis-published indirect target sets, recursive value/memory SCC summaries, remaining P0-P12 gates, and L1-L11/200k scale release checks remain incomplete. The active Program Semantic Model goal remains open.

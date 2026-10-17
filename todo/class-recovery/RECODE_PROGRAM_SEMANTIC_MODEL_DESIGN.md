@@ -1230,6 +1230,7 @@ Each milestone is a reviewable implementation unit with comments, in-place READM
 - [ ] Implement G06 iterative call/value/memory SCC solving and matched continuation summaries.
 - [ ] Differential-test raw versus generated summaries.
 - [ ] Add deterministic widening/certification invalidation and no cyclic self-support.
+- [x] Derive alias-safe no-return CFG routes for direct `CALL` and exact constant-target `CALLIND`; computed indirect targets and open target sets remain conservative.
 - [ ] Add explicit exceptional/noreturn capability G10 and conservative unsupported transfers.
 
 **Gate:** 10k relay, repeated return callsites, indirect recursion and exception/tail negatives pass without host stack growth or context contamination.

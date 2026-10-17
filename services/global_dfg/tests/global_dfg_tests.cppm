@@ -1149,6 +1149,121 @@ TEST(GlobalDfgLocalGraph, BatchNoReturnTargetsAreOrderIndependentAndAliasConserv
     })) << "The conditional not-taken route remains reachable even though the known callee is non-returning.";
 }
 
+/// Verifies exact constant CALLIND targets use the same alias-safe no-return CFG rule as direct CALL targets.
+/// The computed-target and alias-conflict controls ensure that indirect syntax alone never removes a return route.
+TEST(GlobalDfgLocalGraph, KnownConstantIndirectNoReturnTargetRebuildsCallerConservatively) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t caller_entry = 0x2410U;
+    constexpr std::uint64_t computed_caller_entry = 0x2420U;
+    constexpr std::uint64_t callee_entry = 0x9020U;
+    const auto target = storage("const", callee_entry, 8U);
+    const auto computed_target = storage("register", 0x58U, 8U);
+
+    /// Builds a caller with either an exact constant indirect operand or a runtime-computed target value.
+    /// @param name Stable function identity used in operation and graph IDs.
+    /// @param entry Caller entry address that keeps both CFG fixtures disjoint.
+    /// @param call_target Low P-code target operand; a constant is exact and a register remains unresolved.
+    /// @return Caller snapshot with an indirect call and a visible post-call continuation.
+    const auto make_caller = [&](std::string name, std::uint64_t entry, StorageLocation call_target) {
+        FlowInfo flow;
+        flow.kind = FlowKind::indirect_call;
+        flow.has_fallthrough = true;
+        const auto instruction_name = name;
+        return function_input(
+            std::move(name), "ram", entry,
+            {one_operation_instruction(instruction_name, "ram", entry,
+                                       operation(PcodeOpcode::call_ind, std::nullopt, {call_target}), flow),
+             one_operation_instruction(instruction_name, "ram", entry + 1U,
+                                       operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+                                       return_flow())});
+    };
+
+    /// Checks whether a CFG revision retains the call's ordinary local return continuation.
+    /// @param graph Immutable graph snapshot produced before or after a target fact change.
+    /// @param entry Instruction address of the CALLIND whose continuation is inspected.
+    /// @return True when a normal edge reaches the instruction immediately following the call.
+    const auto has_normal_continuation = [](const GlobalDfgLocalGraph& graph, std::uint64_t entry) {
+        const auto call_block = std::ranges::find_if(graph.blocks, [&](const GlobalDfgBlock& block) {
+            return std::ranges::find(block.instructions, Address{AddressSpaceId{"ram"}, entry}) !=
+                   block.instructions.end();
+        });
+        const auto continuation = std::ranges::find_if(graph.blocks, [&](const GlobalDfgBlock& block) {
+            return std::ranges::find(block.instructions, Address{AddressSpaceId{"ram"}, entry + 1U}) !=
+                   block.instructions.end();
+        });
+        if (call_block == graph.blocks.end() || continuation == graph.blocks.end())
+            return false;
+        return std::ranges::any_of(graph.cfg_edges, [&](const GlobalDfgCfgEdge& edge) {
+            return edge.source == call_block->id && edge.destination == continuation->id &&
+                   edge.transfer_kind == GlobalDfgControlTransferKind::normal;
+        });
+    };
+
+    auto noreturn = function_input(
+        "constant_indirect_noreturn_target", "ram", callee_entry,
+        {one_operation_instruction("constant_indirect_noreturn_target", "ram", callee_entry,
+                                   operation(PcodeOpcode::branch, std::nullopt, {storage("const", callee_entry, 8U)}),
+                                   branch_flow("ram", callee_entry))});
+    noreturn.function.no_return = true;
+
+    GlobalDataFlowService service;
+    const auto caller = make_caller("constant_indirect_noreturn_caller", caller_entry, target);
+    const auto initial = service.build_function(caller);
+    ASSERT_TRUE(initial);
+    ASSERT_TRUE(has_normal_continuation(**initial, caller_entry));
+    ASSERT_TRUE(service.build_function(noreturn));
+    const auto rebuilt = service.get_local_graph(caller.function.key);
+    ASSERT_TRUE(rebuilt);
+    EXPECT_NE((*rebuilt)->graph_version, (*initial)->graph_version)
+        << "The existing exact-entry reverse index must rebuild a constant CALLIND caller when returnability changes.";
+    EXPECT_FALSE(has_normal_continuation(**rebuilt, caller_entry));
+    const auto terminal = std::ranges::find_if((*rebuilt)->cfg_edges, [&](const GlobalDfgCfgEdge& edge) {
+        return edge.transfer_kind == GlobalDfgControlTransferKind::non_returning &&
+               edge.external_target == Address{AddressSpaceId{"ram"}, callee_entry};
+    });
+    ASSERT_NE(terminal, (*rebuilt)->cfg_edges.end());
+    ASSERT_NE(std::ranges::find_if(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+                  if (span.name != "global_dfg.build_cfg")
+                      return false;
+                  return std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                      return field.key == "recode.global_dfg.non_returning_call_count" &&
+                             std::holds_alternative<std::int64_t>(field.value) &&
+                             std::get<std::int64_t>(field.value) == 1;
+                  });
+              }),
+              spans.spans().end()) << "The indirect terminal transfer must remain visible in the CFG build span.";
+
+    noreturn.function.no_return = false;
+    ASSERT_TRUE(service.build_function(noreturn));
+    const auto returning_revision = service.get_local_graph(caller.function.key);
+    ASSERT_TRUE(returning_revision);
+    EXPECT_TRUE(has_normal_continuation(**returning_revision, caller_entry))
+        << "Changing the exact target back to returning must restore ordinary indirect-call fallthrough.";
+
+    const auto computed_caller = make_caller("computed_indirect_noreturn_caller", computed_caller_entry,
+                                             computed_target);
+    const auto computed_graph = service.build_function(computed_caller);
+    ASSERT_TRUE(computed_graph);
+    EXPECT_TRUE(has_normal_continuation(**computed_graph, computed_caller_entry));
+    EXPECT_FALSE(std::ranges::any_of((*computed_graph)->cfg_edges, [](const GlobalDfgCfgEdge& edge) {
+        return edge.transfer_kind == GlobalDfgControlTransferKind::non_returning;
+    })) << "A register-computed target is not made exhaustive by a no-return function elsewhere in the catalog.";
+
+    auto returning_alias = function_input(
+        "constant_indirect_returning_alias", "ram", callee_entry,
+        {one_operation_instruction("constant_indirect_returning_alias", "ram", callee_entry,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+                                   return_flow())});
+    noreturn.function.no_return = true;
+    GlobalDataFlowService ambiguous_service;
+    const std::array ambiguous_inputs{caller, noreturn, returning_alias};
+    ASSERT_TRUE(ambiguous_service.build_functions(ambiguous_inputs));
+    const auto ambiguous_graph = ambiguous_service.get_local_graph(caller.function.key);
+    ASSERT_TRUE(ambiguous_graph);
+    EXPECT_TRUE(has_normal_continuation(**ambiguous_graph, caller_entry))
+        << "A second returning identity at the same exact entry prevents an indirect no-return proof.";
+}
+
 /// Verifies partially overlapping register writes do not masquerade as preservation of the entire old value.
 /// The generic contract lacks target-specific extension and byte-order rules, so the resolver reports unknown.
 TEST(GlobalDfgLocalGraph, PartialRegisterOverwriteRemainsUnknown) {

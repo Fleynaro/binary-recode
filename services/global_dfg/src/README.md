@@ -43,7 +43,8 @@ The source modules implement a Low P-code-only function graph builder and a read
   range-flow APIs remain available for one-shot callers.
 - [global_dfg_snapshot_codec.cppm](global_dfg_snapshot_codec.cppm) owns schema-versioned JSON encoding and decoding
   for portable source snapshots, call-target overlays, and mapped machine data/relocations; it serializes canonical
-  Low P-code inputs and image facts, then rebuilds derived graph IDs and no-return caller edges on load. Schema v4
+  Low P-code inputs and image facts, then rebuilds derived graph IDs and alias-safe no-return caller edges for direct
+  calls and exact constant-target `CALLIND` operations on load. Computed indirect targets remain conservative. Schema v4
   persists typed exceptional/no-return successor tags; the decoder also accepts schema-v1/v2/v3 snapshots and defaults
   their untagged routes to normal.
 - The graph service contract is [../../../core/contracts/global_dfg.cppm](../../../core/contracts/global_dfg.cppm).

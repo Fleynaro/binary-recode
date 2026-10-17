@@ -548,12 +548,16 @@ private:
         return {};
     }
 
-    /// Finds an exact direct CALL operand whose installed function snapshot is proven not to return normally.
+    /// Finds an exact constant CALL or CALLIND operand whose installed entry aliases all prove no normal return.
     /// @param instruction Decoded machine instruction owning one or more Low P-code operations.
-    /// @return Matching callee entry address, or empty for indirect, unresolved, or returning calls.
+    /// @return Matching callee entry address, or empty for computed, unresolved, or returning calls.
     [[nodiscard]] std::optional<Address> known_no_returning_target(const Instruction& instruction) const {
         for (const auto& operation : instruction.pcode.operations) {
-            if (operation.opcode != PcodeOpcode::call || operation.inputs.empty() ||
+            // CALLIND can still carry a statically exact target (for example, a constant thunk address). Only
+            // constant operands are accepted here; register-computed CALLIND targets remain conservative until a
+            // closed target-set proof is available to the CFG builder.
+            if ((operation.opcode != PcodeOpcode::call && operation.opcode != PcodeOpcode::call_ind) ||
+                operation.inputs.empty() ||
                 !is_constant(operation.inputs.front()))
                 continue;
             const Address target{input_.function.key.entry.space, operation.inputs.front().offset};
@@ -2327,7 +2331,7 @@ export namespace recode::services::global_dfg {
 
 /// Builds one independent Low P-code function graph using the service's canonical local semantics.
 /// @param input Function metadata, decoded instruction flow, and raw Low P-code machine facts.
-/// @param known_no_return_entry_keys Closed installed callee entries that suppress only matching direct normal returns.
+/// @param known_no_return_entry_keys Closed installed callee entries that suppress exact constant CALL or CALLIND normal returns.
 /// @param added_no_return_entry_keys Entries newly proven no-return for the current publication.
 /// @param removed_no_return_entry_keys Entries whose no-return proof was removed for the current publication.
 /// @return Immutable-ready portable local graph or a typed input/build diagnostic.
