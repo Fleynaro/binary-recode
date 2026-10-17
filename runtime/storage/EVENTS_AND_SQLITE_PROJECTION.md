@@ -300,22 +300,6 @@ For a regular commit, SQLite persists the whole batch in `BEGIN IMMEDIATE`, writ
 
 The projection writer keeps `journal_mode=WAL` and `synchronous=FULL`. In WAL mode, FULL requests a WAL sync at each transaction commit, so SQLite commits are durable across application or system crashes when the VFS, operating system, filesystem, and storage hardware honor sync and locking requests. The append-only event log remains authoritative and SQLite remains disposable/rebuildable; a failure after the event-log append but before SQLite commit still returns `committed_projection_pending`. Tuning runs may select `EXTRA`, which is no stronger than FULL in WAL mode, but may not select NORMAL or OFF because either would weaken the commit durability contract. Page-size changes apply only when creating a new database, and the benchmark records the effective settings returned by the live writer. See [SQLite's synchronous PRAGMA documentation](https://www.sqlite.org/pragma.html#pragma_synchronous) and [WAL auto-checkpoint documentation](https://www.sqlite.org/pragma.html#pragma_wal_autocheckpoint).
 
-### Legacy listing migration and compatibility
-
-After the normal event replay, `ProjectSession::open` scans remaining `ListingStateChanged` current rows in aligned 256 KiB address scopes. For each scope it hashes the ordered source sequence, complete legacy event payload, and selected provenance; publishes a standard version-one immutable listing chunk with producer `legacy-listing-migration-v1` and candidate `legacy-selected-v1`; then verifies the object, every compatibility snapshot, and exact-address query results. Historical events and their payloads stay untouched. Migration checkpoints are written with the chunk publication in the same SQLite event transaction. Only after verification does a second SQLite transaction mark the checkpoint verified and delete legacy instruction rows for that exact address scope. The in-memory legacy rows are then released for that scope.
-
-| Project or executable state | Open behavior | Compatibility status |
-|---|---|---|
-| Legacy event log with old `ListingStateChanged` rows and no migration checkpoint | Replay restores the old selected model; migration publishes and verifies each scope before deleting its SQLite rows. | Supported; old event details remain queryable. |
-| Interrupted migration with an object but no committed publication | The unreferenced immutable object is ignored; legacy rows remain and the scope is published again. | Resumable; object garbage collection is not part of migration. |
-| Interrupted migration after publication/checkpoint but before cleanup | The matching source digest reuses the recorded publication, verifies it again, then finalizes cleanup. | Idempotent and resumable. |
-| Reopen after verified cleanup or rebuild after deleting `projection.sqlite` | Replay reconstructs the old history and migration publications; SQLite checkpoints and current views are rebuilt from authoritative history and objects. | Supported; historical detail remains available. |
-| Mixed legacy rows and already chunk-backed scopes | Only remaining legacy scopes are migrated; existing producer publications and user overlays retain their independent identities. | Supported by per-scope source digests and publication ownership. |
-| Future unsupported `listing_schema_versions` value | Store open returns an unsupported-schema diagnostic before project recovery. | Rejected explicitly; no silent downgrade. |
-| Chunk-aware version-one executable | The migration uses the existing `ListingChunkPublished` schema and additive SQLite columns/tables, leaving the manifest schema version at one. | On-disk formats are readable by the T10 chunk-aware baseline; older executables predating chunk events are not supported. |
-
-The stable source mapping is the ordered old event sequence plus its exact serialized instruction snapshot and provenance; the migration input digest identifies that selected scope. The published object's content identity and standard publication event identity make retries deterministic. Direct-flow references are rebuilt through the existing listing-flow producer from the selected instruction facts. SQLite remains disposable, so rollback or rebuild never depends on the deleted legacy rows: the immutable old events plus referenced chunk objects contain the recoverable state.
-
 Practical consequences:
 
 - The source guarantee is the event log, not SQLite.

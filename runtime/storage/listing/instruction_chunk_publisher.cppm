@@ -25,12 +25,6 @@ inline constexpr std::uint16_t instruction_chunk_listing_snapshot_extension{
 inline constexpr std::string_view instruction_chunk_object_namespace{"instruction-chunk"};
 /// Schema version of the immutable listing chunk object.
 inline constexpr std::uint32_t instruction_chunk_object_schema{1U};
-/// Stable producer identity for chunks derived from historical ListingStateChanged events.
-inline constexpr std::string_view legacy_listing_migration_producer{"legacy-listing-migration-v1"};
-/// Stable candidate identity for the selected view exposed by the old address-keyed listing model.
-inline constexpr std::string_view legacy_listing_migration_candidate{"legacy-selected-v1"};
-/// Prefix that marks a decoder fingerprint as a legacy snapshot migration rather than a live decoder build.
-inline constexpr std::string_view legacy_listing_migration_decoder_prefix{"legacy-state-migration-v1:"};
 
 /// Names the exact scope owner used by producer replacement and missing-scope invalidation.
 struct ListingChunkScopeOwner final {

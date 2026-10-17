@@ -1,4 +1,4 @@
-﻿# T11 - Migrate Legacy Instruction Histories Safely and Prove Parity
+# T11 - Migrate Legacy Instruction Histories Safely and Prove Parity
 
 ## Task Statement
 
@@ -17,8 +17,12 @@ After T11, run the complete backend test suite and commit as storage(listing): m
 - 2026-10-17 19:32–19:38 UTC - Two default `RelWithDebInfo` full-suite attempts exhausted the C: volume while MSVC linked test executables. CTest consequently exercised an incomplete build and reported 21% passed; these were environment/build-capacity failures, not a green gate. CMake-generated build products and scoped vcpkg packages were reclaimed, then the final full build was moved to F: in Release mode.
 - 2026-10-17 19:54–20:01 UTC - Ran `build.bat all --test --config=Release`; all targets built and CTest passed 62/62 in 400.19 seconds. The complete run includes the bounded storage fixture test; no separate stress-test command was run.
 - Final review - Rechecked the source diff, documentation, compatibility notes, and `git diff --check`; prepared the exact T11 commit requested by the plan before opening T12.
+- 2026-10-17 20:07:37 UTC - The user changed project direction: legacy storage compatibility is out of scope. Reverted the T11 migration and edited the roadmap; the former T12 implementation remained unstarted.
+- 2026-10-17 20:07–21:07 UTC - Rebuilt the current tree in the canonical build directory, completed focused repairs for stale analyzer outputs, verified the final backend suite passed 62/62, and committed the T11 reversal. The user instructed stopping before the next roadmap item.
 
 ## Implementation Details
+
+Historical record: the following details describe the former T11 implementation from commit c1889eff. That implementation was subsequently reverted at the user request; the current worktree no longer contains it.
 
 - [`../runtime/project/project_session.cppm`](../runtime/project/project_session.cppm) now migrates legacy selected-listing scopes after event replay and before normal project use. It processes one aligned 256 KiB address scope at a time, hashes the ordered source sequence and exact legacy payloads, publishes a deterministic chunk candidate, and records a compatible checkpoint. A matching checkpoint resumes an interrupted migration. Old SQLite rows are removed only after object checksum, header, snapshot payload, exact-address query, and checkpoint checks pass.
 - [`../runtime/projections/software_model_projection.cppm`](../runtime/projections/software_model_projection.cppm) exposes bounded scope reads and discards in-memory legacy rows only after durable verification. [`../runtime/storage/sqlite_projection_store.cppm`](../runtime/storage/sqlite_projection_store.cppm) stores migration checkpoints and uses padded decimal TEXT keys so the complete unsigned address range remains exact in SQLite.
@@ -28,6 +32,8 @@ After T11, run the complete backend test suite and commit as storage(listing): m
 - In that sample, four migration publications preserved listing/source-rendering/function-body/direct-flow parity. Current instruction rows fell from 10,000 to zero while 1,250 direct-flow entities and 1,000 function entities remained. The 100 address samples took 216 ms before and 1,435 ms after; project bytes increased from 36.8 MB to 41.0 MB and working set decreased from 42.0 MB to 31.4 MB. These fixture results do not establish a latency or disk-space improvement; the observed lookup slowdown and added immutable objects are recorded for follow-up.
 
 ## Problems and Resolutions
+- The user later removed the requirement to preserve old storage formats and explicitly requested a complete T11 reversal. The migration source, regression tests, benchmark, and compatibility documentation were reverted. The revised plan renumbers later work; no next item was started.
+- The final backend validation for the reversal passed 62/62. The first attempt exposed stale build outputs, and a later serial run had one debugger timing failure that passed in isolation; details are in the steering report.
 
 - The first focused runtime build hit a transient MSVC `C1083` object-file access denial; the immediate retry succeeded. The cause was not established, so this is not attributed to worktree contention.
 - The first migration test exposed precision loss for high unsigned addresses because SQLite converted oversized numeric values through REAL affinity. Exact padded-decimal text keys and exact scope predicates fixed the issue; the regression case remained in the committed test.
@@ -46,6 +52,9 @@ After T11, run the complete backend test suite and commit as storage(listing): m
 - `build.bat all --test --config=Release` - run once from an isolated F: build directory after the two environment failures. Build completed and the full backend suite passed **62/62**; CTest reported 400.19 s total. `architecture_end_to_end_tests` took 303.65 s, `recode_runtime_rpc_tests` took 389.30 s, and `storage_scale_fixture_tests` passed in 0.65 s.
 - `git diff --check` - passed on final review (line-ending normalization warnings only). No formatting or static-analysis tools were run, as repository instructions do not authorize them by default.
 
+- Post-reversal full backend suite: build.bat all --test passed 62/62 in RelWithDebInfo; final CTest duration was 410.53 seconds with CTest parallelism limited to two. The first run and one serial retry had transient build/timing failures; the debugger target passed independently. See the steering report for exact attempts and durations. Final CTest log: [LastTest.log](../build/Testing/Temporary/LastTest.log).
+- The user-requested T11 reversal was reviewed with git diff --check; no frontend was launched and no separate stress or benchmark run was performed.
+
 ## Performance and Process Reflection
 
 - Total wall-clock duration through the completed full-suite gate was approximately 59 minutes (19:02:04–20:01:12 UTC). Approximate time allocation, reconstructed from the task timeline and build logs: investigation/design 10 minutes; editing and fixes 20 minutes; focused builds/tests and benchmark iteration 9 minutes; full-suite build/test waiting 13 minutes; disk recovery and build relocation 7 minutes. The categories are estimates and some iteration overlapped.
@@ -53,6 +62,8 @@ After T11, run the complete backend test suite and commit as storage(listing): m
 - Disk pressure and two retries consumed roughly 7 minutes of investigation/setup beyond test runtime. The exact duration of each failed full build was not captured independently; the timestamped logs span 19:32:17–19:37:59 UTC. The first object-file access denial also required one retry but did not recur.
 - No parallel agents or worktree conflicts were used. A faster repeat would use a build volume with adequate free space before starting the first full link and keep the validation log attached to the synchronous build command; this would avoid two incomplete full-suite attempts and reduce uncertainty in build-time accounting.
 
+- This report now spans the original T11 implementation and its later user-authorized reversal. The added reversal and verification period took approximately 59 minutes 39 seconds. It included three complete-suite attempts, focused analyzer/debugger checks, and one dependency rebuild after cleaning the scalar-analyzer target.
+
 ## Final Outcome
 
-T11 implementation, compatibility documentation, migration regression coverage, and the bounded before/after report are complete. The required full backend suite passed 62/62 in Release mode, and the requested commit subject is `storage(listing): migrate legacy instruction histories`. The measured fixture showed exact selected-model parity but higher address-sample latency and total project bytes; no broad performance gain is claimed. The documented limitation is that executables predating chunked listing storage cannot reopen migrated chunk-only state. T12 remains the next plan item and may begin only after the T11 commit.
+The historical T11 migration was implemented in commit c1889eff and passed the then-required full backend suite in Release mode. The user later decided that old storage compatibility was unnecessary and explicitly requested its removal. Its source, tests, benchmark, and compatibility documentation have now been reverted and committed with subject `revert(storage): drop legacy listing migration`. The revised plan is the current specification; the complete backend suite passed 62/62 after reversal in RelWithDebInfo. The next plan item remains unstarted.

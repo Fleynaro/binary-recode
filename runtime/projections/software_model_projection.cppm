@@ -1006,71 +1006,6 @@ public:
         return model_query::SoftwareModelQuery::data_type_files(query_context());
     }
 
-    /// Finds the earliest aligned scope that still contains a legacy point-event listing row.
-    /// @return Address-space and scope-start identity, or empty when all selected legacy rows were compacted.
-    [[nodiscard]] std::optional<std::pair<core::AddressSpaceId, std::uint64_t>>
-    next_legacy_listing_scope() const {
-        std::shared_lock lock(mutex_);
-        if (instructions_.empty())
-            return std::nullopt;
-        const auto& address = instructions_.begin()->first;
-        const auto scope_start = address.offset - address.offset % listing::instruction_chunk_scope_size;
-        return std::pair{address.space, scope_start};
-    }
-
-    /// Copies one bounded legacy scope together with the event sequence that selected every address row.
-    /// @param address_space Exact space whose old point events are being migrated.
-    /// @param scope_start Inclusive 256 KiB aligned start of the requested migration scope.
-    /// @return Ordered instruction snapshots paired with their winning legacy event sequences.
-    [[nodiscard]] std::vector<std::pair<core::Instruction, std::uint64_t>>
-    legacy_listing_scope(const core::AddressSpaceId& address_space, std::uint64_t scope_start) const {
-        std::vector<std::pair<core::Instruction, std::uint64_t>> result;
-        const auto maximum = scope_start > std::numeric_limits<std::uint64_t>::max() -
-                                                   (listing::instruction_chunk_scope_size - 1U)
-                                ? std::numeric_limits<std::uint64_t>::max()
-                                : scope_start + listing::instruction_chunk_scope_size - 1U;
-        std::shared_lock lock(mutex_);
-        auto current = instructions_.lower_bound(core::Address{address_space, scope_start});
-        while (current != instructions_.end() && current->first.space == address_space &&
-               current->first.offset <= maximum) {
-            const auto sequence = instruction_sequences_.find(current->first);
-            result.emplace_back(current->second, sequence == instruction_sequences_.end() ? 0U : sequence->second);
-            ++current;
-        }
-        return result;
-    }
-
-    /// Releases migrated point rows after their immutable chunk and checkpoint have passed validation.
-    /// @param address_space Exact space owning the source rows.
-    /// @param scope_start Inclusive 256 KiB aligned start of the verified migration scope.
-    /// @param source_sequence Maximum source event sequence represented by the verified chunk.
-    /// @return Number of selected in-memory rows released; newer concurrent point events remain untouched.
-    [[nodiscard]] std::size_t discard_legacy_listing_scope(const core::AddressSpaceId& address_space,
-                                                           std::uint64_t scope_start,
-                                                           std::uint64_t source_sequence) {
-        const auto maximum = scope_start > std::numeric_limits<std::uint64_t>::max() -
-                                                   (listing::instruction_chunk_scope_size - 1U)
-                                ? std::numeric_limits<std::uint64_t>::max()
-                                : scope_start + listing::instruction_chunk_scope_size - 1U;
-        std::unique_lock lock(mutex_);
-        std::size_t removed{};
-        auto current = instructions_.lower_bound(core::Address{address_space, scope_start});
-        while (current != instructions_.end() && current->first.space == address_space &&
-               current->first.offset <= maximum) {
-            const auto address = current->first;
-            const auto sequence = instruction_sequences_.find(address);
-            if (sequence != instruction_sequences_.end() && sequence->second > source_sequence) {
-                ++current;
-                continue;
-            }
-            ++current;
-            erase_row(instructions_, address, nullptr);
-            erase_row(instruction_sequences_, address, nullptr);
-            ++removed;
-        }
-        return removed;
-    }
-
     /// Returns the currently replayed chunk scopes owned by one producer/candidate for rerun invalidation.
     /// @param owner Address-space, module, producer, and candidate identity from the next publication.
     /// @return Stable ascending scope starts currently represented by this owner.
@@ -1366,12 +1301,8 @@ private:
         if (!metadata)
             return std::unexpected(metadata.error());
         const auto address_space = core::AddressSpaceId{metadata->owner.address_space};
-        const bool legacy_migration = metadata->owner.producer_id == listing::legacy_listing_migration_producer;
         // Remove only visible rows still attributed to this producer; later legacy point events remain authoritative.
         const auto erase_owned_rows = [&] {
-            // A migration publication must retain the old current rows until ProjectSession verifies its lazy view.
-            if (legacy_migration)
-                return;
             const auto first = instructions_.lower_bound(core::Address{address_space, metadata->scope_start});
             for (auto current = first; current != instructions_.end() && current->first.space == address_space &&
                                        current->first.offset <= metadata->scope_end_inclusive;) {
@@ -1429,12 +1360,10 @@ private:
                 // every extension into a temporary Instruction would expand the whole chunk just to discard it.
                 if (const auto payload = listing::listing_snapshot_payload(record); !payload)
                     return std::unexpected(payload.error());
-                // Migration rows are retired only after their checkpointed object passes a separate query check.
-                if (!legacy_migration) {
-                    const core::Address address{address_space, record.address_offset};
-                    erase_row(instructions_, address, journal);
-                    erase_row(instruction_sequences_, address, journal);
-                }
+                // Preserve the legacy map's last-writer rule without constructing a temporary Instruction value.
+                const core::Address address{address_space, record.address_offset};
+                erase_row(instructions_, address, journal);
+                erase_row(instruction_sequences_, address, journal);
                 continue;
             }
             auto payload = listing::listing_snapshot_payload(record);

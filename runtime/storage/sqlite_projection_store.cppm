@@ -31,42 +31,6 @@ struct SqliteProjectQuerySnapshot final {
     std::optional<core::Error> listing_error;
 };
 
-/// Identifies one verified immutable publication that can replace a legacy listing scope.
-struct LegacyListingMigrationCheckpoint final {
-    /// Exact address space owned by the migrated legacy scope.
-    std::string address_space;
-    /// Deterministic module identity used when older events did not record one.
-    std::string module_id;
-    /// Stable candidate identity assigned to the old address-keyed selected view.
-    std::string candidate_identity;
-    /// Inclusive aligned start of the logical scope represented by the object.
-    std::uint64_t scope_start{};
-    /// Publication identity recorded by the append-only chunk event.
-    std::string publication_identity;
-    /// Digest of the ordered selected legacy snapshots and their source event sequences.
-    std::string input_digest;
-    /// Content-addressed immutable object containing the exact selected snapshots.
-    storage_objects::ObjectReference object;
-    /// Candidate record count covered by this checkpoint.
-    std::uint32_t entry_count{};
-    /// Event sequence at which the object entered the active manifest.
-    std::uint64_t publication_sequence{};
-    /// True after a verified query and compatibility checkpoint permitted old-row cleanup.
-    bool verified{};
-};
-
-/// Captures durable listing counts and allocated SQLite pages around a migration.
-struct LegacyListingStorageStatistics final {
-    /// Number of compatibility instruction entities currently stored in SQLite.
-    std::uint64_t instruction_rows{};
-    /// Number of direct-flow references derived from listing instructions.
-    std::uint64_t direct_flow_rows{};
-    /// Number of materialized function snapshots left untouched by listing conversion.
-    std::uint64_t function_rows{};
-    /// Allocated SQLite database bytes computed as page count times page size.
-    std::uint64_t sqlite_page_bytes{};
-};
-
 /// Persists a replaceable projection checkpoint and applied-event identity in SQLite.
 class SqliteProjectionStore final : public core::contracts::IProjectionStore {
 public:
@@ -123,7 +87,7 @@ public:
             "PRIMARY KEY(project_id,event_id));"
             "CREATE TABLE IF NOT EXISTS project_metadata(project_id TEXT PRIMARY KEY, state TEXT NOT NULL);"
             "CREATE TABLE IF NOT EXISTS instructions(entity_id TEXT PRIMARY KEY, space TEXT NOT NULL, address "
-            "INTEGER NOT NULL, address_key TEXT NOT NULL DEFAULT '', length INTEGER NOT NULL, mnemonic TEXT NOT NULL, assembly TEXT NOT NULL, bytes TEXT "
+            "INTEGER NOT NULL, length INTEGER NOT NULL, mnemonic TEXT NOT NULL, assembly TEXT NOT NULL, bytes TEXT "
             "NOT NULL, instruction_mask TEXT NOT NULL, flow_kind INTEGER NOT NULL, flow_fallthrough INTEGER NOT NULL, "
             "flow_terminal INTEGER NOT NULL, flow_target INTEGER, pcode_count INTEGER NOT NULL, source_service TEXT "
             "NOT NULL);"
@@ -152,16 +116,6 @@ public:
             "base_producer_id TEXT NOT NULL,base_candidate_id TEXT NOT NULL,base_publication_id TEXT NOT NULL,"
             "override_id TEXT NOT NULL,operation TEXT NOT NULL,active INTEGER NOT NULL,is_alternative INTEGER NOT NULL,"
             "event_sequence TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(project_id,override_id));"
-            "CREATE TABLE IF NOT EXISTS listing_migration_checkpoints(project_id TEXT NOT NULL,migration_version "
-            "INTEGER NOT NULL,space TEXT NOT NULL,module_id TEXT NOT NULL,candidate_id TEXT NOT NULL,scope_start TEXT NOT "
-            "NULL,scope_start_key TEXT NOT NULL,publication_id TEXT NOT NULL,input_digest TEXT NOT NULL,object_id TEXT "
-            "NOT NULL,object_namespace TEXT NOT NULL,object_schema INTEGER NOT NULL,object_byte_length TEXT NOT NULL,"
-            "entry_count INTEGER NOT NULL,event_sequence_key TEXT NOT NULL,verified INTEGER NOT NULL DEFAULT 0,"
-            "PRIMARY KEY(project_id,migration_version,space,module_id,candidate_id,scope_start_key,publication_id));"
-            "CREATE INDEX IF NOT EXISTS listing_migration_checkpoint_latest ON listing_migration_checkpoints(project_id,"
-            "migration_version,space,module_id,candidate_id,scope_start_key,event_sequence_key DESC);"
-            "CREATE INDEX IF NOT EXISTS instructions_scope_address ON instructions(space,"
-            "substr('00000000000000000000'||CAST(address AS TEXT),-20,20));"
             "CREATE INDEX IF NOT EXISTS listing_scopes_address ON listing_scopes(project_id,space,scope_start_key,scope_end);"
             "CREATE INDEX IF NOT EXISTS listing_active_scope ON listing_active_publications(project_id,space,"
             "scope_start_key);"
@@ -190,12 +144,6 @@ public:
             span.fail(schema.error(), "create_schema");
             return std::unexpected(schema.error());
         }
-        if (const auto address_key_schema = ensure_instruction_address_key_schema(); !address_key_schema) {
-            span.attribute("recode.storage.sqlite.failure_stage", "migrate_instruction_address_keys");
-            span.fail(address_key_schema.error(), "migrate_instruction_address_keys");
-            return std::unexpected(address_key_schema.error());
-        }
-        // The manifest event format is unchanged; additive checkpoint and address-key tables stay readable by T10.
         constexpr std::int64_t listing_schema_version{1};
         const std::vector<SqliteParameter> listing_version_values{project.value(), listing_schema_version};
         if (const auto versioned = connection_->execute_cached(
@@ -668,192 +616,6 @@ public:
         return snapshot;
     }
 
-    /// Reads the newest resumable legacy-listing checkpoint for one exact aligned scope.
-    /// @param address_space Address space used by the old point-event snapshots.
-    /// @param module_id Stable migration module identity selected by ProjectSession.
-    /// @param scope_start Inclusive 256 KiB aligned scope start.
-    /// @return Latest object checkpoint, or empty when no migration publication exists for this scope.
-    [[nodiscard]] core::Result<std::optional<LegacyListingMigrationCheckpoint>>
-    legacy_listing_migration_checkpoint(std::string_view address_space, std::string_view module_id,
-                                        std::uint64_t scope_start) const {
-        if (!connection_ || !project_ || address_space.empty() || module_id.empty() ||
-            scope_start % listing::instruction_chunk_scope_size != 0U)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                     "Legacy listing checkpoint lookup requires an open store and an "
-                                                     "aligned scope"));
-        const std::vector<std::string> values{
-            project_->value(), std::string{address_space}, std::string{module_id},
-            std::string{listing::legacy_listing_migration_candidate}, padded_decimal(scope_start)};
-        const auto rows = connection_->query_text_rows(
-            "SELECT publication_id,input_digest,object_id,object_namespace,object_schema,object_byte_length,"
-            "entry_count,event_sequence_key,verified FROM listing_migration_checkpoints WHERE project_id=? AND "
-            "migration_version=1 AND space=? AND module_id=? AND candidate_id=? AND scope_start_key=? "
-            "ORDER BY event_sequence_key DESC LIMIT 1;",
-            values);
-        if (!rows)
-            return std::unexpected(rows.error());
-        if (rows->empty())
-            return std::optional<LegacyListingMigrationCheckpoint>{};
-        if (rows->front().size() != 9U)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
-                                                     "Legacy listing checkpoint query returned an invalid row shape"));
-        const auto parse = [](std::string_view value, std::string_view field_name)
-            -> core::Result<std::uint64_t> {
-            std::uint64_t result{};
-            const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), result);
-            if (error != std::errc{} || end != value.data() + value.size())
-                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                         "Legacy listing checkpoint has an invalid " +
-                                                             std::string{field_name}));
-            return result;
-        };
-        const auto schema = parse(rows->front()[4], "object schema");
-        const auto byte_length = parse(rows->front()[5], "object length");
-        const auto entry_count = parse(rows->front()[6], "entry count");
-        const auto sequence = parse(rows->front()[7], "event sequence");
-        const auto verified = parse(rows->front()[8], "verification state");
-        if (!schema || !byte_length || !entry_count || !sequence || !verified || *schema == 0U ||
-            *schema > std::numeric_limits<std::uint32_t>::max() || *byte_length == 0U ||
-            *byte_length > listing::instruction_chunk_maximum_serialized_bytes || *entry_count == 0U ||
-            *entry_count > listing::instruction_chunk_maximum_record_count || *verified > 1U ||
-            rows->front()[1].size() != 64U || rows->front()[0].empty() || rows->front()[2].size() != 64U ||
-            rows->front()[3] != listing::instruction_chunk_object_namespace)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                     "Legacy listing checkpoint metadata is malformed"));
-        LegacyListingMigrationCheckpoint checkpoint;
-        checkpoint.address_space = address_space;
-        checkpoint.module_id = module_id;
-        checkpoint.candidate_identity = listing::legacy_listing_migration_candidate;
-        checkpoint.scope_start = scope_start;
-        checkpoint.publication_identity = rows->front()[0];
-        checkpoint.input_digest = rows->front()[1];
-        checkpoint.object = storage_objects::ObjectReference{
-            storage_objects::ObjectId{rows->front()[2]}, rows->front()[3], static_cast<std::uint32_t>(*schema),
-            *byte_length};
-        checkpoint.entry_count = static_cast<std::uint32_t>(*entry_count);
-        checkpoint.publication_sequence = *sequence;
-        checkpoint.verified = *verified != 0U;
-        return std::optional<LegacyListingMigrationCheckpoint>{std::move(checkpoint)};
-    }
-
-    /// Captures compatibility row counts and allocated SQLite bytes for before/after migration reporting.
-    /// @return Instruction, direct-flow, function, and page-byte counts, or a bounded database diagnostic.
-    [[nodiscard]] core::Result<LegacyListingStorageStatistics> legacy_listing_storage_statistics() const {
-        if (!connection_ || !project_)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
-                                                     "Legacy listing statistics require an open project store"));
-        const auto instructions = connection_->scalar_u64("SELECT COUNT(*) FROM instructions;");
-        const auto flows = connection_->scalar_u64(
-            "SELECT COUNT(*) FROM references_projection WHERE producer_id='listing_flow_projection';");
-        const auto functions = connection_->scalar_u64("SELECT COUNT(*) FROM functions;");
-        const auto page_count = connection_->scalar_u64("PRAGMA page_count;");
-        const auto page_size = connection_->scalar_u64("PRAGMA page_size;");
-        if (!instructions || !flows || !functions || !page_count || !page_size)
-            return std::unexpected(!instructions ? instructions.error()
-                                 : !flows       ? flows.error()
-                                 : !functions   ? functions.error()
-                                 : !page_count   ? page_count.error()
-                                                : page_size.error());
-        if (*page_size != 0U && *page_count > std::numeric_limits<std::uint64_t>::max() / *page_size)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
-                                                     "SQLite page allocation overflows the report counter"));
-        return LegacyListingStorageStatistics{*instructions, *flows, *functions, *page_count * *page_size};
-    }
-
-    /// Reports whether user edits are expected to change or hide the selected migration candidate.
-    /// @param checkpoint Migration checkpoint whose immutable candidate is the edit base.
-    /// @return True when active history overlays the checkpoint, or a SQLite diagnostic.
-    [[nodiscard]] core::Result<bool>
-    legacy_listing_checkpoint_has_active_overlays(const LegacyListingMigrationCheckpoint& checkpoint) const {
-        if (!connection_ || !project_)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
-                                                     "Legacy listing overlay inspection requires an open store"));
-        const std::vector<std::string> values{
-            project_->value(), checkpoint.address_space, checkpoint.module_id,
-            std::string{listing::legacy_listing_migration_producer}, checkpoint.candidate_identity,
-            checkpoint.publication_identity};
-        const auto count = connection_->scalar_u64(
-            "SELECT COUNT(*) FROM listing_instruction_overlays WHERE project_id=? AND space=? AND module_id=? AND "
-            "base_producer_id=? AND base_candidate_id=? AND base_publication_id=? AND active=1;",
-            values);
-        if (!count)
-            return std::unexpected(count.error());
-        return *count != 0U;
-    }
-
-    /// Deletes compatibility rows only after the caller has verified the active chunk and its query-visible view.
-    /// @param checkpoint Verified object publication whose event transaction created the resumable migration record.
-    /// @return Success after marking that checkpoint verified and deleting its old rows atomically.
-    [[nodiscard]] core::Result<void>
-    finalize_legacy_listing_migration_scope(const LegacyListingMigrationCheckpoint& checkpoint) {
-        telemetry::Span span{"storage.sqlite_projection.legacy_listing_finalize", telemetry::current_operation_id(),
-                             telemetry::SpanKind::internal, "storage"};
-        if (!connection_ || !project_ || checkpoint.address_space.empty() || checkpoint.module_id.empty() ||
-            checkpoint.candidate_identity != listing::legacy_listing_migration_candidate ||
-            checkpoint.scope_start % listing::instruction_chunk_scope_size != 0U)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                                     "Legacy listing finalization received an invalid checkpoint"));
-        const auto scope_end = checkpoint.scope_start + listing::instruction_chunk_scope_size - 1U;
-        const std::vector<std::string> active_values{
-            project_->value(), checkpoint.address_space, checkpoint.module_id,
-            std::string{listing::legacy_listing_migration_producer}, checkpoint.candidate_identity,
-            padded_decimal(checkpoint.scope_start)};
-        const auto active = connection_->query_text_rows(
-            "SELECT publication_id FROM listing_active_publications WHERE project_id=? AND space=? AND module_id=? "
-            "AND producer_id=? AND candidate_id=? AND scope_start_key=?;",
-            active_values);
-        if (!active)
-            return std::unexpected(active.error());
-        if (active->size() != 1U || active->front().size() != 1U ||
-            active->front().front() != checkpoint.publication_identity)
-            return std::unexpected(core::Error::make(
-                core::DiagnosticCode::conflict,
-                "Legacy listing checkpoint is no longer the active publication for its scope",
-                "Reopen the project so migration can verify the latest publication before cleanup."));
-
-        if (const auto begun = connection_->execute("BEGIN IMMEDIATE;"); !begun)
-            return std::unexpected(begun.error());
-        const auto rollback = [this](const core::Error& error) -> core::Result<void> {
-            if (const auto undone = connection_->execute("ROLLBACK;"); !undone) {
-                auto combined = error;
-                combined.message.append("; migration cleanup rollback failed: ");
-                combined.message.append(undone.error().message);
-                return std::unexpected(std::move(combined));
-            }
-            return std::unexpected(error);
-        };
-        const std::vector<SqliteParameter> verified_values{
-            std::int64_t{1}, project_->value(), checkpoint.address_space, checkpoint.module_id,
-            checkpoint.candidate_identity, padded_decimal(checkpoint.scope_start), checkpoint.publication_identity,
-            checkpoint.input_digest};
-        const auto verified = connection_->execute_cached(
-            "UPDATE listing_migration_checkpoints SET verified=? WHERE project_id=? AND migration_version=1 AND "
-            "space=? AND module_id=? AND candidate_id=? AND scope_start_key=? AND publication_id=? AND input_digest=?;",
-            verified_values);
-        if (!verified)
-            return rollback(verified.error());
-        if (*verified == 0U) {
-            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                 "Verified legacy listing checkpoint disappeared before cleanup");
-            return rollback(error);
-        }
-        const std::vector<SqliteParameter> delete_values{
-            checkpoint.address_space, padded_decimal(checkpoint.scope_start), padded_decimal(scope_end)};
-        const auto deleted = connection_->execute_cached(
-            "DELETE FROM instructions WHERE space=? AND address_key BETWEEN ? AND ?;", delete_values);
-        if (!deleted)
-            return rollback(deleted.error());
-        if (const auto committed = connection_->execute("COMMIT;"); !committed)
-            return rollback(committed.error());
-        span.attribute("recode.storage.listing.migration.deleted_legacy_rows", static_cast<std::int64_t>(*deleted));
-        span.attribute("recode.storage.listing.migration.checkpoint_sequence",
-                       static_cast<std::int64_t>(std::min(
-                           checkpoint.publication_sequence,
-                           static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
-        span.result(checkpoint.verified ? "resumed_verified_checkpoint" : "verified_and_compacted");
-        return {};
-    }
-
 private:
     /// Upserts one compatibility listing row and its derived direct-flow reference in the active event transaction.
     /// @param event Owning committed event whose source and sequence define deterministic projection ordering.
@@ -886,17 +648,17 @@ private:
             return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
                                                      "Listing snapshot instruction length is invalid"));
         const std::vector<SqliteParameter> values{
-            field("id"), field("space"), sqlite_integer_or_text(std::to_string(*address)), padded_decimal(*address),
+            field("id"), field("space"), sqlite_integer_or_text(std::to_string(*address)),
             sqlite_integer_or_text(std::to_string(*length)),
             field("mnemonic"), field("assembly"), field("bytes"), field("instruction_mask"),
             sqlite_integer_or_text(field("flow_kind")), sqlite_integer_or_text(field("flow_fallthrough")),
             sqlite_integer_or_text(field("flow_terminal")), sqlite_integer_or_text(field("flow_target")),
             sqlite_integer_or_text(field("pcode_count")), event.source_service};
         const auto written = connection_->execute_cached(
-            "INSERT INTO instructions(entity_id,space,address,address_key,length,mnemonic,assembly,bytes,instruction_mask,"
+            "INSERT INTO instructions(entity_id,space,address,length,mnemonic,assembly,bytes,instruction_mask,"
             "flow_kind,flow_fallthrough,flow_terminal,flow_target,pcode_count,source_service) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(entity_id) DO UPDATE SET space=excluded.space,"
-            "address=excluded.address,address_key=excluded.address_key,length=excluded.length,mnemonic=excluded.mnemonic,assembly=excluded.assembly,"
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(entity_id) DO UPDATE SET space=excluded.space,"
+            "address=excluded.address,length=excluded.length,mnemonic=excluded.mnemonic,assembly=excluded.assembly,"
             "bytes=excluded.bytes,instruction_mask=excluded.instruction_mask,flow_kind=excluded.flow_kind,"
             "flow_fallthrough=excluded.flow_fallthrough,flow_terminal=excluded.flow_terminal,"
             "flow_target=excluded.flow_target,pcode_count=excluded.pcode_count,source_service=excluded.source_service;",
@@ -970,24 +732,55 @@ private:
                         return removed_flow;
             }
         }
-        // Fixed-width decimal keys preserve the complete uint64 address range despite SQLite's signed INTEGER limit.
-        const std::vector<SqliteParameter> flow_values{
-            owner.address_space, owner.producer_id, owner.address_space, padded_decimal(scope_start),
-            padded_decimal(scope_end_inclusive)};
-        const auto flows = connection_->execute_cached(
-            "DELETE FROM references_projection WHERE producer_id='listing_flow_projection' AND source_space=? AND "
-            "source_address_key IN (SELECT address_key FROM instructions WHERE source_service=? AND space=? AND "
-            "address_key BETWEEN ? AND ?);",
-            flow_values);
-        if (!flows)
-            return std::unexpected(flows.error());
-        const std::vector<SqliteParameter> instruction_values{
-            owner.producer_id, owner.address_space, padded_decimal(scope_start), padded_decimal(scope_end_inclusive)};
-        const auto removed = connection_->execute_cached(
-            "DELETE FROM instructions WHERE source_service=? AND space=? AND address_key BETWEEN ? AND ?;",
-            instruction_values);
-        if (!removed)
-            return std::unexpected(removed.error());
+        const auto signed_max = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+        if (scope_end_inclusive <= signed_max) {
+            const std::vector<SqliteParameter> flow_values{owner.address_space, owner.producer_id, owner.address_space,
+                                                           sqlite_integer_or_text(std::to_string(scope_start)),
+                                                           sqlite_integer_or_text(std::to_string(scope_end_inclusive))};
+            const auto flows = connection_->execute_cached(
+                "DELETE FROM references_projection WHERE producer_id='listing_flow_projection' AND source_space=? AND "
+                "source_address_key IN (SELECT CAST(address AS TEXT) FROM instructions WHERE source_service=? AND "
+                "space=? AND address BETWEEN ? AND ?);",
+                flow_values);
+            if (!flows)
+                return std::unexpected(flows.error());
+            const std::vector<SqliteParameter> instruction_values{owner.producer_id, owner.address_space,
+                                                                  sqlite_integer_or_text(std::to_string(scope_start)),
+                                                                  sqlite_integer_or_text(std::to_string(scope_end_inclusive))};
+            const auto removed = connection_->execute_cached(
+                "DELETE FROM instructions WHERE source_service=? AND space=? AND address BETWEEN ? AND ?;",
+                instruction_values);
+            if (!removed)
+                return std::unexpected(removed.error());
+            return {};
+        }
+
+        // Signed SQLite comparisons cannot order the upper unsigned address half, so this rare path uses exact keys.
+        const std::vector<std::string> values{owner.producer_id, owner.address_space};
+        const auto rows = connection_->query_text_rows(
+            "SELECT entity_id,CAST(address AS TEXT) FROM instructions WHERE source_service=? AND space=?;", values);
+        if (!rows)
+            return std::unexpected(rows.error());
+        for (const auto& row : *rows) {
+            if (row.size() != 2U)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                         "Listing scope query returned an unexpected row shape"));
+            std::uint64_t address{};
+            const auto [end, error] = std::from_chars(row[1].data(), row[1].data() + row[1].size(), address);
+            if (error != std::errc{} || end != row[1].data() + row[1].size())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                         "Listing scope query returned an invalid unsigned address"));
+            if (address < scope_start || address > scope_end_inclusive)
+                continue;
+            if (const auto removed_flow = persist_listing_flow_reference(*connection_, owner.address_space, row[1],
+                                                                         "0", {}, owner.producer_id, sequence);
+                !removed_flow)
+                return removed_flow;
+            const std::vector<SqliteParameter> delete_values{row[0]};
+            const auto removed = connection_->execute_cached("DELETE FROM instructions WHERE entity_id=?;", delete_values);
+            if (!removed)
+                return std::unexpected(removed.error());
+        }
         return {};
     }
 
@@ -999,17 +792,14 @@ private:
         if (!metadata)
             return std::unexpected(metadata.error());
         const bool unpublish = event.event_type == "ListingChunkUnpublished";
-        const bool legacy_migration = metadata->owner.producer_id == listing::legacy_listing_migration_producer;
         const bool replace_producer_scope =
             metadata->semantics == core::events::ListingChunkReplacementSemantics::replace_producer_scope;
         if (replace_producer_scope || unpublish) {
-            // Preserve legacy rows until ProjectSession has checked the new object and its query-visible manifest.
-            if (!legacy_migration || unpublish)
-                if (const auto cleared = clear_listing_producer_scope(metadata->owner, metadata->scope_start,
-                                                                      metadata->scope_end_inclusive,
-                                                                      event.global_sequence);
-                    !cleared)
-                    return cleared;
+            if (const auto cleared = clear_listing_producer_scope(metadata->owner, metadata->scope_start,
+                                                                  metadata->scope_end_inclusive,
+                                                                  event.global_sequence);
+                !cleared)
+                return cleared;
         }
         std::string active_delete_sql =
             "DELETE FROM listing_active_publications WHERE project_id=? AND space=? AND module_id=? AND producer_id=? "
@@ -1095,9 +885,7 @@ private:
             if (const auto flow = persist_listing_flow_reference(
                     *connection_, metadata->owner.address_space, address->second, flow_kind->second,
                     flow_target == fields.end() ? std::string_view{} : std::string_view{flow_target->second},
-                    record.provenance.empty() ? std::string_view{event.source_service}
-                                              : std::string_view{record.provenance},
-                    event.global_sequence);
+                    event.source_service, event.global_sequence);
                 !flow)
                 return flow;
         }
@@ -1162,27 +950,6 @@ private:
             scope_values);
         if (!stored)
             return std::unexpected(stored.error());
-        if (legacy_migration) {
-            const std::vector<SqliteParameter> checkpoint_values{
-                project_->value(), std::int64_t{1}, metadata->owner.address_space, metadata->owner.module_id,
-                metadata->owner.candidate_identity, std::to_string(metadata->scope_start),
-                padded_decimal(metadata->scope_start), metadata->publication_identity, metadata->input_digest,
-                object.object_id.value(), object.object_namespace, static_cast<std::int64_t>(object.schema_version),
-                std::to_string(object.byte_length), static_cast<std::int64_t>(metadata->entry_count),
-                padded_decimal(event.global_sequence), std::int64_t{0}};
-            if (const auto checkpoint = connection_->execute_cached(
-                    "INSERT INTO listing_migration_checkpoints(project_id,migration_version,space,module_id,"
-                    "candidate_id,scope_start,scope_start_key,publication_id,input_digest,object_id,object_namespace,"
-                    "object_schema,object_byte_length,entry_count,event_sequence_key,verified) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(project_id,migration_version,space,module_id,"
-                    "candidate_id,scope_start_key,publication_id) DO UPDATE SET input_digest=excluded.input_digest,"
-                    "object_id=excluded.object_id,object_namespace=excluded.object_namespace,"
-                    "object_schema=excluded.object_schema,object_byte_length=excluded.object_byte_length,"
-                    "entry_count=excluded.entry_count,event_sequence_key=excluded.event_sequence_key;",
-                    checkpoint_values);
-                !checkpoint)
-                return std::unexpected(checkpoint.error());
-        }
         return {};
     }
 
@@ -1975,33 +1742,6 @@ public:
     }
 
 private:
-    /// Adds the exact unsigned address key used by migration cleanup and future legacy point-event upserts.
-    /// @return Success after an older instructions table is extended and indexed, or its first SQLite diagnostic.
-    /// @post Existing representable addresses have sortable fixed-width keys; project event replay replaces any
-    ///       imprecise legacy upper-half value from the authoritative payload before listing migration runs.
-    [[nodiscard]] core::Result<void> ensure_instruction_address_key_schema() {
-        const auto columns = connection_->query_text_rows("PRAGMA table_info(instructions);");
-        if (!columns)
-            return std::unexpected(columns.error());
-        const bool address_key_exists = std::ranges::any_of(*columns, [](const auto& column) {
-            return column.size() > 1U && column[1] == "address_key";
-        });
-        if (!address_key_exists) {
-            if (const auto added = connection_->execute(
-                    "ALTER TABLE instructions ADD COLUMN address_key TEXT NOT NULL DEFAULT ''; ");
-                !added)
-                return std::unexpected(added.error());
-        }
-        if (const auto backfilled = connection_->execute(
-                "UPDATE instructions SET address_key=substr('00000000000000000000'||CAST(address AS TEXT),-20,20) "
-                "WHERE address_key='';"
-                "DROP INDEX IF EXISTS instructions_scope_address;"
-                "CREATE INDEX IF NOT EXISTS instructions_scope_address_key ON instructions(space,address_key);");
-            !backfilled)
-            return std::unexpected(backfilled.error());
-        return {};
-    }
-
     /// Formats an unsigned sequence or timestamp so SQLite's lexical order matches its full uint64 value.
     /// @param value Unsigned decimal value whose order must survive SQLite's signed-integer limit.
     /// @return A fixed-width, twenty-digit decimal key suitable for equality and range comparisons.
