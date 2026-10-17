@@ -1512,6 +1512,101 @@ private:
                                                 {}};
     }
 
+    /// Commits one sparse instruction overlay after checking its immutable publication precondition.
+    /// @param command Typed instruction edit or history-preserving toggle.
+    /// @param request Command metadata containing the caller's revision fence and correlation identity.
+    /// @return Completed command response with the revision that made the overlay visible.
+    /// @throws Returns a conflict before append when the selected base publication is stale or absent.
+    [[nodiscard]] core::Result<core::contracts::CommandResponse>
+    handle_command(const core::contracts::SetInstructionOverride& command,
+                   const core::contracts::CommandRequest& request) {
+        const auto& value = command.override_value;
+        const bool toggles_history = value.operation == core::events::InstructionOverrideOperation::revert ||
+                                     value.operation == core::events::InstructionOverrideOperation::restore;
+        if (value.override_identity.empty() || value.override_identity.size() > 256U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Instruction override identity must contain 1 through 256 bytes"));
+        if (toggles_history) {
+            if (value.target_override_identity.empty() || value.target_override_identity.size() > 256U)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Undo and redo require a target override identity of at most 256 bytes"));
+        } else {
+            if (value.module_identity.empty() || value.base_producer_identity.empty() ||
+                value.base_candidate_identity.empty() || value.candidate_identity.empty())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Instruction overrides require a complete candidate scope"));
+            if (value.operation == core::events::InstructionOverrideOperation::replace ||
+                value.operation == core::events::InstructionOverrideOperation::alternative) {
+                if (!value.instruction || value.instruction->key.address != value.address ||
+                    value.instruction->length == 0U || value.instruction->bytes.size() != value.instruction->length)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::invalid_argument,
+                        "Replacement instructions must contain nonempty bytes and match the selected address"));
+            }
+            if (value.operation == core::events::InstructionOverrideOperation::set_mask &&
+                value.instruction_mask.empty())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Instruction masks must contain at least one byte"));
+            if (value.operation == core::events::InstructionOverrideOperation::set_context &&
+                value.processor_context.values.empty())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Processor context overrides must contain named values"));
+
+            auto lookup = projection_->lookup_listing_address(value.address);
+            if (!lookup)
+                return std::unexpected(lookup.error());
+            const auto base = std::ranges::find_if(lookup->candidates, [&](const auto& candidate) {
+                const auto candidate_base = candidate.base_candidate_identity.empty()
+                                                ? candidate.candidate_identity
+                                                : candidate.base_candidate_identity;
+                const auto candidate_publication = candidate.base_publication_identity.empty()
+                                                       ? candidate.publication_identity
+                                                       : candidate.base_publication_identity;
+                const auto candidate_producer = candidate.base_producer_identity.empty()
+                                                    ? candidate.producer_id
+                                                    : candidate.base_producer_identity;
+                return candidate.instruction.key.address == value.address &&
+                       candidate.module_id == value.module_identity &&
+                       candidate_base == value.base_candidate_identity &&
+                       (value.operation == core::events::InstructionOverrideOperation::alternative
+                            ? candidate.candidate_identity == candidate_base
+                            : candidate.candidate_identity == value.candidate_identity) &&
+                       candidate_producer == value.base_producer_identity &&
+                       (value.base_publication_identity.empty() ||
+                        candidate_publication == value.base_publication_identity);
+            });
+            if (base == lookup->candidates.end())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::conflict,
+                    "Instruction override base candidate or publication is no longer active",
+                    "Refresh the candidate list and retry the edit against its current base publication."));
+            if (value.operation == core::events::InstructionOverrideOperation::set_mask &&
+                value.instruction_mask.size() != base->instruction.length)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument,
+                    "Instruction mask length must match the selected instruction boundary"));
+            if (value.operation == core::events::InstructionOverrideOperation::alternative &&
+                std::ranges::any_of(lookup->candidates, [&](const auto& candidate) {
+                    return candidate.candidate_identity == value.candidate_identity;
+                }))
+                return std::unexpected(core::Error::make(core::DiagnosticCode::conflict,
+                                                         "Instruction alternative identity is already active"));
+        }
+
+        // A fresh checkpoint is captured when a caller omitted its fence; commit_locked still serializes competing edits.
+        const auto expected = request.expected_revision.value_or(projection_->checkpoint());
+        const auto draft = core::events::instruction_override_changed(config_.id, value, request.correlation);
+        const auto committed = commit(std::span{&draft, 1U}, expected);
+        if (!committed)
+            return std::unexpected(committed.error());
+        return core::contracts::CommandResponse{request.id,
+                                                core::contracts::CommandStatus::completed,
+                                                core::contracts::CommandResult{committed->committed_revision},
+                                                {committed->batch.events.front().event_id},
+                                                committed->committed_revision,
+                                                {}};
+    }
+
     /// Persists a newly created function as a direct complete snapshot event.
     /// @param command Typed request containing the complete function snapshot to add.
     /// @param request Typed command metadata containing correlation, idempotency, and revision expectations.

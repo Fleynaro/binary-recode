@@ -269,6 +269,7 @@ public:
         std::scoped_lock lock(mutex_);
         instructions_.clear();
         instruction_sequences_.clear();
+        instruction_override_addresses_.clear();
         listing_chunk_scopes_.clear();
         functions_.clear();
         regions_.clear();
@@ -305,6 +306,7 @@ public:
         // Keep readers pinned to either the old complete view or the rebuilt view while history is streamed.
         instructions_.clear();
         instruction_sequences_.clear();
+        instruction_override_addresses_.clear();
         listing_chunk_scopes_.clear();
         functions_.clear();
         regions_.clear();
@@ -1681,6 +1683,63 @@ private:
             region.permissions.executable = fields.contains("x") && fields.at("x") == "1";
             const auto region_id = region.id;
             replace_row(regions_, region_id, std::move(region), journal);
+        } else if (event.event_type == "InstructionOverrideChanged") {
+            auto operation = require("operation");
+            auto override_id = require("override_id");
+            if (!operation || !override_id || override_id->empty())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "Instruction override event has no operation identity"));
+            core::Address address;
+            if (*operation == "revert" || *operation == "restore") {
+                auto target_id = require("target_override_id");
+                if (!target_id || target_id->empty())
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                             "Instruction history toggle has no target override"));
+                const auto target = instruction_override_addresses_.find(*target_id);
+                if (target == instruction_override_addresses_.end())
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                             "Instruction history toggle names an unknown override"));
+                address = target->second;
+            } else {
+                auto space = require("space");
+                auto offset = number("address");
+                if (!space || !offset || space->empty())
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                             "Instruction override address is malformed"));
+                address = core::Address{core::AddressSpaceId{std::move(*space)}, *offset};
+                replace_row(instruction_override_addresses_, *override_id, address, journal);
+            }
+
+            // Boundary edits can change overlaps immediately before or after the edited start, so invalidate only
+            // function snapshots whose body or instruction membership touches this bounded neighborhood.
+            constexpr std::uint64_t maximum_boundary_lookaround{16U};
+            const auto invalidation_start = address.offset > maximum_boundary_lookaround
+                                                ? address.offset - maximum_boundary_lookaround
+                                                : 0U;
+            const auto invalidation_end = address.offset >
+                                                  std::numeric_limits<std::uint64_t>::max() - maximum_boundary_lookaround
+                                              ? std::numeric_limits<std::uint64_t>::max()
+                                              : address.offset + maximum_boundary_lookaround;
+            const core::AddressRange invalidation_range{
+                core::Address{address.space, invalidation_start}, core::Address{address.space, invalidation_end}};
+            for (const auto& [entry, current] : functions_) {
+                if (entry.space != address.space)
+                    continue;
+                const bool body_overlaps = std::ranges::any_of(current.body.ranges(), [&](const auto& range) {
+                    return range.start.space == address.space && range.start.offset <= invalidation_range.end.offset &&
+                           invalidation_range.start.offset <= range.end.offset;
+                });
+                const bool membership_overlaps = std::ranges::any_of(current.instruction_starts, [&](std::uint64_t start) {
+                    return invalidation_start <= start && start <= invalidation_end;
+                });
+                if (!body_overlaps && !membership_overlaps)
+                    continue;
+                auto invalidated = current;
+                invalidated.instruction_starts.clear();
+                invalidated.blocks.clear();
+                invalidated.listing_state_stale = true;
+                replace_row(functions_, entry, std::move(invalidated), journal);
+            }
         } else if (event.event_type == "ListingStateChanged") {
             auto id = require("id");
             auto space = require("space");
@@ -2036,6 +2095,8 @@ private:
     std::map<core::Address, core::Instruction> instructions_;
     /// Event sequence used to resolve a legacy point row against a newer or older chunk publication.
     std::map<core::Address, std::uint64_t> instruction_sequences_;
+    /// Override identities mapped to edit addresses so history toggles invalidate the same function region.
+    std::map<std::string, core::Address> instruction_override_addresses_;
     /// Current chunk publications indexed by exact producer/candidate owner and aligned scope.
     std::map<listing::ListingChunkScopeOwner, std::set<std::uint64_t>> listing_chunk_scopes_;
     /// Projected function records owned or indexed by this value.

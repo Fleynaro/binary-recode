@@ -26,6 +26,20 @@ namespace storage = recode::runtime::storage;
 namespace listing = recode::runtime::storage::listing;
 namespace objects = recode::runtime::storage::objects;
 
+/// Captures bounded traversal and sparse-edit evidence from the same large listing projection.
+struct LazyTraversalResult final {
+    /// Largest page returned while traversing the immutable candidate stream.
+    std::size_t maximum_page_rows{};
+    /// Wall time for one durable replacement event and its SQLite projection update.
+    double single_edit_milliseconds{};
+    /// Active immutable chunk rows before the single edit was committed.
+    std::uint64_t chunk_rows_before_edit{};
+    /// Active immutable chunk rows after the single edit was committed.
+    std::uint64_t chunk_rows_after_edit{};
+    /// Sparse overlay rows after the single edit was committed.
+    std::uint64_t overlay_rows_after_edit{};
+};
+
 /// Selects the opt-in generated import size and build-tree destination.
 struct ImportBenchmarkOptions final {
     /// Number of synthetic instruction snapshots published through production chunk events.
@@ -202,12 +216,11 @@ validate_history(objects::ObjectStore& store, std::span<const core::events::Even
 /// @param project Project identity applied to the replay and query snapshot.
 /// @param database_path Build-tree SQLite projection path dedicated to this scale run.
 /// @param instruction_count Exact sorted candidate count expected from the manifest.
-/// @return The largest returned page, always at most 512 for success, or the first replay/query diagnostic.
-[[nodiscard]] core::Result<std::size_t> validate_lazy_traversal(std::shared_ptr<event_store::AppendOnlyLog> log,
-                                                                std::shared_ptr<objects::ObjectStore> object_store,
-                                                                const core::ProjectId& project,
-                                                                const std::filesystem::path& database_path,
-                                                                std::uint64_t instruction_count) {
+/// @return Bounded page and single-edit measurements, or the first replay/query/storage diagnostic.
+[[nodiscard]] core::Result<LazyTraversalResult>
+validate_lazy_traversal(std::shared_ptr<event_store::AppendOnlyLog> log,
+                        std::shared_ptr<objects::ObjectStore> object_store, const core::ProjectId& project,
+                        const std::filesystem::path& database_path, std::uint64_t instruction_count) {
     auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
         database_path, storage::SqliteConnectionOptions{}, object_store);
     if (const auto opened = projection_store->open(project); !opened)
@@ -250,7 +263,66 @@ validate_history(objects::ObjectStore& store, std::span<const core::events::Even
     if (checked_records != instruction_count)
         return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
                                                  "Lazy listing traversal did not visit every active boundary"));
-    return maximum_page_rows;
+    // A committed point edit must add one sparse row while leaving every immutable publication untouched.
+    auto database = storage::SqliteConnection::open_readonly(database_path);
+    if (!database)
+        return std::unexpected(database.error());
+    const auto chunk_rows_before = (*database)->scalar_u64("SELECT COUNT(*) FROM listing_chunks;");
+    if (!chunk_rows_before)
+        return std::unexpected(chunk_rows_before.error());
+    const auto base = projection->lookup_listing_address(core::Address{core::AddressSpaceId{"ram"}, base_address});
+    if (!base)
+        return std::unexpected(base.error());
+    const auto original = std::ranges::find_if(base->candidates, [&](const auto& candidate) {
+        return candidate.instruction.key.address.offset == base_address;
+    });
+    if (original == base->candidates.end())
+        return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "The first scale candidate could not be selected for a sparse edit"));
+    core::events::InstructionOverride edit;
+    edit.override_identity = "listing-scale-single-edit";
+    edit.operation = core::events::InstructionOverrideOperation::replace;
+    edit.address = original->instruction.key.address;
+    edit.module_identity = original->module_id;
+    edit.base_producer_identity = original->base_producer_identity;
+    edit.base_candidate_identity = original->base_candidate_identity;
+    edit.candidate_identity = original->candidate_identity;
+    edit.base_publication_identity = original->base_publication_identity;
+    edit.instruction = original->instruction;
+    edit.instruction->bytes = core::Bytes{std::vector<std::uint8_t>{0xccU}};
+    edit.instruction->mnemonic = "int3";
+    edit.instruction->assembly = "int3";
+    edit.instruction->flow = {};
+    const auto edit_event = core::events::instruction_override_changed(
+        project, edit, core::CorrelationId{"listing-scale-single-edit"});
+    const auto edit_started = std::chrono::steady_clock::now();
+    const auto committed = coordinator.commit(project, std::span{&edit_event, 1U});
+    const auto edit_finished = std::chrono::steady_clock::now();
+    if (!committed)
+        return std::unexpected(committed.error());
+    const auto edited = projection->lookup_listing_address(edit.address);
+    if (!edited)
+        return std::unexpected(edited.error());
+    const auto selected_edit = std::ranges::find_if(edited->candidates, [&](const auto& candidate) {
+        return candidate.candidate_identity == edit.candidate_identity;
+    });
+    if (selected_edit == edited->candidates.end() || selected_edit->instruction.mnemonic != "int3")
+        return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "The committed scale edit was not visible in the candidate query"));
+    const auto chunk_rows_after = (*database)->scalar_u64("SELECT COUNT(*) FROM listing_chunks;");
+    const auto overlay_rows_after = (*database)->scalar_u64("SELECT COUNT(*) FROM listing_instruction_overlays;");
+    if (!chunk_rows_after || !overlay_rows_after)
+        return std::unexpected(!chunk_rows_after ? chunk_rows_after.error() : overlay_rows_after.error());
+    if (*chunk_rows_after != *chunk_rows_before || *overlay_rows_after != 1U)
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::event_corrupt,
+            "A single listing edit rewrote an immutable chunk or did not create exactly one overlay row"));
+    return LazyTraversalResult{
+        maximum_page_rows,
+        std::chrono::duration<double, std::milli>(edit_finished - edit_started).count(),
+        *chunk_rows_before,
+        *chunk_rows_after,
+        *overlay_rows_after};
 }
 
 /// Writes the non-machine-specific result summary next to the generated benchmark project.
@@ -259,11 +331,12 @@ validate_history(objects::ObjectStore& store, std::span<const core::events::Even
 /// @param event_count Number of durable chunk publication envelopes.
 /// @param object_bytes Total canonical bytes referenced by the chunk events.
 /// @param traversal_page_rows Maximum candidate count retained by one lazy-query page.
+/// @param edit_result Bounded measurements for one edit against the large immutable listing.
 /// @param elapsed_milliseconds Time spent generating, publishing, reopening, and validating this workload.
 /// @return Success after the complete JSON report is flushed to disk.
 [[nodiscard]] bool write_report(const std::filesystem::path& path, std::uint64_t instruction_count,
                                 std::uint64_t event_count, std::uint64_t object_bytes,
-                                std::size_t traversal_page_rows,
+                                const LazyTraversalResult& edit_result,
                                 double elapsed_milliseconds) {
     std::ofstream report(path, std::ios::binary | std::ios::trunc);
     if (!report)
@@ -276,7 +349,11 @@ validate_history(objects::ObjectStore& store, std::span<const core::events::Even
            << "  \"object_canonical_bytes\": " << object_bytes << ",\n"
            << "  \"verified_exact_queries\": " << instruction_count << ",\n"
            << "  \"lazy_traversal_records\": " << instruction_count << ",\n"
-           << "  \"maximum_lazy_page_rows\": " << traversal_page_rows << ",\n"
+           << "  \"maximum_lazy_page_rows\": " << edit_result.maximum_page_rows << ",\n"
+           << "  \"single_edit_milliseconds\": " << edit_result.single_edit_milliseconds << ",\n"
+           << "  \"chunk_rows_before_single_edit\": " << edit_result.chunk_rows_before_edit << ",\n"
+           << "  \"chunk_rows_after_single_edit\": " << edit_result.chunk_rows_after_edit << ",\n"
+           << "  \"sparse_overlay_rows_after_single_edit\": " << edit_result.overlay_rows_after_edit << ",\n"
            << "  \"elapsed_milliseconds\": " << elapsed_milliseconds << ",\n"
            << "  \"query_oracle\": \"pinned SQLite chunk-candidate traversal plus exact ListingStateChanged compatibility payload\"\n}\n";
     report.flush();
@@ -405,7 +482,10 @@ validate_history(objects::ObjectStore& store, std::span<const core::events::Even
     }
     std::cout << "Validated " << options.instruction_count << " listing instructions as " << chunk_event_count
               << " durable chunk events; exact query snapshots=" << validated->second
-              << "; max lazy page rows=" << *traversal
+              << "; max lazy page rows=" << traversal->maximum_page_rows
+              << "; one-edit ms=" << traversal->single_edit_milliseconds
+              << "; chunks before/after edit=" << traversal->chunk_rows_before_edit << "/"
+              << traversal->chunk_rows_after_edit << "; overlay rows=" << traversal->overlay_rows_after_edit
               << "; report=" << report_path.generic_string() << '\n';
     return 0;
 }

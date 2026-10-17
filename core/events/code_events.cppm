@@ -8,6 +8,7 @@ import recode.core.digest;
 import recode.core.identifiers;
 import recode.core.instruction;
 import recode.core.operand;
+import recode.core.processor_context;
 
 export namespace recode::core::events {
 
@@ -79,6 +80,123 @@ enum class ListingChunkReplacementSemantics : std::uint8_t {
     replace_producer_scope, ///< Replace all current records previously claimed by this producer in the scope.
     add_candidate,           ///< Add this candidate while retaining other candidate claims in the scope.
 };
+
+/// Selects the durable operation applied by one sparse user-owned instruction overlay.
+enum class InstructionOverrideOperation : std::uint8_t {
+    /// Replace one candidate's complete decoded instruction while retaining its logical identity.
+    replace,
+    /// Hide one candidate from the current view without deleting its base publication or history.
+    undefine,
+    /// Add a stable user-authored candidate alongside existing analyzer or loader interpretations.
+    alternative,
+    /// Replace only the instruction mask while retaining decoded bytes and flow.
+    set_mask,
+    /// Add or replace named processor context values used by a later decode at this location.
+    set_context,
+    /// Revert one earlier override while keeping both events in durable history.
+    revert,
+    /// Restore one reverted override while keeping both events in durable history.
+    restore
+};
+
+/// Carries one address-scoped edit or undo action without rewriting its immutable listing chunk.
+struct InstructionOverride final {
+    /// Stable identity for this override event's current-state row.
+    std::string override_identity;
+    /// Operation represented by this event.
+    InstructionOverrideOperation operation{InstructionOverrideOperation::replace};
+    /// Exact logical address modified by this overlay.
+    Address address;
+    /// Loaded module whose listing scope owns the base candidate.
+    std::string module_identity;
+    /// Producer that published the base candidate used for optimistic validation.
+    std::string base_producer_identity;
+    /// Candidate identity in the immutable publication that the edit is based on.
+    std::string base_candidate_identity;
+    /// Candidate identity produced or changed by the overlay; alternatives use a new stable identity.
+    std::string candidate_identity;
+    /// Immutable publication identity required for the edit to apply; empty disables this precondition.
+    std::string base_publication_identity;
+    /// Complete decoded snapshot for replacement or alternative operations.
+    std::optional<Instruction> instruction;
+    /// Replacement instruction mask for a mask-only operation.
+    std::vector<std::uint8_t> instruction_mask;
+    /// Named Sleigh context values layered at this address for later decoding.
+    ProcessorContext processor_context;
+    /// Earlier override toggled by a revert or restore operation.
+    std::string target_override_identity;
+};
+
+/// Returns the stable event spelling for one sparse instruction override operation.
+/// @param operation Typed operation encoded in a project override event.
+/// @return Lowercase operation name retained in the event payload and SQLite overlay index.
+[[nodiscard]] inline std::string_view instruction_override_operation_name(InstructionOverrideOperation operation) {
+    switch (operation) {
+        case InstructionOverrideOperation::replace:
+            return "replace";
+        case InstructionOverrideOperation::undefine:
+            return "undefine";
+        case InstructionOverrideOperation::alternative:
+            return "alternative";
+        case InstructionOverrideOperation::set_mask:
+            return "set_mask";
+        case InstructionOverrideOperation::set_context:
+            return "set_context";
+        case InstructionOverrideOperation::revert:
+            return "revert";
+        case InstructionOverrideOperation::restore:
+            return "restore";
+    }
+    return "replace";
+}
+
+/// Creates an append-only event whose materialized effect is one sparse instruction overlay row.
+/// @param project Project whose active listing view receives this edit.
+/// @param override_value Address-scoped edit, candidate identity, and optional immutable publication precondition.
+/// @param correlation Correlation identity shared with the interactive command.
+/// @return Version-one event draft with deterministic retry identity and no binary bytes outside an instruction edit.
+[[nodiscard]] inline EventDraft instruction_override_changed(const ProjectId& project,
+                                                              const InstructionOverride& override_value,
+                                                              const CorrelationId& correlation) {
+    std::map<std::string, std::string> payload_fields{
+        {"version", "1"},
+        {"override_id", override_value.override_identity},
+        {"operation", std::string{instruction_override_operation_name(override_value.operation)}},
+        {"space", std::string{override_value.address.space.name()}},
+        {"address", std::to_string(override_value.address.offset)},
+        {"module_id", override_value.module_identity},
+        {"base_producer_id", override_value.base_producer_identity},
+        {"base_candidate_id", override_value.base_candidate_identity},
+        {"candidate_id", override_value.candidate_identity},
+        {"base_publication_id", override_value.base_publication_identity},
+        {"instruction", override_value.instruction ? listing_state_payload(*override_value.instruction) : ""},
+        {"instruction_mask", encode_hex(override_value.instruction_mask)},
+        {"context_count", std::to_string(override_value.processor_context.values.size())},
+        {"target_override_id", override_value.target_override_identity}};
+    for (std::size_t index = 0U; index < override_value.processor_context.values.size(); ++index) {
+        const auto& [name, value] = override_value.processor_context.values[index];
+        payload_fields.emplace("context." + std::to_string(index) + ".name", name);
+        payload_fields.emplace("context." + std::to_string(index) + ".value", std::to_string(value));
+    }
+    const auto payload = encode_fields(payload_fields);
+    const auto target_identity = encode_fields({{"space", std::string{override_value.address.space.name()}},
+                                                {"address", std::to_string(override_value.address.offset)},
+                                                {"module", override_value.module_identity},
+                                                {"base_candidate", override_value.base_candidate_identity}});
+    const auto aggregate_id = "instruction-overlay-v1-" + sha256_digest_hex(target_identity);
+    // Retry identity follows the stable edit ID so two identical edits can still own separate undoable events.
+    const auto idempotency_key = "instruction-override-v1-" + sha256_digest_hex(override_value.override_identity);
+    return EventDraft{project,
+                      "instruction_overlay",
+                      aggregate_id,
+                      "InstructionOverrideChanged",
+                      1U,
+                      correlation,
+                      std::nullopt,
+                      "user",
+                      idempotency_key,
+                      payload};
+}
 
 /// Creates a deterministic bounded event that points at an already published instruction chunk object.
 /// @param project Project whose listing scope is being materialized.

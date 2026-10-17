@@ -53,6 +53,8 @@ struct FunctionSnapshot {
     std::string source;
     /// Lifecycle status of the analysis run.
     std::string analysis_status;
+    /// Marks graph and instruction membership caches invalidated by a user listing overlay.
+    bool listing_state_stale{};
 };
 
 /// Builds deterministic basic blocks and intra-function successors from decoded instruction flow.

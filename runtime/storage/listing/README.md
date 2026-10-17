@@ -54,6 +54,13 @@ The compatibility software-model query remains address-keyed, so when multiple c
 the last record in deterministic event/chunk order is the single row visible through that old query interface; all
 candidate identities remain intact in the chunk object for the lazy listing provider.
 
+User edits live in the runtime projection's sparse `listing_instruction_overlays` table rather than rewriting these
+objects. Candidate reads apply ordered replacement, undefinition, mask, context, alternative, and history-toggle
+events to only the loaded scope; overlaps remain visible as separate candidate identities. Each new edit is fenced by
+the active base publication, and an undo restores the prior candidate from the immutable chunk. See
+[`../EVENTS_AND_SQLITE_PROJECTION.md`](../EVENTS_AND_SQLITE_PROJECTION.md#55-instructionoverridechanged) for the
+durable event and conflict rules.
+
 ## Build, dependencies, and tests
 
 The parent runtime module [`../CMakeLists.txt`](../CMakeLists.txt) registers these modules in `ReCode::Runtime`. The

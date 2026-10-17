@@ -213,7 +213,10 @@ candidate in pages capped at 512 rows while checking exact sorted 64-bit address
 `build/test-reports/storage-scaling/listing-chunk-import-*/listing-chunk-import.json` records instruction count,
 chunk-event count, object bytes, exact compatibility query count, lazy traversal count, maximum page rows, and elapsed
 time. The traversal retains one active scope group in the query cache and does not collect the whole-program
-instruction stream in memory.
+instruction stream in memory. It then commits one replacement against the first candidate and verifies that exactly one
+sparse overlay row appears while the immutable chunk row count stays constant. The report includes that commit duration
+and the before/after row counts, allowing a ten-million-instruction run to verify edit work stays scoped to one chunk
+and one overlay.
 
 One Windows x64 run of the T07 implementation produced the following record-layout sizes. Except for the first
 scope-relative address, the delta and length fields used one byte each in these workloads; the 32-bit layouts use

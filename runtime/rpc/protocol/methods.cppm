@@ -36,6 +36,7 @@ struct MethodMetadata final {
         MethodMetadata{"function/resolveAddress"},
         MethodMetadata{"highPcode/get"},
         MethodMetadata{"instruction/delete", true},
+        MethodMetadata{"instruction/override", true, true},
         MethodMetadata{"instructions/get"},
         MethodMetadata{"listing/bookmark/create", true},
         MethodMetadata{"listing/bookmark/delete", true},

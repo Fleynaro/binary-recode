@@ -79,6 +79,7 @@ TEST(RuntimeRpcProtocol, MethodMetadataIsUniqueAndCoversDirectDispatcher) {
         std::string_view{"function/resolveAddress"},
         std::string_view{"highPcode/get"},
         std::string_view{"instruction/delete"},
+        std::string_view{"instruction/override"},
         std::string_view{"instructions/get"},
         std::string_view{"listing/bookmark/create"},
         std::string_view{"listing/bookmark/delete"},

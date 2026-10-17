@@ -111,11 +111,18 @@ public:
             "module_id TEXT NOT NULL,producer_id TEXT NOT NULL,candidate_id TEXT NOT NULL,scope_start TEXT NOT NULL,"
             "scope_start_key TEXT NOT NULL,publication_id TEXT NOT NULL,"
             "PRIMARY KEY(project_id,space,module_id,producer_id,candidate_id,scope_start));"
+            "CREATE TABLE IF NOT EXISTS listing_instruction_overlays(project_id TEXT NOT NULL,space TEXT NOT NULL,"
+            "module_id TEXT NOT NULL,address TEXT NOT NULL,address_key TEXT NOT NULL,candidate_id TEXT NOT NULL,"
+            "base_producer_id TEXT NOT NULL,base_candidate_id TEXT NOT NULL,base_publication_id TEXT NOT NULL,"
+            "override_id TEXT NOT NULL,operation TEXT NOT NULL,active INTEGER NOT NULL,is_alternative INTEGER NOT NULL,"
+            "event_sequence TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(project_id,override_id));"
             "CREATE INDEX IF NOT EXISTS listing_scopes_address ON listing_scopes(project_id,space,scope_start_key,scope_end);"
             "CREATE INDEX IF NOT EXISTS listing_active_scope ON listing_active_publications(project_id,space,"
             "scope_start_key);"
             "CREATE INDEX IF NOT EXISTS listing_active_owner ON listing_active_publications(project_id,module_id,producer_id,scope_start);"
             "CREATE INDEX IF NOT EXISTS listing_chunks_publication ON listing_chunks(project_id,publication_id);"
+            "CREATE INDEX IF NOT EXISTS listing_instruction_overlays_address ON listing_instruction_overlays(project_id,"
+            "space,address_key,module_id,candidate_id,event_sequence);"
             "CREATE TABLE IF NOT EXISTS functions(entity_id TEXT PRIMARY KEY, space TEXT NOT NULL, entry_address "
             "INTEGER NOT NULL, end_address INTEGER NOT NULL, name TEXT NOT NULL, status TEXT NOT NULL, "
             "source_service TEXT NOT NULL);"
@@ -946,6 +953,302 @@ private:
         return {};
     }
 
+    /// Persists one sparse instruction overlay or history-preserving active-state toggle.
+    /// @param event Committed user event containing an address, candidate, operation, and optional replacement facts.
+    /// @return Success after the indexed overlay row and dependent direct-flow fact are updated atomically.
+    /// @pre The caller owns the event batch's SQLite write transaction.
+    [[nodiscard]] core::Result<void> persist_instruction_override(const core::events::EventEnvelope& event) {
+        if (event.source_service != "user" || event.aggregate_kind != "instruction_overlay" ||
+            event.schema_version != 1U)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt,
+                "Instruction override event has an unexpected producer, aggregate, or schema"));
+        const auto fields = core::events::decode_fields(event.payload);
+        const auto field = [&](std::string_view name) -> std::string {
+            const auto found = fields.find(std::string{name});
+            return found == fields.end() ? std::string{} : found->second;
+        };
+        const auto operation = field("operation");
+        const auto override_id = field("override_id");
+        const auto target_override_id = field("target_override_id");
+        if (override_id.empty() || override_id.size() > 256U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "Instruction override event has an invalid stable identity"));
+
+        if (operation == "revert" || operation == "restore") {
+            if (target_override_id.empty())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "Instruction override toggle has no target identity"));
+            const std::vector<std::string> target_values{project_->value(), target_override_id};
+            const auto targets = connection_->query_text_rows(
+                "SELECT space,address,address_key,module_id,candidate_id,operation,payload,base_producer_id,"
+                "base_candidate_id,base_publication_id FROM "
+                "listing_instruction_overlays WHERE project_id=? AND override_id=?;",
+                target_values);
+            if (!targets)
+                return std::unexpected(targets.error());
+            if (targets->size() != 1U || targets->front().size() != 10U)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                         "Instruction override history target does not exist"));
+            const auto active_value = operation == "restore" ? std::int64_t{1} : std::int64_t{0};
+            const std::vector<SqliteParameter> update_values{
+                active_value, sqlite_integer_or_text(std::to_string(event.global_sequence)), project_->value(),
+                target_override_id};
+            if (const auto updated = connection_->execute_cached(
+                    "UPDATE listing_instruction_overlays SET active=?,event_sequence=? "
+                    "WHERE project_id=? AND override_id=?;",
+                    update_values);
+                !updated)
+                return std::unexpected(updated.error());
+            if (targets->front()[5] == "replace" || targets->front()[5] == "undefine" ||
+                targets->front()[5] == "alternative")
+                return persist_selected_overlay_flow(
+                    targets->front()[0], targets->front()[1], targets->front()[3], targets->front()[7],
+                    targets->front()[8], targets->front()[9], event.global_sequence);
+            return {};
+        }
+
+        const auto number = [&](std::string_view name) -> core::Result<std::uint64_t> {
+            const auto text = field(name);
+            std::uint64_t value{};
+            const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+            if (text.empty() || error != std::errc{} || end != text.data() + text.size())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "Instruction override contains an invalid numeric field"));
+            return value;
+        };
+        const auto address = number("address");
+        const auto context_count = number("context_count");
+        const auto space = field("space");
+        const auto module_id = field("module_id");
+        const auto base_producer_id = field("base_producer_id");
+        const auto base_candidate_id = field("base_candidate_id");
+        const auto candidate_id = field("candidate_id");
+        const auto base_publication_id = field("base_publication_id");
+        if (!address || !context_count || space.empty() || module_id.empty() || base_producer_id.empty() ||
+            base_candidate_id.empty() || candidate_id.empty() ||
+            (operation != "replace" && operation != "undefine" && operation != "alternative" &&
+             operation != "set_mask" && operation != "set_context"))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "Instruction override event has malformed target metadata"));
+
+        constexpr auto scope_size = listing::instruction_chunk_scope_size;
+        const auto scope_start = *address - (*address % scope_size);
+        const std::vector<std::string> base_values{
+            project_->value(), space, module_id, base_producer_id, base_candidate_id, std::to_string(scope_start)};
+        const auto base_rows = connection_->query_text_rows(
+            "SELECT publication_id FROM listing_active_publications WHERE project_id=? AND space=? AND module_id=? "
+            "AND producer_id=? AND candidate_id=? AND scope_start=?;",
+            base_values);
+        if (!base_rows)
+            return std::unexpected(base_rows.error());
+        if (base_rows->size() != 1U || base_rows->front().size() != 1U ||
+            (!base_publication_id.empty() && base_rows->front().front() != base_publication_id))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::conflict,
+                "Instruction override base publication is no longer active",
+                "Refresh the candidate list and retry the edit against its current base publication."));
+
+        const bool alternative = operation == "alternative";
+        if (alternative && candidate_id == base_candidate_id)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "Instruction alternative identity does not match its operation"));
+
+        const auto instruction_payload = field("instruction");
+        if (operation == "replace" || alternative) {
+            auto instruction = listing::decode_listing_snapshot(instruction_payload, "user");
+            if (!instruction || instruction->key.address.space.name() != space || instruction->key.address.offset != *address ||
+                instruction->length == 0U || instruction->bytes.size() != instruction->length)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "Instruction override snapshot does not match its target"));
+        } else if (!instruction_payload.empty()) {
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "Non-replacement instruction override contains a snapshot"));
+        }
+
+        const auto mask_hex = field("instruction_mask");
+        if (operation == "set_mask" && (mask_hex.empty() || (mask_hex.size() % 2U) != 0U))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "Instruction mask override is empty or malformed"));
+        std::set<std::string> context_names;
+        if (context_count.value() > 256U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Instruction context override contains too many values"));
+        for (std::uint64_t index = 0U; index < *context_count; ++index) {
+            const auto name = field("context." + std::to_string(index) + ".name");
+            const auto value = field("context." + std::to_string(index) + ".value");
+            std::uint64_t parsed_value{};
+            const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), parsed_value);
+            if (name.empty() || name.size() > 256U || value.empty() || error != std::errc{} ||
+                end != value.data() + value.size() || !context_names.insert(name).second)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "Instruction context override contains an invalid or duplicate value"));
+        }
+        if (operation == "set_context" && *context_count == 0U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "Processor context overrides must contain named values"));
+
+        const auto address_key = padded_decimal(*address);
+        const std::vector<SqliteParameter> insert_values{
+            project_->value(), space, module_id, std::to_string(*address), address_key, candidate_id,
+            base_producer_id, base_candidate_id, base_rows->front().front(), override_id, operation,
+            std::int64_t{1}, static_cast<std::int64_t>(alternative),
+            sqlite_integer_or_text(std::to_string(event.global_sequence)), event.payload};
+        const auto inserted = connection_->execute_cached(
+                "INSERT INTO listing_instruction_overlays(project_id,space,module_id,address,address_key,candidate_id,"
+                "base_producer_id,base_candidate_id,base_publication_id,override_id,operation,active,is_alternative,"
+                "event_sequence,payload) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(project_id,override_id) DO UPDATE SET active=1,event_sequence=excluded.event_sequence "
+                "WHERE listing_instruction_overlays.payload=excluded.payload;",
+                insert_values);
+        if (!inserted)
+            return std::unexpected(inserted.error());
+        if (*inserted == 0)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::conflict,
+                "Instruction override identity is already assigned to a different event payload"));
+
+        if (operation == "replace" || operation == "undefine" || alternative)
+            return persist_selected_overlay_flow(space, std::to_string(*address), module_id, base_producer_id,
+                                                 base_candidate_id, base_rows->front().front(),
+                                                 event.global_sequence);
+        return {};
+    }
+
+    /// Rebuilds one deterministic selected direct-flow fact from an immutable base and its active sparse edits.
+    /// @param space Exact address-space name containing the instruction candidate.
+    /// @param address Unsigned decimal instruction start used by the listing and reference indexes.
+    /// @param module_id Module whose candidate publication is the overlay's base.
+    /// @param producer_id Immutable producer owning the base candidate.
+    /// @param candidate_id Immutable candidate identity that owns the edited address.
+    /// @param publication_id Exact base publication identity validated for the overlay.
+    /// @param sequence Event sequence recorded on the derived direct-flow fact.
+    /// @return Success after restoring the selected flow row, or an object, SQLite, or corruption diagnostic.
+    [[nodiscard]] core::Result<void> persist_selected_overlay_flow(std::string_view space, std::string_view address,
+                                                                   std::string_view module_id,
+                                                                   std::string_view producer_id,
+                                                                   std::string_view candidate_id,
+                                                                   std::string_view publication_id,
+                                                                   std::uint64_t sequence) {
+        const std::vector<std::string> publication_values{project_->value(), std::string{publication_id}};
+        const auto objects = connection_->query_text_rows(
+            "SELECT object_id,object_namespace,object_schema,object_byte_length FROM listing_chunks "
+            "WHERE project_id=? AND publication_id=?;",
+            publication_values);
+        if (!objects)
+            return std::unexpected(objects.error());
+        if (objects->size() != 1U || objects->front().size() != 4U || !object_store_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "Instruction overlay base object is missing"));
+        std::uint64_t schema{};
+        std::uint64_t byte_length{};
+        const auto [schema_end, schema_error] = std::from_chars(
+            objects->front()[2].data(), objects->front()[2].data() + objects->front()[2].size(), schema);
+        const auto [length_end, length_error] = std::from_chars(
+            objects->front()[3].data(), objects->front()[3].data() + objects->front()[3].size(), byte_length);
+        if (schema_error != std::errc{} || schema_end != objects->front()[2].data() + objects->front()[2].size() ||
+            length_error != std::errc{} || length_end != objects->front()[3].data() + objects->front()[3].size() ||
+            schema == 0U || schema > std::numeric_limits<std::uint32_t>::max() || byte_length == 0U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "Instruction overlay base object metadata is malformed"));
+        const objects::ObjectReference reference{objects::ObjectId{objects->front()[0]}, objects->front()[1],
+                                                  static_cast<std::uint32_t>(schema), byte_length};
+        if (const auto verified = object_store_->verify(reference); !verified)
+            return std::unexpected(verified.error());
+        const auto bytes = object_store_->read_range(reference, 0U, byte_length);
+        if (!bytes)
+            return std::unexpected(bytes.error());
+        const auto encoded = std::span{reinterpret_cast<const std::byte*>(bytes->data()), bytes->size()};
+        auto chunk = listing::InstructionChunk::deserialize(encoded);
+        if (!chunk)
+            return std::unexpected(chunk.error());
+        std::uint64_t parsed_address{};
+        const auto [address_end, address_error] =
+            std::from_chars(address.data(), address.data() + address.size(), parsed_address);
+        if (address.empty() || address_error != std::errc{} || address_end != address.data() + address.size())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "Instruction overlay has an invalid address"));
+        const auto base_record = std::ranges::find_if(chunk->records(), [&](const auto& record) {
+            return record.address_offset == parsed_address &&
+                   (record.candidate_identity.empty() ? chunk->header().candidate_identity
+                                                      : record.candidate_identity) == candidate_id;
+        });
+        if (base_record == chunk->records().end() || chunk->header().module_id != module_id ||
+            chunk->header().producer_id != producer_id || chunk->header().candidate_identity != candidate_id ||
+            chunk->header().address_space.name() != space)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "Instruction overlay base candidate is absent from its chunk"));
+        const auto base_payload = listing::listing_snapshot_payload(*base_record);
+        if (!base_payload)
+            return std::unexpected(base_payload.error());
+        auto base_instruction = listing::decode_listing_snapshot(*base_payload, chunk->header().producer_id);
+        if (!base_instruction)
+            return std::unexpected(base_instruction.error());
+
+        struct FlowCandidate final {
+            /// Whether this logical candidate is part of the active deterministic view.
+            bool visible{};
+            /// Whether an alternative's append-only creation event remains active.
+            bool created{};
+            /// Decoded instruction flow selected by the latest active replacement.
+            core::FlowInfo flow;
+            /// Source service preserved by the base record or assigned by the user override.
+            std::string provenance;
+        };
+        std::map<std::string, FlowCandidate> candidates;
+        candidates.emplace(std::string{candidate_id},
+                           FlowCandidate{true, true, base_instruction->flow, base_record->provenance});
+        const std::vector<std::string> overlay_values{project_->value(), std::string{space}, std::string{module_id},
+                                                      std::string{address}, std::string{producer_id},
+                                                      std::string{candidate_id}, std::string{publication_id}};
+        const auto overlays = connection_->query_text_rows(
+            "SELECT candidate_id,operation,event_sequence,payload FROM listing_instruction_overlays WHERE "
+            "project_id=? AND space=? AND module_id=? AND address=? AND base_producer_id=? AND "
+            "base_candidate_id=? AND base_publication_id=? AND active=1 ORDER BY event_sequence;",
+            overlay_values);
+        if (!overlays)
+            return std::unexpected(overlays.error());
+        for (const auto& row : *overlays) {
+            if (row.size() != 4U)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "Instruction overlay flow row has an unexpected shape"));
+            auto& state = candidates[row[0]];
+            if (row[1] == "replace" || row[1] == "alternative") {
+                const auto fields = core::events::decode_fields(row[3]);
+                const auto instruction = fields.find("instruction");
+                if (instruction == fields.end())
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                             "Instruction flow override has no snapshot"));
+                auto decoded = listing::decode_listing_snapshot(instruction->second, "user");
+                if (!decoded)
+                    return std::unexpected(decoded.error());
+                if (row[1] == "alternative")
+                    state.created = true;
+                if (row[0] == candidate_id || state.created) {
+                    state.flow = decoded->flow;
+                    state.provenance = "user";
+                    state.visible = true;
+                }
+            } else if (row[1] == "undefine") {
+                state.visible = false;
+            } else if (row[1] != "set_mask" && row[1] != "set_context") {
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "Instruction flow override has an unknown operation"));
+            }
+        }
+
+        auto selected = candidates.find(std::string{candidate_id});
+        if (selected == candidates.end() || !selected->second.visible)
+            selected = std::ranges::find_if(candidates, [](const auto& item) { return item.second.visible; });
+        if (selected == candidates.end())
+            return persist_listing_flow_reference(*connection_, space, address, "0", {}, "user", sequence);
+        const auto& flow = selected->second.flow;
+        const auto kind = std::to_string(std::to_underlying(flow.kind));
+        const auto target = flow.target ? std::to_string(flow.target->offset) : std::string{};
+        return persist_listing_flow_reference(*connection_, space, address, kind, target,
+                                              selected->second.provenance, sequence);
+    }
+
     /// Writes one event's projection rows while the caller owns the enclosing SQLite transaction.
     /// @param event Committed event envelope whose shared history and reducer rows are written within its batch.
     /// @return Success after its rows are staged, or the first encoding or SQLite statement error.
@@ -1070,6 +1373,8 @@ private:
                 "start_address=excluded.start_address,end_address=excluded.end_address,name=excluded.name,"
                 "readable=excluded.readable,writable=excluded.writable,executable=excluded.executable;",
                 values);
+        } else if (event.event_type == "InstructionOverrideChanged") {
+            entity_result = persist_instruction_override(event);
         } else if (event.event_type == "ListingStateChanged") {
             entity_result = persist_listing_snapshot(event, core::events::decode_fields(event.payload));
         } else if (event.event_type == "ListingChunkPublished" || event.event_type == "ListingChunkUnpublished") {
@@ -1569,6 +1874,7 @@ private:
     [[nodiscard]] static bool is_field_payload_event(std::string_view event_type) {
         static constexpr std::array event_types{
             "ProjectCreated", "ProjectInputsChanged", "MemoryStateChanged", "ListingStateChanged",
+            "InstructionOverrideChanged",
             "ListingChunkPublished", "ListingChunkUnpublished",
             "FunctionStateChanged", "SymbolStateChanged", "TypeStateChanged",
             "TypeFileStateChanged", "TypeRemoved", "TypeFileRemoved", "AnalysisRunStateChanged",
@@ -1704,6 +2010,7 @@ private:
             {"ProjectInputsChanged", "Update project inputs"},
             {"MemoryStateChanged", "Update memory region"},
             {"ListingStateChanged", "Update instruction"},
+            {"InstructionOverrideChanged", "Edit instruction candidate"},
             {"ListingChunkPublished", "Publish instruction chunk"},
             {"ListingChunkUnpublished", "Invalidate instruction chunk"},
             {"FunctionStateChanged", "Update function"},

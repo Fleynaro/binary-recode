@@ -423,11 +423,18 @@ public:
              {"version", static_cast<std::int64_t>(context_.listing_version)}});
     }
 
-    /// Rejects unsupported destructive instruction mutation rather than lying
-    /// about the native projection after deleting only a presentation row.
-    [[nodiscard]] JsonValue instruction_delete(
-        const JsonValue& /* JSON request payload for the unsupported instruction deletion operation. */) const {
-        throw RpcError{-32001, "Instruction deletion is not yet supported by the native event model"};
+    /// Deletes one selected instruction interpretation by appending an undefinition overlay event.
+    /// @param params JSON-RPC request containing image, optional function/candidate identity, and address.
+    /// @return Existing delete response shape refreshed from the committed project revision.
+    [[nodiscard]] JsonValue instruction_delete(const JsonValue& params) const {
+        return instruction_override_impl(params, std::string_view{"undefine"}, true);
+    }
+
+    /// Applies a replacement, alternative, mask, context, undefinition, or history toggle to one listing candidate.
+    /// @param params JSON-RPC request containing the candidate's base publication precondition and operation fields.
+    /// @return Stable override identity, candidate identity, and committed project revision.
+    [[nodiscard]] JsonValue instruction_override(const JsonValue& params) const {
+        return instruction_override_impl(params, std::nullopt, false);
     }
 
     /// Validates and durably replaces an ordinary function prototype through the shared core command.
@@ -744,6 +751,252 @@ public:
     }
 
 private:
+    /// Decodes byte text for an instruction edit without accepting separators or partial hex pairs.
+    /// @param text Even-length hexadecimal byte string from an RPC request.
+    /// @return Decoded bytes, or an invalid-parameter RPC error for malformed user input.
+    [[nodiscard]] static std::vector<std::uint8_t> parse_instruction_bytes(std::string_view text) {
+        if (text.empty() || (text.size() % 2U) != 0U)
+            throw RpcError{-32602, "Instruction bytes must be a non-empty even-length hexadecimal string"};
+        const auto nibble = [](char value) -> std::optional<std::uint8_t> {
+            if (value >= '0' && value <= '9')
+                return static_cast<std::uint8_t>(value - '0');
+            if (value >= 'a' && value <= 'f')
+                return static_cast<std::uint8_t>(value - 'a' + 10);
+            if (value >= 'A' && value <= 'F')
+                return static_cast<std::uint8_t>(value - 'A' + 10);
+            return std::nullopt;
+        };
+        std::vector<std::uint8_t> result;
+        result.reserve(text.size() / 2U);
+        for (std::size_t index = 0U; index < text.size(); index += 2U) {
+            const auto high = nibble(text[index]);
+            const auto low = nibble(text[index + 1U]);
+            if (!high || !low)
+                throw RpcError{-32602, "Instruction bytes contain a non-hexadecimal character"};
+            result.push_back(static_cast<std::uint8_t>((*high << 4U) | *low));
+        }
+        return result;
+    }
+
+    /// Resolves an overlay request against the selected base candidate and commits one typed project command.
+    /// @param params JSON-RPC request containing image, address, scope, and operation-specific fields.
+    /// @param forced_operation Optional operation name used by the legacy delete endpoint.
+    /// @param legacy_delete True when the response must preserve DeleteInstructionResponse compatibility.
+    /// @return Mutation response after refreshing only affected source artifacts.
+    [[nodiscard]] JsonValue instruction_override_impl(const JsonValue& params,
+                                                       std::optional<std::string_view> forced_operation,
+                                                       bool legacy_delete) const {
+        if (!context_.facade)
+            throw RpcError{-32001, "No project is open"};
+        if (required_string(params, "imageId") != context_.image_id)
+            throw RpcError{-32602, "Unknown image ID"};
+
+        const auto operation_name = forced_operation ? std::string{*forced_operation}
+                                                     : required_string(params, "operation");
+        core::events::InstructionOverrideOperation operation;
+        // Keep the wire spelling explicit so unknown operations cannot fall through to a destructive default.
+        if (operation_name == "replace")
+            operation = core::events::InstructionOverrideOperation::replace;
+        else if (operation_name == "undefine")
+            operation = core::events::InstructionOverrideOperation::undefine;
+        else if (operation_name == "alternative")
+            operation = core::events::InstructionOverrideOperation::alternative;
+        else if (operation_name == "set_mask")
+            operation = core::events::InstructionOverrideOperation::set_mask;
+        else if (operation_name == "set_context")
+            operation = core::events::InstructionOverrideOperation::set_context;
+        else if (operation_name == "revert")
+            operation = core::events::InstructionOverrideOperation::revert;
+        else if (operation_name == "restore")
+            operation = core::events::InstructionOverrideOperation::restore;
+        else
+            throw RpcError{-32602, "Unsupported instruction override operation"};
+
+        const auto project_query = context_.facade->query();
+        core::events::InstructionOverride edit;
+        edit.operation = operation;
+        edit.override_identity = descriptor_string(params, "overrideId");
+        edit.target_override_identity = descriptor_string(params, "targetOverrideId");
+        const auto expected_revision = [&]() -> std::optional<core::Revision> {
+            const auto* value = params.find("expectedRevision");
+            if (value == nullptr)
+                return std::nullopt;
+            if (!value->is_integer() || value->integer() < 0)
+                throw RpcError{-32602, "expectedRevision must be a non-negative integer"};
+            return core::Revision{static_cast<std::uint64_t>(value->integer())};
+        }();
+        // Reverts and restores address an earlier stable event; edits address a currently visible candidate.
+        const bool toggles_history = operation == core::events::InstructionOverrideOperation::revert ||
+                                     operation == core::events::InstructionOverrideOperation::restore;
+        std::vector<std::string> affected_function_ids;
+        core::Address edited_address{};
+        std::string legacy_function_id;
+        if (toggles_history) {
+            if (edit.target_override_identity.empty())
+                throw RpcError{-32602, "targetOverrideId is required for revert and restore"};
+        } else {
+            edited_address = context_.parse_address(required_string(params, "address"));
+            if (legacy_delete) {
+                legacy_function_id = required_string(params, "functionId");
+                const auto& function = context_.find_function(legacy_function_id);
+                if (!function.body.contains(edited_address))
+                    throw RpcError{-32602, "Instruction address is outside the selected function"};
+            }
+            const auto lookup = project_query->lookup_listing_address(edited_address);
+            if (!lookup)
+                throw RpcError{-32001, lookup.error().message};
+            const bool alternative_edit = operation == core::events::InstructionOverrideOperation::alternative;
+            auto requested_candidate = descriptor_string(params, "targetCandidateId");
+            if (requested_candidate.empty() && !alternative_edit)
+                requested_candidate = descriptor_string(params, "candidateId");
+            const auto requested_base_candidate = descriptor_string(params, "baseCandidateId");
+            const auto matches_selection = [&](const auto& candidate) {
+                const auto base_id = candidate.base_candidate_identity.empty() ? candidate.candidate_identity
+                                                                               : candidate.base_candidate_identity;
+                return candidate.instruction.key.address == edited_address &&
+                       candidate.candidate_identity == (requested_candidate.empty() ? base_id : requested_candidate) &&
+                       (requested_base_candidate.empty() || base_id == requested_base_candidate);
+            };
+            auto selected = lookup->candidates.end();
+            if (requested_candidate.empty() && requested_base_candidate.empty()) {
+                // The legacy delete contract has no candidate identity, so permit it only for an unambiguous start.
+                for (auto candidate = lookup->candidates.begin(); candidate != lookup->candidates.end(); ++candidate) {
+                    if (candidate->instruction.key.address != edited_address)
+                        continue;
+                    if (selected != lookup->candidates.end())
+                        throw RpcError{-32602, "candidateId is required when an address has multiple candidates"};
+                    selected = candidate;
+                }
+            } else {
+                selected = std::ranges::find_if(lookup->candidates, matches_selection);
+            }
+            if (selected == lookup->candidates.end())
+                throw RpcError{-32009, "Instruction candidate or its base publication is stale"};
+
+            edit.address = edited_address;
+            edit.module_identity = descriptor_string(params, "moduleId", selected->module_id);
+            edit.base_candidate_identity = requested_base_candidate.empty()
+                                               ? (selected->base_candidate_identity.empty()
+                                                      ? selected->candidate_identity
+                                                      : selected->base_candidate_identity)
+                                               : requested_base_candidate;
+            edit.candidate_identity = operation == core::events::InstructionOverrideOperation::alternative
+                                          ? descriptor_string(params, "candidateId")
+                                          : selected->candidate_identity;
+            edit.base_producer_identity = descriptor_string(
+                params, "baseProducerId",
+                selected->base_producer_identity.empty() ? selected->producer_id : selected->base_producer_identity);
+            edit.base_publication_identity = descriptor_string(
+                params, "basePublicationId",
+                selected->base_publication_identity.empty() ? selected->publication_identity
+                                                            : selected->base_publication_identity);
+            if (edit.base_candidate_identity.empty() ||
+                (edit.candidate_identity.empty() && !alternative_edit) ||
+                edit.base_producer_identity.empty() || edit.module_identity.empty())
+                throw RpcError{-32602, "Instruction override requires complete candidate publication metadata"};
+            if (!selected->base_publication_identity.empty() &&
+                selected->base_publication_identity != edit.base_publication_identity)
+                throw RpcError{-32009, "Instruction candidate base publication has changed"};
+
+            if (operation == core::events::InstructionOverrideOperation::replace ||
+                operation == core::events::InstructionOverrideOperation::alternative) {
+                const auto bytes = parse_instruction_bytes(required_string(params, "bytes"));
+                core::ProcessorContext processor_context;
+                if (const auto* context = params.find("context"); context != nullptr) {
+                    if (!context->is_object())
+                        throw RpcError{-32602, "context must be an object of processor register values"};
+                    for (const auto& [name, value] : context->object()) {
+                        if (!value.is_integer() || value.integer() < 0)
+                            throw RpcError{-32602, "processor context values must be non-negative integers"};
+                        processor_context.values.emplace_back(name, static_cast<std::uint64_t>(value.integer()));
+                    }
+                    std::ranges::sort(processor_context.values, {},
+                                      &std::pair<std::string, std::uint64_t>::first);
+                }
+                const core::contracts::DecodeRequest decode_request{
+                    edited_address, core::Bytes{bytes}, processor_context};
+                const auto decoded = context_.facade->decode_instruction(decode_request);
+                if (!decoded)
+                    throw RpcError{-32602, "Instruction bytes could not be decoded: " + decoded.error().message};
+                edit.instruction = core::materialize_decoded_instruction(*decoded, edited_address);
+                edit.processor_context = std::move(processor_context);
+            } else if (operation == core::events::InstructionOverrideOperation::set_mask) {
+                edit.instruction_mask = parse_instruction_bytes(required_string(params, "instructionMask"));
+            } else if (operation == core::events::InstructionOverrideOperation::set_context) {
+                const auto* context = params.find("context");
+                if (context == nullptr || !context->is_object() || context->object().empty())
+                    throw RpcError{-32602, "context must contain at least one processor register value"};
+                for (const auto& [name, value] : context->object()) {
+                    if (name.empty() || !value.is_integer() || value.integer() < 0)
+                        throw RpcError{-32602, "processor context values must have names and non-negative integers"};
+                    edit.processor_context.values.emplace_back(name, static_cast<std::uint64_t>(value.integer()));
+                }
+            }
+
+            // The revision participates in the generated identity so retrying the same edit remains idempotent.
+            const auto current_revision = project_query->current_revision();
+            if (edit.override_identity.empty())
+                edit.override_identity = "instruction-override-" + std::to_string(current_revision.value) + "-" +
+                                         std::to_string(edited_address.offset) + "-" + edit.candidate_identity + "-" +
+                                         operation_name;
+            if (operation == core::events::InstructionOverrideOperation::alternative &&
+                (edit.candidate_identity.empty() || edit.candidate_identity == edit.base_candidate_identity))
+                edit.candidate_identity = edit.override_identity + "-candidate";
+            for (const auto& function : project_query->functions()) {
+                if (function.key.entry.space != edited_address.space)
+                    continue;
+                const bool affected = std::ranges::any_of(function.body.ranges(), [&](const auto& range) {
+                    return range.contains(edited_address);
+                });
+                if (affected)
+                    affected_function_ids.push_back(function.key.entity.value());
+            }
+        }
+        if (edit.override_identity.empty())
+            edit.override_identity = "instruction-override-" +
+                                     std::to_string(project_query->current_revision().value) + "-" + operation_name +
+                                     "-" + edit.target_override_identity;
+
+        const auto revision = expected_revision.value_or(project_query->current_revision());
+        core::contracts::CommandRequest request{
+            core::CommandId{"rpc-" + edit.override_identity}, core::ProjectId{context_.project_id},
+            core::CorrelationId{"rpc-instruction-override-" + edit.override_identity}, std::nullopt, revision,
+            core::contracts::ExecutionMode::inline_mode, core::contracts::WorkPriority::interactive,
+            core::contracts::SetInstructionOverride{edit}};
+        const auto committed = context_.facade->execute(request);
+        if (!committed) {
+            const auto code = committed.error().code == core::DiagnosticCode::conflict ? -32009 : -32602;
+            throw RpcError{code, committed.error().message};
+        }
+        if (committed->status != core::contracts::CommandStatus::completed)
+            throw RpcError{-32001, "Instruction override did not complete"};
+
+        // A history toggle may affect any earlier candidate edit, so it drops all generated source artifacts.
+        context_.refresh_model(!toggles_history);
+        if (!toggles_history) {
+            for (const auto& function_id : affected_function_ids)
+                context_.invalidate_function_source_artifacts(function_id);
+        }
+        ++context_.source_revision;
+        const auto committed_revision = committed->committed_revision.value_or(revision);
+        if (!legacy_delete) {
+            auto response = object({{"overrideId", edit.override_identity},
+                                    {"operation", operation_name},
+                                    {"candidateId", edit.candidate_identity},
+                                    {"revision", static_cast<std::int64_t>(committed_revision.value)}});
+            if (!toggles_history)
+                response.object().emplace("address", context_.address_string(edited_address));
+            return response;
+        }
+
+        const auto& function = context_.find_function(legacy_function_id);
+        const auto cfg = cfg_get(object({{"functionId", legacy_function_id}}));
+        return object({{"deletedAddress", context_.address_string(edited_address)},
+                       {"function", context_.function_metadata(function)},
+                       {"instructionVersion", static_cast<std::int64_t>(committed_revision.value)},
+                       {"cfg", cfg}});
+    }
+
     /// Holds the rendered document and bounded semantic counts returned beside its Markdown.
     struct RenderedFunctionReport final {
         /// Display name used in the report heading and RPC result.

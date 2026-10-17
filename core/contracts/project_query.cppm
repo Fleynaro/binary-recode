@@ -11,6 +11,7 @@ import recode.core.function;
 import recode.core.identifiers;
 import recode.core.instruction;
 import recode.core.memory_region;
+import recode.core.processor_context;
 import recode.core.reference;
 import recode.core.symbol;
 import recode.core.data_type;
@@ -103,6 +104,16 @@ struct ListingQueryRecord final {
     std::string publication_identity;
     /// Event sequence at which this candidate publication became visible.
     std::uint64_t publication_sequence{};
+    /// Immutable candidate identity that the active user overlay was based on.
+    std::string base_candidate_identity;
+    /// Immutable publication identity required to preserve edit preconditions across alternatives.
+    std::string base_publication_identity;
+    /// Latest active user override that changed this effective candidate, when one exists.
+    std::string override_identity;
+    /// Producer owning the immutable candidate publication used as the edit precondition.
+    std::string base_producer_identity;
+    /// Processor context layered on this candidate for subsequent decode operations.
+    ProcessorContext processor_context;
 };
 
 /// Holds one bounded positional page from the chunk-backed instruction-candidate stream.

@@ -4,7 +4,7 @@ This guide describes the implementation visible in the current source tree: the 
 
 ## 1. The model in brief
 
-The core event modules define 12 named durable project event types. They represent state changes, not arbitrary notifications. A loader, project command, or analysis path creates an EventDraft. AppendOnlyLog assigns an event ID and sequence and appends the batch to events.log. The coordinator then persists a rebuildable view in projection.sqlite, updates the in-memory model, and notifies event-bus subscribers.
+The core event modules define 13 named durable project event types. They represent state changes, not arbitrary notifications. A loader, project command, or analysis path creates an EventDraft. AppendOnlyLog assigns an event ID and sequence and appends the batch to events.log. The coordinator then persists a rebuildable view in projection.sqlite, updates the in-memory model, and notifies event-bus subscribers.
 
 The append-only history is authoritative. SQLite is a replaceable projection that can be rebuilt from that history. SQLite stores each committed event in several useful forms: applied identity and checkpoint, a local payload copy for event inspection, an indexed history card, and—only for event types with a reducer—a compact current-state row.
 
@@ -98,6 +98,7 @@ correlation_id connects an event to its request or run. causation_id optionally 
 | ProjectInputsChanged (1) | PrimaryBinaryLoader before publishing initial PE facts | Identity and manifest of the primary binary input | Shared event/history rows only |
 | MemoryStateChanged (1) | PrimaryBinaryLoader, once per loaded MemoryRegion | Address space, range, name, and R/W/X permissions | Upsert memory_regions |
 | ListingStateChanged (1) | Initial Sleigh decode; also LegacyAnalysisAdapter promotion of instructions | Snapshot of a decoded instruction | Upsert instructions |
+| InstructionOverrideChanged (1) | ProjectSession typed instruction-edit command from `instruction/override` or legacy `instruction/delete` | Address-scoped replacement, undefinition, mask/context, alternative, or revert/restore action with stable candidate and optional base-publication precondition | Insert or toggle one row in `listing_instruction_overlays`; update only that address's derived direct-flow reference |
 | FunctionStateChanged (1) | Sleigh seeds, legacy-analysis promotion, and ProjectSession create/rename/signature commands | Complete function snapshot | Upsert compact functions row |
 | SymbolStateChanged (3) | PE loader imports/exports; legacy adapter PDB symbols | Current symbol snapshot, including classification and provenance | Upsert compact symbols row |
 | AnalyzerReferenceSetStateChanged (2; schema 1 remains readable) | LegacyAnalysisAdapter after a completed profile with a complete output set | Replace one producer’s entire reference set for one resource scope | Replace rows in references_projection for that owner/scope |
@@ -133,7 +134,13 @@ listing_state_changed serializes a decoded Instruction. During initial load, Pri
 
 SQLite upserts instructions by entity_id. The relational row stores space, address, length, mnemonic, assembly, bytes, instruction_mask, flow fields, pcode_count, and source_service. Operands are not split into SQL columns; they remain in projection_events.payload. This reducer does not itself materialize analyzer reference sets; references use their own complete-set contract.
 
-### 5.5. FunctionStateChanged
+### 5.5. InstructionOverrideChanged
+
+`instruction_override_changed` records one user edit to a candidate from an immutable chunk publication. Its payload carries a stable override ID, operation, logical address, module, base producer/candidate/publication, resulting candidate identity, and only the fields needed by that operation. Replacement and alternative events hold one decoded instruction snapshot; mask and context operations store only their sparse values; `revert` and `restore` name the prior override whose active state changes. The SQLite reducer checks the active base publication inside the event transaction and rejects stale writes with a conflict before committing projection rows. Reusing an override ID is rejected by the overlay table's primary key, while a retry of the same event is handled by event idempotency.
+
+`listing_instruction_overlays` is a sparse secondary layer over immutable `listing_chunks`. A revision-pinned candidate query merges active rows by exact address and candidate scope in global event order. It preserves overlapping alternatives and returns all interpretations in stable order. The selected flow projection is recomputed from the base chunk plus active operations for that address, so undefinition removes a stale direct edge and reverting a replacement can restore the base edge. The in-memory software model records each edit address and invalidates only function snapshots touching a 16-byte boundary neighborhood; their instruction membership and blocks are cleared, and function metadata exposes `listingStateStale` so clients can identify invalidated CFGs. The RPC also removes generated source artifacts for affected functions, while undo/redo drops all generated source artifacts because its original affected address may no longer be present in the current query view.
+
+### 5.6. FunctionStateChanged
 
 function_state_changed builds a function snapshot. Main sources are initial Sleigh seed functions (source=sleigh), functions/signatures promoted from legacy analysis, and ProjectSession commands CreateFunction, RenameFunction, and AssignFunctionSignature (typically source=user for creation and signature assignment; rename passes command.source).
 
@@ -141,13 +148,13 @@ The payload is much richer than the SQL functions row. It includes ID, space/ent
 
 SQLite reduces the snapshot to functions(entity_id, space, entry_address, end_address, name, status, source_service). This is a compact current index, not the complete CFG/signature model. The full serialized snapshot stays in projection_events.payload. There is no FunctionRemoved reducer.
 
-### 5.6. SymbolStateChanged
+### 5.7. SymbolStateChanged
 
 The core builder writes schema 3: symbol ID, optional address/space, external identity, name, namespace, kind, primary flag, source, priority, optional data_type, and supersedes. The PE loader calls it for imports and exports; the legacy adapter publishes global PDB names. The builder sets envelope source_service=symbol. The specific provenance category is payload.source (for example import, pdb, or user), so source_service does not necessarily equal the symbol’s origin.
 
 SQLite materializes entity_id, space, address, name, namespace, and priority. The reducer sets SQL space to ram when an address exists and to an empty string when it does not; it does not read address_space from the payload. kind, primary, external_identity, source, data_type, and supersedes remain in projection_events.payload rather than separate symbols columns. For provenance/address-space questions, inspect the full event payload, not only the SQL summary row.
 
-### 5.7. AnalyzerReferenceSetStateChanged
+### 5.8. AnalyzerReferenceSetStateChanged
 
 This is the complete-reference-set contract. The builder requires nonempty scope, producer, producer version, and input fingerprint; validates stable row IDs and provenance; sorts rows; rejects duplicate IDs; and limits one event to 100,000 references and 32 MiB. Schema 2 stores scope, producer_id, producer_version, read_set_fingerprint, and indexed reference rows with kind, origin, location subtype, offset, shift, and location name. The decoder continues to accept schema-1 rows and their original stable IDs.
 
@@ -155,7 +162,7 @@ LegacyAnalysisAdapter emits it only when the output covers the complete declared
 
 Each SQL row records stable entity_id, owner, scope, producer version/input fingerprint, source/target addresses and spaces, kind/access, optional target entity/operand, primary/source flags, flow override, stack/location offsets, shift, origin, location subtype/name, external/entry-point flags, and provenance. The schema is created and additively migrated on open; owner, source-address, and target-address indexes support scoped replacement and both address lookup directions. The reducer validates event type/version and requires source_service=legacy_analysis and aggregate_kind=analyzer_reference_set.
 
-### 5.8. TypeStateChanged, TypeFileStateChanged, and removals
+### 5.9. TypeStateChanged, TypeFileStateChanged, and removals
 
 TypeStateChanged (schema 2) carries a complete DataTypeDescriptor: ID/path/name/namespace/kind/size/alignment/signedness, element type/count, source archive, declaration/comment/file ID, source priority, and DTO revision. Structure fields, enum values, and function-signature parameters are encoded under indexed keys with stable child IDs. Replay therefore does not need to call a PDB/archive service again.
 
@@ -165,7 +172,7 @@ TypeFileStateChanged records ID, relative_path, readonly, DTO revision, type cou
 
 TypeRemoved and TypeFileRemoved are tombstone events: the history retains the deletion fact while the current row is removed. SQLite TypeRemoved deletes from data_types; TypeFileRemoved deletes from data_type_files. The SQLite TypeRemoved branch does not rewrite existing data_type_files payloads, so their embedded type lists are not automatically updated by that SQL delete. SoftwareModelProjection is a separate reducer and may perform additional in-memory binding updates.
 
-### 5.9. AnalysisRunStateChanged
+### 5.10. AnalysisRunStateChanged
 
 AnalysisCoordinator records started before executing a run, superseded when discarding a stale snapshot, and completed after publishing results. AnalysisRunTerminalGuard attempts to record failed when a run exits incomplete, or cancelled during cooperative cancellation/project shutdown. Ordinary progress ticks are not written to event history.
 
@@ -201,6 +208,7 @@ applied_events records application, not payload. projection_events is a local pa
 | listing_scopes | Project/binary module, producer, address space, aligned bounds, scope version, visibility, provenance | Current chunk-backed scope resolution; schema version recorded in listing_schema_versions |
 | listing_chunks | Publication and candidate identity, object reference, entry count, publication sequence | Immutable chunk-object metadata referenced by active publications |
 | listing_active_publications | Active publication per project/scope/candidate with address sort key | Replaced atomically by ListingChunkPublished or invalidation reducers; indexed by project, scope, address space, and start key |
+| listing_instruction_overlays | Sparse user operations keyed by project and override ID, indexed by address and candidate scope | InstructionOverrideChanged insert; revert/restore update active flag and event order without rewriting the base chunk |
 | listing_chunk_scopes | Compatibility ownership mapping from producer/candidate scope to object identity | Retained while old ownership readers and cleanup logic migrate to the active manifest |
 | listing_schema_versions | Project-local listing manifest schema version | Guards additive schema evolution and refuses unsupported future versions |
 | data_objects | entity_id, address, type, value | Table exists, but current sqlite_projection_store.cppm has no INSERT/UPDATE/DELETE reducer |
@@ -210,13 +218,14 @@ data_objects should be distinguished from instructions. The domain and in-memory
 Chunk-backed listing publications use the schema-versioned `listing_scopes`, `listing_chunks`, and
 `listing_active_publications` manifest alongside the legacy `listing_chunk_scopes` ownership index. The manifest maps
 active producer/candidate publications to immutable object references, scope versions, visibility, provenance, and
-publication sequence. `sqlite_listing_query.cppm` pins a read-only transaction at the projection checkpoint, verifies
+publication sequence. `listing_instruction_overlays` adds only edited candidate snapshots or sparse mask/context
+fields and preserves stable candidate IDs through history toggles. `sqlite_listing_query.cppm` pins a read-only transaction at the projection checkpoint, verifies
 objects on demand, and returns bounded forward/reverse pages, inclusive address-space range reads, or every candidate
 interval covering one point. It preserves overlapping alternatives and reports a scope-local undecoded gap. New chunk
 records do not create per-instruction `instructions` rows; old `ListingStateChanged` events continue to populate that
-legacy read view. Chunk reduction still extracts direct calls and jumps into `references_projection` in the same write
-transaction. RPC exposes the candidate provider through `listing/candidatePage`, `listing/candidateRange`, and
-`listing/candidateAddress`.
+legacy read view. Chunk reduction and sparse overlay changes extract, replace, or clear direct-flow references in the
+same write transaction. RPC exposes the candidate provider through `listing/candidatePage`, `listing/candidateRange`,
+and `listing/candidateAddress`, and writes edits through `instruction/override`.
 
 ### 6.3. History, search, and payload inspection
 

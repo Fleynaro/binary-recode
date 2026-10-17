@@ -8,6 +8,7 @@ import recode.core.data_object;
 import recode.core.binary;
 import recode.core.decompilation;
 import recode.core.events.event;
+import recode.core.events.code;
 import recode.core.function;
 import recode.core.function_id;
 import recode.core.flow;
@@ -117,6 +118,12 @@ struct SetFlowOverride {
     FlowOverride override_value;
 };
 
+/// Requests an address-scoped user instruction edit, candidate alternative, or history-preserving undo/redo.
+struct SetInstructionOverride {
+    /// Overlay event payload containing candidate scope, edit facts, and optional base-publication precondition.
+    events::InstructionOverride override_value;
+};
+
 /// Requests orderly project closure.
 struct CloseProject {};
 
@@ -124,7 +131,7 @@ struct CloseProject {};
 using CommandPayload =
     std::variant<CreateProject, LoadPrimaryBinary, DecodeInstruction, DecodeInstructionBatch, DecompileFunction,
                  IdentifyFunction, StartAnalysis, RenameFunction, AssignFunctionSignature,
-                 DefineData, CreateFunction, AddReference, SetFlowOverride, CloseProject>;
+                 DefineData, CreateFunction, AddReference, SetFlowOverride, SetInstructionOverride, CloseProject>;
 
 /// Adds routing and optimistic-concurrency metadata to a command payload.
 struct CommandRequest {
@@ -182,6 +189,8 @@ enum class CommandStatus : std::uint8_t { completed, queued, cancelled, rejected
                 return "add_reference";
             else if constexpr (std::is_same_v<Command, SetFlowOverride>)
                 return "set_flow_override";
+            else if constexpr (std::is_same_v<Command, SetInstructionOverride>)
+                return "set_instruction_override";
             else
                 return "close_project";
         },

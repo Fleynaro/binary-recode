@@ -548,6 +548,310 @@ TEST(RuntimeInfrastructureTest, ListingChunkPublicationReplacesScopesIdempotentl
     EXPECT_EQ(next_scope_range_page->total_count, 1U);
 }
 
+/// Verifies sparse listing edits preserve the base chunk, compose with alternatives, and replay undo state.
+TEST(RuntimeInfrastructureTest, SparseInstructionOverlaysComposeAndReplayWithoutRewritingChunks) {
+    const auto directory = temporary_project_path("sparse-instruction-overlays");
+    const core::ProjectId project{"sparse-instruction-overlays-project"};
+    const core::CorrelationId correlation{"sparse-instruction-overlays-correlation"};
+    constexpr std::uint64_t instruction_address{0x140001000ULL};
+    constexpr auto scope_size = recode::runtime::storage::listing::instruction_chunk_scope_size;
+    constexpr auto scope_start = instruction_address - instruction_address % scope_size;
+    constexpr auto scope_end = scope_start + scope_size - 1U;
+    const std::string module_id{"primary-image"};
+    const std::string producer_id{"sleigh"};
+    const std::string candidate_id{"primary-binary"};
+    const std::string input_digest(64U, 'e');
+    const std::string decoder_fingerprint{"decoder-adapter-v1-sha256-" + std::string(64U, 'f')};
+    auto object_store = recode::runtime::storage::objects::ObjectStore::open(directory / "objects");
+    ASSERT_TRUE(object_store) << (object_store ? "" : object_store.error().message);
+    auto event_log = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(event_log) << (event_log ? "" : event_log.error().message);
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
+        directory / "projection.sqlite", storage::SqliteConnectionOptions{}, *object_store);
+    ASSERT_TRUE(projection_store->open(project));
+    auto projection = std::make_shared<projections::SoftwareModelProjection>(project, projection_store, *object_store);
+    auto bus = std::make_shared<event_bus::EventBus>();
+    auto coordinator = projections::ProjectionCoordinator{*event_log, projection, projection_store, bus};
+
+    core::Instruction base_instruction;
+    base_instruction.key = core::InstructionKey{
+        core::EntityId{"overlay-base-instruction"}, {core::AddressSpaceId{"ram"}, instruction_address}};
+    base_instruction.length = 5U;
+    base_instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0xe9U, 0xfbU, 0x0fU, 0x00U, 0x00U}};
+    base_instruction.mnemonic = "jmp";
+    base_instruction.assembly = "jmp 0x140002000";
+    base_instruction.provenance = producer_id;
+    base_instruction.flow.kind = core::FlowKind::branch;
+    base_instruction.flow.target = core::Address{core::AddressSpaceId{"ram"}, 0x140002000ULL};
+    base_instruction.flow.has_fallthrough = false;
+    core::Instruction following_instruction;
+    following_instruction.key = core::InstructionKey{
+        core::EntityId{"overlay-following-instruction"},
+        {core::AddressSpaceId{"ram"}, instruction_address + base_instruction.length}};
+    following_instruction.length = 2U;
+    following_instruction.bytes = core::Bytes{std::vector<std::uint8_t>{0x75U, 0x01U}};
+    following_instruction.mnemonic = "jne";
+    following_instruction.assembly = "jne 0x140003000";
+    following_instruction.provenance = producer_id;
+    following_instruction.flow.kind = core::FlowKind::conditional_branch;
+    following_instruction.flow.target = core::Address{core::AddressSpaceId{"ram"}, 0x140003000ULL};
+    following_instruction.flow.has_fallthrough = true;
+    const auto base_instructions = std::array{base_instruction, following_instruction};
+    const auto publication = recode::runtime::storage::listing::publish_instruction_chunk(
+        **object_store, project,
+        recode::runtime::storage::listing::InstructionChunkHeader{
+            core::AddressSpaceId{"ram"}, module_id, scope_start, scope_end, producer_id, candidate_id,
+            input_digest, decoder_fingerprint},
+        base_instructions, core::events::ListingChunkReplacementSemantics::replace_producer_scope, correlation);
+    ASSERT_TRUE(publication) << (publication ? "" : publication.error().message);
+    ASSERT_TRUE(coordinator.commit(project, std::span{&*publication, 1U}));
+    const auto flow_connection = storage::SqliteConnection::open_readonly(directory / "projection.sqlite");
+    ASSERT_TRUE(flow_connection);
+
+    auto base_lookup = projection->lookup_listing_address(base_instruction.key.address);
+    ASSERT_TRUE(base_lookup) << (base_lookup ? "" : base_lookup.error().message);
+    ASSERT_EQ(base_lookup->candidates.size(), 1U);
+    const auto& base_candidate = base_lookup->candidates.front();
+    EXPECT_EQ(base_candidate.base_candidate_identity, candidate_id);
+    EXPECT_EQ(base_candidate.base_publication_identity, base_candidate.publication_identity);
+
+    // A failed stale precondition must roll back its SQLite batch before any listing or overlay row is written.
+    core::events::InstructionOverride stale_edit;
+    stale_edit.override_identity = "overlay-stale-edit";
+    stale_edit.operation = core::events::InstructionOverrideOperation::replace;
+    stale_edit.address = base_instruction.key.address;
+    stale_edit.module_identity = module_id;
+    stale_edit.base_producer_identity = producer_id;
+    stale_edit.base_candidate_identity = candidate_id;
+    stale_edit.candidate_identity = candidate_id;
+    stale_edit.base_publication_identity = "stale-publication-identity";
+    stale_edit.instruction = base_instruction;
+    const auto stale_draft = core::events::instruction_override_changed(project, stale_edit, correlation);
+    const auto stale_envelope = make_projection_test_envelope(stale_draft, 2U, "overlay-stale-event");
+    const auto stale_result = projection_store->persist(stale_envelope);
+    ASSERT_FALSE(stale_result);
+    EXPECT_EQ(stale_result.error().code, core::DiagnosticCode::conflict);
+
+    core::FunctionSnapshot function;
+    function.key = core::FunctionKey{core::EntityId{"overlay-function"}, base_instruction.key.address};
+    function.name = "overlay_function";
+    function.analysis_status = "analyzed";
+    function.body.add(core::AddressRange{base_instruction.key.address,
+                                         core::Address{base_instruction.key.address.space,
+                                                       following_instruction.key.address.offset + 1U}});
+    function.instruction_starts = {instruction_address, following_instruction.key.address.offset};
+    core::BasicBlock block;
+    block.id = core::EntityId{"overlay-function.block.0"};
+    block.kind = core::BasicBlockKind::entry;
+    block.ranges.add(function.body.ranges().front());
+    block.instruction_starts = function.instruction_starts;
+    function.blocks.push_back(block);
+    const auto function_draft = core::events::function_state_changed(project, function, correlation);
+    ASSERT_TRUE(coordinator.commit(project, std::span{&function_draft, 1U}));
+
+    // The base mask is scoped to the original five-byte boundary and remains valid when replacement history is undone.
+    core::events::InstructionOverride mask_edit;
+    mask_edit.override_identity = "overlay-mask-edit";
+    mask_edit.operation = core::events::InstructionOverrideOperation::set_mask;
+    mask_edit.address = base_instruction.key.address;
+    mask_edit.module_identity = module_id;
+    mask_edit.base_producer_identity = producer_id;
+    mask_edit.base_candidate_identity = candidate_id;
+    mask_edit.candidate_identity = candidate_id;
+    mask_edit.base_publication_identity = base_candidate.publication_identity;
+    mask_edit.instruction_mask = {0xffU, 0xffU, 0xffU, 0xffU, 0xffU};
+    const auto mask_draft = core::events::instruction_override_changed(project, mask_edit, correlation);
+    ASSERT_TRUE(coordinator.commit(project, std::span{&mask_draft, 1U}));
+    auto masked_lookup = projection->lookup_listing_address(base_instruction.key.address);
+    ASSERT_TRUE(masked_lookup) << (masked_lookup ? "" : masked_lookup.error().message);
+    ASSERT_EQ(masked_lookup->candidates.size(), 1U);
+    EXPECT_EQ(masked_lookup->candidates.front().instruction.instruction_mask.size(), 5U);
+
+    core::events::InstructionOverride context_edit;
+    context_edit.override_identity = "overlay-context-edit";
+    context_edit.operation = core::events::InstructionOverrideOperation::set_context;
+    context_edit.address = base_instruction.key.address;
+    context_edit.module_identity = module_id;
+    context_edit.base_producer_identity = producer_id;
+    context_edit.base_candidate_identity = candidate_id;
+    context_edit.candidate_identity = candidate_id;
+    context_edit.base_publication_identity = base_candidate.publication_identity;
+    context_edit.processor_context.values = {{"mode", 1U}};
+    const auto context_draft = core::events::instruction_override_changed(project, context_edit, correlation);
+    ASSERT_TRUE(coordinator.commit(project, std::span{&context_draft, 1U}));
+    auto contextual_lookup = projection->lookup_listing_address(base_instruction.key.address);
+    ASSERT_TRUE(contextual_lookup) << (contextual_lookup ? "" : contextual_lookup.error().message);
+    ASSERT_EQ(contextual_lookup->candidates.size(), 1U);
+    ASSERT_EQ(contextual_lookup->candidates.front().processor_context.values.size(), 1U);
+    EXPECT_EQ(contextual_lookup->candidates.front().processor_context.values.front(),
+              (std::pair<std::string, std::uint64_t>{"mode", 1U}));
+
+    auto replacement = base_instruction;
+    replacement.length = 1U;
+    replacement.bytes = core::Bytes{std::vector<std::uint8_t>{0xc3U}};
+    replacement.mnemonic = "ret";
+    replacement.assembly = "ret";
+    replacement.flow = {};
+    core::events::InstructionOverride replacement_edit;
+    replacement_edit.override_identity = "overlay-replacement-edit";
+    replacement_edit.operation = core::events::InstructionOverrideOperation::replace;
+    replacement_edit.address = base_instruction.key.address;
+    replacement_edit.module_identity = module_id;
+    replacement_edit.base_producer_identity = producer_id;
+    replacement_edit.base_candidate_identity = candidate_id;
+    replacement_edit.candidate_identity = candidate_id;
+    replacement_edit.base_publication_identity = base_candidate.publication_identity;
+    replacement_edit.instruction = replacement;
+    const auto replacement_draft = core::events::instruction_override_changed(project, replacement_edit, correlation);
+    ASSERT_TRUE(coordinator.commit(project, std::span{&replacement_draft, 1U}));
+    auto replaced_lookup = projection->lookup_listing_address(base_instruction.key.address);
+    ASSERT_TRUE(replaced_lookup) << (replaced_lookup ? "" : replaced_lookup.error().message);
+    ASSERT_EQ(replaced_lookup->candidates.size(), 1U);
+    EXPECT_EQ(replaced_lookup->candidates.front().instruction.mnemonic, "ret");
+    EXPECT_EQ(replaced_lookup->candidates.front().override_identity, replacement_edit.override_identity);
+    EXPECT_TRUE(replaced_lookup->candidates.front().instruction.instruction_mask.empty());
+
+    // A stable override ID is its retry key: different content with that ID conflicts before the event log advances.
+    auto conflicting_retry = replacement_edit;
+    conflicting_retry.instruction->bytes = core::Bytes{std::vector<std::uint8_t>{0xccU}};
+    conflicting_retry.instruction->mnemonic = "int3";
+    conflicting_retry.instruction->assembly = "int3";
+    const auto conflicting_draft =
+        core::events::instruction_override_changed(project, conflicting_retry, correlation);
+    const auto revision_before_conflict = projection->checkpoint();
+    const auto conflicting_commit = coordinator.commit(project, std::span{&conflicting_draft, 1U});
+    ASSERT_FALSE(conflicting_commit);
+    EXPECT_EQ(conflicting_commit.error().code, core::DiagnosticCode::conflict);
+    EXPECT_EQ(projection->checkpoint(), revision_before_conflict);
+
+    const auto invalidated_function = projection->function_at(function.key.entry);
+    ASSERT_TRUE(invalidated_function);
+    EXPECT_TRUE(invalidated_function->listing_state_stale);
+    EXPECT_TRUE(invalidated_function->instruction_starts.empty());
+    EXPECT_TRUE(invalidated_function->blocks.empty());
+
+    // Replacing the old branch with a return removes its stale direct-flow row while the following branch remains.
+    auto flow_rows = (*flow_connection)->scalar_u64(
+        "SELECT COUNT(*) FROM references_projection WHERE producer_id='listing_flow_projection';");
+    ASSERT_TRUE(flow_rows);
+    EXPECT_EQ(*flow_rows, 1U);
+
+    core::Instruction alternative = replacement;
+    alternative.key.entity = core::EntityId{"overlay-user-alternative"};
+    alternative.length = 6U;
+    alternative.bytes = core::Bytes{std::vector<std::uint8_t>{0x90U, 0x90U, 0x90U, 0x90U, 0x90U, 0x90U}};
+    alternative.mnemonic = "alt_nop";
+    alternative.assembly = "alt_nop";
+    core::events::InstructionOverride alternative_edit = replacement_edit;
+    alternative_edit.override_identity = "overlay-alternative-edit";
+    alternative_edit.operation = core::events::InstructionOverrideOperation::alternative;
+    alternative_edit.candidate_identity = "user-alternative-1";
+    alternative_edit.instruction = alternative;
+    const auto alternative_draft = core::events::instruction_override_changed(project, alternative_edit, correlation);
+    ASSERT_TRUE(coordinator.commit(project, std::span{&alternative_draft, 1U}));
+    const core::contracts::ListingQueryRange all_scope{
+        core::AddressSpaceId{"ram"}, instruction_address, instruction_address + 6U, 0U, 8U,
+        core::contracts::ListingQueryDirection::forward};
+    auto alternatives_page = projection->listing_range_page(all_scope);
+    ASSERT_TRUE(alternatives_page) << (alternatives_page ? "" : alternatives_page.error().message);
+    EXPECT_EQ(alternatives_page->total_count, 3U);
+    const auto overlap = projection->lookup_listing_address(
+        core::Address{core::AddressSpaceId{"ram"}, instruction_address + 5U});
+    ASSERT_TRUE(overlap) << (overlap ? "" : overlap.error().message);
+    ASSERT_EQ(overlap->candidates.size(), 2U);
+    EXPECT_TRUE(std::ranges::any_of(overlap->candidates, [](const auto& item) {
+        return item.candidate_identity == "user-alternative-1" && item.instruction.length == 6U;
+    }));
+
+    // Undefining the base and toggling the alternative changes only visibility rows, preserving all candidate IDs.
+    core::events::InstructionOverride undefine_edit = replacement_edit;
+    undefine_edit.override_identity = "overlay-undefine-edit";
+    undefine_edit.operation = core::events::InstructionOverrideOperation::undefine;
+    undefine_edit.instruction.reset();
+    const auto undefine_draft = core::events::instruction_override_changed(project, undefine_edit, correlation);
+    ASSERT_TRUE(coordinator.commit(project, std::span{&undefine_draft, 1U}));
+    auto hidden_page = projection->listing_page(0U, 8U, core::contracts::ListingQueryDirection::forward);
+    ASSERT_TRUE(hidden_page) << (hidden_page ? "" : hidden_page.error().message);
+    EXPECT_EQ(hidden_page->total_count, 2U);
+
+    core::events::InstructionOverride revert_alternative;
+    revert_alternative.override_identity = "overlay-revert-alternative";
+    revert_alternative.operation = core::events::InstructionOverrideOperation::revert;
+    revert_alternative.target_override_identity = alternative_edit.override_identity;
+    const auto revert_alternative_draft =
+        core::events::instruction_override_changed(project, revert_alternative, correlation);
+    ASSERT_TRUE(coordinator.commit(project, std::span{&revert_alternative_draft, 1U}));
+    auto reverted_page = projection->listing_page(0U, 8U, core::contracts::ListingQueryDirection::forward);
+    ASSERT_TRUE(reverted_page) << (reverted_page ? "" : reverted_page.error().message);
+    EXPECT_EQ(reverted_page->total_count, 1U);
+
+    core::events::InstructionOverride restore_alternative = revert_alternative;
+    restore_alternative.override_identity = "overlay-restore-alternative";
+    restore_alternative.operation = core::events::InstructionOverrideOperation::restore;
+    const auto restore_alternative_draft =
+        core::events::instruction_override_changed(project, restore_alternative, correlation);
+    ASSERT_TRUE(coordinator.commit(project, std::span{&restore_alternative_draft, 1U}));
+
+    core::events::InstructionOverride revert_undefine = revert_alternative;
+    revert_undefine.override_identity = "overlay-revert-undefine";
+    revert_undefine.target_override_identity = undefine_edit.override_identity;
+    const auto revert_undefine_draft = core::events::instruction_override_changed(project, revert_undefine, correlation);
+    ASSERT_TRUE(coordinator.commit(project, std::span{&revert_undefine_draft, 1U}));
+
+    // Reverting the replacement restores the immutable original boundary while retaining later sparse mask/context edits.
+    core::events::InstructionOverride revert_replacement = revert_alternative;
+    revert_replacement.override_identity = "overlay-revert-replacement";
+    revert_replacement.target_override_identity = replacement_edit.override_identity;
+    const auto revert_replacement_draft =
+        core::events::instruction_override_changed(project, revert_replacement, correlation);
+    ASSERT_TRUE(coordinator.commit(project, std::span{&revert_replacement_draft, 1U}));
+    const auto restored_base = projection->lookup_listing_address(base_instruction.key.address);
+    ASSERT_TRUE(restored_base) << (restored_base ? "" : restored_base.error().message);
+    const auto restored_original = std::ranges::find(restored_base->candidates, candidate_id,
+                                                    &core::contracts::ListingQueryRecord::candidate_identity);
+    ASSERT_NE(restored_original, restored_base->candidates.end());
+    EXPECT_EQ(restored_original->instruction.mnemonic, "jmp");
+    EXPECT_EQ(restored_original->instruction.instruction_mask.size(), 5U);
+    EXPECT_EQ(restored_original->processor_context.value("mode"), 1U);
+    const auto restored_base_flow_rows = (*flow_connection)->scalar_u64(
+        "SELECT COUNT(*) FROM references_projection WHERE producer_id='listing_flow_projection' "
+        "AND source_space='ram' AND source_address_key='" + std::to_string(instruction_address) + "';");
+    ASSERT_TRUE(restored_base_flow_rows);
+    EXPECT_EQ(*restored_base_flow_rows, 1U);
+    const auto restored_base_flow = (*flow_connection)->query_text_rows(
+        "SELECT provenance FROM references_projection WHERE producer_id='listing_flow_projection' "
+
+        "AND source_space='ram' AND source_address_key='" + std::to_string(instruction_address) + "';");
+    ASSERT_TRUE(restored_base_flow);
+    ASSERT_EQ(restored_base_flow->size(), 1U);
+    EXPECT_EQ(restored_base_flow->front().front(), producer_id);
+    const auto total_flow_rows_after_restore = (*flow_connection)->scalar_u64(
+        "SELECT COUNT(*) FROM references_projection WHERE producer_id='listing_flow_projection';");
+    ASSERT_TRUE(total_flow_rows_after_restore);
+    EXPECT_EQ(*total_flow_rows_after_restore, 2U);
+
+    const auto database = storage::SqliteConnection::open_readonly(directory / "projection.sqlite");
+    ASSERT_TRUE(database);
+    const auto base_chunk_count = (*database)->scalar_u64("SELECT COUNT(*) FROM listing_chunks;");
+    const auto overlay_row_count = (*database)->scalar_u64("SELECT COUNT(*) FROM listing_instruction_overlays;");
+    const auto materialized_instruction_rows = (*database)->scalar_u64("SELECT COUNT(*) FROM instructions;");
+    ASSERT_TRUE(base_chunk_count);
+    ASSERT_TRUE(overlay_row_count);
+    ASSERT_TRUE(materialized_instruction_rows);
+    EXPECT_EQ(*base_chunk_count, 1U);
+    EXPECT_EQ(*overlay_row_count, 5U);
+    EXPECT_EQ(*materialized_instruction_rows, 0U);
+
+    const auto replayed = coordinator.rebuild(project);
+    ASSERT_TRUE(replayed) << (replayed ? "" : replayed.error().message);
+    const auto replayed_page = projection->listing_page(0U, 8U, core::contracts::ListingQueryDirection::forward);
+    ASSERT_TRUE(replayed_page) << (replayed_page ? "" : replayed_page.error().message);
+    EXPECT_EQ(replayed_page->total_count, 3U);
+    const auto replayed_function = projection->function_at(function.key.entry);
+    ASSERT_TRUE(replayed_function);
+    EXPECT_TRUE(replayed_function->listing_state_stale);
+}
+
 /// Verifies 64-bit offsets with equal numeric values remain isolated by their named address-space identity.
 TEST(RuntimeInfrastructureTest, ListingChunkRangeAndPointQueriesKeepAddressSpacesDistinct) {
     const auto directory = temporary_project_path("listing-chunk-address-spaces");

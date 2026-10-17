@@ -48,6 +48,35 @@ namespace sqlite_listing_query_detail {
     return core::Error::make(core::DiagnosticCode::cancelled, "Lazy listing query was cancelled");
 }
 
+/// Decodes one lowercase-or-uppercase hexadecimal string used by the sparse overlay event format.
+/// @param value Even-length hexadecimal text from a validated event field.
+/// @return Decoded bytes, or an event-corruption diagnostic for an invalid nibble or odd length.
+[[nodiscard]] core::Result<std::vector<std::uint8_t>> decode_hex(std::string_view value) {
+    if ((value.size() % 2U) != 0U)
+        return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "Instruction overlay contains an odd-length hexadecimal field"));
+    const auto nibble = [](char digit) -> std::optional<std::uint8_t> {
+        if (digit >= '0' && digit <= '9')
+            return static_cast<std::uint8_t>(digit - '0');
+        if (digit >= 'a' && digit <= 'f')
+            return static_cast<std::uint8_t>(digit - 'a' + 10);
+        if (digit >= 'A' && digit <= 'F')
+            return static_cast<std::uint8_t>(digit - 'A' + 10);
+        return std::nullopt;
+    };
+    std::vector<std::uint8_t> bytes;
+    bytes.reserve(value.size() / 2U);
+    for (std::size_t index = 0U; index < value.size(); index += 2U) {
+        const auto high = nibble(value[index]);
+        const auto low = nibble(value[index + 1U]);
+        if (!high || !low)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "Instruction overlay contains a non-hexadecimal byte"));
+        bytes.push_back(static_cast<std::uint8_t>((*high << 4U) | *low));
+    }
+    return bytes;
+}
+
 } // namespace sqlite_listing_query_detail
 
 /// Reads chunk-backed listing candidates through a project checkpoint-pinned SQLite transaction.
@@ -87,6 +116,8 @@ public:
         auto manifest = load_manifest(cancellation);
         if (!manifest)
             return fail(manifest.error(), "load_manifest");
+        if (const auto overlays = ensure_overlay_index(*manifest, cancellation); !overlays)
+            return fail(overlays.error(), "load_sparse_overlays");
         const auto total = total_count(*manifest);
         if (!total)
             return fail(total.error(), "count_candidates");
@@ -114,14 +145,10 @@ public:
             const auto selected_index = reverse ? manifest->size() - 1U - group : group;
             const auto group_begin = group_begin_index(*manifest, selected_index, false);
             const auto group_end = group_end_index(*manifest, selected_index, false);
-            std::size_t candidate_count{};
-            for (auto index = group_begin; index <= group_end; ++index) {
-                if (manifest->at(index).entry_count > std::numeric_limits<std::size_t>::max() - candidate_count)
-                    return fail(core::Error::make(core::DiagnosticCode::resource_unavailable,
-                                                  "One listing scope group exceeds the supported page index"),
-                                "count_scope_group");
-                candidate_count += manifest->at(index).entry_count;
-            }
+            const auto count = scope_group_candidate_count(*manifest, group_begin, group_end);
+            if (!count)
+                return fail(count.error(), "count_scope_group");
+            const auto candidate_count = *count;
             if (remaining_skip >= candidate_count) {
                 remaining_skip -= candidate_count;
             } else {
@@ -174,6 +201,8 @@ public:
         auto manifest = load_manifest(cancellation);
         if (!manifest)
             return fail(manifest.error(), "load_manifest");
+        if (const auto overlays = ensure_overlay_index(*manifest, cancellation); !overlays)
+            return fail(overlays.error(), "load_sparse_overlays");
         std::size_t total{};
         contracts::ListingQueryPage result;
         result.offset = range.offset;
@@ -224,7 +253,7 @@ public:
             if (!cached)
                 return fail(cached.error(), "load_scope_group");
             const auto record_address = [&](const RecordReference& reference) {
-                return (*cached)->chunks[reference.chunk_index].second.records()[reference.record_index].address_offset;
+                return SqliteListingQuery::record_address(**cached, reference);
             };
             // Scope objects can contain thousands of instructions, while a function request usually covers only a
             // small slice. The ordered boundary index lets this range visit just starts that can overlap the request.
@@ -237,9 +266,10 @@ public:
             const auto visit_record = [&](const RecordReference& reference) -> core::Result<void> {
                 if (cancellation.stop_requested())
                     return std::unexpected(sqlite_listing_query_detail::cancelled_error());
-                const auto& record = (*cached)->chunks[reference.chunk_index].second.records()[reference.record_index];
-                const auto record_end = record.address_offset + static_cast<std::uint64_t>(record.length - 1U);
-                if (record.address_offset > range.end_offset_inclusive || record_end < range.start_offset)
+                const auto start = SqliteListingQuery::record_address(**cached, reference);
+                const auto record_end = start + static_cast<std::uint64_t>(
+                                                     SqliteListingQuery::record_length(**cached, reference) - 1U);
+                if (start > range.end_offset_inclusive || record_end < range.start_offset)
                     return {};
                 if (total == std::numeric_limits<std::size_t>::max())
                     return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
@@ -309,6 +339,8 @@ public:
         auto manifest = load_manifest(cancellation);
         if (!manifest)
             return fail(manifest.error(), "load_manifest");
+        if (const auto overlays = ensure_overlay_index(*manifest, cancellation); !overlays)
+            return fail(overlays.error(), "load_sparse_overlays");
         std::optional<std::uint64_t> known_scope_start;
         std::optional<std::uint64_t> known_scope_end;
         std::optional<std::uint64_t> previous_end;
@@ -332,7 +364,7 @@ public:
                 if (!cached)
                     return fail(cached.error(), "load_scope_group");
                 const auto record_address = [&](const RecordReference& reference) {
-                    return (*cached)->chunks[reference.chunk_index].second.records()[reference.record_index].address_offset;
+                    return SqliteListingQuery::record_address(**cached, reference);
                 };
                 const auto before_address = std::lower_bound(
                     (*cached)->records.begin(), (*cached)->records.end(), address.offset,
@@ -344,8 +376,9 @@ public:
                     const auto previous_start = record_address(*previous);
                     std::optional<std::uint64_t> local_previous_end;
                     do {
-                        const auto& record = (*cached)->chunks[previous->chunk_index].second.records()[previous->record_index];
-                        const auto record_end = record.address_offset + static_cast<std::uint64_t>(record.length - 1U);
+                        const auto start = SqliteListingQuery::record_address(**cached, *previous);
+                        const auto record_end = start + static_cast<std::uint64_t>(
+                                                             SqliteListingQuery::record_length(**cached, *previous) - 1U);
                         local_previous_end = local_previous_end ? std::max(*local_previous_end, record_end) : record_end;
                         if (previous == (*cached)->records.begin())
                             break;
@@ -369,9 +402,10 @@ public:
                 for (auto candidate = candidates_begin; candidate != after_address; ++candidate) {
                     if (cancellation.stop_requested())
                         return fail(sqlite_listing_query_detail::cancelled_error(), "cancelled_scanning_scope");
-                    const auto& record = (*cached)->chunks[candidate->chunk_index].second.records()[candidate->record_index];
-                    const auto end = record.address_offset + static_cast<std::uint64_t>(record.length - 1U);
-                    if (record.address_offset <= address.offset && end >= address.offset) {
+                    const auto start = SqliteListingQuery::record_address(**cached, *candidate);
+                    const auto end = start + static_cast<std::uint64_t>(
+                                                         SqliteListingQuery::record_length(**cached, *candidate) - 1U);
+                    if (start <= address.offset && end >= address.offset) {
                         auto decoded = decode_record(**cached, *candidate);
                         if (!decoded)
                             return fail(decoded.error(), "decode_lookup_candidate");
@@ -413,6 +447,8 @@ public:
         auto manifest = load_manifest(cancellation);
         if (!manifest)
             return std::unexpected(manifest.error());
+        if (const auto overlays = ensure_overlay_index(*manifest, cancellation); !overlays)
+            return std::unexpected(overlays.error());
         constexpr auto lookback = static_cast<std::uint64_t>(listing::instruction_chunk_maximum_instruction_length - 1U);
         const auto earliest_scope_end = address.offset > lookback ? address.offset - lookback : 0U;
         const auto first_relevant_scope =
@@ -462,6 +498,9 @@ public:
     }
 
 private:
+    /// Address-space and scope key shared by base chunks and their sparse instruction overlays.
+    using ScopeCacheKey = std::pair<std::string, std::uint64_t>;
+
     /// Records one active object and its logical candidate ownership from the SQLite manifest.
     struct ChunkMetadata final {
         /// Exact address-space name used to prevent cross-space address aliasing.
@@ -490,12 +529,33 @@ private:
         std::uint64_t publication_sequence{};
     };
 
+    /// Represents one currently active sparse user edit without copying an immutable chunk record.
+    struct OverlayRecord final {
+        /// Address space and module scope containing the edited candidate.
+        std::string address_space;
+        std::string module_id;
+        /// Candidate start and stable candidate identities used to fence the immutable base publication.
+        std::uint64_t address{};
+        std::string candidate_id;
+        std::string base_producer_id;
+        std::string base_candidate_id;
+        std::string base_publication_id;
+        /// Override event identity, operation, and order among current active edits.
+        std::string override_id;
+        std::string operation;
+        std::uint64_t event_sequence{};
+        /// Typed event facts decoded once for bounded candidate resolution.
+        std::map<std::string, std::string> payload_fields;
+    };
+
     /// Names one record by indices so sorting a scope requires only a compact boundary index.
     struct RecordReference final {
         /// Index of the loaded object owning the record.
         std::size_t chunk_index{};
         /// Index of the record in its immutable chunk.
         std::size_t record_index{};
+        /// Effective user-edited candidate when this reference is replaced or user-authored.
+        std::optional<contracts::ListingQueryRecord> effective_record;
     };
 
     /// Holds one decoded aligned scope group and its deterministic candidate ordering.
@@ -571,16 +631,152 @@ private:
         return *manifest_;
     }
 
-    /// Sums active candidate counts with overflow checks before a positional query is selected.
+    /// Loads only sparse active override facts and builds per-scope count deltas for this pinned SQLite snapshot.
+    /// @param manifest Ordered immutable candidate publications that remain active in this reader.
+    /// @param cancellation Cooperative stop request checked while sparse event rows are decoded.
+    /// @return Success after indexing overlays, or a cancellation, SQLite, or malformed-event diagnostic.
+    [[nodiscard]] core::Result<void> ensure_overlay_index(const std::vector<ChunkMetadata>& manifest,
+                                                           std::stop_token cancellation) const {
+        if (overlay_index_loaded_)
+            return {};
+        const std::vector<std::string> project_value{project_.value()};
+        const auto rows = connection_->query_text_rows(
+            "SELECT space,module_id,address,candidate_id,base_producer_id,base_candidate_id,base_publication_id,"
+            "override_id,operation,event_sequence,payload FROM listing_instruction_overlays "
+            "WHERE project_id=? AND active=1 ORDER BY event_sequence;",
+            project_value);
+        if (!rows)
+            return std::unexpected(rows.error());
+        using PublicationKey = std::tuple<std::string, std::string, std::string, std::string, std::string>;
+        std::set<PublicationKey> active_publications;
+        for (const auto& metadata : manifest)
+            active_publications.emplace(metadata.address_space, metadata.module_id, metadata.producer_id,
+                                         metadata.candidate_identity, metadata.publication_identity);
+        using CandidateKey = std::tuple<std::string, std::string, std::uint64_t, std::string, std::string,
+                                        std::string, std::string>;
+        std::map<CandidateKey, std::vector<OverlayRecord>> target_operations;
+        std::map<ScopeCacheKey, std::vector<OverlayRecord>> parsed_scope_overlays;
+        std::map<ScopeCacheKey, std::int64_t> parsed_count_deltas;
+        constexpr auto scope_size = listing::instruction_chunk_scope_size;
+        for (const auto& row : *rows) {
+            if (cancellation.stop_requested())
+                return std::unexpected(sqlite_listing_query_detail::cancelled_error());
+            if (row.size() != 11U || row[0].empty() || row[1].empty() || row[3].empty() || row[4].empty() ||
+                row[5].empty() || row[6].empty() || row[7].empty() || row[8].empty())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "SQLite sparse listing overlay row is malformed"));
+            const auto address = sqlite_listing_query_detail::parse_unsigned(row[2], "overlay address");
+            const auto sequence = sqlite_listing_query_detail::parse_unsigned(row[9], "overlay event sequence");
+            if (!address || !sequence)
+                return std::unexpected(!address ? address.error() : sequence.error());
+            // A publication replacement makes older edits historical only; those rows remain in the event log.
+            if (!active_publications.contains(PublicationKey{row[0], row[1], row[4], row[5], row[6]}))
+                continue;
+            auto fields = core::events::decode_fields(row[10]);
+            OverlayRecord overlay{row[0], row[1], *address, row[3], row[4], row[5], row[6], row[7], row[8],
+                                  *sequence, std::move(fields)};
+            const auto scope_start = *address - (*address % scope_size);
+            parsed_scope_overlays[ScopeCacheKey{row[0], scope_start}].push_back(overlay);
+            target_operations[CandidateKey{row[0], row[1], *address, row[4], row[5], row[6], row[3]}]
+                .push_back(std::move(overlay));
+        }
+        for (const auto& [key, operations] : target_operations) {
+            const auto& space = std::get<0>(key);
+            const auto& module = std::get<1>(key);
+            const auto address = std::get<2>(key);
+            const auto& producer = std::get<3>(key);
+            const auto& base_candidate = std::get<4>(key);
+            const auto& publication = std::get<5>(key);
+            const auto& candidate = std::get<6>(key);
+            bool visible = candidate == base_candidate;
+            for (const auto& operation : operations) {
+                if (operation.operation == "undefine")
+                    visible = false;
+                else if (operation.operation == "replace" || operation.operation == "alternative")
+                    visible = true;
+            }
+            const auto baseline = candidate == base_candidate ? std::int64_t{1} : std::int64_t{0};
+            const auto effective = visible ? std::int64_t{1} : std::int64_t{0};
+            const auto delta = effective - baseline;
+            if (delta != 0) {
+                const auto scope_start = address - (address % scope_size);
+                auto& scope_delta = parsed_count_deltas[ScopeCacheKey{space, scope_start}];
+                if ((delta > 0 && scope_delta == std::numeric_limits<std::int64_t>::max()) ||
+                    (delta < 0 && scope_delta == std::numeric_limits<std::int64_t>::min()))
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                             "Sparse listing overlay count exceeds the supported range"));
+                scope_delta += delta;
+            }
+            (void)module;
+            (void)producer;
+            (void)publication;
+        }
+        // Publish both indexes together so cancellation or malformed rows cannot leave a half-counted cache.
+        overlay_records_by_scope_ = std::move(parsed_scope_overlays);
+        overlay_count_deltas_ = std::move(parsed_count_deltas);
+        overlay_index_loaded_ = true;
+        return {};
+    }
+
+    /// Sums active candidate counts with overflow checks after applying sparse per-scope visibility deltas.
     /// @param manifest Ordered active chunk metadata in the pinned snapshot.
-    /// @return Exact candidate count or a bounded-resource diagnostic.
-    [[nodiscard]] static core::Result<std::size_t> total_count(const std::vector<ChunkMetadata>& manifest) {
+    /// @return Exact effective candidate count or a bounded-resource diagnostic.
+    [[nodiscard]] core::Result<std::size_t> total_count(const std::vector<ChunkMetadata>& manifest) const {
         std::size_t total{};
         for (const auto& chunk : manifest) {
             if (chunk.entry_count > std::numeric_limits<std::size_t>::max() - total)
                 return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                          "Active listing candidate count exceeds the supported page index"));
             total += chunk.entry_count;
+        }
+        for (const auto& [scope, delta] : overlay_count_deltas_) {
+            (void)scope;
+            if (delta < 0) {
+                const auto removed = static_cast<std::size_t>(-(delta + 1)) + 1U;
+                if (removed > total)
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                             "Sparse listing overlays hide more candidates than the base manifest contains"));
+                total -= removed;
+            } else if (static_cast<std::uint64_t>(delta) > std::numeric_limits<std::size_t>::max() - total) {
+                return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                         "Effective listing candidate count exceeds the supported page index"));
+            } else {
+                total += static_cast<std::size_t>(delta);
+            }
+        }
+        return total;
+    }
+
+    /// Applies one address-space/scope overlay count delta to its active manifest candidate count.
+    /// @param manifest Ordered active chunk metadata in the pinned snapshot.
+    /// @param begin First manifest row in the scope group.
+    /// @param end Last manifest row in the scope group.
+    /// @return Exact effective scope count or a bounded-resource diagnostic.
+    [[nodiscard]] core::Result<std::size_t> scope_group_candidate_count(const std::vector<ChunkMetadata>& manifest,
+                                                                         std::size_t begin,
+                                                                         std::size_t end) const {
+        std::size_t total{};
+        for (auto index = begin; index <= end; ++index) {
+            if (manifest[index].entry_count > std::numeric_limits<std::size_t>::max() - total)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                         "One listing scope group exceeds the supported page index"));
+            total += manifest[index].entry_count;
+        }
+        const auto delta = overlay_count_deltas_.find(
+            ScopeCacheKey{manifest[begin].address_space, manifest[begin].scope_start});
+        if (delta != overlay_count_deltas_.end()) {
+            if (delta->second < 0) {
+                const auto removed = static_cast<std::size_t>(-(delta->second + 1)) + 1U;
+                if (removed > total)
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                             "Sparse listing overlays hide more candidates than their scope contains"));
+                total -= removed;
+            } else if (static_cast<std::uint64_t>(delta->second) > std::numeric_limits<std::size_t>::max() - total) {
+                return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                         "Effective listing scope count exceeds the supported page index"));
+            } else {
+                total += static_cast<std::size_t>(delta->second);
+            }
         }
         return total;
     }
@@ -661,6 +857,236 @@ private:
         return begin;
     }
 
+    /// Returns an effective candidate's unsigned start without decoding an unchanged chunk record.
+    /// @param group Loaded scope containing the candidate reference.
+    /// @param reference Candidate index selected from the scope boundary list.
+    /// @return Candidate start address from its edited view or compact base record.
+    [[nodiscard]] static std::uint64_t record_address(const CachedGroup& group, const RecordReference& reference) {
+        if (reference.effective_record)
+            return reference.effective_record->instruction.key.address.offset;
+        return group.chunks[reference.chunk_index].second.records()[reference.record_index].address_offset;
+    }
+
+    /// Returns an effective candidate boundary length while keeping unchanged references compact.
+    /// @param group Loaded scope containing the candidate reference.
+    /// @param reference Candidate index selected from the scope boundary list.
+    /// @return Effective instruction length in bytes.
+    [[nodiscard]] static std::uint32_t record_length(const CachedGroup& group, const RecordReference& reference) {
+        if (reference.effective_record)
+            return static_cast<std::uint32_t>(reference.effective_record->instruction.length);
+        return group.chunks[reference.chunk_index].second.records()[reference.record_index].length;
+    }
+
+    /// Returns the stable candidate identity used for deterministic ordering and overlay lookup.
+    /// @param group Loaded scope containing the candidate reference.
+    /// @param reference Candidate index selected from the scope boundary list.
+    /// @return Candidate identity from the effective record or its immutable chunk record.
+    [[nodiscard]] static std::string_view record_candidate_identity(const CachedGroup& group,
+                                                                     const RecordReference& reference) {
+        if (reference.effective_record)
+            return reference.effective_record->candidate_identity;
+        const auto& metadata = group.chunks[reference.chunk_index].first;
+        const auto& record = group.chunks[reference.chunk_index].second.records()[reference.record_index];
+        return record.candidate_identity.empty() ? std::string_view{metadata.candidate_identity}
+                                                 : std::string_view{record.candidate_identity};
+    }
+
+    /// Returns the publication order that established the current candidate view.
+    /// @param group Loaded scope containing the candidate reference.
+    /// @param reference Candidate index selected from the scope boundary list.
+    /// @return User override sequence for edited rows or original publication sequence for unchanged rows.
+    [[nodiscard]] static std::uint64_t record_publication_sequence(const CachedGroup& group,
+                                                                    const RecordReference& reference) {
+        return reference.effective_record
+                   ? reference.effective_record->publication_sequence
+                   : group.chunks[reference.chunk_index].first.publication_sequence;
+    }
+
+    /// Resolves one overlay event's context fields onto a candidate without retaining duplicate names.
+    /// @param fields Complete key/value payload decoded from one overlay event.
+    /// @param context Context destination accumulating later overlay values by register name.
+    /// @return Success after validating names and unsigned values, or a corruption diagnostic.
+    [[nodiscard]] static core::Result<void> apply_context_fields(const std::map<std::string, std::string>& fields,
+                                                                  core::ProcessorContext& context) {
+        const auto count_field = fields.find("context_count");
+        if (count_field == fields.end())
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "Instruction context override has no value count"));
+        std::uint64_t count{};
+        const auto [count_end, count_error] = std::from_chars(count_field->second.data(),
+                                                              count_field->second.data() + count_field->second.size(),
+                                                              count);
+        if (count_error != std::errc{} || count_end != count_field->second.data() + count_field->second.size() ||
+            count > 256U)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "Instruction context override has an invalid value count"));
+        for (std::uint64_t index = 0U; index < count; ++index) {
+            const auto name = fields.find("context." + std::to_string(index) + ".name");
+            const auto value = fields.find("context." + std::to_string(index) + ".value");
+            std::uint64_t parsed{};
+            if (name == fields.end() || name->second.empty() || name->second.size() > 256U || value == fields.end())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "Instruction context override has an incomplete value"));
+            const auto [value_end, value_error] = std::from_chars(value->second.data(),
+                                                                  value->second.data() + value->second.size(), parsed);
+            if (value_error != std::errc{} || value_end != value->second.data() + value->second.size())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "Instruction context override has a non-numeric value"));
+            const auto existing = std::ranges::find(context.values, name->second, &std::pair<std::string, std::uint64_t>::first);
+            if (existing == context.values.end())
+                context.values.emplace_back(name->second, parsed);
+            else
+                existing->second = parsed;
+        }
+        std::ranges::sort(context.values, {}, &std::pair<std::string, std::uint64_t>::first);
+        return {};
+    }
+
+    /// Replays active sparse edits over one base candidate and inserts or removes its effective reference.
+    /// @param group Scope candidate data whose compact base references and chunk objects are already verified.
+    /// @param base_reference Immutable reference identifying the candidate's originating chunk record.
+    /// @param operations Ordered active operations for one candidate identity.
+    /// @param base_candidate_id Immutable identity that all sibling alternatives preserve as their edit precondition.
+    /// @param candidate_id Effective candidate identity changed by this operation list.
+    /// @return Success after updating the sorted candidate set, or a corruption/decode diagnostic.
+    [[nodiscard]] core::Result<void> apply_candidate_overlays(CachedGroup& group, const RecordReference& base_reference,
+                                                               const std::vector<OverlayRecord>& operations,
+                                                               std::string_view base_candidate_id,
+                                                               std::string_view candidate_id) const {
+        auto base_record = decode_record(group, base_reference);
+        if (!base_record)
+            return std::unexpected(base_record.error());
+        contracts::ListingQueryRecord effective = std::move(*base_record);
+        effective.base_candidate_identity = std::string{base_candidate_id};
+        effective.base_publication_identity = effective.publication_identity;
+        effective.base_producer_identity = effective.producer_id;
+        bool visible = candidate_id == base_candidate_id;
+        bool created_alternative = visible;
+        for (const auto& operation : operations) {
+            const auto field = [&](std::string_view name) -> std::string_view {
+                const auto found = operation.payload_fields.find(std::string{name});
+                return found == operation.payload_fields.end() ? std::string_view{} : found->second;
+            };
+            if (operation.operation == "replace" || operation.operation == "alternative") {
+                auto replacement = listing::decode_listing_snapshot(field("instruction"), "user");
+                if (!replacement || replacement->key.address.space.name() != operation.address_space ||
+                    replacement->key.address.offset != operation.address || replacement->length == 0U ||
+                    replacement->bytes.size() != replacement->length)
+                    return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                             "Sparse instruction replacement disagrees with its address"));
+                if (operation.operation == "alternative" && operation.candidate_id != base_candidate_id)
+                    created_alternative = true;
+                effective.instruction = std::move(*replacement);
+                effective.candidate_identity = operation.candidate_id;
+                effective.producer_id = operation.operation == "alternative" ? "user" : effective.producer_id;
+                effective.publication_sequence = operation.event_sequence;
+                effective.override_identity = operation.override_id;
+                visible = true;
+            } else if (operation.operation == "undefine") {
+                visible = false;
+                effective.override_identity = operation.override_id;
+            } else if (operation.operation == "set_mask") {
+                auto mask = sqlite_listing_query_detail::decode_hex(field("instruction_mask"));
+                if (!mask || mask->size() != effective.instruction.length)
+                    return std::unexpected(!mask ? mask.error()
+                                                 : core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                                     "Instruction mask override disagrees with its boundary"));
+                effective.instruction.instruction_mask = std::move(*mask);
+                effective.publication_sequence = operation.event_sequence;
+                effective.override_identity = operation.override_id;
+            } else if (operation.operation == "set_context") {
+                if (const auto applied = apply_context_fields(operation.payload_fields, effective.processor_context);
+                    !applied)
+                    return applied;
+                effective.publication_sequence = operation.event_sequence;
+                effective.override_identity = operation.override_id;
+            } else {
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "Sparse instruction overlay has an unknown operation"));
+            }
+        }
+        // A reverted alternative's remaining later edit rows cannot recreate it without its active creation event.
+        if (candidate_id != base_candidate_id && !created_alternative)
+            visible = false;
+        const auto existing = std::ranges::find_if(group.records, [&](const RecordReference& reference) {
+            return !reference.effective_record && record_address(group, reference) == operation_address(operations) &&
+                   record_candidate_identity(group, reference) == base_candidate_id &&
+                   group.chunks[reference.chunk_index].first.publication_identity == effective.base_publication_identity;
+        });
+        if (candidate_id == base_candidate_id) {
+            if (existing == group.records.end())
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "Sparse instruction overlay refers to a missing base candidate"));
+            if (visible)
+                existing->effective_record = std::move(effective);
+            else
+                group.records.erase(existing);
+        } else if (visible) {
+            group.records.push_back(RecordReference{base_reference.chunk_index, base_reference.record_index,
+                                                    std::move(effective)});
+        }
+        return {};
+    }
+
+    /// Returns the common address of an already grouped candidate overlay operation sequence.
+    /// @param operations Ordered overlay events for one candidate at one exact address.
+    /// @return Candidate start address, or zero for an invalid empty operation sequence.
+    [[nodiscard]] static std::uint64_t operation_address(const std::vector<OverlayRecord>& operations) {
+        return operations.empty() ? 0U : operations.front().address;
+    }
+
+    /// Applies all sparse edits associated with one loaded scope to its verified immutable candidates.
+    /// @param group Decoded scope group whose original boundary references are already indexed.
+    /// @return Success after replacements, deletions, and alternatives are materialized, or a corrupt-state error.
+    [[nodiscard]] core::Result<void> apply_scope_overlays(CachedGroup& group) const {
+        const auto indexed = overlay_records_by_scope_.find(ScopeCacheKey{group.address_space, group.scope_start});
+        if (indexed == overlay_records_by_scope_.end())
+            return {};
+        using BaseKey = std::tuple<std::string, std::string, std::uint64_t, std::string, std::string, std::string>;
+        using CandidateOperations = std::map<std::string, std::vector<OverlayRecord>>;
+        std::map<BaseKey, CandidateOperations> grouped;
+        for (const auto& operation : indexed->second) {
+            grouped[BaseKey{operation.address_space, operation.module_id, operation.address,
+                            operation.base_producer_id, operation.base_candidate_id,
+                            operation.base_publication_id}][operation.candidate_id]
+                .push_back(operation);
+        }
+        std::map<BaseKey, RecordReference> immutable_references;
+        for (const auto& [base_key, candidates] : grouped) {
+            (void)candidates;
+            const auto& address_space = std::get<0>(base_key);
+            const auto& module_id = std::get<1>(base_key);
+            const auto address = std::get<2>(base_key);
+            const auto& producer_id = std::get<3>(base_key);
+            const auto& base_candidate_id = std::get<4>(base_key);
+            const auto& publication_id = std::get<5>(base_key);
+            const auto base_reference = std::ranges::find_if(group.records, [&](const RecordReference& reference) {
+                const auto& metadata = group.chunks[reference.chunk_index].first;
+                return !reference.effective_record && metadata.address_space == address_space &&
+                       metadata.module_id == module_id && metadata.producer_id == producer_id &&
+                       metadata.publication_identity == publication_id &&
+                       record_address(group, reference) == address &&
+                       record_candidate_identity(group, reference) == base_candidate_id;
+            });
+            if (base_reference == group.records.end())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "Active instruction overlay has no matching candidate in its base publication"));
+            immutable_references.emplace(base_key, *base_reference);
+        }
+        for (const auto& [base_key, candidates] : grouped) {
+            const auto& base_candidate_id = std::get<4>(base_key);
+            const auto& immutable_reference = immutable_references.at(base_key);
+            for (const auto& [candidate_id, operations] : candidates) {
+                if (const auto applied = apply_candidate_overlays(group, immutable_reference, operations,
+                                                                  base_candidate_id, candidate_id);
+                    !applied)
+                    return applied;
+            }
+        }
+        return {};
+    }
+
     /// Loads and indexes one active scope group, reusing cached immutable data across nearby queries.
     /// @param manifest Ordered active chunk metadata from the pinned snapshot.
     /// @param begin First forward manifest row in the scope group.
@@ -728,24 +1154,38 @@ private:
             }
             replacement.chunks.emplace_back(metadata, std::move(*chunk));
         }
-        std::ranges::sort(replacement.records, [&](const RecordReference& left, const RecordReference& right) {
+        const auto sort_records = [&](std::vector<RecordReference>& records) {
+            std::ranges::sort(records, [&](const RecordReference& left, const RecordReference& right) {
             const auto& left_chunk = replacement.chunks[left.chunk_index];
             const auto& right_chunk = replacement.chunks[right.chunk_index];
             const auto& left_record = left_chunk.second.records()[left.record_index];
             const auto& right_record = right_chunk.second.records()[right.record_index];
-            const auto& left_candidate = left_record.candidate_identity.empty()
-                                             ? left_chunk.first.candidate_identity
-                                             : left_record.candidate_identity;
-            const auto& right_candidate = right_record.candidate_identity.empty()
-                                              ? right_chunk.first.candidate_identity
-                                              : right_record.candidate_identity;
-            return std::tie(left_record.address_offset, left_candidate,
-                            left_chunk.first.publication_sequence, left_chunk.first.producer_id,
-                            left_chunk.first.module_id, left_record.provenance) <
-                   std::tie(right_record.address_offset, right_candidate,
-                            right_chunk.first.publication_sequence, right_chunk.first.producer_id,
-                            right_chunk.first.module_id, right_record.provenance);
-        });
+            const auto left_producer = left.effective_record ? std::string_view{left.effective_record->producer_id}
+                                                              : std::string_view{left_chunk.first.producer_id};
+            const auto right_producer = right.effective_record ? std::string_view{right.effective_record->producer_id}
+                                                                : std::string_view{right_chunk.first.producer_id};
+            const auto left_module = left.effective_record ? std::string_view{left.effective_record->module_id}
+                                                            : std::string_view{left_chunk.first.module_id};
+            const auto right_module = right.effective_record ? std::string_view{right.effective_record->module_id}
+                                                              : std::string_view{right_chunk.first.module_id};
+            const auto left_provenance = left.effective_record
+                                             ? std::string_view{left.effective_record->instruction.provenance}
+                                             : std::string_view{left_record.provenance};
+            const auto right_provenance = right.effective_record
+                                              ? std::string_view{right.effective_record->instruction.provenance}
+                                              : std::string_view{right_record.provenance};
+            return std::tuple{record_address(replacement, left), record_candidate_identity(replacement, left),
+                              record_publication_sequence(replacement, left), left_producer, left_module,
+                              left_provenance} <
+                   std::tuple{record_address(replacement, right), record_candidate_identity(replacement, right),
+                              record_publication_sequence(replacement, right), right_producer, right_module,
+                              right_provenance};
+            });
+        };
+        sort_records(replacement.records);
+        if (const auto overlays_applied = apply_scope_overlays(replacement); !overlays_applied)
+            return std::unexpected(overlays_applied.error());
+        sort_records(replacement.records);
         replacement.encoded_byte_length = total_bytes;
         auto loaded_group = std::make_shared<CachedGroup>(std::move(replacement));
         constexpr std::size_t maximum_cached_scope_groups{64U};
@@ -779,6 +1219,8 @@ private:
     /// @post Repeated reads reuse decoded values while the owning scope remains within the byte-bounded LRU.
     [[nodiscard]] core::Result<contracts::ListingQueryRecord>
     decode_record(CachedGroup& group, const RecordReference& reference) const {
+        if (reference.effective_record)
+            return *reference.effective_record;
         const auto& [metadata, chunk] = group.chunks[reference.chunk_index];
         const auto& record = chunk.records()[reference.record_index];
         const auto cache_key = std::pair{reference.chunk_index, reference.record_index};
@@ -815,10 +1257,14 @@ private:
                 cached_decoded_bytes_ += estimated_bytes;
             }
         }
-        return contracts::ListingQueryRecord{std::move(instruction), metadata.module_id, metadata.producer_id,
+        contracts::ListingQueryRecord result{std::move(instruction), metadata.module_id, metadata.producer_id,
                                              record.candidate_identity.empty() ? metadata.candidate_identity
                                                                                : record.candidate_identity,
                                              metadata.publication_identity, metadata.publication_sequence};
+        result.base_candidate_identity = result.candidate_identity;
+        result.base_publication_identity = metadata.publication_identity;
+        result.base_producer_identity = metadata.producer_id;
+        return result;
     }
 
     /// SQLite read transaction whose snapshot keeps scope visibility stable across a pagination sequence.
@@ -833,8 +1279,12 @@ private:
     mutable std::mutex cache_mutex_;
     /// Ordered scope and candidate metadata decoded once from the pinned manifest.
     mutable std::optional<std::vector<ChunkMetadata>> manifest_;
-    /// Address-space and scope key used to share the same LRU cache entry across point and range requests.
-    using ScopeCacheKey = std::pair<std::string, std::uint64_t>;
+    /// Indicates that active overlay history has been indexed from this reader's pinned SQLite snapshot.
+    mutable bool overlay_index_loaded_{};
+    /// Active event rows grouped by address scope so a page loads only edits near its selected chunk.
+    mutable std::map<ScopeCacheKey, std::vector<OverlayRecord>> overlay_records_by_scope_;
+    /// Effective candidate-count adjustments that allow positional skips without scanning immutable records.
+    mutable std::map<ScopeCacheKey, std::int64_t> overlay_count_deltas_;
     /// Recent scope keys, newest first, for bounded least-recently-used eviction.
     mutable std::list<ScopeCacheKey> recent_scope_keys_;
     /// Immutable decoded groups retained up to the fixed encoded-byte and scope-count bounds.

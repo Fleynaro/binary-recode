@@ -258,6 +258,8 @@ public:
             return function_rpc_service().decompiler_get(params);
         if (method == "instruction/delete")
             return function_rpc_service().instruction_delete(params);
+        if (method == "instruction/override")
+            return function_rpc_service().instruction_override(params);
         if (method == "listing/info")
             return listing_rpc_service().listing_info(params);
         if (method == "listing/range")
@@ -846,6 +848,7 @@ private:
             {"parameterCount",
              static_cast<std::int64_t>(function.signature ? function.signature->parameters.size() : 0U)},
             {"blockCount", static_cast<std::int64_t>(function.blocks.size())},
+            {"listingStateStale", function.listing_state_stale},
         });
     }
 
@@ -1223,7 +1226,7 @@ private:
                           [](const auto& left, const auto& right) { return left.key.address < right.key.address; });
         // Older persisted function events did not contain CFG fields, so recover their views from canonical flow facts.
         for (auto& function : query_state_.functions)
-            if (function.blocks.empty())
+            if (function.blocks.empty() && !function.listing_state_stale)
                 function.blocks = core::build_basic_blocks(function, query_state_.instructions);
         query_state_.function_instruction_indices.resize(query_state_.functions.size());
         for (std::size_t function_index = 0; function_index < query_state_.functions.size(); ++function_index) {
