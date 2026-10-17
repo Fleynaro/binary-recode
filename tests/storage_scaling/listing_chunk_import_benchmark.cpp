@@ -1,6 +1,6 @@
 // Module purpose: Validates object-backed listing publication at million-instruction scales without building a
 // binary-wide instruction vector or one event draft per instruction. Every loaded record is checked against the
-// exact legacy ListingStateChanged snapshot so bounded chunk reads retain query-compatible facts.
+// canonical instruction snapshot derived from the same semantic fixture.
 import std;
 
 import recode.core;
@@ -38,6 +38,14 @@ struct LazyTraversalResult final {
     std::uint64_t chunk_rows_after_edit{};
     /// Sparse overlay rows after the single edit was committed.
     std::uint64_t overlay_rows_after_edit{};
+    /// SQLite history rows for chunk publications and the one user edit.
+    std::uint64_t event_history_rows{};
+    /// FTS rows for the same operation summaries.
+    std::uint64_t event_history_fts_rows{};
+    /// Allocated SQLite bytes for history tables, indexes, and FTS shadow tables.
+    std::uint64_t event_history_storage_bytes{};
+    /// Wall time to load one selected chunk event from authoritative event-log storage.
+    double history_detail_lookup_milliseconds{};
 };
 
 /// Selects the opt-in generated import size and build-tree destination.
@@ -88,10 +96,10 @@ struct ImportBenchmarkOptions final {
     return options;
 }
 
-/// Creates the stable old-query snapshot expected for one generated boundary.
+/// Creates the canonical query snapshot expected for one generated boundary.
 /// @param index Zero-based logical instruction identity used in payload and bytes.
 /// @param address Full address in the fixture's single 64-bit address space.
-/// @return Minimal deterministic instruction whose exact facts are also encoded by legacy listing events.
+/// @return Minimal deterministic instruction whose exact facts define the benchmark semantic oracle.
 [[nodiscard]] core::Instruction scale_instruction(std::uint64_t index, std::uint64_t address) {
     core::Instruction instruction;
     instruction.key = core::InstructionKey{core::EntityId{"scale-instruction-" + std::to_string(index)},
@@ -146,7 +154,7 @@ publish_scope(objects::ObjectStore& store, event_store::AppendOnlyLog& log, cons
     return std::pair{appended->batch.events.front(), metadata->object->byte_length};
 }
 
-/// Replays every chunk object and compares every exact address lookup with its legacy-compatible instruction facts.
+/// Replays every chunk object and compares every exact address lookup with its canonical instruction facts.
 /// @param store Verified object store shared with publication.
 /// @param history Durable event envelopes reopened from the append-only log.
 /// @param instruction_count Number of generated instructions expected in the complete history.
@@ -199,7 +207,7 @@ validate_history(objects::ObjectStore& store, std::span<const core::events::Even
             if (record.length != expected.length || events::listing_state_payload(*instruction) !=
                                                          events::listing_state_payload(expected))
                 return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
-                                                         "Chunk query differs from the legacy listing snapshot oracle"));
+                                                         "Chunk query differs from the canonical listing snapshot oracle"));
             ++checked_records;
         }
         expected_scope_start += listing::instruction_chunk_scope_size;
@@ -222,13 +230,13 @@ validate_lazy_traversal(std::shared_ptr<event_store::AppendOnlyLog> log,
                         std::shared_ptr<objects::ObjectStore> object_store, const core::ProjectId& project,
                         const std::filesystem::path& database_path, std::uint64_t instruction_count) {
     auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
-        database_path, storage::SqliteConnectionOptions{}, object_store);
+        database_path, storage::SqliteConnectionOptions{}, object_store, log);
     if (const auto opened = projection_store->open(project); !opened)
         return std::unexpected(opened.error());
     auto projection = std::make_shared<projections::SoftwareModelProjection>(
         project, projection_store, std::move(object_store));
     auto bus = std::make_shared<event_bus::EventBus>();
-    auto coordinator = projections::ProjectionCoordinator{std::move(log), projection, projection_store, std::move(bus)};
+    auto coordinator = projections::ProjectionCoordinator{log, projection, projection_store, std::move(bus)};
     if (const auto rebuilt = coordinator.rebuild(project); !rebuilt)
         return std::unexpected(rebuilt.error());
     const auto query = projection->pinned_snapshot();
@@ -311,18 +319,60 @@ validate_lazy_traversal(std::shared_ptr<event_store::AppendOnlyLog> log,
                                                  "The committed scale edit was not visible in the candidate query"));
     const auto chunk_rows_after = (*database)->scalar_u64("SELECT COUNT(*) FROM listing_chunks;");
     const auto overlay_rows_after = (*database)->scalar_u64("SELECT COUNT(*) FROM listing_instruction_overlays;");
-    if (!chunk_rows_after || !overlay_rows_after)
-        return std::unexpected(!chunk_rows_after ? chunk_rows_after.error() : overlay_rows_after.error());
+    const auto history_rows = (*database)->scalar_u64("SELECT COUNT(*) FROM event_history;");
+    const auto history_fts_rows = (*database)->scalar_u64("SELECT COUNT(*) FROM event_history_fts_v2;");
+    const auto history_storage_bytes = (*database)->scalar_u64(
+        "SELECT COALESCE(SUM(pgsize),0) FROM dbstat WHERE name LIKE 'event_history%' "
+        "OR name LIKE 'sqlite_autoindex_event_history%';");
+    if (!chunk_rows_after || !overlay_rows_after || !history_rows || !history_fts_rows || !history_storage_bytes)
+        return std::unexpected(!chunk_rows_after     ? chunk_rows_after.error()
+                               : !overlay_rows_after ? overlay_rows_after.error()
+                               : !history_rows       ? history_rows.error()
+                               : !history_fts_rows   ? history_fts_rows.error()
+                                                      : history_storage_bytes.error());
     if (*chunk_rows_after != *chunk_rows_before || *overlay_rows_after != 1U)
         return std::unexpected(core::Error::make(
             core::DiagnosticCode::event_corrupt,
             "A single listing edit rewrote an immutable chunk or did not create exactly one overlay row"));
+    const auto expected_history_rows =
+        (instruction_count + listing::instruction_chunk_scope_size - 1U) /
+            listing::instruction_chunk_scope_size +
+        1U;
+    if (*history_rows != expected_history_rows || *history_fts_rows != expected_history_rows)
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::event_corrupt,
+            "Bulk listing history created per-instruction rows instead of one summary per publication and user edit"));
+    const auto history_page = projection_store->event_history_page(core::events::EventHistoryFilter{
+        .kind = std::string{"ListingChunkPublished"}, .page_size = 1U});
+    if (!history_page || history_page->items.empty())
+        return std::unexpected(history_page ? core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                                "Listing publication history is missing")
+                                            : history_page.error());
+    const auto detail_started = std::chrono::steady_clock::now();
+    const auto history_detail = projection_store->event_history_detail(
+        history_page->items.front().event_id, history_page->snapshot_sequence);
+    const auto detail_finished = std::chrono::steady_clock::now();
+    if (!history_detail || !*history_detail)
+        return std::unexpected(history_detail ? core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                                  "A selected listing event detail is missing")
+                                              : history_detail.error());
+    const auto source_event = log->read_event(project, core::EventId{history_page->items.front().event_id});
+    if (!source_event || !*source_event || (**history_detail).payload != (**source_event).payload)
+        return std::unexpected(!source_event ? source_event.error()
+                              : !*source_event ? core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                                   "Selected history event is absent from the event log")
+                                               : core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                                   "Inspector payload differs from its authoritative event"));
     return LazyTraversalResult{
         maximum_page_rows,
         std::chrono::duration<double, std::milli>(edit_finished - edit_started).count(),
         *chunk_rows_before,
         *chunk_rows_after,
-        *overlay_rows_after};
+        *overlay_rows_after,
+        *history_rows,
+        *history_fts_rows,
+        *history_storage_bytes,
+        std::chrono::duration<double, std::milli>(detail_finished - detail_started).count()};
 }
 
 /// Writes the non-machine-specific result summary next to the generated benchmark project.
@@ -354,15 +404,19 @@ validate_lazy_traversal(std::shared_ptr<event_store::AppendOnlyLog> log,
            << "  \"chunk_rows_before_single_edit\": " << edit_result.chunk_rows_before_edit << ",\n"
            << "  \"chunk_rows_after_single_edit\": " << edit_result.chunk_rows_after_edit << ",\n"
            << "  \"sparse_overlay_rows_after_single_edit\": " << edit_result.overlay_rows_after_edit << ",\n"
+           << "  \"event_history_rows\": " << edit_result.event_history_rows << ",\n"
+           << "  \"event_history_fts_rows\": " << edit_result.event_history_fts_rows << ",\n"
+           << "  \"event_history_storage_bytes_dbstat\": " << edit_result.event_history_storage_bytes << ",\n"
+           << "  \"history_detail_lookup_milliseconds\": " << edit_result.history_detail_lookup_milliseconds << ",\n"
            << "  \"elapsed_milliseconds\": " << elapsed_milliseconds << ",\n"
-           << "  \"query_oracle\": \"pinned SQLite chunk-candidate traversal plus exact ListingStateChanged compatibility payload\"\n}\n";
+           << "  \"query_oracle\": \"pinned SQLite chunk-candidate traversal plus canonical instruction snapshot\"\n}\n";
     report.flush();
     return report.good();
 }
 
 /// Generates one bounded synthetic import, reopens its event log, and verifies every exact chunk lookup.
 /// @param options Validated instruction count and build-tree output root.
-/// @return Zero after all scopes and legacy query snapshots validate; otherwise prints one actionable diagnostic.
+/// @return Zero after all scopes and canonical query snapshots validate; otherwise prints one actionable diagnostic.
 [[nodiscard]] int run_import_benchmark(const ImportBenchmarkOptions& options) {
     constexpr std::uint64_t base_address{0x140000000ULL};
     // Consecutive one-byte instructions fill each address scope to its maximum legal record density.

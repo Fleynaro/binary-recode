@@ -131,6 +131,77 @@ TEST(RuntimeInfrastructureTest, EventLogRecoversIncompleteTail) {
     std::filesystem::remove_all(directory, error);
 }
 
+/// Verifies selected history lookup follows stable event identity after a rewritten log changes physical offsets.
+TEST(RuntimeInfrastructureTest, EventLogResolvesSelectedEventsFromRebuiltIdentityIndex) {
+    const auto directory = temporary_project_path("event-id-index");
+    const core::ProjectId project{"event-id-index-project"};
+    const core::CorrelationId correlation{"event-id-index-correlation"};
+    const auto make_event = [&](std::string aggregate_id, std::string idempotency_key, std::string payload) {
+        return core::events::EventDraft{project, "history", std::move(aggregate_id), "HistoryRecordChanged", 1U,
+                                        correlation, std::nullopt, "runtime-test", std::move(idempotency_key),
+                                        std::move(payload)};
+    };
+    const auto create_log_variant = [&](const std::filesystem::path& path, std::string prefix_payload) {
+        auto opened = event_store::AppendOnlyLog::open(path);
+        EXPECT_TRUE(opened);
+        if (!opened)
+            return core::EventId{};
+        auto prefix = make_event("prefix", "prefix-key", std::move(prefix_payload));
+        const auto prefix_result = (*opened)->append(project, std::span{&prefix, 1U});
+        EXPECT_TRUE(prefix_result);
+        if (!prefix_result)
+            return core::EventId{};
+        auto selected = make_event("selected", "selected-key", "value=authoritative;");
+        const auto selected_result = (*opened)->append(project, std::span{&selected, 1U});
+        EXPECT_TRUE(selected_result);
+        if (!selected_result)
+            return core::EventId{};
+        const auto event_id = selected_result->batch.events.front().event_id;
+        (*opened)->close();
+        return event_id;
+    };
+
+    const auto before_path = directory / "before-merge.log";
+    const auto after_path = directory / "after-merge.log";
+    const auto selected_id = create_log_variant(before_path, "value=x;");
+    ASSERT_FALSE(selected_id.value().empty());
+    const auto relocated_id = create_log_variant(after_path, "value=" + std::string(8192U, 'x') + ";");
+    ASSERT_EQ(relocated_id, selected_id);
+
+    auto reopened = event_store::AppendOnlyLog::open(after_path);
+    ASSERT_TRUE(reopened);
+    const auto selected = (*reopened)->read_event(project, selected_id);
+    ASSERT_TRUE(selected);
+    ASSERT_TRUE(*selected);
+    EXPECT_EQ((**selected).event_id, selected_id);
+    EXPECT_EQ((**selected).global_sequence, 2U);
+    EXPECT_EQ((**selected).aggregate_id, "selected");
+    EXPECT_EQ((**selected).payload, "value=authoritative;");
+    const auto absent = (*reopened)->read_event(project, core::EventId{"event-not-present"});
+    ASSERT_TRUE(absent);
+    EXPECT_FALSE(*absent);
+
+    // Corrupting a selected frame after open must be caught by its stored frame checksum before payload use.
+    {
+        std::fstream bytes(after_path, std::ios::binary | std::ios::in | std::ios::out);
+        ASSERT_TRUE(bytes);
+        bytes.seekg(-1, std::ios::end);
+        char last_byte{};
+        bytes.get(last_byte);
+        ASSERT_TRUE(bytes);
+        bytes.seekp(-1, std::ios::end);
+        bytes.put(static_cast<char>(last_byte ^ 0x01));
+        bytes.close();
+        ASSERT_TRUE(bytes);
+    }
+    const auto corrupted = (*reopened)->read_event(project, selected_id);
+    ASSERT_FALSE(corrupted);
+    EXPECT_EQ(corrupted.error().code, core::DiagnosticCode::event_corrupt);
+
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+}
+
 /// Verifies a global-sequence tail read skips older records while retaining only the requested project's suffix.
 TEST(RuntimeInfrastructureTest, EventLogTailReadReturnsOnlyTheRequestedProjectSuffix) {
     const auto directory = temporary_project_path("tail-sequence-read");

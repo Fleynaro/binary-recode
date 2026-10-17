@@ -1,9 +1,10 @@
-// Module purpose: This module persists event identities, payloads, checkpoints, and materialized software-model rows in
-// SQLite so projection state can be recovered durably.
+// Module purpose: This module persists event identities, searchable history metadata, checkpoints, and materialized
+// software-model rows in SQLite so current projection state can be queried and rebuilt from the authoritative event log.
 export module recode.runtime.storage.projection;
 
 import std;
 import recode.core;
+import recode.core.contracts.event_store;
 import recode.core.contracts.projection;
 import recode.core.events.event;
 import recode.runtime.storage.sqlite_connection;
@@ -38,11 +39,13 @@ public:
     /// @param path Filesystem path of the selected artifact or resource.
     /// @param connection_options Optional SQLite settings for reproducible storage measurements.
     /// @param object_store Project-local immutable objects used to materialize object-backed listing events.
+    /// @param event_store Authoritative history reader used only for selected details and preceding type facts.
     explicit SqliteProjectionStore(std::filesystem::path path,
                                    SqliteConnectionOptions connection_options = {},
-                                   std::shared_ptr<storage_objects::ObjectStore> object_store = {})
+                                   std::shared_ptr<storage_objects::ObjectStore> object_store = {},
+                                   std::shared_ptr<core::contracts::IEventStore> event_store = {})
         : path_(std::move(path)), connection_options_(std::move(connection_options)),
-          object_store_(std::move(object_store)) {}
+          object_store_(std::move(object_store)), event_store_(std::move(event_store)) {}
 
     /// Opens the database and initializes the durable projection schema.
     /// @param project Project identity that scopes this operation.
@@ -62,8 +65,6 @@ public:
             "CREATE TABLE IF NOT EXISTS projection_checkpoint(project_id TEXT PRIMARY KEY, sequence INTEGER NOT NULL);"
             "CREATE TABLE IF NOT EXISTS applied_events(event_id TEXT PRIMARY KEY, sequence INTEGER NOT NULL, "
             "event_type TEXT NOT NULL);"
-            "CREATE TABLE IF NOT EXISTS projection_events(event_id TEXT PRIMARY KEY, sequence INTEGER NOT NULL, "
-            "event_type TEXT NOT NULL, source_service TEXT NOT NULL, payload TEXT NOT NULL);"
             "CREATE TABLE IF NOT EXISTS event_history(project_id TEXT NOT NULL, event_id TEXT NOT NULL, "
             "sequence_key TEXT NOT NULL, created_key TEXT NOT NULL, aggregate_kind TEXT NOT NULL, "
             "aggregate_id TEXT NOT NULL, event_type TEXT NOT NULL, schema_version TEXT NOT NULL, "
@@ -143,6 +144,27 @@ public:
             span.attribute("recode.storage.sqlite.failure_stage", "create_schema");
             span.fail(schema.error(), "create_schema");
             return std::unexpected(schema.error());
+        }
+        // Event payloads remain authoritative in events.log and retained objects; the old SQLite payload copy is
+        // disposable projection data, so remove it and compact reclaimed pages instead of retaining a second store.
+        const auto payload_copy = connection_->query_text_rows(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='projection_events';", {});
+        if (!payload_copy) {
+            span.attribute("recode.storage.sqlite.failure_stage", "inspect_redundant_payload_table");
+            span.fail(payload_copy.error(), "inspect_redundant_payload_table");
+            return std::unexpected(payload_copy.error());
+        }
+        if (!payload_copy->empty()) {
+            if (const auto removed = connection_->execute("DROP TABLE projection_events;"); !removed) {
+                span.attribute("recode.storage.sqlite.failure_stage", "drop_redundant_payload_table");
+                span.fail(removed.error(), "drop_redundant_payload_table");
+                return std::unexpected(removed.error());
+            }
+            if (const auto compacted = connection_->execute("VACUUM;"); !compacted) {
+                span.attribute("recode.storage.sqlite.failure_stage", "reclaim_redundant_payload_pages");
+                span.fail(compacted.error(), "reclaim_redundant_payload_pages");
+                return std::unexpected(compacted.error());
+            }
         }
         constexpr std::int64_t listing_schema_version{1};
         const std::vector<SqliteParameter> listing_version_values{project.value(), listing_schema_version};
@@ -1267,16 +1289,6 @@ private:
             !inserted)
             return fail(inserted.error());
 
-        const std::vector<SqliteParameter> event_record_values{
-            event.event_id.value(), sqlite_integer_or_text(std::to_string(event.global_sequence)), event.event_type,
-            event.source_service, event.payload};
-        if (const auto recorded = connection_->execute_cached(
-                "INSERT OR IGNORE INTO projection_events(event_id,sequence,event_type,source_service,payload) "
-                "VALUES(?,?,?,?,?);",
-                event_record_values);
-            !recorded)
-            return fail(recorded.error());
-
         auto fields = history_fields(event.event_type, event.schema_version, event.payload);
         std::vector<core::events::EventHistoryField> previous_type_fields;
         bool previous_type_was_removed = false;
@@ -1574,7 +1586,7 @@ public:
         return result;
     }
 
-    /// Loads the complete technical envelope payload for one exact event selection.
+    /// Loads one selected event from authoritative history and exposes its complete canonical payload.
     /// @param event_id Stable event identity selected by the history list.
     /// @param snapshot_sequence Sequence watermark from the list page that supplied the selection.
     /// @return Inspector detail, or an empty optional when the event falls outside that immutable snapshot.
@@ -1588,17 +1600,15 @@ public:
         auto rows = connection_->query_text_rows(
             "SELECT h.event_id,h.sequence_key,h.created_key,h.aggregate_kind,h.aggregate_id,h.event_type,"
             "h.schema_version,h.correlation_id,h.causation_id,h.source_service,h.idempotency_key,h.payload_length,"
-            "h.checksum,h.search_text,h.title,h.summary,h.description,h.operation_id,"
-            "substr(p.payload,1,65536) FROM event_history h JOIN "
-            "projection_events p ON p.event_id=h.event_id WHERE h.project_id=? AND h.event_id=? AND "
-            "h.sequence_key<=? LIMIT 1;",
+            "h.checksum,h.search_text,h.title,h.summary,h.description,h.operation_id "
+            "FROM event_history h WHERE h.project_id=? AND h.event_id=? AND h.sequence_key<=? LIMIT 1;",
             values);
         if (!rows)
             return std::unexpected(rows.error());
         if (rows->empty())
             return std::optional<core::events::EventHistoryDetail>{};
         const auto& row = rows->front();
-        if (row.size() != 19U)
+        if (row.size() != 18U)
             return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
                                                      "SQLite event detail row has an unexpected shape"));
         auto sequence = parse_decimal(row[1]);
@@ -1630,14 +1640,43 @@ public:
         summary.description = row[16];
         if (!row[17].empty())
             summary.operation_id = row[17];
+        if (!event_store_)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure,
+                "The selected event payload cannot be loaded without the authoritative event store",
+                "Open the project with its event log attached to the SQLite history projection."));
+        auto authoritative = event_store_->read_event(*project_, core::EventId{summary.event_id});
+        if (!authoritative)
+            return std::unexpected(authoritative.error());
+        if (!*authoritative)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt,
+                "The selected history row has no matching event in authoritative storage",
+                "Rebuild the disposable history projection from the active event log."));
+        const auto& source_event = **authoritative;
+        const auto source_causation = source_event.causation
+                                          ? std::optional<std::string>{source_event.causation->value()}
+                                          : std::nullopt;
+        if (source_event.event_id.value() != summary.event_id || source_event.project != *project_ ||
+            source_event.global_sequence != summary.global_sequence || source_event.created_at != summary.created_at ||
+            source_event.aggregate_kind != summary.aggregate_kind || source_event.aggregate_id != summary.aggregate_id ||
+            source_event.event_type != summary.event_type || source_event.schema_version != summary.schema_version ||
+            source_event.correlation.value() != summary.correlation_id || source_causation != summary.causation_id ||
+            source_event.source_service != summary.source_service ||
+            source_event.idempotency_key != summary.idempotency_key ||
+            source_event.payload_length != summary.payload_length || source_event.checksum != summary.checksum ||
+            source_event.payload.size() != summary.payload_length)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt,
+                "The selected SQLite history metadata does not match its authoritative event",
+                "Rebuild the disposable history projection from the active event log."));
         core::events::EventHistoryDetail detail;
         detail.summary = std::move(summary);
-        detail.payload = row[18];
+        detail.payload = source_event.payload;
         detail.payload_encoding = history_payload_encoding(detail.summary.event_type);
-        const bool payload_complete = detail.payload.size() == detail.summary.payload_length;
         detail.fields = history_fields(detail.summary.event_type, detail.summary.schema_version, detail.payload);
         const bool decoder_supported = detail.payload_encoding != "opaque";
-        detail.details_availability = !decoder_supported ? "unsupported" : payload_complete ? "available" : "partial";
+        detail.details_availability = decoder_supported ? "available" : "unsupported";
         return std::optional<core::events::EventHistoryDetail>{std::move(detail)};
     }
 
@@ -1811,8 +1850,7 @@ private:
         const std::vector<std::string> values{project_->value(), event.aggregate_kind, event.aggregate_id,
                                               padded_decimal(event.global_sequence)};
         const auto rows = connection_->query_text_rows(
-            "SELECT h.event_type,h.schema_version,p.payload FROM event_history h "
-            "JOIN projection_events p ON p.event_id=h.event_id WHERE h.project_id=? AND h.aggregate_kind=? AND "
+            "SELECT h.event_id,h.event_type,h.schema_version FROM event_history h WHERE h.project_id=? AND h.aggregate_kind=? AND "
             "h.aggregate_id=? AND h.sequence_key<? AND h.event_type IN ('TypeStateChanged','TypeRemoved') "
             "ORDER BY h.sequence_key DESC LIMIT 1;",
             values);
@@ -1820,52 +1858,29 @@ private:
             return std::unexpected(rows.error());
         if (rows->empty())
             return std::optional<std::pair<std::string, std::vector<core::events::EventHistoryField>>>{};
+        if (!event_store_)
+            return std::optional<std::pair<std::string, std::vector<core::events::EventHistoryField>>>{};
         const auto& row = rows->front();
         if (row.size() != 3U)
             return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
                                                      "SQLite type history row has an unexpected shape"));
-        const auto schema_version = parse_decimal(row[1]);
+        const auto schema_version = parse_decimal(row[2]);
         if (!schema_version || *schema_version > std::numeric_limits<std::uint32_t>::max())
             return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
                                                      "SQLite type history schema version is malformed"));
-        auto fields = history_fields(row[0], static_cast<std::uint32_t>(*schema_version), row[2]);
+        auto prior = event_store_->read_event(*project_, core::EventId{row[0]});
+        if (!prior)
+            return std::unexpected(prior.error());
+        if (!*prior || (**prior).global_sequence >= event.global_sequence || (**prior).event_type != row[1] ||
+            (**prior).schema_version != *schema_version || (**prior).aggregate_kind != event.aggregate_kind ||
+            (**prior).aggregate_id != event.aggregate_id)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt,
+                "The preceding type-history row does not match its authoritative event",
+                "Rebuild the disposable type-history projection from the active event log."));
+        auto fields = history_fields(row[1], static_cast<std::uint32_t>(*schema_version), (**prior).payload);
         return std::optional<std::pair<std::string, std::vector<core::events::EventHistoryField>>>{
-            std::in_place, row[0], std::move(fields)};
-    }
-
-    /// Loads an earlier typed event for a bounded, exact aggregate reference during event projection.
-    /// @param aggregate_kind Aggregate namespace that owns the requested immutable record.
-    /// @param aggregate_id Stable record identity named by the current event.
-    /// @param event_type Exact schema event spelling expected for the historical record.
-    /// @param before_sequence Exclusive upper sequence bound that keeps replay explanations deterministic.
-    /// @return Decoded facts from the latest matching event, or an empty vector when the reference is unavailable.
-    [[nodiscard]] core::Result<std::vector<core::events::EventHistoryField>> previous_event_fields(
-        std::string_view aggregate_kind, std::string_view aggregate_id, std::string_view event_type,
-        std::uint64_t before_sequence) const {
-        if (!connection_ || !project_)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
-                                                     "SQLite project history is not open"));
-        const std::vector<std::string> values{project_->value(), std::string{aggregate_kind},
-                                              std::string{aggregate_id}, std::string{event_type},
-                                              padded_decimal(before_sequence)};
-        const auto rows = connection_->query_text_rows(
-            "SELECT h.schema_version,p.payload FROM event_history h JOIN projection_events p ON p.event_id=h.event_id "
-            "WHERE h.project_id=? AND h.aggregate_kind=? AND h.aggregate_id=? AND h.event_type=? AND "
-            "h.sequence_key<? ORDER BY h.sequence_key DESC LIMIT 1;",
-            values);
-        if (!rows)
-            return std::unexpected(rows.error());
-        if (rows->empty())
-            return std::vector<core::events::EventHistoryField>{};
-        const auto& row = rows->front();
-        if (row.size() != 2U)
-            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
-                                                     "SQLite related event row has an unexpected shape"));
-        const auto schema_version = parse_decimal(row[0]);
-        if (!schema_version || *schema_version > std::numeric_limits<std::uint32_t>::max())
-            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
-                                                     "SQLite related event schema version is malformed"));
-        return history_fields(event_type, static_cast<std::uint32_t>(*schema_version), row[1]);
+            std::in_place, row[1], std::move(fields)};
     }
 
     /// Identifies durable event kinds whose payload contract is the escaped key/value codec.
@@ -2699,6 +2714,8 @@ private:
     SqliteConnectionOptions connection_options_;
     /// Immutable project objects resolved by durable listing-scope reducers.
     std::shared_ptr<storage_objects::ObjectStore> object_store_;
+    /// Authoritative event source used for on-demand payload hydration and preceding type snapshots.
+    std::shared_ptr<core::contracts::IEventStore> event_store_;
     /// SQLite connection used to read and persist the current projection.
     std::shared_ptr<SqliteConnection> connection_;
     /// Project identity that scopes this value or operation.

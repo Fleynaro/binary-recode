@@ -13,11 +13,14 @@ import recode.core;
 import recode.core.data_type;
 import recode.core.events.event;
 import recode.core.events.type;
+import recode.runtime.event_store.log;
 import recode.runtime.storage.projection;
 import recode.runtime.storage.sqlite_connection;
 
 namespace recode::runtime::tests {
 namespace {
+
+namespace event_store = recode::runtime::event_store;
 
 /// Creates a clean temporary directory for one isolated SQLite history test.
 /// @param suffix Unique filesystem-safe fixture suffix.
@@ -30,30 +33,20 @@ namespace {
     return path;
 }
 
-/// Converts a production event draft to a deterministic committed envelope for direct projection-store coverage.
+/// Appends one production draft to the authoritative log and applies its committed envelope to the history projection.
+/// @param log Open event store that assigns the stable event identity and retains the canonical payload.
+/// @param projection_store Open SQLite materialization receiving the same committed envelope.
 /// @param draft Valid event facts produced by the owning event factory.
-/// @param sequence Monotonic project sequence assigned to this fixture event.
-/// @param event_id Unique event identity used by the SQLite projection's idempotency guard.
-/// @return Complete envelope with payload length and checksum matching the serialized draft.
-[[nodiscard]] core::events::EventEnvelope make_event_history_envelope(core::events::EventDraft draft,
-                                                                      std::uint64_t sequence,
-                                                                      std::string event_id) {
-    core::events::EventEnvelope event;
-    event.event_id = core::EventId{std::move(event_id)};
-    event.global_sequence = sequence;
-    event.project = std::move(draft.project);
-    event.aggregate_kind = std::move(draft.aggregate_kind);
-    event.aggregate_id = std::move(draft.aggregate_id);
-    event.event_type = std::move(draft.event_type);
-    event.schema_version = draft.schema_version;
-    event.created_at = sequence;
-    event.correlation = std::move(draft.correlation);
-    event.causation = std::move(draft.causation);
-    event.source_service = std::move(draft.source_service);
-    event.idempotency_key = std::move(draft.idempotency_key);
-    event.payload_length = draft.payload.size();
-    event.checksum = core::events::checksum(draft.payload);
-    event.payload = std::move(draft.payload);
+/// @return The exact committed envelope or the first log/projection diagnostic.
+[[nodiscard]] core::Result<core::events::EventEnvelope> append_event_history_event(
+    event_store::AppendOnlyLog& log, storage::SqliteProjectionStore& projection_store,
+    const core::events::EventDraft& draft) {
+    const auto appended = log.append(draft.project, std::span{&draft, 1U});
+    if (!appended)
+        return std::unexpected(appended.error());
+    const auto& event = appended->batch.events.front();
+    if (const auto persisted = projection_store.persist(event); !persisted)
+        return std::unexpected(persisted.error());
     return event;
 }
 
@@ -64,7 +57,9 @@ TEST(RuntimeInfrastructureTest, EventHistoryDescriptionExplainsTypeSnapshotChang
     const auto directory = temporary_event_history_path("type-diff");
     const core::ProjectId project{"event-description-type-project"};
     const core::CorrelationId correlation{"event-description-type-correlation"};
-    storage::SqliteProjectionStore projection_store{directory / "projection.sqlite"};
+    auto opened_log = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(opened_log);
+    storage::SqliteProjectionStore projection_store{directory / "projection.sqlite", {}, {}, *opened_log};
     ASSERT_TRUE(projection_store.open(project));
 
     core::DataTypeDescriptor type;
@@ -83,9 +78,9 @@ TEST(RuntimeInfrastructureTest, EventHistoryDescriptionExplainsTypeSnapshotChang
     member.length = 4U;
     member.ordinal = 0U;
     type.fields.push_back(member);
-    const auto initial = make_event_history_envelope(
-        core::events::type_state_changed(project, type, correlation), 1U, "type-description-initial");
-    ASSERT_TRUE(projection_store.persist(initial));
+    const auto initial = append_event_history_event(
+        **opened_log, projection_store, core::events::type_state_changed(project, type, correlation));
+    ASSERT_TRUE(initial);
 
     auto initial_page = projection_store.event_history_page(core::events::EventHistoryFilter{
         .target_kind = "type", .target_id = type.id, .page_size = 10U});
@@ -98,9 +93,11 @@ TEST(RuntimeInfrastructureTest, EventHistoryDescriptionExplainsTypeSnapshotChang
     type.revision = 2U;
     type.fields.front().name = "control";
     type.fields.front().bit_size = 8U;
-    const auto changed = make_event_history_envelope(
-        core::events::type_state_changed(project, type, correlation), 2U, "type-description-changed");
-    ASSERT_TRUE(projection_store.persist(changed));
+    // Each state transition is a distinct command, and the production idempotency key includes its correlation ID.
+    const core::CorrelationId changed_correlation{"event-description-type-change-correlation"};
+    const auto changed = append_event_history_event(
+        **opened_log, projection_store, core::events::type_state_changed(project, type, changed_correlation));
+    ASSERT_TRUE(changed) << (changed ? "" : changed.error().message);
     auto changed_page = projection_store.event_history_page(core::events::EventHistoryFilter{
         .target_kind = "type", .target_id = type.id, .page_size = 10U});
     ASSERT_TRUE(changed_page);
@@ -113,10 +110,11 @@ TEST(RuntimeInfrastructureTest, EventHistoryDescriptionExplainsTypeSnapshotChang
     ASSERT_TRUE(changed_detail);
     ASSERT_TRUE(*changed_detail);
     EXPECT_EQ((*changed_detail)->summary.description, changed_summary.description);
+    EXPECT_EQ((*changed_detail)->payload, changed->payload);
 
     // Reprojection sees the later materialized row, but its exclusive sequence lookup must retain the original prose.
-    ASSERT_TRUE(projection_store.persist(initial));
-    const auto replayed_initial = projection_store.event_history_detail(initial.event_id.value(),
+    ASSERT_TRUE(projection_store.persist(*initial));
+    const auto replayed_initial = projection_store.event_history_detail(initial->event_id.value(),
                                                                         changed_page->snapshot_sequence);
     ASSERT_TRUE(replayed_initial);
     ASSERT_TRUE(*replayed_initial);
@@ -143,8 +141,8 @@ TEST(RuntimeInfrastructureTest, EventHistoryDescriptionExplainsTypeSnapshotChang
                                           "type",
                                           "legacy-type-state-v1",
                                           core::events::encode_fields(legacy_fields)};
-    ASSERT_TRUE(projection_store.persist(
-        make_event_history_envelope(std::move(legacy_draft), 3U, "legacy-type-state-v1")));
+    const auto legacy_event = append_event_history_event(**opened_log, projection_store, legacy_draft);
+    ASSERT_TRUE(legacy_event);
     legacy_type.revision = 1U;
     core::DataTypeField legacy_member;
     legacy_member.id = "legacy-field-stable-id";
@@ -153,8 +151,9 @@ TEST(RuntimeInfrastructureTest, EventHistoryDescriptionExplainsTypeSnapshotChang
     legacy_member.offset = 0U;
     legacy_member.length = 4U;
     legacy_type.fields.push_back(legacy_member);
-    ASSERT_TRUE(projection_store.persist(make_event_history_envelope(
-        core::events::type_state_changed(project, legacy_type, correlation), 4U, "legacy-type-state-v2")));
+    const auto legacy_update = append_event_history_event(
+        **opened_log, projection_store, core::events::type_state_changed(project, legacy_type, correlation));
+    ASSERT_TRUE(legacy_update);
     const auto legacy_page = projection_store.event_history_page(core::events::EventHistoryFilter{
         .target_kind = "type", .target_id = legacy_type.id, .page_size = 10U});
     ASSERT_TRUE(legacy_page);
@@ -167,21 +166,15 @@ TEST(RuntimeInfrastructureTest, EventHistoryDescriptionExplainsTypeSnapshotChang
     std::filesystem::remove_all(directory, error);
 }
 
-/// Verifies old SQLite schemas migrate and complete scoped reference sets materialize atomically and observably.
-TEST(RuntimeInfrastructureTest, AnalyzerReferenceSetsMigrateAndMaterializeInSqlite) {
+/// Verifies complete scoped reference sets materialize atomically and remain inspectable from authoritative events.
+TEST(RuntimeInfrastructureTest, AnalyzerReferenceSetsMaterializeInSqlite) {
     const auto directory = temporary_event_history_path("reference-set");
     const auto database_path = directory / "projection.sqlite";
-    {
-        const auto old_database = storage::SqliteConnection::open(database_path);
-        ASSERT_TRUE(old_database) << (old_database ? "" : old_database.error().message);
-        ASSERT_TRUE((*old_database)->execute(
-            "CREATE TABLE references_projection(entity_id TEXT PRIMARY KEY, source_address INTEGER NOT NULL, "
-            "target_address INTEGER NOT NULL, kind TEXT NOT NULL);"));
-    }
-
     const core::ProjectId project{"reference-set-sqlite-project"};
     const core::CorrelationId correlation{"reference-set-sqlite-correlation"};
-    storage::SqliteProjectionStore projection_store{database_path};
+    auto opened_log = event_store::AppendOnlyLog::open(directory / "events.log");
+    ASSERT_TRUE(opened_log);
+    storage::SqliteProjectionStore projection_store{database_path, {}, {}, *opened_log};
     ASSERT_TRUE(projection_store.open(project));
     constexpr std::string_view producer{"legacy.data-scalar-reference-profile"};
     const auto make_reference = [&](std::string_view scope, std::uint64_t target) {
@@ -206,14 +199,14 @@ TEST(RuntimeInfrastructureTest, AnalyzerReferenceSetsMigrateAndMaterializeInSqli
         project, "resource-a", std::string{producer}, "legacy-reference-profile.v1:test", "readset-a", first_scope,
         correlation);
     ASSERT_TRUE(first_draft) << (first_draft ? "" : first_draft.error().message);
-    const auto first_event = make_event_history_envelope(std::move(*first_draft), 1U, "reference-set-sqlite-a");
-    ASSERT_TRUE(projection_store.persist(first_event));
+    const auto first_event = append_event_history_event(**opened_log, projection_store, *first_draft);
+    ASSERT_TRUE(first_event);
     const auto second_draft = core::events::analyzer_reference_set_state_changed(
         project, "resource-b", std::string{producer}, "legacy-reference-profile.v1:test", "readset-b", second_scope,
         correlation);
     ASSERT_TRUE(second_draft) << (second_draft ? "" : second_draft.error().message);
-    ASSERT_TRUE(projection_store.persist(
-        make_event_history_envelope(std::move(*second_draft), 2U, "reference-set-sqlite-b")));
+    const auto second_event = append_event_history_event(**opened_log, projection_store, *second_draft);
+    ASSERT_TRUE(second_event);
 
     const auto connection = storage::SqliteConnection::open(database_path);
     ASSERT_TRUE(connection) << (connection ? "" : connection.error().message);
@@ -247,7 +240,7 @@ TEST(RuntimeInfrastructureTest, AnalyzerReferenceSetsMigrateAndMaterializeInSqli
     ASSERT_EQ(history_page->items.size(), 2U);
     EXPECT_EQ(history_page->items.back().title, "Update analyzer references");
     EXPECT_NE(history_page->items.back().description.find("1 analyzer reference"), std::string::npos);
-    const auto detail = projection_store.event_history_detail(first_event.event_id.value(), 2U);
+    const auto detail = projection_store.event_history_detail(first_event->event_id.value(), 2U);
     ASSERT_TRUE(detail);
     ASSERT_TRUE(*detail);
     EXPECT_EQ((*detail)->payload_encoding, "recode-fields-v1");
@@ -277,13 +270,33 @@ TEST(RuntimeInfrastructureTest, AnalyzerReferenceSetsMigrateAndMaterializeInSqli
         project, "resource-a", std::string{producer}, "legacy-reference-profile.v1:empty", "readset-empty",
         empty_set, correlation);
     ASSERT_TRUE(empty_draft) << (empty_draft ? "" : empty_draft.error().message);
-    ASSERT_TRUE(projection_store.persist(
-        make_event_history_envelope(std::move(*empty_draft), 3U, "reference-set-sqlite-empty")));
+    const auto empty_event = append_event_history_event(**opened_log, projection_store, *empty_draft);
+    ASSERT_TRUE(empty_event);
     const auto retained_rows = (*connection)->query_text_rows(
         "SELECT resource_scope FROM references_projection ORDER BY resource_scope;");
     ASSERT_TRUE(retained_rows) << (retained_rows ? "" : retained_rows.error().message);
     ASSERT_EQ(retained_rows->size(), 1U);
     EXPECT_EQ(retained_rows->front().front(), "resource-b");
+
+    // Large selected events must remain exact even though paginated metadata and decoded samples stay compact.
+    std::vector<core::Reference> large_scope;
+    large_scope.reserve(1200U);
+    for (std::uint64_t index = 0U; index < 1200U; ++index)
+        large_scope.push_back(make_reference("resource-c", 0x100000U + index));
+    const auto large_draft = core::events::analyzer_reference_set_state_changed(
+        project, "resource-c", std::string{producer}, "legacy-reference-profile.v1:large", "readset-large",
+        large_scope, core::CorrelationId{"event-history-large-payload-correlation"});
+    ASSERT_TRUE(large_draft) << (large_draft ? "" : large_draft.error().message);
+    const auto large_event = append_event_history_event(**opened_log, projection_store, *large_draft);
+    ASSERT_TRUE(large_event);
+    ASSERT_GT(large_event->payload.size(), 65536U);
+    const auto large_detail = projection_store.event_history_detail(
+        large_event->event_id.value(), large_event->global_sequence);
+    ASSERT_TRUE(large_detail);
+    ASSERT_TRUE(*large_detail);
+    EXPECT_EQ((*large_detail)->payload, large_event->payload);
+    EXPECT_EQ((*large_detail)->details_availability, "available");
+    EXPECT_LT((*large_detail)->fields.size(), 64U);
 
     std::error_code error;
     std::filesystem::remove_all(directory, error);

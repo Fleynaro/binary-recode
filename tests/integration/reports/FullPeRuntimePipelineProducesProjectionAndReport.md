@@ -138,114 +138,114 @@
 | ProjectInputsChanged | 1 |
 | SymbolStateChanged | 56 |
 
-### SQLite Event Records
+### SQLite Event History
 
 - Total rows: 106
 - Rows shown: 100
 - Sampling: stable-random
 
-| Sequence | Event type | Service | Payload |
+| Sequence | Event type | Service | Summary |
 | --- | --- | --- | --- |
-| 1 | ProjectCreated | runtime | project=architecture-integration; |
-| 2 | ProjectInputsChanged | pe_loader | artifact=integration-input;name=fixture.exe;format=PE;locator=<services/analyzers/tests/data/test... |
-| 3 | MemoryStateChanged | pe_loader | id=memory-0;space=ram;start=5368709120;end=5368710143;name=Headers;r=1;w=0;x=0; |
-| 4 | MemoryStateChanged | pe_loader | id=memory-1;space=ram;start=5368713216;end=5368716799;name=.text;r=1;w=0;x=1; |
-| 5 | MemoryStateChanged | pe_loader | id=memory-2;space=ram;start=5368717312;end=5368720895;name=.rdata;r=1;w=0;x=0; |
-| 6 | MemoryStateChanged | pe_loader | id=memory-3;space=ram;start=5368721408;end=5368721919;name=.data;r=1;w=1;x=0; |
-| 7 | MemoryStateChanged | pe_loader | id=memory-4;space=ram;start=5368725504;end=5368726015;name=.pdata;r=1;w=0;x=0; |
-| 8 | MemoryStateChanged | pe_loader | id=memory-5;space=ram;start=5368729600;end=5368730623;name=.rsrc;r=1;w=0;x=0; |
-| 9 | MemoryStateChanged | pe_loader | id=memory-6;space=ram;start=5368733696;end=5368734207;name=.reloc;r=1;w=0;x=0; |
-| 10 | SymbolStateChanged | symbol | id=export-1;address=5368713328;address_space=ram;external_identity=;name=?add@Calculator@demangle... |
-| 11 | SymbolStateChanged | symbol | id=export-2;address=5368713392;address_space=ram;external_identity=;name=?combine@overload_fixtur... |
-| 12 | SymbolStateChanged | symbol | id=export-3;address=5368713408;address_space=ram;external_identity=;name=?combine@overload_fixtur... |
-| 13 | SymbolStateChanged | symbol | id=export-4;address=5368713360;address_space=ram;external_identity=;name=?scale@Calculator@demang... |
-| 14 | SymbolStateChanged | symbol | id=export-5;address=5368714080;address_space=ram;external_identity=;name=abort_path_one;namespace... |
-| 15 | SymbolStateChanged | symbol | id=export-6;address=5368714176;address_space=ram;external_identity=;name=abort_path_three;namespa... |
-| 16 | SymbolStateChanged | symbol | id=export-7;address=5368714128;address_space=ram;external_identity=;name=abort_path_two;namespace... |
-| 17 | SymbolStateChanged | symbol | id=export-8;address=5368713440;address_space=ram;external_identity=;name=callback_add;namespace=;... |
-| 19 | SymbolStateChanged | symbol | id=export-10;address=5368713456;address_space=ram;external_identity=;name=callback_rotate;namespa... |
-| 20 | SymbolStateChanged | symbol | id=export-11;address=5368714048;address_space=ram;external_identity=;name=engine_abort;namespace=... |
-| 21 | SymbolStateChanged | symbol | id=export-12;address=5368718008;address_space=ram;external_identity=;name=engine_au;namespace=;ki... |
-| 22 | SymbolStateChanged | symbol | id=export-13;address=5368717360;address_space=ram;external_identity=;name=engine_banner;namespace... |
-| 23 | SymbolStateChanged | symbol | id=export-14;address=5368717744;address_space=ram;external_identity=;name=engine_callbacks;namesp... |
-| 25 | SymbolStateChanged | symbol | id=export-16;address=5368717472;address_space=ram;external_identity=;name=engine_difficulty_level... |
-| 26 | SymbolStateChanged | symbol | id=export-17;address=5368717408;address_space=ram;external_identity=;name=engine_format;namespace... |
-| 27 | SymbolStateChanged | symbol | id=export-18;address=5368717808;address_space=ram;external_identity=;name=engine_gif;namespace=;k... |
-| 28 | SymbolStateChanged | symbol | id=export-19;address=5368721456;address_space=ram;external_identity=;name=engine_global_ticks;nam... |
-| 29 | SymbolStateChanged | symbol | id=export-20;address=5368717976;address_space=ram;external_identity=;name=engine_midi;namespace=;... |
-| 30 | SymbolStateChanged | symbol | id=export-21;address=5368717460;address_space=ram;external_identity=;name=engine_non_ascii;namesp... |
-| 31 | SymbolStateChanged | symbol | id=export-22;address=5368717856;address_space=ram;external_identity=;name=engine_png;namespace=;k... |
-| 32 | SymbolStateChanged | symbol | id=export-23;address=5368717784;address_space=ram;external_identity=;name=engine_pointer_data;nam... |
-| 33 | SymbolStateChanged | symbol | id=export-24;address=5368721408;address_space=ram;external_identity=;name=engine_selector;namespa... |
-| 34 | SymbolStateChanged | symbol | id=export-25;address=5368717436;address_space=ram;external_identity=;name=engine_short;namespace=... |
-| 35 | SymbolStateChanged | symbol | id=export-26;address=5368721452;address_space=ram;external_identity=;name=engine_state;namespace=... |
-| 36 | SymbolStateChanged | symbol | id=export-27;address=5368717776;address_space=ram;external_identity=;name=engine_table_sentinel;n... |
-| 37 | SymbolStateChanged | symbol | id=export-28;address=5368714448;address_space=ram;external_identity=;name=engine_tick;namespace=;... |
-| 38 | SymbolStateChanged | symbol | id=export-29;address=5368717448;address_space=ram;external_identity=;name=engine_unterminated;nam... |
-| 39 | SymbolStateChanged | symbol | id=export-30;address=5368717928;address_space=ram;external_identity=;name=engine_wave;namespace=;... |
-| 40 | SymbolStateChanged | symbol | id=export-31;address=5368713216;address_space=ram;external_identity=;name=filler_engine_a;namespa... |
-| 41 | SymbolStateChanged | symbol | id=export-32;address=5368713248;address_space=ram;external_identity=;name=filler_engine_b;namespa... |
-| 42 | SymbolStateChanged | symbol | id=export-33;address=5368713280;address_space=ram;external_identity=;name=filler_engine_c;namespa... |
-| 43 | SymbolStateChanged | symbol | id=export-34;address=5368713312;address_space=ram;external_identity=;name=filler_engine_d;namespa... |
-| 44 | SymbolStateChanged | symbol | id=export-35;address=5368715344;address_space=ram;external_identity=;name=fixture_entry;namespace... |
-| 45 | SymbolStateChanged | symbol | id=export-36;address=5368713872;address_space=ram;external_identity=;name=invoke_callback;namespa... |
-| 46 | SymbolStateChanged | symbol | id=export-37;address=5368713600;address_space=ram;external_identity=;name=mutual_alpha;namespace=... |
-| 47 | SymbolStateChanged | symbol | id=export-38;address=5368713648;address_space=ram;external_identity=;name=mutual_beta;namespace=;... |
-| 48 | SymbolStateChanged | symbol | id=export-39;address=5368713504;address_space=ram;external_identity=;name=overloaded_sum;namespac... |
-| 49 | SymbolStateChanged | symbol | id=export-40;address=5368713520;address_space=ram;external_identity=;name=overloaded_sum_float;na... |
-| 50 | SymbolStateChanged | symbol | id=export-41;address=5368713552;address_space=ram;external_identity=;name=recursive_score;namespa... |
-| 51 | SymbolStateChanged | symbol | id=export-42;address=5368714224;address_space=ram;external_identity=;name=resource_lookup;namespa... |
-| 53 | SymbolStateChanged | symbol | id=export-44;address=5368714016;address_space=ram;external_identity=;name=snapshot_damage;namespa... |
-| 54 | SymbolStateChanged | symbol | id=export-45;address=5368715248;address_space=ram;external_identity=;name=snapshot_eight_argument... |
-| 55 | SymbolStateChanged | symbol | id=export-46;address=5368715280;address_space=ram;external_identity=;name=snapshot_eight_argument... |
-| 56 | SymbolStateChanged | symbol | id=export-47;address=5368713824;address_space=ram;external_identity=;name=sparse_mode;namespace=;... |
-| 57 | SymbolStateChanged | symbol | id=export-48;address=5368713696;address_space=ram;external_identity=;name=switch_mode;namespace=;... |
-| 58 | SymbolStateChanged | symbol | id=export-49;address=5368714352;address_space=ram;external_identity=;name=system_calls;namespace=... |
-| 61 | SymbolStateChanged | symbol | id=export-52;address=5368715104;address_space=ram;external_identity=;name=update_packet_control_f... |
-| 62 | SymbolStateChanged | symbol | id=import-0;address=5368717312;address_space=ram;external_identity=KERNEL32.dll!GetTickCount;name... |
-| 63 | SymbolStateChanged | symbol | id=import-1;address=5368717320;address_space=ram;external_identity=KERNEL32.dll!ExitProcess;name=... |
-| 64 | SymbolStateChanged | symbol | id=import-2;address=5368717328;address_space=ram;external_identity=KERNEL32.dll!OutputDebugString... |
-| 65 | SymbolStateChanged | symbol | id=import-3;address=5368717344;address_space=ram;external_identity=USER32.dll!LoadStringW;name=Lo... |
-| 66 | ListingChunkPublished | sleigh | version=1;space=ram;module_id=integration-input;scope_start=5368709120;scope_end=5368971263;candi... |
-| 67 | FunctionStateChanged | sleigh | block.0.id=function-5368715344.block.0;block.0.instruction.0=5368715344;block.0.instruction.1=536... |
-| 68 | FunctionStateChanged | sleigh | block.0.id=function-5368713328.block.0;block.0.instruction.0=5368713328;block.0.instruction.1=536... |
-| 69 | FunctionStateChanged | sleigh | block.0.id=function-5368713392.block.0;block.0.instruction.0=5368713392;block.0.instruction.1=536... |
-| 70 | FunctionStateChanged | sleigh | block.0.id=function-5368713408.block.0;block.0.instruction.0=5368713408;block.0.instruction.1=536... |
-| 71 | FunctionStateChanged | sleigh | block.0.id=function-5368713360.block.0;block.0.instruction.0=5368713360;block.0.instruction.1=536... |
-| 72 | FunctionStateChanged | sleigh | block.0.id=function-5368714080.block.0;block.0.instruction.0=5368714080;block.0.instruction.1=536... |
-| 73 | FunctionStateChanged | sleigh | block.0.id=function-5368714176.block.0;block.0.instruction.0=5368714176;block.0.instruction.1=536... |
-| 74 | FunctionStateChanged | sleigh | block.0.id=function-5368714128.block.0;block.0.instruction.0=5368714128;block.0.instruction.1=536... |
-| 75 | FunctionStateChanged | sleigh | block.0.id=function-5368713440.block.0;block.0.instruction.0=5368713440;block.0.instruction.1=536... |
-| 76 | FunctionStateChanged | sleigh | block.0.id=function-5368713472.block.0;block.0.instruction.0=5368713472;block.0.instruction.1=536... |
-| 77 | FunctionStateChanged | sleigh | block.0.id=function-5368713456.block.0;block.0.instruction.0=5368713456;block.0.instruction.1=536... |
-| 78 | FunctionStateChanged | sleigh | block.0.id=function-5368714048.block.0;block.0.instruction.0=5368714048;block.0.instruction_count... |
-| 79 | FunctionStateChanged | sleigh | block.0.id=function-5368714448.block.0;block.0.instruction.0=5368714448;block.0.instruction.1=536... |
-| 80 | FunctionStateChanged | sleigh | block.0.id=function-5368713216.block.0;block.0.instruction.0=5368713216;block.0.instruction.1=536... |
-| 81 | FunctionStateChanged | sleigh | block.0.id=function-5368713248.block.0;block.0.instruction.0=5368713248;block.0.instruction.1=536... |
-| 82 | FunctionStateChanged | sleigh | block.0.id=function-5368713280.block.0;block.0.instruction.0=5368713280;block.0.instruction.1=536... |
-| 83 | FunctionStateChanged | sleigh | block.0.id=function-5368713312.block.0;block.0.instruction.0=5368713312;block.0.instruction.1=536... |
-| 84 | FunctionStateChanged | sleigh | block.0.id=function-5368713872.block.0;block.0.instruction.0=5368713872;block.0.instruction.1=536... |
-| 85 | FunctionStateChanged | sleigh | block.0.id=function-5368713600.block.0;block.0.instruction.0=5368713600;block.0.instruction.1=536... |
-| 86 | FunctionStateChanged | sleigh | block.0.id=function-5368713648.block.0;block.0.instruction.0=5368713648;block.0.instruction.1=536... |
-| 88 | FunctionStateChanged | sleigh | block.0.id=function-5368713520.block.0;block.0.instruction.0=5368713520;block.0.instruction.1=536... |
-| 89 | FunctionStateChanged | sleigh | block.0.id=function-5368713552.block.0;block.0.instruction.0=5368713552;block.0.instruction.1=536... |
-| 90 | FunctionStateChanged | sleigh | block.0.id=function-5368714224.block.0;block.0.instruction.0=5368714224;block.0.instruction.1=536... |
-| 91 | FunctionStateChanged | sleigh | block.0.id=function-5368714416.block.0;block.0.instruction.0=5368714416;block.0.instruction.1=536... |
-| 92 | FunctionStateChanged | sleigh | block.0.id=function-5368714016.block.0;block.0.instruction.0=5368714016;block.0.instruction.1=536... |
-| 93 | FunctionStateChanged | sleigh | block.0.id=function-5368715248.block.0;block.0.instruction.0=5368715248;block.0.instruction.1=536... |
-| 94 | FunctionStateChanged | sleigh | block.0.id=function-5368715280.block.0;block.0.instruction.0=5368715280;block.0.instruction.1=536... |
-| 95 | FunctionStateChanged | sleigh | block.0.id=function-5368713824.block.0;block.0.instruction.0=5368713824;block.0.instruction.1=536... |
-| 96 | FunctionStateChanged | sleigh | block.0.id=function-5368713696.block.0;block.0.instruction.0=5368713696;block.0.instruction.1=536... |
-| 97 | FunctionStateChanged | sleigh | block.0.id=function-5368714352.block.0;block.0.instruction.0=5368714352;block.0.instruction.1=536... |
-| 98 | FunctionStateChanged | sleigh | block.0.id=function-5368713904.block.0;block.0.instruction.0=5368713904;block.0.instruction.1=536... |
-| 99 | FunctionStateChanged | sleigh | block.0.id=function-5368713984.block.0;block.0.instruction.0=5368713984;block.0.instruction.1=536... |
-| 100 | FunctionStateChanged | sleigh | block.0.id=function-5368715104.block.0;block.0.instruction.0=5368715104;block.0.instruction.1=536... |
-| 101 | AnalysisRunStateChanged | runtime.analysis | run=analysis-3;status=started; |
-| 102 | AnalysisRunStateChanged | runtime.analysis | run=analysis-3;status=completed; |
-| 103 | AnalysisRunStateChanged | runtime.analysis | run=analysis-5;status=started; |
-| 104 | AnalysisRunStateChanged | runtime.analysis | run=analysis-5;status=completed; |
-| 105 | AnalysisRunStateChanged | runtime.analysis | run=analysis-7;status=started; |
-| 106 | AnalysisRunStateChanged | runtime.analysis | run=analysis-7;status=completed; |
+| 1 | ProjectCreated | runtime |  |
+| 2 | ProjectInputsChanged | pe_loader | fixture.exe |
+| 3 | MemoryStateChanged | pe_loader | Headers |
+| 4 | MemoryStateChanged | pe_loader | .text |
+| 5 | MemoryStateChanged | pe_loader | .rdata |
+| 6 | MemoryStateChanged | pe_loader | .data |
+| 7 | MemoryStateChanged | pe_loader | .pdata |
+| 8 | MemoryStateChanged | pe_loader | .rsrc |
+| 9 | MemoryStateChanged | pe_loader | .reloc |
+| 10 | SymbolStateChanged | symbol | ?add@Calculator@demangle_fixture@@QEAAHHH@Z |
+| 11 | SymbolStateChanged | symbol | ?combine@overload_fixture@@YAHHH@Z |
+| 12 | SymbolStateChanged | symbol | ?combine@overload_fixture@@YAMMM@Z |
+| 13 | SymbolStateChanged | symbol | ?scale@Calculator@demangle_fixture@@SAHH@Z |
+| 14 | SymbolStateChanged | symbol | abort_path_one |
+| 15 | SymbolStateChanged | symbol | abort_path_three |
+| 16 | SymbolStateChanged | symbol | abort_path_two |
+| 17 | SymbolStateChanged | symbol | callback_add |
+| 19 | SymbolStateChanged | symbol | callback_rotate |
+| 20 | SymbolStateChanged | symbol | engine_abort |
+| 21 | SymbolStateChanged | symbol | engine_au |
+| 22 | SymbolStateChanged | symbol | engine_banner |
+| 23 | SymbolStateChanged | symbol | engine_callbacks |
+| 25 | SymbolStateChanged | symbol | engine_difficulty_levels |
+| 26 | SymbolStateChanged | symbol | engine_format |
+| 27 | SymbolStateChanged | symbol | engine_gif |
+| 28 | SymbolStateChanged | symbol | engine_global_ticks |
+| 29 | SymbolStateChanged | symbol | engine_midi |
+| 30 | SymbolStateChanged | symbol | engine_non_ascii |
+| 31 | SymbolStateChanged | symbol | engine_png |
+| 32 | SymbolStateChanged | symbol | engine_pointer_data |
+| 33 | SymbolStateChanged | symbol | engine_selector |
+| 34 | SymbolStateChanged | symbol | engine_short |
+| 35 | SymbolStateChanged | symbol | engine_state |
+| 36 | SymbolStateChanged | symbol | engine_table_sentinel |
+| 37 | SymbolStateChanged | symbol | engine_tick |
+| 38 | SymbolStateChanged | symbol | engine_unterminated |
+| 39 | SymbolStateChanged | symbol | engine_wave |
+| 40 | SymbolStateChanged | symbol | filler_engine_a |
+| 41 | SymbolStateChanged | symbol | filler_engine_b |
+| 42 | SymbolStateChanged | symbol | filler_engine_c |
+| 43 | SymbolStateChanged | symbol | filler_engine_d |
+| 44 | SymbolStateChanged | symbol | fixture_entry |
+| 45 | SymbolStateChanged | symbol | invoke_callback |
+| 46 | SymbolStateChanged | symbol | mutual_alpha |
+| 47 | SymbolStateChanged | symbol | mutual_beta |
+| 48 | SymbolStateChanged | symbol | overloaded_sum |
+| 49 | SymbolStateChanged | symbol | overloaded_sum_float |
+| 50 | SymbolStateChanged | symbol | recursive_score |
+| 51 | SymbolStateChanged | symbol | resource_lookup |
+| 53 | SymbolStateChanged | symbol | snapshot_damage |
+| 54 | SymbolStateChanged | symbol | snapshot_eight_argument_callee |
+| 55 | SymbolStateChanged | symbol | snapshot_eight_argument_caller |
+| 56 | SymbolStateChanged | symbol | sparse_mode |
+| 57 | SymbolStateChanged | symbol | switch_mode |
+| 58 | SymbolStateChanged | symbol | system_calls |
+| 61 | SymbolStateChanged | symbol | update_packet_control_flags |
+| 62 | SymbolStateChanged | symbol | GetTickCount · KERNEL32.dll |
+| 63 | SymbolStateChanged | symbol | ExitProcess · KERNEL32.dll |
+| 64 | SymbolStateChanged | symbol | OutputDebugStringA · KERNEL32.dll |
+| 65 | SymbolStateChanged | symbol | LoadStringW · USER32.dll |
+| 66 | ListingChunkPublished | sleigh |  |
+| 67 | FunctionStateChanged | sleigh | fixture_entry |
+| 68 | FunctionStateChanged | sleigh | ?add@Calculator@demangle_fixture@@QEAAHHH@Z |
+| 69 | FunctionStateChanged | sleigh | ?combine@overload_fixture@@YAHHH@Z |
+| 70 | FunctionStateChanged | sleigh | ?combine@overload_fixture@@YAMMM@Z |
+| 71 | FunctionStateChanged | sleigh | ?scale@Calculator@demangle_fixture@@SAHH@Z |
+| 72 | FunctionStateChanged | sleigh | abort_path_one |
+| 73 | FunctionStateChanged | sleigh | abort_path_three |
+| 74 | FunctionStateChanged | sleigh | abort_path_two |
+| 75 | FunctionStateChanged | sleigh | callback_add |
+| 76 | FunctionStateChanged | sleigh | callback_mask |
+| 77 | FunctionStateChanged | sleigh | callback_rotate |
+| 78 | FunctionStateChanged | sleigh | engine_abort |
+| 79 | FunctionStateChanged | sleigh | engine_tick |
+| 80 | FunctionStateChanged | sleigh | filler_engine_a |
+| 81 | FunctionStateChanged | sleigh | filler_engine_b |
+| 82 | FunctionStateChanged | sleigh | filler_engine_c |
+| 83 | FunctionStateChanged | sleigh | filler_engine_d |
+| 84 | FunctionStateChanged | sleigh | invoke_callback |
+| 85 | FunctionStateChanged | sleigh | mutual_alpha |
+| 86 | FunctionStateChanged | sleigh | mutual_beta |
+| 88 | FunctionStateChanged | sleigh | overloaded_sum_float |
+| 89 | FunctionStateChanged | sleigh | recursive_score |
+| 90 | FunctionStateChanged | sleigh | resource_lookup |
+| 91 | FunctionStateChanged | sleigh | shutdown_engine |
+| 92 | FunctionStateChanged | sleigh | snapshot_damage |
+| 93 | FunctionStateChanged | sleigh | snapshot_eight_argument_callee |
+| 94 | FunctionStateChanged | sleigh | snapshot_eight_argument_caller |
+| 95 | FunctionStateChanged | sleigh | sparse_mode |
+| 96 | FunctionStateChanged | sleigh | switch_mode |
+| 97 | FunctionStateChanged | sleigh | system_calls |
+| 98 | FunctionStateChanged | sleigh | update_entity |
+| 99 | FunctionStateChanged | sleigh | update_entity_pointer |
+| 100 | FunctionStateChanged | sleigh | update_packet_control_flags |
+| 101 | AnalysisRunStateChanged | runtime.analysis | started |
+| 102 | AnalysisRunStateChanged | runtime.analysis | completed |
+| 103 | AnalysisRunStateChanged | runtime.analysis | started |
+| 104 | AnalysisRunStateChanged | runtime.analysis | completed |
+| 105 | AnalysisRunStateChanged | runtime.analysis | started |
+| 106 | AnalysisRunStateChanged | runtime.analysis | completed |
 
 ### SQLite Memory Regions
 

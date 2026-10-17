@@ -30,7 +30,7 @@ runner builds bounded batches instead of retaining a full generated workload in 
   100,001-record synthetic scope and instructions decoded from the benchmark executable's real PE image.
 - [`listing_chunk_import_benchmark.cpp`](listing_chunk_import_benchmark.cpp) streams synthetic instructions through the
   production object publisher and versioned event factory, reopens the event log, and checks every exact-address chunk
-  lookup against the byte-for-byte legacy `ListingStateChanged` snapshot oracle. It accepts 1M and 10M records without
+  lookup against a byte-for-byte canonical instruction snapshot oracle. It accepts 1M and 10M records without
   retaining a whole-program draft or instruction collection.
 - [`CMakeLists.txt`](CMakeLists.txt) builds the fixture library, standalone benchmark, and CTest fixture suite.
 
@@ -208,7 +208,7 @@ Run the production `ListingChunkPublished` object/event path at one or ten milli
 
 The runner retains one aligned scope at a time and places instructions one byte apart to exercise maximum boundary
 density. It writes each object before appending its event, then reopens the log and checks every record lookup and exact
-compatibility snapshot. It also rebuilds the production SQLite projection, pins one query revision, and traverses every
+canonical snapshot. It also rebuilds the production SQLite projection, pins one query revision, and traverses every
 candidate in pages capped at 512 rows while checking exact sorted 64-bit addresses. The report under
 `build/test-reports/storage-scaling/listing-chunk-import-*/listing-chunk-import.json` records instruction count,
 chunk-event count, object bytes, exact compatibility query count, lazy traversal count, maximum page rows, and elapsed
@@ -216,7 +216,9 @@ time. The traversal retains one active scope group in the query cache and does n
 instruction stream in memory. It then commits one replacement against the first candidate and verifies that exactly one
 sparse overlay row appears while the immutable chunk row count stays constant. The report includes that commit duration
 and the before/after row counts, allowing a ten-million-instruction run to verify edit work stays scoped to one chunk
-and one overlay.
+and one overlay. T11 measurements also record history/FTS row counts, history table/index page bytes from `dbstat`, and
+selected-event detail lookup time; history and FTS rows must scale with chunk publications plus explicit user edits,
+not with the number of contained instructions.
 
 One Windows x64 run of the T07 implementation produced the following record-layout sizes. Except for the first
 scope-relative address, the delta and length fields used one byte each in these workloads; the 32-bit layouts use

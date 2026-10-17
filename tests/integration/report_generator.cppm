@@ -173,8 +173,9 @@ export [[nodiscard]] std::expected<SqliteReportData, std::string> read_projectio
         return read_sqlite_rows(path, statement);
     };
     auto event_types = query("SELECT event_type,COUNT(*) FROM applied_events GROUP BY event_type ORDER BY event_type;");
-    auto event_records =
-        query("SELECT sequence,event_type,source_service,payload FROM projection_events ORDER BY sequence,event_id;");
+    auto event_records = query(
+        "SELECT CAST(sequence_key AS INTEGER),event_type,source_service,summary FROM event_history "
+        "ORDER BY sequence_key,event_id;");
     auto memory_regions =
         query("SELECT space,start_address,end_address,name,readable,writable,executable FROM memory_regions ORDER BY "
               "start_address;");
@@ -396,25 +397,6 @@ sample_decompilation_functions(const std::vector<core::FunctionSnapshot>& functi
     return "<none>";
 }
 
-/// Replaces machine-specific project-input locators with the report's stable
-/// repository-relative fixture label before payload sampling.
-[[nodiscard]] std::vector<std::vector<std::string>>
-stable_event_records(const std::vector<std::vector<std::string>>& records, std::string_view fixture_label) {
-    auto stable = records;
-    for (auto& row : stable) {
-        if (row.size() < 4U)
-            continue;
-        const auto locator = row[3].find("locator=");
-        if (locator == std::string::npos)
-            continue;
-        const auto value_start = locator + std::string_view{"locator="}.size();
-        const auto value_end = row[3].find(';', value_start);
-        row[3].replace(value_start, value_end == std::string::npos ? std::string::npos : value_end - value_start,
-                       "<" + std::string{fixture_label} + ">");
-    }
-    return stable;
-}
-
 /// Writes a bounded Markdown table and records total/selected counts in its heading.
 void write_table(std::ostream& output, std::string_view title, const std::vector<std::string>& headers,
                  const std::vector<std::vector<std::string>>& rows, std::size_t limit, std::uint64_t seed,
@@ -561,8 +543,8 @@ export [[nodiscard]] std::expected<std::string, std::string> generate_report(con
                 function_rows, limits.max_functions, limits.seed, "functions", limits);
     write_table(output, "SQLite Event Types", {"Event type", "Rows"}, input.sqlite.event_types, limits.max_event_types,
                 limits.seed, "event-types", limits);
-    const auto event_records = stable_event_records(input.sqlite.event_records, input.fixture_label);
-    write_table(output, "SQLite Event Records", {"Sequence", "Event type", "Service", "Payload"}, event_records,
+    write_table(output, "SQLite Event History", {"Sequence", "Event type", "Service", "Summary"},
+                input.sqlite.event_records,
                 limits.max_event_records, limits.seed, "event-records", limits);
     write_table(output, "SQLite Memory Regions", {"Space", "Start", "End", "Name", "Read", "Write", "Execute"},
                 input.sqlite.memory_regions, limits.max_memory_regions, limits.seed, "memory-regions", limits);

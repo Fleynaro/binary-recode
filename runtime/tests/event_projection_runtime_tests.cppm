@@ -151,9 +151,9 @@ TEST(RuntimeInfrastructureTest, SqliteProjectionBatchAggregatesWritesAndTelemetr
 
     const auto statistics = projection_store.statement_statistics();
     // Versioned listing manifest initialization adds one cached schema statement before the measured event batch.
-    EXPECT_EQ(statistics.execution_calls, 42U);
-    EXPECT_EQ(statistics.preparations, 7U);
-    EXPECT_EQ(statistics.cache_hits, 35U);
+    EXPECT_EQ(statistics.execution_calls, 34U);
+    EXPECT_EQ(statistics.preparations, 6U);
+    EXPECT_EQ(statistics.cache_hits, 28U);
     EXPECT_EQ(statistics.failure_count, 0U);
 
     const auto reader = storage::SqliteConnection::open_readonly(database_path);
@@ -162,12 +162,16 @@ TEST(RuntimeInfrastructureTest, SqliteProjectionBatchAggregatesWritesAndTelemetr
         "SELECT sequence FROM projection_checkpoint WHERE project_id='sqlite-batch-aggregate-project';");
     ASSERT_TRUE(checkpoint);
     EXPECT_EQ(*checkpoint, batch_size);
-    for (const auto& table : {"applied_events", "projection_events", "event_history", "event_history_fts_v2_keys",
+    for (const auto& table : {"applied_events", "event_history", "event_history_fts_v2_keys",
                               "event_history_fts_v2"}) {
         const auto count = (*reader)->scalar_u64("SELECT COUNT(*) FROM " + std::string{table} + ";");
         ASSERT_TRUE(count) << table;
         EXPECT_EQ(*count, batch_size) << table;
     }
+    const auto redundant_payload_table = (*reader)->scalar_u64(
+        "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name='projection_events';");
+    ASSERT_TRUE(redundant_payload_table);
+    EXPECT_EQ(*redundant_payload_table, 0U);
 }
 
 /// Forces a projection insert to fail after earlier cached writes and verifies SQLite rolls the whole batch back.
@@ -181,7 +185,7 @@ TEST(RuntimeInfrastructureTest, SqliteProjectionBatchFailureRollsBackEveryPriorW
     const auto fault_connection = storage::SqliteConnection::open(database_path);
     ASSERT_TRUE(fault_connection);
     ASSERT_TRUE((*fault_connection)->execute(
-        "CREATE TRIGGER fail_second_event BEFORE INSERT ON projection_events "
+        "CREATE TRIGGER fail_second_event BEFORE INSERT ON event_history "
         "WHEN NEW.event_id='sqlite-t04-injected-failure' BEGIN "
         "SELECT RAISE(ABORT,'injected failure after prior cached writes'); END;"));
 
@@ -210,7 +214,7 @@ TEST(RuntimeInfrastructureTest, SqliteProjectionBatchFailureRollsBackEveryPriorW
 
     const auto reader = storage::SqliteConnection::open_readonly(database_path);
     ASSERT_TRUE(reader);
-    for (const auto& table : {"applied_events", "projection_events", "event_history", "event_history_fts_v2_keys",
+    for (const auto& table : {"applied_events", "event_history", "event_history_fts_v2_keys",
                               "event_history_fts_v2", "instructions", "references_projection"}) {
         const auto count = (*reader)->scalar_u64("SELECT COUNT(*) FROM " + std::string{table} + ";");
         ASSERT_TRUE(count) << table;
@@ -357,6 +361,17 @@ TEST(RuntimeInfrastructureTest, ListingChunkPublicationReplacesScopesIdempotentl
     const auto duplicated_instruction_rows = (*listing_connection)->scalar_u64("SELECT COUNT(*) FROM instructions;");
     ASSERT_TRUE(duplicated_instruction_rows);
     EXPECT_EQ(*duplicated_instruction_rows, 0U);
+    const auto chunk_history_rows = (*listing_connection)->scalar_u64(
+        "SELECT COUNT(*) FROM event_history WHERE event_type='ListingChunkPublished';");
+    const auto chunk_search_rows = (*listing_connection)->scalar_u64(
+        "SELECT COUNT(*) FROM event_history_fts_v2 WHERE event_id IN "
+        "(SELECT event_id FROM event_history WHERE event_type='ListingChunkPublished');");
+    ASSERT_TRUE(chunk_history_rows);
+    ASSERT_TRUE(chunk_search_rows);
+    EXPECT_EQ(*chunk_history_rows, 1U)
+        << "One chunk publication describes both contained instruction boundaries in one history row";
+    EXPECT_EQ(*chunk_search_rows, 1U)
+        << "Bulk listing history is indexed once per chunk rather than once per contained instruction";
 
     // A reverse page and an address-space-specific range keep the second wide-address boundary and its bytes intact.
     auto reverse_page = projection->listing_page(0U, 1U, core::contracts::ListingQueryDirection::reverse);
@@ -471,6 +486,21 @@ TEST(RuntimeInfrastructureTest, ListingChunkPublicationReplacesScopesIdempotentl
     ASSERT_TRUE(interrupted_retry);
     EXPECT_EQ(interrupted_retry->committed_revision, core::Revision{4U});
 
+    // Capture a two-page keyset view so a fresh projection rebuild must preserve both its watermark and page boundary.
+    const auto history_filter = core::events::EventHistoryFilter{
+        .kind = std::string{"ListingChunkPublished"}, .page_size = 2U};
+    const auto history_before_reopen = projection_store->event_history_page(history_filter);
+    ASSERT_TRUE(history_before_reopen);
+    ASSERT_EQ(history_before_reopen->items.size(), 2U);
+    ASSERT_TRUE(history_before_reopen->next_sequence);
+    const auto older_history_before_reopen = projection_store->event_history_page(core::events::EventHistoryFilter{
+        .kind = std::string{"ListingChunkPublished"},
+        .snapshot_sequence = history_before_reopen->snapshot_sequence,
+        .before_sequence = history_before_reopen->next_sequence,
+        .page_size = 2U});
+    ASSERT_TRUE(older_history_before_reopen);
+    ASSERT_EQ(older_history_before_reopen->items.size(), 1U);
+
     auto reopened_log = event_store::AppendOnlyLog::open(directory / "events.log");
     ASSERT_TRUE(reopened_log);
     auto recovered_store = std::make_shared<storage::SqliteProjectionStore>(
@@ -489,11 +519,22 @@ TEST(RuntimeInfrastructureTest, ListingChunkPublicationReplacesScopesIdempotentl
         "SELECT COUNT(*) FROM references_projection WHERE producer_id='listing_flow_projection';");
     ASSERT_TRUE(direct_flow_rows);
     EXPECT_EQ(*direct_flow_rows, 0U);
-    auto history_page = recovered_store->event_history_page(core::events::EventHistoryFilter{
-        .kind = std::string{"ListingChunkPublished"}, .page_size = 10U});
+    const auto history_page = recovered_store->event_history_page(history_filter);
     ASSERT_TRUE(history_page);
-    ASSERT_EQ(history_page->items.size(), 3U);
+    ASSERT_EQ(history_page->snapshot_sequence, history_before_reopen->snapshot_sequence);
+    ASSERT_EQ(history_page->items.size(), history_before_reopen->items.size());
+    EXPECT_EQ(history_page->items[0].event_id, history_before_reopen->items[0].event_id);
+    EXPECT_EQ(history_page->items[1].event_id, history_before_reopen->items[1].event_id);
+    EXPECT_EQ(history_page->next_sequence, history_before_reopen->next_sequence);
     EXPECT_NE(history_page->items.back().description.find("instruction"), std::string::npos);
+    const auto older_history_page = recovered_store->event_history_page(core::events::EventHistoryFilter{
+        .kind = std::string{"ListingChunkPublished"},
+        .snapshot_sequence = history_page->snapshot_sequence,
+        .before_sequence = history_page->next_sequence,
+        .page_size = 2U});
+    ASSERT_TRUE(older_history_page);
+    ASSERT_EQ(older_history_page->items.size(), older_history_before_reopen->items.size());
+    EXPECT_EQ(older_history_page->items.front().event_id, older_history_before_reopen->items.front().event_id);
 
     const auto invalidation = core::events::listing_chunk_unpublished(
         project, "ram", module_id, scope_start, scope_end, candidate, producer, input_digest, decoder_fingerprint,

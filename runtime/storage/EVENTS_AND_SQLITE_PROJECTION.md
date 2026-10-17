@@ -6,7 +6,7 @@ This guide describes the implementation visible in the current source tree: the 
 
 The core event modules define 13 named durable project event types. They represent state changes, not arbitrary notifications. A loader, project command, or analysis path creates an EventDraft. AppendOnlyLog assigns an event ID and sequence and appends the batch to events.log. The coordinator then persists a rebuildable view in projection.sqlite, updates the in-memory model, and notifies event-bus subscribers.
 
-The append-only history is authoritative. SQLite is a replaceable projection that can be rebuilt from that history. SQLite stores each committed event in several useful forms: applied identity and checkpoint, a local payload copy for event inspection, an indexed history card, and—only for event types with a reducer—a compact current-state row.
+The append-only history is authoritative. SQLite is a replaceable projection that can be rebuilt from that history. SQLite stores each committed event's applied identity and compact searchable history metadata; only event types with a reducer also produce a current-state row. Event payload bytes remain in the authoritative event log or its immutable retained-payload objects.
 
 Not every durable event creates a row in a subject table. ProjectCreated and ProjectInputsChanged are recorded in the event history but have no dedicated subject-table reducer. Conversely, data_objects is declared in SQLite, but no current event reducer populates it.
 
@@ -60,7 +60,7 @@ flowchart LR
     Log[events.log: authoritative history]
     Blob[Immutable SHA-256 payload blobs]
     Persist[SqliteProjectionStore.persist_batch]
-    Common[Shared event rows: applied_events / projection_events / event_history]
+    Common[Shared event rows: applied_events / event_history]
     Reduce[Reducer selected by event_type]
     Entity[Current-state tables]
     Model[In-memory SoftwareModelProjection]
@@ -73,6 +73,7 @@ flowchart LR
     Draft --> Log
     Log -. payload above inline limit .-> Blob
     Log --> Persist
+    Log -. selected event ID lookup .-> Persist
     Persist --> Common
     Persist --> Reduce --> Entity
     Persist --> Model --> Bus
@@ -86,7 +87,7 @@ Before append, an event is an EventDraft. After append, it is an EventEnvelope w
 
 Most built-in payloads use a deterministic compact key=value; encoding. Backslash, semicolon, and equals signs inside values are escaped. Lists and nested structures use indexed keys such as field.0.name or block.1.range.0.start. AnalyzerReferenceSet uses the same low-level field encoding but has its own schema validation and row/byte limits. The event-log envelope is separately encoded as length-delimited binary fields; it does not serialize C++ object layout.
 
-Large payloads may be referenced by SHA-256 in the log while the bytes live in an immutable retained-blob store. The payload is read and verified before reduction. SQLite projection_events.payload keeps a copy for inspecting a selected event; event_history is for searchable list rows and does not contain payload bytes.
+Large payloads may be referenced by SHA-256 in the log while the bytes live in an immutable retained-blob store. The payload is read and verified before reduction. SQLite event_history stores only bounded search and presentation metadata. An inspector resolves a selected event by stable event ID through the event log's recovered local identity index, verifies its containing frame and retained payload, and returns the complete canonical payload; no physical offset is persisted in SQLite. Only the decoded field sample remains bounded.
 
 correlation_id connects an event to its request or run. causation_id optionally identifies an earlier cause; they are distinct. operation_id is optional in event history: the presenter reads it from a payload field when a writer supplies one. It is not automatically the same as correlation_id.
 
@@ -114,7 +115,7 @@ All named events also pass through the shared event identity, payload, history, 
 
 ProjectSession::open creates this event after opening the event log and attempting a full replay. If the resulting revision is zero, it creates ProjectCreated with aggregate_kind=project, aggregate_id=<project id>, source_service=runtime, and payload project=<project id>. It records the start of event history; it is not the command that creates the project directory or SQLite file.
 
-SqliteProjectionStore::open inserts project_metadata(project_id, state='ready') before events are reduced. There is no ProjectCreated branch in the SQLite entity reducer: this event receives the shared applied_events, projection_events, event_history, FTS, and checkpoint records. The project_metadata row is therefore not the reducer effect of ProjectCreated.
+SqliteProjectionStore::open inserts project_metadata(project_id, state='ready') before events are reduced. There is no ProjectCreated branch in the SQLite entity reducer: this event receives the shared applied_events, event_history, FTS, and checkpoint records. The project_metadata row is therefore not the reducer effect of ProjectCreated.
 
 ### 5.2. ProjectInputsChanged
 
@@ -132,7 +133,7 @@ SQLite maps these values to memory_regions(entity_id, space, start_address, end_
 
 listing_state_changed serializes a decoded Instruction. During initial load, PrimaryBinaryLoader creates it after Sleigh decodes the seed-function body. During legacy analysis, LegacyAnalysisAdapter converts legacy instruction results to the core model and publishes them. source_service comes from instruction.provenance, defaulting to sleigh when empty. The payload includes ID/address/space, length, mnemonic, assembly, bytes and instruction mask in hex, operands, flow kind/fallthrough/terminal/target, and p-code operation count. Its idempotency key includes producer and a content fingerprint.
 
-SQLite upserts instructions by entity_id. The relational row stores space, address, length, mnemonic, assembly, bytes, instruction_mask, flow fields, pcode_count, and source_service. Operands are not split into SQL columns; they remain in projection_events.payload. This reducer does not itself materialize analyzer reference sets; references use their own complete-set contract.
+SQLite upserts instructions by entity_id. The relational row stores space, address, length, mnemonic, assembly, bytes, instruction_mask, flow fields, pcode_count, and source_service. Operands are not split into SQL columns; they remain in the authoritative event payload. This reducer does not itself materialize analyzer reference sets; references use their own complete-set contract.
 
 ### 5.5. InstructionOverrideChanged
 
@@ -146,13 +147,13 @@ function_state_changed builds a function snapshot. Main sources are initial Slei
 
 The payload is much richer than the SQL functions row. It includes ID, space/entry/name/namespace/status/no_return, indexed body ranges, instruction starts, basic-block topology (IDs, kinds, ranges, instructions, successors, and predecessors), the full signature, and return/parameter storage. The end field remains as a compact maximum-body endpoint for compatibility.
 
-SQLite reduces the snapshot to functions(entity_id, space, entry_address, end_address, name, status, source_service). This is a compact current index, not the complete CFG/signature model. The full serialized snapshot stays in projection_events.payload. There is no FunctionRemoved reducer.
+SQLite reduces the snapshot to functions(entity_id, space, entry_address, end_address, name, status, source_service). This is a compact current index, not the complete CFG/signature model. The full serialized snapshot stays in the authoritative event payload. There is no FunctionRemoved reducer.
 
 ### 5.7. SymbolStateChanged
 
 The core builder writes schema 3: symbol ID, optional address/space, external identity, name, namespace, kind, primary flag, source, priority, optional data_type, and supersedes. The PE loader calls it for imports and exports; the legacy adapter publishes global PDB names. The builder sets envelope source_service=symbol. The specific provenance category is payload.source (for example import, pdb, or user), so source_service does not necessarily equal the symbol’s origin.
 
-SQLite materializes entity_id, space, address, name, namespace, and priority. The reducer sets SQL space to ram when an address exists and to an empty string when it does not; it does not read address_space from the payload. kind, primary, external_identity, source, data_type, and supersedes remain in projection_events.payload rather than separate symbols columns. For provenance/address-space questions, inspect the full event payload, not only the SQL summary row.
+SQLite materializes entity_id, space, address, name, namespace, and priority. The reducer sets SQL space to ram when an address exists and to an empty string when it does not; it does not read address_space from the payload. kind, primary, external_identity, source, data_type, and supersedes remain in the authoritative event payload rather than separate symbols columns. For provenance/address-space questions, inspect the event detail, not only the SQL summary row.
 
 ### 5.8. AnalyzerReferenceSetStateChanged
 
@@ -188,10 +189,9 @@ The tables have different roles: envelope/audit tables support recovery and even
 |---|---|---|
 | projection_checkpoint | PK project_id; sequence | SQLite projection sequence. Upsert takes the maximum old/new sequence |
 | applied_events | PK event_id; sequence; event_type | Records application of each envelope ID and its order/type |
-| projection_events | PK event_id; sequence; event_type; source_service; payload | Local copy of event metadata and complete payload; supplies payload to the history inspector |
 | project_metadata | PK project_id; state | Project bootstrap row; open() creates state=ready independently of ProjectCreated |
 
-applied_events records application, not payload. projection_events is a local payload copy for projection/history use, but authoritative replay reads the append-only log.
+applied_events records application, not payload. event_history stores searchable summary metadata without payload bytes. Event details are resolved on demand from the authoritative event log by stable event identity.
 
 ### 6.2. Subject-state tables
 
@@ -235,7 +235,7 @@ The event_history_recent, event_history_kind_recent, event_history_source_recent
 
 event_history_fts_v2 is an FTS5 trigram index over search_text for substring matching. project_id and event_id are UNINDEXED there. event_history_fts_v2_keys is a normal key table that supports indexed idempotency checks. FTS is rebuildable from event_history.search_text.
 
-List pages do not load payload. event_history_detail joins a selected event card to projection_events and reads at most substr(payload, 1, 65536). For known field schemas, the presenter decodes a bounded field view; for large reference sets, it shows the header and up to four examples. A truncated payload is marked partial; unknown types are marked opaque/unsupported. The event itself remains in the payload store.
+List pages do not load payload. event_history_detail reads the selected card from event_history, resolves its event ID through the authoritative event store, verifies the recovered frame and checks its envelope metadata against the card, then returns the complete payload on demand. For known field schemas, the presenter decodes a bounded field view; for large reference sets, it shows the header and up to four examples. Unknown types retain their complete raw payload and are marked opaque/unsupported. The SQLite projection does not keep another payload copy.
 
 Human-readable title/summary/description values are derived presentation fields, not new authoritative facts. For known events, the presenter uses facts established by the payload; unknown kinds receive cautious generic wording. Type descriptions may compare a prior event for the same aggregate at a lower sequence. Replay can refresh these descriptions without changing event payloads.
 
@@ -246,10 +246,9 @@ flowchart TD
     Project --> Checkpoint[projection_checkpoint]
     Project --> History[event_history]
     History --> Applied[applied_events]
-    History --> EventCopy[projection_events]
     History --> FTS[event_history_fts_v2]
     FTS --> FTSKeys[event_history_fts_v2_keys]
-    EventCopy --> Payload[complete event payload]
+    Log --> Payload[complete event payload]
     Payload --> Memory[memory_regions]
     Payload --> Instructions[instructions]
     Payload --> Functions[functions]
@@ -269,11 +268,11 @@ The logical references_projection columns are entity_id, producer_id, resource_s
 
 ## 7. Limits that matter when reading the projection
 
-1. projection_events keeps the complete payload while subject tables often keep only a summary. functions lacks full body ranges/CFG/signature columns; symbols lacks several classification fields; instructions does not normalize operands.
+1. SQLite keeps compact searchable history and current-state indexes; complete event payloads remain in the event log or retained-payload objects. functions lacks full body ranges/CFG/signature columns; symbols lacks several classification fields; instructions does not normalize operands.
 2. ProjectCreated and ProjectInputsChanged appear in event history but have no subject reducer. Unknown kinds behave similarly until a reducer is added.
 3. data_objects exists in schema without a current event reducer. A domain/query type does not by itself prove a durable SQLite path.
 4. references_projection contains analyzer-owned complete sets and direct call/jump references derived from ListingStateChanged. Ordinary fallthrough is implicit and omitted unless its origin is explicitly user-defined.
-5. Type deletion removes current state but keeps applied_events, projection_events, and event_history.
+5. Type deletion removes current state but keeps applied_events and event_history; the authoritative event payload remains in the event log.
 6. project_metadata.state=ready is SQLite bootstrap state, not the ProjectCreated reducer result.
 7. Type fields, enum members, signature parameters, and file membership remain packed in payloads rather than normalized child tables.
 8. MutationCommand permits an event_type string. If a type is unknown to the SQLite presenter/reducer, the common event/history path can retain it without a specialized entity mutation.

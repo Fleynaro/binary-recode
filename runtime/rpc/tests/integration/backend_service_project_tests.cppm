@@ -128,6 +128,8 @@ TEST_F(BackendServiceIntegrationTest, ProjectEventHistorySearchesAndPagesTheFull
     EXPECT_EQ(detail.at("payloadTransferEncoding").string(), "utf8");
     EXPECT_EQ(detail.at("detailsAvailability").string(), "available");
     EXPECT_TRUE(detail.at("payloadComplete").boolean());
+    // The inspector transfer must preserve every canonical payload byte selected by the history summary.
+    EXPECT_EQ(detail.at("rawPayload").string().size(), std::stoull(detail.at("payloadBytes").string()));
 
     const auto older =
         service().handle("events/list", object({{"snapshotSequence", first.at("snapshotSequence").string()},

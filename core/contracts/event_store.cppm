@@ -105,6 +105,13 @@ public:
     /// @param from Address or replay position from which to begin the operation.
     [[nodiscard]] virtual Result<EventStream> read(const ProjectId& project, Revision from) const = 0;
 
+    /// Loads one committed event by stable identity from authoritative storage.
+    /// @param project Project identity that scopes this lookup.
+    /// @param event_id Stable event identity selected by a history consumer.
+    /// @return The fully hydrated event, an empty optional when the project has no such event, or an integrity/I/O error.
+    [[nodiscard]] virtual Result<std::optional<events::EventEnvelope>>
+    read_event(const ProjectId& project, const EventId& event_id) const = 0;
+
     /// Visits committed events from a revision in bounded, sequence-ordered batches.
     /// @param project Project identity that scopes this operation.
     /// @param from Inclusive global sequence from which to begin traversal.

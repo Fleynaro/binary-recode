@@ -1,5 +1,9 @@
 # Storage Scaling Baseline and Field Preservation Matrix
 
+The T00 field-preservation matrix and measurements below are historical evidence from before T11. They describe an
+earlier storage layout and are retained for comparison; the active T11 schema and measured results are recorded at the
+end of this document. Compatibility with superseded storage models is out of scope.
+
 ## Purpose and Reproduction
 
 This document records the current pre-optimization persistence routes, field gaps, and repeatable measurement method
@@ -194,3 +198,55 @@ page bytes, not logical payload bytes.
 This is a measured pre-optimization reference point, not a performance target or a 10M-instruction result. The 100K,
 1M, 10M, and 200K-function sizes remain opt-in follow-up measurements and must not be described as achieved from this
 10K baseline.
+
+## T11 Compact Event History Results
+
+T11 keeps searchable event summaries and FTS documents in SQLite while resolving a selected event's complete canonical
+payload from the authoritative event log. `projection_events` is absent from the active schema. The T00 matrix above
+does not describe the current schema, and projects from superseded development formats do not have a compatibility
+reader, dual-read path, upcaster, rollback path, or migration tool.
+
+The direct before/after comparison used the same 10K command, seed, toolchain, build configuration, and existing build
+directory at the T10 commit and after T11. The benchmark output is generated under the ignored `build` tree.
+
+```powershell
+.\build\tests\storage_scaling\recode_storage_scale_benchmark.exe --seed=20261016 --instructions=10000 --functions=0 --batch-size=64 --queries=1000 --timeout-seconds=600
+```
+
+| Measurement | T10 | T11 |
+|---|---:|---:|
+| Committed events | 10,001 | 10,001 |
+| SQLite page size / pages | 4,096 bytes / 5,172 | 4,096 bytes / 4,405 |
+| SQLite allocated-page reduction | - | 767 pages / 3,141,632 bytes (14.8%) |
+| `projection_events` table and autoindex (`dbstat`) | 3,141,632 bytes | absent |
+| SQLite SQL executions / prepares | 71,414 / 10 | 61,413 / 9 |
+| Event ingestion | 1,591.39 ms | 1,502.81 ms |
+| Full replay | 689.09 ms | 627.65 ms |
+| Exact-address query P95 | 41.7 us | 42.9 us |
+
+Three repeated T11 runs kept the same page count and SQL counts; query P95 was 43.7, 43.9, and 42.9 us. The available
+runs do not show a query-latency improvement (the T10 run measured 41.7 us). Ingestion and replay differences are
+single-run measurements and are not presented as a reliable throughput gain. The clear measured win is removal of the
+3,141,632-byte duplicate payload table and its index, with 10,001 fewer SQL executions per 10K workload.
+
+The opt-in 10M listing chunk benchmark was run with:
+
+```powershell
+.\build\tests\storage_scaling\recode_listing_chunk_import_benchmark.exe --instructions=10000000
+```
+
+| Measurement | T11 10M result |
+|---|---:|
+| Instructions / exact queries verified | 10,000,000 / 10,000,000 |
+| Durable chunk publication events | 39 |
+| SQLite history rows / FTS rows | 40 / 40 |
+| History `dbstat` bytes | 114,688 |
+| Selected detail lookup | 0.2619 ms |
+| Maximum lazy page size | 512 rows |
+| Single edit / resulting sparse overlays | 269.96 ms / 1 |
+| Benchmark elapsed | 268,738 ms |
+
+The 40 history and FTS rows are the 39 chunk summaries plus one user edit; there are no per-instruction cards. The
+benchmark printed one OpenTelemetry SDK error diagnostic during the long run, but returned exit code zero and all
+benchmark integrity counters passed. The architecture integration test resets the ignored `build/test-reports`
+directory, so the generated JSON is transient; this table preserves its reviewed measurements.

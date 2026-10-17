@@ -105,7 +105,7 @@ public:
         }
         event_log_span.result("opened");
         auto projection_store = std::make_shared<storage::SqliteProjectionStore>(
-            config.directory / "projection.sqlite", storage::SqliteConnectionOptions{}, *object_store);
+            config.directory / "projection.sqlite", storage::SqliteConnectionOptions{}, *object_store, *log);
         telemetry::Span sqlite_span{"project.open.sqlite", telemetry::current_operation_id(),
                                     telemetry::SpanKind::internal, "project"};
         if (const auto opened = projection_store->open(config.id); !opened) {

@@ -346,17 +346,24 @@ public:
                            static_cast<std::int64_t>(sequence_samples_suppressed));
         }
         const auto duplicate_event_count = existing_duplicate_count + in_batch_duplicate_count;
+        EventIdIndex staged_event_id_index;
 
         if (!new_event_result_indices.empty()) {
             if (staged_idempotency_index.size() > idempotency_index_.max_size() - idempotency_index_.size())
                 return fail_append("reserve_idempotency_index",
                                    core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                      "The event batch exceeds the supported in-memory index size"));
+            if (new_event_result_indices.size() > event_id_index_.max_size() - event_id_index_.size())
+                return fail_append("reserve_event_id_index",
+                                   core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "The event batch exceeds the supported identity-index size"));
 
             // Allocate the compact location index and frame slot before the durability boundary so the committed
             // bytes cannot be left without a usable in-process lookup after flush.
             const auto required_index_count = idempotency_index_.size() + staged_idempotency_index.size();
             idempotency_index_.reserve(required_index_count);
+            event_id_index_.reserve(event_id_index_.size() + new_event_result_indices.size());
+            staged_event_id_index.reserve(new_event_result_indices.size());
             frames_.reserve(frames_.size() + 1U);
             const auto [project_revision, inserted_project_revision] =
                 last_revision_by_project_.try_emplace(project.value(), 0U);
@@ -430,9 +437,15 @@ public:
                     return fail_append("index_frame_members",
                                        core::Error::make(core::DiagnosticCode::resource_unavailable,
                                                          "An event member offset exceeds the supported frame size"));
+                const EventLocation location{static_cast<std::uint64_t>(original_size),
+                                             payload_offset + member_offset + sizeof(std::uint64_t),
+                                             static_cast<std::uint64_t>(encoded.size())};
+                if (event_id_index_.contains(event.event_id.value()) ||
+                    !staged_event_id_index.emplace(event.event_id.value(), location).second)
+                    return fail_append("index_event_id",
+                                       core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "A committed event identity is already present in the event log"));
                 if (!event.idempotency_key.empty()) {
-                    const EventLocation location{payload_offset + member_offset + sizeof(std::uint64_t),
-                                                  static_cast<std::uint64_t>(encoded.size())};
                     staged_location_index.emplace(idempotency_hash(project, event.idempotency_key), location);
                 }
                 member_offset += sizeof(std::uint64_t) + static_cast<std::uint64_t>(encoded.size());
@@ -507,6 +520,7 @@ public:
             const bool append_acknowledgement_lost =
                 should_inject_fault(fault_injector_, EventLogAppendFaultPoint::after_commit_flush);
             frames_.push_back(frame_location);
+            event_id_index_.merge(staged_event_id_index);
             idempotency_index_.merge(staged_location_index);
             for (const auto result_index : new_event_result_indices) {
                 const auto& event = result.batch.events[result_index];
@@ -641,6 +655,45 @@ public:
                        stream.events.empty() ? 0 : static_cast<std::int64_t>(stream.events.back().global_sequence));
         span.result("loaded");
         return stream;
+    }
+
+    /// Reads and verifies one exact event selected from the project history index.
+    /// @param project Project identity that scopes the requested record.
+    /// @param event_id Stable identity of the event whose authoritative envelope is requested.
+    /// @return The hydrated event, an empty optional when no matching identity exists, or an integrity/I/O diagnostic.
+    [[nodiscard]] core::Result<std::optional<core::events::EventEnvelope>>
+    read_event(const core::ProjectId& project, const core::EventId& event_id) const override {
+        telemetry::Span span{"event_store.read_event", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "event_store"};
+        span.attribute("recode.project.id", project.value());
+        std::scoped_lock lock(mutex_);
+        const auto location = event_id_index_.find(event_id.value());
+        if (location == event_id_index_.end()) {
+            span.result("not_found");
+            return std::optional<core::events::EventEnvelope>{};
+        }
+        auto event = read_indexed_event(location->second, true);
+        if (!event) {
+            span.attribute("recode.error.code", core::diagnostic_code_name(event.error().code));
+            span.fail("The selected event could not be read from authoritative history");
+            return std::unexpected(event.error());
+        }
+        if (event->event_id != event_id) {
+            const auto error = core::Error::make(
+                core::DiagnosticCode::event_corrupt,
+                "The event-log identity index resolved to a different event",
+                "Rebuild the disposable project projection from the verified event log.");
+            span.fail(error, "validate_identity");
+            return std::unexpected(error);
+        }
+        if (event->project != project) {
+            span.result("not_found");
+            return std::optional<core::events::EventEnvelope>{};
+        }
+        span.attribute("recode.event.sequence", static_cast<std::int64_t>(event->global_sequence));
+        span.attribute("recode.event.payload_bytes", static_cast<std::int64_t>(event->payload_length));
+        span.result("loaded_verified_event");
+        return std::optional<core::events::EventEnvelope>{std::move(*event)};
     }
 
     /// Visits an ordered history suffix using bounded, hydrated batches from the compact local frame index.
@@ -784,6 +837,8 @@ public:
 private:
     /// Locates one encoded event inside its authoritative physical frame without retaining its decoded envelope.
     struct EventLocation final {
+        /// Byte offset where the containing frame header begins in the current local event-log file.
+        std::uint64_t frame_offset{};
         /// Byte offset of the encoded event within the physical log file.
         std::uint64_t payload_offset{};
         /// Encoded event byte count, capped before any duplicate lookup allocation.
@@ -812,6 +867,8 @@ private:
 
     /// Maps a hash bucket to event-file locations; full project/key strings remain the equality authority.
     using IdempotencyIndex = std::unordered_multimap<std::size_t, EventLocation>;
+    /// Maps stable committed identities to current local offsets, rebuilt from the log after reopen or merge.
+    using EventIdIndex = std::unordered_map<std::string, EventLocation>;
     /// Tracks event ordinals while one bounded caller batch is being classified.
     using StagedIdempotencyIndex = std::unordered_multimap<std::size_t, std::size_t>;
 
@@ -899,8 +956,10 @@ private:
 
     /// Loads one indexed envelope without allocating more than one frame-bounded event payload.
     /// @param location Local event-log byte offset and encoded event length selected by the index.
+    /// @param verify_frame Whether to confirm the containing frame checksum before decoding the event.
     /// @return Decoded envelope with any retained payload verified and hydrated, or an I/O/corruption diagnostic.
-    [[nodiscard]] core::Result<core::events::EventEnvelope> read_indexed_event(const EventLocation& location) const {
+    [[nodiscard]] core::Result<core::events::EventEnvelope> read_indexed_event(const EventLocation& location,
+                                                                               bool verify_frame) const {
         if (location.encoded_size > maximum_encoded_event_bytes_ ||
             location.encoded_size > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()) ||
             location.payload_offset > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()))
@@ -910,6 +969,15 @@ private:
         if (!input)
             return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
                                                      "Unable to open events.log for indexed event lookup"));
+        if (verify_frame) {
+            const auto frame = std::ranges::lower_bound(frames_, location.frame_offset, std::ranges::less{},
+                                                        &FrameLocation::frame_offset);
+            if (frame == frames_.end() || frame->frame_offset != location.frame_offset)
+                return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                         "An event identity points to a missing event-log frame"));
+            if (const auto verified = verify_frame_checksum(input, *frame); !verified)
+                return std::unexpected(verified.error());
+        }
         input.seekg(static_cast<std::streamoff>(location.payload_offset), std::ios::beg);
         if (!input)
             return std::unexpected(core::Error::make(core::DiagnosticCode::io_failure,
@@ -943,7 +1011,7 @@ private:
         const auto [first, last] = idempotency_index_.equal_range(idempotency_hash(project, idempotency_key));
         for (auto candidate = first; candidate != last; ++candidate) {
             ++candidates_examined;
-            auto event = read_indexed_event(candidate->second);
+            auto event = read_indexed_event(candidate->second, false);
             if (!event)
                 return std::unexpected(event.error());
             if (event->project == project && event->idempotency_key == idempotency_key)
@@ -963,6 +1031,11 @@ private:
                                                            EventLocation location,
                                                            std::size_t& candidates_examined,
                                                            std::size_t& hash_collisions) {
+        const auto [identity, inserted_identity] = event_id_index_.emplace(event.event_id.value(), location);
+        static_cast<void>(identity);
+        if (!inserted_identity)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                     "events.log contains a duplicate event identity"));
         if (event.idempotency_key.empty())
             return {};
         auto existing = find_committed_idempotency_candidate(event.project, event.idempotency_key,
@@ -1093,7 +1166,7 @@ private:
             if (!event)
                 return std::unexpected(event.error());
             event->checksum = core::events::checksum(*encoded);
-            const EventLocation location{frame.payload_offset, frame.payload_size};
+            const EventLocation location{frame.frame_offset, frame.payload_offset, frame.payload_size};
             if (const auto consumed = consumer(std::move(*event), location); !consumed)
                 return std::unexpected(consumed.error());
             return 1U;
@@ -1127,7 +1200,7 @@ private:
             if (!event)
                 return std::unexpected(event.error());
             event->checksum = core::events::checksum(*encoded);
-            const EventLocation location{event_offset, *encoded_size};
+            const EventLocation location{frame.frame_offset, event_offset, *encoded_size};
             if (const auto consumed = consumer(std::move(*event), location); !consumed)
                 return std::unexpected(consumed.error());
             remaining -= *encoded_size;
@@ -1566,6 +1639,8 @@ private:
     std::unordered_map<std::string, std::uint64_t> last_revision_by_project_;
     /// Last globally committed sequence used to enforce append order.
     std::uint64_t last_global_sequence_{};
+    /// Stable event identities mapped to verified current-log offsets for exact detail lookup.
+    EventIdIndex event_id_index_;
     /// Project/key hash buckets pointing to encoded event bytes; full strings remain the equality authority.
     IdempotencyIndex idempotency_index_;
     /// Sequence number assigned to the next appended event.
