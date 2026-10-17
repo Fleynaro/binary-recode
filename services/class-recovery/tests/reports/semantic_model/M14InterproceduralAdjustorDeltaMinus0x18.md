@@ -7,7 +7,7 @@ Replacing the thunk adjustment with -0x18 changes the same callee field route to
 | Item | Value |
 |---|---|
 | Program identity | `m14-interprocedural-adjustor-v1` |
-| Model identity | `psm-model-sha256-v15-587ba31bdbdc2370a1df5a0e8230cc3193c11788e9f6406741eba3348c6e851e` |
+| Model identity | `psm-model-sha256-v15-64b9ccf3aac2e4bc8a8fec3323eda9967b73aebd5a601ed6be37d23a4d716f9e` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |

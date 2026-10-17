@@ -10,8 +10,10 @@ semantic model.
   provenance, conservative relation aggregation, function-scoped typed guard atoms, compact occurrence postings, and
   paged node/group/field/relation explanation queries. Its `apply_user_hypotheses` projection API replaces the full
   client `SameType`/field-layout set while retaining separately marked hypothesis-strength rows beside machine facts.
-  Version 4 function fingerprints include ABI and machine-effect profiles, machine graph facts, and digest-only
-  source-body coverage; new version 15 model identities use a bounded-memory digest chain over canonical semantic rows and exclude
+  Version 5 function fingerprints include ABI and machine-effect profiles, machine graph facts, digest-only
+  source-body coverage; they normalize unmapped constant BRANCH/CBRANCH targets only when a matching instruction is
+  present in the owning graph, while direct calls and static data addresses keep exact bits. New version 15 model
+  identities use a bounded-memory digest chain over canonical semantic rows and exclude
   process-local snapshot counters. Published models pin machine-data image revisions alongside
   graph and call-target revisions. A bounded static-image evaluator follows supported CALLIND target expressions
   through local reaching stores, exact read-only non-executable image loads, and absolute or place-relative

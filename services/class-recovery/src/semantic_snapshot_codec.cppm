@@ -2373,9 +2373,9 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
 /// @param model Model whose dense tables and source provenance are being persisted.
 /// @return Deterministic schema-versioned JSON string, or a typed error for invalid handles or size limits.
 [[nodiscard]] Result<std::string> encode_semantic_snapshot(const ProgramSemanticModel& model) {
-    if (model.program_identity.empty() || model.model_id.empty())
+    if (model.program_identity.empty() || model.model_id.empty() || model.rule_set_version.empty())
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
-                                           "Semantic snapshot requires stable model and program identities"));
+                                           "Semantic snapshot requires stable model, program, and rule-set identities"));
     auto valid = snapshot_detail::validate_model_handles(model);
     if (!valid)
         return std::unexpected(valid.error());

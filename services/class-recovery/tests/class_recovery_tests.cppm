@@ -1981,6 +1981,44 @@ export void verify_semantic_reports(
     });
 }
 
+/// Builds one direct caller whose call target remains an absolute address when the provider supplied no module map.
+/// @param entry Process-specific caller entry address used to compare function-relative body fingerprints.
+/// @param callee_entry Absolute target address embedded in the direct CALL operand.
+/// @return Small Low P-code caller ending in a normal return after the call boundary.
+[[nodiscard]] GlobalDfgFunctionInput direct_call_identity_fixture(std::uint64_t entry,
+                                                                  std::uint64_t callee_entry) {
+    using recode::services::global_dfg::tests::function_input;
+    using recode::services::global_dfg::tests::instruction;
+    using recode::services::global_dfg::tests::operation;
+    using recode::services::global_dfg::tests::return_flow;
+    using recode::services::global_dfg::tests::storage;
+    const auto name = std::string{"direct_call_identity"};
+    return function_input(name, "ram", entry, {
+        instruction(name, recode::core::Address{recode::core::AddressSpaceId{"ram"}, entry}, {
+            operation(recode::core::PcodeOpcode::call, std::nullopt, {storage("const", callee_entry, 8U)}),
+            operation(recode::core::PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+}
+
+/// Builds an unconditional tail-transfer whose destination is deliberately outside the retained caller body.
+/// @param entry Process-specific caller entry used to compare otherwise equivalent bodies.
+/// @param target Absolute transfer destination that is not represented by a local graph instruction.
+/// @return One Low P-code BRANCH and a matching explicit external control-flow description.
+[[nodiscard]] GlobalDfgFunctionInput external_branch_identity_fixture(std::uint64_t entry, std::uint64_t target) {
+    using recode::services::global_dfg::tests::branch_flow;
+    using recode::services::global_dfg::tests::function_input;
+    using recode::services::global_dfg::tests::instruction;
+    using recode::services::global_dfg::tests::operation;
+    using recode::services::global_dfg::tests::storage;
+    const auto name = std::string{"external_branch_identity"};
+    return function_input(name, "ram", entry, {
+        instruction(name, recode::core::Address{recode::core::AddressSpaceId{"ram"}, entry}, {
+            operation(recode::core::PcodeOpcode::branch, std::nullopt, {storage("const", target, 8U)}),
+        }, branch_flow("ram", target)),
+    });
+}
+
 /// Builds one pointer-field reader whose access operation can anchor a reversible layout hypothesis.
 /// @param function_name Stable local function identity used in source and durable node references.
 /// @param entry Unique code address that separates function content and Low-P-code temporary identities.
@@ -3016,6 +3054,36 @@ TEST(ClassRecoveryServiceTest, BuildsAndRoundTripsAnEmptyProgram) {
     const auto migrated = service->decode_snapshot(legacy_schema);
     ASSERT_TRUE(migrated);
     EXPECT_EQ((*migrated)->statistics.pointer_propagation_depth, 0U);
+}
+
+/// Verifies both snapshot boundaries reject a missing rule-set identity instead of persisting an unreadable model.
+/// Rule versions name the vocabulary that produced derived facts and are mandatory for reproducible model identity.
+TEST(ClassRecoverySnapshotTest, RejectsSnapshotsWithoutRuleSetIdentity) {
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    const auto model = service->build(*global_dfg, "rule-set-snapshot-validation-v1");
+    ASSERT_TRUE(model) << model.error().message;
+
+    auto model_without_rule_set = **model;
+    model_without_rule_set.rule_set_version.clear();
+    EXPECT_FALSE(service->encode_snapshot(model_without_rule_set))
+        << "The writer must not produce a snapshot that its own reader rejects for missing rule provenance.";
+
+    const auto encoded = service->encode_snapshot(**model);
+    ASSERT_TRUE(encoded) << encoded.error().message;
+    const auto decoded = service->decode_snapshot(*encoded);
+    ASSERT_TRUE(decoded) << decoded.error().message;
+    EXPECT_EQ((*decoded)->rule_set_version, (*model)->rule_set_version);
+
+    auto encoded_without_rule_set = *encoded;
+    const auto rule_set_field = encoded_without_rule_set.find(
+        "\"rule_set_version\":\"program-semantic-model.rules.v15\"");
+    ASSERT_NE(rule_set_field, std::string::npos) << "The current snapshot must serialize its rule vocabulary.";
+    encoded_without_rule_set.replace(
+        rule_set_field, std::string_view{"\"rule_set_version\":\"program-semantic-model.rules.v15\""}.size(),
+        "\"rule_set_version\":\"\"");
+    EXPECT_FALSE(service->decode_snapshot(encoded_without_rule_set))
+        << "A snapshot with no declared rule-set version cannot safely identify its derived facts.";
 }
 
 /// Confirms that malformed build requests fail with a typed diagnostic rather than publishing an invalid model.
@@ -4182,6 +4250,108 @@ TEST(ClassRecoveryIdentityTest, RejectsOverlappingAndOverflowingModuleImageMappi
     EXPECT_EQ(overflow_result.error().code, recode::core::DiagnosticCode::invalid_argument);
 }
 
+/// Verifies only proven local branch targets become function-relative when no image map is available.
+/// The owner anchors remain absolute, while the body fingerprint follows the equivalent local CFG across rebasing.
+TEST(ClassRecoveryIdentityTest, FunctionContentNormalizesLocalBranchTargetsWithoutImageMappings) {
+    auto first_global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto second_global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    constexpr std::uint64_t relative_entry = 0x1000U;
+    constexpr std::uint64_t first_base = 0x200000U;
+    constexpr std::uint64_t second_base = 0x900000U;
+
+    const auto first_graph = first_global_dfg->build_function(
+        typed_guard_field_fixture("unmapped_local_branch", first_base + relative_entry));
+    const auto second_graph = second_global_dfg->build_function(
+        typed_guard_field_fixture("unmapped_local_branch", second_base + relative_entry));
+    ASSERT_TRUE(first_graph) << first_graph.error().message;
+    ASSERT_TRUE(second_graph) << second_graph.error().message;
+
+    const auto first_model = service->build(*first_global_dfg, "unmapped-local-branch-identity-v1");
+    const auto second_model = service->build(*second_global_dfg, "unmapped-local-branch-identity-v1");
+    ASSERT_TRUE(first_model) << first_model.error().message;
+    ASSERT_TRUE(second_model) << second_model.error().message;
+    ASSERT_EQ((*first_model)->functions.size(), 1U);
+    ASSERT_EQ((*second_model)->functions.size(), 1U);
+
+    EXPECT_EQ((*first_model)->functions.front().function_content_id,
+              (*second_model)->functions.front().function_content_id)
+        << "The CBRANCH target resolves to an instruction in each local graph and has the same owner-relative offset.";
+    EXPECT_NE((*first_model)->functions.front().function_anchor,
+              (*second_model)->functions.front().function_anchor)
+        << "A body digest without source mappings must not claim globally stable function ownership.";
+}
+
+/// Verifies a BRANCH outside the retained body is treated as an external transfer rather than a local edge.
+/// This covers tail transfers, whose Low P-code opcode can be BRANCH even though the destination belongs elsewhere.
+TEST(ClassRecoveryIdentityTest, KeepsUnmappedExternalBranchTargetsAbsolute) {
+    auto first_global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto second_global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    constexpr std::uint64_t first_base = 0x350000U;
+    constexpr std::uint64_t second_base = 0x850000U;
+
+    const auto first_graph = first_global_dfg->build_function(
+        external_branch_identity_fixture(first_base + 0x1000U, first_base + 0x8000U));
+    const auto second_graph = second_global_dfg->build_function(
+        external_branch_identity_fixture(second_base + 0x1000U, second_base + 0x8000U));
+    ASSERT_TRUE(first_graph) << first_graph.error().message;
+    ASSERT_TRUE(second_graph) << second_graph.error().message;
+
+    const auto first_model = service->build(*first_global_dfg, "unmapped-external-branch-identity-v1");
+    const auto second_model = service->build(*second_global_dfg, "unmapped-external-branch-identity-v1");
+    ASSERT_TRUE(first_model) << first_model.error().message;
+    ASSERT_TRUE(second_model) << second_model.error().message;
+    ASSERT_EQ((*first_model)->functions.size(), 1U);
+    ASSERT_EQ((*second_model)->functions.size(), 1U);
+    EXPECT_NE((*first_model)->functions.front().function_content_id,
+              (*second_model)->functions.front().function_content_id)
+        << "A transfer to an address absent from the local instruction set may be a tail call and remains exact.";
+}
+
+/// Verifies branch normalization does not turn unresolved calls or static memory addresses into relative guesses.
+/// Direct call targets can leave the current function, and LOAD addresses denote data rather than local CFG nodes.
+TEST(ClassRecoveryIdentityTest, KeepsUnmappedCallAndStaticDataTargetsAbsolute) {
+    auto first_global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto second_global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    constexpr std::uint64_t first_base = 0x300000U;
+    constexpr std::uint64_t second_base = 0x800000U;
+
+    const auto first_call_graph = first_global_dfg->build_function(
+        direct_call_identity_fixture(first_base + 0x1000U, first_base + 0x8000U));
+    const auto second_call_graph = second_global_dfg->build_function(
+        direct_call_identity_fixture(second_base + 0x1000U, second_base + 0x8000U));
+    ASSERT_TRUE(first_call_graph) << first_call_graph.error().message;
+    ASSERT_TRUE(second_call_graph) << second_call_graph.error().message;
+    const auto first_call_model = service->build(*first_global_dfg, "unmapped-call-target-identity-v1");
+    const auto second_call_model = service->build(*second_global_dfg, "unmapped-call-target-identity-v1");
+    ASSERT_TRUE(first_call_model) << first_call_model.error().message;
+    ASSERT_TRUE(second_call_model) << second_call_model.error().message;
+    ASSERT_EQ((*first_call_model)->functions.size(), 1U);
+    ASSERT_EQ((*second_call_model)->functions.size(), 1U);
+    EXPECT_NE((*first_call_model)->functions.front().function_content_id,
+              (*second_call_model)->functions.front().function_content_id)
+        << "A direct CALL destination may identify an independently relocated callee and stays exact without a map.";
+
+    // Use fresh inventories so this half of the test observes only the static-data fixture, not the prior callers.
+    auto first_data_global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto second_data_global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    const auto first_data_graph = first_data_global_dfg->build_function(mapped_static_access_fixture(first_base));
+    const auto second_data_graph = second_data_global_dfg->build_function(mapped_static_access_fixture(second_base));
+    ASSERT_TRUE(first_data_graph) << first_data_graph.error().message;
+    ASSERT_TRUE(second_data_graph) << second_data_graph.error().message;
+    const auto first_data_model = service->build(*first_data_global_dfg, "unmapped-static-data-identity-v1");
+    const auto second_data_model = service->build(*second_data_global_dfg, "unmapped-static-data-identity-v1");
+    ASSERT_TRUE(first_data_model) << first_data_model.error().message;
+    ASSERT_TRUE(second_data_model) << second_data_model.error().message;
+    ASSERT_EQ((*first_data_model)->functions.size(), 1U);
+    ASSERT_EQ((*second_data_model)->functions.size(), 1U);
+    EXPECT_NE((*first_data_model)->functions.front().function_content_id,
+              (*second_data_model)->functions.front().function_content_id)
+        << "Absolute LOAD and STORE operands must not be inferred to move with code absent module evidence.";
+}
+
 /// Verifies an unchanged function address cannot make a stable source reference survive changed Low P-code content.
 /// The fixture changes only the arithmetic immediate, so the old stable reference must be rejected by its content
 /// digest even though the function anchor and register-shaped node roles remain the same.
@@ -4284,7 +4454,10 @@ TEST(ClassRecoveryIdentityTest, CallingConventionChangeInvalidatesFunctionConten
     ASSERT_TRUE(original_model) << original_model.error().message;
 
     auto changed_profile = **profile_result;
-    changed_profile.id += ".alternate-v1";
+    ASSERT_FALSE(changed_profile.argument_register_slots.empty());
+    const auto unchanged_profile_id = changed_profile.id;
+    // Preserve the profile label so this test proves the field values, rather than just the caller-chosen ID, bind identity.
+    changed_profile.argument_register_slots.front().storage.offset += 0x1000U;
     auto replacement = arithmetic_fixture(0x80fb00U);
     replacement.calling_convention_profile = std::move(changed_profile);
     const auto replacement_graph = global_dfg->build_function(replacement);
@@ -4292,6 +4465,10 @@ TEST(ClassRecoveryIdentityTest, CallingConventionChangeInvalidatesFunctionConten
     const auto replacement_model = service->build(*global_dfg, "abi-profile-identity-v1");
     ASSERT_TRUE(replacement_model) << replacement_model.error().message;
 
+    ASSERT_TRUE((*original_model)->functions.front().calling_convention_profile);
+    ASSERT_TRUE((*replacement_model)->functions.front().calling_convention_profile);
+    EXPECT_EQ((*original_model)->functions.front().calling_convention_profile->id, unchanged_profile_id);
+    EXPECT_EQ((*replacement_model)->functions.front().calling_convention_profile->id, unchanged_profile_id);
     EXPECT_NE((*original_model)->functions.front().function_content_id,
               (*replacement_model)->functions.front().function_content_id);
     EXPECT_NE((*original_model)->model_id, (*replacement_model)->model_id);
@@ -4305,23 +4482,31 @@ TEST(ClassRecoveryIdentityTest, MachineEffectProfileChangeInvalidatesFunctionCon
     auto service = recode::services::class_recovery::make_class_recovery_service();
     constexpr std::uint64_t entry = 0x80fc00U;
 
-    const auto original_graph = global_dfg->build_function(arithmetic_fixture(entry));
-    ASSERT_TRUE(original_graph) << original_graph.error().message;
-    const auto original_model = service->build(*global_dfg, "effect-profile-identity-v1");
-    ASSERT_TRUE(original_model) << original_model.error().message;
-
-    auto replacement = arithmetic_fixture(entry);
+    auto original = arithmetic_fixture(entry);
     GlobalDfgMachineEffectProfile effect_profile;
     effect_profile.id = "fixture-stack-effect-v1";
     effect_profile.return_address_size = 8U;
     effect_profile.stack_pointer = StorageLocation{"register", 0x20U, 8U};
     effect_profile.convention_is_established = true;
-    replacement.effect_profile = std::move(effect_profile);
+    original.effect_profile = effect_profile;
+    const auto original_graph = global_dfg->build_function(original);
+    ASSERT_TRUE(original_graph) << original_graph.error().message;
+    const auto original_model = service->build(*global_dfg, "effect-profile-identity-v1");
+    ASSERT_TRUE(original_model) << original_model.error().message;
+
+    auto replacement = arithmetic_fixture(entry);
+    auto changed_effect_profile = effect_profile;
+    changed_effect_profile.stack_pointer->offset += 8U;
+    replacement.effect_profile = std::move(changed_effect_profile);
     const auto replacement_graph = global_dfg->build_function(replacement);
     ASSERT_TRUE(replacement_graph) << replacement_graph.error().message;
     const auto replacement_model = service->build(*global_dfg, "effect-profile-identity-v1");
     ASSERT_TRUE(replacement_model) << replacement_model.error().message;
 
+    ASSERT_TRUE((*original_model)->functions.front().machine_effect_profile);
+    ASSERT_TRUE((*replacement_model)->functions.front().machine_effect_profile);
+    EXPECT_EQ((*original_model)->functions.front().machine_effect_profile->id,
+              (*replacement_model)->functions.front().machine_effect_profile->id);
     EXPECT_NE((*original_model)->functions.front().function_content_id,
               (*replacement_model)->functions.front().function_content_id);
     EXPECT_NE((*original_model)->model_id, (*replacement_model)->model_id);

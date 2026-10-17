@@ -7,7 +7,7 @@ An unresolved indirect branch reaches either a field reader or a return path. Th
 | Item | Value |
 |---|---|
 | Program identity | `unknown-cfg-field-evidence-v1` |
-| Model identity | `psm-model-sha256-v15-3d456b431c10f7a1bac6308e71c007e026fc8cc0ac618e306be15e789c3a0d8f` |
+| Model identity | `psm-model-sha256-v15-c5b62649338331ec22e1006d5cfce49322574ab9dc62908f993fe88f460d2ffb` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |

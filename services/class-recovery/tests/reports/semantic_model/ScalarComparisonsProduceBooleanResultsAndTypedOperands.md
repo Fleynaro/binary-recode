@@ -7,7 +7,7 @@ Floating and integer comparisons constrain their inputs independently from their
 | Item | Value |
 |---|---|
 | Program identity | `scalar-type-evidence-v1` |
-| Model identity | `psm-model-sha256-v15-c0946d7508dd178653206d41e63543e89bc34b3c208c142b4b463f31bf340b63` |
+| Model identity | `psm-model-sha256-v15-29615c97ee49e77dda06bfc7bf875e73c21fe855b44938d05d71b36342dcf34d` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |

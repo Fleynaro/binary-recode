@@ -7,7 +7,7 @@ One unaligned 16-bit memory container holds adjacent 3-, 7-, and 6-bit uses. The
 | Item | Value |
 |---|---|
 | Program identity | `unaligned-bit-fields-v1` |
-| Model identity | `psm-model-sha256-v15-f07934fc633f0371833d06a86d3509e24d5c6fb39dad7fddf865e4145d43336f` |
+| Model identity | `psm-model-sha256-v15-220f48867ce03e4fca7711ba4d0f4bfa9784d587d1cd50434325a3323c596a8f` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |

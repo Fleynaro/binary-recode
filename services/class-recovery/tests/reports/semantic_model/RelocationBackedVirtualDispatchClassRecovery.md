@@ -7,7 +7,7 @@ A receiver vptr and a vtable slot are loaded from a read-only image region. Exac
 | Item | Value |
 |---|---|
 | Program identity | `relocation-virtual-dispatch-fixture-v1` |
-| Model identity | `psm-model-sha256-v15-2717afa6d4a0913621fc7d6c4bf598075d8caad1b539ab9b5ab3731fa4eb47e7` |
+| Model identity | `psm-model-sha256-v15-a9eb2fe17180ee62eeaa3da40cfa497478993e682707f6843e071fa38843225b` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 1 |

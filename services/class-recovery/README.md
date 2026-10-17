@@ -70,7 +70,9 @@ their direct-call actuals once, and treats their address-calculation dependency 
 `INT_ADD`/`PTRADD`/`PTRSUB` steps are retained as contextual address-expression relations across the call boundary;
 related object views remain separate and are never converted to exact-bit or same-object equality by an adjustment.
 Stable function content IDs include the effective ABI calling-convention and machine-effect profiles, Low P-code
-operations, CFG, memory-access layout, and the Global DFG source-body manifest. Function fingerprints use the v4 format;
+operations, CFG, memory-access layout, and the Global DFG source-body manifest. Function fingerprints use the v5 format;
+direct branch targets are owner-relative only when they resolve to an instruction in the same local graph; without
+module mappings, calls and absolute memory targets retain exact address bits.
 new model identities use v15 while legacy snapshots retain their earlier model-identity format.
 The model ID folds canonical model facts through a bounded-memory SHA-256 chain and excludes process-local revision
 counters; equivalent final facts therefore keep the same identity across graph installation order and unrelated image

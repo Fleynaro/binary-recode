@@ -7,7 +7,7 @@ Derive exact known-byte identity and a rebase-comparable complete-module identit
 | Item | Value |
 |---|---|
 | Program identity | `derived-data-identity-v1` |
-| Model identity | `psm-model-sha256-v15-4b72e3c3307fe89e48ce3d33dd87eddabb91d62181ef4db4e77a66f13227e953` |
+| Model identity | `psm-model-sha256-v15-ff80fe929ce71fdd4af686a1db8b642ba6f9ad698deb6f7d7a37e2a36a3cd434` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |

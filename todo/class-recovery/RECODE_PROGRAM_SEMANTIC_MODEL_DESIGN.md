@@ -1213,6 +1213,7 @@ Each milestone is a reviewable implementation unit with comments, in-place READM
 - [x] Expose a revision-pinned digest-only Global DFG machine-data inventory with exact and relocation-normalized region digests plus complete relocation records; do not return raw image bytes to PSM.
 - [x] Map source-data ranges and relocation endpoints to module RVAs where possible, retain absolute fallbacks, and derive a whole-module ID only after exact byte coverage proves there are no gaps (schema v22); schema v23 additionally withholds normalized IDs when any relocation formula or target is unstable.
 - [x] Derive a deterministic architecture-qualified whole-image-set identity from complete, relocation-stable module identities; exercise absolute cross-module, place-relative, and image-relative formulas across rebasing, and keep unknown or unmapped equations unresolved (schema v23).
+- [x] Normalize unmapped constant `BRANCH`/`CBRANCH` operands to function-relative control targets only when the target is an instruction in that local graph; preserve absolute identity for external branches, calls, and static memory addresses (function fingerprint v5).
 - [ ] Complete the remaining source/profile/rule manifest and prove whole-program image identities across every supported loader and relocation form beyond the currently modeled region inventory.
 - [x] Define and test cancellation and typed build/query error outcomes without publishing a cancelled staging generation.
 

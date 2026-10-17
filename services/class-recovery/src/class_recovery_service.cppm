@@ -1679,22 +1679,43 @@ void append_graph_storage(std::string& destination, const std::optional<StorageL
     }
 }
 
-/// Appends an operand using module-relative coordinates only for explicit P-code address roles.
+/// Identifies only branch operands that resolve to a basic-block entry retained in the owning local graph.
+/// Address-ordered blocks make this proof logarithmic, and the entry check rejects tail transfers outside the body.
+/// @param graph Local graph whose decoded instruction body defines the permitted target set.
+/// @param target Address decoded from the constant branch operand in the graph's code address space.
+/// @return True when a retained basic block begins at the target address.
+[[nodiscard]] bool graph_contains_block_entry(const GlobalDfgLocalGraph& graph, const Address& target) {
+    const auto candidate = std::ranges::lower_bound(
+        graph.blocks, target, std::ranges::less{}, [](const GlobalDfgBlock& block) -> const Address& {
+            return block.instructions.front();
+        });
+    return candidate != graph.blocks.end() && candidate->instructions.front() == target;
+}
+
+/// Recognizes direct conditional and unconditional branch operands as candidates for owner-relative encoding.
+/// @param opcode Low P-code operation consuming the operand.
+/// @param ordinal Zero-based ordered input position.
+/// @return True only for operand zero of BRANCH or CBRANCH; indirect transfers and calls remain absolute.
+[[nodiscard]] bool pcode_operand_is_direct_branch_target(PcodeOpcode opcode, std::size_t ordinal) {
+    return ordinal == 0U && (opcode == PcodeOpcode::branch || opcode == PcodeOpcode::cbranch);
+}
+
+/// Appends an operand using mapped coordinates or a narrowly proven owner-relative control-flow coordinate.
 /// @param destination Canonical identity bytes under construction.
+/// @param graph Local graph that supplies the owner entry and proves whether a branch lands inside its body.
 /// @param operation Low P-code operation that consumes the operand.
 /// @param ordinal Ordered input position of storage.
 /// @param storage Input storage description retained by the original P-code.
-/// @param function Owner function used to choose the address space for constant targets.
 /// @param source_manifest Validated provider mappings used to normalize mapped addresses.
 /// @param unique_slots Per-function alpha-renaming map for temporary-space ranges.
-/// @return No value; every operand remains represented even when its interpretation is unresolved.
-void append_pcode_operand(std::string& destination, const GlobalDfgOperation& operation,
+/// @return No value; unresolved and nonlocal operands retain their exact stored bits.
+void append_pcode_operand(std::string& destination, const GlobalDfgLocalGraph& graph,
+                          const GlobalDfgOperation& operation,
                           std::size_t ordinal, const StorageLocation& storage,
-                          const FunctionKey& function,
                           const SemanticProgramSourceManifest& source_manifest,
                           const std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint32_t>& unique_slots) {
     if (pcode_operand_is_address(operation.low_pcode.opcode, ordinal) && storage.space.name() == "const") {
-        const Address target{function.entry.space, storage.offset};
+        const Address target{graph.function.entry.space, storage.offset};
         if (const auto* module = semantic_module_for_address(source_manifest, target)) {
             append_component(destination, "mapped-address-operand");
             append_component(destination, module->module_identity);
@@ -1704,28 +1725,39 @@ void append_pcode_operand(std::string& destination, const GlobalDfgOperation& op
             append_integer(destination, storage.size);
             return;
         }
+        if (pcode_operand_is_direct_branch_target(operation.low_pcode.opcode, ordinal) &&
+            graph_contains_block_entry(graph, target)) {
+            append_component(destination, "function-relative-control-target");
+            append_component(destination, target.space.name());
+            const bool target_is_forward = target.offset >= graph.function.entry.offset;
+            append_component(destination, target_is_forward ? "forward" : "backward");
+            append_integer(destination, target_is_forward ? target.offset - graph.function.entry.offset
+                                                          : graph.function.entry.offset - target.offset);
+            append_integer(destination, storage.size);
+            return;
+        }
     }
     append_component(destination, "storage-operand");
     append_graph_storage(destination, std::optional<StorageLocation>{storage}, unique_slots);
 }
 
-/// Encodes the machine-derived operation shape independently of graph-local SSA allocation.
+/// Encodes machine-derived operation shape independently of graph-local SSA allocation.
 /// @param destination Canonical operation identity being assembled.
+/// @param graph Local graph proving address-space and in-body branch-target facts.
 /// @param operation P-code operation and its exact ordered operands.
-/// @param function Function owner used for address-role interpretation.
 /// @param source_manifest Validated mapped-image facts for address normalization.
 /// @param unique_slots Per-function alpha-renaming map for temporary-space ranges.
 /// @return No value; operation identity preserves opcode, width, order, memory space, and volatility.
-void append_pcode_fingerprint(std::string& destination, const GlobalDfgOperation& operation,
-                              const FunctionKey& function,
+void append_pcode_fingerprint(std::string& destination, const GlobalDfgLocalGraph& graph,
+                              const GlobalDfgOperation& operation,
                               const SemanticProgramSourceManifest& source_manifest,
                               const std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint32_t>& unique_slots) {
     append_integer(destination, std::to_underlying(operation.low_pcode.opcode));
     append_graph_storage(destination, operation.low_pcode.output, unique_slots);
     append_integer(destination, operation.low_pcode.inputs.size());
     for (std::size_t ordinal = 0; ordinal < operation.low_pcode.inputs.size(); ++ordinal)
-        append_pcode_operand(destination, operation, ordinal, operation.low_pcode.inputs[ordinal],
-                             function, source_manifest, unique_slots);
+        append_pcode_operand(destination, graph, operation, ordinal, operation.low_pcode.inputs[ordinal],
+                             source_manifest, unique_slots);
     if (operation.low_pcode.memory_space)
         append_component(destination, operation.low_pcode.memory_space->name());
     else
@@ -1782,15 +1814,17 @@ struct DurableNodeIdentityMaterial final {
             storage.space.name() != "const")
             continue;
         const Address target{graph.function.entry.space, storage.offset};
-        if (!semantic_module_for_address(source_manifest, target)) {
+        if (!semantic_module_for_address(source_manifest, target) &&
+            !(pcode_operand_is_direct_branch_target(operation.low_pcode.opcode, ordinal) &&
+              graph_contains_block_entry(graph, target))) {
             address_operands_relocatable = false;
             break;
         }
     }
     append_integer(node_material, operation.pcode_ordinal);
-    append_pcode_fingerprint(node_material, operation, graph.function, source_manifest, unique_slots);
+    append_pcode_fingerprint(node_material, graph, operation, source_manifest, unique_slots);
     auto identity = make_node_identity(function_anchor, SemanticNodeKind::operation, std::move(node_material));
-    // An unmapped address is still useful inside one image generation, but clients must not reuse it across ASLR.
+    // Only a branch proven to land in this body's instruction list joins mapped addresses in the relocatable class.
     const auto stability = relative_address && address_operands_relocatable
                                ? SemanticIdentityStability::canonical
                                : SemanticIdentityStability::absolute_fallback;
@@ -2117,8 +2151,7 @@ struct DurableNodeIdentityMaterial final {
     const GlobalDfgLocalGraph& graph, const SemanticProgramSourceManifest& source_manifest) {
     const auto* mapped_module = semantic_module_for_address(source_manifest, graph.function.entry);
     const bool has_source_identity = source_manifest.target_architecture_identity.has_value() || mapped_module;
-    std::string canonical{has_source_identity ? "recode.class_recovery.function_content.v4"
-                                              : "recode.class_recovery.function_content.v3"};
+    std::string canonical{"recode.class_recovery.function_content.v5"};
     append_integer(canonical, graph.schema_version);
     (void)append_relocatable_address(canonical, graph.function.entry, graph.function, source_manifest);
     if (has_source_identity) {
@@ -2217,7 +2250,7 @@ struct DurableNodeIdentityMaterial final {
         (void)append_relocatable_address(canonical, operation.instruction_address,
                                          graph.function, source_manifest);
         append_integer(canonical, operation.pcode_ordinal);
-        append_pcode_fingerprint(canonical, operation, graph.function, source_manifest, unique_slots);
+        append_pcode_fingerprint(canonical, graph, operation, source_manifest, unique_slots);
     }
     for (const auto& edge : graph.cfg_edges) {
         append_integer(canonical, edge.source);
@@ -2297,7 +2330,7 @@ struct DurableNodeIdentityMaterial final {
     append_integer(canonical, graph.source_body_manifest.complete_content_id.has_value() ? 1U : 0U);
     if (graph.source_body_manifest.complete_content_id)
         append_component(canonical, *graph.source_body_manifest.complete_content_id);
-    return "psm-function-content-sha256-v4-" + recode::core::hypothesis_digest_hex(canonical);
+    return "psm-function-content-sha256-v5-" + recode::core::hypothesis_digest_hex(canonical);
 }
 
 /// Converts a constant bit-vector to its signed value at the storage width without undefined shifts.
