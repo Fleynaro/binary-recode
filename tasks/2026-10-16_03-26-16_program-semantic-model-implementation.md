@@ -2364,3 +2364,48 @@ Automatic static-dispatch discovery now iterates across bounded immutable overla
 
 - The late MAY-target feedback gate is implemented, its effect on must-state is covered, and the paired reports pass snapshot and Mermaid validation. The Class Recovery module test suite passes in VERIFY mode.
 - This is a checkpoint within the larger Program Semantic Model goal. The planned target-completeness proofs, remaining mandatory fixture matrix, recursive solver and summary gates, durable body eviction and reload behavior, compact-index scale validation, and release audit remain outstanding.
+## Milestone 2026-10-17 11:10 UTC - Add explicit exceptional control-transfer evidence
+
+### Execution Timeline
+
+- 2026-10-17 11:10 UTC: Confirmed checkpoint `29147fa2` is clean and reviewed the remaining G10/S3.8 acceptance requirements before changing control-flow contracts.
+- 2026-10-17 11:10-11:18 UTC: Added a typed exceptional CFG route, portable schema compatibility, CFG-build telemetry, and class-recovery/global-DFG regression coverage. The first generated report exposed a fixture address gap; the instructions were made contiguous and the snapshots regenerated.
+- 2026-10-17 11:18-11:22 UTC: Re-ran the focused codec/CFG cases, then complete `global_dfg` and `class_recovery` test modes in VERIFY and reviewed both paired reports.
+
+### Implementation Details
+
+- [global_dfg.cppm](../core/contracts/global_dfg.cppm) adds `GlobalDfgControlTransferKind` with `normal` and `exceptional` values. Provider-supplied exception destinations are now explicit in both `GlobalDfgControlSuccessor` and the canonical `GlobalDfgCfgEdge`; the function input contract comment now includes exception routes.
+- [global_dfg_builder.cppm](../services/global_dfg/src/global_dfg_builder.cppm) retains each exceptional edge as its own occurrence and incoming slot. When a call has an exceptional successor and its decoded `FlowInfo` permits normal return, the builder also adds the ordinary next-block edge unless the provider explicitly supplied one. Terminal/no-fallthrough calls still have no normal edge. The CFG span records a bounded `exceptional_control_edge_count` aggregate.
+- [global_dfg_snapshot_codec.cppm](../services/global_dfg/src/global_dfg_snapshot_codec.cppm) advances portable input snapshots to schema v3 and persists edge transfer kind. Schema v1/v2 inputs remain readable with the historical normal-edge default; out-of-range transfer values are rejected. Updated Global DFG READMEs to document the schema and behavior.
+- [global_dfg_report_generator.cppm](../services/global_dfg/tests/global_dfg_report_generator.cppm) appends an exceptional suffix to CFG labels only for exceptional edges, leaving normal-edge report baselines unchanged.
+- [global_dfg_tests.cppm](../services/global_dfg/tests/global_dfg_tests.cppm) adds `ExceptionalCallSuccessorIsTypedAndPreservesNormalContinuation`, checking edge identity/destinations, unresolved throw condition, telemetry, schema-v3 reload, v2 defaulting, and malformed-tag rejection. The byte-order snapshot compatibility test now derives schema v1 from v3 output.
+- [class_recovery_stress_tests.cppm](../services/class-recovery/tests/class_recovery_stress_tests.cppm) adds `ExceptionalAndNoReturnTransfersKeepPathsSeparate`. A returning call has normal and exceptional routes; an explicitly terminal call has no normal successor, and the following +0x08 read remains `unreachable`/Unknown. The exception handler's +0x10 read remains visible only under an unknown exception predicate.
+- Added paired snapshots [semantic report](../services/class-recovery/tests/reports/semantic_model/ExceptionalAndNoReturnTransfersKeepPathsSeparate.md) and [raw Global DFG report](../services/class-recovery/tests/reports/global_dfg/interprocedural/ExceptionalAndNoReturnTransfersKeepPathsSeparate.md), and documented them in the Class Recovery test/report READMEs and Global DFG test README.
+
+### Problems and Resolutions
+
+- The first raw report contained `unknown_fallthrough` edges after both the dead block and handler because the fixture omitted intervening instruction addresses. This was a fixture defect: instruction-level CFG construction correctly preserved gaps as unknown transfers. The return instructions were moved to the immediately following addresses, the fixture was rebuilt, and the regenerated raw CFG now contains only the specified normal and exceptional routes plus the terminal loop in the no-return callee.
+- The first class-recovery run passed before manual report inspection. Reviewing the generated CFG found the address-gap issue; the fixture and report were corrected and then checked again in VERIFY.
+- Portable snapshots previously defaulted to schema v2. The encoder now writes schema v3 while the decoder accepts v1/v2/v3; tests explicitly verify missing legacy tags default to normal and malformed tags fail closed.
+- No code or test failure remains in this milestone. Git emitted normal LF-to-CRLF working-copy notices; these are not test or whitespace failures.
+
+### Validation
+
+- `.\build.bat class_recovery --test --gtest_filter=ClassRecoveryControlTransferIntegration.* --snapshot-mode=rewrite` - passed after fixture correction; generated both new baselines and Mermaid validation passed (2/2 CTest entries, 10.36 seconds test time; total command approximately 103 seconds including incremental C++ module rebuild).
+- `.\build.bat global_dfg --test --gtest_filter=GlobalDfgLocalGraph.ExceptionalCallSuccessorIsTypedAndPreservesNormalContinuation:GlobalDfgBitRangeIntegration.SnapshotPreservesExplicitAndUnknownDataByteOrder --snapshot-mode=verify` - passed (the CFG/snapshot and schema compatibility cases; approximately 76 seconds including dependent rebuild).
+- `.\build.bat global_dfg --test --snapshot-mode=verify` - passed the complete Global DFG test executable (8.73 seconds CTest time; approximately 11 seconds total, incremental build had no work).
+- `.\build.bat class_recovery --test --snapshot-mode=verify` - passed the complete Class Recovery test executable and Mermaid validation (2/2 CTest entries; 18.17 seconds test time; approximately 75 seconds total including affected module rebuild).
+- Earlier focused `class_recovery` and `global_dfg` runs also passed during fixture and contract development. Snapshot VERIFY confirms the corrected reports match their checked-in baselines. `git diff --check` passed; only the normal Git line-ending notices were printed.
+- Manual report review confirmed the raw graph has distinct `unknown / exceptional` and `call_normal_return` edges, no successor from the terminal call into the later field read, the `+0x08` field is `unreachable`/Unknown, the handler `+0x10` field is present with Unknown context, and the completeness remains partial due unresolved exception behavior.
+
+### Performance and Process Reflection
+
+- The milestone took approximately 12 minutes wall-clock (11:10-11:22 UTC). Captured build/test waits total approximately 8 minutes: two focused Class Recovery rewrite runs (~129 seconds and ~103 seconds), two focused Global DFG runs (~50 and ~76 seconds), complete Global DFG VERIFY (~11 seconds), and complete Class Recovery VERIFY (~75 seconds). Editing, inspection, report review, and documentation took about 4 minutes by subtraction; durations are approximate from tool waits.
+- A second focused Class Recovery rewrite was justified by the report review finding the address-gap fixture issue. The complete per-service suites were then run once each at the milestone boundary; no whole-project build was run because only the two affected services and their common Core contract were changed.
+- No parallel agents or worktree conflicts occurred. The initial broad output request was narrowed to report excerpts, and the source report file was updated with a byte-preserving tail rewrite to avoid altering its earlier encoding. Similar control-flow fixtures should include every intervening instruction address so report review does not spend a cycle diagnosing expected gap frontiers.
+
+### Final Outcome
+
+- Exceptional call routes now have a typed, portable CFG contract; known handlers remain distinct from normal call return and do not imply a known throw condition or exception type. Explicit terminal calls have no normal continuation, and post-call dead reads are not promoted to MUST field evidence.
+- Schema v1/v2 compatibility, schema-v3 persistence, aggregate telemetry, raw/semantic reports, full Global DFG tests, full Class Recovery tests, and Mermaid parsing all pass.
+- This milestone only covers the explicit G10/S3.8 control-transfer slice. Target-completeness proofs, remaining mandatory fixture matrix, recursive solver and summary gates, durable body eviction/reload, compact-index scale validation, and release audit remain outstanding; the full Program Semantic Model goal remains active.

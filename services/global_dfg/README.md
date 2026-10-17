@@ -42,7 +42,8 @@ handles at once.
 GlobalDataFlowService consumes GlobalDfgFunctionInput snapshots. The builder derives stable function-local operation,
 value, block, CFG-edge, call-site, memory-access, and sparse input identities. PHIs retain incoming edge slots, and
 local inputs are created only after real Low P-code operands demand them. Calls retain opaque state barriers even when
-no target is known. Schema-v5 CFG edges retain typed SSA predicates for simple comparisons, including exact operand
+no target is known; provider-supplied exceptional handler routes remain separately typed beside the normal call return,
+without inferring exception classes or catch predicates. Schema-v5 CFG edges retain typed SSA predicates for simple comparisons, including exact operand
 identities, widths, signedness, BOOL_NEGATE, and taken/fallthrough polarity; unsupported compound guards remain
 untyped. Updating call targets changes only the virtual interprocedural relation and its reverse caller
 index; it does not rebuild a local graph. External analysis can publish candidates either by stable call-site ID or
@@ -54,8 +55,8 @@ explicit local successors stays local control flow.
 
 `replace_machine_data` and `read_machine_data` expose a separate revision-pinned view of loader-mapped bytes. Reads
 return covered chunks only, preserve unmapped gaps, and carry relocation formulas plus optional region byte order;
-they do not zero-fill holes or infer pointers from relocation placeholders. Portable snapshot schema v2 persists the
-image map while the decoder continues to accept schema-v1 graph/call snapshots without mapped data. Image replacement
+they do not zero-fill holes or infer pointers from relocation placeholders. Portable snapshot schema v3 persists the
+image map and typed exceptional successor routes while the decoder continues to accept schema-v1/v2 snapshots. Image replacement
 advances a dedicated image revision and the coherent program revision so a whole-program consumer cannot publish a
 model assembled from mixed graph, target, and image generations.
 

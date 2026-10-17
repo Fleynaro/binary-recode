@@ -634,6 +634,21 @@ struct GlobalDfgReportRoots final {
     return "unknown";
 }
 
+/// Adds only non-normal transfer tags to CFG labels so ordinary historical report snapshots remain unchanged.
+/// @param kind Typed control-transfer meaning retained by the Global DFG edge.
+/// @return Empty text for normal flow, or the readable exceptional route suffix.
+[[nodiscard]] std::string_view transfer_kind_suffix(
+    recode::core::contracts::GlobalDfgControlTransferKind kind) {
+    using recode::core::contracts::GlobalDfgControlTransferKind;
+    switch (kind) {
+        case GlobalDfgControlTransferKind::normal:
+            return {};
+        case GlobalDfgControlTransferKind::exceptional:
+            return " / exceptional";
+    }
+    return " / unknown transfer";
+}
+
 /// Formats proof strength in words so report readers do not need to decode the core enum ordinal.
 /// @param state Local or effective input-consumption certainty retained by the graph.
 /// @return Stable readable name for proven absence, may, must, or unknown.
@@ -892,6 +907,7 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
                    << *edge.destination << "\n";
         } else if (edge.destination) {
             auto predicate = std::string{predicate_text(edge.predicate)};
+            predicate += transfer_kind_suffix(edge.transfer_kind);
             if (edge.case_value)
                 predicate += " " + std::to_string(*edge.case_value);
             output << "F" << function_index << "_B" << edge.source << " -->|e" << edge.id << " "
@@ -901,7 +917,8 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
             output << "F" << function_index << "_EXT" << edge.id << "[\"external "
                    << mermaid_label(address_text(*edge.external_target)) << "\"]\n";
             output << "F" << function_index << "_B" << edge.source << " -->|e" << edge.id << " "
-                   << predicate_text(edge.predicate) << "| F" << function_index << "_EXT" << edge.id << "\n";
+                   << predicate_text(edge.predicate) << transfer_kind_suffix(edge.transfer_kind)
+                   << "| F" << function_index << "_EXT" << edge.id << "\n";
         } else {
             output << "F" << function_index << "_B" << edge.source << " -->|e" << edge.id
                    << " unresolved target| F" << function_index << "_UNKNOWN([unknown successor])\n";
@@ -916,6 +933,7 @@ void write_function_section(std::ostream& output, const GlobalDfgReportFunction&
               "|---:|---:|---:|---:|---:|---|---|---|\n";
     for (const auto& edge : graph.cfg_edges) {
         auto predicate = std::string{predicate_text(edge.predicate)};
+        predicate += transfer_kind_suffix(edge.transfer_kind);
         if (edge.case_value)
             predicate += " " + std::to_string(*edge.case_value);
         output << "| e" << edge.id << " | " << (edge.source == 0U ? "entry" : "B" + std::to_string(edge.source))

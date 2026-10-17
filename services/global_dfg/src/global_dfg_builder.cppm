@@ -282,15 +282,19 @@ private:
     /// @param predicate Machine branch polarity or explicit unknown state.
     /// @param expression Bounded edge condition retained for local guard construction.
     /// @param unresolved_exit True when a missing destination means local successor recovery is incomplete.
+    /// @param transfer_kind Distinguishes normal continuation from a modeled exception/unwind route.
     /// @return Stable graph-local CFG edge identity.
     GlobalDfgId append_cfg_edge(GlobalDfgId source, std::optional<GlobalDfgId> destination,
                                 GlobalDfgEdgePredicate predicate, std::string expression,
-                                bool unresolved_exit = true) {
+                                bool unresolved_exit = true,
+                                GlobalDfgControlTransferKind transfer_kind =
+                                    GlobalDfgControlTransferKind::normal) {
         GlobalDfgCfgEdge edge;
         edge.id = next_edge_id_++;
         edge.source = source;
         edge.destination = destination;
         edge.predicate = predicate;
+        edge.transfer_kind = transfer_kind;
         edge.guard_expression = std::move(expression);
         if (destination) {
             auto& target = graph_.blocks[static_cast<std::size_t>(*destination - 1U)];
@@ -413,9 +417,12 @@ private:
                     return successor.source_instruction == instruction.key.address;
                 });
             if (has_explicit_successors) {
+                bool has_explicit_normal_continuation = false;
                 for (const auto& successor : input_.explicit_successors) {
                     if (successor.source_instruction != instruction.key.address)
                         continue;
+                    has_explicit_normal_continuation = has_explicit_normal_continuation ||
+                        successor.transfer_kind == GlobalDfgControlTransferKind::normal;
                     std::optional<GlobalDfgId> destination_block;
                     std::optional<Address> external_target;
                     bool unresolved_exit = !successor.target_instruction.has_value();
@@ -428,7 +435,7 @@ private:
                     }
                     const auto edge_id = append_cfg_edge(graph_.blocks[block_index].id, destination_block,
                                                          successor.predicate, successor.guard_expression,
-                                                         unresolved_exit);
+                                                         unresolved_exit, successor.transfer_kind);
                     auto& edge = graph_.cfg_edges[static_cast<std::size_t>(edge_id - 1U)];
                     edge.external_target = std::move(external_target);
                     edge.case_value = successor.case_value;
@@ -436,6 +443,14 @@ private:
                                                          successor.predicate == GlobalDfgEdgePredicate::unknown ||
                                                          successor.guard_expression.starts_with("unknown");
                 }
+                const bool is_call = flow == FlowKind::call || flow == FlowKind::conditional_call ||
+                                     flow == FlowKind::indirect_call;
+                // Exception handlers supplement the ordinary return route from a call. If the input only supplied
+                // exceptional successors, keep the decoded normal continuation as a separate edge; an explicitly
+                // listed normal successor remains authoritative and prevents a duplicate edge.
+                if (is_call && can_fallthrough && !has_explicit_normal_continuation && next_block)
+                    append_cfg_edge(graph_.blocks[block_index].id, next_block,
+                                    GlobalDfgEdgePredicate::unconditional, "call_normal_return");
                 continue;
             }
             if (flow == FlowKind::branch) {
@@ -484,6 +499,11 @@ private:
         span.attribute("recode.global_dfg.edge_count", static_cast<std::int64_t>(graph_.cfg_edges.size()));
         span.attribute("recode.global_dfg.back_edge_count", static_cast<std::int64_t>(std::ranges::count_if(
                            graph_.cfg_edges, &GlobalDfgCfgEdge::is_back_edge)));
+        span.attribute("recode.global_dfg.exceptional_control_edge_count",
+                       static_cast<std::int64_t>(std::ranges::count_if(
+                           graph_.cfg_edges, [](const GlobalDfgCfgEdge& edge) {
+                               return edge.transfer_kind == GlobalDfgControlTransferKind::exceptional;
+                           })));
         span.attribute("recode.global_dfg.cfg_incomplete", graph_.cfg_incomplete);
         span.result(graph_.cfg_incomplete ? "partial" : "ok");
         return {};

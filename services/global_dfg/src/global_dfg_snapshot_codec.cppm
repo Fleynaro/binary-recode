@@ -41,6 +41,7 @@ using recode::core::PcodeOpcode;
 using recode::core::Result;
 using recode::core::StorageLocation;
 using recode::core::contracts::GlobalDfgControlSuccessor;
+using recode::core::contracts::GlobalDfgControlTransferKind;
 using recode::core::contracts::GlobalDfgFunctionInput;
 using recode::core::contracts::GlobalDfgMachineDataRegion;
 using recode::core::contracts::GlobalDfgMachineDataRelocation;
@@ -459,6 +460,7 @@ using Json = nlohmann::json;
         successors.push_back(Json{{"source", encode_address(successor.source_instruction)},
                                   {"target", encode_optional_address(successor.target_instruction)},
                                   {"predicate", static_cast<std::uint8_t>(successor.predicate)},
+                                  {"transferKind", static_cast<std::uint8_t>(successor.transfer_kind)},
                                   {"caseValue", successor.case_value ? Json(*successor.case_value) : Json{}},
                                   {"guard", successor.guard_expression}});
     return Json{{"function", encode_function_key(input.function.key)},
@@ -497,10 +499,17 @@ using Json = nlohmann::json;
         std::optional<std::uint64_t> case_value;
         if (successor_value.at("caseValue").is_number_unsigned())
             case_value = successor_value.at("caseValue").get<std::uint64_t>();
+        auto transfer_kind = GlobalDfgControlTransferKind::normal;
+        if (successor_value.contains("transferKind")) {
+            const auto encoded_kind = successor_value.at("transferKind").get<std::uint8_t>();
+            if (encoded_kind > static_cast<std::uint8_t>(GlobalDfgControlTransferKind::exceptional))
+                throw std::invalid_argument("successor transfer kind is invalid");
+            transfer_kind = static_cast<GlobalDfgControlTransferKind>(encoded_kind);
+        }
         input.explicit_successors.push_back(GlobalDfgControlSuccessor{
             decode_address(successor_value.at("source")), decode_optional_address(successor_value.at("target")),
             static_cast<recode::core::contracts::GlobalDfgEdgePredicate>(predicate), case_value,
-            successor_value.at("guard").get<std::string>()});
+            successor_value.at("guard").get<std::string>(), transfer_kind});
     }
     for (const auto& instruction_value : value.at("instructions")) {
         auto instruction = decode_instruction(instruction_value, input.function.key);
@@ -532,7 +541,7 @@ export namespace recode::services::global_dfg {
     const recode::core::contracts::GlobalDfgPortableSnapshot& snapshot) {
     using namespace recode::services::global_dfg::snapshot_detail;
     try {
-        if (snapshot.schema_version != 2U)
+        if (snapshot.schema_version != 3U)
             return std::unexpected(invalid_snapshot_error());
         std::vector<const GlobalDfgFunctionInput*> functions;
         functions.reserve(snapshot.functions.size());
@@ -624,7 +633,7 @@ decode_global_dfg_snapshot(std::string_view encoded_snapshot) {
     try {
         const auto root = Json::parse(encoded_snapshot);
         const auto schema_version = root.at("schemaVersion").get<std::uint32_t>();
-        if ((schema_version != 1U && schema_version != 2U) ||
+        if ((schema_version != 1U && schema_version != 2U && schema_version != 3U) ||
             !root.at("functions").is_array() || !root.at("callTargets").is_array() ||
             root.at("functions").size() > maximum_function_count ||
             root.at("callTargets").size() > maximum_target_count)
@@ -672,7 +681,7 @@ decode_global_dfg_snapshot(std::string_view encoded_snapshot) {
                 return std::unexpected(invalid_snapshot_error());
             snapshot.call_targets.push_back(std::move(target_set));
         }
-        if (schema_version == 2U) {
+        if (schema_version >= 2U) {
             if (!root.contains("machineDataRegions") || !root.at("machineDataRegions").is_array() ||
                 !root.contains("machineDataRelocations") || !root.at("machineDataRelocations").is_array() ||
                 root.at("machineDataRegions").size() > maximum_data_region_count ||

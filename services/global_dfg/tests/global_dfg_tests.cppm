@@ -24,6 +24,7 @@ import recode.core.pcode_opcode;
 import recode.core.storage_location;
 import recode.runtime.telemetry;
 import recode.service.global_dfg;
+import recode.service.global_dfg.snapshot_codec;
 import global_dfg.report_generator;
 import global_dfg.test_support;
 
@@ -839,6 +840,116 @@ TEST(GlobalDfgLocalGraph, IncompleteJumpTableGuardRetainsResidualUnknown) {
     const auto guard = service.get_local_guard(input.function.key, guarded_copy->id);
     ASSERT_TRUE(guard);
     EXPECT_FALSE(guard->complete);
+}
+
+/// Verifies a throwing call retains its normal return and typed exceptional handler as separate CFG routes.
+/// The exception destination is machine/provider supplied, while its condition stays unknown; consumers may use the
+/// handler route without mistaking it for ordinary fallthrough or inferring an exception type.
+TEST(GlobalDfgLocalGraph, ExceptionalCallSuccessorIsTypedAndPreservesNormalContinuation) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t entry = 0x23c0U;
+    constexpr std::uint64_t handler = entry + 5U;
+    FlowInfo call_flow;
+    call_flow.kind = FlowKind::call;
+    call_flow.target = Address{AddressSpaceId{"ram"}, 0x9000U};
+    call_flow.has_fallthrough = true;
+    auto input = function_input(
+        "exceptional_call_routes", "ram", entry,
+        {one_operation_instruction("exceptional_call_routes", "ram", entry,
+                                   operation(PcodeOpcode::call, std::nullopt,
+                                             {storage("const", 0x9000U, 8U)}), call_flow),
+         one_operation_instruction("exceptional_call_routes", "ram", entry + 1U,
+                                   operation(PcodeOpcode::copy, storage("register", 0x80U, 4U),
+                                             {storage("const", 1U, 4U)})),
+         one_operation_instruction("exceptional_call_routes", "ram", entry + 2U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U, 8U)}), return_flow()),
+         one_operation_instruction("exceptional_call_routes", "ram", handler,
+                                   operation(PcodeOpcode::copy, storage("register", 0x84U, 4U),
+                                             {storage("const", 2U, 4U)})),
+         one_operation_instruction("exceptional_call_routes", "ram", handler + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U, 8U)}), return_flow())});
+    input.explicit_successors = {GlobalDfgControlSuccessor{
+        Address{AddressSpaceId{"ram"}, entry}, Address{AddressSpaceId{"ram"}, handler},
+        GlobalDfgEdgePredicate::unknown, std::nullopt, "unknown(exception_handler)",
+        GlobalDfgControlTransferKind::exceptional}};
+
+    GlobalDataFlowService service;
+    const auto built = service.build_function(input);
+    ASSERT_TRUE(built);
+    /// Locates an instruction's containing block to compare exact successor edge destinations.
+    /// @param address Instruction address in the graph's code address space.
+    /// @return Matching block iterator, or the graph's end iterator when no block contains the address.
+    const auto block_for = [&](std::uint64_t address) {
+        return std::ranges::find_if((*built)->blocks, [&](const GlobalDfgBlock& block) {
+            return std::ranges::find(block.instructions, Address{AddressSpaceId{"ram"}, address}) !=
+                   block.instructions.end();
+        });
+    };
+    const auto call_block = block_for(entry);
+    const auto normal_block = block_for(entry + 1U);
+    const auto handler_block = block_for(handler);
+    ASSERT_NE(call_block, (*built)->blocks.end());
+    ASSERT_NE(normal_block, (*built)->blocks.end());
+    ASSERT_NE(handler_block, (*built)->blocks.end());
+    const auto normal_edge = std::ranges::find_if((*built)->cfg_edges, [&](const GlobalDfgCfgEdge& edge) {
+        return edge.source == call_block->id && edge.destination == normal_block->id;
+    });
+    const auto exceptional_edge = std::ranges::find_if((*built)->cfg_edges, [&](const GlobalDfgCfgEdge& edge) {
+        return edge.source == call_block->id && edge.destination == handler_block->id;
+    });
+    ASSERT_NE(normal_edge, (*built)->cfg_edges.end());
+    ASSERT_NE(exceptional_edge, (*built)->cfg_edges.end());
+    EXPECT_EQ(normal_edge->transfer_kind, GlobalDfgControlTransferKind::normal);
+    EXPECT_EQ(exceptional_edge->transfer_kind, GlobalDfgControlTransferKind::exceptional);
+    EXPECT_NE(normal_edge->id, exceptional_edge->id)
+        << "Normal and exceptional continuations retain distinct edge occurrences and incoming slots.";
+    EXPECT_FALSE((*built)->cfg_incomplete)
+        << "The provider supplied a concrete handler destination, so CFG shape is known even though the throw guard is not.";
+    EXPECT_TRUE((*built)->has_unmodeled_control_flow)
+        << "Unknown exception occurrence remains visible as incomplete control semantics.";
+    const auto cfg_span = std::ranges::find(spans.spans(), "global_dfg.build_cfg",
+                                             &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(cfg_span, spans.spans().end());
+    const auto exceptional_edge_count = std::ranges::find(
+        cfg_span->attributes, "recode.global_dfg.exceptional_control_edge_count", &telemetry::Field::key);
+    ASSERT_NE(exceptional_edge_count, cfg_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(exceptional_edge_count->value));
+    EXPECT_EQ(std::get<std::int64_t>(exceptional_edge_count->value), 1);
+
+    const auto encoded = service.save_portable_snapshot();
+    ASSERT_TRUE(encoded);
+    EXPECT_NE(encoded->find("\"transferKind\":1"), std::string::npos)
+        << "The typed exceptional transfer must survive the portable source snapshot.";
+    GlobalDataFlowService restored;
+    ASSERT_TRUE(restored.load_portable_snapshot(*encoded));
+    const auto reloaded = restored.get_local_graph(input.function.key);
+    ASSERT_TRUE(reloaded);
+    EXPECT_TRUE(std::ranges::any_of((*reloaded)->cfg_edges, [](const GlobalDfgCfgEdge& edge) {
+        return edge.transfer_kind == GlobalDfgControlTransferKind::exceptional;
+    }));
+
+    auto legacy_v2 = *encoded;
+    const auto schema_version = legacy_v2.find("\"schemaVersion\":3");
+    ASSERT_NE(schema_version, std::string::npos);
+    legacy_v2.replace(schema_version, std::string{"\"schemaVersion\":3"}.size(), "\"schemaVersion\":2");
+    const auto typed_route = legacy_v2.find(",\"transferKind\":1");
+    ASSERT_NE(typed_route, std::string::npos);
+    legacy_v2.erase(typed_route, std::string{",\"transferKind\":1"}.size());
+    const auto decoded_v2 = decode_global_dfg_snapshot(legacy_v2);
+    ASSERT_TRUE(decoded_v2);
+    ASSERT_EQ(decoded_v2->functions.front().explicit_successors.size(), 1U);
+    EXPECT_EQ(decoded_v2->functions.front().explicit_successors.front().transfer_kind,
+              GlobalDfgControlTransferKind::normal)
+        << "Old snapshots have no transfer tag and must preserve their prior normal-route interpretation.";
+
+    auto malformed = *encoded;
+    const auto invalid_transfer = malformed.find("\"transferKind\":1");
+    ASSERT_NE(invalid_transfer, std::string::npos);
+    malformed.replace(invalid_transfer, std::string{"\"transferKind\":1"}.size(), "\"transferKind\":255");
+    EXPECT_FALSE(decode_global_dfg_snapshot(malformed))
+        << "An unsupported transfer value must not be coerced to a normal edge.";
 }
 
 /// Verifies partially overlapping register writes do not masquerade as preservation of the entire old value.

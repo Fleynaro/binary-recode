@@ -245,9 +245,9 @@ TEST(GlobalDfgBitRangeIntegration, SnapshotPreservesExplicitAndUnknownDataByteOr
 
     // Schema v1 predates both byte-order facts and the checked machine-data image arrays.
     auto legacy_encoded = *unknown_encoded;
-    const auto schema_field = legacy_encoded.find("\"schemaVersion\":2");
+    const auto schema_field = legacy_encoded.find("\"schemaVersion\":3");
     ASSERT_NE(schema_field, std::string::npos);
-    legacy_encoded.replace(schema_field, std::string{"\"schemaVersion\":2"}.size(), "\"schemaVersion\":1");
+    legacy_encoded.replace(schema_field, std::string{"\"schemaVersion\":3"}.size(), "\"schemaVersion\":1");
     for (const auto property : {std::string{",\"machineDataRegions\":[]"},
                                 std::string{",\"machineDataRelocations\":[]"}}) {
         const auto image_property = legacy_encoded.find(property);

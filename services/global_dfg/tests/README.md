@@ -20,7 +20,9 @@ fragments, contextual tag filtering, persistence, scale, telemetry, and report o
   Focused cases cover body-edit target-overlay invalidation, pointer chasing, caller/callee overlap fragments, input
   May/Must transfer, SP-relative stack memory, call-effect barriers, recursive input and preservation-summary
   convergence, nested signed pointer-offset normalization, nested and compound-negation tag compatibility,
-  dominance/control dependence, and malformed persistence rollback. Context tests distinguish incomplete predicate
+  dominance/control dependence, and malformed persistence rollback. `GlobalDfgLocalGraph.ExceptionalCallSuccessorIsTypedAndPreservesNormalContinuation`
+  checks that provider-supplied exceptional routes are separately typed from implicit normal call returns, round-trip
+  through schema-v3 snapshots, and default to normal when an older snapshot lacks the new tag. Context tests distinguish incomplete predicate
   interpretation from missing CFG route coverage: known tag atoms on an enumerated path can reject an incompatible
   caller, while an untyped disjunction remains Unknown. The scale case builds more than one million combined
   operation/value nodes, then queries

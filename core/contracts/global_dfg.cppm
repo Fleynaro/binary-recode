@@ -73,6 +73,15 @@ enum class GlobalDfgEdgePredicate : std::uint8_t {
     unknown,
 };
 
+/// Distinguishes a normal control continuation from a language/runtime exception route.
+enum class GlobalDfgControlTransferKind : std::uint8_t {
+    /// Ordinary execution continues to the destination under the edge predicate; this is the wire-compatible default.
+    normal,
+    /// Control transfers to an exception handler or unwind destination after a throwing operation; no exception type
+    /// or catch predicate is inferred by this tag alone.
+    exceptional,
+};
+
 /// Names a comparison that can be preserved as a typed local CFG condition.
 enum class GlobalDfgPredicateOperator : std::uint8_t {
     /// The compared bit vectors are equal.
@@ -119,7 +128,7 @@ struct GlobalDfgTypedPredicate final {
     std::uint32_t right_width_bits{};
 };
 
-/// Carries a provider-recovered successor for switch tables and otherwise indirect control transfers.
+/// Carries a provider-recovered successor for jump tables, indirect transfers, and exceptional call routes.
 struct GlobalDfgControlSuccessor final {
     /// Instruction that emits the control transfer and owns this edge occurrence.
     Address source_instruction;
@@ -131,6 +140,8 @@ struct GlobalDfgControlSuccessor final {
     std::optional<std::uint64_t> case_value;
     /// Bounded machine predicate enabled along this edge, or unknown when not derivable.
     std::string guard_expression{"unknown"};
+    /// Explicitly marks exception-handler routes; normal remains the default for existing jump-table inputs.
+    GlobalDfgControlTransferKind transfer_kind{GlobalDfgControlTransferKind::normal};
 };
 
 /// Describes one portable function input containing only decoded machine facts and Low P-code.
@@ -139,7 +150,7 @@ struct GlobalDfgFunctionInput final {
     FunctionSnapshot function;
     /// Immutable decoded instructions whose Low P-code is the sole semantic input to the graph builder.
     std::vector<Instruction> instructions;
-    /// Explicit jump-table or indirect-flow successors not represented in the core FlowInfo shape.
+    /// Explicit jump-table, indirect-flow, or exceptional successors not represented by the core FlowInfo shape.
     std::vector<GlobalDfgControlSuccessor> explicit_successors;
     /// Caller-assigned body revision; a changed body must use a new value to make graph identity explicit.
     std::uint64_t body_revision{1U};
@@ -417,6 +428,8 @@ struct GlobalDfgCfgEdge final {
     std::optional<std::uint32_t> incoming_ordinal;
     /// Encoded branch polarity or switch meaning for this route.
     GlobalDfgEdgePredicate predicate{GlobalDfgEdgePredicate::unknown};
+    /// Separates exception/unwind destinations from normal CFG continuation without inferring language semantics.
+    GlobalDfgControlTransferKind transfer_kind{GlobalDfgControlTransferKind::normal};
     /// Optional switch value retained from a recovered case edge.
     std::optional<std::uint64_t> case_value;
     /// Bounded expression enabled along this exact edge, or unknown when it cannot be derived.
@@ -1520,7 +1533,7 @@ struct GlobalDfgMachineDataReadPolicy final {
 /// Portable rebuild input for an isolated service instance; contains no native pointers or derived graph handles.
 struct GlobalDfgPortableSnapshot final {
     /// Snapshot schema version used by the deterministic JSON codec.
-    std::uint32_t schema_version{2U};
+    std::uint32_t schema_version{3U};
     /// Raw function snapshots in canonical function-key order when serialized.
     std::vector<GlobalDfgFunctionInput> functions;
     /// Service default retained so later function builds after restore use the same optional convention policy.

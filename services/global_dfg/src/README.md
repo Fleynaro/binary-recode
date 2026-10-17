@@ -40,8 +40,8 @@ The source modules implement a Low P-code-only function graph builder and a read
   range-flow APIs remain available for one-shot callers.
 - [global_dfg_snapshot_codec.cppm](global_dfg_snapshot_codec.cppm) owns schema-versioned JSON encoding and decoding
   for portable source snapshots, call-target overlays, and mapped machine data/relocations; it serializes canonical
-  Low P-code inputs and image facts, then rebuilds derived graph IDs on load. Schema v2 also accepts schema-v1
-  snapshots that predate image mappings.
+  Low P-code inputs and image facts, then rebuilds derived graph IDs on load. Schema v3 persists typed exceptional CFG
+  successor routes; the decoder also accepts schema-v1/v2 snapshots and defaults their untagged routes to normal.
 - The graph service contract is [../../../core/contracts/global_dfg.cppm](../../../core/contracts/global_dfg.cppm).
 - Parent configuration is [../CMakeLists.txt](../CMakeLists.txt); the source files are exported through the
   recode_global_dfg CMake module file set.

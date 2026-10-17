@@ -1112,6 +1112,178 @@ TEST(ClassRecoveryStress, UnknownCfgAlternativesKeepFieldEvidenceUncertain) {
                              "The model is complete despite unresolved branch predicates."});
 }
 
+/// Exercises normal, exceptional, and non-returning call routes with a known handler and dead post-noreturn code.
+/// The test ensures the service preserves both outcomes of a potentially throwing call, labels the exceptional edge,
+/// and never upgrades a field read after an explicitly terminal call into reachable MUST evidence.
+TEST(ClassRecoveryControlTransferIntegration, ExceptionalAndNoReturnTransfersKeepPathsSeparate) {
+    constexpr std::uint64_t caller_entry = 0x936000U;
+    constexpr std::uint64_t returning_entry = 0x936100U;
+    constexpr std::uint64_t noreturn_entry = 0x936200U;
+    constexpr std::uint64_t handler_entry = caller_entry + 6U;
+    const auto profile = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile) << profile.error().message;
+    ASSERT_TRUE(profile->has_value());
+
+    FlowInfo throwing_call_flow;
+    throwing_call_flow.kind = FlowKind::call;
+    throwing_call_flow.target = Address{AddressSpaceId{"ram"}, returning_entry};
+    throwing_call_flow.has_fallthrough = true;
+    FlowInfo terminating_call_flow;
+    terminating_call_flow.kind = FlowKind::call;
+    terminating_call_flow.target = Address{AddressSpaceId{"ram"}, noreturn_entry};
+    terminating_call_flow.has_fallthrough = false;
+    terminating_call_flow.terminal = true;
+
+    const auto normal_field_address = storage("unique", caller_entry + 0x120U, 8U);
+    const auto normal_field_value = storage("unique", caller_entry + 0x128U, 4U);
+    const auto handler_field_address = storage("unique", caller_entry + 0x140U, 8U);
+    const auto handler_field_value = storage("unique", caller_entry + 0x148U, 4U);
+    auto caller = function_input(
+        "exception_noreturn_caller", "ram", caller_entry,
+        {one_operation_instruction("exception_noreturn_caller", "ram", caller_entry,
+                                   operation(PcodeOpcode::call, std::nullopt,
+                                             {storage("const", returning_entry, 8U)}), throwing_call_flow),
+         one_operation_instruction("exception_noreturn_caller", "ram", caller_entry + 1U,
+                                   operation(PcodeOpcode::call, std::nullopt,
+                                             {storage("const", noreturn_entry, 8U)}), terminating_call_flow),
+         instruction("exception_noreturn_caller", Address{AddressSpaceId{"ram"}, caller_entry + 2U}, {
+             operation(PcodeOpcode::int_add, normal_field_address,
+                       {storage("register", 0x08U, 8U), storage("const", 0x08U, 8U)}),
+             operation(PcodeOpcode::load, normal_field_value,
+                       {storage("const", 1U, 8U), normal_field_address}, memory_space("ram")),
+         }),
+         one_operation_instruction("exception_noreturn_caller", "ram", caller_entry + 3U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U, 8U)}), return_flow()),
+         instruction("exception_noreturn_caller", Address{AddressSpaceId{"ram"}, handler_entry}, {
+             operation(PcodeOpcode::int_add, handler_field_address,
+                       {storage("register", 0x08U, 8U), storage("const", 0x10U, 8U)}),
+             operation(PcodeOpcode::load, handler_field_value,
+                       {storage("const", 1U, 8U), handler_field_address}, memory_space("ram")),
+         }),
+         one_operation_instruction("exception_noreturn_caller", "ram", handler_entry + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U, 8U)}), return_flow())});
+    caller.calling_convention_profile = **profile;
+    // The handler edge augments, rather than replaces, the decoded normal call-return route; only the handler's
+    // destination is known, so its execution condition remains explicitly Unknown.
+    caller.explicit_successors.push_back(GlobalDfgControlSuccessor{
+        Address{AddressSpaceId{"ram"}, caller_entry}, Address{AddressSpaceId{"ram"}, handler_entry},
+        GlobalDfgEdgePredicate::unknown, std::nullopt, "unknown(exceptional_handler)",
+        GlobalDfgControlTransferKind::exceptional});
+
+    auto returning = function_input(
+        "exception_noreturn_returning_callee", "ram", returning_entry,
+        {one_operation_instruction("exception_noreturn_returning_callee", "ram", returning_entry,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U, 8U)}), return_flow())});
+    returning.calling_convention_profile = **profile;
+    FlowInfo loop_flow;
+    loop_flow.kind = FlowKind::branch;
+    loop_flow.target = Address{AddressSpaceId{"ram"}, noreturn_entry};
+    loop_flow.has_fallthrough = false;
+    loop_flow.terminal = true;
+    auto noreturn = function_input(
+        "exception_noreturn_terminal_callee", "ram", noreturn_entry,
+        {one_operation_instruction("exception_noreturn_terminal_callee", "ram", noreturn_entry,
+                                   operation(PcodeOpcode::branch, std::nullopt,
+                                             {storage("const", noreturn_entry, 8U)}), loop_flow)});
+    noreturn.function.no_return = true;
+    noreturn.calling_convention_profile = **profile;
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const std::vector<GlobalDfgFunctionInput> inputs{caller, returning, noreturn};
+    const auto graph_batch = global_dfg->build_functions(inputs);
+    ASSERT_TRUE(graph_batch) << graph_batch.error().message;
+    const auto caller_graph_result = global_dfg->get_local_graph(caller.function.key);
+    ASSERT_TRUE(caller_graph_result) << caller_graph_result.error().message;
+    const auto& caller_graph = **caller_graph_result;
+
+    /// Finds the local block that owns one instruction address for route assertions and report annotations.
+    /// @param address Instruction address whose containing block is requested.
+    /// @return Matching block iterator, or the graph's end iterator when the address is absent.
+    const auto block_for = [&](std::uint64_t address) {
+        return std::ranges::find_if(caller_graph.blocks, [&](const GlobalDfgBlock& block) {
+            return std::ranges::find(block.instructions, Address{AddressSpaceId{"ram"}, address}) !=
+                   block.instructions.end();
+        });
+    };
+    const auto throwing_call_block = block_for(caller_entry);
+    const auto normal_continuation_block = block_for(caller_entry + 1U);
+    const auto dead_after_noreturn_block = block_for(caller_entry + 2U);
+    const auto handler_block = block_for(handler_entry);
+    ASSERT_NE(throwing_call_block, caller_graph.blocks.end());
+    ASSERT_NE(normal_continuation_block, caller_graph.blocks.end());
+    ASSERT_NE(dead_after_noreturn_block, caller_graph.blocks.end());
+    ASSERT_NE(handler_block, caller_graph.blocks.end());
+    const auto normal_route = std::ranges::find_if(caller_graph.cfg_edges, [&](const GlobalDfgCfgEdge& edge) {
+        return edge.source == throwing_call_block->id && edge.destination == normal_continuation_block->id;
+    });
+    const auto exception_route = std::ranges::find_if(caller_graph.cfg_edges, [&](const GlobalDfgCfgEdge& edge) {
+        return edge.source == throwing_call_block->id && edge.destination == handler_block->id;
+    });
+    ASSERT_NE(normal_route, caller_graph.cfg_edges.end());
+    ASSERT_NE(exception_route, caller_graph.cfg_edges.end());
+    EXPECT_EQ(normal_route->transfer_kind, GlobalDfgControlTransferKind::normal);
+    EXPECT_EQ(exception_route->transfer_kind, GlobalDfgControlTransferKind::exceptional);
+    EXPECT_FALSE(std::ranges::any_of(caller_graph.cfg_edges, [&](const GlobalDfgCfgEdge& edge) {
+        return edge.source == normal_continuation_block->id && edge.destination == dead_after_noreturn_block->id;
+    })) << "The explicit non-returning call has no normal successor into later instructions.";
+    const auto dead_read = std::ranges::find_if(caller_graph.memory_accesses, [&](const GlobalDfgMemoryAccess& access) {
+        return !access.is_write && access.normalized_offset == std::optional<std::int64_t>{8};
+    });
+    ASSERT_NE(dead_read, caller_graph.memory_accesses.end());
+    const auto dead_guard = caller_graph.operation_guards.find(dead_read->operation);
+    ASSERT_NE(dead_guard, caller_graph.operation_guards.end());
+    EXPECT_EQ(dead_guard->second.expression, "unreachable");
+
+    const auto model_result = semantic_service->build(*global_dfg, "exception-noreturn-routes-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    EXPECT_TRUE(std::ranges::any_of(model.fields, [](const SemanticFieldObservation& field) {
+        return !field.is_write && field.byte_offset == 8 && field.guard == "unreachable" &&
+               field.strength == SemanticEvidenceStrength::unknown;
+    })) << "A syntactically present read after the no-return call remains non-certifying dead-code evidence.";
+    EXPECT_TRUE(std::ranges::any_of(model.fields, [](const SemanticFieldObservation& field) {
+        return !field.is_write && field.byte_offset == 0x10 && field.guard.starts_with("unknown") &&
+               field.strength == SemanticEvidenceStrength::unknown;
+    })) << "The explicit exception handler is reachable, but its throw predicate remains unknown.";
+    EXPECT_FALSE(std::ranges::any_of(model.fields, [](const SemanticFieldObservation& field) {
+        return !field.is_write && (field.byte_offset == 8 || field.byte_offset == 0x10) &&
+               field.strength == SemanticEvidenceStrength::must;
+    }));
+
+    const auto returning_graph = global_dfg->get_local_graph(returning.function.key);
+    const auto noreturn_graph = global_dfg->get_local_graph(noreturn.function.key);
+    ASSERT_TRUE(returning_graph) << returning_graph.error().message;
+    ASSERT_TRUE(noreturn_graph) << noreturn_graph.error().message;
+    const std::vector<SemanticReportFunction> report_functions{
+        {caller, *caller_graph_result,
+         "struct GuardedRecord { unsigned int normal_value; unsigned int exceptional_value; };\n"
+         "extern void may_throw(GuardedRecord *p);\n"
+         "[[noreturn]] extern void stop_without_return(GuardedRecord *p);\n"
+         "void caller(GuardedRecord *p) {\n"
+         "    try { may_throw(p); stop_without_return(p); read(p->normal_value); }\n"
+         "    catch (...) { read(p->exceptional_value); }\n"
+         "}"},
+        {returning, *returning_graph, "void may_throw(GuardedRecord *p) { return; }"},
+        {noreturn, *noreturn_graph, "[[noreturn]] void stop_without_return(GuardedRecord *p) { for (;;) {} }"}};
+    verify_semantic_reports(
+        *global_dfg, "ExceptionalAndNoReturnTransfersKeepPathsSeparate",
+        "A returning call has both its normal continuation and a provider-supplied exceptional handler edge. The normal "
+        "continuation then calls an explicitly non-returning function; later normal-path memory code is unreachable. "
+        "The exception route remains possible but its throw condition and type are unknown.",
+        report_functions, model,
+        {"The throwing call has distinct normal and exceptional CFG edges.",
+         "The terminal call has no normal edge to the following read.",
+         "The post-noreturn +0x08 read is marked unreachable and cannot become MUST field evidence.",
+         "The handler +0x10 read remains visible with an unknown exception predicate."},
+        {"The exception route is explicitly typed as exceptional while its runtime condition remains unresolved."},
+        {"An exceptional edge is presented as ordinary normal fallthrough.",
+         "Instructions after the terminal call are certified as reachable or MUST evidence."});
+}
+
 /// Verifies a fresh semantic generation retracts support from a replaced body without mutating the old generation.
 /// This covers fixture-plan M11: changing one LOAD offset must remove its unique stale field while preserving the
 /// prior immutable model and publishing the replacement observation with the new source-body identity.
