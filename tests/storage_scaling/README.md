@@ -32,6 +32,11 @@ runner builds bounded batches instead of retaining a full generated workload in 
   production object publisher and versioned event factory, reopens the event log, and checks every exact-address chunk
   lookup against the byte-for-byte legacy `ListingStateChanged` snapshot oracle. It accepts 1M and 10M records without
   retaining a whole-program draft or instruction collection.
+- [`legacy_listing_migration_benchmark.cpp`](legacy_listing_migration_benchmark.cpp) creates a bounded legacy-format
+  project with the old point-event and SQLite-row representation, captures its query and storage baseline, opens it
+  through the production migration path, then compares listing/source-rendering and function-body digests, direct-flow
+  references, exact-address lookup samples, SQLite rows/pages, project/event/object bytes, and working-set memory.
+  Its JSON report and generated project stay under the build tree.
 - [`CMakeLists.txt`](CMakeLists.txt) builds the fixture library, standalone benchmark, and CTest fixture suite.
 
 The projection apply measurement populates a large symbol model, then changes a bounded number of existing rows while
@@ -217,6 +222,26 @@ instruction stream in memory. It then commits one replacement against the first 
 sparse overlay row appears while the immutable chunk row count stays constant. The report includes that commit duration
 and the before/after row counts, allowing a ten-million-instruction run to verify edit work stays scoped to one chunk
 and one overlay.
+
+### Legacy history migration comparison
+
+The T11 migration comparison uses the shared fixture generator to create historical `ListingStateChanged` records and
+their old SQLite instruction rows across multiple address spaces. It runs migration by opening the project through
+`ProjectSession`, then requires exact listing/source-rendering and function-body digests, direct-flow parity, successful
+address samples, and removal of legacy instruction rows. The default workload is 10,000 instructions and 1,000
+functions; arguments are bounded to avoid accidentally turning this comparison into a stress test.
+
+```powershell
+..\..\build.bat storage_scaling
+..\..\build\tests\storage_scaling\recode_legacy_listing_migration_benchmark.exe --instructions=10000 --functions=1000 --batch-size=64
+```
+
+The JSON report records before/after entity counts, lookup sample time, direct-flow counts, function counts, SQLite
+page and free-list sizes, total project/event/object bytes, process working set, migration publication count, and
+parity digests. The generated legacy project is retained next to the report under
+`build/test-reports/storage-scaling/legacy-listing-migration-*` so the report can be inspected or replayed. This is a
+bounded representative fixture rather than a ten-million-event unit test; the separate listing import benchmark
+remains the opt-in stress path.
 
 One Windows x64 run of the T07 implementation produced the following record-layout sizes. Except for the first
 scope-relative address, the delta and length fields used one byte each in these workloads; the 32-bit layouts use

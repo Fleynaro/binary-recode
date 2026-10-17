@@ -17,6 +17,8 @@ import recode.runtime.projections.software_model;
 import recode.runtime.storage.projection;
 import recode.runtime.storage.sqlite_connection;
 import recode.runtime.storage.objects.store;
+import recode.runtime.storage.listing.instruction_chunk;
+import recode.runtime.storage.listing.instruction_chunk_publisher;
 import recode.runtime.workers.pool;
 import recode.observability.telemetry;
 import recode.service.decompiler;
@@ -40,6 +42,7 @@ namespace sleigh_service = recode::services::sleigh;
 namespace decompiler_service = recode::services::decompiler;
 namespace project_loading = recode::runtime::project::loading;
 namespace project_analysis = recode::runtime::project::analysis;
+namespace storage = recode::runtime::storage;
 namespace storage_objects = recode::runtime::storage::objects;
 
 /// Bounds committed trigger envelopes retained while automatic native analysis is waiting or running.
@@ -131,6 +134,8 @@ public:
         }
         rebuild_span.result("rebuilt");
         session->state_.status = ProjectStatus::open;
+        if (const auto migrated = session->migrate_legacy_listing(); !migrated)
+            return fail_open("legacy_listing_migration", migrated.error());
         session->state_.revision = session->projection_->checkpoint();
         const bool created = session->state_.revision.value == 0U;
         open_span.attribute("recode.project.open.recovery_revision",
@@ -1171,6 +1176,303 @@ private:
         // Continue a finite causal chain in another worker task so one drain never monopolizes a worker indefinitely.
         if (pending_work)
             schedule_pending_automatic_analysis();
+    }
+
+    /// Converts remaining legacy point-state scopes into verified immutable publications during project recovery.
+    /// The old event log stays authoritative; compatibility rows and in-memory records are retired only after the
+    /// checkpointed object is proven to match the selected old model and the active SQLite query can resolve it.
+    /// @return Success after every residual scope is verified and compacted, or a retryable migration diagnostic.
+    [[nodiscard]] core::Result<void> migrate_legacy_listing() {
+        telemetry::Span span{"project.legacy_listing_migration", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "project"};
+        span.attribute("recode.project.id", config_.id.value());
+        const auto before = projection_store_->legacy_listing_storage_statistics();
+        if (!before) {
+            span.fail(before.error(), "measure_before");
+            return std::unexpected(before.error());
+        }
+
+        const auto module_id = config_.primary_artifact.id.value().empty()
+                                   ? "legacy-project-" + config_.id.value()
+                                   : config_.primary_artifact.id.value();
+        constexpr std::string_view decoder_material{"legacy-listing-migration-decoder.v1"};
+        const std::string decoder_fingerprint = std::string{storage::listing::legacy_listing_migration_decoder_prefix} +
+                                                core::sha256_digest_hex(decoder_material);
+        std::uint64_t migrated_scope_count{};
+        std::uint64_t resumed_scope_count{};
+        std::uint64_t migrated_instruction_count{};
+        std::uint64_t verified_address_lookup_count{};
+        std::uint64_t old_snapshot_bytes{};
+        std::uint64_t maximum_scope_snapshot_bytes{};
+
+        // One logical 256 KiB scope is the migration working set; older immutable scopes are released as soon as
+        // their query and durable cleanup checks succeed.
+        while (const auto next_scope = projection_->next_legacy_listing_scope()) {
+            const auto& [address_space, scope_start] = *next_scope;
+            auto source_rows = projection_->legacy_listing_scope(address_space, scope_start);
+            if (source_rows.empty()) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::projection_failure,
+                    "Legacy listing scope index changed while migration was selecting a scope",
+                    "Retry project recovery so the selected listing state can be rebuilt from its event history.");
+                span.fail(error, "read_scope");
+                return std::unexpected(error);
+            }
+            if (source_rows.size() > storage::listing::instruction_chunk_maximum_record_count) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::resource_unavailable,
+                    "A legacy listing scope exceeds the version-one chunk boundary capacity",
+                    "Upgrade the project with a migration format that supports smaller sub-scope publications.");
+                span.fail(error, "validate_scope_size");
+                return std::unexpected(error);
+            }
+
+            std::string canonical{"legacy-selected-listing.v1:"};
+            std::vector<std::string> source_payloads;
+            std::vector<std::string> source_provenance;
+            std::vector<std::uint64_t> source_addresses;
+            std::vector<std::uint32_t> source_lengths;
+            source_payloads.reserve(source_rows.size());
+            source_provenance.reserve(source_rows.size());
+            source_addresses.reserve(source_rows.size());
+            source_lengths.reserve(source_rows.size());
+            std::uint64_t source_sequence{};
+            std::uint64_t scope_payload_bytes{};
+            const auto append_component = [](std::string& target, std::string_view value) {
+                target.append(std::to_string(value.size()));
+                target.push_back(':');
+                target.append(value);
+            };
+            for (const auto& [instruction, sequence] : source_rows) {
+                const auto payload = core::events::listing_state_payload(instruction);
+                append_component(canonical, std::to_string(sequence));
+                append_component(canonical, payload);
+                source_payloads.push_back(payload);
+                source_provenance.push_back(instruction.provenance);
+                source_addresses.push_back(instruction.key.address.offset);
+                source_lengths.push_back(static_cast<std::uint32_t>(instruction.length));
+                source_sequence = std::max(source_sequence, sequence);
+                scope_payload_bytes += payload.size();
+            }
+            const auto input_digest = core::sha256_digest_hex(canonical);
+            old_snapshot_bytes += scope_payload_bytes;
+            maximum_scope_snapshot_bytes = std::max(maximum_scope_snapshot_bytes, scope_payload_bytes);
+
+            auto checkpoint_result = projection_store_->legacy_listing_migration_checkpoint(
+                address_space.name(), module_id, scope_start);
+            if (!checkpoint_result) {
+                span.fail(checkpoint_result.error(), "read_checkpoint");
+                return std::unexpected(checkpoint_result.error());
+            }
+            auto checkpoint = std::move(*checkpoint_result);
+            if (!checkpoint || checkpoint->input_digest != input_digest) {
+                std::vector<core::Instruction> instructions;
+                instructions.reserve(source_rows.size());
+                for (auto& row : source_rows)
+                    instructions.push_back(std::move(row.first));
+                const auto scope_end = scope_start + storage::listing::instruction_chunk_scope_size - 1U;
+                const storage::listing::InstructionChunkHeader header{
+                    address_space, module_id, scope_start, scope_end,
+                    std::string{storage::listing::legacy_listing_migration_producer},
+                    std::string{storage::listing::legacy_listing_migration_candidate}, input_digest,
+                    decoder_fingerprint};
+                const auto correlation = core::CorrelationId{
+                    core::make_identifier("legacy-listing-migration", next_operation_++)};
+                const auto draft = storage::listing::publish_instruction_chunk(
+                    *object_store_, config_.id, header, instructions,
+                    core::events::ListingChunkReplacementSemantics::replace_producer_scope, correlation);
+                if (!draft) {
+                    span.fail(draft.error(), "publish_chunk");
+                    return std::unexpected(draft.error());
+                }
+                const auto expected_revision = projection_->checkpoint();
+                if (const auto committed = commit(std::span{&*draft, 1U}, expected_revision); !committed) {
+                    span.fail(committed.error(), "commit_chunk");
+                    return std::unexpected(committed.error());
+                }
+                ++migrated_scope_count;
+
+                checkpoint_result = projection_store_->legacy_listing_migration_checkpoint(
+                    address_space.name(), module_id, scope_start);
+                if (!checkpoint_result) {
+                    span.fail(checkpoint_result.error(), "read_published_checkpoint");
+                    return std::unexpected(checkpoint_result.error());
+                }
+                checkpoint = std::move(*checkpoint_result);
+            } else {
+                ++resumed_scope_count;
+            }
+            if (!checkpoint || checkpoint->input_digest != input_digest ||
+                checkpoint->entry_count != source_rows.size()) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "Legacy listing migration checkpoint does not describe the selected source rows");
+                span.fail(error, "validate_checkpoint");
+                return std::unexpected(error);
+            }
+
+            if (const auto verified = object_store_->verify(checkpoint->object); !verified) {
+                span.fail(verified.error(), "verify_object");
+                return std::unexpected(verified.error());
+            }
+            const auto encoded = object_store_->read_range(checkpoint->object, 0U, checkpoint->object.byte_length);
+            if (!encoded) {
+                span.fail(encoded.error(), "read_object");
+                return std::unexpected(encoded.error());
+            }
+            const auto byte_view = std::span{reinterpret_cast<const std::byte*>(encoded->data()), encoded->size()};
+            const auto chunk = storage::listing::InstructionChunk::deserialize(byte_view);
+            if (!chunk) {
+                span.fail(chunk.error(), "decode_object");
+                return std::unexpected(chunk.error());
+            }
+            const auto& header = chunk->header();
+            if (header.address_space != address_space || header.module_id != module_id ||
+                header.producer_id != storage::listing::legacy_listing_migration_producer ||
+                header.candidate_identity != storage::listing::legacy_listing_migration_candidate ||
+                header.scope_start != scope_start || header.input_digest != input_digest ||
+                header.decoder_fingerprint != decoder_fingerprint || chunk->records().size() != source_rows.size()) {
+                const auto error = core::Error::make(
+                    core::DiagnosticCode::event_corrupt,
+                    "Legacy listing object header or candidate count differs from its source checkpoint");
+                span.fail(error, "compare_object_header");
+                return std::unexpected(error);
+            }
+            for (std::size_t index = 0; index < chunk->records().size(); ++index) {
+                const auto& record = chunk->records()[index];
+                const auto payload = storage::listing::listing_snapshot_payload(record);
+                if (!payload || *payload != source_payloads[index] ||
+                    record.address_offset != source_addresses[index] || record.length != source_lengths[index] ||
+                    record.provenance != source_provenance[index]) {
+                    const auto error = payload
+                                           ? core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                               "Legacy listing chunk does not preserve its selected "
+                                                               "instruction snapshot")
+                                           : payload.error();
+                    span.fail(error, "compare_object_record");
+                    return std::unexpected(error);
+                }
+            }
+
+            // Check the active address index before releasing old rows. Existing user overlays may intentionally hide
+            // or replace the base candidate, in which case immutable-object parity remains the correct comparison.
+            auto pinned = projection_store_->query_snapshot(projection_->checkpoint());
+            if (!pinned || !pinned->listing) {
+                const auto error = pinned ? pinned->listing_error.value_or(core::Error::make(
+                                               core::DiagnosticCode::resource_unavailable,
+                                               "Legacy listing migration cannot open its chunk query view"))
+                                          : pinned.error();
+                span.fail(error, "open_query_view");
+                return std::unexpected(error);
+            }
+            const auto has_overlays = projection_store_->legacy_listing_checkpoint_has_active_overlays(*checkpoint);
+            if (!has_overlays) {
+                span.fail(has_overlays.error(), "inspect_overlays");
+                return std::unexpected(has_overlays.error());
+            }
+            const std::array<std::size_t, 2> sample_indices{0U, source_rows.size() - 1U};
+            for (std::size_t sample_index = 0; sample_index < sample_indices.size(); ++sample_index) {
+                if (sample_index == 1U && sample_indices[0] == sample_indices[1])
+                    continue;
+                const auto index = sample_indices[sample_index];
+                const core::Address address{address_space, source_addresses[index]};
+                const auto lookup = pinned->listing->lookup(address);
+                if (!lookup) {
+                    span.fail(lookup.error(), "verify_address_lookup");
+                    return std::unexpected(lookup.error());
+                }
+                const auto found = std::ranges::find_if(lookup->candidates, [&](const auto& candidate) {
+                    return candidate.producer_id == storage::listing::legacy_listing_migration_producer &&
+                           candidate.candidate_identity == storage::listing::legacy_listing_migration_candidate &&
+                           candidate.publication_identity == checkpoint->publication_identity;
+                });
+                if (found == lookup->candidates.end() && !*has_overlays) {
+                    const auto error = core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        "Verified legacy listing checkpoint is absent from its exact-address query view");
+                    span.fail(error, "verify_address_lookup");
+                    return std::unexpected(error);
+                }
+                if (found != lookup->candidates.end() && found->override_identity.empty() &&
+                    core::events::listing_state_payload(found->instruction) != source_payloads[index]) {
+                    const auto error = core::Error::make(
+                        core::DiagnosticCode::event_corrupt,
+                        "Legacy listing address lookup differs from the selected source snapshot");
+                    span.fail(error, "compare_address_lookup");
+                    return std::unexpected(error);
+                }
+                ++verified_address_lookup_count;
+            }
+
+            // If a legacy writer advanced the same scope during verification, leave its rows intact and process the
+            // newer snapshot on the next pass instead of deleting state the just-verified publication did not cover.
+            const auto current_rows = projection_->legacy_listing_scope(address_space, scope_start);
+            std::string current_canonical{"legacy-selected-listing.v1:"};
+            for (const auto& [instruction, sequence] : current_rows) {
+                append_component(current_canonical, std::to_string(sequence));
+                append_component(current_canonical, core::events::listing_state_payload(instruction));
+            }
+            if (core::sha256_digest_hex(current_canonical) != input_digest)
+                continue;
+
+            if (const auto finalized = projection_store_->finalize_legacy_listing_migration_scope(*checkpoint);
+                !finalized) {
+                span.fail(finalized.error(), "finalize_scope");
+                return std::unexpected(finalized.error());
+            }
+            const auto released = projection_->discard_legacy_listing_scope(address_space, scope_start, source_sequence);
+            migrated_instruction_count += released;
+        }
+
+        const auto after = projection_store_->legacy_listing_storage_statistics();
+        if (!after) {
+            span.fail(after.error(), "measure_after");
+            return std::unexpected(after.error());
+        }
+        span.attribute("recode.storage.listing.migration.scope_count",
+                       static_cast<std::int64_t>(migrated_scope_count + resumed_scope_count));
+        span.attribute("recode.storage.listing.migration.published_scope_count",
+                       static_cast<std::int64_t>(migrated_scope_count));
+        span.attribute("recode.storage.listing.migration.resumed_scope_count",
+                       static_cast<std::int64_t>(resumed_scope_count));
+        span.attribute("recode.storage.listing.migration.instruction_count",
+                       static_cast<std::int64_t>(migrated_instruction_count));
+        span.attribute("recode.storage.listing.migration.address_lookup_check_count",
+                       static_cast<std::int64_t>(verified_address_lookup_count));
+        span.attribute("recode.storage.listing.migration.snapshot_payload_bytes",
+                       static_cast<std::int64_t>(std::min(
+                           old_snapshot_bytes, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+        span.attribute("recode.storage.listing.migration.maximum_scope_payload_bytes",
+                       static_cast<std::int64_t>(std::min(maximum_scope_snapshot_bytes,
+                                                          static_cast<std::uint64_t>(
+                                                              std::numeric_limits<std::int64_t>::max()))));
+        span.attribute("recode.storage.listing.migration.instruction_rows_before",
+                       static_cast<std::int64_t>(std::min(
+                           before->instruction_rows, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+        span.attribute("recode.storage.listing.migration.instruction_rows_after",
+                       static_cast<std::int64_t>(std::min(
+                           after->instruction_rows, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+        span.attribute("recode.storage.listing.migration.flow_rows_before",
+                       static_cast<std::int64_t>(std::min(
+                           before->direct_flow_rows, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+        span.attribute("recode.storage.listing.migration.flow_rows_after",
+                       static_cast<std::int64_t>(std::min(
+                           after->direct_flow_rows, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+        span.attribute("recode.storage.listing.migration.function_rows_before",
+                       static_cast<std::int64_t>(std::min(
+                           before->function_rows, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+        span.attribute("recode.storage.listing.migration.function_rows_after",
+                       static_cast<std::int64_t>(std::min(
+                           after->function_rows, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+        span.attribute("recode.storage.listing.migration.sqlite_page_bytes_before",
+                       static_cast<std::int64_t>(std::min(
+                           before->sqlite_page_bytes, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+        span.attribute("recode.storage.listing.migration.sqlite_page_bytes_after",
+                       static_cast<std::int64_t>(std::min(
+                           after->sqlite_page_bytes, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
+        span.result(migrated_scope_count == 0U && resumed_scope_count == 0U ? "no_legacy_rows"
+                                                                            : "verified_and_resumed");
+        return {};
     }
 
     /// Appends drafts and applies them through the coordinator while updating lifecycle revision.

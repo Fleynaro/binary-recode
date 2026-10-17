@@ -11,6 +11,7 @@ if(BUILD_TESTING)
         FILE_SET cxx_modules TYPE CXX_MODULES FILES
             analysis_coordinator_retry_tests.cppm
             input_manifest_tests.cppm
+            legacy_listing_migration_tests.cppm
             project_tests.cppm
             software_model_reference_tests.cppm
     )
