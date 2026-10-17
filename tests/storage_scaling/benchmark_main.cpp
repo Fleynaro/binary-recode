@@ -38,6 +38,8 @@ struct BenchmarkOptions final {
     std::uint64_t query_count{1'000U};
     /// Maximum wall time before the runner stops at the next bounded batch boundary.
     std::uint64_t timeout_seconds{600U};
+    /// Optional SQLite page/cache/mmap/temp-store choices for real-workload tuning comparisons.
+    storage::SqliteConnectionOptions sqlite_options;
     /// Directory under the build tree where generated project data and metrics are written.
     std::filesystem::path output_directory{RECODE_STORAGE_SCALE_OUTPUT_DIR};
 };
@@ -56,6 +58,8 @@ struct BenchmarkMetrics final {
     std::filesystem::path project_directory;
     /// Number of committed envelopes returned by the event store.
     std::uint64_t event_count{};
+    /// Number of committed coordinator batches, including the initial project event.
+    std::uint64_t batch_count{};
     /// Sum of canonical serialized payload lengths for committed envelopes.
     std::uint64_t payload_bytes{};
     /// Number of rows verified in the current instruction projection.
@@ -84,10 +88,26 @@ struct BenchmarkMetrics final {
     std::uint64_t peak_working_set_bytes{};
     /// Combined current size of the event log, SQLite database, and any SQLite WAL file, in bytes.
     std::uint64_t project_file_bytes{};
+    /// Event-log bytes recorded independently from SQLite state.
+    std::uint64_t event_log_file_bytes{};
+    /// Bytes in the primary and replay SQLite database files, excluding WAL files.
+    std::uint64_t sqlite_database_file_bytes{};
+    /// Bytes in both SQLite WAL files when final project sizes are measured.
+    std::uint64_t sqlite_wal_file_bytes{};
+    /// Primary writer WAL bytes sampled immediately after ingestion, before replay begins.
+    std::uint64_t sqlite_writer_wal_bytes_after_ingestion{};
     /// SQLite database page size reported by the query connection.
     std::uint64_t sqlite_page_size{};
     /// SQLite allocated page count reported by the query connection.
     std::uint64_t sqlite_page_count{};
+    /// Effective SQLite PRAGMAs read back from the live writer connection.
+    storage::SqlitePragmaSettings sqlite_settings;
+    /// Cumulative cached-write counters captured after ingestion and before replay.
+    storage::SqliteStatementStatistics sqlite_write_statistics;
+    /// Cached SQL write statements emit no individual spans; this runner records that contract explicitly.
+    std::uint64_t sqlite_cached_statement_span_count{};
+    /// Direct BEGIN/COMMIT calls emit two bounded transaction-control spans per successful batch.
+    std::uint64_t sqlite_transaction_control_span_count{};
     /// Per-table and per-index allocated bytes returned by dbstat.
     std::vector<SqlObjectSize> sql_object_sizes;
 };
@@ -126,6 +146,26 @@ struct BenchmarkMetrics final {
             options.output_directory = std::filesystem::path{value};
             continue;
         }
+        if (name == "--sqlite-temp-store") {
+            if (value == "default")
+                options.sqlite_options.temp_store = storage::SqliteTempStore::database_default;
+            else if (value == "file")
+                options.sqlite_options.temp_store = storage::SqliteTempStore::file;
+            else if (value == "memory")
+                options.sqlite_options.temp_store = storage::SqliteTempStore::memory;
+            else
+                return std::unexpected("--sqlite-temp-store must be default, file, or memory");
+            continue;
+        }
+        if (name == "--sqlite-synchronous") {
+            if (value == "full")
+                options.sqlite_options.synchronous = storage::SqliteSynchronousMode::full;
+            else if (value == "extra")
+                options.sqlite_options.synchronous = storage::SqliteSynchronousMode::extra;
+            else
+                return std::unexpected("--sqlite-synchronous must be full or extra to preserve durability");
+            continue;
+        }
         const auto parsed = parse_unsigned(value, name);
         if (!parsed)
             return std::unexpected(parsed.error());
@@ -141,6 +181,16 @@ struct BenchmarkMetrics final {
             options.query_count = *parsed;
         else if (name == "--timeout-seconds")
             options.timeout_seconds = *parsed;
+        else if (name == "--sqlite-page-size") {
+            if (*parsed > std::numeric_limits<std::uint32_t>::max())
+                return std::unexpected("--sqlite-page-size exceeds the supported unsigned range");
+            options.sqlite_options.page_size_bytes = static_cast<std::uint32_t>(*parsed);
+        } else if (name == "--sqlite-cache-kib") {
+            if (*parsed > std::numeric_limits<std::uint32_t>::max())
+                return std::unexpected("--sqlite-cache-kib exceeds the supported unsigned range");
+            options.sqlite_options.cache_size_kib = static_cast<std::uint32_t>(*parsed);
+        } else if (name == "--sqlite-mmap-bytes")
+            options.sqlite_options.mmap_size_bytes = *parsed;
         else
             return std::unexpected("Unknown benchmark option: " + std::string{name});
     }
@@ -315,8 +365,41 @@ sqlite_object_sizes(const storage::SqliteConnection& connection) {
            << "  \"current_working_set_bytes\": " << metrics.current_working_set_bytes << ",\n"
            << "  \"peak_working_set_bytes\": " << metrics.peak_working_set_bytes << ",\n"
            << "  \"project_file_bytes\": " << metrics.project_file_bytes << ",\n"
+           << "  \"event_log_file_bytes\": " << metrics.event_log_file_bytes << ",\n"
+           << "  \"sqlite_database_file_bytes\": " << metrics.sqlite_database_file_bytes << ",\n"
+           << "  \"sqlite_wal_file_bytes\": " << metrics.sqlite_wal_file_bytes << ",\n"
+           << "  \"sqlite_writer_wal_bytes_after_ingestion\": "
+           << metrics.sqlite_writer_wal_bytes_after_ingestion << ",\n"
            << "  \"sqlite_page_size\": " << metrics.sqlite_page_size << ",\n"
            << "  \"sqlite_page_count\": " << metrics.sqlite_page_count << ",\n"
+           << "  \"sqlite_settings\": {\n"
+           << "    \"journal_mode\": \"" << json_escape(metrics.sqlite_settings.journal_mode) << "\",\n"
+           << "    \"page_size_bytes\": " << metrics.sqlite_settings.page_size_bytes << ",\n"
+           << "    \"cache_size\": " << metrics.sqlite_settings.cache_size << ",\n"
+           << "    \"mmap_size_bytes\": " << metrics.sqlite_settings.mmap_size_bytes << ",\n"
+           << "    \"temp_store\": " << metrics.sqlite_settings.temp_store << ",\n"
+           << "    \"synchronous\": " << metrics.sqlite_settings.synchronous << "\n"
+           << "  },\n"
+           << "  \"sqlite_write\": {\n"
+           << "    \"batch_count\": " << metrics.batch_count << ",\n"
+           << "    \"statement_execution_count\": " << metrics.sqlite_write_statistics.execution_calls << ",\n"
+           << "    \"statement_preparation_count\": " << metrics.sqlite_write_statistics.preparations << ",\n"
+           << "    \"statement_cache_hit_count\": " << metrics.sqlite_write_statistics.cache_hits << ",\n"
+           << "    \"statement_cache_eviction_count\": " << metrics.sqlite_write_statistics.cache_evictions << ",\n"
+           << "    \"parameter_count\": " << metrics.sqlite_write_statistics.parameter_count << ",\n"
+           << "    \"parameter_bytes\": " << metrics.sqlite_write_statistics.parameter_bytes << ",\n"
+           << "    \"statement_duration_milliseconds\": "
+           << static_cast<double>(metrics.sqlite_write_statistics.execution_duration_nanoseconds) / 1'000'000.0
+           << ",\n"
+           << "    \"slow_statement_count\": " << metrics.sqlite_write_statistics.slow_statement_count << ",\n"
+           << "    \"maximum_statement_duration_milliseconds\": "
+           << static_cast<double>(metrics.sqlite_write_statistics.maximum_statement_duration_nanoseconds) /
+                  1'000'000.0
+           << ",\n"
+           << "    \"failure_count\": " << metrics.sqlite_write_statistics.failure_count << ",\n"
+           << "    \"cached_statement_span_count\": " << metrics.sqlite_cached_statement_span_count << ",\n"
+           << "    \"transaction_control_span_count\": " << metrics.sqlite_transaction_control_span_count << "\n"
+           << "  },\n"
            << "  \"sqlite_objects\": [\n";
     for (std::size_t index = 0; index < metrics.sql_object_sizes.size(); ++index) {
         const auto& object = metrics.sql_object_sizes[index];
@@ -351,7 +434,8 @@ sqlite_object_sizes(const storage::SqliteConnection& connection) {
         std::cerr << "Could not open event log: " << log.error().message << '\n';
         return 1;
     }
-    auto sqlite = std::make_shared<storage::SqliteProjectionStore>(project_directory / "projection.sqlite");
+    auto sqlite = std::make_shared<storage::SqliteProjectionStore>(project_directory / "projection.sqlite",
+                                                                   options.sqlite_options);
     const auto sqlite_open_started = std::chrono::steady_clock::now();
     if (const auto opened = sqlite->open(project); !opened) {
         std::cerr << "Could not open SQLite projection: " << opened.error().message << '\n';
@@ -384,6 +468,7 @@ sqlite_object_sizes(const storage::SqliteConnection& connection) {
             ++metrics.event_count;
             metrics.payload_bytes += event.payload_length;
         }
+        ++metrics.batch_count;
         return true;
     };
 
@@ -428,6 +513,28 @@ sqlite_object_sizes(const storage::SqliteConnection& connection) {
         std::cerr << "SQLite checkpoint mismatch after ingestion\n";
         return 1;
     }
+    const auto sqlite_settings = sqlite->pragma_settings();
+    if (!sqlite_settings) {
+        std::cerr << "Could not read SQLite writer PRAGMA settings: " << sqlite_settings.error().message << '\n';
+        return 1;
+    }
+    metrics.sqlite_settings = *sqlite_settings;
+    // Reject a measurement that silently ran without the writer's required WAL and FULL-or-stronger durability.
+    if (metrics.sqlite_settings.journal_mode != "wal" || metrics.sqlite_settings.synchronous < 2) {
+        std::cerr << "SQLite writer settings violated the WAL and FULL durability contract\n";
+        return 1;
+    }
+    metrics.sqlite_write_statistics = sqlite->statement_statistics();
+    metrics.sqlite_cached_statement_span_count = 0U;
+    metrics.sqlite_transaction_control_span_count = metrics.batch_count * 2U;
+    // Sample this writer's WAL before replay so ingestion pages are not mixed with the rebuild workload.
+    const auto ingestion_wal_size = optional_file_size(
+        std::filesystem::path{(project_directory / "projection.sqlite").string() + "-wal"});
+    if (!ingestion_wal_size) {
+        std::cerr << ingestion_wal_size.error() << '\n';
+        return 1;
+    }
+    metrics.sqlite_writer_wal_bytes_after_ingestion = *ingestion_wal_size;
     log.value()->close();
 
     const auto log_open_started = std::chrono::steady_clock::now();
@@ -446,7 +553,8 @@ sqlite_object_sizes(const storage::SqliteConnection& connection) {
     }
 
     const auto replay_sqlite_path = project_directory / "replay.sqlite";
-    auto replay_sqlite = std::make_shared<storage::SqliteProjectionStore>(replay_sqlite_path);
+    auto replay_sqlite = std::make_shared<storage::SqliteProjectionStore>(replay_sqlite_path,
+                                                                          options.sqlite_options);
     const auto replay_sqlite_started = std::chrono::steady_clock::now();
     if (const auto opened = replay_sqlite->open(project); !opened) {
         std::cerr << "Could not initialize fresh replay projection: " << opened.error().message << '\n';
@@ -540,16 +648,28 @@ sqlite_object_sizes(const storage::SqliteConnection& connection) {
     metrics.sqlite_page_size = *page_size;
     metrics.sqlite_page_count = *page_count;
     metrics.sql_object_sizes = *object_sizes;
-    for (const auto& path : {project_directory / "events.log", project_directory / "projection.sqlite",
-                              std::filesystem::path{(project_directory / "projection.sqlite").string() + "-wal"},
-                              replay_sqlite_path, std::filesystem::path{replay_sqlite_path.string() + "-wal"}}) {
-        const auto size = optional_file_size(path);
-        if (!size) {
-            std::cerr << size.error() << '\n';
-            return 1;
-        }
-        metrics.project_file_bytes += *size;
+    const auto event_log_size = optional_file_size(project_directory / "events.log");
+    const auto projection_database_size = optional_file_size(project_directory / "projection.sqlite");
+    const auto projection_wal_size = optional_file_size(
+        std::filesystem::path{(project_directory / "projection.sqlite").string() + "-wal"});
+    const auto replay_database_size = optional_file_size(replay_sqlite_path);
+    const auto replay_wal_size = optional_file_size(std::filesystem::path{replay_sqlite_path.string() + "-wal"});
+    // Fail the report instead of silently understating storage if any file size could not be inspected.
+    if (!event_log_size || !projection_database_size || !projection_wal_size || !replay_database_size ||
+        !replay_wal_size) {
+        const auto& error = !event_log_size        ? event_log_size.error()
+                            : !projection_database_size ? projection_database_size.error()
+                            : !projection_wal_size      ? projection_wal_size.error()
+                            : !replay_database_size     ? replay_database_size.error()
+                                                         : replay_wal_size.error();
+        std::cerr << error << '\n';
+        return 1;
     }
+    metrics.event_log_file_bytes = *event_log_size;
+    metrics.sqlite_database_file_bytes = *projection_database_size + *replay_database_size;
+    metrics.sqlite_wal_file_bytes = *projection_wal_size + *replay_wal_size;
+    metrics.project_file_bytes = metrics.event_log_file_bytes + metrics.sqlite_database_file_bytes +
+                                 metrics.sqlite_wal_file_bytes;
     const auto process_memory = windows_metrics::current_process_working_set();
     if (!process_memory) {
         std::cerr << process_memory.error() << '\n';
@@ -566,11 +686,18 @@ sqlite_object_sizes(const storage::SqliteConnection& connection) {
     }
     std::cout << "Validated storage baseline: " << report_path.string() << '\n'
               << "events=" << metrics.event_count << " payload_bytes=" << metrics.payload_bytes
-              << " instructions=" << metrics.instruction_rows << " functions=" << metrics.function_rows
+              << " batches=" << metrics.batch_count << " instructions=" << metrics.instruction_rows
+              << " functions=" << metrics.function_rows
               << " hot_xrefs=" << metrics.hot_reference_rows << '\n'
               << "ingestion_ms=" << metrics.ingestion_milliseconds << " replay_ms=" << metrics.replay_milliseconds
-              << " query_p95_us=" << metrics.query_p95_microseconds << " peak_rss_bytes="
-              << metrics.peak_working_set_bytes << '\n';
+              << " query_p95_us=" << metrics.query_p95_microseconds << " sql_calls="
+              << metrics.sqlite_write_statistics.execution_calls << " sql_prepares="
+              << metrics.sqlite_write_statistics.preparations << " sql_cache_hits="
+              << metrics.sqlite_write_statistics.cache_hits << " sqlite_page_size="
+              << metrics.sqlite_settings.page_size_bytes << " sqlite_cache_size=" << metrics.sqlite_settings.cache_size
+              << " sqlite_mmap_bytes=" << metrics.sqlite_settings.mmap_size_bytes << " sqlite_temp_store="
+              << metrics.sqlite_settings.temp_store << " sqlite_sync=" << metrics.sqlite_settings.synchronous
+              << " peak_rss_bytes=" << metrics.peak_working_set_bytes << '\n';
     return 0;
 }
 
@@ -578,7 +705,9 @@ sqlite_object_sizes(const storage::SqliteConnection& connection) {
 /// @return Zero to indicate help output completed successfully.
 [[nodiscard]] int print_usage() {
     std::cout << "Usage: recode_storage_scale_benchmark [--seed=N] [--instructions=N] [--functions=N] "
-                 "[--batch-size=N] [--queries=N] [--timeout-seconds=N] [--output-dir=PATH]\n"
+                 "[--batch-size=N] [--queries=N] [--timeout-seconds=N] [--output-dir=PATH] "
+                 "[--sqlite-page-size=BYTES] [--sqlite-cache-kib=KIB] [--sqlite-mmap-bytes=BYTES] "
+                 "[--sqlite-temp-store=default|file|memory] [--sqlite-synchronous=full|extra]\n"
                  "Defaults: seed=20261016, instructions=10000, functions=0, batch-size=64, queries=1000, "
                  "timeout-seconds=600.\n"
                  "Stress runs are opt-in and are not registered with CTest.\n";

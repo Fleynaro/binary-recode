@@ -85,7 +85,9 @@ public:
     /// @param project Project identity that scopes this operation.
     [[nodiscard]] virtual Result<Revision> checkpoint(const ProjectId& project) const = 0;
 
-    /// Flushes current projection writes.
+    /// Performs an explicit projection-store flush or maintenance checkpoint after a replay or caller-selected boundary.
+    /// A durable `persist_batch` implementation must satisfy its own commit guarantee before it returns; this method
+    /// is not implicitly required after every committed event batch.
     [[nodiscard]] virtual Result<void> flush() = 0;
 };
 

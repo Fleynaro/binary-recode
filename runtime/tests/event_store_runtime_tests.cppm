@@ -64,6 +64,50 @@ TEST(RuntimeInfrastructureTest, SqliteStatementChecksBindingSteppingAndFinalizat
     EXPECT_NE(missing_row.error().message.find("returned no row"), std::string::npos);
 }
 
+/// Verifies typed bindings survive statement reuse and direct schema changes release and reprepare cached SQL.
+TEST(RuntimeInfrastructureTest, SqliteCachedTypedBindingsReuseAndInvalidateAfterSchemaChange) {
+    const auto directory = temporary_project_path("sqlite-cached-typed-bindings");
+    const auto opened = storage::SqliteConnection::open(directory / "typed.sqlite");
+    ASSERT_TRUE(opened);
+    ASSERT_TRUE((*opened)->execute(
+        "CREATE TABLE typed_values(id INTEGER PRIMARY KEY, integer_value INTEGER NOT NULL, blob_value BLOB NOT NULL);"));
+
+    const std::vector<std::byte> binary_value{std::byte{0x00}, std::byte{0xA5}};
+    const std::vector<storage::SqliteParameter> first_values{std::int64_t{1}, std::int64_t{42}, binary_value};
+    const std::vector<storage::SqliteParameter> second_values{std::int64_t{2}, std::int64_t{43}, binary_value};
+    constexpr std::string_view insert_sql{
+        "INSERT INTO typed_values(id,integer_value,blob_value) VALUES(?,?,?);"};
+    ASSERT_TRUE((*opened)->execute_cached(insert_sql, first_values));
+    ASSERT_TRUE((*opened)->execute_cached(insert_sql, second_values));
+
+    auto statistics = (*opened)->statement_statistics();
+    EXPECT_EQ(statistics.execution_calls, 2U);
+    EXPECT_EQ(statistics.preparations, 1U);
+    EXPECT_EQ(statistics.cache_hits, 1U);
+    EXPECT_EQ(statistics.parameter_count, 6U);
+    EXPECT_EQ(statistics.parameter_bytes, 36U);
+
+    const auto stored_types = (*opened)->query_text_rows(
+        "SELECT typeof(integer_value),typeof(blob_value),hex(blob_value) FROM typed_values WHERE id=1;");
+    ASSERT_TRUE(stored_types);
+    ASSERT_EQ(stored_types->size(), 1U);
+    ASSERT_EQ(stored_types->front().size(), 3U);
+    EXPECT_EQ(stored_types->front()[0], "integer");
+    EXPECT_EQ(stored_types->front()[1], "blob");
+    EXPECT_EQ(stored_types->front()[2], "00A5");
+    EXPECT_TRUE(std::holds_alternative<std::int64_t>(storage::sqlite_integer_or_text("9223372036854775807")));
+    EXPECT_TRUE(std::holds_alternative<std::string>(storage::sqlite_integer_or_text("9223372036854775808")));
+
+    ASSERT_TRUE((*opened)->execute("ALTER TABLE typed_values ADD COLUMN note TEXT NOT NULL DEFAULT '';"));
+    const std::vector<storage::SqliteParameter> third_values{std::int64_t{3}, std::int64_t{44}, binary_value};
+    ASSERT_TRUE((*opened)->execute_cached(insert_sql, third_values));
+    statistics = (*opened)->statement_statistics();
+    EXPECT_EQ(statistics.execution_calls, 3U);
+    EXPECT_EQ(statistics.preparations, 2U);
+    EXPECT_EQ(statistics.cache_hits, 1U);
+    EXPECT_EQ(statistics.schema_invalidations, 1U);
+}
+
 /// Verifies that an incomplete trailing frame is discarded while a complete history record survives recovery.
 TEST(RuntimeInfrastructureTest, EventLogRecoversIncompleteTail) {
     const auto directory = temporary_project_path("tail-recovery");

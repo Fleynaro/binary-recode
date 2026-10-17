@@ -232,8 +232,10 @@ private:
         span.attribute("recode.projection.commit.history_advanced", history_advanced);
         span.attribute("recode.projection.commit.idempotent_replay", !drafts.empty() && !history_advanced);
 
-        // Persist and flush the authoritative batch before advancing the visible query projection. A later failure
-        // therefore leaves readers on the previous complete revision until the same batch is retried or replayed.
+        // Commit the replaceable SQLite projection before advancing the visible query model. The authoritative event
+        // log is already flushed, and SQLite's FULL-synchronous WAL commit is durable without an extra checkpoint.
+        // A passive checkpoint after each batch only rewrites database pages; SQLite's bounded auto-checkpoint keeps
+        // the WAL managed while avoiding redundant checkpoint work on every project command.
         telemetry::Span persist_span{"projection.commit.sqlite_persist", telemetry::current_operation_id(),
                                      telemetry::SpanKind::internal, "storage"};
         persist_span.attribute("recode.projection.commit.event_count",
@@ -243,13 +245,6 @@ private:
             return std::unexpected(record_commit_failure(persisted.error(), "projection_persist", true, span));
         }
         persist_span.result("persisted");
-        telemetry::Span flush_span{"projection.commit.sqlite_flush", telemetry::current_operation_id(),
-                                   telemetry::SpanKind::internal, "storage"};
-        if (const auto flushed = projection_store_->flush(); !flushed) {
-            flush_span.fail(flushed.error().message);
-            return std::unexpected(record_commit_failure(flushed.error(), "projection_flush", true, span));
-        }
-        flush_span.result("passive_checkpoint_requested");
         telemetry::Span apply_span{"projection.commit.apply", telemetry::current_operation_id(),
                                    telemetry::SpanKind::internal, "projections"};
         apply_span.attribute("recode.projection.commit.event_count",

@@ -60,6 +60,57 @@ correctness-test duration. Each completed run retains its generated project and 
 `build/test-reports/storage-scaling/` for inspection. Measurements describe the current source revision and hardware;
 they do not claim any roadmap target has been met.
 
+### SQLite write-path tuning
+
+The listing benchmark accepts isolated writer settings so the same event workload can measure WAL page size, cache
+budget, mmap limit, temp-store mode, and durability mode without changing the production defaults. Settings are applied
+to fresh projection databases and read back from the writer after ingestion. `--sqlite-page-size` only changes a new
+database; the runner creates a fresh project for every run. `--sqlite-synchronous` accepts only `full` or `extra`, so
+the comparison never turns off FULL-or-stronger commit durability.
+
+```powershell
+..\..\build\tests\storage_scaling\recode_storage_scale_benchmark.exe --seed=20261017 --instructions=100000 --functions=0 --batch-size=64 --timeout-seconds=600
+..\..\build\tests\storage_scaling\recode_storage_scale_benchmark.exe --seed=20261017 --instructions=100000 --functions=0 --sqlite-cache-kib=4096 --timeout-seconds=600
+..\..\build\tests\storage_scaling\recode_storage_scale_benchmark.exe --seed=20261017 --instructions=100000 --functions=0 --sqlite-mmap-bytes=67108864 --timeout-seconds=600
+..\..\build\tests\storage_scaling\recode_storage_scale_benchmark.exe --seed=20261017 --instructions=100000 --functions=0 --sqlite-temp-store=memory --timeout-seconds=600
+..\..\build\tests\storage_scaling\recode_storage_scale_benchmark.exe --seed=20261017 --instructions=100000 --functions=0 --sqlite-page-size=8192 --timeout-seconds=600
+..\..\build\tests\storage_scaling\recode_storage_scale_benchmark.exe --seed=20261017 --instructions=100000 --functions=0 --sqlite-synchronous=extra --timeout-seconds=600
+```
+
+The generated JSON includes the live `sqlite_settings`, committed batch count, cached statement executions,
+preparations and reuse hits, parameter count/bytes, accumulated SQL duration, slow/failure counts, cached-statement
+span count, transaction-control span count, separate event-log/database/WAL file sizes, the writer WAL size sampled
+after ingestion, and per-table/index page sizes. Compare ingestion and replay time along with those counters and
+database/WAL sizes; a faster isolated run is not sufficient to change production settings.
+
+One T04 comparison on the same Windows x64 build used 10K instructions for the tuning sweep and 100K for the larger
+production path. The 10K values below are single runs, so small timing differences are not stable enough to select a
+new default:
+
+| Writer setting | Ingest (ms) | Replay (ms) | Query p95 (µs) | Project files (bytes) |
+| --- | ---: | ---: | ---: | ---: |
+| WAL, 4 KiB, 2 MiB cache, mmap off, temp default, FULL | 1,549.6 | 644.6 | 1.1 | 58,200,765 |
+| Cache 512 KiB | 1,714.3 | 757.5 | 2.0 | 58,200,765 |
+| Cache 4 MiB | 1,601.2 | 641.4 | 1.5 | 58,200,765 |
+| Mmap 64 MiB | 2,043.5 | 891.2 | 1.2 | 58,200,765 |
+| Temp store in memory | 1,576.7 | 661.3 | 1.6 | 58,200,765 |
+| Page size 8 KiB | 1,508.3 | 598.3 | 1.4 | 66,110,653 |
+| Synchronous EXTRA | 1,598.5 | 693.7 | 1.3 | 58,200,765 |
+
+Every 10K variant used the same 71,413 cached statement executions, 9 preparations, and 71,404 cache hits. A 100K
+default run completed with 100,001 events in 17,931 ms ingestion and 7,909 ms replay; a repeat measured 20,994 ms
+and 10,260 ms. Both retained 4 KiB pages, `cache_size=-2000`, mmap off, temp default, and FULL (`synchronous=2`).
+The repeat recorded a 5,743,312-byte writer WAL after ingestion, 13,048,104 bytes across final WAL files, and
+442,781,696 bytes across the two database files. A separate 100K 8 KiB-page run measured 17,747 ms ingestion and
+7,395 ms replay with 512,195,349 total project-file bytes, and 3.3 µs query p95 versus 2.4 µs for the first 4 KiB
+run. The final 100K default run after the writer checks measured 17,909.8 ms ingestion and 7,880.62 ms replay; it
+recorded 714,069 SQL calls, 9 preparations, 714,060 cache hits, a 5,755,672-byte writer WAL after ingestion,
+13,056,344 bytes across final WAL files, and 442,544,128 bytes across the two database files. The separate 10K
+final-default run measured 1,545.58 ms ingestion, 638.554 ms replay, and 1.2 µs query p95. The small one-run page
+size advantage came with no consistent 10K result and a query-latency tradeoff, so production retains the 4 KiB page
+size and existing cache, mmap, temp-store, and FULL synchronous settings. The T04 statement and transaction changes,
+rather than a PRAGMA weakened for speed, account for the substantial improvement over the T03 baseline.
+
 The dedicated event-deduplication measurement is also intentionally outside CTest. Run the production append and
 recovery workload at 100K and 1M events, then compare the two index layouts at 100K:
 

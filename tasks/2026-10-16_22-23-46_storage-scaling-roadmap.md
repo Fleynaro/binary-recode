@@ -92,6 +92,17 @@ and about 0.58 MB; at 100K rows it fell from 139 ms/about 69.7 MB to 13.6 ms/abo
 suite passed 62/62. A 10M-row model was not run because of host memory limits. See the [T03 execution report]
 (2026-10-17_00-47-44_t03-next-storage-scaling-step.md) for timing, limitations, and validation details.
 
+## T04 Completion Summary
+
+T04 adds a bounded reusable SQLite write-statement cache, typed text/integer/BLOB binding, one checkpoint upsert per
+batch, aggregate write telemetry, and removes the redundant PASSIVE checkpoint after every committed batch. It keeps
+WAL plus FULL synchronous durability and leaves the existing production PRAGMA defaults unchanged after a measured
+10K tuning sweep and 100K comparisons. The final 10K run measured 1.55 s ingestion and 0.64 s replay; the final 100K
+run measured 17.91 s ingestion and 7.88 s replay with 9 statement preparations for 714,069 writes. The full serial
+backend suite passed 62/62. T04 is committed as `perf(sqlite): batch prepared writes and checkpointing`. See the [T04
+execution report](2026-10-17_01-29-10_t04-sqlite-write-path.md) for benchmarks, fault-injection coverage, validation,
+and workflow timing.
+
 ## Problems and Resolutions
 
 - The first focused build attempts exposed source-structure and test-cleanup errors; these were fixed within T00 and
@@ -141,6 +152,12 @@ backend gate passed 62/62; CTest took 327.91 seconds. Its log is at
 failed before CTest on a transient applocal file lock; details are in the
 [T03 report](2026-10-17_00-47-44_t03-next-storage-scaling-step.md).
 
+T04's typed-binding/cache-invalidation tests, batch aggregate metrics and checkpoint test, and trigger-injected rollback
+test passed. `build.bat storage_scaling --test` passed twice and `build.bat runtime --test` passed three times after
+one compile-only failure was fixed. The final `cmd /c "set CTEST_PARALLEL_LEVEL=1&& build.bat all --test >
+build\\t04-full-backend-test.log 2>&1"` gate passed all 62 tests; CTest reported 300.03 seconds and the full command
+took about 10 minutes 45 seconds. Its output is at [`build/t04-full-backend-test.log`](../build/t04-full-backend-test.log).
+
 ## Performance and Process Reflection
 
 - Elapsed time from task start at 22:23:46 UTC to the current T00 review at approximately 22:52 UTC is about 28
@@ -169,6 +186,14 @@ T02 took about 64 minutes from 23:42:44 to 00:46:55 UTC. Approximate allocation 
 
 T03 took about 41 minutes from 00:47:44 UTC through its scoped commit and clean-worktree verification. Approximate allocation was 7 minutes investigation, 10 minutes implementation and test authoring, 19 minutes build/test waiting, 2 minutes benchmark execution, and 3 minutes reporting and final review. One full backend gate failed before CTest on a transient Windows applocal file lock; the incremental retry passed all 62 tests in 327.91 seconds. The focused runtime suite passed, and the benchmark ran 11 times. There were no worktree, rebase, or parallel-agent conflicts.
 
+T04 took about 41 minutes. Approximate allocation was 8 minutes investigation/baseline capture, 10 minutes editing and
+test authoring, 4 minutes benchmark execution, 2 minutes focused build/test execution, 10 minutes 45 seconds on the
+full build and backend test gate, and 6 minutes reporting/commit/review; estimates are rounded and overlap. The full
+backend gate ran once, with 300.03 seconds of CTest time. Fourteen benchmark invocations passed, including a seven-run
+10K tuning matrix that took 21.4 seconds total. No worktree or parallel-agent conflicts occurred. Initial path/shell
+syntax mistakes and several compile or patch-context retries were recorded in the T04 execution report; validating
+module paths and result types before editing would reduce similar setup overhead.
+
 ## Final Outcome
 
-T00 is complete in commit `9bc8de9b`, T01 is complete in commit `a7f1531b` (`perf(events): index idempotency checks`), T02 is complete in commit `dffa1f6f` (`perf(events): stream and bound history processing`), and T03 implementation, documentation, benchmark, and full 62/62 backend validation are complete in the scoped T03 commit. The [T03 report](2026-10-17_00-47-44_t03-next-storage-scaling-step.md) records its limitations and results. T04–T26 remain outstanding.
+T00 is complete in commit `9bc8de9b`, T01 is complete in commit `a7f1531b` (`perf(events): index idempotency checks`), T02 is complete in commit `dffa1f6f` (`perf(events): stream and bound history processing`), T03 is complete in its scoped commit, and T04 is complete in commit `perf(sqlite): batch prepared writes and checkpointing`. T00–T04 have dedicated execution reports and full backend validation. T05–T26 remain outstanding.

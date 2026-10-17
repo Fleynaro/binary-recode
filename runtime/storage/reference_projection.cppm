@@ -124,7 +124,7 @@ namespace core = recode::core;
             "SQLite received an analyzer reference set from an unexpected source or aggregate family"));
 
     const std::vector<std::string> owner_values{replacement->producer_id, replacement->scope};
-    if (const auto removed = connection.execute(
+    if (const auto removed = connection.execute_cached(
             "DELETE FROM references_projection WHERE producer_id=? AND resource_scope=?;", owner_values);
         !removed)
         return std::unexpected(removed.error());
@@ -137,45 +137,45 @@ namespace core = recode::core;
             continue;
         const bool flow_present = reference.flow_override.has_value();
         const bool flow_target_present = flow_present && reference.flow_override->target.has_value();
-        std::vector<std::string> values{
+        std::vector<SqliteParameter> values{
             reference.id.value(),
             replacement->producer_id,
             replacement->scope,
             replacement->producer_version,
             replacement->read_set_fingerprint,
             reference.source.space.name(),
-            std::to_string(reference.source.offset),
+            sqlite_integer_or_text(std::to_string(reference.source.offset)),
             std::to_string(reference.source.offset),
             reference.target ? reference.target->space.name() : std::string{},
-            reference.target ? std::to_string(reference.target->offset) : std::string{},
+            sqlite_integer_or_text(reference.target ? std::to_string(reference.target->offset) : std::string{}),
             reference.target ? std::to_string(reference.target->offset) : std::string{},
             reference.target_entity ? reference.target_entity->value() : std::string{},
             reference.operand_index ? std::to_string(*reference.operand_index) : std::string{},
             std::to_string(std::to_underlying(reference.kind)),
             std::string{core::reference_origin_name(reference.origin)},
             std::string{core::reference_location_kind_name(reference.location_kind)},
-            reference.offset ? "1" : "0",
+            static_cast<std::int64_t>(reference.offset.has_value()),
             reference.offset ? std::to_string(*reference.offset) : std::string{},
-            reference.shift ? "1" : "0",
+            static_cast<std::int64_t>(reference.shift.has_value()),
             reference.shift ? std::to_string(*reference.shift) : std::string{},
             reference.location_name,
-            reference.primary ? "1" : "0",
-            reference.source_reference ? "1" : "0",
-            flow_present ? "1" : "0",
+            static_cast<std::int64_t>(reference.primary),
+            static_cast<std::int64_t>(reference.source_reference),
+            static_cast<std::int64_t>(flow_present),
             flow_present ? reference.flow_override->address.space.name() : std::string{},
             flow_present ? std::to_string(reference.flow_override->address.offset) : std::string{},
             flow_present ? reference.flow_override->kind : std::string{},
-            flow_target_present ? "1" : "0",
+            static_cast<std::int64_t>(flow_target_present),
             flow_target_present ? reference.flow_override->target->space.name() : std::string{},
             flow_target_present ? std::to_string(reference.flow_override->target->offset) : std::string{},
             reference.stack_offset ? std::to_string(*reference.stack_offset) : std::string{},
-            reference.external ? "1" : "0",
-            reference.entry_point ? "1" : "0",
+            static_cast<std::int64_t>(reference.external),
+            static_cast<std::int64_t>(reference.entry_point),
             std::to_string(std::to_underlying(reference.access)),
             reference.provenance};
-        values.push_back(std::to_string(event.global_sequence));
-        values.push_back(std::to_string(row_index));
-        if (const auto inserted = connection.execute(
+        values.push_back(sqlite_integer_or_text(std::to_string(event.global_sequence)));
+        values.push_back(sqlite_integer_or_text(std::to_string(row_index)));
+        if (const auto inserted = connection.execute_cached(
                 "INSERT INTO references_projection(entity_id,producer_id,resource_scope,producer_version,"
                 "read_set_fingerprint,source_space,source_address,source_address_key,target_space,target_address,"
                 "target_address_key,target_entity,"
@@ -221,7 +221,7 @@ namespace core = recode::core;
 
     const auto address_key = std::to_string(parsed_address);
     const std::vector<std::string> delete_values{"listing_flow_projection", std::string{source_space}, address_key};
-    if (const auto removed = connection.execute(
+    if (const auto removed = connection.execute_cached(
             "DELETE FROM references_projection WHERE producer_id=? AND source_space=? AND source_address_key=?;",
             delete_values);
         !removed)
@@ -274,13 +274,15 @@ namespace core = recode::core;
     append_component(identity, normalized_kind);
     append_component(identity, source_space);
     append_component(identity, target_key);
-    const std::vector<std::string> values{
+    const std::vector<SqliteParameter> values{
         identity, "listing_flow_projection", std::string{source_space} + ":" + address_key, "1", "",
-        std::string{source_space}, address_key, address_key, std::string{source_space}, target_key, target_key, "",
-        "", std::to_string(std::to_underlying(*kind)), "default", "memory", "0", "", "0", "", "", "1", "0",
-        "0", "", "", "", "0", "", "", "", "0", "0", "0", std::string{provenance},
-        std::to_string(sequence), "0"};
-    return connection.execute(
+        std::string{source_space}, sqlite_integer_or_text(address_key), address_key, std::string{source_space},
+        sqlite_integer_or_text(target_key), target_key, "", "", std::to_string(std::to_underlying(*kind)), "default",
+        "memory", std::int64_t{0}, "", std::int64_t{0}, "", "", std::int64_t{1}, std::int64_t{0},
+        std::int64_t{0}, "", "", "", std::int64_t{0}, "", "", "", std::int64_t{0}, std::int64_t{0},
+        std::string{std::to_string(std::to_underlying(core::ReferenceAccess::unspecified))}, std::string{provenance},
+        sqlite_integer_or_text(std::to_string(sequence)), std::int64_t{0}};
+    const auto written = connection.execute_cached(
         "INSERT INTO references_projection(entity_id,producer_id,resource_scope,producer_version,read_set_fingerprint,"
         "source_space,source_address,source_address_key,target_space,target_address,target_address_key,target_entity,"
         "operand_index,kind,origin,location_kind,offset_present,reference_offset,shift_present,reference_shift,"
@@ -289,6 +291,9 @@ namespace core = recode::core;
         "flow_override_target_address,stack_offset,external,entry_point,access,provenance,order_sequence,order_index) "
         "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?);",
         values);
+    if (!written)
+        return std::unexpected(written.error());
+    return {};
 }
 
 } // namespace recode::runtime::storage

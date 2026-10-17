@@ -40,8 +40,7 @@ sequenceDiagram
     Note over Log: History is authoritative; large payloads may be stored in content-addressed blobs
     Coordinator->>SQLite: persist_batch(batch)
     Note over SQLite: One BEGIN IMMEDIATE / COMMIT transaction covers the batch
-    SQLite->>SQLite: Event rows + history + reducer + checkpoint
-    Coordinator->>SQLite: flush() / WAL checkpoint PASSIVE
+    SQLite->>SQLite: Event rows + history + reducer + one batch checkpoint
     Coordinator->>Model: apply_batch(batch)
     Coordinator->>Bus: publish(batch)
     Bus-->>Caller: Subscribers receive committed envelopes (at-least-once)
@@ -272,7 +271,9 @@ MutationCommand carries event_type, aggregate_kind, aggregate_id, source_service
 
 When opening a project, ProjectSession opens events.log, opens/migrates projection.sqlite, then calls ProjectionCoordinator::rebuild. Rebuild reads history from revision 1, reconstructs the in-memory model, and persists the committed events back into the projection store. It does not run the PE loader, analyzers, or decompiler again: event payloads must contain the values needed for reconstruction.
 
-For a regular commit, SQLite persists the whole batch in BEGIN IMMEDIATE, writes event/history/entity/checkpoint rows, and commits one transaction. projection_checkpoint advances to the maximum persisted sequence. The coordinator then requests a passive WAL checkpoint, applies the batch to the in-memory model, and publishes it to EventBus.
+For a regular commit, SQLite persists the whole batch in `BEGIN IMMEDIATE`, writes event/history/entity rows, advances `projection_checkpoint` once to the maximum persisted sequence, and commits one transaction. The authoritative event log was flushed first. The coordinator then applies the batch to the in-memory model and publishes it to EventBus; it does not issue a redundant PASSIVE WAL checkpoint after each batch. SQLite's default 1000-page PASSIVE auto-checkpoint remains enabled, and projection rebuild requests one final PASSIVE checkpoint after replay.
+
+The projection writer keeps `journal_mode=WAL` and `synchronous=FULL`. In WAL mode, FULL requests a WAL sync at each transaction commit, so SQLite commits are durable across application or system crashes when the VFS, operating system, filesystem, and storage hardware honor sync and locking requests. The append-only event log remains authoritative and SQLite remains disposable/rebuildable; a failure after the event-log append but before SQLite commit still returns `committed_projection_pending`. Tuning runs may select `EXTRA`, which is no stronger than FULL in WAL mode, but may not select NORMAL or OFF because either would weaken the commit durability contract. Page-size changes apply only when creating a new database, and the benchmark records the effective settings returned by the live writer. See [SQLite's synchronous PRAGMA documentation](https://www.sqlite.org/pragma.html#pragma_synchronous) and [WAL auto-checkpoint documentation](https://www.sqlite.org/pragma.html#pragma_wal_autocheckpoint).
 
 Practical consequences:
 

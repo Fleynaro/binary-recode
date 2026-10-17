@@ -21,7 +21,10 @@ class SqliteProjectionStore final : public core::contracts::IProjectionStore {
 public:
     /// Creates a store over the project projection path.
     /// @param path Filesystem path of the selected artifact or resource.
-    explicit SqliteProjectionStore(std::filesystem::path path) : path_(std::move(path)) {}
+    /// @param connection_options Optional SQLite settings for reproducible storage measurements.
+    explicit SqliteProjectionStore(std::filesystem::path path,
+                                   SqliteConnectionOptions connection_options = {})
+        : path_(std::move(path)), connection_options_(std::move(connection_options)) {}
 
     /// Opens the database and initializes the durable projection schema.
     /// @param project Project identity that scopes this operation.
@@ -29,7 +32,7 @@ public:
         telemetry::Span span{"storage.sqlite_projection.open", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "storage"};
         span.attribute("recode.project.id", project.value());
-        auto connection = SqliteConnection::open(path_);
+        auto connection = SqliteConnection::open(path_, connection_options_);
         if (!connection) {
             span.attribute("recode.storage.sqlite.failure_stage", "open_connection");
             span.fail(connection.error(), "open_connection");
@@ -175,6 +178,21 @@ public:
         return {};
     }
 
+    /// Reads the effective SQLite tuning values from the live writer connection for benchmark reporting.
+    /// @return Effective per-connection PRAGMAs or an actionable storage diagnostic.
+    [[nodiscard]] core::Result<SqlitePragmaSettings> pragma_settings() const {
+        if (!connection_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::projection_failure,
+                                                     "SQLite projection store is not open"));
+        return connection_->pragma_settings();
+    }
+
+    /// Copies cumulative prepared-write counters for telemetry checks and isolated benchmark reporting.
+    /// @return Aggregate statement statistics, or zero counters while the store is closed.
+    [[nodiscard]] SqliteStatementStatistics statement_statistics() const {
+        return connection_ ? connection_->statement_statistics() : SqliteStatementStatistics{};
+    }
+
     /// Persists one event through the same transaction path used for larger commits.
     /// @param event Committed event envelope whose durable rows and checkpoint must be advanced.
     /// @return Success after the event is stored, or a SQLite persistence error.
@@ -196,14 +214,80 @@ public:
             span.fail(error, "validate_store");
             return std::unexpected(std::move(error));
         }
+        const auto statistics_before = connection_->statement_statistics();
+        // Export one counter delta on the batch span instead of attaching a child span to every cached SQL write.
+        const auto record_statement_metrics = [&] {
+            const auto after = connection_->statement_statistics();
+            // Saturating connection counters should never produce a negative batch delta if they reach their limit.
+            const auto delta = [](std::uint64_t newer, std::uint64_t older) {
+                return newer >= older ? newer - older : 0U;
+            };
+            const auto executions = delta(after.execution_calls, statistics_before.execution_calls);
+            const auto preparations = delta(after.preparations, statistics_before.preparations);
+            const auto cache_hits = delta(after.cache_hits, statistics_before.cache_hits);
+            const auto parameters = delta(after.parameter_count, statistics_before.parameter_count);
+            const auto parameter_bytes = delta(after.parameter_bytes, statistics_before.parameter_bytes);
+            const auto duration = delta(after.execution_duration_nanoseconds,
+                                        statistics_before.execution_duration_nanoseconds);
+            const auto slow_count = delta(after.slow_statement_count, statistics_before.slow_statement_count);
+            const auto failures = delta(after.failure_count, statistics_before.failure_count);
+            // OpenTelemetry integer fields are signed, so clamp rather than narrowing a long-lived counter.
+            const auto metric_value = [](std::uint64_t value) {
+                return static_cast<std::int64_t>(std::min(
+                    value, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())));
+            };
+            const auto maximum_duration = after.maximum_statement_duration_nanoseconds;
+            span.attribute("recode.storage.sqlite.batch.statement_execution_count", metric_value(executions));
+            span.attribute("recode.storage.sqlite.batch.statement_preparation_count", metric_value(preparations));
+            span.attribute("recode.storage.sqlite.batch.statement_cache_hit_count", metric_value(cache_hits));
+            span.attribute("recode.storage.sqlite.batch.parameter_count", metric_value(parameters));
+            span.attribute("recode.storage.sqlite.batch.parameter_bytes", metric_value(parameter_bytes));
+            span.attribute("recode.storage.sqlite.batch.cached_statement_span_count", std::int64_t{0});
+            span.attribute("recode.storage.sqlite.batch.statement_duration_ms",
+                           static_cast<double>(duration) / 1'000'000.0);
+            span.attribute("recode.storage.sqlite.batch.slow_statement_count", metric_value(slow_count));
+            span.attribute("recode.storage.sqlite.batch.failure_count", metric_value(failures));
+            if (slow_count > 0U) {
+                // Emit only sparse warnings for batches with at least one statement over the 10 ms sample threshold.
+                const auto maximum_connection_duration =
+                    std::min(maximum_duration, std::uint64_t{10'000'000'000U});
+                const auto maximum_connection_ms = static_cast<double>(maximum_connection_duration) / 1'000'000.0;
+                span.attribute("recode.storage.sqlite.connection.maximum_statement_duration_ms",
+                               maximum_connection_ms);
+                telemetry::log(
+                    telemetry::Severity::warning, "storage", "SQLite projection batch contained slow statements",
+                    std::array{telemetry::Field{"recode.storage.sqlite.batch.event_count",
+                                                metric_value(events.size())},
+                               telemetry::Field{"recode.storage.sqlite.batch.statement_execution_count",
+                                                metric_value(executions)},
+                               telemetry::Field{"recode.storage.sqlite.batch.slow_statement_count",
+                                                metric_value(slow_count)},
+                               telemetry::Field{"recode.storage.sqlite.connection.maximum_statement_duration_ms",
+                                                maximum_connection_ms}});
+            }
+        };
         if (events.empty()) {
             // Empty appends have no projection state to advance and should not create a SQLite transaction.
+            record_statement_metrics();
             span.result("empty_batch");
             return {};
         }
+        std::uint64_t maximum_sequence{};
+        std::uint64_t payload_bytes{};
+        // The same pass derives the one checkpoint value and bounded payload-size aggregate for this transaction.
+        for (const auto& event : events) {
+            maximum_sequence = std::max(maximum_sequence, event.global_sequence);
+            const auto maximum = std::numeric_limits<std::uint64_t>::max();
+            payload_bytes = event.payload_length > maximum - payload_bytes ? maximum : payload_bytes + event.payload_length;
+        }
+        span.attribute("recode.storage.sqlite.batch.count", std::int64_t{1});
+        span.attribute("recode.storage.sqlite.batch.payload_bytes",
+                       static_cast<std::int64_t>(std::min(
+                           payload_bytes, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))));
         // A single transaction amortizes WAL commits across the complete result and prevents a failed batch from
         // leaving the durable projection checkpoint at an intermediate event.
         if (const auto begun = connection_->execute("BEGIN IMMEDIATE;"); !begun) {
+            record_statement_metrics();
             span.fail(begun.error(), "begin_transaction");
             return std::unexpected(begun.error());
         }
@@ -231,15 +315,31 @@ public:
                                static_cast<std::int64_t>(events[index].global_sequence));
                 span.attribute("recode.event.type", events[index].event_type);
                 auto error = rollback(persisted.error());
+                record_statement_metrics();
                 span.fail(error.error(), "persist_event");
                 return error;
             }
         }
+        const std::vector<SqliteParameter> checkpoint_values{
+            project_->value(), sqlite_integer_or_text(std::to_string(maximum_sequence))};
+        if (const auto checkpoint = connection_->execute_cached(
+                "INSERT INTO projection_checkpoint(project_id,sequence) VALUES(?,?) ON CONFLICT(project_id) DO "
+                "UPDATE SET sequence=MAX(projection_checkpoint.sequence,excluded.sequence);",
+                checkpoint_values);
+            !checkpoint) {
+            span.attribute("recode.storage.sqlite.failure_stage", "advance_batch_checkpoint");
+            auto error = rollback(checkpoint.error());
+            record_statement_metrics();
+            span.fail(error.error(), "advance_batch_checkpoint");
+            return error;
+        }
         if (const auto committed = connection_->execute("COMMIT;"); !committed) {
             auto error = rollback(committed.error());
+            record_statement_metrics();
             span.fail(error.error(), "commit_transaction");
             return error;
         }
+        record_statement_metrics();
         span.result("persisted");
         return {};
     }
@@ -312,25 +412,27 @@ public:
 
 private:
     /// Writes one event's projection rows while the caller owns the enclosing SQLite transaction.
-    /// @param event Committed event envelope whose history, entity state, and checkpoint rows are written.
+    /// @param event Committed event envelope whose shared history and reducer rows are written within its batch.
     /// @return Success after its rows are staged, or the first encoding or SQLite statement error.
     /// @pre An active SQLite transaction exists; the batch owner rolls back when this function returns an error.
     [[nodiscard]] core::Result<void>
     persist_event_in_transaction(const core::events::EventEnvelope& event) {
+        // Preserve the reducer's first write error until the batch owner can roll back its complete transaction.
         const auto fail = [](const core::Error& error) -> core::Result<void> {
             return std::unexpected(error);
         };
-        const std::vector<std::string> event_values{event.event_id.value(), std::to_string(event.global_sequence),
-                                                    event.event_type};
-        if (const auto inserted = connection_->execute(
+        const std::vector<SqliteParameter> event_values{event.event_id.value(),
+                                                        sqlite_integer_or_text(std::to_string(event.global_sequence)),
+                                                        event.event_type};
+        if (const auto inserted = connection_->execute_cached(
                 "INSERT OR IGNORE INTO applied_events(event_id,sequence,event_type) VALUES(?,?,?);", event_values);
             !inserted)
             return fail(inserted.error());
 
-        const std::vector<std::string> event_record_values{event.event_id.value(),
-                                                           std::to_string(event.global_sequence), event.event_type,
-                                                           event.source_service, event.payload};
-        if (const auto recorded = connection_->execute(
+        const std::vector<SqliteParameter> event_record_values{
+            event.event_id.value(), sqlite_integer_or_text(std::to_string(event.global_sequence)), event.event_type,
+            event.source_service, event.payload};
+        if (const auto recorded = connection_->execute_cached(
                 "INSERT OR IGNORE INTO projection_events(event_id,sequence,event_type,source_service,payload) "
                 "VALUES(?,?,?,?,?);",
                 event_record_values);
@@ -350,6 +452,7 @@ private:
                 previous_type_fields = std::move((**previous).second);
             }
         }
+        // Event decoders supply optional fields as absent strings; each reducer validates required numbers separately.
         const auto field = [&](std::string_view name) -> std::string {
             const auto iterator = std::ranges::find(fields, name, &core::events::EventHistoryField::key);
             return iterator == fields.end() ? std::string{} : iterator->value;
@@ -368,7 +471,7 @@ private:
             event.causation ? event.causation->value() : std::string{}, event.source_service, idempotency_key,
             std::to_string(event.payload_length), std::to_string(event.checksum), searchable_text, title, summary,
             description, operation_id};
-        if (const auto indexed = connection_->execute(
+        if (const auto indexed = connection_->execute_cached(
                 "INSERT INTO event_history(project_id,event_id,sequence_key,created_key,aggregate_kind,"
                 "aggregate_id,event_type,schema_version,correlation_id,causation_id,source_service,idempotency_key,"
                 "payload_length,checksum,search_text,title,summary,description,operation_id) "
@@ -379,24 +482,20 @@ private:
             !indexed)
             return fail(indexed.error());
         const std::vector<std::string> search_key_values{project_->value(), event_id};
-        const auto search_key_exists = connection_->scalar_u64(
-            "SELECT EXISTS(SELECT 1 FROM event_history_fts_v2_keys WHERE project_id=? AND event_id=?);",
-            search_key_values);
-        if (!search_key_exists)
-            return fail(search_key_exists.error());
-        if (*search_key_exists == 0U) {
-            // The ordinary primary-key table bounds this check to one B-tree lookup; the prior equivalent FTS5
-            // subquery scanned every unindexed identity row and made large first-time batches quadratic.
+        // The mirror table owns the unique event key, so INSERT OR IGNORE replaces an existence SELECT while keeping
+        // the FTS row and its key in the same caller-owned transaction.
+        const auto keyed = connection_->execute_cached(
+            "INSERT OR IGNORE INTO event_history_fts_v2_keys(project_id,event_id) VALUES(?,?);", search_key_values);
+        if (!keyed)
+            return fail(keyed.error());
+        if (*keyed > 0) {
             const std::vector<std::string> search_values{project_->value(), event_id, searchable_text};
-            if (const auto indexed = connection_->execute(
+            if (const auto indexed = connection_->execute_cached(
                     "INSERT INTO event_history_fts_v2(project_id,event_id,search_text) VALUES(?,?,?);", search_values);
                 !indexed)
                 return fail(indexed.error());
-            if (const auto keyed = connection_->execute(
-                    "INSERT INTO event_history_fts_v2_keys(project_id,event_id) VALUES(?,?);", search_key_values);
-                !keyed)
-                return fail(keyed.error());
         }
+        // Validate decimal fields before typed binding so malformed history cannot silently become SQLite text.
         const auto number = [&](std::string_view name) -> core::Result<std::string> {
             const auto value = field(name);
             if (value.empty())
@@ -410,6 +509,13 @@ private:
                                                          "SQLite projection event contains an invalid number"));
             return value;
         };
+        // Reducers need success/error, not a row count; keep the transaction adapter's contract as Result<void>.
+        const auto execute_entity = [this](std::string_view sql, const auto& values) -> core::Result<void> {
+            const auto written = connection_->execute_cached(sql, values);
+            if (!written)
+                return std::unexpected(written.error());
+            return {};
+        };
         core::Result<void> entity_result{};
         if (event.event_type == core::events::analyzer_reference_set_state_changed_event_type) {
             entity_result = persist_analyzer_reference_set(*connection_, event);
@@ -418,15 +524,12 @@ private:
             auto end = number("end");
             if (!start || !end)
                 return fail((!start ? start.error() : end.error()));
-            const std::vector<std::string> values{field("id"),
-                                                  field("space"),
-                                                  *start,
-                                                  *end,
-                                                  field("name"),
-                                                  field("r") == "1" ? "1" : "0",
-                                                  field("w") == "1" ? "1" : "0",
-                                                  field("x") == "1" ? "1" : "0"};
-            entity_result = connection_->execute(
+            const std::vector<SqliteParameter> values{
+                field("id"), field("space"), sqlite_integer_or_text(*start), sqlite_integer_or_text(*end), field("name"),
+                sqlite_integer_or_text(field("r") == "1" ? "1" : "0"),
+                sqlite_integer_or_text(field("w") == "1" ? "1" : "0"),
+                sqlite_integer_or_text(field("x") == "1" ? "1" : "0")};
+            entity_result = execute_entity(
                 "INSERT INTO memory_regions(entity_id,space,start_address,end_address,name,readable,writable,"
                 "executable) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(entity_id) DO UPDATE SET space=excluded.space,"
                 "start_address=excluded.start_address,end_address=excluded.end_address,name=excluded.name,"
@@ -437,21 +540,12 @@ private:
             auto length = number("length");
             if (!address || !length)
                 return fail((!address ? address.error() : length.error()));
-            const std::vector<std::string> values{field("id"),
-                                                  field("space"),
-                                                  *address,
-                                                  *length,
-                                                  field("mnemonic"),
-                                                  field("assembly"),
-                                                  field("bytes"),
-                                                  field("instruction_mask"),
-                                                  field("flow_kind"),
-                                                  field("flow_fallthrough"),
-                                                  field("flow_terminal"),
-                                                  field("flow_target"),
-                                                  field("pcode_count"),
-                                                  event.source_service};
-            entity_result = connection_->execute(
+            const std::vector<SqliteParameter> values{
+                field("id"), field("space"), sqlite_integer_or_text(*address), sqlite_integer_or_text(*length), field("mnemonic"),
+                field("assembly"), field("bytes"), field("instruction_mask"), sqlite_integer_or_text(field("flow_kind")),
+                sqlite_integer_or_text(field("flow_fallthrough")), sqlite_integer_or_text(field("flow_terminal")),
+                sqlite_integer_or_text(field("flow_target")), sqlite_integer_or_text(field("pcode_count")), event.source_service};
+            entity_result = execute_entity(
                 "INSERT INTO instructions(entity_id,space,address,length,mnemonic,assembly,bytes,instruction_mask,"
                 "flow_kind,flow_fallthrough,flow_terminal,flow_target,pcode_count,source_service) "
                 "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(entity_id) DO UPDATE SET space=excluded.space,"
@@ -470,9 +564,10 @@ private:
             auto end = number("end");
             if (!entry || !end)
                 return fail(!entry ? entry.error() : end.error());
-            const std::vector<std::string> values{field("id"), field("space"), *entry, *end, field("name"),
-                                                  field("status"), event.source_service};
-            entity_result = connection_->execute(
+            const std::vector<SqliteParameter> values{
+                field("id"), field("space"), sqlite_integer_or_text(*entry), sqlite_integer_or_text(*end), field("name"),
+                field("status"), event.source_service};
+            entity_result = execute_entity(
                 "INSERT INTO functions(entity_id,space,entry_address,end_address,name,status,source_service) "
                 "VALUES(?,?,?,?,?,?,?) ON CONFLICT(entity_id) DO UPDATE SET space=excluded.space,"
                 "entry_address=excluded.entry_address,end_address=excluded.end_address,name=excluded.name,"
@@ -480,41 +575,45 @@ private:
                 values);
         } else if (event.event_type == "SymbolStateChanged") {
             const auto address = field("address");
-            const std::vector<std::string> values{field("id"),   address.empty() ? "" : "ram", address,
-                                                  field("name"), field("namespace"),           field("priority")};
-            entity_result = connection_->execute(
+            const std::vector<SqliteParameter> values{
+                field("id"), address.empty() ? "" : "ram", sqlite_integer_or_text(address), field("name"),
+                field("namespace"), sqlite_integer_or_text(field("priority"))};
+            entity_result = execute_entity(
                 "INSERT INTO symbols(entity_id,space,address,name,namespace,priority) VALUES(?,?,?,?,?,?) "
                 "ON CONFLICT(entity_id) DO UPDATE SET space=excluded.space,address=excluded.address,"
                 "name=excluded.name,namespace=excluded.namespace,priority=excluded.priority;",
                 values);
         } else if (event.event_type == "TypeRemoved") {
             const std::vector<std::string> values{field("id")};
-            entity_result = connection_->execute("DELETE FROM data_types WHERE entity_id=?;", values);
+            entity_result = execute_entity("DELETE FROM data_types WHERE entity_id=?;", values);
         } else if (event.event_type == "TypeFileRemoved") {
             const std::vector<std::string> values{field("id")};
-            entity_result = connection_->execute("DELETE FROM data_type_files WHERE entity_id=?;", values);
+            entity_result = execute_entity("DELETE FROM data_type_files WHERE entity_id=?;", values);
         } else if (event.event_type == "TypeStateChanged") {
             auto size = number("size");
             if (!size)
                 return fail(size.error());
-            const std::vector<std::string> values{field("id"), field("name"), field("kind"),
-                                                  *size,       event.payload, std::to_string(event.global_sequence)};
-            entity_result = connection_->execute(
+            const std::vector<SqliteParameter> values{
+                field("id"), field("name"), field("kind"), sqlite_integer_or_text(*size), event.payload,
+                sqlite_integer_or_text(std::to_string(event.global_sequence))};
+            entity_result = execute_entity(
                 "INSERT INTO data_types(entity_id,name,kind,size,payload,revision) VALUES(?,?,?,?,?,?) "
                 "ON CONFLICT(entity_id) DO UPDATE SET name=excluded.name,kind=excluded.kind,size=excluded.size,"
                 "payload=excluded.payload,revision=excluded.revision;",
                 values);
         } else if (event.event_type == "TypeFileStateChanged") {
-            const std::vector<std::string> values{field("id"), field("relative_path"), event.payload,
-                                                  std::to_string(event.global_sequence)};
-            entity_result = connection_->execute(
+            const std::vector<SqliteParameter> values{
+                field("id"), field("relative_path"), event.payload,
+                sqlite_integer_or_text(std::to_string(event.global_sequence))};
+            entity_result = execute_entity(
                 "INSERT INTO data_type_files(entity_id,relative_path,payload,revision) VALUES(?,?,?,?) "
                 "ON CONFLICT(entity_id) DO UPDATE SET relative_path=excluded.relative_path,payload=excluded.payload,"
                 "revision=excluded.revision;",
                 values);
         } else if (event.event_type == "AnalysisRunStateChanged") {
-            const std::vector<std::string> values{field("run"), field("status"), std::to_string(event.global_sequence)};
-            entity_result = connection_->execute(
+            const std::vector<SqliteParameter> values{
+                field("run"), field("status"), sqlite_integer_or_text(std::to_string(event.global_sequence))};
+            entity_result = execute_entity(
                 "INSERT INTO analysis_runs(run_id,status,sequence) VALUES(?,?,?) ON CONFLICT(run_id) DO UPDATE SET "
                 "status=excluded.status,sequence=excluded.sequence;",
                 values);
@@ -522,13 +621,6 @@ private:
         if (!entity_result)
             return fail(entity_result.error());
 
-        const std::vector<std::string> checkpoint_values{project_->value(), std::to_string(event.global_sequence)};
-        if (const auto checkpoint = connection_->execute(
-                "INSERT INTO projection_checkpoint(project_id,sequence) VALUES(?,?) ON CONFLICT(project_id) DO "
-                "UPDATE SET sequence=MAX(projection_checkpoint.sequence,excluded.sequence);",
-                checkpoint_values);
-            !checkpoint)
-            return fail(checkpoint.error());
         return {};
     }
 
@@ -1749,6 +1841,8 @@ private:
 
     /// Filesystem location of the SQLite database backing these projections.
     std::filesystem::path path_;
+    /// Optional page/cache/mapping settings selected by the isolated benchmark runner.
+    SqliteConnectionOptions connection_options_;
     /// SQLite connection used to read and persist the current projection.
     std::shared_ptr<SqliteConnection> connection_;
     /// Project identity that scopes this value or operation.

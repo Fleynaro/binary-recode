@@ -27,6 +27,8 @@ import std;
 namespace recode::runtime::tests {
 namespace {
 
+namespace telemetry = recode::observability::telemetry;
+
 /// Confirms a self-unsubscribe during one envelope stops delivery before the next envelope in the same batch.
 TEST(RuntimeInfrastructureTest, EventBusUnsubscribeTakesEffectWithinPublishedBatch) {
     const core::ProjectId project{"event-bus-unsubscribe-project"};
@@ -114,6 +116,106 @@ TEST(RuntimeInfrastructureTest, EventCommitAndReplayReconstructCurrentModel) {
     EXPECT_EQ(rebuilt->checkpoint(), projection->checkpoint());
     std::error_code error;
     std::filesystem::remove_all(directory, error);
+}
+
+/// Verifies one SQLite projection batch advances one checkpoint, reuses its fixed SQL set, and emits no row-level spans.
+TEST(RuntimeInfrastructureTest, SqliteProjectionBatchAggregatesWritesAndTelemetry) {
+    constexpr std::size_t batch_size{8U};
+    const auto directory = temporary_project_path("sqlite-batch-aggregate");
+    const auto database_path = directory / "projection.sqlite";
+    const core::ProjectId project{"sqlite-batch-aggregate-project"};
+    const core::CorrelationId correlation{"sqlite-batch-aggregate-correlation"};
+    storage::SqliteProjectionStore projection_store{database_path};
+    ASSERT_TRUE(projection_store.open(project));
+
+    std::vector<core::events::EventEnvelope> events;
+    events.reserve(batch_size);
+    for (std::size_t index = 0U; index < batch_size; ++index) {
+        events.push_back(make_projection_test_envelope(
+            core::events::project_created(project, correlation), index + 1U,
+            "sqlite-batch-aggregate-event-" + std::to_string(index)));
+    }
+
+    std::size_t captured_span_count{};
+    {
+        telemetry::SpanCaptureScope captured_spans;
+        const auto persisted = projection_store.persist_batch(events);
+        ASSERT_TRUE(persisted);
+        captured_span_count = captured_spans.spans().size();
+        EXPECT_EQ(captured_spans.truncated_span_count(), 0U);
+    }
+    EXPECT_EQ(captured_span_count, 3U);
+
+    const auto statistics = projection_store.statement_statistics();
+    EXPECT_EQ(statistics.execution_calls, 41U);
+    EXPECT_EQ(statistics.preparations, 6U);
+    EXPECT_EQ(statistics.cache_hits, 35U);
+    EXPECT_EQ(statistics.failure_count, 0U);
+
+    const auto reader = storage::SqliteConnection::open_readonly(database_path);
+    ASSERT_TRUE(reader);
+    const auto checkpoint = (*reader)->scalar_u64(
+        "SELECT sequence FROM projection_checkpoint WHERE project_id='sqlite-batch-aggregate-project';");
+    ASSERT_TRUE(checkpoint);
+    EXPECT_EQ(*checkpoint, batch_size);
+    for (const auto& table : {"applied_events", "projection_events", "event_history", "event_history_fts_v2_keys",
+                              "event_history_fts_v2"}) {
+        const auto count = (*reader)->scalar_u64("SELECT COUNT(*) FROM " + std::string{table} + ";");
+        ASSERT_TRUE(count) << table;
+        EXPECT_EQ(*count, batch_size) << table;
+    }
+}
+
+/// Forces a projection insert to fail after earlier cached writes and verifies SQLite rolls the whole batch back.
+TEST(RuntimeInfrastructureTest, SqliteProjectionBatchFailureRollsBackEveryPriorWrite) {
+    const auto directory = temporary_project_path("sqlite-batch-rollback");
+    const auto database_path = directory / "projection.sqlite";
+    const core::ProjectId project{"sqlite-batch-rollback-project"};
+    const core::CorrelationId correlation{"sqlite-batch-rollback-correlation"};
+    storage::SqliteProjectionStore projection_store{database_path};
+    ASSERT_TRUE(projection_store.open(project));
+    const auto fault_connection = storage::SqliteConnection::open(database_path);
+    ASSERT_TRUE(fault_connection);
+    ASSERT_TRUE((*fault_connection)->execute(
+        "CREATE TRIGGER fail_second_event BEFORE INSERT ON projection_events "
+        "WHEN NEW.event_id='sqlite-t04-injected-failure' BEGIN "
+        "SELECT RAISE(ABORT,'injected failure after prior cached writes'); END;"));
+
+    core::Instruction instruction;
+    instruction.key = core::InstructionKey{core::EntityId{"sqlite-t04-instruction"},
+                                           {core::AddressSpaceId{"ram"}, 0x1000U}};
+    instruction.length = 1U;
+    instruction.mnemonic = "ret";
+    instruction.assembly = "ret";
+    instruction.provenance = "test";
+    const std::array events{
+        make_projection_test_envelope(core::events::listing_state_changed(project, instruction, correlation), 1U,
+                                      "sqlite-t04-first-event"),
+        make_projection_test_envelope(core::events::project_created(project, correlation), 2U,
+                                      "sqlite-t04-injected-failure"),
+    };
+    std::size_t captured_span_count{};
+    {
+        telemetry::SpanCaptureScope captured_spans;
+        const auto persisted = projection_store.persist_batch(events);
+        ASSERT_FALSE(persisted);
+        captured_span_count = captured_spans.spans().size();
+        EXPECT_NE(persisted.error().message.find("injected failure"), std::string::npos);
+    }
+    EXPECT_EQ(captured_span_count, 3U);
+
+    const auto reader = storage::SqliteConnection::open_readonly(database_path);
+    ASSERT_TRUE(reader);
+    for (const auto& table : {"applied_events", "projection_events", "event_history", "event_history_fts_v2_keys",
+                              "event_history_fts_v2", "instructions", "references_projection"}) {
+        const auto count = (*reader)->scalar_u64("SELECT COUNT(*) FROM " + std::string{table} + ";");
+        ASSERT_TRUE(count) << table;
+        EXPECT_EQ(*count, 0U) << table;
+    }
+    const auto checkpoint = (*reader)->query_text_rows(
+        "SELECT sequence FROM projection_checkpoint WHERE project_id='sqlite-batch-rollback-project';");
+    ASSERT_TRUE(checkpoint);
+    EXPECT_TRUE(checkpoint->empty());
 }
 
 /// Confirms exact instruction snapshots retry idempotently while changed decode facts can update the same entity.

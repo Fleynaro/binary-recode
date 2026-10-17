@@ -24,6 +24,19 @@ signature.
 
 ## Build and tests
 
+`SqliteStatement` supports checked text, signed 64-bit integer, and BLOB binds.
+Its `reset_for_reuse()` contract resets execution and clears old parameter
+values together, so a cached execution cannot accidentally inherit a prior
+row's bindings. Empty BLOBs remain distinct from SQL NULL.
+
+`SqliteConnection` owns the bounded prepared-statement cache and is responsible
+for releasing it before connection close and after direct schema or PRAGMA
+changes. Stable reducer writes use that cache without producing one trace span
+per row; `SqliteProjectionStore::persist_batch` records aggregate SQL metrics on
+the transaction span instead. Statements still borrow the connection, so the
+connection must outlive all statements it owns.
+
 The source is registered in the runtime target's `CXX_MODULES` file set. From
 the repository root, run `build.bat runtime --test` to compile the module and
-run its SQLite statement and event-replay tests.
+run its typed-binding, cache invalidation, projection rollback, and event-replay
+tests.

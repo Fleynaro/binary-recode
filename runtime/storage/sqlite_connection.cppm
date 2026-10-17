@@ -1,6 +1,6 @@
-// Module purpose: This module owns SQLite connections through RAII, turns SQLite failures into runtime errors, and
-// emits bounded OpenTelemetry client spans for executed SQL so storage calls remain visible beneath their RPC or
-// service operation without exporting bound values or unredacted SQL literals.
+// Module purpose: This module owns SQLite connections through RAII, translates SQLite failures, and manages the
+// bounded reusable write-statement cache. Direct SQL calls emit bounded client spans; cached reducer writes expose
+// aggregate counters to their batch owner without exporting bound values or unredacted SQL literals.
 module;
 
 #include <sqlite3.h>
@@ -150,6 +150,20 @@ void append_bounded(std::string& output, std::string_view value, std::size_t max
     if (sqlite3_complete(trailing.c_str()) != 0 && !operation_name(trailing).empty())
         ++count;
     return count;
+}
+
+/// Identifies SQL that may invalidate a prepared statement through a schema or connection change.
+/// @param sql SQL text submitted through the direct execution API.
+/// @return True for DDL, PRAGMA access, attachment changes, and multi-statement batches.
+[[nodiscard]] bool invalidates_prepared_schema(std::string_view sql) {
+    if (statement_count(sql) != 1U)
+        return true;
+    const auto operation = operation_name(sql);
+    return equals_keyword(operation, "create") || equals_keyword(operation, "alter") ||
+           equals_keyword(operation, "drop") || equals_keyword(operation, "reindex") ||
+           equals_keyword(operation, "analyze") || equals_keyword(operation, "vacuum") ||
+           equals_keyword(operation, "attach") || equals_keyword(operation, "detach") ||
+           equals_keyword(operation, "pragma");
 }
 
 /// Removes SQL comments and literal values before query text is attached to telemetry.
@@ -315,12 +329,122 @@ namespace core = recode::core;
 /// Keeps the storage implementation bound directly to the shared telemetry facade.
 namespace telemetry = recode::observability::telemetry;
 
-/// Owns one SQLite connection and translates SQLite failures into core errors.
+/// Selects SQLite temporary-storage behavior while keeping the engine default as the production baseline.
+enum class SqliteTempStore : std::uint8_t {
+    database_default, ///< Use SQLite's compiled or configured temporary-storage default.
+    file,              ///< Keep temporary structures in temporary files.
+    memory,            ///< Keep temporary structures in process memory for isolated measurements.
+};
+
+/// Selects a synchronous mode that does not weaken the existing full-commit durability contract.
+enum class SqliteSynchronousMode : std::uint8_t {
+    full,  ///< Sync the WAL at each transaction commit; this is the production default.
+    extra, ///< Request SQLite's strongest synchronous mode while retaining FULL behavior in WAL mode.
+};
+
+/// Holds optional, validated SQLite settings used by isolated storage measurements.
+struct SqliteConnectionOptions final {
+    /// New-database page size to request before enabling WAL; unset preserves the existing database setting.
+    std::optional<std::uint32_t> page_size_bytes;
+    /// Per-connection page-cache budget in KiB; unset preserves SQLite's built-in cache budget.
+    std::optional<std::uint32_t> cache_size_kib;
+    /// Per-connection memory-map limit in bytes; unset preserves SQLite's current mapping policy.
+    std::optional<std::uint64_t> mmap_size_bytes;
+    /// Temporary-store mode to apply before the schema or event workload is created.
+    SqliteTempStore temp_store{SqliteTempStore::database_default};
+    /// Synchronous policy; both supported choices preserve FULL-or-stronger commit durability.
+    SqliteSynchronousMode synchronous{SqliteSynchronousMode::full};
+};
+
+/// Reports effective PRAGMA settings read from the live SQLite connection used by the measured workload.
+struct SqlitePragmaSettings final {
+    /// Effective journal mode, expected to remain `wal` for the projection writer.
+    std::string journal_mode;
+    /// Effective SQLite page size in bytes.
+    std::int64_t page_size_bytes{};
+    /// Effective page-cache setting; a negative value denotes a KiB budget.
+    std::int64_t cache_size{};
+    /// Effective memory-map limit in bytes.
+    std::int64_t mmap_size_bytes{};
+    /// Effective temporary-store discriminator returned by SQLite.
+    std::int64_t temp_store{};
+    /// Effective synchronous discriminator; FULL is `2` and EXTRA is `3`.
+    std::int64_t synchronous{};
+};
+
+/// Holds cumulative counters for cached writes so one batch span can report bounded aggregate SQL telemetry.
+struct SqliteStatementStatistics final {
+    /// Number of cached SQL execution calls, including calls that failed before stepping.
+    std::uint64_t execution_calls{};
+    /// Number of successful prepared-statement cache misses.
+    std::uint64_t preparations{};
+    /// Number of calls that reused an existing prepared statement.
+    std::uint64_t cache_hits{};
+    /// Number of cached entries removed to keep statement memory bounded.
+    std::uint64_t cache_evictions{};
+    /// Number of DDL/PRAGMA operations that conservatively released cached statements.
+    std::uint64_t schema_invalidations{};
+    /// Number of parameter values successfully bound across all calls.
+    std::uint64_t parameter_count{};
+    /// Number of text, integer, or BLOB payload bytes successfully bound.
+    std::uint64_t parameter_bytes{};
+    /// Total wall-clock duration spent in cached execute calls, in nanoseconds.
+    std::uint64_t execution_duration_nanoseconds{};
+    /// Number of cached execute calls that exceeded the bounded 10 ms slow-sample threshold.
+    std::uint64_t slow_statement_count{};
+    /// Longest cached execute-call duration observed, in nanoseconds.
+    std::uint64_t maximum_statement_duration_nanoseconds{};
+    /// Number of failed cached prepare, bind, step, or reset attempts.
+    std::uint64_t failure_count{};
+};
+
+/// Represents one parameter whose SQLite storage class must remain explicit at bind time.
+using SqliteParameter = std::variant<std::string, std::int64_t, std::vector<std::byte>>;
+
+/// Uses SQLite's integer storage class when a decimal value fits exactly without signed-range narrowing.
+/// @param value Decimal integer text whose existing affinity behavior must remain exact.
+/// @return Signed integer parameter for representable values, otherwise the original text parameter.
+[[nodiscard]] inline SqliteParameter sqlite_integer_or_text(std::string value) {
+    std::int64_t integer{};
+    const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), integer);
+    if (error == std::errc{} && end == value.data() + value.size())
+        return integer;
+    return value;
+}
+
+/// Owns one SQLite connection, its bounded cached-write statements, and the synchronization boundary for SQL access.
 class SqliteConnection final {
 public:
-    /// Opens a SQLite database in read/write/create mode.
+    /// Opens a SQLite database in read/write/create mode with WAL and FULL-or-stronger durability.
     /// @param path Filesystem path of the selected artifact or resource.
-    static core::Result<std::shared_ptr<SqliteConnection>> open(const std::filesystem::path& path) {
+    /// @param options Optional tuning values used by reproducible storage measurements.
+    /// @return Owned connection with the requested effective settings, or an open/tuning diagnostic.
+    static core::Result<std::shared_ptr<SqliteConnection>> open(const std::filesystem::path& path,
+                                                                 SqliteConnectionOptions options = {}) {
+        if (options.page_size_bytes &&
+            (*options.page_size_bytes < 512U || *options.page_size_bytes > 65'536U ||
+             !std::has_single_bit(*options.page_size_bytes)))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "SQLite page size must be a power of two from 512 through 65536 bytes"));
+        if (options.cache_size_kib &&
+            (*options.cache_size_kib == 0U ||
+             *options.cache_size_kib > static_cast<std::uint32_t>(std::numeric_limits<int>::max())))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "SQLite cache size must be a positive KiB value within the signed PRAGMA limit"));
+        if (options.mmap_size_bytes &&
+            *options.mmap_size_bytes > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "SQLite mmap size must fit the signed PRAGMA limit"));
+        if (options.temp_store != SqliteTempStore::database_default && options.temp_store != SqliteTempStore::file &&
+            options.temp_store != SqliteTempStore::memory)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "SQLite temporary-store mode is not supported"));
+        if (options.synchronous != SqliteSynchronousMode::full && options.synchronous != SqliteSynchronousMode::extra)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "SQLite synchronous mode must be FULL or EXTRA"));
         sqlite3* handle{};
         const auto result =
             sqlite3_open_v2(path.string().c_str(), &handle,
@@ -333,10 +457,61 @@ public:
                                                      "Check the projection directory and SQLite installation."));
         }
         auto connection = std::shared_ptr<SqliteConnection>(new SqliteConnection(handle));
-        if (const auto journal = connection->execute("PRAGMA journal_mode=WAL;"); !journal)
-            return std::unexpected(journal.error());
+        // SQLite only accepts a page-size change before pages are written and before WAL mode is selected.
+        if (options.page_size_bytes) {
+            if (const auto page_size = connection->execute("PRAGMA page_size=" +
+                                                           std::to_string(*options.page_size_bytes) + ";");
+                !page_size)
+                return std::unexpected(page_size.error());
+            const auto actual_page_size = connection->scalar_u64("PRAGMA page_size;");
+            if (!actual_page_size)
+                return std::unexpected(actual_page_size.error());
+            if (*actual_page_size != *options.page_size_bytes)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument,
+                    "SQLite could not change the existing database page size before WAL initialization",
+                    "Use the requested page size only with a new database file."));
+        }
+        const auto journal_mode = connection->query_text_rows("PRAGMA journal_mode=WAL;");
+        if (!journal_mode)
+            return std::unexpected(journal_mode.error());
+        if (journal_mode->size() != 1U || journal_mode->front().size() != 1U ||
+            journal_mode->front().front() != "wal")
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure, "SQLite could not enable the required WAL journal mode",
+                "Use a writable filesystem that supports SQLite WAL and its shared-memory files."));
+        const auto synchronous = options.synchronous == SqliteSynchronousMode::full ? "FULL" : "EXTRA";
+        if (const auto durability = connection->execute("PRAGMA synchronous=" + std::string{synchronous} + ";");
+            !durability)
+            return std::unexpected(durability.error());
+        const auto effective_synchronous = connection->scalar_u64("PRAGMA synchronous;");
+        if (!effective_synchronous)
+            return std::unexpected(effective_synchronous.error());
+        if (*effective_synchronous < 2U)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::projection_failure,
+                "SQLite did not retain FULL-or-stronger synchronous durability",
+                "Check the SQLite build and filesystem before opening the project projection."));
         if (const auto foreign_keys = connection->execute("PRAGMA foreign_keys=ON;"); !foreign_keys)
             return std::unexpected(foreign_keys.error());
+        if (options.cache_size_kib) {
+            if (const auto cache = connection->execute("PRAGMA cache_size=-" +
+                                                       std::to_string(*options.cache_size_kib) + ";");
+                !cache)
+                return std::unexpected(cache.error());
+        }
+        if (options.mmap_size_bytes) {
+            if (const auto mmap = connection->execute("PRAGMA mmap_size=" +
+                                                      std::to_string(*options.mmap_size_bytes) + ";");
+                !mmap)
+                return std::unexpected(mmap.error());
+        }
+        if (options.temp_store != SqliteTempStore::database_default) {
+            const auto temp_store = options.temp_store == SqliteTempStore::memory ? "MEMORY" : "FILE";
+            if (const auto configured = connection->execute("PRAGMA temp_store=" + std::string{temp_store} + ";");
+                !configured)
+                return std::unexpected(configured.error());
+        }
         return connection;
     }
 
@@ -364,6 +539,10 @@ public:
 
     /// Closes the owned SQLite connection, deferring finalization when active statements still borrow it.
     ~SqliteConnection() {
+        {
+            const std::scoped_lock lock{statement_mutex_};
+            statement_cache_.clear();
+        }
         if (handle_ == nullptr)
             return;
         const auto close_result = sqlite3_close(handle_);
@@ -398,10 +577,15 @@ public:
     /// Executes one SQL statement without returning rows.
     /// @param sql SQL statement to prepare or execute.
     [[nodiscard]] core::Result<void> execute(std::string_view sql) const {
+        const bool invalidates_schema = sqlite_query_telemetry::invalidates_prepared_schema(sql);
+        const std::unique_lock cache_lock{statement_mutex_};
         auto span = sqlite_query_telemetry::begin_query_span(sql);
         span.attribute("recode.storage.sqlite.parameter_count", std::int64_t{0});
         char* message{};
         const auto result = sqlite3_exec(handle_, std::string(sql).c_str(), nullptr, nullptr, &message);
+        // A multi-statement DDL batch can change part of the schema before a later statement fails.
+        if (invalidates_schema)
+            invalidate_statements_locked();
         if (result != SQLITE_OK) {
             std::string text = message ? message : "SQLite statement failed";
             sqlite3_free(message);
@@ -417,6 +601,8 @@ public:
     /// @param sql SQL statement to prepare or execute.
     /// @param values Ordered values supplied to the encoder or query.
     [[nodiscard]] core::Result<void> execute(std::string_view sql, std::span<const std::string> values) const {
+        const bool invalidates_schema = sqlite_query_telemetry::invalidates_prepared_schema(sql);
+        const std::unique_lock cache_lock{statement_mutex_};
         auto span = sqlite_query_telemetry::begin_query_span(sql);
         span.attribute("recode.storage.sqlite.parameter_count", static_cast<std::int64_t>(values.size()));
         auto prepared = sqlite::SqliteStatement::prepare(handle_, sql);
@@ -438,6 +624,8 @@ public:
         }
         const auto stepped = statement.step();
         const auto finalized = statement.finish();
+        if (invalidates_schema)
+            invalidate_statements_locked();
         if (!stepped) {
             sqlite_query_telemetry::fail_query_span(span, stepped.error(), "step");
             if (!finalized)
@@ -460,11 +648,34 @@ public:
         return {};
     }
 
+    /// Executes one stable write statement through a bounded reusable statement cache without a per-row span.
+    /// @param sql Stable single-statement SQL text; DDL and PRAGMA changes use direct execute and invalidate the cache.
+    /// @param values Ordered UTF-8/text parameters bound to this execution.
+    /// @return SQLite's changed-row count, or the first preparation, binding, stepping, or reset error.
+    [[nodiscard]] core::Result<std::int64_t> execute_cached(std::string_view sql,
+                                                            std::span<const std::string> values = {}) const {
+        return execute_cached_impl(sql, values);
+    }
+
+    /// Executes one stable write statement with explicit text, integer, and BLOB parameter storage classes.
+    /// @param sql Stable single-statement SQL text; DDL and PRAGMA changes use direct execute and invalidate the cache.
+    /// @param values Ordered typed values bound to this execution.
+    /// @return SQLite's changed-row count, or the first preparation, binding, stepping, or reset error.
+    [[nodiscard]] core::Result<std::int64_t>
+    execute_cached(std::string_view sql, std::span<const SqliteParameter> values) const {
+        return execute_cached_impl(sql, values);
+    }
+
     /// Returns one unsigned integer column from a parameterized query.
     /// @param sql SQL statement to prepare or execute.
     /// @param values Ordered values supplied to the encoder or query.
     [[nodiscard]] core::Result<std::uint64_t> scalar_u64(std::string_view sql,
                                                          std::span<const std::string> values = {}) const {
+        const bool invalidates_schema = sqlite_query_telemetry::invalidates_prepared_schema(sql);
+        const std::scoped_lock lock{statement_mutex_};
+        // The generic scalar API can execute PRAGMAs, so release cached bytecode before a connection setting changes.
+        if (invalidates_schema)
+            invalidate_statements_locked();
         auto span = sqlite_query_telemetry::begin_query_span(sql);
         span.attribute("recode.storage.sqlite.parameter_count", static_cast<std::int64_t>(values.size()));
         auto prepared = sqlite::SqliteStatement::prepare(handle_, sql);
@@ -519,6 +730,11 @@ public:
     /// @return Rows in query order, or the preparation, binding, stepping, or finalization error.
     [[nodiscard]] core::Result<std::vector<std::vector<std::string>>>
     query_text_rows(std::string_view sql, std::span<const std::string> values = {}) const {
+        const bool invalidates_schema = sqlite_query_telemetry::invalidates_prepared_schema(sql);
+        const std::scoped_lock lock{statement_mutex_};
+        // PRAGMA reads and row-producing schema operations share this API, so invalidate conservatively before use.
+        if (invalidates_schema)
+            invalidate_statements_locked();
         auto span = sqlite_query_telemetry::begin_query_span(sql);
         span.attribute("recode.storage.sqlite.parameter_count", static_cast<std::int64_t>(values.size()));
         auto prepared = sqlite::SqliteStatement::prepare(handle_, sql);
@@ -556,7 +772,229 @@ public:
         return rows;
     }
 
+    /// Reads effective journal, page, cache, mapping, temp-store, and synchronous PRAGMA values from this connection.
+    /// @return Actual live connection settings, or the first PRAGMA query/decoding error.
+    [[nodiscard]] core::Result<SqlitePragmaSettings> pragma_settings() const {
+        // Keep scalar PRAGMA decoding in one place so benchmark readback applies the same shape checks to every setting.
+        const auto read_text = [&](std::string_view pragma) -> core::Result<std::string> {
+            const auto rows = query_text_rows(pragma);
+            if (!rows)
+                return std::unexpected(rows.error());
+            if (rows->size() != 1U || rows->front().size() != 1U)
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::projection_failure, "SQLite PRAGMA did not return one scalar value"));
+            return rows->front().front();
+        };
+        // SQLite exposes PRAGMA scalars as text through this wrapper; parse the complete signed decimal value.
+        const auto read_integer = [&](std::string_view pragma) -> core::Result<std::int64_t> {
+            const auto text = read_text(pragma);
+            if (!text)
+                return std::unexpected(text.error());
+            std::int64_t value{};
+            const auto [end, error] = std::from_chars(text->data(), text->data() + text->size(), value);
+            if (error != std::errc{} || end != text->data() + text->size())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::projection_failure, "SQLite PRAGMA returned a non-integer value"));
+            return value;
+        };
+        auto journal_mode = read_text("PRAGMA journal_mode;");
+        auto page_size = read_integer("PRAGMA page_size;");
+        auto cache_size = read_integer("PRAGMA cache_size;");
+        auto mmap_size = read_integer("PRAGMA mmap_size;");
+        auto temp_store = read_integer("PRAGMA temp_store;");
+        auto synchronous = read_integer("PRAGMA synchronous;");
+        if (!journal_mode || !page_size || !cache_size || !mmap_size || !temp_store || !synchronous) {
+            const auto* error = !journal_mode ? &journal_mode.error()
+                              : !page_size    ? &page_size.error()
+                              : !cache_size   ? &cache_size.error()
+                              : !mmap_size    ? &mmap_size.error()
+                              : !temp_store   ? &temp_store.error()
+                                              : &synchronous.error();
+            return std::unexpected(*error);
+        }
+        return SqlitePragmaSettings{std::move(*journal_mode), *page_size, *cache_size, *mmap_size, *temp_store,
+                                    *synchronous};
+    }
+
+    /// Copies cumulative cache and write counters under the statement-cache lock.
+    /// @return Aggregate counters suitable for an outer batch span or benchmark delta.
+    [[nodiscard]] SqliteStatementStatistics statement_statistics() const {
+        const std::scoped_lock lock{statement_mutex_};
+        return statement_statistics_;
+    }
+
 private:
+    /// Owns one cached write statement and releases it before the connection handle closes.
+    struct CachedStatementEntry final {
+        /// Move-only statement borrowed from the enclosing live connection.
+        sqlite::SqliteStatement statement;
+
+        /// Takes ownership of one freshly prepared stable SQL statement.
+        /// @param prepared Statement compiled by SQLite for this connection.
+        explicit CachedStatementEntry(sqlite::SqliteStatement prepared) : statement(std::move(prepared)) {}
+    };
+
+    /// Binds one text cache parameter without changing its established storage class.
+    /// @param statement Prepared cached statement receiving the value.
+    /// @param index One-based placeholder index.
+    /// @param value Text value copied by SQLite during the bind call.
+    /// @return SQLite bind status.
+    [[nodiscard]] static core::Result<void> bind_cached_parameter(sqlite::SqliteStatement& statement,
+                                                                  std::size_t index,
+                                                                  const std::string& value) {
+        return statement.bind_text(index, value);
+    }
+
+    /// Binds one typed cache parameter without coercing integers or BLOBs through text.
+    /// @param statement Prepared cached statement receiving the value.
+    /// @param index One-based placeholder index.
+    /// @param value Explicit text, signed integer, or BLOB value.
+    /// @return SQLite bind status for the selected storage class.
+    [[nodiscard]] static core::Result<void> bind_cached_parameter(sqlite::SqliteStatement& statement,
+                                                                  std::size_t index,
+                                                                  const SqliteParameter& value) {
+        // Visit the declared parameter alternative so integers and BLOBs never pass through text affinity.
+        return std::visit(
+            [&](const auto& typed_value) -> core::Result<void> {
+                using Value = std::remove_cvref_t<decltype(typed_value)>;
+                if constexpr (std::is_same_v<Value, std::string>)
+                    return statement.bind_text(index, typed_value);
+                else if constexpr (std::is_same_v<Value, std::int64_t>)
+                    return statement.bind_int64(index, typed_value);
+                else
+                    return statement.bind_blob(index, typed_value);
+            },
+            value);
+    }
+
+    /// Returns the payload byte count recorded for one text cache parameter.
+    /// @param value Text value successfully supplied to SQLite.
+    /// @return Number of bytes in the UTF-8/text payload.
+    [[nodiscard]] static std::uint64_t parameter_size(const std::string& value) noexcept {
+        return static_cast<std::uint64_t>(value.size());
+    }
+
+    /// Returns the payload byte count recorded for one typed cache parameter.
+    /// @param value Explicit text, signed integer, or BLOB value supplied to SQLite.
+    /// @return Text/BLOB byte count or the fixed signed-integer storage size.
+    [[nodiscard]] static std::uint64_t parameter_size(const SqliteParameter& value) noexcept {
+        // Count copied payload bytes while treating a bound integer as its fixed-width SQLite storage value.
+        return std::visit(
+            [](const auto& typed_value) -> std::uint64_t {
+                using Value = std::remove_cvref_t<decltype(typed_value)>;
+                if constexpr (std::is_same_v<Value, std::string> ||
+                              std::is_same_v<Value, std::vector<std::byte>>)
+                    return static_cast<std::uint64_t>(typed_value.size());
+                else
+                    return sizeof(typed_value);
+            },
+            value);
+    }
+
+    /// Saturating-adds one metric so long-lived backends cannot wrap bounded telemetry counters.
+    /// @param total Cumulative counter to update.
+    /// @param increment Nonnegative increment to add.
+    static void add_metric(std::uint64_t& total, std::uint64_t increment) noexcept {
+        const auto maximum = std::numeric_limits<std::uint64_t>::max();
+        total = increment > maximum - total ? maximum : total + increment;
+    }
+
+    /// Records one call's elapsed time and the bounded slow-statement sample threshold.
+    /// @param started Monotonic start time captured before cache lookup and binding.
+    void record_cached_duration(std::chrono::steady_clock::time_point started) const noexcept {
+        const auto elapsed = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
+        add_metric(statement_statistics_.execution_duration_nanoseconds, elapsed);
+        statement_statistics_.maximum_statement_duration_nanoseconds =
+            std::max(statement_statistics_.maximum_statement_duration_nanoseconds, elapsed);
+        if (elapsed >= 10'000'000U)
+            add_metric(statement_statistics_.slow_statement_count, 1U);
+    }
+
+    /// Releases every prepared statement after a schema or connection setting may have invalidated its bytecode.
+    void invalidate_statements_locked() const noexcept {
+        if (statement_cache_.empty())
+            return;
+        statement_cache_.clear();
+        add_metric(statement_statistics_.schema_invalidations, 1U);
+    }
+
+    /// Executes one stable parameterized write and updates cumulative non-span metrics.
+    /// @tparam Value Text or explicitly tagged SQLite parameter type.
+    /// @param sql One stable statement whose compiled form is safe to reuse until schema invalidation.
+    /// @param values Ordered values for each one-based SQLite placeholder.
+    /// @return SQLite changed-row count or a diagnostic; all error paths discard unsafe cached statements.
+    template <typename Value>
+    [[nodiscard]] core::Result<std::int64_t> execute_cached_impl(std::string_view sql,
+                                                                 std::span<const Value> values) const {
+        const auto started = std::chrono::steady_clock::now();
+        const std::scoped_lock lock{statement_mutex_};
+        add_metric(statement_statistics_.execution_calls, 1U);
+        // Keep every prepare, bind, step, and reset failure on the same counter/timing path.
+        const auto failed = [&](const core::Error& error) -> core::Result<std::int64_t> {
+            add_metric(statement_statistics_.failure_count, 1U);
+            record_cached_duration(started);
+            return std::unexpected(error);
+        };
+        // Cached writes are deliberately limited to one stable non-schema-changing operation.
+        if (sqlite_query_telemetry::statement_count(sql) != 1U ||
+            sqlite_query_telemetry::invalidates_prepared_schema(sql))
+            return failed(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                            "Cached SQLite execution requires one stable non-DDL statement"));
+
+        const std::string key{sql};
+        auto iterator = statement_cache_.find(key);
+        if (iterator == statement_cache_.end()) {
+            auto prepared = sqlite::SqliteStatement::prepare(handle_, sql);
+            if (!prepared)
+                return failed(prepared.error());
+            add_metric(statement_statistics_.preparations, 1U);
+            if (statement_cache_.size() >= maximum_cached_statements) {
+                // Stable reducer SQL has a small fixed working set; arbitrary eviction bounds future dynamic callers.
+                statement_cache_.erase(statement_cache_.begin());
+                add_metric(statement_statistics_.cache_evictions, 1U);
+            }
+            iterator = statement_cache_.emplace(key, CachedStatementEntry{std::move(*prepared)}).first;
+        } else {
+            add_metric(statement_statistics_.cache_hits, 1U);
+        }
+
+        auto& statement = iterator->second.statement;
+        for (std::size_t index = 0U; index < values.size(); ++index) {
+            if (const auto bound = bind_cached_parameter(statement, index + 1U, values[index]); !bound) {
+                const auto error = bound.error();
+                // A bind can fail after earlier placeholders succeeded, so clear the partial value set before reuse.
+                if (!statement.reset_for_reuse())
+                    statement_cache_.erase(iterator);
+                return failed(error);
+            }
+            add_metric(statement_statistics_.parameter_count, 1U);
+            add_metric(statement_statistics_.parameter_bytes, parameter_size(values[index]));
+        }
+
+        const auto stepped = statement.step();
+        if (!stepped) {
+            const auto error = stepped.error();
+            // A failed step can leave SQLite's statement state undefined for retry; discard it before rollback.
+            statement_cache_.erase(iterator);
+            return failed(error);
+        }
+        if (*stepped != sqlite::StepResult::done) {
+            const auto error = core::Error::make(core::DiagnosticCode::projection_failure,
+                                                 "Cached SQLite write unexpectedly returned a row");
+            statement_cache_.erase(iterator);
+            return failed(error);
+        }
+        const auto changed_rows = sqlite3_changes64(handle_);
+        if (const auto reset = statement.reset_for_reuse(); !reset) {
+            const auto error = reset.error();
+            statement_cache_.erase(iterator);
+            return failed(error);
+        }
+        record_cached_duration(started);
+        return changed_rows;
+    }
+
     /// Stores an already-open native SQLite connection.
     /// @param handle Native database, process, or socket handle owned by the wrapper.
     explicit SqliteConnection(sqlite3* handle) : handle_(handle) {}
@@ -568,8 +1006,16 @@ private:
                                                  handle_ ? std::string(sqlite3_errmsg(handle_)) : std::move(fallback)));
     }
 
-    /// SQLite database handle owned by this connection.
+    /// Maximum number of stable prepared writes retained by one connection.
+    static constexpr std::size_t maximum_cached_statements{64U};
+    /// SQLite database handle owned by this connection; cached statements are cleared before it closes.
     sqlite3* handle_{};
+    /// Serializes cached statement use and protects cumulative write counters.
+    mutable std::mutex statement_mutex_;
+    /// Bounded stable-write cache keyed by exact SQL text.
+    mutable std::unordered_map<std::string, CachedStatementEntry> statement_cache_;
+    /// Cumulative counters copied into outer batch spans and benchmark reports.
+    mutable SqliteStatementStatistics statement_statistics_;
 };
 
 } // namespace recode::runtime::storage
