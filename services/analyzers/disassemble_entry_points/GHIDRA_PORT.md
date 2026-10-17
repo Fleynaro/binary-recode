@@ -16,40 +16,50 @@ Original sources were inspected under `GHIDRA_SOURCE_DIR`:
 
 ## Behavior transferred
 
-- **Complete for the native entry-seed contract:** the analyzer consumes the scheduler's `memory_added` event
-  addresses, sorts and deduplicates them, and ignores addresses outside permitted executable memory.
+- **Complete for the native entry-seed contract:** the analyzer consumes scheduler point seeds and inclusive
+  initialized-memory ranges carried by `memory_added`, sorts and deduplicates work, and ignores addresses outside
+  permitted executable memory. Range scans inspect function entries only; they do not decode every byte in a block.
 - **Partial for Ghidra's `doDisassembly`:** concrete control-flow targets and fall-through addresses are decoded by
   [`AnalysisContext::disassemble_flow`](../shared/src/analyzer_context.cppm). Concrete call destinations are followed
   in entry-point mode, consistent with `EntryPointAnalyzer.doDisassembly()` calling
   `Disassembler.disassemble(disSet, null, true)` and `Disassembler.processInstructionFlows()` deferring call-flow work
   until the current instruction block has been committed.
-- **Complete for artifact ownership:** `define_instruction` publishes decoded instructions, direct references, and
-  `code_added` events into the shared context. This analyzer never creates a `Function`; later analyzers own function
-  discovery and body construction.
+- **Complete for the PE export path, partial for general symbol sources:** `define_instruction` publishes decoded
+  instructions and references; after flow disassembly, decoded PE export entries become functions when no current body
+  owns the exact entry address. This matches `EntryPointAnalyzer.doDisassembly()`'s external-entry promotion. Other
+  function discovery and body construction remain with downstream analyzers.
+- **Complete for the exercised Ghidra dummy-function lifecycle:** full image analysis carries block ranges, so one-byte
+  PDB and PE-provider functions inside imported executable blocks enter the decode worklist. After the complete seed
+  batch, a placeholder is rebuilt only when its entry has an instruction and its flow expansion completed. The rebuild
+  updates body/CFG ownership and emits `function_changed` so synchronous oracle observers see the mutation. Point-only
+  caller analysis remains bounded to its supplied seeds.
 - **Native performance addition:** a completed outgoing-flow expansion is cached on its `InstructionRecord`. Since
   the same instruction can be reached from many provider seeds and call paths, reusing this marker prevents repeated
   walks of the same graph while preserving sorted per-seed traversal order. A cancelled or work-limited traversal
   clears only the marks it created so a later pass can retry the queued successors.
 - **Native observability addition:** the benchmark CLI receives bounded seed, worklist, decoded-instruction, and
   reference counts during long flows. The `CancellationToken` is checked within the worklist loop so the CLI's
-  15-minute pass limit can stop this analyzer without waiting for one seed to finish.
+  50-minute correctness pass limit can stop this analyzer without waiting for one seed to finish.
 
 ## Functionality not transferred or intentionally different
 
-- `EntryPointAnalyzer`'s dummy-function discovery and repair (`findDummyFunctions`, `fixDummyFunctionBodies`) are
-  **pending**. The native context does not yet have equivalent user-defined symbol/function state transitions.
-- Ghidra's code-symbol discovery, do-now/do-later partitioning, suspect-symbol checks, delayed reanalysis scheduling,
-  and external-entry-point promotion are **not transferred**. The native analyzer uses the current scheduler's
-  provider and image seed events instead of reconstructing those Java symbol-table sets.
-- The descriptor declares both `memory_added` and `external_added` triggers for compatibility, but the implementation
-  currently takes seeds only from `memory_added`; `external_added` is not independently processed. This is an explicit
-  limitation and should be revisited when the native scheduler gains equivalent external-entry batching.
+- `EntryPointAnalyzer`'s do-now/do-later and suspect-symbol heuristics remain **partial**. Range-backed native repair
+  covers one-byte functions inside bulk memory events, but does not reconstruct every Java symbol-source, reference-
+  based keep/delete, caller redo, or program-database transition rule.
+- Ghidra's code-symbol discovery, do-now/do-later partitioning, suspect-symbol checks, and delayed reanalysis
+  scheduling are **not transferred**. External-entry promotion is **partial**: native PE export addresses are
+  considered inside added executable ranges and through `external_entry_added` point events, but the native model does
+  not preserve every Java symbol source or primary-symbol selection rule.
+- The descriptor handles `memory_added` and `external_entry_added`. `external_added` remains declared for scheduler
+  compatibility but refers to imported external symbols and is not used as a code seed. Bulk memory ranges are
+  scanned against the PE export set to match Java's external-entry iterator filtering by the added address set.
 - Ghidra's `TaskMonitor`, cancellation messages, GUI analysis status, and language-specific disassembler context
   propagation are **replaced** by a native cooperative token and optional CLI progress callbacks. The progress counts
   report worklist addresses examined; they are not a percentage or a count of unique decoded instructions.
 - Ghidra's call-flow scheduling can apply no-return knowledge and flow overrides while disassembling. The native
-  disassembler uses the decoded Sleigh flow target and fall-through metadata available at that point; it does not
-  implement the full Java deferred-flow state machine or all processor-specific delay-slot behavior.
+  disassembler now keeps direct calls in a sorted deferred-seed set and drains branch/fall-through work first, but it
+  still uses the decoded Sleigh flow target and fall-through metadata available at that point; it does not implement
+  the complete Java instruction-set state machine, all dynamic flow overrides, or processor-specific delay slots.
 - Flow expansion is cached per decoded instruction because the native `AnalysisContext` keeps instruction flow
   metadata immutable after decode. If a future implementation mutates decoded flow metadata, it must invalidate the
   associated expansion marker before reusing that instruction.
@@ -58,9 +68,11 @@ Original sources were inspected under `GHIDRA_SOURCE_DIR`:
 
 | Ghidra behavior | Native implementation |
 | --- | --- |
-| `EntryPointAnalyzer.added()` receives newly added memory and entry metadata | `AutoAnalysisManager` schedules coalesced `memory_added` events; [`DisassembleEntryPointsAnalyzer::analyze`](src/disassemble_entry_points.cppm) consumes their addresses |
+| `EntryPointAnalyzer.added()` receives newly added memory and entry metadata | `AutoAnalysisManager` schedules coalesced `memory_added` point seeds plus bulk initialized-memory ranges; [`DisassembleEntryPointsAnalyzer::analyze`](src/disassemble_entry_points.cppm) finds placeholder entries and PE exports in those ranges |
 | `EntryPointAnalyzer.doDisassembly()` builds an address set and asks the disassembler to follow flow | `std::set<Address>` preserves deterministic ordering; [`AnalysisContext::disassemble_flow`](../shared/src/analyzer_context.cppm) follows decoded flow and records artifacts |
-| `Disassembler.processInstructionFlows()` queues calls after committing the current instruction block | Native instruction insertion commits references/events before the flow target is queued |
+| `findDummyFunctions()` collects one-byte function bodies and `fixDummyFunctionBodies()` repairs them after disassembly | One-byte function entries inside bulk memory ranges or explicit point seeds are rebuilt only after their flow completes; [`AnalysisContext::rebuild_function_body`](../shared/src/analyzer_context.cppm) publishes the changed body and CFG |
+| `Disassembler.processInstructionFlows()` queues calls after committing the current instruction block | Native instruction insertion commits references/events, defers direct call targets in a sorted seed set, then visits them only after non-call work drains |
+| `EntryPointAnalyzer.doDisassembly()` creates functions for decoded external entry points with no containing function | Native PE exports are promoted after their entry flows are decoded; non-PE symbol-source filtering remains unsupported |
 | `CreateFunctionCmd` excludes call destinations from the caller's body | [`follow_function_body`](../shared/src/analyzer_context.cppm) applies function-body boundaries separately; entry-point disassembly may still decode the callee |
 | `TaskMonitor` cancellation and status | [`CancellationToken`](../shared/src/analyzer_cancellation_token.cppm) plus bounded [`DisassemblyFlowProgress`](../shared/src/analyzer_types.cppm) checkpoints |
 
@@ -79,6 +91,8 @@ does not emit new instructions or references.
   check its token can delay the CLI's stop request; such a stage needs its own bounded cancellation points.
 - The newly added progress counters distinguish flow worklist addresses from decoded instruction records. Consumers
   must not interpret the former as unique instructions or a completion percentage.
+- Placeholder repair skips entries whose instruction is absent, whose flow was not completed, or whose analysis was
+  cancelled. It does not yet reproduce Ghidra's redo of every caller selected by its reference/fall-through checks.
 - No separate per-edge flow provenance is stored. The cache answers only whether the static outgoing edges of one
   decoded instruction were expanded, not which analyzer or root first reached it.
 
@@ -98,10 +112,12 @@ does not emit new instructions or references.
 
 ## Validation and follow-up
 
-The focused test `AnalysisContextTest.ReusesCompletedFlowForRepeatedSeeds` verifies that the first traversal decodes
-and publishes state, while repeating a completed seed performs no new work and changes no instruction/reference
-counts. The GTA5 CLI pass provides the large-binary timing and progress check; its report paths and actual outcome are
-recorded in the task execution report under [`../../../tasks/`](../../../tasks/).
+The focused tests `AnalyzerPipelineTest.RepairsUnreferencedProviderPlaceholderAfterDisassembly`,
+`AnalysisContextTest.ReusesCompletedFlowForRepeatedSeeds`, and
+`AnalysisContextTest.DefersCallTargetsUntilCallerFallthroughIsDecoded` cover the oracle-derived unreferenced `.pdata`
+body, flow-cache invariants, and caller-before-callee decode order. The GTA5 CLI pass provides the large-binary timing
+and progress check; its report paths and actual outcome are recorded in the task execution report under
+[`../../../tasks/`](../../../tasks/).
 
 Follow-up work should compare the remaining entry classification against Ghidra's do-now/do-later sets, cover
 processor-specific flow overrides, and add cancellation checks to any other analyzer shown by a timed run to exceed

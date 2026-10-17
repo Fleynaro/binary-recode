@@ -43,8 +43,132 @@ struct StorageLocationOrder {
 /// Holds one function's known varnode constants without allocating formatted key strings during p-code evaluation.
 using ValueFacts = std::map<sleigh_runtime::Varnode, std::uint64_t, StorageLocationOrder>;
 
+/// Holds offsets from the function-entry stack base for register and unique p-code values.
+using StackOffsetFacts = std::map<sleigh_runtime::Varnode, std::int64_t, StorageLocationOrder>;
+
 /// Holds memory constants using the existing serialized address identity to preserve its invalidation behavior.
 using MemoryFacts = std::map<std::string, std::uint64_t>;
+
+/// Truncates a raw value to one p-code storage width before sign interpretation.
+/// @param value Raw integer bits returned by the p-code evaluator.
+/// @param size Destination width in bytes; zero and widths of at least eight preserve all bits.
+/// @return The width-limited bit pattern used by constant and displacement evaluation.
+[[nodiscard]] std::uint64_t truncate_value(std::uint64_t value, std::uint32_t size);
+
+/// Converts an immediate or concrete fact to a signed byte displacement at its p-code width.
+/// @param varnode Immediate or storage value whose bits may encode a signed stack displacement.
+/// @param values Concrete facts associated with register or unique varnodes in the current flow state.
+/// @return Sign-extended displacement when the value is known; otherwise no value.
+[[nodiscard]] std::optional<std::int64_t> signed_displacement(const sleigh_runtime::Varnode& varnode,
+                                                               const ValueFacts& values) {
+    std::optional<std::uint64_t> raw;
+    if (varnode.space.name() == "const") {
+        raw = truncate_value(varnode.offset, varnode.size);
+    } else if (const auto fact = values.find(varnode); fact != values.end()) {
+        raw = fact->second;
+    }
+    if (!raw || varnode.size == 0U || varnode.size > sizeof(std::uint64_t)) {
+        return std::nullopt;
+    }
+    const auto bits = varnode.size * 8U;
+    if (bits == 64U) {
+        return std::bit_cast<std::int64_t>(*raw);
+    }
+    const auto mask = (std::uint64_t{1} << bits) - 1U;
+    const auto sign_bit = std::uint64_t{1} << (bits - 1U);
+    const auto extended = (*raw & sign_bit) == 0U ? (*raw & mask) : (*raw | ~mask);
+    return static_cast<std::int64_t>(extended);
+}
+
+/// Resolves a value that remains relative to the entry stack pointer after simple p-code arithmetic.
+/// @param operation P-code write whose output may preserve the symbolic stack base.
+/// @param values Concrete facts used when the other arithmetic input is a register or unique temporary.
+/// @param stack_offsets Existing symbolic stack offsets for the current basic-block state.
+/// @return The output's new stack offset when it is a copy or stack-plus-constant expression.
+[[nodiscard]] std::optional<std::int64_t> evaluate_stack_offset(const sleigh_runtime::PcodeOp& operation,
+                                                                const ValueFacts& values,
+                                                                const StackOffsetFacts& stack_offsets) {
+    if (!operation.output || operation.inputs.empty()) {
+        return std::nullopt;
+    }
+    const auto stack_offset_of = [&](const sleigh_runtime::Varnode& varnode) -> std::optional<std::int64_t> {
+        const auto found = stack_offsets.find(varnode);
+        return found == stack_offsets.end() ? std::nullopt : std::optional{found->second};
+    };
+    if (operation.opcode == sleigh_runtime::PcodeOpcode::copy ||
+        operation.opcode == sleigh_runtime::PcodeOpcode::cast ||
+        operation.opcode == sleigh_runtime::PcodeOpcode::int_zext) {
+        return stack_offset_of(operation.inputs.back());
+    }
+    if (operation.opcode == sleigh_runtime::PcodeOpcode::multiequal) {
+        const auto first = stack_offset_of(operation.inputs.front());
+        if (!first) {
+            return std::nullopt;
+        }
+        for (const auto& input : operation.inputs) {
+            if (stack_offset_of(input) != first) {
+                return std::nullopt;
+            }
+        }
+        return first;
+    }
+    if ((operation.opcode != sleigh_runtime::PcodeOpcode::int_add &&
+         operation.opcode != sleigh_runtime::PcodeOpcode::int_sub) ||
+        operation.inputs.size() < 2U) {
+        return std::nullopt;
+    }
+
+    const auto left_offset = stack_offset_of(operation.inputs[operation.inputs.size() - 2U]);
+    const auto right_offset = stack_offset_of(operation.inputs.back());
+    const auto checked_offset = [](std::int64_t base, std::int64_t delta) -> std::optional<std::int64_t> {
+        if ((delta > 0 && base > std::numeric_limits<std::int64_t>::max() - delta) ||
+            (delta < 0 && base < std::numeric_limits<std::int64_t>::min() - delta)) {
+            return std::nullopt;
+        }
+        return base + delta;
+    };
+    if (left_offset) {
+        const auto displacement = signed_displacement(operation.inputs.back(), values);
+        if (!displacement) {
+            return std::nullopt;
+        }
+        if (operation.opcode == sleigh_runtime::PcodeOpcode::int_sub &&
+            *displacement == std::numeric_limits<std::int64_t>::min()) {
+            return std::nullopt;
+        }
+        return checked_offset(*left_offset, operation.opcode == sleigh_runtime::PcodeOpcode::int_add
+                                               ? *displacement
+                                               : -*displacement);
+    }
+    if (operation.opcode == sleigh_runtime::PcodeOpcode::int_add && right_offset) {
+        const auto displacement = signed_displacement(operation.inputs[operation.inputs.size() - 2U], values);
+        return displacement ? checked_offset(*right_offset, *displacement) : std::nullopt;
+    }
+    return std::nullopt;
+}
+
+/// Creates a stable key for absolute memory or a stack-relative slot in the current function.
+/// @param operation LOAD or STORE operation supplying the memory space.
+/// @param address P-code address varnode selected from the operation inputs.
+/// @param values Concrete values known in the current flow state.
+/// @param stack_offsets Symbolic stack-relative values known in the current flow state.
+/// @return Memory identity when the address is concrete or stack-relative; otherwise no value.
+[[nodiscard]] std::optional<std::string> memory_location_key(const sleigh_runtime::PcodeOp& operation,
+                                                              const sleigh_runtime::Varnode& address,
+                                                              const ValueFacts& values,
+                                                              const StackOffsetFacts& stack_offsets) {
+    const auto space = (operation.memory_space ? operation.memory_space->name() : std::string{"ram"}) + ":";
+    if (address.space.name() == "const") {
+        return space + std::to_string(address.offset);
+    }
+    if (const auto offset = stack_offsets.find(address); offset != stack_offsets.end()) {
+        return space + "stack:" + std::to_string(offset->second);
+    }
+    if (const auto value = values.find(address); value != values.end()) {
+        return space + std::to_string(value->second);
+    }
+    return std::nullopt;
+}
 
 /// Formats a varnode identity only for the historical memory-write invalidation path.
 /// @param location Varnode whose prior memory fact is conditionally invalidated.
@@ -61,10 +185,17 @@ using MemoryFacts = std::map<std::string, std::uint64_t>;
     return value & ((std::uint64_t{1} << (size * 8U)) - 1U);
 }
 
-/// Evaluates one arithmetic operation when every input is known.
+/// Evaluates one concrete p-code operation when its required inputs are known.
+/// @param operation P-code operation whose output is evaluated, including any explicit memory space.
+/// @param values Concrete register and temporary facts reaching this operation along the current path.
+/// @param memory Concrete and stack-relative memory facts retained for the current path.
+/// @param stack_offsets Symbolic stack-base offsets used to resolve local stack slots without absolute addresses.
+/// @param context PE image and mapping used to read immutable memory when LOAD has a concrete address.
+/// @return Concrete output bits when the operation can be resolved; otherwise no value.
 [[nodiscard]] std::optional<std::uint64_t> evaluate_operation(const sleigh_runtime::PcodeOp& operation,
                                                               const ValueFacts& values,
                                                               const MemoryFacts& memory,
+                                                              const StackOffsetFacts& stack_offsets,
                                                               const AnalysisContext& context) {
     const auto value_of = [&](const sleigh_runtime::Varnode& varnode) -> std::optional<std::uint64_t> {
         if (varnode.space.name() == "const") {
@@ -115,6 +246,11 @@ using MemoryFacts = std::map<std::string, std::uint64_t>;
     if (operation.opcode == sleigh_runtime::PcodeOpcode::load) {
         if (operation.inputs.empty()) {
             return std::nullopt;
+        }
+        if (const auto key = memory_location_key(operation, operation.inputs.back(), values, stack_offsets)) {
+            if (const auto stored = memory.find(*key); stored != memory.end()) {
+                return stored->second;
+            }
         }
         const auto address = value_of(operation.inputs.back());
         if (!address) {
@@ -315,30 +451,29 @@ using MemoryFacts = std::map<std::string, std::uint64_t>;
     }
 }
 
-/// Returns the concrete memory value represented by a STORE operation.
+/// Returns a known value and stable location key represented by a STORE operation.
+/// @param operation STORE operation whose final two inputs select the address and stored value.
+/// @param values Concrete varnode values reaching this write.
+/// @param stack_offsets Symbolic stack-base offsets for addresses that are not absolute VAs.
+/// @return Memory identity and concrete stored bits when both are known; otherwise no value.
 [[nodiscard]] std::optional<std::pair<std::string, std::uint64_t>>
-store_value(const sleigh_runtime::PcodeOp& operation, const ValueFacts& values) {
+store_value(const sleigh_runtime::PcodeOp& operation, const ValueFacts& values,
+            const StackOffsetFacts& stack_offsets) {
     if (operation.inputs.size() < 2) {
         return std::nullopt;
     }
     const auto address = operation.inputs[operation.inputs.size() - 2];
     const auto value = operation.inputs.back();
-    const auto address_it = address.space.name() == "const" ? std::optional<std::uint64_t>{address.offset}
-                                                            : [&]() -> std::optional<std::uint64_t> {
-        const auto found = values.find(address);
-        return found == values.end() ? std::nullopt : std::optional{found->second};
-    }();
+    const auto key = memory_location_key(operation, address, values, stack_offsets);
     const auto value_it = value.space.name() == "const" ? std::optional<std::uint64_t>{value.offset}
                                                         : [&]() -> std::optional<std::uint64_t> {
         const auto found = values.find(value);
         return found == values.end() ? std::nullopt : std::optional{found->second};
     }();
-    if (!address_it || !value_it) {
+    if (!key || !value_it) {
         return std::nullopt;
     }
-    return std::pair{(operation.memory_space ? operation.memory_space->name() : std::string{"ram"}) + ":" +
-                         std::to_string(*address_it),
-                     *value_it};
+    return std::pair{*key, *value_it};
 }
 
 } // namespace
@@ -351,8 +486,14 @@ AnalyzerDescriptor ConstantPropagationAnalyzer::descriptor() const {
     return {"Constant Propagation", 596, {EventKind::code_added, EventKind::function_added}, {}};
 }
 
-/// Runs bounded p-code symbolic propagation through all affected functions.
-void ConstantPropagationAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEvent>,
+/// Runs bounded p-code symbolic propagation through the functions named by the incoming code/function events.
+/// @param context Current instruction listing, function bodies, options, and constant-fact store.
+/// @param events Coalesced code/function mutations whose addresses determine the function scope; empty means a
+/// deliberate direct full pass used by standalone callers.
+/// @param cancellation Cooperative stop token checked between functions and within each basic-block worklist.
+/// @remarks Restricting each event-driven pass to changed function bodies matches Ghidra's AddressSet scheduling and
+/// prevents late byte discovery from replaying the whole binary's constant propagation for every new instruction.
+void ConstantPropagationAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEvent> events,
                                           CancellationToken& cancellation) {
     // Ported from Ghidra:
     // Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/ConstantPropagationAnalyzer.java
@@ -377,9 +518,19 @@ void ConstantPropagationAnalyzer::analyze(AnalysisContext& context, std::span<co
     std::size_t stable_facts = 0;
     std::size_t unstable_facts = 0;
     std::size_t unresolved_writes = 0;
+    std::size_t call_other_operations = 0;
+    std::size_t symbolic_stack_values = 0;
+    std::size_t stack_memory_loads = 0;
+    std::size_t stack_memory_stores = 0;
+    std::size_t computed_flow_targets = 0;
+    std::size_t computed_flow_targets_disassembled = 0;
     std::size_t functions_at_iteration_limit = 0;
     std::size_t instructions_examined = 0;
     std::size_t progress_checkpoints = 0;
+    std::size_t event_address_count = 0;
+    std::size_t unowned_code_event_addresses = 0;
+    const bool broad_rescan = events.empty();
+    std::unordered_set<Address> affected_entries;
     bool cancelled = false;
     if (!context.options().constant_propagation) {
         span.result("disabled");
@@ -387,10 +538,66 @@ void ConstantPropagationAnalyzer::analyze(AnalysisContext& context, std::span<co
                        std::array{telemetry::Field{"recode.analyzer.result", std::string{"disabled"}}});
         return;
     }
-    eligible_functions = static_cast<std::size_t>(std::count_if(
-        context.functions().begin(), context.functions().end(),
-        [](const auto& item) { return !item.second.blocks.empty(); }));
-    empty_functions = context.functions().size() - eligible_functions;
+    // Event addresses are instruction-level in the native manager. Resolve them to exact body owners once so a
+    // code-added event outside any function cannot cause a full pass over unrelated function graphs.
+    if (!broad_rescan) {
+        affected_entries.reserve(context.functions().size());
+        std::size_t indexed_event_addresses{};
+        for (const auto& event : events) {
+            event_address_count += event.addresses.size();
+            for (const Address address : event.addresses) {
+                ++indexed_event_addresses;
+                if ((indexed_event_addresses % 16384U) == 0U && cancellation.is_cancelled()) {
+                    cancelled = true;
+                    break;
+                }
+                const Function* function = event.kind == EventKind::function_added
+                                               ? context.function_at(address)
+                                               : context.function_containing(address);
+                if (function != nullptr) {
+                    affected_entries.insert(function->entry);
+                } else if (event.kind == EventKind::code_added) {
+                    ++unowned_code_event_addresses;
+                }
+            }
+            if (cancelled) {
+                break;
+            }
+        }
+    }
+    if (cancelled) {
+        // Cancellation during a potentially large event batch must not fall through into propagation work.
+        span.attribute("recode.analyzer.event_scope", "changed_functions");
+        span.attribute("recode.analyzer.event_address_count", static_cast<std::int64_t>(event_address_count));
+        span.attribute("recode.analyzer.affected_function_count",
+                       static_cast<std::int64_t>(affected_entries.size()));
+        span.attribute("recode.analyzer.cancelled", true);
+        span.result("cancelled_while_indexing_events");
+        return;
+    }
+    for (const auto& [entry, function] : context.functions()) {
+        static_cast<void>(entry);
+        if (function.blocks.empty()) {
+            ++empty_functions;
+            continue;
+        }
+        if (broad_rescan || affected_entries.contains(function.entry)) {
+            ++eligible_functions;
+            total_blocks += function.blocks.size();
+        }
+    }
+    span.attribute("recode.analyzer.event_scope", broad_rescan ? "all_functions" : "changed_functions");
+    span.attribute("recode.analyzer.event_address_count", static_cast<std::int64_t>(event_address_count));
+    span.attribute("recode.analyzer.affected_function_count", static_cast<std::int64_t>(eligible_functions));
+    span.attribute("recode.analyzer.unowned_code_event_address_count",
+                   static_cast<std::int64_t>(unowned_code_event_addresses));
+    std::optional<sleigh_runtime::Varnode> stack_pointer_register;
+    if (context.image().coff_header().machine == pe::Machine::amd64) {
+        stack_pointer_register = context.register_storage("RSP");
+    } else if (context.image().coff_header().machine == pe::Machine::i386) {
+        stack_pointer_register = context.register_storage("ESP");
+    }
+    span.attribute("recode.analyzer.stack_pointer_available", stack_pointer_register.has_value());
     const auto publish_work_progress = [&](std::string phase) {
         ++progress_checkpoints;
         context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
@@ -402,12 +609,12 @@ void ConstantPropagationAnalyzer::analyze(AnalysisContext& context, std::span<co
             .functions_examined = processed_functions,
         });
     };
-    publish_work_progress("preparing constant-propagation function index");
+    publish_work_progress(broad_rescan ? "preparing full constant-propagation pass"
+                                       : "indexing changed constant-propagation function bodies");
     for (const auto& [entry, function] : context.functions()) {
-        if (function.blocks.empty()) {
+        if (function.blocks.empty() || (!broad_rescan && !affected_entries.contains(entry))) {
             continue;
         }
-        total_blocks += function.blocks.size();
         ++processed_functions;
         if (processed_functions == 1U || (processed_functions % 128U) == 0U) {
             publish_work_progress(std::format("propagating constants in function 0x{:X}", entry));
@@ -415,6 +622,8 @@ void ConstantPropagationAnalyzer::analyze(AnalysisContext& context, std::span<co
         struct FlowState {
             /// Constant values associated with register, unique, and other p-code storage locations.
             ValueFacts values;
+            /// Stack-base-relative values preserve stack memory identity without inventing an absolute address.
+            StackOffsetFacts stack_offsets;
             /// Constant values stored at concrete memory-space addresses along this path.
             MemoryFacts memory;
             /// Whether all predecessors agree on the facts represented by this state.
@@ -429,7 +638,13 @@ void ConstantPropagationAnalyzer::analyze(AnalysisContext& context, std::span<co
         }
         std::map<Address, FlowState> incoming;
         std::deque<Address> worklist;
-        incoming.emplace(function.blocks.front().start, FlowState{});
+        FlowState entry_state;
+        if (stack_pointer_register) {
+            // Ghidra's VarnodeContext treats an unknown stack register as a symbolic address space. Zero here means
+            // function-entry RSP/ESP, so equal stack slots can match across later adjustments and memory operations.
+            entry_state.stack_offsets.emplace(*stack_pointer_register, 0);
+        }
+        incoming.emplace(function.blocks.front().start, std::move(entry_state));
         worklist.push_back(function.blocks.front().start);
         std::size_t iterations = 0;
         while (!worklist.empty() && iterations++ < 4096) {
@@ -458,24 +673,110 @@ void ConstantPropagationAnalyzer::analyze(AnalysisContext& context, std::span<co
                     continue;
                 for (const auto& operation : instruction->second.instruction.pcode) {
                     ++evaluated_operations;
+                    if (operation.opcode == sleigh_runtime::PcodeOpcode::branch_ind ||
+                        operation.opcode == sleigh_runtime::PcodeOpcode::call_ind) {
+                        // SymbolicPropogator resolves a constant BRANCHIND/CALLIND target before resuming or
+                        // clobbering call state. Restrict native flow materialization to mapped executable code;
+                        // indirect IAT slots remain the responsibility of Reference's external-call path.
+                        if (!operation.inputs.empty()) {
+                            const auto& target_input = operation.inputs.back();
+                            std::optional<std::uint64_t> raw_target;
+                            if (target_input.space.name() == "const") {
+                                raw_target = truncate_value(target_input.offset, target_input.size);
+                            } else if (const auto fact = state.values.find(target_input); fact != state.values.end()) {
+                                raw_target = fact->second;
+                            }
+                            std::optional<Address> target;
+                            if (raw_target && context.executable_region(*raw_target)) {
+                                target = *raw_target;
+                            } else if (raw_target) {
+                                const auto translated = context.image().rva_to_va(static_cast<pe::Rva>(*raw_target));
+                                if (translated && context.executable_region(*translated)) {
+                                    target = *translated;
+                                }
+                            }
+                            if (target && !context.is_external_iat_address(*target)) {
+                                const bool is_call = operation.opcode == sleigh_runtime::PcodeOpcode::call_ind;
+                                const auto fallthrough =
+                                    is_call && instruction->second.instruction.length <=
+                                                   std::numeric_limits<Address>::max() - address
+                                        ? std::optional<Address>{address + instruction->second.instruction.length}
+                                        : std::nullopt;
+                                const ReferenceKind kind = is_call ? ReferenceKind::computed_call
+                                                                    : ReferenceKind::computed_jump;
+                                static_cast<void>(context.add_reference(
+                                    Reference{address, *target, kind, std::nullopt, fallthrough,
+                                              FlowOverride::none, true}));
+                                ++computed_flow_targets;
+                                computed_flow_targets_disassembled += context.disassemble_flow(*target);
+                            }
+                        }
+                        if (operation.opcode == sleigh_runtime::PcodeOpcode::branch_ind) {
+                            continue;
+                        }
+                    }
                     if (operation.opcode == sleigh_runtime::PcodeOpcode::call ||
-                        operation.opcode == sleigh_runtime::PcodeOpcode::call_ind ||
-                        operation.opcode == sleigh_runtime::PcodeOpcode::call_other) {
+                        operation.opcode == sleigh_runtime::PcodeOpcode::call_ind) {
                         // Without a recovered prototype, a call may clobber any
-                        // register but does not invalidate known memory facts.
-                        std::erase_if(state.values, [](const auto& item) { return item.first.space == "register"; });
+                        // register except the stack pointer's symbolic base, and it does not invalidate known memory.
+                        std::erase_if(state.values, [&](const auto& item) {
+                            return item.first.space == "register" &&
+                                   (!stack_pointer_register || item.first != *stack_pointer_register);
+                        });
+                        std::erase_if(state.stack_offsets, [&](const auto& item) {
+                            return item.first.space == "register" &&
+                                   (!stack_pointer_register || item.first != *stack_pointer_register);
+                        });
                         ++call_operations;
                         continue;
                     }
-                    if (operation.opcode == sleigh_runtime::PcodeOpcode::store) {
-                        if (const auto stored = store_value(operation, state.values)) {
-                            state.memory[stored->first] = stored->second;
+                    if (operation.opcode == sleigh_runtime::PcodeOpcode::call_other) {
+                        // Ghidra's CALLOTHER path applies a language fixup when present or invalidates only its output;
+                        // a lock/unlock user-op with no output does not have CALL/CALLIND register-clobber semantics.
+                        ++call_other_operations;
+                        if (operation.output) {
+                            if (operation.output->space == "ram") {
+                                state.memory.erase(memory_invalidation_key(*operation.output));
+                            } else {
+                                state.values.erase(*operation.output);
+                                state.stack_offsets.erase(*operation.output);
+                            }
+                            ++unresolved_writes;
                         }
                         continue;
                     }
+                    if (operation.opcode == sleigh_runtime::PcodeOpcode::store) {
+                        if (operation.inputs.size() >= 2U &&
+                            state.stack_offsets.contains(operation.inputs[operation.inputs.size() - 2U])) {
+                            ++stack_memory_stores;
+                        }
+                        const auto key = operation.inputs.size() >= 2U
+                                             ? memory_location_key(operation, operation.inputs[operation.inputs.size() - 2U],
+                                                                   state.values, state.stack_offsets)
+                                             : std::nullopt;
+                        if (const auto stored = store_value(operation, state.values, state.stack_offsets)) {
+                            state.memory[stored->first] = stored->second;
+                        } else if (key) {
+                            // An unknown write still invalidates a prior value at an address we can identify.
+                            state.memory.erase(*key);
+                        }
+                        continue;
+                    }
+                    if (operation.opcode == sleigh_runtime::PcodeOpcode::load && !operation.inputs.empty() &&
+                        state.stack_offsets.contains(operation.inputs.back())) {
+                        ++stack_memory_loads;
+                    }
                     if (!operation.output)
                         continue;
-                    const auto value = evaluate_operation(operation, state.values, state.memory, context);
+                    if (const auto stack_offset = evaluate_stack_offset(operation, state.values, state.stack_offsets)) {
+                        state.values.erase(*operation.output);
+                        state.stack_offsets[*operation.output] = *stack_offset;
+                        ++symbolic_stack_values;
+                        continue;
+                    }
+                    const auto value =
+                        evaluate_operation(operation, state.values, state.memory, state.stack_offsets, context);
+                    state.stack_offsets.erase(*operation.output);
                     if (!value) {
                         // An unknown/unsupported write invalidates the prior
                         // fact. Retaining it would let a stale constant flow
@@ -508,18 +809,24 @@ void ConstantPropagationAnalyzer::analyze(AnalysisContext& context, std::span<co
                     continue;
                 }
                 FlowState joined = target->second;
-                const bool paths_match = target->second.values == state.values && target->second.memory == state.memory;
+                const bool paths_match = target->second.values == state.values &&
+                                         target->second.stack_offsets == state.stack_offsets &&
+                                         target->second.memory == state.memory;
                 std::erase_if(joined.values, [&](const auto& item) {
                     const auto other = state.values.find(item.first);
                     return other == state.values.end() || other->second != item.second;
+                });
+                std::erase_if(joined.stack_offsets, [&](const auto& item) {
+                    const auto other = state.stack_offsets.find(item.first);
+                    return other == state.stack_offsets.end() || other->second != item.second;
                 });
                 std::erase_if(joined.memory, [&](const auto& item) {
                     const auto other = state.memory.find(item.first);
                     return other == state.memory.end() || other->second != item.second;
                 });
                 joined.path_stable = target->second.path_stable && state.path_stable && paths_match;
-                if (joined.values != target->second.values || joined.memory != target->second.memory ||
-                    joined.path_stable != target->second.path_stable) {
+                if (joined.values != target->second.values || joined.stack_offsets != target->second.stack_offsets ||
+                    joined.memory != target->second.memory || joined.path_stable != target->second.path_stable) {
                     ++changed_joins;
                     target->second = std::move(joined);
                     worklist.push_back(successor);
@@ -543,6 +850,13 @@ void ConstantPropagationAnalyzer::analyze(AnalysisContext& context, std::span<co
     span.attribute("recode.analyzer.blocks_dequeued", static_cast<std::int64_t>(dequeued_blocks));
     span.attribute("recode.analyzer.pcode_operations_evaluated", static_cast<std::int64_t>(evaluated_operations));
     span.attribute("recode.analyzer.calls_skipped", static_cast<std::int64_t>(call_operations));
+    span.attribute("recode.analyzer.call_other_operations", static_cast<std::int64_t>(call_other_operations));
+    span.attribute("recode.analyzer.symbolic_stack_values", static_cast<std::int64_t>(symbolic_stack_values));
+    span.attribute("recode.analyzer.stack_memory_loads", static_cast<std::int64_t>(stack_memory_loads));
+    span.attribute("recode.analyzer.stack_memory_stores", static_cast<std::int64_t>(stack_memory_stores));
+    span.attribute("recode.analyzer.computed_flow_targets", static_cast<std::int64_t>(computed_flow_targets));
+    span.attribute("recode.analyzer.computed_flow_target_instructions_disassembled",
+                   static_cast<std::int64_t>(computed_flow_targets_disassembled));
     span.attribute("recode.analyzer.successor_joins", static_cast<std::int64_t>(successor_joins));
     span.attribute("recode.analyzer.changed_joins", static_cast<std::int64_t>(changed_joins));
     span.attribute("recode.analyzer.facts_attempted", static_cast<std::int64_t>(facts_attempted));
@@ -566,12 +880,24 @@ void ConstantPropagationAnalyzer::analyze(AnalysisContext& context, std::span<co
                                                    static_cast<std::int64_t>(functions_at_iteration_limit)},
                                   telemetry::Field{"recode.analyzer.iteration_limit", std::int64_t{4096}}});
     } else {
-        const auto outcome = facts_added != 0U ? "facts_added" : eligible_functions == 0U ? "no_eligible_functions" : "no_match";
+        const auto outcome = facts_added != 0U ? "facts_added"
+                               : computed_flow_targets != 0U ? "computed_flow_targets_resolved"
+                                               : eligible_functions == 0U
+                                                     ? (broad_rescan ? "no_eligible_functions" : "no_affected_functions")
+                                                     : "no_match";
         span.result(outcome);
-        telemetry::log(facts_added != 0U ? telemetry::Severity::info : telemetry::Severity::debug, "analyzer",
+        telemetry::log(facts_added != 0U || computed_flow_targets != 0U ? telemetry::Severity::info
+                                                                       : telemetry::Severity::debug,
+                       "analyzer",
                        "Constant propagation completed",
                        std::array{telemetry::Field{"recode.analyzer.result", std::string{outcome}},
                                   telemetry::Field{"recode.analyzer.facts_added", static_cast<std::int64_t>(facts_added)},
+                                   telemetry::Field{"recode.analyzer.call_other_operations",
+                                                    static_cast<std::int64_t>(call_other_operations)},
+                                   telemetry::Field{"recode.analyzer.symbolic_stack_values",
+                                                    static_cast<std::int64_t>(symbolic_stack_values)},
+                                   telemetry::Field{"recode.analyzer.computed_flow_targets",
+                                                    static_cast<std::int64_t>(computed_flow_targets)},
                                   telemetry::Field{"recode.analyzer.unresolved_writes",
                                                    static_cast<std::int64_t>(unresolved_writes)}});
     }

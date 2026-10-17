@@ -96,7 +96,7 @@ def function_rows(program):
 
 
 def call_rows(program):
-    """Extract call targets and post-analysis flow overrides from instructions."""
+    """Extract direct-flow calls and unresolved imported IAT calls with their flow overrides."""
     rows = []
     instructions = program.getListing().getInstructions(program.getMemory().getExecuteSet(), True)
     while instructions.hasNext():
@@ -104,9 +104,15 @@ def call_rows(program):
         if not instruction.getFlowType().isCall():
             continue
         flows = instruction.getFlows()
-        if flows is None or len(flows) == 0:
+        if flows is not None and len(flows) != 0:
+            rows.append((value(instruction.getAddress()), value(flows[0]), str(instruction.getFlowOverride())))
             continue
-        rows.append((value(instruction.getAddress()), value(flows[0]), str(instruction.getFlowOverride())))
+        # Indirect imports have no resolved flow target, but their READ reference identifies the IAT slot. Preserve
+        # that row so a missing target cannot hide an incorrect CALL_RETURN override in this regression.
+        for reference in program.getReferenceManager().getReferencesFrom(instruction.getAddress()):
+            if reference.getReferenceType().isRead():
+                rows.append((value(instruction.getAddress()), value(reference.getToAddress()),
+                             str(instruction.getFlowOverride())))
     return sorted(rows)
 
 
@@ -159,6 +165,7 @@ def evidence_snapshot(project, program):
 def report(input_path: Path, enabled, functions, calls, marks, before, after) -> str:
     """Render actual evidence-derived no-return state."""
     target_rows = [row for row in functions if row[1] == "discovered_target"]
+    returning_import_rows = [row for row in functions if row[1] == "discovered_returning_import_wrapper"]
     lines = [
         "# Non-Returning Functions Discovered Behavioral Fixture",
         "",
@@ -168,7 +175,9 @@ def report(input_path: Path, enabled, functions, calls, marks, before, after) ->
         "",
         f"- **File:** `{input_path.name}`",
         f"- **File size:** `{input_path.stat().st_size}` bytes",
-        "- **Evidence:** three real `INT3` instructions emitted by `__debugbreak` after calls to `discovered_target`",
+        "- **Evidence:** three real `INT3` instructions after direct calls to `discovered_target`, plus three after indirect `GetModuleHandleA` IAT calls",
+        "- **Target-only fallback case:** one caller places `INT3` after `discovered_returning_import_wrapper`; that wrapper calls returning `GetModuleHandleA` and has an ordinary return path",
+        "- **Expected import behavior:** Ghidra has no function flow target for the IAT slots, so those calls do not count as discovered no-return evidence",
         "",
         "## Analysis Configuration",
         "",
@@ -187,7 +196,7 @@ def report(input_path: Path, enabled, functions, calls, marks, before, after) ->
     lines.extend(f"| `0x{source:016X}` | `0x{target:016X}` | `{override}` |" for source, target, override in calls)
     lines.extend(["", "## Non-Returning Function Bookmarks", "", "| Entry offset | Comment |", "| --- | --- |"])
     lines.extend(f"| `0x{address:016X}` | `{comment}` |" for address, comment in marks)
-    lines.extend(["", *render_evidence(before, after), "## Fixture Assertions", "", f"- **Discovered target rows:** `{len(target_rows)}`.", f"- **Discovered target marked no-return:** `{sum(1 for _, _, state in target_rows if state)}`.", f"- **Analyzer bookmarks:** `{len(marks)}`.", ""])
+    lines.extend(["", *render_evidence(before, after), "## Fixture Assertions", "", f"- **Discovered target rows:** `{len(target_rows)}`.", f"- **Discovered target marked no-return:** `{sum(1 for _, _, state in target_rows if state)}`.", f"- **Returning import wrapper rows:** `{len(returning_import_rows)}`.", f"- **Returning import wrapper marked no-return:** `{sum(1 for _, _, state in returning_import_rows if state)}`.", f"- **Analyzer bookmarks:** `{len(marks)}`.", ""])
     return "\n".join(lines)
 
 

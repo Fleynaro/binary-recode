@@ -1,3 +1,6 @@
+// Module purpose: This module supplies real PE fixtures and reusable setup for analyzer integration tests.
+// It keeps production PE/Sleigh decoding separate from the analyzer passes under test, matching Ghidra harnesses that
+// explicitly disassemble fixture bytes before scheduling a single target analyzer.
 module;
 
 #include <gtest/gtest.h>
@@ -29,6 +32,28 @@ export namespace recode::analyzer::tests {
         throw std::runtime_error(image.error().message);
     }
     return AnalysisContext(std::move(*image), "x86-64.sla");
+}
+
+/// Materializes every executable byte before running a Ghidra-equivalent analyzer fixture.
+/// @param context PE-backed analysis context whose executable ranges should be decoded in place.
+/// @return No direct value; decoded instructions and flow references become available to later analyzer passes.
+/// @pre The context has a mapped executable image and a configured Sleigh language.
+/// @post Every executable byte has been offered to the decoder while loader-created function bodies remain unchanged.
+GHIDRA_ANALYZER_TEST_MODULE_EXPORT void prepare_fixture_listing(AnalysisContext& context) {
+    for (const auto& region : context.image().memory_regions()) {
+        if (!region.executable || region.size == 0U) {
+            // The Ghidra fixture scripts pass executable memory only, leaving readable data bytes unclassified.
+            continue;
+        }
+        const Address end = region.start + region.size - 1U;
+        for (Address address = region.start;; ++address) {
+            static_cast<void>(context.disassemble(address));
+            if (address == end) {
+                // Stop before incrementing the final valid address, which could wrap at the address-space boundary.
+                break;
+            }
+        }
+    }
 }
 
 /// Loads a fixture owned by the shared analyzer-infrastructure tests.

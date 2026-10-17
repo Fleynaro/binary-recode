@@ -59,6 +59,15 @@
                                             "default":  "summary.json",
                                             "description":  "Path to the final per-pass and averaged summary JSON."
                                         },
+                       "trace_addresses":  {
+                                                 "type":  "array",
+                                                 "uniqueItems":  true,
+                                                 "items":  {
+                                                               "type":  "string",
+                                                               "pattern":  "^(0[xX])?[0-9a-fA-F]{1,16}$"
+                                                           },
+                                                 "description":  "Optional hexadecimal addresses whose code/function mutations are recorded in the progress JSON trace_events array."
+                                             },
                        "analyzers":  {
                                          "oneOf":  [
                                                        {
@@ -374,6 +383,14 @@
                                                                                        "maximum":  4294967295,
                                                                                        "description":  "Non-negative integer value for Non Return Threshold, limited by the corresponding AnalysisOptions storage type."
                                                                                    },
+                                                          "non_returning_evidence_workers":  {
+                                                                                                   "title":  "Non-Returning Evidence Workers",
+                                                                                                   "default":  1,
+                                                                                                   "type":  "integer",
+                                                                                                   "minimum":  1,
+                                                                                                   "maximum":  64,
+                                                                                                   "description":  "Number of workers for the read-only discovered no-return evidence scan. Use 1 for the deterministic serial baseline; values above 1 enable parallel scanning and are capped by hardware concurrency."
+                                                                                               },
                                                           "maximum_disassembly_instructions":  {
                                                                                                    "title":  "Maximum Disassembly Instructions",
                                                                                                    "default":  100000,
@@ -488,9 +505,9 @@
                                                                         },
                                                           "pdb_universal":  {
                                                                                 "title":  "Pdb Universal",
-                                                                                "default":  false,
+                                                                                "default":  true,
                                                                                 "type":  "boolean",
-                                                                                "description":  "Boolean AnalysisOptions setting for Pdb Universal. true enables this setting; false disables it."
+                                                                                "description":  "Enables identity-checked PDB loading by default; an empty pdb_path searches for a matching adjacent PDB."
                                                                             },
                                                           "shared_return_calls":  {
                                                                                       "title":  "Shared Return Calls",
@@ -678,6 +695,14 @@
                                                                                                  "maximum":  4294967295,
                                                                                                  "description":  "Non-negative integer value for Address Table Maximum Distance, limited by the corresponding AnalysisOptions storage type."
                                                                                              },
+                                                          "address_table_index_workers":  {
+                                                                                               "title":  "Address Table Index Workers",
+                                                                                               "default":  1,
+                                                                                               "type":  "integer",
+                                                                                               "minimum":  1,
+                                                                                               "maximum":  2,
+                                                                                               "description":  "Worker limit for independent read-only reference and listing snapshot indexes. One keeps the serial baseline; two builds those snapshots concurrently before ordered table processing."
+                                                                                           },
                                                           "address_table_create_bookmarks":  {
                                                                                                  "title":  "Address Table Create Bookmarks",
                                                                                                  "default":  true,
@@ -754,7 +779,7 @@
                                                                            "title":  "Pdb Path",
                                                                            "default":  "",
                                                                            "type":  "string",
-                                                                           "description":  "Filesystem path value for Pdb Path."
+                                                                           "description":  "Optional explicit PDB path. When empty, a file-loaded PE searches its directory by CodeView basename and then executable basename."
                                                                        },
                                                           "pdb_function_rvas":  {
                                                                                     "title":  "Pdb Function Rvas",

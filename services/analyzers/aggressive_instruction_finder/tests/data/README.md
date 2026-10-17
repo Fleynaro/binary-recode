@@ -8,7 +8,7 @@ Exercise heuristic discovery of valid instructions in undefined executable bytes
 `Ghidra/Features/Base/src/main/java/ghidra/app/plugin/prototype/analysis/AggressiveInstructionFinderAnalyzer.java`.
 
 ## Test Scenario
-The C++ fixture supplies twenty-four repeated seed starts and one candidate body; `run_ghidra.py` clears only the candidate before analysis and extracts functions, bookmarks, and instruction state.
+The C++ fixture supplies twenty-four repeated seed starts and a weak return candidate. MASM adds a terminal-jump candidate that must remain below the weak-flow evidence threshold and an informative candidate with the same masked prefix followed by a mapped call; `run_ghidra.py` clears the positive candidate before analysis and extracts functions, bookmarks, and instruction state.
 
 ## Why This C++ Code Was Chosen
 CRT-free no-inline functions provide real x64 bytes and stable PE retention without fabricating a function or bookmark in the harness.
@@ -17,7 +17,7 @@ CRT-free no-inline functions provide real x64 bytes and stable PE retention with
 MSVC x64 and the linker invoked by `build.bat`; `/OPT:NOICF` and the fixture's no-inline functions preserve repeated starts.
 
 ## Required Auxiliary Files
-The local `build.bat`, the generated executable, and the repository `scripts/run_ghidra_python.bat` wrapper are required; no fixture-local database is required.
+The local `build.bat`, MSVC x64 compiler and assembler, generated executable, and repository `scripts/run_ghidra_python.bat` wrapper are required; no fixture-local database is required.
 
 ## Ghidra Analysis Options
 Enable `Aggressive Instruction Finder` and leave `Create Analysis Bookmarks` enabled; the script disables unrelated boolean analyzers.
@@ -33,7 +33,8 @@ Compiler/linker layout and installed Ghidra heuristics can change whether the ca
 
 ## Navigation
 
-- [`test_aggressive_instruction_finder.cpp`](test_aggressive_instruction_finder.cpp) defines twenty-four repeated seed starts and one valid candidate body.
+- [`test_aggressive_instruction_finder.cpp`](test_aggressive_instruction_finder.cpp) defines twenty-four repeated seed starts and the weak candidate body.
+- [`aggressive_instruction_finder_candidate.asm`](aggressive_instruction_finder_candidate.asm) defines the weak terminal-jump candidate and informative mapped-call candidate.
 - [`build.bat`](build.bat) builds the CRT-free x64 PE and exports the symbols used by the harness.
 - [`run_ghidra.py`](run_ghidra.py) prepares the minimum function population, clears only the candidate body, runs `Aggressive Instruction Finder`, and extracts discovery artifacts.
 - [`test_aggressive_instruction_finder.exe`](test_aggressive_instruction_finder.exe) is the generated input when MSVC is available.
@@ -42,11 +43,11 @@ Compiler/linker layout and installed Ghidra heuristics can change whether the ca
 
 ## Behavior
 
-This fixture exercises the analyzer's minimum-function guard, repeated-start hash, pseudo-disassembly validation, executable-byte scan, and optional analysis bookmark. The harness intentionally creates the undefined candidate state because a normal PE loader would otherwise already know the candidate as a function.
+This fixture exercises the analyzer's minimum-function guard, repeated-start hash, weak-flow evidence threshold, pseudo-disassembly validation, executable-byte scan, and optional analysis bookmark. The harness intentionally creates the undefined candidate state because a normal PE loader would otherwise already know the candidate as a function.
 
 ## Dependencies
 
-- MSVC x64 tools and the Windows linker are required by [`build.bat`](build.bat).
+- MSVC x64 tools, the MASM assembler, and the Windows linker are required by [`build.bat`](build.bat).
 - PyGhidra must be launched through [`../../../../../scripts/run_ghidra_python.bat`](../../../../../scripts/run_ghidra_python.bat).
 - The target language must provide executable x64 disassembly and a pseudo-disassembler.
 
@@ -56,4 +57,9 @@ The Java analyzer is explicitly heuristic and warns that it may create bad code.
 
 ## Reproduction
 
-Run `build.bat` in this directory. From the repository root, run `TEST\run_ghidra_python.bat \features\\analyzers\aggressive_instruction_finder\\tests\\data\\\\run_ghidra.py`.
+Run `build.bat` in this directory. From the repository root, run the Ghidra behavioral check through the required
+PyGhidra wrapper:
+
+~~~powershell
+scripts\run_ghidra_python.bat services\analyzers\aggressive_instruction_finder\tests\data\run_ghidra.py
+~~~

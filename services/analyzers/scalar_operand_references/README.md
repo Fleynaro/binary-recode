@@ -18,4 +18,6 @@ Mapped large values are retained with their operand index and never replace an
 existing relation. This preserves the positive/negative-control structure of the
 fixture rather than classifying every immediate as an address.
 
+The analyzer consumes `code_added` batches directly; an empty event span is reserved for direct full-scan calls. It caches the maximum instruction width and uses a bounded predecessor lookup to preserve overlap rejection without rebuilding a listing-wide interval index for each batch.
+
 Golden evidence: [`tests/data/`](tests/data/).

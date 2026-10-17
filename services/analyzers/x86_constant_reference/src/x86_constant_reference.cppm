@@ -1,6 +1,6 @@
 // Module purpose: This module materializes data references from x86 LEA instructions after constant propagation.
-// It keeps the legacy operand and address-resolution rules while indexing stable register facts so each LEA lookup
-// does not rescan the complete binary-wide fact history; analyzer work checkpoints make long instruction scans visible.
+// It keeps legacy address-resolution rules while incrementally tracking stable register facts and LEA candidates.
+// This preserves reverse-append fact precedence without rescanning every decoded instruction on each callback.
 export module analyzer_x86_constant_reference;
 
 import analyzer;
@@ -13,13 +13,23 @@ import std;
 
 /// Creates x86 data references for LEA destinations recovered by constant propagation.
 export namespace recode::analyzer {
+struct X86ConstantReferenceFactCache;
+
+/// Owns incremental LEA and stable-fact caches for one x86 constant-reference analysis context.
 class X86ConstantReferenceAnalyzer final : public Analyzer {
 public:
     /// Returns the x86 constant-reference name and REFERENCE_ANALYSIS.before() priority.
     [[nodiscard]] AnalyzerDescriptor descriptor() const override;
 
     /// Applies the LEA address, minimum-address, mapped-memory, and duplicate-reference rules.
+    /// @param context Listing, image mappings, stable facts, and reference insertion API.
+    /// @param events New code, constant, or function events that can introduce candidate instructions or facts.
+    /// @param cancellation Token checked while indexing facts and refreshing LEA candidates.
     void analyze(AnalysisContext&, std::span<const AnalysisEvent>, CancellationToken&) override;
+
+private:
+    /// Reuses the append-only constant-fact index across callbacks for one analysis context.
+    std::shared_ptr<X86ConstantReferenceFactCache> fact_cache_;
 };
 } // namespace recode::analyzer
 
@@ -60,46 +70,30 @@ struct StorageLocationOrder {
     }
 };
 
-/// Stores one stable fact observation for binary search by register and instruction address.
-struct ConstantFactLookupEntry {
-    /// Fact identifying this location and address boundary; its pointer remains valid for the immutable analysis vector.
-    const ConstantFact* fact{};
-    /// Latest append-order value among stable facts at this location and at or before `fact->instruction`.
-    std::uint64_t latest_eligible_value{};
-};
-
-/// Resolves the latest appended eligible register fact without rescanning the complete fact vector per LEA.
-class StableConstantFactIndex final {
+/// Maintains the reverse-append lookup as a step function for each register location.
+class IncrementalStableConstantFactIndex final {
 private:
-    /// One temporary fact reference retaining its original vector position for exact reverse-scan semantics.
-    struct SortEntry {
-        /// Stable fact referenced by the temporary ordering record.
-        const ConstantFact* fact{};
-        /// Original vector position, where larger values mean a later append.
-        std::size_t insertion_order{};
-    };
-
-    /// Sorted, compact address boundaries with a prefix-selected fact value for each register location.
-    std::vector<ConstantFactLookupEntry> entries_;
-
-    /// Compares a location with an index entry using the same complete storage identity as the sorted index.
-    /// @param location Query or indexed register location.
-    /// @param entry Indexed observation whose location is compared with the query.
-    /// @return True when `location` sorts before the entry's location.
-    [[nodiscard]] static bool location_precedes(const sleigh_runtime::Varnode& location,
-                                                const ConstantFactLookupEntry& entry) noexcept {
-        return StorageLocationOrder{}(location, entry.fact->location);
-    }
+    /// Newest stable value for each address breakpoint, grouped by complete register identity.
+    std::map<sleigh_runtime::Varnode, std::map<Address, std::uint64_t>, StorageLocationOrder> values_by_location_;
+    /// First append-only fact index not yet incorporated into the breakpoint maps.
+    std::size_t indexed_fact_count_{};
 
 public:
-    /// Builds address-prefix values from the append-only fact snapshot before the instruction scan begins.
-    /// @param facts Constant fact history retained by the current analysis context.
-    /// @param context Context receiving bounded construction progress while the large fact history is indexed.
-    /// @post Every indexed register/address pair returns the same value as the old reverse history scan.
-    explicit StableConstantFactIndex(std::span<const ConstantFact> facts, AnalysisContext& context) {
-        std::vector<SortEntry> ordered;
-        ordered.reserve(facts.size());
-        for (std::size_t index = 0U; index < facts.size(); ++index) {
+    /// Adds newly appended facts while preserving the prior reverse-vector lookup result.
+    /// @param facts Current append-only fact history owned by the analysis context.
+    /// @param context Analysis context receiving bounded progress snapshots during a large first update.
+    /// @param cancellation Token checked between progress checkpoints while facts are incorporated.
+    /// @param relevant_fact_added Output set when a new stable register fact can change an existing LEA result.
+    /// @return True when all current facts are indexed; false when cancellation interrupted the update.
+    bool update(std::span<const ConstantFact> facts, AnalysisContext& context, CancellationToken& cancellation,
+                bool& relevant_fact_added) {
+        relevant_fact_added = false;
+        if (indexed_fact_count_ > facts.size()) {
+            // A reset fact vector invalidates every stored append index, so discard the compact lookup state.
+            values_by_location_.clear();
+            indexed_fact_count_ = 0U;
+        }
+        for (std::size_t index = indexed_fact_count_; index < facts.size(); ++index) {
             if ((index % 262144U) == 0U) {
                 context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
                     .analyzer = "X86 Constant Reference Analyzer",
@@ -108,91 +102,41 @@ public:
                     .total = facts.size(),
                     .functions_examined = context.functions().size(),
                 });
+                if (cancellation.is_cancelled()) {
+                    return false;
+                }
             }
-            const ConstantFact& fact = facts[index];
+            const auto& fact = facts[index];
             if (fact.path_stable && fact.location.space == "register") {
-                ordered.push_back(SortEntry{&fact, index});
+                relevant_fact_added = true;
+                auto& breakpoints = values_by_location_[fact.location];
+                // This newest observation overrides older values for every query at or above its address.
+                breakpoints.erase(breakpoints.lower_bound(fact.instruction), breakpoints.end());
+                breakpoints.emplace(fact.instruction, fact.value);
             }
+            indexed_fact_count_ = index + 1U;
         }
-
-        const StorageLocationOrder location_order;
-        std::sort(ordered.begin(), ordered.end(), [&](const SortEntry& left, const SortEntry& right) {
-            if (location_order(left.fact->location, right.fact->location)) {
-                return true;
-            }
-            if (location_order(right.fact->location, left.fact->location)) {
-                return false;
-            }
-            if (left.fact->instruction != right.fact->instruction) {
-                return left.fact->instruction < right.fact->instruction;
-            }
-            return left.insertion_order < right.insertion_order;
-        });
-
-        entries_.reserve(ordered.size());
-        for (std::size_t group_begin = 0U; group_begin < ordered.size();) {
-            std::size_t group_end = group_begin + 1U;
-            while (group_end < ordered.size() &&
-                   ordered[group_end].fact->location == ordered[group_begin].fact->location) {
-                ++group_end;
-            }
-
-            // Address order controls eligibility; retaining the greatest original position at each prefix reproduces
-            // the previous reverse vector scan even when facts were appended out of instruction-address order.
-            std::optional<std::size_t> latest_insertion;
-            std::uint64_t latest_value{};
-            for (std::size_t address_begin = group_begin; address_begin < group_end;) {
-                std::size_t address_end = address_begin + 1U;
-                while (address_end < group_end && ordered[address_end].fact->instruction ==
-                                                      ordered[address_begin].fact->instruction) {
-                    ++address_end;
-                }
-                for (std::size_t index = address_begin; index < address_end; ++index) {
-                    if (!latest_insertion || ordered[index].insertion_order > *latest_insertion) {
-                        latest_insertion = ordered[index].insertion_order;
-                        latest_value = ordered[index].fact->value;
-                    }
-                }
-                entries_.push_back(ConstantFactLookupEntry{ordered[address_begin].fact, latest_value});
-                address_begin = address_end;
-            }
-            group_begin = group_end;
-        }
+        return true;
     }
 
-    /// Finds the latest stable register value whose instruction is no later than the LEA being analyzed.
-    /// @param instruction LEA instruction address that bounds eligible fact observations.
-    /// @param location Register output whose full storage identity must match the fact.
-    /// @return The newest appended eligible stable value, or no value when none exists.
+    /// Finds the newest stable value eligible for one LEA instruction.
+    /// @param instruction LEA address limiting the facts that may be observed.
+    /// @param location Register storage whose full space, offset, and width identify its fact history.
+    /// @return The newest stable fact at or before the instruction, or no value when none is eligible.
     [[nodiscard]] std::optional<std::uint64_t> find(Address instruction,
                                                     const sleigh_runtime::Varnode& location) const {
-        const auto first = std::lower_bound(entries_.begin(), entries_.end(), location,
-                                            [](const ConstantFactLookupEntry& entry,
-                                               const sleigh_runtime::Varnode& query) {
-                                                return StorageLocationOrder{}(entry.fact->location, query);
-                                            });
-        if (first == entries_.end() || StorageLocationOrder{}(location, first->fact->location)) {
+        const auto facts = values_by_location_.find(location);
+        if (facts == values_by_location_.end()) {
             return std::nullopt;
         }
-        const auto location_end = std::upper_bound(first, entries_.end(), location,
-                                                   [](const sleigh_runtime::Varnode& query,
-                                                      const ConstantFactLookupEntry& entry) {
-                                                       return location_precedes(query, entry);
-                                                   });
-        const auto eligible_end = std::upper_bound(first, location_end, instruction,
-                                                   [](Address query, const ConstantFactLookupEntry& entry) {
-                                                       return query < entry.fact->instruction;
-                                                   });
-        if (eligible_end == first) {
-            return std::nullopt;
-        }
-        return std::prev(eligible_end)->latest_eligible_value;
+        const auto eligible = facts->second.upper_bound(instruction);
+        return eligible == facts->second.begin() ? std::nullopt : std::optional{std::prev(eligible)->second};
     }
 
-    /// Returns the number of distinct stable register/address boundaries retained by the compact index.
-    /// @return Count of address-prefix lookup entries, which may be lower than the raw stable fact count.
-    [[nodiscard]] std::size_t size() const noexcept {
-        return entries_.size();
+    /// Returns how many source facts have been consumed from the append-only history.
+    /// @return Index of the next fact to process after a complete update.
+    [[nodiscard]] std::size_t indexed_fact_count() const noexcept {
+        return indexed_fact_count_;
     }
 };
 
@@ -208,6 +152,18 @@ public:
 
 } // namespace
 
+/// Owns append-only fact lookup state associated with the analyzer current context.
+struct X86ConstantReferenceFactCache final {
+    /// Context identity prevents facts from an earlier analysis run leaking into this cache.
+    const AnalysisContext* context{};
+    /// Incremental lookup reused while new stable facts arrive during event dispatch.
+    IncrementalStableConstantFactIndex index;
+    /// Sorted LEA locations already present in the context, avoiding repeated full instruction-map scans.
+    std::set<Address> lea_addresses;
+    /// Marks whether the initial instruction inventory has been incorporated.
+    bool initialized{};
+};
+
 /// Returns the original x86 constant reference priority and event triggers.
 AnalyzerDescriptor X86ConstantReferenceAnalyzer::descriptor() const {
     return {"x86 Constant Reference Analyzer",
@@ -217,7 +173,7 @@ AnalyzerDescriptor X86ConstantReferenceAnalyzer::descriptor() const {
 }
 
 /// Materializes DATA references from stable LEA constants without reimplementing the p-code propagator.
-void X86ConstantReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEvent>,
+void X86ConstantReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEvent> events,
                                            CancellationToken& cancellation) {
     telemetry::Span span{"analyzer.x86_constant_reference", telemetry::current_operation_id(),
                          telemetry::SpanKind::internal, "analyzer"};
@@ -245,27 +201,76 @@ void X86ConstantReferenceAnalyzer::analyze(AnalysisContext& context, std::span<c
         span.result(!context.options().x86_constant_reference ? "disabled" : "unsupported_machine");
         return;
     }
-    const StableConstantFactIndex constant_fact_index{context.constant_facts(), context};
+    const bool reset_cache = events.empty() || !fact_cache_ || fact_cache_->context != &context ||
+                             fact_cache_->index.indexed_fact_count() > context.constant_facts().size();
+    if (reset_cache) {
+        // Direct calls and context changes require an independent full inventory and fact lookup state.
+        fact_cache_ = std::make_shared<X86ConstantReferenceFactCache>();
+        fact_cache_->context = &context;
+    }
+    bool relevant_fact_added{};
+    const bool fact_index_complete =
+        fact_cache_->index.update(context.constant_facts(), context, cancellation, relevant_fact_added);
     const auto fact_index_duration = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - fact_index_started);
     span.attribute("recode.analyzer.stable_register_fact_index_size",
-                   static_cast<std::int64_t>(constant_fact_index.size()));
+                   static_cast<std::int64_t>(fact_cache_->index.indexed_fact_count()));
     span.attribute("recode.analyzer.constant_fact_index_build_ms", fact_index_duration.count());
+    if (!fact_index_complete || cancellation.is_cancelled()) {
+        span.attribute("recode.analyzer.cancelled", true);
+        span.result("cancelled");
+        return;
+    }
 
-    // Progress checkpoints are coarse enough to avoid hot-loop callback overhead while making a multi-million
-    // instruction pass visibly advance even when no LEA produces an output reference.
-    for (const auto& [address, record] : context.instructions()) {
+    // The first call inventories all LEAs. Later code additions extend this set, while relevant fact changes refresh
+    // every known LEA to preserve the old global reverse-append lookup behavior.
+    if (!fact_cache_->initialized) {
+        for (const auto& [address, record] : context.instructions()) {
+            if (is_lea(record.instruction)) {
+                fact_cache_->lea_addresses.insert(address);
+            }
+        }
+        fact_cache_->initialized = true;
+    }
+    std::vector<Address> changed_lea_addresses;
+    for (const auto& event : events) {
+        if (event.kind != EventKind::code_added) {
+            continue;
+        }
+        for (const Address address : event.addresses) {
+            const auto instruction = context.instructions().find(address);
+            if (instruction != context.instructions().end() && is_lea(instruction->second.instruction) &&
+                fact_cache_->lea_addresses.insert(address).second) {
+                changed_lea_addresses.push_back(address);
+            }
+        }
+    }
+    const bool refresh_all_leas = reset_cache || relevant_fact_added;
+    std::vector<Address> candidate_addresses;
+    if (refresh_all_leas) {
+        candidate_addresses.assign(fact_cache_->lea_addresses.begin(), fact_cache_->lea_addresses.end());
+    } else {
+        candidate_addresses = std::move(changed_lea_addresses);
+    }
+    // Coarse checkpoints report work over LEAs rather than repeatedly walking every decoded instruction.
+    for (std::size_t candidate_index = 0U; candidate_index < candidate_addresses.size(); ++candidate_index) {
+        const Address address = candidate_addresses[candidate_index];
+        const auto instruction = context.instructions().find(address);
+        if (instruction == context.instructions().end()) {
+            continue;
+        }
+        const auto& record = instruction->second;
         if (cancellation.is_cancelled()) {
             cancelled = true;
             break;
         }
         ++instructions_scanned;
-        if ((instructions_scanned % 32768U) == 0U) {
+        if ((candidate_index % 32768U) == 0U) {
             context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
                 .analyzer = "X86 Constant Reference Analyzer",
                 .phase = "scanning instructions for LEA references",
-                .completed = instructions_scanned,
-                .total = context.instructions().size(),
+                .completed = candidate_index,
+                .total = candidate_addresses.size(),
                 .instructions_examined = instructions_scanned,
                 .functions_examined = context.functions().size(),
             });
@@ -282,7 +287,7 @@ void X86ConstantReferenceAnalyzer::analyze(AnalysisContext& context, std::span<c
         }
         for (const auto& operation : record.instruction.pcode) {
             if (operation.output && operation.output->space == "register") {
-                if (const auto propagated = constant_fact_index.find(address, *operation.output)) {
+                if (const auto propagated = fact_cache_->index.find(address, *operation.output)) {
                     value = propagated;
                     ++propagated_register_facts;
                 }
@@ -317,7 +322,9 @@ void X86ConstantReferenceAnalyzer::analyze(AnalysisContext& context, std::span<c
     }
     span.attribute("recode.analyzer.instructions_scanned", static_cast<std::int64_t>(instructions_scanned));
     span.attribute("recode.analyzer.instruction_scan_total",
-                   static_cast<std::int64_t>(context.instructions().size()));
+                   static_cast<std::int64_t>(candidate_addresses.size()));
+    span.attribute("recode.analyzer.known_lea_count",
+                   static_cast<std::int64_t>(fact_cache_->lea_addresses.size()));
     span.attribute("recode.analyzer.lea_instructions", static_cast<std::int64_t>(lea_instructions));
     span.attribute("recode.analyzer.concrete_operands", static_cast<std::int64_t>(concrete_operands));
     span.attribute("recode.analyzer.printed_operand_fallbacks", static_cast<std::int64_t>(printed_operand_fallbacks));

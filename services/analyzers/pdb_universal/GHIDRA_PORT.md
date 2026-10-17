@@ -11,17 +11,20 @@ Resolve these paths relative to `GHIDRA_SOURCE_DIR`:
 - `Ghidra/Features/PDB/src/main/java/ghidra/app/plugin/core/analysis/PdbUniversalAnalyzer.java` — analyzer lifecycle, PDB identity checks, and the call to apply data types before main symbols.
 - `Ghidra/Features/PDB/src/main/java/ghidra/app/plugin/core/analysis/PdbAnalyzerCommon.java` — shared PDB analyzer configuration and identity behavior.
 - `Ghidra/Features/PDB/src/main/java/ghidra/app/util/pdb/pdbapplicator/DefaultPdbApplicator.java` — application of data types, symbols, function signatures, and program metadata.
+- `Ghidra/Features/PDB/src/main/java/ghidra/app/util/pdb/pdbapplicator/FunctionSymbolApplier.java` — normal procedure-symbol processing and one-byte function creation.
 - `Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb/PdbParser.java` — PDB parsing and stream access.
 - `Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb2/pdbreader/PdbParser.java` — raw PDB2/MSF and CodeView record parsing used by the Universal provider.
 
 Ghidra's applicator first establishes data types and then applies main symbols. This port follows the same dependency order: retain the TPI graph in the analyzer context, promote canonical type descriptors, then resolve procedure signatures and names against that graph.
 
-`Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb/ApplyFunctions.java` also disassembles a PDB procedure entry before creating or locating its function and applying scoped metadata.
+The older XML/manual helper `Ghidra/Features/PDB/src/main/java/ghidra/app/util/bin/format/pdb/ApplyFunctions.java` disassembles a PDB procedure before applying metadata. It is not the normal `PdbUniversalAnalyzer` path: `FunctionSymbolApplier.processSymbol()` calls `DefaultPdbApplicator.getExistingOrCreateOneByteFunction()`, which uses `CreateFunctionCmd` with a one-byte address set and does not disassemble.
 
 ## Ported Behavior
 
-- The native PE loader seeds unwind-table entries as one-byte provider placeholders before analyzer dispatch. After a PDB procedure makes code available at an existing provider entry, the native pass rebuilds that bounded body; `PdbUniversal.RebuildsProviderSeededFunctionBodies` covers this adapter step.
+- Normal PDB application creates a one-byte function placeholder when no function already exists, matching `FunctionSymbolApplier` and `DefaultPdbApplicator.getExistingOrCreateOneByteFunction()`. It does not disassemble or expand an existing PE unwind placeholder; ordinary analyzers own later code discovery. `AnalysisContext::create_function_placeholder()` and the focused no-disassembly tests cover this contract.
+- The analyzer runs at format-analysis priority before block disassembly, matching `PdbUniversalAnalyzer`'s `AnalysisPriority.FORMAT_ANALYSIS.after()` placement. The later entry-point analyzer can therefore find PDB-created one-byte functions inside the full memory-block range.
 - The raw PDB parser validates MSF/PDB identity against the loaded PE's RSDS GUID/age or NB10 signature/age before applying records.
+- Ghidra's `PdbUniversalAnalyzer` is enabled by default and delegates matching-file discovery to `PdbAnalyzerCommon.findPdb`. The native option now uses the same enablement default and safely searches the PE directory by CodeView basename, then executable basename; symbol-server lookup and arbitrary embedded paths remain unsupported.
 - CodeView aggregate, union, class, enumeration, typedef, modifier, pointer, array, bit-field, and procedure records retain TPI indices and graph edges. Field-list continuation records, base-class offsets, enumerators, and namespace-qualified names are represented explicitly.
 - Project promotion converts named aggregate declarations and reachable anonymous wrappers into canonical type descriptors. Structures and unions receive fields and byte offsets; enums receive their underlying type and values; typedefs retain their target; function types retain result, parameters, variadic state, and calling convention.
 - Nested CodeView aggregate nodes referenced by a parent field are promoted as source-safe helper types when their original template spelling cannot be declared as a standalone C++ identifier. Separate helper headers preserve the parent's named member and nested field layout for decompilation.

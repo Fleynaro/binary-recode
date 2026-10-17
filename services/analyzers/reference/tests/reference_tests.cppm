@@ -128,6 +128,84 @@ TEST(ReferenceAnalyzerTest, HonorsCodeAddedEventScope) {
         return reference.source == source && reference.target == target && reference.kind == ReferenceKind::data;
     }));
 }
+
+/// Verifies a Ghidra-style address operand can seed delayed code disassembly without creating a function itself.
+TEST(ReferenceAnalyzerTest, DisassemblesValidatedAddressTargetsWithoutCreatingFunctions) {
+    auto context = load_fixture("reference");
+    context.options() = {};
+    context.options().reference = true;
+    const auto executable =
+        std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                     [](const pe::MemoryRegion& region) { return region.executable && region.size > 8U; });
+    const auto data_region = std::find_if(
+        context.image().memory_regions().begin(), context.image().memory_regions().end(),
+        [](const pe::MemoryRegion& region) { return region.readable && !region.executable && region.size > 0U; });
+    ASSERT_NE(executable, context.image().memory_regions().end());
+    ASSERT_NE(data_region, context.image().memory_regions().end());
+    const Address target = executable->start;
+    const Address source = data_region->start;
+    ASSERT_TRUE(context.decode(target));
+    ASSERT_FALSE(context.instructions().contains(target));
+
+    // A synthetic code unit models the already-referenced instruction operand while keeping the target bytes undefined.
+    sleigh_runtime::Instruction source_instruction;
+    source_instruction.address = source;
+    source_instruction.length = 1U;
+    source_instruction.operands.push_back(
+        sleigh_runtime::Operand{"function address", sleigh_runtime::OperandKind::address, target});
+    ASSERT_TRUE(context.define_instruction(std::move(source_instruction)));
+
+    ReferenceAnalyzer analyzer;
+    CancellationToken cancellation;
+    const AnalysisEvent event{EventKind::code_added, {source}, 1U, false};
+    analyzer.analyze(context, std::span<const AnalysisEvent>{&event, 1U}, cancellation);
+
+    EXPECT_TRUE(context.instructions().contains(target));
+    EXPECT_EQ(context.function_at(target), nullptr);
+    EXPECT_TRUE(std::any_of(context.references().begin(), context.references().end(), [&](const Reference& reference) {
+        return reference.source == source && reference.target == target && reference.kind == ReferenceKind::data &&
+               reference.access == ReferenceAccess::unspecified;
+    }));
+}
+
+/// Verifies a data read that points into executable bytes is not reclassified as a subroutine candidate.
+TEST(ReferenceAnalyzerTest, DoesNotDisassembleReadAccessTargetsAsCode) {
+    auto context = load_fixture("reference");
+    context.options() = {};
+    context.options().reference = true;
+    const auto executable =
+        std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                     [](const pe::MemoryRegion& region) { return region.executable && region.size > 8U; });
+    const auto data_region = std::find_if(
+        context.image().memory_regions().begin(), context.image().memory_regions().end(),
+        [](const pe::MemoryRegion& region) { return region.readable && !region.executable && region.size > 0U; });
+    ASSERT_NE(executable, context.image().memory_regions().end());
+    ASSERT_NE(data_region, context.image().memory_regions().end());
+    const Address target = executable->start;
+    const Address source = data_region->start;
+    ASSERT_TRUE(context.decode(target));
+
+    // LOAD p-code ties the operand to a read so the Ghidra read/write exclusion is exercised directly.
+    sleigh_runtime::Instruction source_instruction;
+    source_instruction.address = source;
+    source_instruction.length = 1U;
+    source_instruction.operands.push_back(
+        sleigh_runtime::Operand{"qword ptr [function address]", sleigh_runtime::OperandKind::memory, target});
+    source_instruction.pcode.push_back(sleigh_runtime::PcodeOp{
+        sleigh_runtime::PcodeOpcode::load, std::nullopt, {sleigh_runtime::Varnode{"const", target, 8U}},
+        std::nullopt, 0U, 0U});
+    ASSERT_TRUE(context.define_instruction(std::move(source_instruction)));
+
+    ReferenceAnalyzer analyzer;
+    CancellationToken cancellation;
+    const AnalysisEvent event{EventKind::code_added, {source}, 1U, false};
+    analyzer.analyze(context, std::span<const AnalysisEvent>{&event, 1U}, cancellation);
+
+    EXPECT_FALSE(context.instructions().contains(target));
+    EXPECT_TRUE(std::any_of(context.references().begin(), context.references().end(), [&](const Reference& reference) {
+        return reference.source == source && reference.target == target && reference.access == ReferenceAccess::read;
+    }));
+}
 /// Verifies unrestricted repeat analysis requeues existing listing state and
 /// remains idempotent instead of reseeding only the PE entry point.
 TEST(AnalyzerPipelineTest, ReAnalyzeAllIsIdempotentForExistingListing) {

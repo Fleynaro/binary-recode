@@ -8,8 +8,9 @@ The tool does not publish analyzer artifacts to the normal runtime storage path.
 SQLite or events.log; it writes only live progress and compact benchmark summaries. Its short-lived context keeps exact
 function body ranges and instruction starts but omits the duplicate expanded byte-address tree and full candidate
 proposal evidence. It retains compact duplicate-aware proposal counts, which reduces memory on large images without
-changing oracle membership checks or selected function bodies. Normal project contexts retain expanded bytes and exact
-proposal evidence.
+changing oracle membership checks or selected function bodies. It also keeps unique candidate entry addresses grouped
+by producer for aggregate missing-function diagnosis; proposal bodies and instruction bytes are still discarded. Normal
+project contexts retain expanded bytes and exact proposal evidence.
 
 ## Build and run
 
@@ -54,22 +55,33 @@ Positional invocation is also supported:
 | --progress-json path | Detailed live progress report. Defaults to analyzer_progress.json in the current directory. |
 | --summary-json path | Final per-pass and averaged report. Defaults to summary.json in the current directory. |
 | --no-dashboard | Disable terminal progress rendering. JSON progress is still written. |
+| --no-time-limit | Disable the normal 50-minute watchdog for a full correctness pass. Progress reporting remains active. |
+| --no-telemetry | Skip OTLP span, log, and metric providers for isolated runs; progress and summary files remain active. |
 | --help, -h | Print command usage. |
 
-Every pass has a fixed 15-minute analysis limit. At expiry the CLI requests cooperative cancellation; it allows at most
-two seconds for cleanup, then writes a failed progress checkpoint and summary before forcefully exiting if an analyzer
-does not return. Long entry-point and no-return scans poll cancellation inside their work loops.
+Every pass has a 50-minute analysis limit by default. `--no-time-limit` disables that watchdog for correctness-focused
+runs that must reach completion; the progress JSON records `analysis_time_limit_milliseconds: 0` and the dashboard shows
+`unbounded`. If the manager has
+already reported that analyzer stages are complete when this limit expires, it gets a separate two-second window to
+return the aggregate result; this prevents slow final progress serialization from turning a completed analysis into a
+false timeout. Active analyzer work does not receive this completion grace. At expiry the CLI requests cooperative
+cancellation; it allows at most two seconds for cleanup, then writes a failed summary before forcefully exiting if an
+analyzer does not return. The watchdog does not wait for the progress monitor lock, because a non-cooperative analyzer
+may be holding it while publishing a callback. The last detailed progress JSON remains available; the emergency
+summary contains the timeout diagnostic and marks live analyzer, entity, and oracle measurements as unavailable rather
+than reading them unsafely.
+Long entry-point and no-return scans poll cancellation inside their work loops.
 
 During entry-point disassembly, the dashboard and progress JSON show completed and cached seeds, seeds that decoded new
 instructions, flow addresses examined, the current seed address, pending worklist addresses, and the number of decoded
 instructions and references already in the context. Long analyzer callbacks also publish their phase, item counts,
 instructions examined, references examined, and functions examined. The progress file records the active checkpoint
-under `active_work`; `analysis_time_limit_milliseconds` and `cancellation_grace_milliseconds` record the safety bounds.
+under `active_work`; `analysis_time_limit_milliseconds`, `result_finalization_grace_milliseconds`, and `cancellation_grace_milliseconds` record the safety bounds.
 For large Shared Return candidates, checkpoints also report body-walk and ordering time, normalization/fingerprint time,
 proposal bookkeeping time, page-local exact overlap queries, overlap-owner planning, and function/CFG commit time.
 These measurements are limited to bodies with at least 4,096 instruction starts so short candidates do not flood the
 interactive progress history.
-The terminal screen refreshes once per second while progress JSON keeps a finer live cadence.
+The terminal screen refreshes once per second; detailed progress JSON refreshes at most every five seconds, while urgent error-budget failures, configured address-trace events, and final completion are flushed immediately.
 The final summary includes the last disassembly checkpoint under each run's `disassembly_work` and marks timed-out runs
 with `timed_out: true`.
 
@@ -85,7 +97,7 @@ settings are reviewable in JSON instead of being inferred from C++ profile branc
 | Profile | Selection |
 |---|---|
 | all | Enables every registered analyzer and analyzer phase, including decompiler, PDB, and data-archive analyzers. Optional analyzers that need files remain inactive until their paths are configured. |
-| default | Uses the native AnalysisOptions defaults, matching the ordinary Ghidra-like analysis profile. Deep stages such as decompiler_parameter_id and decompiler_switch_analysis remain disabled. |
+| default | Uses the Ghidra comparison set, including Create Address Tables, Aggressive Instruction Finder, and Decompiler Switch Analysis. Decompiler Parameter ID and the optional after-code/after-data function searches remain disabled. |
 | minimal | Enables entry-point disassembly, function-start search, reference, and subroutine_references, while disabling deep enrichment and optional analyzers. Provider function seeds remain available. |
 
 ### Bounded GTA5 smoke pass
@@ -127,7 +139,8 @@ Examples:
 ## JSON configuration
 
 A configuration is a UTF-8 JSON object. It selects a profile, then may override analyzers, individual AnalysisOptions
-fields, repeat count, oracle tolerance, and output paths. Command-line options override the matching JSON settings.
+fields, repeat count, oracle tolerance, output paths, and optional mutation-trace addresses. Command-line options
+override the matching JSON settings.
 Every shipped configuration declares the schema at the top with `$schema`; use the same property in custom files to get
 editor completion and inline type/range hints.
 
@@ -160,6 +173,23 @@ editor completion and inline type/range hints.
     "data_archive_paths": [],
     "pdb_path": ""
   }
+}
+~~~
+
+For a focused diagnosis, add `trace_addresses` with function entries and instruction boundaries of interest. The live
+progress file records only matching `code_added`, `flow_changed`, `function_added`, and `function_changed` events in
+`trace_events`, including instruction length/fallthrough and the function's body ranges when available. A traced
+`flow_changed` event also records a bounded sample of outgoing reference targets, kinds, current/original overrides,
+fallthroughs, and any target function's no-return flag. This can show which analyzer changed a call into `CALL_RETURN`
+and which target classification was visible at the time. Function snapshots also include `function_is_thunk` and,
+when classified as a thunk, `thunk_target`, while code snapshots include compact p-code opcodes and output spaces.
+Together these fields distinguish a one-instruction thunk body from an ordinary function whose flow walk stopped early
+and show which side effects the decoder exposed to thunk classification.
+
+~~~json
+{
+  "profile": "default",
+  "trace_addresses": ["0x140351514", "0x14035151A"]
 }
 ~~~
 
@@ -201,17 +231,23 @@ Useful analyzer-specific option groups include:
 |---|---|
 | Function discovery | disassemble_entry_points, function_start_search, function_start_after_code, function_start_after_data, seed_provider_functions, allow_shared_function_body, create_only_thunks, create_stack_parameters |
 | ASCII strings | ascii_minimum_length, ascii_alignment, ascii_end_alignment, ascii_require_null_termination, ascii_allow_middle_references, ascii_allow_existing_substrings, ascii_search_accessible_memory, ascii_model_file, ascii_force_model_reload, ascii_create_one_time |
-| Address tables | address_table_minimum_entries, address_table_alignment, address_table_pointer_alignment, address_table_pointer_shift, address_table_minimum_pointer_address, address_table_maximum_distance, address_table_create_bookmarks, address_table_auto_label, address_table_relocation_guide, address_table_allow_offcuts |
+| Address tables | address_table_minimum_entries, address_table_alignment, address_table_pointer_alignment, address_table_pointer_shift, address_table_minimum_pointer_address, address_table_maximum_distance, address_table_index_workers, address_table_create_bookmarks, address_table_auto_label, address_table_relocation_guide, address_table_allow_offcuts |
 | Function ID | function_id_minimum_instructions, function_id_maximum_matches, fid_database_paths |
 | PDB providers | pdb_path, pdb_function_rvas, pdb_msdia, pdb_universal |
 | Data archives | data_archive_paths, apply_source_language_archives, source_language |
 | Decompiler analyzers | decompiler_timeout_ms, decompiler_parameter_id, decompiler_switch_analysis |
 | Global work limits | maximum_disassembly_instructions, maximum_events, non_return_threshold |
+| Experimental no-return parallel scan | non_returning_evidence_workers (1 keeps the serial baseline; 2-64 enables the immutable evidence-scan worker pool) |
+| Experimental address-table snapshot build | address_table_index_workers (1 keeps the serial baseline; 2 builds independent read-only reference and listing snapshots concurrently while preserving serial table processing) |
 | Microsoft demangler | demangler_apply_function_signatures, demangler_apply_namespaces, demangler_error_on_remaining_chars, demangler_use_encoded_anonymous_namespace, demangler_apply_udt_argument_type_tag |
 
 Path arrays such as fid_database_paths and data_archive_paths accept JSON string arrays. Scalar values such as pdb_path,
 pattern_root, ascii_model_file, and no_return_names_file accept path strings. All integer options are non-negative and
 are checked against their destination type.
+
+`pdb_universal` is enabled in the `default` profile. If `pdb_path` is empty, the CLI checks for the CodeView PDB
+basename and then the executable basename beside the input PE; the PDB identity must still match before import. Set
+`pdb_path` explicitly to use a PDB from another directory.
 
 ## Live oracle verification
 
@@ -230,13 +266,27 @@ or carve a function body and a later pass can repair it, so body disagreements a
 without spending the error budget. In complete mode (`require_all_functions: true`), unresolved body candidates are
 confirmed at pass end and every missing oracle entry is checked. In bounded partial mode (`false`), safe body subsets
 remain provisional while out-of-coverage bodies remain errors. Unexpected entries are reported immediately. Diagnostics
-include addresses and expected/actual ranges, and the pass stops when confirmed mismatches exceed the allowance. The
-allowance resets for each repeated pass.
+include addresses and expected/actual body ranges or `no_return` flags. No-return disagreements are also tracked during
+function-change callbacks and confirmed after analyzers finish, since the discovered no-return analyzer can later retract
+heuristic flags. The pass stops when confirmed mismatches exceed the allowance. The allowance resets for each repeated
+pass.
 
 Oracle exact/provisional/mismatch totals are maintained from function events, so progress updates do not rescan every
 known function. Aggregate artifact counts are collected at analyzer checkpoints; function totals update directly on
 each function event. Bounded event histories use constant-time eviction to keep large function tables from making the
 progress monitor quadratic.
+
+At final summary time, `oracle.missing_evidence` classifies undiscovered oracle entries by executable mapping,
+instruction availability, Function Start candidate state, native body ownership, incoming call/jump/data/external
+references, and rejected function-candidate entries grouped by analyzer. It also includes the first 32 missing entries in
+address order, with their oracle body ranges, decode/candidate state, current body owner, proposal flag, incoming call
+and jump totals, and up to four incoming reference sources. The sample is bounded so a large oracle does not expand the
+summary into a second full result file. Unexpected function-event records and immediate mismatch messages identify the
+active analyzer that caused the synchronous mutation. The CLI still does not write complete analyzer result sets or
+function bodies. Each final body-range mismatch also reports the first oracle byte absent from the selected body, the
+nearest preceding decoded instruction, any defined-data or current-body owner evidence, and whether a standalone decode
+at that boundary succeeds. These bounded probes run only after analysis has finished, so real-time oracle callbacks stay
+lightweight.
 
 ## Progress and output files
 
@@ -253,18 +303,21 @@ are still checked synchronously against the oracle before analysis continues. Th
 - One row per registered analyzer with state, invocation/event counts, manager callback microseconds, net artifact
   deltas, and bounded details.
 - Aggregate entity counts; artifact payloads and function bodies are not included.
-- Oracle expected/exact/provisional/body-mismatch/missing counts, allowance, and confirmed mismatches.
+- Oracle expected/exact/provisional/body-mismatch/no-return-mismatch/missing counts, allowance, and confirmed mismatches.
 - A bounded progress-event history and a function-event audit for newly confirmed mismatches, body-mismatch
-  candidates with expected/actual ranges, and later resolution events. Successful exact/provisional checks remain
-  represented by the aggregate counters instead of one timestamped record per function.
+  candidates with expected/actual ranges, no-return candidates, later resolution events, and the active analyzer for
+  each recorded function mutation. Successful exact/provisional checks remain represented by aggregate counters instead
+  of one timestamped record per function.
 
 summary.json is written when the session ends. It records the requested and completed pass counts, total duration,
 per-pass status and measurements, per-analyzer elapsed time and invocation counts, analyzer timing averages with each
-pass retained, per-pass entity counts and oracle exact/provisional/body-mismatch/missing totals, and average entity
-counts. Per-analyzer summary time subtracts the measured
+pass retained, per-pass entity counts and oracle exact/provisional/body-mismatch/no-return-mismatch/missing totals, and
+average entity counts. Per-analyzer summary time subtracts the measured
 synchronous oracle/progress callback duration from the manager callback duration; both raw and adjusted values are kept
-for review. If the hard-timeout watchdog must exit a non-cooperative analyzer, it writes a partial failed summary from the
-latest synchronized progress snapshot. It does not contain full analyzer result collections.
+for review. If the hard-timeout watchdog must exit a non-cooperative analyzer, it writes a compact failed summary using
+only run metadata that is stable while analysis is active, then terminates the process. The summary includes the input
+identity, time limit, timeout diagnostic, and explicit null values for live measurements that cannot be read safely;
+the progress JSON retains the latest detailed analyzer, artifact, and oracle checkpoint.
 
 Both files can be redirected independently:
 
@@ -282,8 +335,10 @@ The five implementation files are listed below; [the test CMake file](../CMakeLi
 the root [build.bat](../../../../build.bat) selects it without adding it to the default `all` build.
 
 The executable links to the analyzer library defined by the [parent analyzer CMake file](../../CMakeLists.txt) and uses
-the existing [`nlohmann_json`](../../../../vcpkg.json) vcpkg dependency to parse profile and report JSON. The runner uses the shared
-[OpenTelemetry C++ API](../../../../observability/cpp/telemetry.cppm) for benchmark and pass spans. The ordinary
+the existing [`nlohmann_json`](../../../../vcpkg.json) vcpkg dependency to parse profile and report JSON. The process
+entry point initializes the shared [OpenTelemetry C++ API](../../../../observability/cpp/telemetry.cppm) before the
+runner creates benchmark and pass spans, then flushes providers on exit. Set `OTEL_EXPORTER_OTLP_ENDPOINT` when the
+collector is not at the SDK default. The ordinary
 analyzer integration coverage remains in [analyzer_global_integration_tests.cppm](../analyzer_global_integration_tests.cppm);
 the CLI is verified as a standalone process because its primary contract includes terminal rendering, file output, and
 real-time oracle entry checks with body-candidate tracking.

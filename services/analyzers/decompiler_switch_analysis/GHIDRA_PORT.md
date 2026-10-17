@@ -7,12 +7,23 @@ with fixture verification in [`tests/decompiler_switch_analysis_tests.cppm`](tes
 
 ## Status
 
-- **Runtime optimization, behavior preserved:** before native decompilation, the analyzer checks whether the candidate's
-  bounded entry-to-end interval contains an instruction already listed as an indirect branch. The recovery path later
-  requires that same listing evidence before it can add switch references, so candidates without it are skipped.
-  TRACE spans report the number excluded by this gate.
+- **Complete:** Uses Ghidra's `AnalysisPriority.CODE_ANALYSIS` priority (`400`). The previous native value (`902`)
+  placed switch recovery behind late byte analysis and let repeated speculative events postpone it until cancellation.
+  The priority contract is covered by `DecompilerSwitchAnalysis.UsesGhidraCodeAnalysisPriority`.
+- **Runtime optimization, behavior preserved:** each invocation scans the instruction listing once to build a sorted
+  index of indirect-branch starts. Candidate functions use lower-bound lookups over their exact body intervals, so
+  instruction membership in gaps is not widened and functions with no listed branch avoid decompilation. When a
+  recovered switch decodes new case instructions, the index is refreshed once before the analyzer checks the same
+  function's remaining branches. Bounded progress reports candidate functions examined and instruction records read.
+  This replaces a repeated full-listing scan for every candidate while preserving the original branch selection rule.
+- **Measured issue and resolution:** the 20-minute GTA5 correctness run exposed that the previous implementation
+  traversed all 6,185,189 instruction records for each of 146,358 candidate functions. Grafana showed 17.7 minutes in
+  the DSA callback, only five native decompilation attempts, no recovered tables, and no output changes before timeout.
+  The indexed lookup and regression coverage address this multiplicative scan; the full oracle pass must be rerun to
+  confirm behavior and completion.
 - **Complete:** Runs a separate bounded native decompilation for every listed indirect branch in the exact owning body. It accepts structured table destinations only when `RecoveredJumpTableDescription.branch_address` matches that branch, so C switch labels from another dispatch cannot be attributed to it.
 - **Complete:** Persists every accepted table destination as an analysis-source computed-jump reference and the observable `switchD` label, rebuilding the owner body after each table so later probes use current ranges. The function's one-time recovery flag is set only after all known branches finish without cancellation or exception.
+- **Complete:** `DecompilerSwitchAnalysis.MatchesGhidraBodyRangesForIntegrationSwitchFunctions` compares the recovered ranges for two integration-image switch functions with `functions.json` oracle ranges. Its focused context seeds the neighboring `memcpy_repmovs` function first, matching the manager's PE exception-table boundary setup so `memcpy` cannot claim the adjacent function's bytes.
 - **Intentional difference:** Does not use printed C labels or whole-function control-flow text as fallback evidence for an individual branch. Those artifacts can describe another dispatch in the same function; a missing structured table is skipped until branch-specific target evidence exists. This can omit tables the native decompiler cannot structure.
 - **Runtime optimization, behavior preserved:** each analyzer invocation now decompiles only distinct function entries
   named by that invocation's function-added or function-changed events. The previous implementation revisited every

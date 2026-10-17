@@ -53,11 +53,32 @@ namespace {
     return previous->second.size != 0U && address - previous->first < previous->second.size;
 }
 
+/// Finds the existing non-overlapping data object that owns one address.
+/// @param context Listing whose ordered data map supplies the owner.
+/// @param address Byte address to check; ownership is determined by the object's complete byte range.
+/// @param range_checks Counter incremented once for analyzer aggregate telemetry.
+/// @return Pointer to the owning object, or null when the address is undefined; the pointer remains valid until the
+/// context's data map is mutated.
+[[nodiscard]] const DataObject* data_object_covering(AnalysisContext& context, Address address,
+                                                      std::size_t& range_checks) {
+    ++range_checks;
+    const auto& data = context.data();
+    const auto next = data.upper_bound(address);
+    if (next == data.begin()) {
+        return nullptr;
+    }
+    const auto previous = std::prev(next);
+    return previous->second.size != 0U && address - previous->first < previous->second.size ? &previous->second
+                                                                                            : nullptr;
+}
+
 /// Returns the first byte immediately after a function body when it is undefined.
 /// @param context Mutable listing state used for exact code and data membership checks.
 /// @param function Function whose highest body range supplies the candidate boundary.
 /// @param range_checks Counter incremented by every code/data membership query.
-/// @return Boundary address and byte value, or no value for empty, overflowing, defined, or unreadable boundaries.
+/// @return Boundary address and byte value, or no value for empty, overflowing, non-alignment-defined, or unreadable
+/// boundaries. Previously condensed alignment samples remain visible to Auto mode so its winner does not drift to a
+/// different byte pattern on an explicit repeat-analysis pass.
 [[nodiscard]] std::optional<std::pair<Address, std::uint8_t>> first_filler_byte(AnalysisContext& context,
                                                                                 const Function& function,
                                                                                 std::size_t& range_checks) {
@@ -71,7 +92,12 @@ namespace {
         return std::nullopt;
     }
     const Address address = end + 1U;
-    if (is_defined(context, address, range_checks)) {
+    ++range_checks;
+    if (context.instruction_range_overlaps(address, address)) {
+        return std::nullopt;
+    }
+    const DataObject* existing_data = data_object_covering(context, address, range_checks);
+    if (existing_data != nullptr && !existing_data->alignment) {
         return std::nullopt;
     }
     const auto byte = context.image().read_byte(address);
@@ -112,10 +138,12 @@ namespace {
 
 } // namespace
 
-/// Returns the late byte-analysis priority and function/data event contract.
+/// Returns the late priority and source events used by Ghidra's BYTE_ANALYZER task list.
+/// @return Descriptor scheduled for newly added memory and external address sets; listing changes do not self-trigger it.
 AnalyzerDescriptor CondenseFillerBytesAnalyzer::descriptor() const {
-    return {
-        "Condense Filler Bytes", 905, {EventKind::memory_added, EventKind::function_added, EventKind::data_added}, {}};
+    // Ghidra routes memory-block and external additions to BYTE_ANALYZER tasks. Function/data listing mutations use
+    // separate queues; subscribing here would let this analyzer's own alignment data recursively rescan every function.
+    return {"Condense Filler Bytes", 905, {EventKind::memory_added, EventKind::external_added}, {}};
 }
 
 /// Determines the dominant filler byte and records alignment data over matching runs.

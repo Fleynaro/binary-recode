@@ -5,7 +5,6 @@ module;
 export module subroutine_references_tests;
 
 import analyzer;
-import analyzer_disassemble_entry_points;
 import analyzer_subroutine_references;
 import analyzer_test_support;
 import std;
@@ -81,25 +80,6 @@ struct ExpectedCall {
     return result;
 }
 
-/// Materializes every executable byte in the fixture, matching the explicit
-/// `DisassembleCommand` preparation performed by the original Ghidra harness.
-/// This exhaustive setup belongs to the oracle fixture, not to the production
-/// Disassemble Entry Points analyzer.
-void prepare_fixture_listing(AnalysisContext& context) {
-    for (const auto& region : context.image().memory_regions()) {
-        if (!region.executable || region.size == 0U) {
-            continue;
-        }
-        const Address end = region.start + region.size - 1U;
-        for (Address address = region.start;; ++address) {
-            static_cast<void>(context.disassemble(address));
-            if (address == end) {
-                break;
-            }
-        }
-    }
-}
-
 /// Returns whether a native reference is one of the call-reference categories
 /// that FunctionAnalyzer's ReferenceType.isCall() accepts.
 [[nodiscard]] bool is_call_reference(const Reference& reference) {
@@ -164,7 +144,7 @@ TEST(SubroutineReferencesIntegrationTest, MatchesGhidraDeltaAndCreatesBodiesSync
     prepare_fixture_listing(context);
 
     AutoAnalysisManager manager(context);
-    manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
+    // Seed provider functions without running EntryPointAnalyzer, which the matching Ghidra harness leaves disabled.
     ASSERT_TRUE(manager.analyze().completed);
 
     // This is the exact pre-target boundary used by run_ghidra.py.  The first
@@ -221,7 +201,6 @@ TEST(SubroutineReferencesIntegrationTest, RepeatedAnalysisIsIdempotent) {
     prepare_fixture_listing(context);
 
     AutoAnalysisManager manager(context);
-    manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
     manager.register_analyzer(std::make_unique<SubroutineReferencesAnalyzer>());
     ASSERT_TRUE(manager.analyze().completed);
     const auto first_bodies = body_snapshot(context);
@@ -233,6 +212,42 @@ TEST(SubroutineReferencesIntegrationTest, RepeatedAnalysisIsIdempotent) {
     EXPECT_EQ(context.references().size(), first_reference_count);
     EXPECT_EQ(context.functions().size(), first_function_count);
     expect_fixture_calls(context);
+}
+
+/// Verifies FunctionAnalyzer ignores reference-only notifications and still creates a target on added call code.
+TEST(SubroutineReferencesIntegrationTest, DiscoversTargetsOnlyFromAddedCodeEvents) {
+    auto context = load_fixture("disassemble_entry_points");
+    context.options().seed_provider_functions = false;
+    context.options().disassemble_entry_points = false;
+    context.options().subroutine_references = true;
+
+    const auto region = std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                                     [](const pe::MemoryRegion& item) { return item.executable; });
+    ASSERT_NE(region, context.image().memory_regions().end());
+    const Address call_source = region->start + 0x180U;
+    const Address target = call_source + 0x20U;
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(call_source, sleigh_runtime::FlowKind::call, target, true, false)));
+    ASSERT_TRUE(context.define_instruction(
+        synthetic_instruction(target, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
+    ASSERT_TRUE(std::any_of(context.references().begin(), context.references().end(), [&](const Reference& reference) {
+        return reference.source == call_source && reference.target == target &&
+               reference.kind == ReferenceKind::unconditional_call;
+    }));
+    ASSERT_FALSE(context.function_at(target));
+
+    SubroutineReferencesAnalyzer analyzer;
+    CancellationToken cancellation;
+    const std::array reference_only_event{AnalysisEvent{EventKind::reference_added, {call_source}}};
+    analyzer.analyze(context, reference_only_event, cancellation);
+    EXPECT_FALSE(context.function_at(target))
+        << "Ghidra's FunctionAnalyzer runs on added instructions, not on later reference-only notifications";
+
+    const std::array code_added_event{AnalysisEvent{EventKind::code_added, {call_source}}};
+    analyzer.analyze(context, code_added_event, cancellation);
+    EXPECT_NE(context.function_at(target), nullptr)
+        << "a code-added event must still discover a materialized direct call target";
+    EXPECT_EQ(analyzer.descriptor().triggers, (std::set<EventKind>{EventKind::code_added}));
 }
 
 /// Verifies computed calls with concrete destinations, conditional calls, and

@@ -12,13 +12,21 @@ Ports the instruction-side behavior of `OperandReferenceAnalyzer` from
 - Consumers: data references and downstream state observers.
 
 LOAD/STORE memory operations and RAM COPY input/output varnodes are resolved
-only when their p-code values are concrete and mapped. References retain their
-read/write direction, operand index, and existing stronger provenance. Exact
-code events scope the scan; constant/external changes currently refresh the
-pass broadly. The implementation does not create functions from data operands,
-and duplicate references are retained only once. This is a partial port: string,
-pointer, relocation, table, subroutine, external-flow, and delayed-disassembly
-families from Ghidra remain pending.
+only when their p-code values are concrete and mapped. Address-valued operands
+also retain a data reference when they are not control-flow operands. References
+retain their read/write direction, operand index, and existing stronger
+provenance. Unspecified-access references to executable bytes pass a bounded
+Ghidra-style pseudo-subroutine check and may trigger flow disassembly; the
+Reference analyzer deliberately leaves function creation to later code-added
+consumers. Exact code events scope the scan; constant/external changes currently
+refresh the pass broadly. This remains a partial port: strings, pointer data,
+relocations, address and switch tables, external-flow repair, and Ghidra's full
+pseudo-disassembler context behavior are not transferred.
+
+The focused tests cover exact operand references, event scope, validated
+address-target disassembly without premature function creation, read-access
+rejection, and repeat-analysis idempotence. Run them with
+`build.bat analyzer --test --gtest_filter=ReferenceAnalyzerTest.*:AnalyzerPipelineTest.MaterializesMemoryReferences:AnalyzerPipelineTest.ReAnalyzeAllIsIdempotentForExistingListing`.
 
 Golden evidence: [`tests/data/`](tests/data/) and
 [`../data_reference/tests/data/`](../data_reference/tests/data/).

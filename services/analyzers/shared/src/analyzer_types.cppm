@@ -54,6 +54,10 @@ enum class EventKind : std::uint8_t {
     function_changed,
     flow_changed,
     constant_added,
+    /// A local function's primary name or name source changed, without conflating the update with body mutations.
+    function_name_changed,
+    /// A function's address-set body changed and may need function-scope analyzers to revisit its entry.
+    function_body_changed,
 };
 
 /// Carries one committed mutation to synchronous observers without allocating an address vector.
@@ -82,6 +86,8 @@ struct AnalysisEvent {
     std::uint64_t source_event_count{1U};
     /// Sequence of the last represented mutation; zero means a coalesced batch's end is unknown.
     std::uint64_t last_sequence{};
+    /// Inclusive memory blocks covered by a bulk memory-added event; point seeds leave this empty.
+    std::vector<AddressRange> memory_ranges;
 };
 
 /// Describes the observable kind of a reference in the native listing model.
@@ -224,7 +230,7 @@ struct Function {
     std::vector<StackVariable> stack_variables;
     bool external{};
     bool no_return{};
-    /// Inclusive PE-provider traversal limit, extended through validated AMD64 chained body fragments.
+    /// Inclusive PE unwind-row end, extended through validated AMD64 chained fragments and retained as metadata.
     std::optional<Address> provider_end;
     bool thunk{};
     std::uint32_t stack_frame_size{};
@@ -509,6 +515,8 @@ struct AnalysisOptions {
     bool create_only_thunks{};
     bool create_stack_parameters{};
     std::uint32_t non_return_threshold{3};
+    /// Worker count for the immutable discovered no-return evidence scan; one preserves the serial reference path.
+    std::size_t non_returning_evidence_workers{1};
     std::size_t maximum_disassembly_instructions{100000};
     std::size_t maximum_events{1000000};
     std::filesystem::path pattern_root;
@@ -527,8 +535,10 @@ struct AnalysisOptions {
     bool embedded_media{true};
     bool external_entry_references{true};
     bool function_id{true};
+    /// Keeps the legacy DIA-backed reader opt-in because the raw universal reader is the portable default.
     bool pdb_msdia{};
-    bool pdb_universal{};
+    /// Imports a matching local PDB by default, as Ghidra's PDB Universal analyzer does.
+    bool pdb_universal{true};
     bool shared_return_calls{true};
     bool shared_return_assume_contiguous_functions_only{true};
     bool shared_return_allow_conditional_jumps{};
@@ -558,6 +568,8 @@ struct AnalysisOptions {
     std::uint32_t address_table_pointer_shift{};
     std::uint64_t address_table_minimum_pointer_address{0x1024};
     std::uint32_t address_table_maximum_distance{0xffffff};
+    /// Worker limit for read-only address-table snapshot indexes; one preserves the serial baseline.
+    std::size_t address_table_index_workers{1};
     /// Creates one analysis bookmark per accepted table, matching AddressTableAnalyzer's default-on option.
     bool address_table_create_bookmarks{true};
     bool address_table_auto_label{};

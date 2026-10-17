@@ -5,6 +5,11 @@ The analyzer samples the first undefined byte after each known function,
 selects the most frequent value in Auto mode, counts contiguous undefined bytes,
 and records matching runs as `alignment` data objects.
 
+The scheduling contract mirrors Ghidra's `BYTE_ANALYZER`: new memory blocks and
+external addresses trigger the pass. Function and data listing changes use
+separate Ghidra task lists, so alignment data created by this pass cannot
+schedule another whole-program boundary scan.
+
 Boundary membership checks use the shared exact instruction-range query and a lower-bound lookup in the ordered data
 map, so scanning each function does not traverse the full instruction and data listings. The first pass samples every
 function; the materialization pass reuses those saved boundaries and visits only samples matching the selected filler

@@ -64,6 +64,8 @@ namespace {
 struct IncomingReferenceIndex {
     /// Destinations of all references, used to split runs at referenced interior table cells.
     std::unordered_set<Address> destinations;
+    /// Sorted distinct reference destinations used for logarithmic next-boundary queries.
+    std::vector<Address> sorted_destinations;
     /// Destinations reached by instruction fall-through, which Ghidra rejects as pointer targets.
     std::unordered_set<Address> fallthrough_destinations;
     /// Function-interior destinations with a data or direct-jump reference, allowed as shared routines.
@@ -88,6 +90,8 @@ struct TableScanCounters {
     std::size_t distance_rejections{};
     /// Entries accepted before a stable boundary or rejection ended a run.
     std::size_t accepted_targets{};
+    /// Candidate runs that queried the sorted reference index for their next boundary.
+    std::size_t reference_boundary_queries{};
 };
 
 /// Holds the optional byte index associated with one primary address table.
@@ -158,16 +162,92 @@ struct ListingRangeIndex {
     }
 };
 
-/// Holds a snapshot of code and data ranges for the analyzer's repeated listing-conflict checks.
+/// Tracks byte coverage added after the initial listing snapshot through sparse 4 KiB page bitmaps.
+struct ListingByteCoverageIndex {
+    /// Number of program bytes represented by one sparse bitmap page.
+    static constexpr Address page_size = 0x1000U;
+    /// Number of 64-bit words required to represent one 4 KiB page exactly.
+    static constexpr std::size_t words_per_page = static_cast<std::size_t>(page_size / 64U);
+    /// Bitmap words for one page; a set bit means the byte belongs to a dynamically added listing range.
+    using PageBits = std::array<std::uint64_t, words_per_page>;
+
+    /// Sparse map from page number to byte-coverage bits added after the initial range snapshot.
+    std::unordered_map<Address, PageBits> pages;
+
+    /// Adds an inclusive address range to the sparse byte-coverage map.
+    /// @param start First covered address.
+    /// @param end Last covered address; must be greater than or equal to `start`.
+    /// @return True when the range was accepted; false when its bounds are reversed.
+    bool add_range(Address start, Address end) {
+        if (end < start) {
+            return false;
+        }
+        const Address first_page = start / page_size;
+        const Address last_page = end / page_size;
+        for (Address page = first_page;; ++page) {
+            const auto [page_entry, inserted] = pages.try_emplace(page, PageBits{});
+            static_cast<void>(inserted);
+            const std::size_t first_byte = page == first_page ? static_cast<std::size_t>(start % page_size) : 0U;
+            const std::size_t last_byte = page == last_page ? static_cast<std::size_t>(end % page_size)
+                                                            : static_cast<std::size_t>(page_size - 1U);
+            const std::size_t first_word = first_byte / 64U;
+            const std::size_t last_word = last_byte / 64U;
+            for (std::size_t word = first_word; word <= last_word; ++word) {
+                std::uint64_t mask = std::numeric_limits<std::uint64_t>::max();
+                if (word == first_word) {
+                    mask &= mask << (first_byte % 64U);
+                }
+                if (word == last_word && last_byte % 64U != 63U) {
+                    mask &= (std::uint64_t{1} << (last_byte % 64U + 1U)) - 1U;
+                }
+                page_entry->second[word] |= mask;
+            }
+            if (page == last_page) {
+                break;
+            }
+        }
+        return true;
+    }
+
+    /// Reports whether an address belongs to any dynamically indexed range.
+    /// @param address Program address to test.
+    /// @return True when the corresponding byte bit is set.
+    [[nodiscard]] bool contains(Address address) const {
+        const auto page = pages.find(address / page_size);
+        if (page == pages.end()) {
+            return false;
+        }
+        const std::size_t byte = static_cast<std::size_t>(address % page_size);
+        return (page->second[byte / 64U] & (std::uint64_t{1} << (byte % 64U))) != 0U;
+    }
+};
+
+/// Holds code, data, and table ownership indexes for the analyzer's repeated listing-conflict checks.
 struct ListingConflictIndex {
     /// Existing instruction code units, including synthetic overlapping units from adapters and tests.
     ListingRangeIndex instructions;
     /// Existing data units with their undefined and pointer classifications.
     ListingRangeIndex data;
+    /// Existing table bodies, including optional secondary-index bytes, retained as exact inclusive ranges.
+    ListingRangeIndex address_tables;
+    /// Instruction bytes decoded after the initial snapshot while valid table targets are disassembled.
+    ListingByteCoverageIndex added_instruction_bytes;
+    /// Pointer bytes materialized after the initial snapshot by accepted address tables.
+    ListingByteCoverageIndex added_pointer_data_bytes;
+    /// Address-table body bytes added during this scan, used to avoid rediscovering shifted starts within them.
+    ListingByteCoverageIndex added_address_table_bytes;
 
-    /// Rebuilds the snapshot after table materialization or destination disassembly changes the listing.
+    /// Rebuilds both listing snapshots once before candidate scanning begins.
     /// @param context Current analysis state whose listing maps supply the indexed ranges.
     void rebuild(const AnalysisContext& context) {
+        rebuild_instructions(context);
+        rebuild_data(context);
+        rebuild_address_tables(context);
+    }
+
+    /// Rebuilds the initial instruction snapshot before candidate scanning begins.
+    /// @param context Current analysis state whose instruction map supplies the indexed ranges.
+    void rebuild_instructions(const AnalysisContext& context) {
         instructions.ranges.clear();
         instructions.ranges.reserve(context.instructions().size());
         for (const auto& [start, record] : context.instructions()) {
@@ -179,7 +259,11 @@ struct ListingConflictIndex {
             instructions.ranges.push_back(ListingRange{start, start + length - 1U, false, false});
         }
         instructions.finalize();
+    }
 
+    /// Rebuilds the initial data snapshot before candidate scanning begins.
+    /// @param context Current analysis state whose data map supplies the indexed ranges.
+    void rebuild_data(const AnalysisContext& context) {
         data.ranges.clear();
         data.ranges.reserve(context.data().size());
         for (const auto& [start, object] : context.data()) {
@@ -194,6 +278,75 @@ struct ListingConflictIndex {
         data.finalize();
     }
 
+    /// Rebuilds the initial table-body snapshot before candidate scanning begins.
+    /// @param context Current analysis state whose address-table records define previously owned table bytes.
+    /// @return No direct value; the sorted snapshot is available to candidate ownership queries.
+    void rebuild_address_tables(const AnalysisContext& context) {
+        address_tables.ranges.clear();
+        address_tables.ranges.reserve(context.address_tables().size());
+        for (const auto& table : context.address_tables()) {
+            if (table.entry_size == 0U ||
+                table.targets.size() > std::numeric_limits<std::uint64_t>::max() / table.entry_size) {
+                continue;
+            }
+            const auto primary_size = static_cast<std::uint64_t>(table.targets.size()) * table.entry_size;
+            const auto secondary_size = static_cast<std::uint64_t>(table.secondary_index_values.size());
+            if (primary_size == 0U || secondary_size > std::numeric_limits<std::uint64_t>::max() - primary_size) {
+                continue;
+            }
+            const auto total_size = primary_size + secondary_size;
+            if (total_size - 1U > std::numeric_limits<Address>::max() - table.address) {
+                continue;
+            }
+            address_tables.ranges.push_back(
+                ListingRange{table.address, table.address + total_size - 1U, false, false});
+        }
+        std::sort(address_tables.ranges.begin(), address_tables.ranges.end(),
+                  [](const ListingRange& left, const ListingRange& right) { return left.start < right.start; });
+        address_tables.finalize();
+    }
+
+    /// Records one instruction range inserted by a flow traversal after the initial snapshot.
+    /// @param start Start address of the newly decoded instruction.
+    /// @param length Instruction length in bytes; zero and overflowing ranges are rejected.
+    /// @return True when its byte range was indexed; false for invalid bounds.
+    [[nodiscard]] bool add_instruction(Address start, std::uint32_t length) {
+        if (length == 0U || static_cast<Address>(length - 1U) > std::numeric_limits<Address>::max() - start) {
+            return false;
+        }
+        return added_instruction_bytes.add_range(start, start + static_cast<Address>(length - 1U));
+    }
+
+    /// Records pointer-data bytes created by one accepted address table.
+    /// @param start First pointer-cell byte in the table.
+    /// @param byte_length Total pointer-cell byte count; zero and overflowing ranges are rejected.
+    /// @return True when the complete range was indexed; false for invalid bounds.
+    [[nodiscard]] bool add_pointer_data(Address start, std::uint64_t byte_length) {
+        if (byte_length == 0U || byte_length - 1U > std::numeric_limits<Address>::max() - start) {
+            return false;
+        }
+        return added_pointer_data_bytes.add_range(start, start + byte_length - 1U);
+    }
+
+    /// Records a table body accepted during the active scan so nested starts cannot claim its bytes again.
+    /// @param start First byte of the primary pointer array.
+    /// @param byte_length Combined primary and recognized secondary-index byte count.
+    /// @return True when the complete range was indexed; false when its bounds overflow.
+    [[nodiscard]] bool add_address_table(Address start, std::uint64_t byte_length) {
+        if (byte_length == 0U || byte_length - 1U > std::numeric_limits<Address>::max() - start) {
+            return false;
+        }
+        return added_address_table_bytes.add_range(start, start + byte_length - 1U);
+    }
+
+    /// Reports whether an address is owned by an existing or newly accepted table body.
+    /// @param address Candidate address to check against primary and secondary table bytes.
+    /// @return True when the address belongs to any retained table body.
+    [[nodiscard]] bool contains_address_table(Address address) const {
+        return address_tables.contains_if(address, [](const ListingRange&) { return true; }) ||
+               added_address_table_bytes.contains(address);
+    }
+
     /// Reports whether a candidate overlaps code or data that the address-table rules cannot reuse.
     /// @param address Candidate pointer-cell or table-start address.
     /// @param allow_data_pointer Whether existing pointer units are permitted as table cells.
@@ -201,6 +354,14 @@ struct ListingConflictIndex {
     [[nodiscard]] bool conflicts_with_listing(Address address, bool allow_data_pointer) const {
         if (instructions.contains_if(address, [](const ListingRange&) { return true; })) {
             return true;
+        }
+        if (added_instruction_bytes.contains(address)) {
+            return true;
+        }
+        // New table bytes are all pointer data; preserve the pointer-sharing policy without rebuilding the initial
+        // listing snapshot after every accepted table.
+        if (added_pointer_data_bytes.contains(address)) {
+            return !allow_data_pointer;
         }
         return data.contains_if(address, [&](const ListingRange& range) {
             return !range.undefined_data && (!allow_data_pointer || !range.pointer_data);
@@ -211,14 +372,16 @@ struct ListingConflictIndex {
     /// @param address Destination address to check against existing instruction bytes.
     /// @return True when an instruction range covers the address.
     [[nodiscard]] bool contains_instruction(Address address) const {
-        return instructions.contains_if(address, [](const ListingRange&) { return true; });
+        return instructions.contains_if(address, [](const ListingRange&) { return true; }) ||
+               added_instruction_bytes.contains(address);
     }
 
     /// Reports whether any existing data unit contains an address, including undefined placeholders.
     /// @param address Destination address to check against existing data bytes.
     /// @return True when a data range covers the address.
     [[nodiscard]] bool contains_data(Address address) const {
-        return data.contains_if(address, [](const ListingRange&) { return true; });
+        return data.contains_if(address, [](const ListingRange&) { return true; }) ||
+               added_pointer_data_bytes.contains(address);
     }
 };
 
@@ -234,25 +397,6 @@ struct ListingConflictIndex {
         value |= static_cast<std::uint64_t>((*bytes)[index]) << (index * 8U);
     }
     return value;
-}
-
-/// Reports whether an address is already owned by a validated table or its retained byte index.
-/// @param context Analysis state containing previously accepted address tables.
-/// @param address Candidate source address being checked.
-/// @return True when the address lies in an existing table's primary entries or secondary index.
-[[nodiscard]] bool belongs_to_existing_table(const AnalysisContext& context, Address address) {
-    for (const auto& table : context.address_tables()) {
-        if (address < table.address || table.entry_size == 0U ||
-            table.targets.size() > std::numeric_limits<std::uint64_t>::max() / table.entry_size) {
-            continue;
-        }
-        const auto primary_size = static_cast<std::uint64_t>(table.targets.size()) * table.entry_size;
-        const auto total_size = primary_size + table.secondary_index_values.size();
-        if (address - table.address < total_size) {
-            return true;
-        }
-    }
-    return false;
 }
 
 /// Applies Ghidra's executable-listing and one-instruction pseudo-disassembly checks to a table destination.
@@ -305,16 +449,12 @@ struct ListingConflictIndex {
     return false;
 }
 
-/// Reports whether a relocation exists at a pointer cell.
-[[nodiscard]] bool has_relocation_at(const AnalysisContext& context, Address address) {
-    for (const auto& block : context.image().relocations()) {
-        for (const auto& relocation : block.entries) {
-            if (relocation.target_va == address) {
-                return true;
-            }
-        }
-    }
-    return false;
+/// Reports whether a sorted relocation index contains a pointer cell.
+/// @param relocation_addresses Sorted preferred virtual addresses of parsed relocation cells.
+/// @param address Pointer cell whose relocation status must match Ghidra's relocation-table guard.
+/// @return True when the address has a parsed relocation entry.
+[[nodiscard]] bool has_relocation_at(std::span<const Address> relocation_addresses, Address address) {
+    return std::binary_search(relocation_addresses.begin(), relocation_addresses.end(), address);
 }
 
 /// Converts an address to a deterministic table-label suffix.
@@ -331,27 +471,35 @@ struct ListingConflictIndex {
 /// @param pointer_size Width in bytes of each stored pointer.
 /// @param options Candidate distance, pointer-alignment, and offcut policy.
 /// @param relocation_backed Whether the image has relocation entries requiring per-cell validation.
+/// @param relocation_addresses Sorted relocation cells used to validate the candidate without rescanning all blocks.
 /// @param references Indexed incoming references used for candidate and target validation.
-/// @param listing Indexed instruction and data ranges used to reject conflicting candidate cells.
+/// @param listing Indexed instruction, data, and table ranges used to reject conflicting candidate cells.
 /// @param cancellation Token used to stop long candidate scans promptly.
 /// @param counters Optional aggregate counters updated for each inspected pointer cell.
+/// @param report_progress Emits an aggregate checkpoint only when the scan reaches its logging interval.
 /// @return Absolute mapped targets accepted before the first invalid or referenced interior cell.
 [[nodiscard]] std::vector<Address> read_table(const AnalysisContext& context, Address start,
                                               const pe::MemoryRegion& region, std::uint32_t pointer_size,
                                               const AnalysisOptions& options, bool relocation_backed,
+                                              std::span<const Address> relocation_addresses,
                                               const IncomingReferenceIndex& references,
                                               const ListingConflictIndex& listing,
-                                              CancellationToken& cancellation, TableScanCounters* counters = nullptr) {
+                                              CancellationToken& cancellation, TableScanCounters* counters,
+                                              const std::function<void()>& report_progress) {
     std::vector<Address> targets;
     Address cursor = start;
     std::optional<Address> previous;
     while (!cancellation.is_cancelled()) {
         if (counters != nullptr) {
             ++counters->cells_considered;
+            // A single long pointer run can remain inside this loop long enough to hide outer-loop progress.
+            if ((counters->cells_considered & 0xFFFU) == 0U) {
+                report_progress();
+            }
         }
         // Reanalysis events include the pointer data just created by this pass. Treat those
         // bytes as owned table storage instead of rediscovering shifted overlapping runs.
-        if (cursor != start && belongs_to_existing_table(context, cursor)) {
+        if (cursor != start && listing.contains_address_table(cursor)) {
             break;
         }
         const auto offset = cursor - region.start;
@@ -362,7 +510,8 @@ struct ListingConflictIndex {
             if (counters != nullptr) ++counters->listing_conflicts;
             break;
         }
-        if (options.address_table_relocation_guide && relocation_backed && !has_relocation_at(context, cursor)) {
+        if (options.address_table_relocation_guide && relocation_backed &&
+            !has_relocation_at(relocation_addresses, cursor)) {
             if (counters != nullptr) ++counters->relocation_rejections;
             break;
         }
@@ -423,8 +572,15 @@ struct ListingConflictIndex {
             }
         };
         if (candidate_end) {
-            for (const auto& reference : context.references()) {
-                consider_boundary(reference.target);
+            if (counters != nullptr) {
+                ++counters->reference_boundary_queries;
+            }
+            // AddressTable.getEntry() asks for the next destination after this cell. Searching the ordered snapshot
+            // avoids rescanning millions of unrelated references for every relocation candidate.
+            const auto next_reference = std::upper_bound(references.sorted_destinations.begin(),
+                                                         references.sorted_destinations.end(), start);
+            if (next_reference != references.sorted_destinations.end()) {
+                consider_boundary(*next_reference);
             }
             for (const auto& symbol : context.symbols()) {
                 consider_boundary(symbol.address);
@@ -639,9 +795,20 @@ void CreateAddressTablesAnalyzer::analyze(AnalysisContext& context, std::span<co
         return;
     }
     const std::uint32_t pointer_size = context.image().optional_header().pe32_plus ? 8U : 4U;
-    const bool relocation_backed =
-        std::any_of(context.image().relocations().begin(), context.image().relocations().end(),
-                    [](const auto& block) { return !block.entries.empty(); });
+    std::vector<Address> relocation_addresses;
+    bool relocation_backed = false;
+    for (const auto& block : context.image().relocations()) {
+        for (const auto& relocation : block.entries) {
+            relocation_backed = true;
+            relocation_addresses.push_back(relocation.target_va);
+        }
+    }
+    std::sort(relocation_addresses.begin(), relocation_addresses.end());
+    relocation_addresses.erase(std::unique(relocation_addresses.begin(), relocation_addresses.end()),
+                               relocation_addresses.end());
+    // Ghidra rejects every unrelocated pointer cell when a nonempty relocation table is present, so those cells
+    // cannot begin an accepted table either. Restricting starts to this sorted index preserves the acceptance rule.
+    const bool relocation_indexed_scan = context.options().address_table_relocation_guide && relocation_backed;
     const std::uint32_t table_alignment = std::max<std::uint32_t>(1U, context.options().address_table_alignment);
     span.attribute("recode.analyzer.pointer_width_bytes", static_cast<std::int64_t>(pointer_size));
     span.attribute("recode.analyzer.table_alignment", static_cast<std::int64_t>(table_alignment));
@@ -650,6 +817,8 @@ void CreateAddressTablesAnalyzer::analyze(AnalysisContext& context, std::span<co
     span.attribute("recode.analyzer.maximum_target_distance",
                    static_cast<std::int64_t>(context.options().address_table_maximum_distance));
     span.attribute("recode.analyzer.relocation_evidence_present", relocation_backed);
+    span.attribute("recode.analyzer.relocation_indexed_scan", relocation_indexed_scan);
+    span.attribute("recode.analyzer.relocation_cell_count", static_cast<std::int64_t>(relocation_addresses.size()));
     std::uint64_t mapped_bytes = 0U;
     for (const auto& region : context.image().memory_regions()) {
         if (region.size > std::numeric_limits<std::uint64_t>::max() - mapped_bytes) {
@@ -664,31 +833,8 @@ void CreateAddressTablesAnalyzer::analyze(AnalysisContext& context, std::span<co
     span.attribute("recode.analyzer.mapped_bytes", static_cast<std::int64_t>(mapped_bytes));
     span.attribute("recode.analyzer.configured_minimum_entries", static_cast<std::int64_t>(configured_minimum));
     span.attribute("recode.analyzer.effective_minimum_entries", static_cast<std::int64_t>(minimum_entries));
-    IncomingReferenceIndex incoming_references;
-    std::size_t indexed_reference_count = 0U;
-    const auto refresh_reference_index = [&] {
-        // AnalysisContext appends references as instructions are discovered, so only new targets need indexing.
-        const auto& references = context.references();
-        while (indexed_reference_count < references.size()) {
-            const auto& reference = references[indexed_reference_count];
-            incoming_references.destinations.insert(reference.target);
-            if (reference.kind == ReferenceKind::fallthrough) {
-                incoming_references.fallthrough_destinations.insert(reference.target);
-            } else if (reference.kind == ReferenceKind::data || reference.kind == ReferenceKind::conditional_jump ||
-                       reference.kind == ReferenceKind::unconditional_jump ||
-                       reference.flow_original_kind == ReferenceKind::conditional_jump ||
-                       reference.flow_original_kind == ReferenceKind::unconditional_jump) {
-                // Flow overrides expose the changed edge kind while preserving its original direct-jump identity.
-                incoming_references.shared_function_destinations.insert(reference.target);
-            }
-            ++indexed_reference_count;
-        }
-    };
-    refresh_reference_index();
-    ListingConflictIndex listing_conflicts;
-    listing_conflicts.rebuild(context);
-    // Ghidra's ByteAnalyzer receives an AddressSet and scans only that set. Scheduler events retain discrete seeds;
-    // only a memory-block start represents the full block in this native event model.
+    // The scheduler supplies discrete changed addresses, so determine whether any table start is even eligible
+    // before building indexes over every reference and listing item in a large program.
     std::set<std::pair<Address, Address>> scan_ranges;
     if (events.empty()) {
         for (const auto& region : context.image().memory_regions()) {
@@ -715,7 +861,7 @@ void CreateAddressTablesAnalyzer::analyze(AnalysisContext& context, std::span<co
         }
     }
     span.attribute("recode.analyzer.scan_range_count", static_cast<std::int64_t>(scan_ranges.size()));
-    std::uint64_t scanned_address_count = 0;
+    std::uint64_t scanned_address_count = 0U;
     for (const auto& [range_start, range_end] : scan_ranges) {
         const std::uint64_t range_size = range_end - range_start + 1U;
         scanned_address_count = range_size > std::numeric_limits<std::uint64_t>::max() - scanned_address_count
@@ -723,6 +869,158 @@ void CreateAddressTablesAnalyzer::analyze(AnalysisContext& context, std::span<co
                                     : scanned_address_count + range_size;
     }
     span.attribute("recode.analyzer.scan_address_count", static_cast<std::int64_t>(scanned_address_count));
+    std::uint64_t candidate_start_count = scanned_address_count;
+    if (relocation_indexed_scan) {
+        candidate_start_count = 0U;
+        for (const auto& [range_start, range_end] : scan_ranges) {
+            const auto first = std::lower_bound(relocation_addresses.begin(), relocation_addresses.end(), range_start);
+            const auto last = std::upper_bound(first, relocation_addresses.end(), range_end);
+            const auto range_count = static_cast<std::uint64_t>(last - first);
+            candidate_start_count = range_count > std::numeric_limits<std::uint64_t>::max() - candidate_start_count
+                                        ? std::numeric_limits<std::uint64_t>::max()
+                                        : candidate_start_count + range_count;
+        }
+    }
+    span.attribute("recode.analyzer.candidate_start_count", static_cast<std::int64_t>(candidate_start_count));
+    if (scan_ranges.empty() || (relocation_indexed_scan && candidate_start_count == 0U)) {
+        // With relocation guidance enabled, an unrelocated cell cannot be accepted by read_table(); an empty changed
+        // set likewise has no scan work. Returning here preserves the zero-candidate result without rebuilding
+        // whole-program reference and listing indexes for this event batch.
+        span.attribute("recode.analyzer.reference_index_skipped", true);
+        span.attribute("recode.analyzer.listing_index_skipped", true);
+        span.attribute("recode.analyzer.scanned_cells", static_cast<std::int64_t>(0));
+        span.attribute("recode.analyzer.accepted_tables", static_cast<std::int64_t>(0));
+        span.attribute("recode.analyzer.skip_reason", std::string{"no_candidate_start_in_changed_ranges"});
+        span.result("no_match");
+        telemetry::log(telemetry::Severity::debug, "analyzer",
+                       "Address table scan skipped before whole-program snapshot indexing",
+                       std::array{telemetry::Field{"recode.analyzer.result", std::string{"no_match"}},
+                                  telemetry::Field{"recode.analyzer.candidate_source",
+                                                   std::string{relocation_indexed_scan ? "relocation_index"
+                                                                                       : "address_scan"}},
+                                  telemetry::Field{"recode.analyzer.scan_address_count",
+                                                   static_cast<std::int64_t>(scanned_address_count)},
+                                  telemetry::Field{"recode.analyzer.candidate_start_count",
+                                                   static_cast<std::int64_t>(candidate_start_count)},
+                                  telemetry::Field{"recode.analyzer.relocation_cell_count",
+                                                   static_cast<std::int64_t>(relocation_addresses.size())}});
+        return;
+    }
+    IncomingReferenceIndex incoming_references;
+    std::size_t indexed_reference_count = 0U;
+    const AnalysisContext& snapshot_source = context;
+    const auto refresh_reference_index = [&] {
+        // AnalysisContext appends references as instructions are discovered, so only new targets need indexing.
+        const auto& references = snapshot_source.references();
+        bool destinations_changed = false;
+        while (indexed_reference_count < references.size()) {
+            const auto& reference = references[indexed_reference_count];
+            if (incoming_references.destinations.insert(reference.target).second) {
+                incoming_references.sorted_destinations.push_back(reference.target);
+                destinations_changed = true;
+            }
+            if (reference.kind == ReferenceKind::fallthrough) {
+                incoming_references.fallthrough_destinations.insert(reference.target);
+            } else if (reference.kind == ReferenceKind::data || reference.kind == ReferenceKind::conditional_jump ||
+                       reference.kind == ReferenceKind::unconditional_jump ||
+                       reference.flow_original_kind == ReferenceKind::conditional_jump ||
+                       reference.flow_original_kind == ReferenceKind::unconditional_jump) {
+                // Flow overrides expose the changed edge kind while preserving its original direct-jump identity.
+                incoming_references.shared_function_destinations.insert(reference.target);
+            }
+            ++indexed_reference_count;
+        }
+        if (destinations_changed) {
+            std::sort(incoming_references.sorted_destinations.begin(), incoming_references.sorted_destinations.end());
+            incoming_references.sorted_destinations.erase(
+                std::unique(incoming_references.sorted_destinations.begin(),
+                            incoming_references.sorted_destinations.end()),
+                incoming_references.sorted_destinations.end());
+        }
+    };
+    ListingConflictIndex listing_conflicts;
+    const auto requested_index_workers = std::clamp<std::size_t>(context.options().address_table_index_workers, 1U, 2U);
+    const auto available_index_workers = std::max(1U, std::thread::hardware_concurrency());
+    const auto effective_index_workers = std::min<std::size_t>(requested_index_workers, available_index_workers);
+    bool parallel_index_build = effective_index_workers > 1U;
+    span.attribute("recode.analyzer.snapshot_index_worker_count",
+                   static_cast<std::int64_t>(parallel_index_build ? 2U : 1U));
+    std::exception_ptr reference_index_error;
+    std::thread reference_index_worker;
+    if (parallel_index_build) {
+        try {
+            // Only immutable context reads happen here; each worker owns a separate index, and all table commits
+            // remain ordered on the analyzer thread after this snapshot barrier.
+            reference_index_worker = std::thread([&] {
+                try {
+                    refresh_reference_index();
+                } catch (...) {
+                    reference_index_error = std::current_exception();
+                }
+            });
+        } catch (const std::system_error&) {
+            // Resource pressure must not turn an optional speedup into an analysis failure.
+            parallel_index_build = false;
+            span.attribute("recode.analyzer.snapshot_index_worker_fallback", true);
+            telemetry::log(telemetry::Severity::warning, "analyzer",
+                           "Address table index worker could not start; using serial snapshot construction",
+                           std::array{telemetry::Field{"recode.analyzer.result", std::string{"serial_fallback"}}});
+        }
+    }
+    // Wait for both independent snapshots before the first listing mutation or candidate commit.
+    if (reference_index_worker.joinable()) {
+        std::exception_ptr listing_index_error;
+        try {
+            listing_conflicts.rebuild(snapshot_source);
+        } catch (...) {
+            listing_index_error = std::current_exception();
+        }
+        reference_index_worker.join();
+        if (reference_index_error) {
+            std::rethrow_exception(reference_index_error);
+        }
+        if (listing_index_error) {
+            std::rethrow_exception(listing_index_error);
+        }
+    } else {
+        refresh_reference_index();
+        listing_conflicts.rebuild(snapshot_source);
+    }
+    span.attribute("recode.analyzer.snapshot_index_parallel", parallel_index_build);
+    std::unordered_set<Address> existing_address_table_bookmarks;
+    existing_address_table_bookmarks.reserve(context.bookmarks().size());
+    for (const auto& bookmark : context.bookmarks()) {
+        if (bookmark.category == "Address Table") {
+            existing_address_table_bookmarks.insert(bookmark.address);
+        }
+    }
+    // Flow disassembly can introduce code ranges while the byte-address scan is active; recording them at insertion
+    // time keeps later candidates exact without repeating the full instruction-map traversal for every table.
+    const DisassemblyFlowInstructionHandler index_disassembled_instruction =
+        [&](Address address, std::uint32_t length) {
+            if (!listing_conflicts.add_instruction(address, length)) {
+                throw std::logic_error("A decoded instruction range could not be added to the address-table index.");
+            }
+        };
+    span.attribute("recode.analyzer.unique_reference_destination_count",
+                   static_cast<std::int64_t>(incoming_references.sorted_destinations.size()));
+    const auto scan_started_at = std::chrono::steady_clock::now();
+    auto next_progress_log_at = scan_started_at + std::chrono::seconds{30};
+    std::size_t progress_checkpoint_count = 0U;
+    const std::string candidate_source = relocation_indexed_scan ? "relocation_index" : "address_scan";
+    telemetry::log(telemetry::Severity::info, "analyzer", "Address table scan started",
+                   std::array{telemetry::Field{"recode.analyzer.result", std::string{"scanning"}},
+                              telemetry::Field{"recode.analyzer.candidate_source", candidate_source},
+                              telemetry::Field{"recode.analyzer.scan_address_count",
+                                               static_cast<std::int64_t>(scanned_address_count)},
+                              telemetry::Field{"recode.analyzer.candidate_start_count",
+                                               static_cast<std::int64_t>(candidate_start_count)},
+                              telemetry::Field{"recode.analyzer.relocation_cell_count",
+                                               static_cast<std::int64_t>(relocation_addresses.size())},
+                              telemetry::Field{"recode.analyzer.snapshot_index_worker_count",
+                                               static_cast<std::int64_t>(parallel_index_build ? 2U : 1U)},
+                              telemetry::Field{"recode.analyzer.reference_destination_count",
+                                               static_cast<std::int64_t>(incoming_references.sorted_destinations.size())}});
     std::size_t scanned_cells = 0;
     std::size_t unaligned_cells = 0;
     std::size_t main_listing_conflicts = 0;
@@ -734,6 +1032,33 @@ void CreateAddressTablesAnalyzer::analyze(AnalysisContext& context, std::span<co
     std::size_t disassembly_attempts = 0;
     std::size_t disassembly_successes = 0;
     TableScanCounters table_counters;
+    // Emit bounded checkpoints from the nested candidate and pointer loops so a watchdog cancellation still leaves
+    // evidence about throughput in Loki before the analyzer span can be forcefully terminated.
+    const auto report_scan_progress = [&] {
+        const auto now = std::chrono::steady_clock::now();
+        if (now < next_progress_log_at) {
+            return;
+        }
+        ++progress_checkpoint_count;
+        next_progress_log_at = now + std::chrono::seconds{30};
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - scan_started_at).count();
+        telemetry::log(telemetry::Severity::info, "analyzer", "Address table scan progress",
+                       std::array{telemetry::Field{"recode.analyzer.result", std::string{"in_progress"}},
+                                  telemetry::Field{"recode.analyzer.candidate_source", candidate_source},
+                                  telemetry::Field{"recode.analyzer.elapsed_milliseconds",
+                                                   static_cast<std::int64_t>(elapsed_ms)},
+                                  telemetry::Field{"recode.analyzer.scanned_cells",
+                                                   static_cast<std::int64_t>(scanned_cells)},
+                                  telemetry::Field{"recode.analyzer.candidate_start_count",
+                                                   static_cast<std::int64_t>(candidate_start_count)},
+                                  telemetry::Field{"recode.analyzer.validated_targets",
+                                                   static_cast<std::int64_t>(table_counters.accepted_targets)},
+                                  telemetry::Field{"recode.analyzer.accepted_tables",
+                                                   static_cast<std::int64_t>(accepted_tables)},
+                                  telemetry::Field{"recode.analyzer.reference_boundary_queries",
+                                                   static_cast<std::int64_t>(
+                                                       table_counters.reference_boundary_queries)}});
+    };
     for (const auto& region : context.image().memory_regions()) {
         if (cancellation.is_cancelled()) {
             break;
@@ -751,7 +1076,19 @@ void CreateAddressTablesAnalyzer::analyze(AnalysisContext& context, std::span<co
                 if (cancellation.is_cancelled()) {
                     break;
                 }
+                if (relocation_indexed_scan) {
+                    // The Java relocation guard makes unindexed starts provably ineligible. A binary lower bound
+                    // avoids testing every byte in a large mapped block while retaining changed-range scoping.
+                    const auto candidate = std::lower_bound(relocation_addresses.begin(), relocation_addresses.end(), start);
+                    if (candidate == relocation_addresses.end() || *candidate > scan_end) {
+                        break;
+                    }
+                    start = *candidate;
+                }
                 ++scanned_cells;
+                if ((scanned_cells & 0xFFFU) == 0U) {
+                    report_scan_progress();
+                }
                 if (start % table_alignment != 0U) {
                     ++unaligned_cells;
                     continue;
@@ -760,17 +1097,14 @@ void CreateAddressTablesAnalyzer::analyze(AnalysisContext& context, std::span<co
                     ++main_listing_conflicts;
                     continue;
                 }
-                const bool has_existing_table_bookmark =
-                    std::any_of(context.bookmarks().begin(), context.bookmarks().end(), [&](const Bookmark& bookmark) {
-                        return bookmark.address == start && bookmark.category == "Address Table";
-                    });
                 // The Ghidra analysis bookmark also acts as a durable duplicate-detection marker after reload.
-                if (belongs_to_existing_table(context, start) || has_existing_table_bookmark) {
+                if (listing_conflicts.contains_address_table(start) || existing_address_table_bookmarks.contains(start)) {
                     ++existing_tables;
                     continue;
                 }
                 auto targets = read_table(context, start, region, pointer_size, context.options(), relocation_backed,
-                                          incoming_references, listing_conflicts, cancellation, &table_counters);
+                                          relocation_addresses, incoming_references, listing_conflicts, cancellation,
+                                          &table_counters, report_scan_progress);
                 if (targets.size() < minimum_entries) {
                     ++short_runs;
                     continue;
@@ -807,11 +1141,22 @@ void CreateAddressTablesAnalyzer::analyze(AnalysisContext& context, std::span<co
                     continue;
                 }
                 ++accepted_tables;
-                listing_conflicts.rebuild(context);
+                // AddressTable materialization changes only data bytes. The added primary range is pointer data,
+                // which preserves the pointer-tolerant conflict result while making new data coverage visible to
+                // code-target checks.
+                if (!listing_conflicts.add_pointer_data(start, primary_size)) {
+                    throw std::logic_error("An accepted address-table range could not be added to the listing index.");
+                }
+                const auto indexed_table_size = primary_size + secondary_index_size;
+                if (!listing_conflicts.add_address_table(start, indexed_table_size)) {
+                    throw std::logic_error("An accepted address-table body could not be added to the ownership index.");
+                }
                 target_entries += targets.size();
                 if (context.options().address_table_create_bookmarks && context.options().create_analysis_bookmarks) {
-                    static_cast<void>(context.add_bookmark(Bookmark{
-                        start, "Address Table", "Address table[" + std::to_string(targets.size()) + "] created"}));
+                    if (context.add_bookmark(Bookmark{
+                            start, "Address Table", "Address table[" + std::to_string(targets.size()) + "] created"})) {
+                        existing_address_table_bookmarks.insert(start);
+                    }
                 }
                 if (context.options().address_table_auto_label) {
                     const std::string prefix = "AddrTable" + address_suffix(start);
@@ -855,10 +1200,12 @@ void CreateAddressTablesAnalyzer::analyze(AnalysisContext& context, std::span<co
                         }
                         if (!context.instructions().contains(target)) {
                             ++disassembly_attempts;
-                            disassembly_successes += context.disassemble_flow(target) != 0U ? 1U : 0U;
+                            if (context.disassemble_flow(target, nullptr, {}, index_disassembled_instruction) != 0U) {
+                                ++disassembly_successes;
+                            }
                         }
                     }
-                    listing_conflicts.rebuild(context);
+                    // Newly decoded instruction bytes were recorded synchronously by the flow observer above.
                     refresh_reference_index();
                 }
                 if (cancellation.is_cancelled()) {
@@ -891,6 +1238,10 @@ void CreateAddressTablesAnalyzer::analyze(AnalysisContext& context, std::span<co
     span.attribute("recode.analyzer.referenced_interiors", static_cast<std::int64_t>(table_counters.referenced_interiors));
     span.attribute("recode.analyzer.distance_rejections", static_cast<std::int64_t>(table_counters.distance_rejections));
     span.attribute("recode.analyzer.validated_targets", static_cast<std::int64_t>(table_counters.accepted_targets));
+    span.attribute("recode.analyzer.reference_boundary_queries",
+                   static_cast<std::int64_t>(table_counters.reference_boundary_queries));
+    span.attribute("recode.analyzer.progress_checkpoint_count",
+                   static_cast<std::int64_t>(progress_checkpoint_count));
     span.attribute("recode.analyzer.accepted_tables", static_cast<std::int64_t>(accepted_tables));
     span.attribute("recode.analyzer.duplicate_table_attempts", static_cast<std::int64_t>(duplicate_tables));
     span.attribute("recode.analyzer.target_entry_count", static_cast<std::int64_t>(target_entries));
@@ -902,6 +1253,10 @@ void CreateAddressTablesAnalyzer::analyze(AnalysisContext& context, std::span<co
     telemetry::log(accepted_tables != 0U ? telemetry::Severity::info : telemetry::Severity::debug, "analyzer",
                    "Address table discovery completed",
                    std::array{telemetry::Field{"recode.analyzer.result", std::string{outcome}},
+                              telemetry::Field{"recode.analyzer.candidate_source",
+                                               std::string{relocation_indexed_scan ? "relocation_index" : "address_scan"}},
+                              telemetry::Field{"recode.analyzer.relocation_cell_count",
+                                               static_cast<std::int64_t>(relocation_addresses.size())},
                               telemetry::Field{"recode.analyzer.scanned_cells", static_cast<std::int64_t>(scanned_cells)},
                               telemetry::Field{"recode.analyzer.accepted_tables", static_cast<std::int64_t>(accepted_tables)},
                               telemetry::Field{"recode.analyzer.target_entry_count",

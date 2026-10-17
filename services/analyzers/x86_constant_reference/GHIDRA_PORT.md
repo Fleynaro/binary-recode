@@ -9,6 +9,8 @@ The port preserves x86-only eligibility, LEA recognition, propagated-register pr
 `> 0x1000` pointer filtering, VA/RVA mapping through the existing PE loader, DATA reference kind,
 operand index, and duplicate suppression in `AnalysisContext::add_reference`.
 
+The native implementation maintains stable register facts incrementally as analyzer events append them. It refreshes all known LEAs when a newly appended stable register fact can change the prior global reverse-append lookup result, and checks only newly added LEAs when no such fact changed. `RefreshesLeaAfterAppendingStableFact` protects this incremental path.
+
 The Java script also performs symbolic switch-table recovery, speculative branch exploration,
 address-table creation, labels, and mnemonic references. The native public model has no equivalent
 address-table repair or namespace API; those behaviors are intentionally not guessed or represented

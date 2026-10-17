@@ -22,6 +22,15 @@ TEST(CondenseFillerBytesRulesTest, SelectsTheMajorityAcrossDistinctFillerSamples
     EXPECT_FALSE(CondenseFillerBytesAnalyzer::most_frequent_filler({}).has_value());
 }
 
+/// Verifies native scheduling matches Ghidra's byte-analyzer event sources and cannot recursively react to its own data.
+TEST(CondenseFillerBytesRulesTest, UsesOnlyMemoryAndExternalAdditionTriggers) {
+    const auto descriptor = CondenseFillerBytesAnalyzer{}.descriptor();
+
+    ASSERT_EQ(descriptor.triggers.size(), 2U);
+    EXPECT_TRUE(descriptor.triggers.contains(EventKind::memory_added));
+    EXPECT_TRUE(descriptor.triggers.contains(EventKind::external_added));
+}
+
 /// Materializes executable fixture code without making an analyzer responsible for PE/Sleigh setup.
 void materialize_executable(AnalysisContext& context) {
     for (const auto& region : context.image().memory_regions()) {

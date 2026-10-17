@@ -14,14 +14,25 @@ Ports the `FunctionStartPreFuncAnalyzer`, `FunctionStartAnalyzer`,
 - Consumers: function body, stack, and later analyses.
 
 Candidates are retained in `AnalysisContext::potential_function_starts()` like
-Ghidra's property map. When `AnalysisOptions::pattern_root` is configured, the
-pass loads masked hexadecimal/binary patterns, marked patternpairs, and action
-attributes from the bundled [`data/patterns/`](data/patterns/) XML corpus and
-validates each match through Sleigh. Without a pattern directory the analyzer reports that it cannot
-analyze rather than inventing filler-boundary functions. Candidates are
+Ghidra's property map. The pre-function and ordinary Function Start Search
+phases run separate searches and add their matches to that shared candidate
+state; an early match never suppresses the ordinary scan. PE corpus selection
+follows the loader's Windows compiler specification: AMD64 uses
+`x86-64win_patterns.xml` and has no Windows pre-pattern corpus, while i386 uses
+the corresponding `x86win` files. This mirrors
+[`prepatternconstraints.xml`](data/patterns/prepatternconstraints.xml) and
+[`patternconstraints.xml`](data/patterns/patternconstraints.xml). When
+`AnalysisOptions::pattern_root` is configured, each phase loads masked
+hexadecimal/binary patterns, marked patternpairs, and action attributes from
+the bundled [`data/patterns/`](data/patterns/) XML corpus and validates each
+match through Sleigh. Without a pattern directory the analyzer reports that it
+cannot analyze rather than inventing filler-boundary functions. Candidates are
 restricted to executable memory, rejected when already functions, and
 materialized through the same flow-based function creation path. Pattern
 indexes are retained in bookmark comments. The compiled provider profiles
 currently limit execution to architectures for which an SLA is available.
 
 Golden evidence: [`tests/data/`](tests/data/).
+
+Port behavior and known compatibility limits are documented in
+[`GHIDRA_PORT.md`](GHIDRA_PORT.md).

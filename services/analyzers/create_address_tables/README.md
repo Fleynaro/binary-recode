@@ -25,6 +25,19 @@ pointer cell whose first or fourth byte overlaps such a string.
 Candidate runs stop at the first interior symbol or reference and can resume at
 a later aligned entry. Existing undefined pointer arrays can be replaced while
 undefined bytes outside the accepted table remain represented in the listing.
+Incoming reference destinations are indexed in sorted order and extended when
+table-driven disassembly adds references, so finding the next Ghidra boundary is
+logarithmic instead of rescanning the full reference list for each candidate.
+The analyzer emits a bounded start record and 30-second aggregate scan checkpoints
+to Loki, including candidate and acceptance counts, so a watchdog stop still leaves
+progress evidence before its in-flight span can be closed.
+Changed ranges with no eligible relocation-backed candidate return before building
+whole-program reference and listing snapshots. For nonempty ranges, the independent
+read-only reference and listing snapshots can be built concurrently with
+`address_table_index_workers: 2`; table validation and all context mutations remain
+on the analyzer thread in address order. The option defaults to `1` for a serial
+baseline and is capped at two workers because the analyzer has two independent
+snapshot builders.
 With `address_table_auto_label` enabled, only the table start and a retained
 secondary index are named; pointed-to element labels remain disabled as in
 Ghidra's `AddressTable.setLabels()` implementation. Imported/user table names
@@ -32,6 +45,11 @@ remain primary.
 The Ghidra `Create Analysis Bookmarks` option maps to
 `address_table_create_bookmarks` and defaults to enabled; the shared
 `create_analysis_bookmarks` preference remains an additional global gate.
+When relocation guidance is enabled and the PE has relocation entries, candidate
+table starts are drawn from the sorted relocation-cell index. Ghidra rejects any
+unrelocated cell under those same conditions, so this skips starts that cannot
+form a table while preserving the pointer-run result. Images without relocation
+guidance retain the exhaustive aligned-address scan.
 Nonempty scheduler events restrict scans to changed code/data addresses; a
 memory-added event at a mapped block start scans that block. Reanalysis skips
 accepted table and index ranges so it does not create shifted overlapping

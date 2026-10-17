@@ -24,3 +24,6 @@ Grafana, Loki, and Tempo.
 The backend C++ facade depends on the vcpkg `opentelemetry-cpp[otlp-http]`
 package. Collector availability is optional at process startup:
 provider/export failures are reported while analysis and service work continue.
+Callers may disable provider creation on the first `telemetry::initialize`
+call for an isolated benchmark process; application progress and result files
+remain independent of OTLP export.

@@ -41,6 +41,40 @@ public:
     std::map<EventKind, std::uint64_t> last_sequences_by_kind;
 };
 
+/// Expands seeded provider functions without running unrelated analyzers so the runtime-boundary regression stays local.
+class ProviderRangeFlowAnalyzer final : public Analyzer {
+public:
+    /// Returns the single event contract needed to process provisional PE provider entries.
+    /// @return Descriptor that schedules this fixture analyzer after provider functions are seeded.
+    [[nodiscard]] AnalyzerDescriptor descriptor() const override {
+        return {"Provider Range Flow Fixture", 10, {EventKind::function_added}, {}};
+    }
+
+    /// Decodes each seeded entry and rebuilds its body from committed flow references.
+    /// @param context Mutable fixture analysis state containing provider entries and executable bytes.
+    /// @param events Coalesced provider-function additions emitted before analyzer scheduling begins.
+    /// @param cancellation Cooperative stop token passed through to bounded flow disassembly.
+    /// @sideeffects Decodes reachable instructions and refreshes each seeded function's body ranges.
+    void analyze(AnalysisContext& context, std::span<const AnalysisEvent> events,
+                 CancellationToken& cancellation) override {
+        for (const auto& event : events) {
+            if (event.kind != EventKind::function_added) {
+                continue;
+            }
+            for (const Address entry : event.addresses) {
+                if (cancellation.is_cancelled()) {
+                    // Do not publish a partially traversed fixture body after cooperative cancellation.
+                    return;
+                }
+                // The manager seeds all provider rows first; this callback mirrors the disassembly then body-rebuild
+                // sequence without other analyzers changing the fixture's ownership decisions.
+                static_cast<void>(context.disassemble_flow(entry, &cancellation));
+                static_cast<void>(context.rebuild_function_body(entry));
+            }
+        }
+    }
+};
+
 /// Verifies instruction-byte telemetry stays exact as listing records are accepted and duplicate inserts are rejected.
 TEST(AnalysisContextInstructionStorageTest, TracksRetainedInstructionByteCountIncrementally) {
     auto context = load_shared_fixture("function_body");
@@ -77,6 +111,68 @@ TEST(AnalysisContextInstructionStorageTest, TracksRetainedInstructionByteCountIn
     EXPECT_EQ(context.instruction_byte_count(), 3U);
 }
 
+/// P-code indirect targets can be unique-space temporaries whose numeric offsets happen to map inside executable PE
+/// memory. The test deliberately maps those offsets into the fixture's code section so only address-space validation
+/// can prevent a false direct call/jump edge and the resulting bogus function or no-return evidence.
+TEST(AnalysisContextReferenceTest, DoesNotTranslatePcodeUniqueOffsetsIntoDirectFlowTargets) {
+    constexpr Address image_base = 0x140000000ULL;
+    constexpr std::uint32_t image_size = 0x80000U;
+    auto storage = std::make_unique<pe::LoadedPeImage::Storage>();
+    storage->coff.machine = pe::Machine::amd64;
+    storage->coff.machine_raw = static_cast<std::uint16_t>(pe::Machine::amd64);
+    storage->optional.magic = 0x20bU;
+    storage->optional.pe32_plus = true;
+    storage->optional.image_base = image_base;
+    storage->optional.size_of_image = image_size;
+    storage->mapped_image.resize(image_size);
+    storage->memory_regions.push_back(
+        pe::MemoryRegion{"synthetic-executable", image_base, image_size, true, false, true, true, false, std::nullopt});
+    storage->memory_region_indices_by_start.push_back(0U);
+    AnalysisContext context{pe::LoadedPeImage{std::move(storage)}, "x86-64.sla"};
+
+    // These unique offsets deliberately map to executable RVAs, reproducing the GTA5 collision at RVA 0x75000.
+    constexpr pe::Rva call_target_rva = 0x75000U;
+    constexpr pe::Rva jump_target_rva = 0x76000U;
+    const auto call_target = context.image().rva_to_va(call_target_rva);
+    const auto jump_target = context.image().rva_to_va(jump_target_rva);
+    ASSERT_TRUE(call_target.has_value());
+    ASSERT_TRUE(jump_target.has_value());
+
+    const Address call_source = image_base + 0x1000U;
+    sleigh_runtime::Instruction indirect_call;
+    indirect_call.address = call_source;
+    indirect_call.length = 6U;
+    indirect_call.flow = {sleigh_runtime::FlowKind::indirect_call,
+                          sleigh_runtime::Varnode{"unique", call_target_rva, 8U}, true, false};
+    ASSERT_TRUE(context.define_instruction(std::move(indirect_call)));
+
+    const Address jump_source = image_base + 0x2000U;
+    sleigh_runtime::Instruction indirect_jump;
+    indirect_jump.address = jump_source;
+    indirect_jump.length = 2U;
+    indirect_jump.flow = {sleigh_runtime::FlowKind::indirect_branch,
+                          sleigh_runtime::Varnode{"unique", jump_target_rva, 8U}, false, true};
+    ASSERT_TRUE(context.define_instruction(std::move(indirect_jump)));
+
+    bool invented_call_target{};
+    bool invented_jump_target{};
+    bool retained_call_fallthrough{};
+    for (const auto& reference : context.references()) {
+        invented_call_target = invented_call_target ||
+                               (reference.source == call_source && reference.target == *call_target &&
+                                reference.kind == ReferenceKind::computed_call);
+        invented_jump_target = invented_jump_target ||
+                               (reference.source == jump_source && reference.target == *jump_target &&
+                                reference.kind == ReferenceKind::computed_jump);
+        retained_call_fallthrough = retained_call_fallthrough ||
+                                    (reference.source == call_source && reference.target == call_source + 6U &&
+                                     reference.kind == ReferenceKind::fallthrough);
+    }
+    EXPECT_FALSE(invented_call_target);
+    EXPECT_FALSE(invented_jump_target);
+    EXPECT_TRUE(retained_call_fallthrough);
+}
+
 /// Verifies candidate provenance names the exact compiled specification retained by the decoder runtime.
 TEST(AnalysisContextDecoderIdentity, UsesLoadedSpecificationFingerprint) {
     const auto context = load_shared_fixture("function_body");
@@ -91,7 +187,7 @@ TEST(AnalysisContextDecoderIdentity, UsesLoadedSpecificationFingerprint) {
     EXPECT_EQ(context.decoder_identity(), expected_identity);
 }
 
-/// Verifies AMD64 chained rows stay in their root function's bounded body and a short jump does not absorb padding.
+/// Verifies AMD64 chained rows retain their root metadata and a short jump does not absorb unreachable padding.
 TEST(AnalysisContextProviderFunctionTest, FoldsChainedRuntimeRowsIntoTheirParent) {
     const auto fixture_path = std::filesystem::path{ANALYZER_FIXTURE_DIR} / "tests" / "data" /
                               "test_analyzers_integration.exe";
@@ -180,6 +276,453 @@ TEST(AnalysisContextProviderFunctionTest, FoldsChainedRuntimeRowsIntoTheirParent
     EXPECT_FALSE(context.functions().at(0x140002200ULL).body.contains(0x14000244CULL));
 }
 
+/// Verifies an explicit branch can extend a provider-seeded function body into code beyond its .pdata unwind row.
+TEST(AnalysisContextProviderFunctionTest, FollowsBranchTargetsBeyondRuntimeFunctionEnd) {
+    auto context = load_shared_fixture("body_ranges");
+    const auto exported_root = std::find_if(
+        context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+        [](const pe::ExportedSymbol& symbol) { return symbol.name == "body_root"; });
+    ASSERT_NE(exported_root, context.image().exported_symbols().end());
+    const Address entry = exported_root->address_va;
+    const auto runtime_row = std::find_if(context.image().exception_functions().begin(),
+                                          context.image().exception_functions().end(),
+                                          [entry](const pe::RuntimeFunction& row) { return row.begin_va == entry; });
+    ASSERT_NE(runtime_row, context.image().exception_functions().end());
+
+    // The fixture places MOV at entry and its direct JMP two bytes later, targeting a second executable subsection.
+    const auto jump = context.decode(entry + 2U);
+    ASSERT_TRUE(jump.has_value()) << jump.error().message;
+    ASSERT_EQ(jump->flow.kind, sleigh_runtime::FlowKind::branch);
+    ASSERT_TRUE(jump->flow.target.has_value());
+    ASSERT_EQ(jump->flow.target->space, "ram");
+    const Address cold_entry = jump->flow.target->offset;
+    ASSERT_GT(cold_entry, runtime_row->end_va);
+
+    AutoAnalysisManager manager{context};
+    manager.register_analyzer(std::make_unique<ProviderRangeFlowAnalyzer>());
+    const auto result = manager.analyze();
+    ASSERT_TRUE(result.completed);
+    EXPECT_TRUE(result.errors.empty());
+
+    const auto* function = context.function_at(entry);
+    ASSERT_NE(function, nullptr);
+    ASSERT_TRUE(function->provider_end.has_value());
+    EXPECT_EQ(*function->provider_end, runtime_row->end_va - 1U);
+    EXPECT_EQ(function->body_ranges,
+              (std::vector<AddressRange>{{entry, entry + 6U}, {cold_entry, cold_entry + 3U}}));
+}
+
+/// Verifies provider metadata does not suppress a tail-jump instruction whose own address equals the row end.
+TEST(AnalysisContextProviderFunctionTest, FollowsTailJumpBeginningAfterRuntimeFunctionEnd) {
+    auto context = load_shared_fixture("body_ranges");
+    const auto exported_root = std::find_if(
+        context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+        [](const pe::ExportedSymbol& symbol) { return symbol.name == "body_tail_root"; });
+    ASSERT_NE(exported_root, context.image().exported_symbols().end());
+    const Address entry = exported_root->address_va;
+    const auto runtime_row = std::find_if(context.image().exception_functions().begin(),
+                                          context.image().exception_functions().end(),
+                                          [entry](const pe::RuntimeFunction& row) { return row.begin_va == entry; });
+    ASSERT_NE(runtime_row, context.image().exception_functions().end());
+
+    // The export ends its .pdata row after MOV; the subsequent JMP is reachable only by fall-through.
+    const Address jump_address = runtime_row->end_va;
+    ASSERT_EQ(jump_address, entry + 2U);
+    const auto jump = context.decode(jump_address);
+    ASSERT_TRUE(jump.has_value()) << jump.error().message;
+    ASSERT_EQ(jump->flow.kind, sleigh_runtime::FlowKind::branch);
+    ASSERT_TRUE(jump->flow.target.has_value());
+    ASSERT_EQ(jump->flow.target->space, "ram");
+    const Address cold_entry = jump->flow.target->offset;
+    ASSERT_GT(cold_entry, runtime_row->end_va);
+
+    AutoAnalysisManager manager{context};
+    manager.register_analyzer(std::make_unique<ProviderRangeFlowAnalyzer>());
+    const auto result = manager.analyze();
+    ASSERT_TRUE(result.completed);
+    EXPECT_TRUE(result.errors.empty());
+
+    const auto* function = context.function_at(entry);
+    ASSERT_NE(function, nullptr);
+    ASSERT_TRUE(function->provider_end.has_value());
+    EXPECT_EQ(*function->provider_end, jump_address - 1U);
+    EXPECT_EQ(function->body_ranges,
+              (std::vector<AddressRange>{{entry, jump_address + jump->length - 1U},
+                                         {cold_entry, cold_entry + 3U}}));
+}
+
+/// Verifies a later function creation carves a previously followed branch target out of its owner's body.
+/// Ghidra's CreateFunctionCmd.subtractBodyFromExisting applies this ownership repair when discovery order is reversed.
+TEST(AnalysisContextFunctionCreationTest, LaterFunctionEntryCarvesBranchTargetFromExistingBody) {
+    auto context = load_shared_fixture("body_ranges");
+    const auto exported_root = std::find_if(
+        context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+        [](const pe::ExportedSymbol& symbol) { return symbol.name == "body_root"; });
+    ASSERT_NE(exported_root, context.image().exported_symbols().end());
+    const Address owner_entry = exported_root->address_va;
+
+    // The existing root follows an unconditional branch into a separate code subsection without a provider row.
+    const auto jump = context.decode(owner_entry + 2U);
+    ASSERT_TRUE(jump.has_value()) << jump.error().message;
+    ASSERT_TRUE(jump->flow.target.has_value());
+    const Address target_entry = jump->flow.target->offset;
+
+    AutoAnalysisManager manager{context};
+    manager.register_analyzer(std::make_unique<ProviderRangeFlowAnalyzer>());
+    const auto analysis = manager.analyze();
+    ASSERT_TRUE(analysis.completed);
+    EXPECT_TRUE(analysis.errors.empty());
+
+    ASSERT_EQ(context.function_at(target_entry), nullptr);
+    const Function* owner_before = context.function_at(owner_entry);
+    ASSERT_NE(owner_before, nullptr);
+    ASSERT_EQ(owner_before->body_ranges,
+              (std::vector<AddressRange>{{owner_entry, owner_entry + 6U}, {target_entry, target_entry + 3U}}));
+
+    // Creating the discovered target later must split its exact instruction bytes away from the earlier owner.
+    ASSERT_TRUE(context.create_function(target_entry, "body_root_cold"));
+    const Function* target_function = context.function_at(target_entry);
+    ASSERT_NE(target_function, nullptr);
+    ASSERT_EQ(target_function->body_ranges,
+              (std::vector<AddressRange>{{target_entry, target_entry + 3U}}));
+    const Function* owner_after = context.function_at(owner_entry);
+    ASSERT_NE(owner_after, nullptr);
+    EXPECT_EQ(owner_after->body_ranges,
+              (std::vector<AddressRange>{{owner_entry, owner_entry + 6U}}));
+}
+
+/// Verifies call-reachable wrappers without PE unwind rows still include their tail-jump instruction and target.
+TEST(AnalysisContextFunctionCreationTest, FollowsCallDiscoveredWrapperTailJump) {
+    auto context = load_shared_fixture("body_ranges");
+    const auto exported_entry = std::find_if(
+        context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+        [](const pe::ExportedSymbol& symbol) { return symbol.name == "fixture_entry"; });
+    ASSERT_NE(exported_entry, context.image().exported_symbols().end());
+    const Address entry = exported_entry->address_va;
+
+    // The third direct call is deliberately the only root for this wrapper, mirroring an oracle-discovered helper.
+    const auto call = context.decode(entry + 10U);
+    ASSERT_TRUE(call.has_value()) << call.error().message;
+    ASSERT_EQ(call->flow.kind, sleigh_runtime::FlowKind::call);
+    ASSERT_TRUE(call->flow.target.has_value());
+    const Address wrapper_entry = call->flow.target->offset;
+    EXPECT_FALSE(std::any_of(context.image().exception_functions().begin(),
+                             context.image().exception_functions().end(),
+                             [wrapper_entry](const pe::RuntimeFunction& row) {
+                                 return row.begin_va == wrapper_entry;
+                             }));
+
+    // Seed provider functions and decode the caller before creating the no-row target, as production analysis does.
+    AutoAnalysisManager manager{context};
+    manager.register_analyzer(std::make_unique<ProviderRangeFlowAnalyzer>());
+    const auto analysis = manager.analyze();
+    ASSERT_TRUE(analysis.completed);
+    EXPECT_TRUE(analysis.errors.empty());
+    const auto first_instruction = context.decode(wrapper_entry);
+    ASSERT_TRUE(first_instruction.has_value()) << first_instruction.error().message;
+    ASSERT_EQ(first_instruction->length, 6U);
+    ASSERT_EQ(first_instruction->pcode.size(), 1U);
+    EXPECT_EQ(first_instruction->pcode.front().opcode, sleigh_runtime::PcodeOpcode::copy);
+    ASSERT_TRUE(first_instruction->pcode.front().output.has_value());
+    EXPECT_EQ(first_instruction->pcode.front().output->space, "ram");
+    const auto tail_jump = context.decode(wrapper_entry + first_instruction->length);
+    ASSERT_TRUE(tail_jump.has_value()) << tail_jump.error().message;
+    ASSERT_EQ(tail_jump->flow.kind, sleigh_runtime::FlowKind::branch);
+    ASSERT_EQ(tail_jump->length, 5U);
+    ASSERT_TRUE(tail_jump->flow.target.has_value());
+    const auto exported_body_root = std::find_if(
+        context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+        [](const pe::ExportedSymbol& symbol) { return symbol.name == "body_root"; });
+    ASSERT_NE(exported_body_root, context.image().exported_symbols().end());
+    EXPECT_EQ(tail_jump->flow.target->offset, exported_body_root->address_va);
+
+    ASSERT_TRUE(context.create_function(wrapper_entry, "body_unwindless_root"));
+    const auto* function = context.function_at(wrapper_entry);
+    ASSERT_NE(function, nullptr);
+    EXPECT_FALSE(function->provider_end.has_value());
+    EXPECT_FALSE(function->thunk);
+    EXPECT_EQ(function->body_ranges, (std::vector<AddressRange>{{wrapper_entry, wrapper_entry + 10U}}));
+}
+
+/// Verifies a later flow pass extends a committed body when its previously missing fall-through instruction is decoded.
+/// The separate destination function proves the repaired walk still observes FollowFlow's function-entry barrier.
+TEST(AnalysisContextFunctionCreationTest, RefreshesBodyAfterLaterFlowDecodesItsFallthroughSuccessor) {
+    auto context = load_shared_fixture("body_ranges");
+    const auto exported_entry = std::find_if(
+        context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+        [](const pe::ExportedSymbol& symbol) { return symbol.name == "fixture_entry"; });
+    ASSERT_NE(exported_entry, context.image().exported_symbols().end());
+
+    // The third call identifies the no-unwind wrapper, whose memory-writing MOV can be committed before its near tail
+    // JMP; its RAM output must also keep automatic thunk recognition from discarding that first instruction's effect.
+    const auto call = context.decode(exported_entry->address_va + 10U);
+    ASSERT_TRUE(call.has_value()) << call.error().message;
+    ASSERT_TRUE(call->flow.target.has_value());
+    const Address wrapper_entry = call->flow.target->offset;
+    const auto first_instruction = context.decode(wrapper_entry);
+    ASSERT_TRUE(first_instruction.has_value()) << first_instruction.error().message;
+    ASSERT_EQ(first_instruction->length, 6U);
+    ASSERT_TRUE(context.define_instruction(*first_instruction));
+    ASSERT_TRUE(context.create_function(wrapper_entry, "late_body_wrapper"));
+    ASSERT_EQ(context.function_at(wrapper_entry)->body_ranges,
+              (std::vector<AddressRange>{{wrapper_entry, wrapper_entry + 5U}}));
+    EXPECT_FALSE(context.function_at(wrapper_entry)->thunk);
+    EXPECT_FALSE(context.instructions().contains(wrapper_entry + first_instruction->length));
+
+    // Seed the JMP destination as its own function so a correct repair adds the JMP but does not absorb that target.
+    const auto tail_jump = context.decode(wrapper_entry + first_instruction->length);
+    ASSERT_TRUE(tail_jump.has_value()) << tail_jump.error().message;
+    ASSERT_TRUE(tail_jump->flow.target.has_value());
+    const Address target_entry = tail_jump->flow.target->offset;
+    ASSERT_TRUE(context.create_function(target_entry, "tail_target"));
+
+    // This later traversal inserts the missing successor and refreshes the wrapper body only after flow completion.
+    EXPECT_EQ(context.disassemble_flow(wrapper_entry + first_instruction->length), 1U);
+    const Function* repaired = context.function_at(wrapper_entry);
+    ASSERT_NE(repaired, nullptr);
+    EXPECT_TRUE(repaired->instruction_starts.contains(wrapper_entry + first_instruction->length));
+    EXPECT_EQ(repaired->body_ranges,
+              (std::vector<AddressRange>{{wrapper_entry, wrapper_entry + 10U}}));
+    EXPECT_FALSE(repaired->instruction_starts.contains(target_entry));
+}
+
+/// Verifies a predecoded thunk retains its complete NOP-and-jump body while the target entry remains excluded.
+/// This matches CreateFunctionCmd's complete body handoff to CreateThunkFunctionCmd instead of storing only the head.
+TEST(AnalysisContextFunctionCreationTest, PreservesPredecodedThunkWrapperBody) {
+    auto context = load_shared_fixture("function_body");
+    context.options().seed_provider_functions = false;
+    const auto executable =
+        std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                     [](const pe::MemoryRegion& region) { return region.executable && region.size >= 0x200U; });
+    ASSERT_NE(executable, context.image().memory_regions().end());
+
+    const Address entry = executable->start + 0x40U;
+    const Address jump_address = entry + 1U;
+    const Address target = entry + 0x40U;
+    sleigh_runtime::Instruction leading_nop;
+    leading_nop.address = entry;
+    leading_nop.length = 1U;
+    leading_nop.bytes = {0x90U};
+    leading_nop.flow = {sleigh_runtime::FlowKind::none, std::nullopt, true, false};
+    sleigh_runtime::Instruction tail_jump;
+    tail_jump.address = jump_address;
+    tail_jump.length = 2U;
+    tail_jump.bytes = {0xEBU, 0x1EU};
+    tail_jump.flow = {sleigh_runtime::FlowKind::branch, sleigh_runtime::Varnode{"ram", target, 8U}, false, true};
+    sleigh_runtime::Instruction target_return;
+    target_return.address = target;
+    target_return.length = 1U;
+    target_return.bytes = {0xC3U};
+    target_return.flow = {sleigh_runtime::FlowKind::return_op, std::nullopt, false, true};
+
+    ASSERT_TRUE(context.define_instruction(std::move(leading_nop)));
+    ASSERT_TRUE(context.define_instruction(std::move(tail_jump)));
+    ASSERT_TRUE(context.define_instruction(std::move(target_return)));
+    EXPECT_EQ(context.thunk_target(entry), std::optional<Address>{target});
+    EXPECT_FALSE(context.is_external_iat_address(target));
+    ASSERT_TRUE(context.create_function(target, "thunk_target"));
+    ASSERT_TRUE(context.create_function(entry, "thunk_wrapper"));
+
+    const Function* wrapper = context.function_at(entry);
+    ASSERT_NE(wrapper, nullptr);
+    EXPECT_TRUE(wrapper->thunk);
+    EXPECT_EQ(wrapper->thunk_target, std::optional<Address>{target});
+    EXPECT_EQ(wrapper->body_ranges, (std::vector<AddressRange>{{entry, jump_address + 1U}}));
+    EXPECT_EQ(wrapper->instruction_starts, (std::set<Address>{entry, jump_address}));
+    EXPECT_FALSE(wrapper->instruction_starts.contains(target));
+}
+
+/// Verifies a late-decoded terminal jump extends an existing thunk placeholder and upgrades its identity.
+/// A complete target function row lets the rebuilt flow body stop exactly where Ghidra's thunk body stops.
+TEST(AnalysisContextFunctionCreationTest, ReclassifiesThunkAfterLateJumpDecode) {
+    auto context = load_shared_fixture("function_body");
+    context.options().seed_provider_functions = false;
+    const auto executable =
+        std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                     [](const pe::MemoryRegion& region) { return region.executable && region.size >= 0x200U; });
+    ASSERT_NE(executable, context.image().memory_regions().end());
+
+    const Address entry = executable->start + 0xA0U;
+    const Address jump_address = entry + 1U;
+    const Address target = entry + 0x40U;
+    sleigh_runtime::Instruction leading_nop;
+    leading_nop.address = entry;
+    leading_nop.length = 1U;
+    leading_nop.bytes = {0x90U};
+    leading_nop.flow = {sleigh_runtime::FlowKind::none, std::nullopt, true, false};
+    ASSERT_TRUE(context.define_instruction(std::move(leading_nop)));
+    ASSERT_TRUE(context.create_function(entry, "late_thunk_wrapper"));
+    ASSERT_FALSE(context.function_at(entry)->thunk);
+
+    sleigh_runtime::Instruction tail_jump;
+    tail_jump.address = jump_address;
+    tail_jump.length = 2U;
+    tail_jump.bytes = {0xEBU, 0x1EU};
+    tail_jump.flow = {sleigh_runtime::FlowKind::branch, sleigh_runtime::Varnode{"ram", target, 8U}, false, true};
+    sleigh_runtime::Instruction target_return;
+    target_return.address = target;
+    target_return.length = 1U;
+    target_return.bytes = {0xC3U};
+    target_return.flow = {sleigh_runtime::FlowKind::return_op, std::nullopt, false, true};
+    ASSERT_TRUE(context.define_instruction(std::move(tail_jump)));
+    ASSERT_TRUE(context.define_instruction(std::move(target_return)));
+    ASSERT_TRUE(context.create_function(target, "late_thunk_target"));
+
+    EXPECT_EQ(context.disassemble_flow(jump_address), 0U);
+    const Function* wrapper = context.function_at(entry);
+    ASSERT_NE(wrapper, nullptr);
+    EXPECT_TRUE(wrapper->thunk);
+    EXPECT_EQ(wrapper->thunk_target, std::optional<Address>{target});
+    EXPECT_EQ(wrapper->body_ranges, (std::vector<AddressRange>{{entry, jump_address + 1U}}));
+    EXPECT_EQ(wrapper->instruction_starts, (std::set<Address>{entry, jump_address}));
+}
+
+/// Verifies body repair creates a missing local thunk destination before rebuilding its one-byte wrapper placeholder.
+/// This mirrors EntryPointAnalyzer's Ghidra fixup path, where resolving the wrapper also promotes its decoded target.
+TEST(AnalysisContextFunctionCreationTest, RepairsPlaceholderThunkAndCreatesMissingLocalTarget) {
+    auto context = load_shared_fixture("function_body");
+    context.options().seed_provider_functions = false;
+    const auto executable =
+        std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                     [](const pe::MemoryRegion& region) { return region.executable && region.size >= 0x200U; });
+    ASSERT_NE(executable, context.image().memory_regions().end());
+
+    const Address entry = executable->start + 0xC0U;
+    const Address jump_address = entry + 1U;
+    const Address target = entry + 0x40U;
+    sleigh_runtime::Instruction leading_nop;
+    leading_nop.address = entry;
+    leading_nop.length = 1U;
+    leading_nop.bytes = {0x90U};
+    leading_nop.flow = {sleigh_runtime::FlowKind::none, std::nullopt, true, false};
+    ASSERT_TRUE(context.define_instruction(std::move(leading_nop)));
+    ASSERT_TRUE(context.create_function(entry, "placeholder_thunk"));
+    ASSERT_EQ(context.function_at(entry)->body_ranges, (std::vector<AddressRange>{{entry, entry}}));
+
+    sleigh_runtime::Instruction tail_jump;
+    tail_jump.address = jump_address;
+    tail_jump.length = 2U;
+    tail_jump.bytes = {0xEBU, 0x3DU};
+    tail_jump.flow = {sleigh_runtime::FlowKind::branch, sleigh_runtime::Varnode{"ram", target, 8U}, false, true};
+    sleigh_runtime::Instruction target_return;
+    target_return.address = target;
+    target_return.length = 1U;
+    target_return.bytes = {0xC3U};
+    target_return.flow = {sleigh_runtime::FlowKind::return_op, std::nullopt, false, true};
+    ASSERT_TRUE(context.define_instruction(std::move(tail_jump)));
+    ASSERT_TRUE(context.define_instruction(std::move(target_return)));
+    ASSERT_FALSE(context.functions().contains(target));
+
+    ASSERT_TRUE(context.rebuild_function_body(entry));
+
+    const Function* wrapper = context.function_at(entry);
+    ASSERT_NE(wrapper, nullptr);
+    const Function* destination = context.function_at(target);
+    ASSERT_NE(destination, nullptr);
+    EXPECT_TRUE(wrapper->thunk);
+    EXPECT_EQ(wrapper->thunk_target, std::optional<Address>{target});
+    EXPECT_EQ(wrapper->body_ranges, (std::vector<AddressRange>{{entry, jump_address + 1U}}));
+    EXPECT_EQ(destination->body_ranges, (std::vector<AddressRange>{{target, target}}));
+}
+
+/// Verifies thunk resolution does not promote an interior address already owned by another function body.
+/// Ghidra's CreateThunkFunctionCmd rejects such a referenced address and leaves the wrapper as ordinary code.
+TEST(AnalysisContextFunctionCreationTest, DoesNotCreateThunkTargetInsideExistingFunctionBody) {
+    auto context = load_shared_fixture("function_body");
+    context.options().seed_provider_functions = false;
+    const auto executable =
+        std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                     [](const pe::MemoryRegion& region) { return region.executable && region.size >= 0x200U; });
+    ASSERT_NE(executable, context.image().memory_regions().end());
+
+    const Address owner_entry = executable->start + 0x100U;
+    const Address target = owner_entry + 0x20U;
+    const Address wrapper_entry = owner_entry + 0x40U;
+    sleigh_runtime::Instruction owner_branch;
+    owner_branch.address = owner_entry;
+    owner_branch.length = 1U;
+    owner_branch.bytes = {0x70U};
+    owner_branch.flow = {sleigh_runtime::FlowKind::conditional_branch,
+                         sleigh_runtime::Varnode{"ram", target, 8U}, true, false};
+    sleigh_runtime::Instruction owner_return;
+    owner_return.address = target;
+    owner_return.length = 1U;
+    owner_return.bytes = {0xC3U};
+    owner_return.flow = {sleigh_runtime::FlowKind::return_op, std::nullopt, false, true};
+    sleigh_runtime::Instruction wrapper_jump;
+    wrapper_jump.address = wrapper_entry;
+    wrapper_jump.length = 2U;
+    wrapper_jump.bytes = {0xEBU, 0xDEU};
+    wrapper_jump.flow = {sleigh_runtime::FlowKind::branch, sleigh_runtime::Varnode{"ram", target, 8U}, false, true};
+
+    ASSERT_TRUE(context.define_instruction(std::move(owner_branch)));
+    ASSERT_TRUE(context.define_instruction(std::move(owner_return)));
+    ASSERT_TRUE(context.create_function(owner_entry, "body_owner"));
+    const Function* owner_before = context.function_containing(target);
+    ASSERT_NE(owner_before, nullptr);
+    ASSERT_EQ(owner_before->entry, owner_entry);
+    ASSERT_TRUE(context.define_instruction(std::move(wrapper_jump)));
+
+    // The wrapper's direct jump resembles a thunk, but the destination is already part of the owner's body.
+    ASSERT_TRUE(context.create_function(wrapper_entry, "interior_target_wrapper"));
+
+    const Function* wrapper = context.function_at(wrapper_entry);
+    ASSERT_NE(wrapper, nullptr);
+    EXPECT_FALSE(wrapper->thunk);
+    EXPECT_EQ(wrapper->thunk_target, std::nullopt);
+    EXPECT_EQ(context.function_at(target), nullptr);
+    const Function* owner_after = context.function_containing(target);
+    ASSERT_NE(owner_after, nullptr);
+    EXPECT_EQ(owner_after->entry, owner_entry);
+    EXPECT_TRUE(owner_after->instruction_starts.contains(target));
+}
+
+/// Verifies removing a temporary entry barrier reclaims an already decoded fall-through instruction for its caller.
+/// This covers body extensions whose target instruction finished expansion before the competing entry disappears.
+TEST(AnalysisContextFunctionCreationTest, RefreshesBodyAfterRemovingFallthroughFunctionEntry) {
+    auto context = load_shared_fixture("body_ranges");
+    const auto existing_target = std::find_if(
+        context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+        [](const pe::ExportedSymbol& symbol) { return symbol.name == "body_root"; });
+    ASSERT_NE(existing_target, context.image().exported_symbols().end());
+    // Ghidra's snapshot already has this explicit jump destination as a function before the temporary boundary is
+    // inserted, so seed that ordering instead of asking thunk repair to split an owner that has not been discovered.
+    ASSERT_TRUE(context.create_function(existing_target->address_va, "existing_jump_target"));
+    const auto exported_entry = std::find_if(
+        context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+        [](const pe::ExportedSymbol& symbol) { return symbol.name == "fixture_entry"; });
+    ASSERT_NE(exported_entry, context.image().exported_symbols().end());
+    const auto call = context.decode(exported_entry->address_va + 10U);
+    ASSERT_TRUE(call.has_value()) << call.error().message;
+    ASSERT_TRUE(call->flow.target.has_value());
+    const Address wrapper_entry = call->flow.target->offset;
+    const auto first_instruction = context.decode(wrapper_entry);
+    ASSERT_TRUE(first_instruction.has_value()) << first_instruction.error().message;
+    ASSERT_TRUE(context.define_instruction(*first_instruction));
+    ASSERT_TRUE(context.create_function(wrapper_entry, "late_body_wrapper"));
+    ASSERT_EQ(context.function_at(wrapper_entry)->body_ranges,
+              (std::vector<AddressRange>{{wrapper_entry, wrapper_entry + 5U}}));
+
+    const Address boundary_entry = wrapper_entry + first_instruction->length;
+    // Creating a function at the missing successor makes it a FollowFlow barrier and carves it from the caller body.
+    ASSERT_TRUE(context.create_function(boundary_entry, "temporary_boundary"));
+    ASSERT_NE(context.function_at(boundary_entry), nullptr);
+    const Function* blocked = context.function_at(wrapper_entry);
+    ASSERT_NE(blocked, nullptr);
+    ASSERT_FALSE(blocked->body_ranges.empty());
+    EXPECT_EQ(blocked->body_ranges.front(), (AddressRange{wrapper_entry, wrapper_entry + 5U}));
+    EXPECT_FALSE(blocked->instruction_starts.contains(boundary_entry));
+
+    // The target instruction is already flow-expanded, so removing its entry can safely trigger immediate repair.
+    ASSERT_TRUE(context.instructions().at(boundary_entry).flow_expanded);
+    ASSERT_TRUE(context.remove_function(boundary_entry));
+    const Function* repaired = context.function_at(wrapper_entry);
+    ASSERT_NE(repaired, nullptr);
+    EXPECT_TRUE(repaired->instruction_starts.contains(boundary_entry));
+    EXPECT_EQ(repaired->body_ranges,
+              (std::vector<AddressRange>{{wrapper_entry, wrapper_entry + 10U}}));
+}
+
 /// Verifies PDB-named one-instruction wrappers around imported APIs survive function creation without inventing a
 /// local target function for an IAT slot that belongs to non-executable data.
 TEST(AnalysisContextFunctionCreationTest, CreatesOrdinaryFunctionsForImportedJumpStubs) {
@@ -210,6 +753,79 @@ TEST(AnalysisContextFunctionCreationTest, CreatesOrdinaryFunctionsForImportedJum
         ASSERT_EQ(function->body_ranges.size(), 1U) << name;
         EXPECT_EQ(function->body_ranges.front(), (AddressRange{entry, entry + 6U})) << name;
     }
+}
+
+/// Verifies that executable-section IAT slots remain external targets during indirect branch and call expansion.
+/// The synthetic PE deliberately marks its import slot executable because packed binaries can store import metadata
+/// in code sections; both flow records use direct RAM targets so the test exercises the IAT guard itself.
+TEST(AnalysisContextDisassemblyTest, DoesNotDecodeImportSlotsMappedInsideExecutableMemory) {
+    constexpr Address image_base = 0x140000000ULL;
+    constexpr std::uint32_t image_size = 0x4000U;
+    constexpr std::uint32_t jump_source_rva = 0x1000U;
+    constexpr std::uint32_t call_source_rva = 0x1010U;
+    constexpr std::uint32_t iat_slot_rva = 0x2000U;
+    constexpr Address jump_source = image_base + jump_source_rva;
+    constexpr Address call_source = image_base + call_source_rva;
+    constexpr Address iat_address = image_base + iat_slot_rva;
+
+    auto storage = std::make_unique<pe::LoadedPeImage::Storage>();
+    storage->coff.machine = pe::Machine::amd64;
+    storage->coff.machine_raw = static_cast<std::uint16_t>(pe::Machine::amd64);
+    storage->optional.magic = 0x20bU;
+    storage->optional.pe32_plus = true;
+    storage->optional.image_base = image_base;
+    storage->optional.size_of_image = image_size;
+    storage->mapped_image.resize(image_size);
+    storage->memory_regions.push_back(pe::MemoryRegion{"executable-with-import-slots", image_base, image_size, true,
+                                                       false, true, true, false, std::nullopt});
+    storage->memory_region_indices_by_start.push_back(0U);
+
+    // Each RIP-relative instruction names the same imported slot; the signed displacements are positive and fit in
+    // these fixed test bytes, while the return after the call proves local fall-through remains traversable.
+    const std::array<pe::Byte, 6> indirect_jump{0xffU, 0x25U, 0xfaU, 0x0fU, 0x00U, 0x00U};
+    const std::array<pe::Byte, 6> indirect_call{0xffU, 0x15U, 0xeaU, 0x0fU, 0x00U, 0x00U};
+    std::copy(indirect_jump.begin(), indirect_jump.end(), storage->mapped_image.begin() + jump_source_rva);
+    storage->mapped_image[call_source_rva + indirect_call.size()] = 0xc3U;
+
+    pe::ImportDescriptor descriptor;
+    descriptor.dll_name = "kernel32.dll";
+    pe::ImportedSymbol imported_symbol;
+    imported_symbol.name = "GetCurrentProcess";
+    imported_symbol.iat_slot_rva = iat_slot_rva;
+    imported_symbol.iat_slot_va = iat_address;
+    descriptor.symbols.push_back(std::move(imported_symbol));
+    storage->imports.push_back(std::move(descriptor));
+
+    AnalysisContext context{pe::LoadedPeImage{std::move(storage)}, "x86-64.sla"};
+    // Model the resolved import call edge directly because the x86 decoder normally leaves register/memory indirect
+    // calls unresolved; this path verifies the shared context's external-address guard independently of that detail.
+    sleigh_runtime::Instruction import_call;
+    import_call.address = call_source;
+    import_call.length = static_cast<std::uint32_t>(indirect_call.size());
+    import_call.bytes.assign(indirect_call.begin(), indirect_call.end());
+    import_call.flow = {sleigh_runtime::FlowKind::indirect_call,
+                        std::optional{sleigh_runtime::Varnode{"ram", iat_address, 8U}}, true, false};
+    ASSERT_TRUE(context.define_instruction(std::move(import_call)));
+    ASSERT_TRUE(context.is_external_iat_address(iat_address));
+    ASSERT_EQ(context.disassemble_flow(jump_source), 1U);
+    ASSERT_EQ(context.disassemble_flow(call_source), 1U);
+
+    const auto& jump_target = context.instructions().at(jump_source).instruction.flow.target;
+    const auto& call_target = context.instructions().at(call_source).instruction.flow.target;
+    ASSERT_TRUE(jump_target.has_value());
+    ASSERT_TRUE(call_target.has_value());
+    EXPECT_EQ(jump_target->offset, iat_address);
+    EXPECT_EQ(call_target->offset, iat_address);
+    EXPECT_FALSE(context.instructions().contains(iat_address));
+    EXPECT_FALSE(context.functions().contains(iat_address));
+    EXPECT_FALSE(std::ranges::any_of(context.references(), [&](const Reference& reference) {
+        return (reference.source == jump_source || reference.source == call_source) &&
+               reference.target == iat_address;
+    }));
+
+    // Import wrappers remain valid local procedures; recognizing the slot prevents recursive target-function creation.
+    ASSERT_TRUE(context.create_function(jump_source, "import_jump_wrapper"));
+    EXPECT_FALSE(context.functions().contains(iat_address));
 }
 
 /// Verifies a stronger pre-existing memory reference retains its origin while later analysis refines access direction.
@@ -251,6 +867,29 @@ TEST(AnalysisContextReferenceTest, ReindexesReferenceIdentityAcrossFlowOverride)
     EXPECT_EQ(context.references().front().kind, ReferenceKind::unconditional_jump);
     EXPECT_FALSE(context.add_reference(jump));
     EXPECT_EQ(context.references().size(), 1U);
+}
+
+/// Verifies computed jump identities map to computed calls and restore the exact original kind on reset.
+TEST(AnalysisContextReferenceTest, PreservesComputedJumpKindAcrossCallReturnOverride) {
+    auto context = load_shared_fixture("function_body");
+    constexpr Address source = 0x140001300ULL;
+    constexpr Address target = 0x140001400ULL;
+    const Reference jump{source, target, ReferenceKind::computed_jump, std::nullopt, std::nullopt,
+                         FlowOverride::none, false};
+    ASSERT_TRUE(context.add_reference(jump));
+
+    ASSERT_TRUE(context.set_flow_override(source, FlowOverride::call_return, target));
+    ASSERT_EQ(context.references().front().kind, ReferenceKind::computed_call);
+    ASSERT_EQ(context.references().front().flow_original_kind, ReferenceKind::computed_jump);
+    EXPECT_EQ(context.references().front().flow_override, FlowOverride::call_return);
+    EXPECT_FALSE(context.add_reference(
+        Reference{source, target, ReferenceKind::computed_call, std::nullopt, std::nullopt,
+                  FlowOverride::none, false}));
+
+    ASSERT_TRUE(context.set_flow_override(source, FlowOverride::none, target));
+    EXPECT_EQ(context.references().front().kind, ReferenceKind::computed_jump);
+    EXPECT_EQ(context.references().front().flow_override, FlowOverride::none);
+    EXPECT_FALSE(context.add_reference(jump));
 }
 
 /// Verifies provider references recorded before decoding are attached to both source and lazily built target indexes,
@@ -1121,8 +1760,9 @@ TEST(AnalysisContextFunctionStorageTest, CountsCandidateProposalsWithoutRetainin
     ASSERT_NE(executable, context.image().memory_regions().end());
     const Address entry = executable->start;
 
-    // Complete byte evidence is available, so both names should contribute to the metric while only a compact digest
-    // remains in memory; repeating the second identity must not increment the distinct-proposal count again.
+    // Complete byte evidence is available, so both names should contribute to the metric while only compact
+    // fingerprints and entry-to-producer attribution remain; repeating the second identity must not increment the
+    // distinct-proposal count again.
     sleigh_runtime::Instruction instruction;
     instruction.address = entry;
     instruction.length = 1U;
@@ -1135,6 +1775,14 @@ TEST(AnalysisContextFunctionStorageTest, CountsCandidateProposalsWithoutRetainin
 
     EXPECT_TRUE(context.function_candidate_proposals().empty());
     EXPECT_EQ(context.function_candidate_proposal_count(), 2U);
+    const auto& candidate_entries = context.transient_function_candidate_entries_by_producer();
+    ASSERT_EQ(candidate_entries.size(), 2U);
+    ASSERT_TRUE(candidate_entries.contains("producer-a"));
+    EXPECT_EQ(candidate_entries.at("producer-a").size(), 1U);
+    EXPECT_TRUE(candidate_entries.at("producer-a").contains(entry));
+    ASSERT_TRUE(candidate_entries.contains("producer-b"));
+    EXPECT_EQ(candidate_entries.at("producer-b").size(), 1U);
+    EXPECT_TRUE(candidate_entries.at("producer-b").contains(entry));
     ASSERT_NE(context.function_at(entry), nullptr);
     EXPECT_EQ(context.function_at(entry)->name, "first");
     EXPECT_EQ(context.function_at(entry)->body_ranges, (std::vector<AddressRange>{{entry, entry}}));
@@ -1280,6 +1928,55 @@ TEST(AnalyzerPipelineTest, RejectsOffcutFunctionEntry) {
     EXPECT_FALSE(context.create_function(executable->start + 1));
 }
 
+/// Verifies a late-decoded direct jump destination repairs its owner before another analyzer can claim it separately.
+/// The fixture starts with only the branch decoded, so the first committed body has an unresolved second chunk; after
+/// the destination completes flow expansion, the owner must include it as a discontiguous body range.
+TEST(AnalyzerPipelineTest, RepairsBodyWhenDirectJumpTargetIsDecodedLater) {
+    constexpr Address image_base = 0x140000000ULL;
+    constexpr std::uint32_t image_size = 0x10000U;
+    auto storage = std::make_unique<pe::LoadedPeImage::Storage>();
+    storage->coff.machine = pe::Machine::amd64;
+    storage->coff.machine_raw = static_cast<std::uint16_t>(pe::Machine::amd64);
+    storage->optional.magic = 0x20bU;
+    storage->optional.pe32_plus = true;
+    storage->optional.image_base = image_base;
+    storage->optional.size_of_image = image_size;
+    storage->mapped_image.resize(image_size);
+    storage->memory_regions.push_back(
+        pe::MemoryRegion{"synthetic-executable", image_base, image_size, true, false, true, true, false, std::nullopt});
+    storage->memory_region_indices_by_start.push_back(0U);
+    AnalysisContext context{pe::LoadedPeImage{std::move(storage)}, "x86-64.sla"};
+
+    const Address entry = image_base + 0x1000U;
+    const Address target = entry + 0x80U;
+    sleigh_runtime::Instruction branch;
+    branch.address = entry;
+    branch.length = 1U;
+    branch.flow = {sleigh_runtime::FlowKind::conditional_branch, sleigh_runtime::Varnode{"ram", target, 8U},
+                   true, false};
+    ASSERT_TRUE(context.define_instruction(std::move(branch)));
+    sleigh_runtime::Instruction fallthrough;
+    fallthrough.address = entry + 1U;
+    fallthrough.length = 1U;
+    fallthrough.flow = {sleigh_runtime::FlowKind::return_op, std::nullopt, false, true};
+    ASSERT_TRUE(context.define_instruction(std::move(fallthrough)));
+    ASSERT_TRUE(context.create_function(entry));
+    ASSERT_FALSE(context.functions().at(entry).instruction_starts.contains(target));
+
+    sleigh_runtime::Instruction destination;
+    destination.address = target;
+    destination.length = 1U;
+    destination.flow = {sleigh_runtime::FlowKind::return_op, std::nullopt, false, true};
+    ASSERT_TRUE(context.define_instruction(std::move(destination)));
+    EXPECT_EQ(context.disassemble_flow(target), 0U);
+    ASSERT_TRUE(context.instructions().at(target).flow_expanded);
+
+    const auto& repaired = context.functions().at(entry);
+    EXPECT_TRUE(repaired.instruction_starts.contains(target));
+    EXPECT_EQ(repaired.body_ranges.size(), 2U);
+    EXPECT_FALSE(context.functions().contains(target));
+}
+
 /// Verifies call destinations are excluded, recursive conditional flow is
 /// visited once, and a CALL_RETURN override removes the post-call path.
 TEST(AnalyzerPipelineTest, HandlesCallsLoopsAndNoReturnBodyRepair) {
@@ -1369,6 +2066,121 @@ TEST(AnalyzerPipelineTest, StoresStringAndFunctionSignatureState) {
     EXPECT_TRUE(context.functions().at(entry).signature_committed);
 }
 
+/// Verifies cached artifact totals stay identical to a full recount through function, reference, and import mutations.
+TEST(AnalysisContextArtifactStatisticsTest, TracksAggregateCountsAcrossStateTransitionsAndRemoval) {
+    // This integration binary includes PE imports, allowing the same fixture to cover external no-return accounting.
+    const auto fixture_path = std::filesystem::path{ANALYZER_FIXTURE_DIR} / "tests" / "data" /
+                              "test_analyzers_integration.exe";
+    auto image = pe::PeLoader::load_file(fixture_path);
+    ASSERT_TRUE(image.has_value()) << (image ? "" : image.error().message);
+    AnalysisContext context{std::move(*image), "x86-64.sla"};
+    context.options().seed_provider_functions = false;
+
+    // This independent recount is deliberately test-only; production snapshots use the maintained totals to avoid
+    // repeatedly walking a GTA5-sized function and reference model around every analyzer callback.
+    const auto expect_cached_totals_match_storage = [&]() {
+        AnalysisContextArtifactStatistics expected{};
+        for (const auto& [entry, function] : context.functions()) {
+            static_cast<void>(entry);
+            expected.stack_variables += function.stack_variables.size();
+            expected.named_functions += function.name_source != SymbolSource::default_source ? 1U : 0U;
+            expected.committed_signatures += function.signature_committed ? 1U : 0U;
+            expected.no_return_functions += function.no_return ? 1U : 0U;
+            expected.thunk_functions += function.thunk ? 1U : 0U;
+            expected.functions_with_stack_frames +=
+                function.stack_frame_size != 0U || function.stack_pointer_delta != 0 ||
+                        function.frame_pointer.has_value() || !function.stack_variables.empty()
+                    ? 1U
+                    : 0U;
+        }
+        for (const auto& reference : context.references()) {
+            expected.flow_overrides += reference.flow_override != FlowOverride::none ? 1U : 0U;
+        }
+        for (const auto& symbol : context.external_symbols()) {
+            expected.external_no_return_symbols += symbol.no_return ? 1U : 0U;
+        }
+
+        const auto& actual = context.artifact_statistics();
+        EXPECT_EQ(actual.stack_variables, expected.stack_variables);
+        EXPECT_EQ(actual.named_functions, expected.named_functions);
+        EXPECT_EQ(actual.committed_signatures, expected.committed_signatures);
+        EXPECT_EQ(actual.no_return_functions, expected.no_return_functions);
+        EXPECT_EQ(actual.thunk_functions, expected.thunk_functions);
+        EXPECT_EQ(actual.functions_with_stack_frames, expected.functions_with_stack_frames);
+        EXPECT_EQ(actual.flow_overrides, expected.flow_overrides);
+        EXPECT_EQ(actual.external_no_return_symbols, expected.external_no_return_symbols);
+    };
+    expect_cached_totals_match_storage();
+
+    const auto executable =
+        std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                     [](const pe::MemoryRegion& region) { return region.executable && region.size >= 0x100U; });
+    ASSERT_NE(executable, context.image().memory_regions().end());
+    Address entry = executable->start + 0x20U;
+    const Address last_safe_entry = executable->start + executable->size - 0x80U;
+    while (context.functions().contains(entry) && entry < last_safe_entry) {
+        entry += 0x10U;
+    }
+    ASSERT_FALSE(context.functions().contains(entry));
+    ASSERT_LT(entry + 0x40U, executable->start + executable->size);
+
+    sleigh_runtime::Instruction function_return;
+    function_return.address = entry;
+    function_return.length = 1U;
+    function_return.flow = {sleigh_runtime::FlowKind::return_op, std::nullopt, false, true};
+    ASSERT_TRUE(context.define_instruction(std::move(function_return)));
+    ASSERT_TRUE(context.create_function(entry));
+    expect_cached_totals_match_storage();
+
+    ASSERT_TRUE(context.set_function_name(entry, "recovered_name", SymbolSource::user_defined));
+    ASSERT_TRUE(context.set_function_signature(entry, "__fastcall", "void", {}, false, true));
+    ASSERT_TRUE(context.set_function_no_return(entry, true));
+    ASSERT_TRUE(context.set_function_thunk(entry, true));
+    ASSERT_TRUE(context.set_function_stack_frame(entry, 0x20U, -0x20, std::string{"rbp"}));
+    ASSERT_TRUE(context.add_stack_variable(entry, StackVariable{-8, 4U, "local", false}));
+    expect_cached_totals_match_storage();
+
+    // Reversing metadata independently proves the counters handle transitions in both directions before deletion.
+    ASSERT_TRUE(context.set_function_thunk(entry, false));
+    ASSERT_TRUE(context.set_function_no_return(entry, false));
+    ASSERT_TRUE(context.set_function_signature(entry, "__fastcall", "void", {}, false, false));
+    ASSERT_TRUE(context.set_function_stack_frame(entry, 0U, 0, std::nullopt));
+    expect_cached_totals_match_storage();
+
+    const Address source = entry + 0x20U;
+    const Address target = entry + 0x40U;
+    sleigh_runtime::Instruction branch;
+    branch.address = source;
+    branch.length = 2U;
+    branch.flow = {sleigh_runtime::FlowKind::branch, sleigh_runtime::Varnode{"ram", target, 8U}, false, true};
+    sleigh_runtime::Instruction target_return;
+    target_return.address = target;
+    target_return.length = 1U;
+    target_return.flow = {sleigh_runtime::FlowKind::return_op, std::nullopt, false, true};
+    ASSERT_TRUE(context.define_instruction(std::move(branch)));
+    ASSERT_TRUE(context.define_instruction(std::move(target_return)));
+    // Instruction insertion has already materialized the direct jump, so the test reuses that canonical edge.
+    ASSERT_TRUE(std::any_of(context.references().begin(), context.references().end(), [&](const Reference& reference) {
+        return reference.source == source && reference.target == target &&
+               reference.kind == ReferenceKind::unconditional_jump;
+    }));
+    ASSERT_TRUE(context.set_flow_override(source, FlowOverride::call_return, target));
+    expect_cached_totals_match_storage();
+    ASSERT_TRUE(context.set_flow_override(source, FlowOverride::none, target));
+
+    ASSERT_FALSE(context.external_symbols().empty());
+    const Address import_address = context.external_symbols().front().iat_address;
+    ASSERT_TRUE(context.set_external_no_return(import_address, true));
+    expect_cached_totals_match_storage();
+    ASSERT_TRUE(context.set_external_no_return(import_address, false));
+
+    ASSERT_TRUE(context.set_function_no_return(entry, true));
+    ASSERT_TRUE(context.set_function_thunk(entry, true));
+    ASSERT_TRUE(context.set_function_signature(entry, "__fastcall", "void", {}, false, true));
+    ASSERT_TRUE(context.remove_function(entry));
+    expect_cached_totals_match_storage();
+}
+
 /// Verifies flow repair accepts a shared-return jump and converts it to a
 /// call-return edge, matching SharedReturnJumpAnalyzer's required mutation.
 TEST(AnalyzerPipelineTest, ConvertsSharedReturnJumpToCallReturn) {
@@ -1421,6 +2233,34 @@ TEST(AnalyzerPipelineTest, RejectsAddressTableThatCannotCreateData) {
     EXPECT_FALSE(context.add_address_table(AddressTableRecord{entry, 8U, {entry + 0x20U}, false, false, false}));
     EXPECT_TRUE(context.address_tables().empty());
     EXPECT_FALSE(context.data().contains(entry));
+}
+
+/// Verifies address-table preflight retains an older overlapping instruction even when the nearest start lies outside
+/// the table cell; the exact page index must protect permissive direct-insertion semantics.
+TEST(AnalyzerPipelineTest, RejectsAddressTableCoveredByOlderOverlappingInstruction) {
+    auto context = load_shared_fixture("function_body");
+    context.options().seed_provider_functions = false;
+    const auto executable =
+        std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                     [](const pe::MemoryRegion& region) { return region.executable && region.size >= 0x40U; });
+    ASSERT_NE(executable, context.image().memory_regions().end());
+    const Address table = executable->start + 0x10U;
+
+    sleigh_runtime::Instruction older_overlapping;
+    older_overlapping.address = table - 0x10U;
+    older_overlapping.length = 0x20U;
+    older_overlapping.flow = {sleigh_runtime::FlowKind::return_op, std::nullopt, false, true};
+    ASSERT_TRUE(context.define_instruction(std::move(older_overlapping)));
+
+    sleigh_runtime::Instruction nearest_but_disjoint;
+    nearest_but_disjoint.address = table - 0x08U;
+    nearest_but_disjoint.length = 1U;
+    nearest_but_disjoint.flow = {sleigh_runtime::FlowKind::return_op, std::nullopt, false, true};
+    ASSERT_TRUE(context.define_instruction(std::move(nearest_but_disjoint)));
+
+    EXPECT_FALSE(context.add_address_table(AddressTableRecord{table, 8U, {table + 0x20U}, false, false, false}));
+    EXPECT_TRUE(context.address_tables().empty());
+    EXPECT_FALSE(context.data().contains(table));
 }
 
 /// Verifies the hash index rejects only complete duplicate identities and retains facts in their original order.
@@ -1524,6 +2364,72 @@ TEST(AnalysisContextDataOverlapTest, UsesOrderedCodeUnitNeighborsForDataRanges) 
     EXPECT_FALSE(context.add_data(DataObject{executable->start + 4U, 1U, "overlapping byte"}));
     EXPECT_TRUE(context.add_data(DataObject{executable->start + 5U, 2U, "non-code bytes"}));
     EXPECT_TRUE(context.data().contains(executable->start + 5U));
+}
+
+/// Verifies data insertion detects a spanning predecessor and bounded successor overlaps after the map grows.
+TEST(AnalysisContextDataOverlapTest, UsesOrderedDataNeighborsForRangeChecks) {
+    auto context = load_shared_fixture("function_body");
+    const auto region =
+        std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                     [](const pe::MemoryRegion& candidate) { return !candidate.executable && candidate.size >= 0x300U; });
+    ASSERT_NE(region, context.image().memory_regions().end());
+
+    // Pick an empty interval away from loader-created objects so the assertions exercise only this context's inserts.
+    const auto is_unlisted = [&](Address start, Address end) {
+        if (context.instruction_range_overlaps(start, end)) {
+            return false;
+        }
+        auto candidate = context.data().upper_bound(start);
+        if (candidate != context.data().begin()) {
+            const auto previous = std::prev(candidate);
+            const auto previous_end = previous->first + previous->second.size - 1U;
+            if (previous_end >= start) {
+                return false;
+            }
+        }
+        candidate = context.data().lower_bound(start);
+        return candidate == context.data().end() || candidate->first > end;
+    };
+    std::optional<Address> base;
+    const Address last_start = region->start + region->size - 0x300U;
+    for (Address candidate = region->start; candidate <= last_start; ++candidate) {
+        if (is_unlisted(candidate, candidate + 0x200U)) {
+            base = candidate;
+            break;
+        }
+    }
+    ASSERT_TRUE(base.has_value());
+
+    ASSERT_TRUE(context.add_data(DataObject{*base, 4U, "undefined"}));
+    EXPECT_FALSE(context.add_data(DataObject{*base + 2U, 1U, "byte"}));
+    EXPECT_TRUE(context.add_data(DataObject{*base + 4U, 1U, "byte"}));
+
+    // Sparse objects keep the fixture modest while forcing range checks to navigate a populated ordered map.
+    for (Address index = 0U; index < 128U; ++index) {
+        ASSERT_TRUE(context.add_data(DataObject{*base + 0x20U + index * 2U, 1U, "byte"}));
+    }
+    EXPECT_FALSE(context.add_data(DataObject{*base + 0x21U, 2U, "overlaps successor"}));
+    EXPECT_TRUE(context.add_data(DataObject{*base + 0x21U, 1U, "gap byte"}));
+    EXPECT_FALSE(context.add_data(DataObject{*base + 0x21U, 3U, "overlaps later successor"}));
+
+    // Instruction insertion uses the same ordered data neighbors, so table growth cannot turn code checks quadratic.
+    sleigh_runtime::Instruction inside_spanning_data;
+    inside_spanning_data.address = *base + 2U;
+    inside_spanning_data.length = 1U;
+    inside_spanning_data.flow = {sleigh_runtime::FlowKind::return_op, std::nullopt, false, true};
+    EXPECT_FALSE(context.define_instruction(std::move(inside_spanning_data)));
+
+    sleigh_runtime::Instruction spanning_sparse_data;
+    spanning_sparse_data.address = *base + 0x11DU;
+    spanning_sparse_data.length = 2U;
+    spanning_sparse_data.flow = {sleigh_runtime::FlowKind::return_op, std::nullopt, false, true};
+    EXPECT_FALSE(context.define_instruction(std::move(spanning_sparse_data)));
+
+    sleigh_runtime::Instruction clear_neighbor;
+    clear_neighbor.address = *base + 0x11FU;
+    clear_neighbor.length = 1U;
+    clear_neighbor.flow = {sleigh_runtime::FlowKind::return_op, std::nullopt, false, true};
+    EXPECT_TRUE(context.define_instruction(std::move(clear_neighbor)));
 }
 
 /// Verifies overlapping code units use exact page-index checks and later direct insertions remain visible.

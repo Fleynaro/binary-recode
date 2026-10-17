@@ -35,11 +35,12 @@ Paths below are relative to `GHIDRA_SOURCE_DIR`.
 - **Partial relocation parity:** supported PE relocation entries are checked against the bytes encoded in the
   instruction, using the relocation type's width and the current architecture's pointer width. This does not model
   Ghidra's general `RelocationTable.isRelocatable()` policy or every non-PE relocation format.
-- **Runtime optimization, behavior preserved:** scalar offcut checks use a sorted prefix-maximum end index built once
-  per analyzer invocation. Binary search tests all earlier starts in logarithmic time while preserving the prior
-  any-containing-instruction result for overlapping synthetic records. An exact instruction start is not an offcut
-  unless a different earlier overlapping record also contains that address. The focused regression
-  `RejectsTargetCoveredByEarlierOverlappingInstruction` covers this compatibility case.
+- **Runtime optimization, behavior preserved:** scalar analysis visits only addresses in the delivered `code_added` batch
+  (direct calls with an empty batch keep the complete scan). The maximum instruction width is initialized from the listing
+  and extended from later code events. Offcut checks walk only preceding starts within that exact width bound, preserving
+  the previous any-containing-instruction result for overlapping synthetic records. An exact instruction start is not an
+  offcut unless an earlier overlapping record also contains that address. `RejectsTargetCoveredByEarlierOverlappingInstruction`
+  covers this compatibility case.
 
 ## Differences, Omissions, and Risks
 
@@ -50,13 +51,9 @@ Paths below are relative to `GHIDRA_SOURCE_DIR`.
   separate analyzer and does not currently reproduce this call path.
 - **Behavioral difference:** Ghidra accepts some addresses outside memory when a non-default symbol identifies them.
   The native path requires a mapped PE memory region, keeping this speculative analyzer conservative.
-- **Incremental difference:** Ghidra's `added()` scans the delivered address set. The current native descriptor reacts
-  to `code_added`, while the analyzer scans the accumulated instruction map on each invocation. A fine-grained
-  dependency-aware event implementation remains separate follow-up work.
-- The overlap index is rebuilt from the instruction map for each call. This is intentional: scalar analysis does not
-  mutate the instruction listing, so the snapshot remains valid for the complete scan and needs no cross-event cache
-  invalidation contract.
-
+- **Incremental behavior:** Ghidra's `added()` scans the delivered address set. The native descriptor also reacts
+  to `code_added`, and the implementation now limits operand checks to those incoming addresses while maintaining the
+  maximum-width bound as code is added. Direct full scans remain available to focused tests.
 ## Validation and Follow-up
 
 - The focused fixture test checks positive mapped references and small/address-like negative controls. The additional

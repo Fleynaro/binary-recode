@@ -41,6 +41,7 @@ private:
             case EventKind::code_added: return "code_added";
             case EventKind::function_added: return "function_added";
             case EventKind::function_changed: return "function_changed";
+            case EventKind::function_body_changed: return "function_body_changed";
             case EventKind::data_added: return "data_added";
             case EventKind::reference_added: return "reference_added";
             case EventKind::constant_added: return "constant_added";
@@ -54,6 +55,7 @@ private:
             case EventKind::pdb_symbol_added: return "pdb_symbol_added";
             case EventKind::pdb_type_added: return "pdb_type_added";
             case EventKind::flow_changed: return "flow_changed";
+            case EventKind::function_name_changed: return "function_name_changed";
         }
         return "unknown";
     }
@@ -161,35 +163,22 @@ private:
     /// @param context Analysis state whose artifact families are summarized.
     /// @return Bounded counts for before/after mutation comparison.
     [[nodiscard]] static ArtifactCounts artifact_counts(const AnalysisContext& context) {
-        std::size_t stack_facts = 0;
-        for (const auto& [address, function] : context.functions_) {
-            static_cast<void>(address);
-            stack_facts += function.stack_variables.size();
-        }
+        // Analyzer callbacks run many times against a growing GTA5-sized context; exact cached aggregates keep
+        // progress attribution from rescanning every function and reference before and after each callback.
+        const auto& statistics = context.artifact_statistics();
         ArtifactCounts counts{context.instructions_.size(), context.functions_.size(), context.references_.size(),
-                              context.data_.size(), context.symbols_.size(), stack_facts,
+                              context.data_.size(), context.symbols_.size(), statistics.stack_variables,
                               context.constant_facts_.size(), context.bookmarks_.size(), context.address_tables_.size(),
                               context.embedded_media_.size(), context.pdb_symbols_.size(), context.pdb_types_.size(),
                               context.data_archives_.size(), context.external_entries_.size(), context.strings_.size(),
                               context.potential_function_starts_.size(), context.function_candidate_proposal_count_};
-        for (const auto& [address, function] : context.functions_) {
-            static_cast<void>(address);
-            counts.named_functions += function.name_source != SymbolSource::default_source ? 1U : 0U;
-            counts.committed_signatures += function.signature_committed ? 1U : 0U;
-            counts.no_return_functions += function.no_return ? 1U : 0U;
-            counts.thunk_functions += function.thunk ? 1U : 0U;
-            counts.functions_with_stack_frames +=
-                function.stack_frame_size != 0U || function.stack_pointer_delta != 0 || function.frame_pointer.has_value() ||
-                        !function.stack_variables.empty()
-                    ? 1U
-                    : 0U;
-        }
-        for (const auto& reference : context.references_) {
-            counts.flow_overrides += reference.flow_override != FlowOverride::none ? 1U : 0U;
-        }
-        for (const auto& symbol : context.external_symbols_) {
-            counts.external_no_return_symbols += symbol.no_return ? 1U : 0U;
-        }
+        counts.named_functions = statistics.named_functions;
+        counts.committed_signatures = statistics.committed_signatures;
+        counts.no_return_functions = statistics.no_return_functions;
+        counts.thunk_functions = statistics.thunk_functions;
+        counts.functions_with_stack_frames = statistics.functions_with_stack_frames;
+        counts.flow_overrides = statistics.flow_overrides;
+        counts.external_no_return_symbols = statistics.external_no_return_symbols;
         return counts;
     }
 
@@ -355,9 +344,18 @@ public:
     /// @return The aggregate analysis status, executed analyzer names, and any bounded scheduler errors.
     [[nodiscard]] AnalysisResult analyze() {
         std::vector<Address> seeds;
+        std::vector<AddressRange> memory_ranges;
         for (const auto& region : context_.image().memory_regions()) {
             if (region.initialized && (region.readable || region.writable || region.executable)) {
                 seeds.push_back(region.start);
+                if (region.size != 0U) {
+                    const Address end_offset = static_cast<Address>(region.size - 1U);
+                    if (region.start <= std::numeric_limits<Address>::max() - end_offset) {
+                        // Ghidra's block-added callback receives the full imported memory set, allowing entry-point
+                        // analysis to find one-byte PDB/provider functions anywhere inside a newly mapped block.
+                        memory_ranges.push_back(AddressRange{region.start, region.start + end_offset});
+                    }
+                }
             }
         }
         if (const auto entry = context_.image().entry_point_va(); entry && context_.image().is_executable(*entry)) {
@@ -382,14 +380,25 @@ public:
                 seeds.push_back(runtime.begin_va);
             }
         }
-        return analyze(seeds);
+        return analyze(std::span<const Address>{seeds}, std::span<const AddressRange>{memory_ranges});
     }
 
     /// Runs the scheduler from explicit seed addresses with deterministic priorities.
+    /// @param seeds Point addresses supplied to the initial memory-added event.
+    /// @return The aggregate analysis status, executed analyzer names, and any bounded scheduler errors.
+    [[nodiscard]] AnalysisResult analyze(std::span<const Address> seeds) {
+        return analyze(seeds, std::span<const AddressRange>{});
+    }
+
+    /// Runs the scheduler from point seeds and optional complete mapped-block ranges.
+    /// @param seeds Point addresses supplied to the initial memory-added event.
+    /// @param memory_ranges Inclusive initialized memory blocks corresponding to their start-address seeds.
+    /// @return The aggregate analysis status, executed analyzer names, and any bounded scheduler errors.
     // Ported from Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/analysis/AutoAnalysisManager.java.
     // Relevant methods: startAnalysis(), scheduleAnalysis(), and the event-driven
     // AnalysisTaskList/AnalysisScheduler dispatch loop.
-    [[nodiscard]] AnalysisResult analyze(std::span<const Address> seeds) {
+    [[nodiscard]] AnalysisResult analyze(std::span<const Address> seeds,
+                                         std::span<const AddressRange> memory_ranges) {
         telemetry::Span analysis_span{"analysis.legacy_profile", telemetry::current_operation_id(),
                                       telemetry::SpanKind::internal, "analyzer"};
         analysis_span.attribute("recode.analysis.profile", "legacy");
@@ -511,7 +520,7 @@ public:
             cancellation_.reset();
             return result;
         }
-        constexpr std::size_t event_kind_slots = static_cast<std::size_t>(EventKind::constant_added) + 1U;
+        constexpr std::size_t event_kind_slots = static_cast<std::size_t>(EventKind::function_body_changed) + 1U;
         std::array<std::vector<std::size_t>, event_kind_slots> analyzers_by_event_kind;
         for (std::size_t analyzer_index = 0; analyzer_index < descriptors.size(); ++analyzer_index) {
             for (const EventKind kind : descriptors[analyzer_index].triggers) {
@@ -588,6 +597,13 @@ public:
         std::size_t scheduled_analyzers = 0;
         std::size_t maximum_queue_depth = 0;
         bool event_limit_reached = false;
+        const auto merge_memory_ranges = [](AnalysisEvent& destination, const AnalysisEvent& source) {
+            for (const AddressRange& range : source.memory_ranges) {
+                if (std::ranges::find(destination.memory_ranges, range) == destination.memory_ranges.end()) {
+                    destination.memory_ranges.push_back(range);
+                }
+            }
+        };
         auto dispatch = [&](const std::vector<AnalysisEvent>& events) {
             for (const auto& event : events) {
                 const std::size_t maximum_events = context_.options().maximum_events;
@@ -606,6 +622,8 @@ public:
                 if (accepted_source_events < event.source_event_count) {
                     accepted_event.addresses.resize(accepted_source_events);
                     accepted_event.source_event_count = accepted_source_events;
+                    // A partial coalesced prefix cannot associate bulk ranges with only the accepted point events.
+                    accepted_event.memory_ranges.clear();
                     // The coalesced batch does not retain each source sequence, so a partial prefix cannot prove
                     // which mutation was last accepted for analyzer checkpoint suppression.
                     accepted_event.last_sequence = 0U;
@@ -658,6 +676,7 @@ public:
                                 existing->addresses.push_back(address);
                             }
                         }
+                        merge_memory_ranges(*existing, accepted_event);
                         existing->sequence = std::min(existing->sequence, accepted_event.sequence);
                         // A merged scheduler batch is safely stale only when both complete source ranges have known
                         // endpoints. Keep zero as the conservative unknown marker after any partial/legacy input.
@@ -679,7 +698,10 @@ public:
             }
         };
         for (const Address seed : seeds) {
-            context_.emit(EventKind::memory_added, seed);
+            const auto memory_range = std::ranges::find(memory_ranges, seed, &AddressRange::start);
+            context_.emit(EventKind::memory_added, seed, false,
+                          memory_range == memory_ranges.end() ? std::nullopt
+                                                              : std::optional<AddressRange>{*memory_range});
         }
         dispatch(context_.take_pending_events());
         while (!queue.empty()) {
@@ -1048,7 +1070,13 @@ public:
     [[nodiscard]] AnalysisResult re_analyze_all(std::span<const Address> restrict_set = {}) {
         if (restrict_set.empty()) {
             for (const auto& region : context_.image().memory_regions()) {
-                context_.emit(EventKind::memory_added, region.start);
+                const Address end_offset = region.size == 0U ? 0U : static_cast<Address>(region.size - 1U);
+                const bool valid_range = region.size != 0U &&
+                                         region.start <= std::numeric_limits<Address>::max() - end_offset;
+                context_.emit(EventKind::memory_added, region.start, false,
+                              valid_range ? std::optional<AddressRange>{
+                                                AddressRange{region.start, region.start + end_offset}}
+                                          : std::nullopt);
             }
             for (const auto& [address, instruction] : context_.instructions()) {
                 static_cast<void>(instruction);

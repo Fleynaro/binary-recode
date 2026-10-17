@@ -421,7 +421,9 @@ void compare_schema_golden(std::string_view name, std::string_view text) {
     ASSERT_TRUE(std::filesystem::exists(source)) << "Missing schema golden: " << source.string();
     std::ifstream input(source, std::ios::binary);
     ASSERT_TRUE(input.is_open()) << "Unable to read schema golden: " << source.string();
-    const std::string expected{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+    std::string expected{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+    // Git may check out reviewed JSON baselines with CRLF while the canonical serializer emits LF.
+    std::erase(expected, '\r');
     EXPECT_EQ(expected, text) << "Full High-Pcode-derived schema differs; generated file: " << generated.string();
 #endif
 }

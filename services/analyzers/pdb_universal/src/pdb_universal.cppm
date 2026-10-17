@@ -1872,8 +1872,8 @@ struct PdbApplySummary {
     std::size_t imported_symbols_added{};
     /// Number of function objects created from PDB procedure records.
     std::size_t functions_created{};
-    /// Number of existing PE-provider function bodies expanded after their PDB entry code was disassembled.
-    std::size_t provider_function_bodies_rebuilt{};
+    /// Number of Ghidra-style one-byte function placeholders created before code analysis.
+    std::size_t function_placeholders_created{};
     /// Number of function names promoted from PDB procedure records.
     std::size_t function_names_promoted{};
     /// Number of ordinary procedure ABI signatures newly committed from supported LF_PROCEDURE records.
@@ -1885,6 +1885,48 @@ struct PdbApplySummary {
     /// True when cooperative cancellation stopped the symbol walk early.
     bool cancelled{};
 };
+
+/// Finds a PDB beside a file-loaded image without trusting the directory embedded in an untrusted CodeView record.
+/// @param image PE image whose source path and validated CodeView records identify a possible sibling PDB.
+/// @return Existing sibling PDB path, preferring the CodeView basename, or no value when the image has no local match.
+[[nodiscard]] std::optional<std::filesystem::path> find_adjacent_pdb(const pe::LoadedPeImage& image) {
+    const auto& source_path = image.source_path();
+    if (source_path.empty()) {
+        return std::nullopt;
+    }
+    const auto directory = source_path.parent_path();
+    const auto existing_file = [](const std::filesystem::path& candidate) {
+        std::error_code error;
+        return std::filesystem::is_regular_file(candidate, error) && !error;
+    };
+
+    for (const auto& entry : image.debug_entries()) {
+        if (!entry.code_view || !entry.code_view->valid || entry.code_view->path.empty()) {
+            continue;
+        }
+        // The PE's CodeView record commonly contains a build-machine absolute path; retain only its basename so an
+        // executable cannot make analysis open an arbitrary unrelated path from the host filesystem.
+        const auto separator = entry.code_view->path.find_last_of("/\\");
+        const std::string_view filename = separator == std::string::npos
+                                              ? std::string_view{entry.code_view->path}
+                                              : std::string_view{entry.code_view->path}.substr(separator + 1U);
+        if (filename.empty() || filename == "." || filename == ".." || filename.find(':') != std::string_view::npos) {
+            continue;
+        }
+        const auto candidate = directory / std::filesystem::path{filename};
+        if (existing_file(candidate)) {
+            return candidate;
+        }
+    }
+
+    // Some producers omit a usable CodeView basename while still following the conventional executable/PDB pairing.
+    auto executable_named_pdb = source_path;
+    executable_named_pdb.replace_extension(".pdb");
+    if (existing_file(executable_named_pdb)) {
+        return executable_named_pdb;
+    }
+    return std::nullopt;
+}
 
 /// Converts a PDB section/offset pair into a preferred-image address.
 [[nodiscard]] std::optional<Address> pdb_address(const AnalysisContext& context, std::uint16_t section,
@@ -1960,16 +2002,11 @@ PdbApplySummary apply_pdb(AnalysisContext& context, const recode::pdb::universal
             summary.global_names_promoted += imported_symbol_added;
             continue;
         }
-        if (!context.instructions().contains(*address))
-            static_cast<void>(context.disassemble_flow(*address));
         const auto* existing_function = context.function_at(*address);
         if (existing_function == nullptr) {
-            summary.functions_created += context.create_function(*address, function_symbol_path.name);
-        } else if (existing_function->provider_end && context.instructions().contains(*address)) {
-            // PE unwind loading creates a one-address provider placeholder before PDB symbols arrive. Once the PDB
-            // pass has materialized its code, rebuild that bounded body so the placeholder cannot survive as a fake
-            // one-byte function at pass completion.
-            summary.provider_function_bodies_rebuilt += context.rebuild_function_body(*address) ? 1U : 0U;
+            const bool created = context.create_function_placeholder(*address, function_symbol_path.name);
+            summary.functions_created += created ? 1U : 0U;
+            summary.function_placeholders_created += created ? 1U : 0U;
         }
         // Ghidra applies the PDB label with imported source priority; analysis priority would leave a same-priority
         // decorated/imported primary label in place and hide this readable, unqualified spelling from reports.
@@ -2043,10 +2080,10 @@ PdbApplySummary apply_pdb(AnalysisContext& context, const recode::pdb::universal
 } // namespace
 
 /// Returns the platform-independent PDB Universal analyzer contract.
-/// @remarks PDB application follows function discovery so it does not preempt higher-priority code-boundary analysis.
+/// @remarks Format analysis precedes block disassembly so the entry-point pass can inspect PDB-created placeholders.
 /// @return Scheduler descriptor for the identity-checked PDB import pass.
 AnalyzerDescriptor PdbUniversalAnalyzer::descriptor() const {
-    return {"PDB Universal", 898, {EventKind::memory_added}, {}};
+    return {"PDB Universal", 100, {EventKind::memory_added}, {}};
 }
 
 /// Parses the configured raw PDB once per event-driven pass and applies records.
@@ -2063,6 +2100,7 @@ void PdbUniversalAnalyzer::analyze(AnalysisContext& context, std::span<const Ana
     const auto& options = context.options();
     span.attribute("recode.analysis.pdb_universal.enabled", options.pdb_universal);
     span.attribute("recode.analysis.pdb_universal.path_configured", !options.pdb_path.empty());
+    span.attribute("recode.analysis.pdb_universal.source_path_available", !context.image().source_path().empty());
     span.attribute("recode.analysis.pdb_universal.identity_match", "not_checked");
     const auto code_view = std::find_if(context.image().debug_entries().begin(), context.image().debug_entries().end(),
                                         [](const auto& entry) { return entry.code_view && entry.code_view->valid; });
@@ -2077,18 +2115,31 @@ void PdbUniversalAnalyzer::analyze(AnalysisContext& context, std::span<const Ana
         span.result("disabled");
         return;
     }
-    if (options.pdb_path.empty()) {
-        span.result("path_missing");
-        return;
-    }
     if (cancellation.is_cancelled()) {
         span.result("cancelled_before_parse");
         return;
     }
 
+    auto pdb_path = options.pdb_path;
+    std::string_view pdb_path_source = pdb_path.empty() ? "not_found" : "configured";
+    if (pdb_path.empty()) {
+        // Ghidra locates a matching PDB from the PE's CodeView identity by default; this port uses the safe local
+        // subset of that search and still validates the complete identity before any record is applied.
+        if (auto adjacent = find_adjacent_pdb(context.image())) {
+            pdb_path = std::move(*adjacent);
+            pdb_path_source = "image_sibling";
+        }
+    }
+    span.attribute("recode.analysis.pdb_universal.path_resolution", pdb_path_source);
+    span.attribute("recode.analysis.pdb_universal.path_available", !pdb_path.empty());
+    if (pdb_path.empty()) {
+        span.result("path_missing");
+        return;
+    }
+
     telemetry::Span parse_span{"analyzer.pdb.parse", telemetry::current_operation_id(), telemetry::SpanKind::internal,
                                "analyzer"};
-    const auto parsed = recode::pdb::universal::PdbReader::parse(options.pdb_path);
+    const auto parsed = recode::pdb::universal::PdbReader::parse(pdb_path);
     if (!parsed) {
         parse_span.fail(parsed.error().message);
         span.fail("Configured PDB could not be parsed");
@@ -2143,8 +2194,8 @@ void PdbUniversalAnalyzer::analyze(AnalysisContext& context, std::span<const Ana
                          static_cast<std::int64_t>(summary.imported_symbols_added));
     apply_span.attribute("recode.analysis.pdb.function_created_count",
                          static_cast<std::int64_t>(summary.functions_created));
-    apply_span.attribute("recode.analysis.pdb.provider_function_body_rebuilt_count",
-                         static_cast<std::int64_t>(summary.provider_function_bodies_rebuilt));
+    apply_span.attribute("recode.analysis.pdb.function_placeholder_created_count",
+                         static_cast<std::int64_t>(summary.function_placeholders_created));
     apply_span.attribute("recode.analysis.pdb.function_name_promoted_count",
                          static_cast<std::int64_t>(summary.function_names_promoted));
     apply_span.attribute("recode.analysis.pdb.function_signature_applied_count",
@@ -2159,8 +2210,8 @@ void PdbUniversalAnalyzer::analyze(AnalysisContext& context, std::span<const Ana
                    static_cast<std::int64_t>(summary.type_records_added));
     span.attribute("recode.analysis.pdb.function_name_promoted_count",
                    static_cast<std::int64_t>(summary.function_names_promoted));
-    span.attribute("recode.analysis.pdb.provider_function_body_rebuilt_count",
-                   static_cast<std::int64_t>(summary.provider_function_bodies_rebuilt));
+    span.attribute("recode.analysis.pdb.function_placeholder_created_count",
+                   static_cast<std::int64_t>(summary.function_placeholders_created));
     span.attribute("recode.analysis.pdb.function_signature_applied_count",
                    static_cast<std::int64_t>(summary.function_signatures_applied));
     span.attribute("recode.analysis.pdb.no_return_flag_count",
@@ -2172,8 +2223,8 @@ void PdbUniversalAnalyzer::analyze(AnalysisContext& context, std::span<const Ana
     telemetry::log(telemetry::Severity::info, "analyzer", "Applied identity-matched PDB types and procedure metadata",
                    std::array{telemetry::Field{"recode.analysis.pdb.function_candidate_count",
                                                static_cast<std::int64_t>(summary.function_candidates)},
-                              telemetry::Field{"recode.analysis.pdb.provider_function_body_rebuilt_count",
-                                               static_cast<std::int64_t>(summary.provider_function_bodies_rebuilt)},
+                              telemetry::Field{"recode.analysis.pdb.function_placeholder_created_count",
+                                               static_cast<std::int64_t>(summary.function_placeholders_created)},
                               telemetry::Field{"recode.analysis.pdb.type_record_added_count",
                                                static_cast<std::int64_t>(summary.type_records_added)},
                               telemetry::Field{"recode.analysis.pdb.function_signature_applied_count",

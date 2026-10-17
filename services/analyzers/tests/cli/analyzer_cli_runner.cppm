@@ -82,6 +82,7 @@ private:
         std::optional<AnalysisProgressSnapshot> latest_progress;
         std::optional<DisassemblyProgressSnapshot> latest_disassembly_progress;
         std::optional<AnalyzerWorkProgressSnapshot> latest_analyzer_work_progress;
+        std::atomic_bool analyzer_results_ready{};
         std::map<std::string, std::uint64_t, std::less<>> observer_overhead_by_analyzer;
         AnalysisResult analysis_result;
         std::string pass_status{"failed"};
@@ -111,6 +112,11 @@ private:
             manager.register_builtin_analyzers();
             manager.set_progress_handler([&](const AnalysisProgressSnapshot& progress) {
                 latest_progress = progress;
+                if (progress.stage == "analyzer_results_ready") {
+                    // This manager checkpoint follows every analyzer callback; only its bounded result handoff may
+                    // use the small completion grace when the 50-minute pass deadline is reached.
+                    analyzer_results_ready.store(true, std::memory_order_release);
+                }
                 publish_progress(*progress_monitor_, progress, *context, oracle.get());
             });
             context->set_disassembly_progress_handler([&](const DisassemblyProgressSnapshot& progress) {
@@ -122,15 +128,34 @@ private:
                 progress_monitor_->on_analyzer_work_progress(progress, *context, oracle.get());
             });
             context->set_event_observer([&](const AnalysisContext& observed_context, const AnalysisMutation& event) {
-                if (oracle == nullptr ||
-                    (event.kind != EventKind::function_added && event.kind != EventKind::function_changed)) {
+                const bool trace_event = std::ranges::find(configuration_.trace_addresses, event.address) !=
+                                         configuration_.trace_addresses.end();
+                const bool oracle_function_event =
+                    oracle != nullptr &&
+                    (event.kind == EventKind::function_added || event.kind == EventKind::function_changed);
+                if (trace_event) {
+                    const std::string_view trace_analyzer =
+                        latest_progress && latest_progress->active_analyzer_id
+                            ? std::string_view{*latest_progress->active_analyzer_id}
+                            : std::string_view{"analysis_setup"};
+                    progress_monitor_->on_trace_event(observed_context, event, trace_analyzer);
+                }
+                if (!oracle_function_event) {
                     return;
                 }
                 const auto observer_started = std::chrono::steady_clock::now();
+                const std::string_view originating_analyzer =
+                    latest_progress && latest_progress->active_analyzer_id
+                        ? std::string_view{*latest_progress->active_analyzer_id}
+                        : std::string_view{"analysis_setup"};
                 bool accepted{};
                 try {
-                    accepted = oracle->observe(observed_context, event);
-                    progress_monitor_->on_oracle_event(observed_context, *oracle, event, accepted);
+                    accepted = oracle->observe(observed_context, event, originating_analyzer);
+                    progress_monitor_->on_oracle_event(observed_context, *oracle, event, accepted,
+                                                       originating_analyzer,
+                                                       latest_analyzer_work_progress
+                                                           ? std::addressof(*latest_analyzer_work_progress)
+                                                           : nullptr);
                 } catch (...) {
                     record_observer_overhead(observer_started, latest_progress, observer_overhead_by_analyzer);
                     throw;
@@ -145,61 +170,74 @@ private:
                 }
             });
 
-            pass_span.attribute("recode.analysis.time_limit_ms",
-                                static_cast<std::int64_t>(maximum_analysis_pass_duration.count()));
-            const auto elapsed_before_analysis = std::chrono::steady_clock::now() - run_started;
-            const auto remaining_duration = maximum_analysis_pass_duration -
-                                            std::chrono::duration_cast<std::chrono::milliseconds>(
-                                                elapsed_before_analysis);
-            if (remaining_duration <= std::chrono::milliseconds::zero()) {
-                pass_timed_out = true;
-                analysis_result.cancelled = true;
+            const auto analysis_time_limit = configuration_.analysis_time_limit;
+            pass_span.attribute("recode.analysis.time_limit_ms", static_cast<std::int64_t>(analysis_time_limit.count()));
+            if (analysis_time_limit == std::chrono::milliseconds::zero()) {
+                // A correctness run without a deadline calls the manager directly and avoids an artificial sentinel.
+                analysis_result = manager.analyze();
             } else {
-                std::mutex watchdog_mutex;
-                std::condition_variable watchdog_condition;
-                bool analysis_finished{};
-                std::atomic_bool timeout_fired{};
-                std::thread timeout_watchdog([&] {
-                    std::unique_lock lock{watchdog_mutex};
-                    const bool finished_before_deadline = watchdog_condition.wait_for(
-                        lock, remaining_duration, [&] { return analysis_finished; });
-                    if (!finished_before_deadline) {
-                        lock.unlock();
-                        timeout_fired.store(true, std::memory_order_release);
-                        manager.cancel();
-                    std::unique_lock cancellation_lock{watchdog_mutex};
-                    const bool stopped_after_cancellation = watchdog_condition.wait_for(
-                        cancellation_lock, analysis_cancellation_grace_duration, [&] { return analysis_finished; });
-                    cancellation_lock.unlock();
-                    if (!stopped_after_cancellation) {
-                        progress_monitor_->force_timeout_and_exit(
-                            "Analysis exceeded the 15-minute limit and ignored cooperative cancellation; "
-                            "the CLI stopped the process after a 2-second cancellation grace period.");
+                const auto elapsed_before_analysis = std::chrono::steady_clock::now() - run_started;
+                const auto remaining_duration = analysis_time_limit -
+                                                std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                    elapsed_before_analysis);
+                if (remaining_duration <= std::chrono::milliseconds::zero()) {
+                    pass_timed_out = true;
+                    analysis_result.cancelled = true;
+                } else {
+                    std::mutex watchdog_mutex;
+                    std::condition_variable watchdog_condition;
+                    bool analysis_finished{};
+                    std::atomic_bool timeout_fired{};
+                    std::thread timeout_watchdog([&] {
+                        std::unique_lock lock{watchdog_mutex};
+                        bool analysis_returned = watchdog_condition.wait_for(
+                            lock, remaining_duration, [&] { return analysis_finished; });
+                        if (!analysis_returned && analyzer_results_ready.load(std::memory_order_acquire)) {
+                            // The last progress callback serializes the final ledger on the analysis thread. Give that
+                            // already-complete pipeline a bounded handoff window instead of converting reporting delay
+                            // into a false analyzer timeout; active analysis still receives no extra work budget.
+                            analysis_returned = watchdog_condition.wait_for(
+                                lock, analysis_result_finalization_grace_duration, [&] { return analysis_finished; });
+                        }
+                        if (!analysis_returned) {
+                            lock.unlock();
+                            timeout_fired.store(true, std::memory_order_release);
+                            manager.cancel();
+                            std::unique_lock cancellation_lock{watchdog_mutex};
+                            const bool stopped_after_cancellation = watchdog_condition.wait_for(
+                                cancellation_lock, analysis_cancellation_grace_duration,
+                                [&] { return analysis_finished; });
+                            cancellation_lock.unlock();
+                            if (!stopped_after_cancellation) {
+                                progress_monitor_->force_timeout_and_exit(
+                                    "Analysis exceeded its configured time limit and ignored cooperative cancellation; "
+                                    "the CLI stopped the process after its bounded completion and cancellation grace periods.");
+                            }
+                        }
+                    });
+                    try {
+                        analysis_result = manager.analyze();
+                    } catch (...) {
+                        {
+                            std::scoped_lock lock{watchdog_mutex};
+                            analysis_finished = true;
+                        }
+                        watchdog_condition.notify_one();
+                        timeout_watchdog.join();
+                        throw;
                     }
-                    }
-                });
-                try {
-                    analysis_result = manager.analyze();
-                } catch (...) {
                     {
                         std::scoped_lock lock{watchdog_mutex};
                         analysis_finished = true;
                     }
                     watchdog_condition.notify_one();
                     timeout_watchdog.join();
-                    throw;
+                    pass_timed_out = timeout_fired.load(std::memory_order_acquire);
                 }
-                {
-                    std::scoped_lock lock{watchdog_mutex};
-                    analysis_finished = true;
-                }
-                watchdog_condition.notify_one();
-                timeout_watchdog.join();
-                pass_timed_out = timeout_fired.load(std::memory_order_acquire);
             }
             bool oracle_within_budget = !pass_timed_out;
             if (pass_timed_out) {
-                failure_message = "Analysis exceeded the 15-minute pass limit; the active analyzer was asked to stop.";
+                failure_message = "Analysis exceeded its configured pass limit; the active analyzer was asked to stop.";
                 progress_monitor_->record_error("timeout", failure_message);
                 if (oracle != nullptr) {
                     // Do not spend additional unbounded time reconciling every unseen oracle entry after a timeout.
@@ -288,11 +326,7 @@ private:
     /// @param context Completed or partially completed context for one pass.
     /// @return Named artifact cardinalities included in summary JSON.
     [[nodiscard]] static nlohmann::json artifact_counts(const AnalysisContext& context) {
-        std::size_t stack_variables{};
-        for (const auto& [entry, function] : context.functions()) {
-            static_cast<void>(entry);
-            stack_variables += function.stack_variables.size();
-        }
+        const auto& statistics = context.artifact_statistics();
         return {
             {"instructions", context.instructions().size()},
             {"functions", context.functions().size()},
@@ -300,7 +334,7 @@ private:
             {"data_items", context.data().size()},
             {"strings", context.strings().size()},
             {"symbols", context.symbols().size()},
-            {"stack_variables", stack_variables},
+            {"stack_variables", statistics.stack_variables},
             {"constants", context.constant_facts().size()},
             {"bookmarks", context.bookmarks().size()},
             {"address_tables", context.address_tables().size()},
@@ -433,12 +467,16 @@ private:
             oracle_summary["exact_functions"] = counts[0];
             oracle_summary["provisional_functions"] = counts[1];
             oracle_summary["body_mismatch_functions"] = counts[2];
+            oracle_summary["no_return_mismatch_functions"] = oracle->no_return_mismatch_count();
             oracle_summary["missing_or_pending_functions"] = counts[3];
+            oracle_summary["missing_evidence"] = oracle->missing_function_evidence(*context);
         } else {
             oracle_summary["exact_functions"] = 0U;
             oracle_summary["provisional_functions"] = 0U;
             oracle_summary["body_mismatch_functions"] = 0U;
+            oracle_summary["no_return_mismatch_functions"] = 0U;
             oracle_summary["missing_or_pending_functions"] = 0U;
+            oracle_summary["missing_evidence"] = nullptr;
         }
         nlohmann::json disassembly_work = nullptr;
         if (disassembly_progress) {
@@ -473,7 +511,7 @@ private:
             {"status", status},
             {"started_at_utc", started_at_utc},
             {"elapsed_milliseconds", elapsed_ms},
-            {"analysis_time_limit_milliseconds", maximum_analysis_pass_duration.count()},
+            {"analysis_time_limit_milliseconds", configuration_.analysis_time_limit.count()},
             {"cancellation_grace_milliseconds", analysis_cancellation_grace_duration.count()},
             {"timed_out", timed_out},
             {"analysis_completed", result.completed},
@@ -559,13 +597,17 @@ private:
                 {"allowed_errors_per_run", configuration_.allowed_oracle_errors},
                 {"require_all_functions", configuration_.require_all_functions},
             }},
+            {"telemetry_enabled", !configuration_.telemetry_disabled},
             {"repeat_count_requested", configuration_.repeat_count},
             {"completed_run_count", runs.size()},
             {"analysis_limits", {
-                {"maximum_analysis_time_milliseconds", maximum_analysis_pass_duration.count()},
+                {"maximum_analysis_time_milliseconds", configuration_.analysis_time_limit.count()},
+                {"result_finalization_grace_milliseconds", analysis_result_finalization_grace_duration.count()},
                 {"cancellation_grace_milliseconds", analysis_cancellation_grace_duration.count()},
                 {"maximum_disassembly_instructions", configuration_.analysis_options.maximum_disassembly_instructions},
                 {"maximum_events", configuration_.analysis_options.maximum_events},
+                {"non_returning_evidence_workers", configuration_.analysis_options.non_returning_evidence_workers},
+                {"address_table_index_workers", configuration_.analysis_options.address_table_index_workers},
                 {"decompiler_timeout_ms", configuration_.analysis_options.decompiler_timeout.count()},
             }},
             {"runs", runs},

@@ -12,6 +12,12 @@ import std;
 
 namespace {
 
+/// Verifies switch recovery runs at Ghidra's CODE_ANALYSIS priority before late speculative byte analysis.
+TEST(DecompilerSwitchAnalysis, UsesGhidraCodeAnalysisPriority) {
+    recode::analyzer::DecompilerSwitchAnalysisAnalyzer analyzer;
+    EXPECT_EQ(analyzer.descriptor().priority, 400);
+}
+
 /// Supplies analyzed PE bytes to a direct native decompiler probe in switch recovery tests.
 class AnalysisContextMemory final : public recode::decompiler::MemoryProvider {
 public:
@@ -132,7 +138,7 @@ TEST(DecompilerSwitchAnalysis, ParsesControlFlowAddresses) {
     EXPECT_EQ(addresses[2], 0x140001021ULL);
 }
 
-/// Verifies recovery persists all eight case references and expands the owning body to include each case block.
+/// Verifies recovery persists all case references, expands the owner body, and publishes bounded candidate progress.
 TEST(DecompilerSwitchAnalysis, RecoversFixtureSwitchTargets) {
     auto context = recode::analyzer::tests::load_fixture("decompiler_switch_analysis");
     context.options().decompiler_switch_analysis = true;
@@ -143,6 +149,8 @@ TEST(DecompilerSwitchAnalysis, RecoversFixtureSwitchTargets) {
     // Direct analyzer tests must provide the event the runtime scheduler normally emits after function creation.
     const recode::analyzer::AnalysisEvent function_added{
         recode::analyzer::EventKind::function_added, {0x140001000ULL}, 1U, false};
+    std::vector<recode::analyzer::AnalyzerWorkProgressSnapshot> progress;
+    context.set_analyzer_work_progress_handler([&](const auto& snapshot) { progress.push_back(snapshot); });
     analyzer.analyze(context, std::span<const recode::analyzer::AnalysisEvent>{&function_added, 1U}, cancellation);
     const auto* function = context.function_at(0x140001000ULL);
     ASSERT_NE(function, nullptr);
@@ -156,6 +164,13 @@ TEST(DecompilerSwitchAnalysis, RecoversFixtureSwitchTargets) {
     EXPECT_EQ(actual, expected);
     for (const auto target : expected)
         EXPECT_TRUE(function->body.contains(target)) << std::hex << target;
+    ASSERT_FALSE(progress.empty());
+    EXPECT_EQ(progress.back().analyzer, "Decompiler Switch Analysis");
+    EXPECT_EQ(progress.back().phase, "checking candidate function bodies");
+    EXPECT_EQ(progress.back().completed, 1U);
+    EXPECT_EQ(progress.back().total, 1U);
+    EXPECT_EQ(progress.back().functions_examined, 1U);
+    EXPECT_GT(progress.back().instructions_examined, 0U);
 }
 
 /// Verifies every indirect jump table in a fragmented CRT helper adds its case blocks to the owning function body.
@@ -257,6 +272,73 @@ TEST(DecompilerSwitchAnalysis, RecoversEveryMemsetCaseTableFromNativeJumpTables)
         if (reference.source == second_branch && reference.kind == recode::analyzer::ReferenceKind::computed_jump)
             actual_second_table.insert(reference.target);
     EXPECT_EQ(actual_second_table, expected_second_table);
+}
+
+/// Verifies switch recovery restores two Ghidra oracle bodies that remain fragmented without their indirect case blocks.
+/// The exact inclusive ranges pin the integration image's Ghidra result so a native body gap cannot silently return.
+TEST(DecompilerSwitchAnalysis, MatchesGhidraBodyRangesForIntegrationSwitchFunctions) {
+    const auto path = std::filesystem::path(ANALYZER_FIXTURE_DIR) / "tests" / "data" /
+                      "test_analyzers_integration.exe";
+    auto image = pe::PeLoader::load_file(path);
+    ASSERT_TRUE(image.has_value()) << image.error().message;
+    recode::analyzer::AnalysisContext context(std::move(*image), "x86-64.sla");
+    context.options().decompiler_switch_analysis = true;
+    // The real manager seeds PE exception-table entries before analyzers run; this neighboring entry must fence
+    // memcpy's switch-body walk from the preceding memcpy_repmovs function in the focused context.
+    ASSERT_TRUE(context.create_function(0x140006A50ULL, "memcpy_repmovs"));
+
+    const std::vector<std::pair<recode::analyzer::Address, std::vector<recode::analyzer::AddressRange>>>
+        expected_functions{
+            {0x1400011E0ULL, {{0x1400011E0ULL, 0x140001230ULL}}},
+            {0x140006A70ULL,
+             {{0x140006A70ULL, 0x140006A9EULL},
+              {0x140006AA0ULL, 0x140006ADEULL},
+              {0x140006AE0ULL, 0x140006B1EULL},
+              {0x140006B20ULL, 0x140006B8EULL},
+              {0x140006B90ULL, 0x140006CE4ULL},
+              {0x140006D70ULL, 0x140006EA0ULL},
+              {0x140006EB0ULL, 0x140006F88ULL},
+              {0x140007000ULL, 0x140007042ULL},
+              {0x140007050ULL, 0x1400070E4ULL}}}};
+
+    recode::analyzer::DecompilerSwitchAnalysisAnalyzer analyzer;
+    recode::analyzer::CancellationToken cancellation;
+    for (const auto& [entry, expected_ranges] : expected_functions) {
+        ASSERT_GT(context.disassemble_flow(entry), 0U);
+        if (context.function_at(entry) == nullptr)
+            ASSERT_TRUE(context.create_function(entry));
+        const auto* initial_function = context.function_at(entry);
+        ASSERT_NE(initial_function, nullptr);
+        const auto initial_entry = initial_function->entry;
+        std::string initial_ranges;
+        for (const auto& range : initial_function->body_ranges) {
+            if (!initial_ranges.empty())
+                initial_ranges += ", ";
+            initial_ranges += std::format("[0x{:X}-0x{:X}]", range.start, range.end);
+        }
+
+        const recode::analyzer::AnalysisEvent function_added{
+            recode::analyzer::EventKind::function_added, {entry}, 1U, false};
+        analyzer.analyze(context, std::span<const recode::analyzer::AnalysisEvent>{&function_added, 1U}, cancellation);
+
+        const auto* function = context.function_at(entry);
+        ASSERT_NE(function, nullptr);
+        std::string actual_ranges;
+        for (const auto& range : function->body_ranges) {
+            if (!actual_ranges.empty())
+                actual_ranges += ", ";
+            actual_ranges += std::format("[0x{:X}-0x{:X}]", range.start, range.end);
+        }
+        SCOPED_TRACE(std::format("Ghidra function entry 0x{:X}; selected entry 0x{:X}; initial ranges: {}; "
+                                 "native ranges: {}",
+                                 entry, initial_entry, initial_ranges, actual_ranges));
+        ASSERT_TRUE(function->switch_recovered);
+        ASSERT_EQ(function->body_ranges.size(), expected_ranges.size());
+        for (std::size_t index = 0; index < expected_ranges.size(); ++index) {
+            EXPECT_EQ(function->body_ranges[index].start, expected_ranges[index].start) << "range " << index;
+            EXPECT_EQ(function->body_ranges[index].end, expected_ranges[index].end) << "range " << index;
+        }
+    }
 }
 
 /// Verifies that an executable IAT destination outside a function's body envelope is not adopted as a switch case.

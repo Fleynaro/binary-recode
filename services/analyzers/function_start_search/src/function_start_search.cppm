@@ -282,8 +282,30 @@ struct BytePattern {
     return properties;
 }
 
-/// Loads marked byte patterns and action attributes from Ghidra XML files.
-[[nodiscard]] std::vector<BytePattern> load_patterns(const std::filesystem::path& root, bool pre_patterns) {
+/// Selects the corpus that Ghidra's PE language/compiler constraints assign to one x86 image.
+/// @param filename Corpus file name from the repository-local pattern directory.
+/// @param machine COFF architecture used to select the x86 or x86-64 Windows pattern family.
+/// @param pre_patterns True when loading the early pre-function phase rather than ordinary function patterns.
+/// @return True only for files selected by the PE loader's Windows compiler specification.
+[[nodiscard]] bool matches_pe_pattern_corpus(std::string_view filename, pe::Machine machine, bool pre_patterns) {
+    if (machine == pe::Machine::amd64) {
+        // Ghidra's x86:LE:64:default Windows constraints have no pre-pattern file; the x64 pre-corpus is GCC-only.
+        return !pre_patterns && filename == "x86-64win_patterns.xml";
+    }
+    if (machine == pe::Machine::i386) {
+        // PE loading selects Ghidra's Windows compiler spec, which maps x86 PE images to the 32-bit Windows corpus.
+        return pre_patterns ? filename == "x86win_prepatterns.xml" : filename == "x86win_patterns.xml";
+    }
+    return false;
+}
+
+/// Loads marked byte patterns and action attributes from the corpus selected for a Windows PE image.
+/// @param root Directory containing Ghidra-compatible XML pattern files; an empty or missing directory yields none.
+/// @param machine COFF architecture used to select the processor-specific pattern files.
+/// @param pre_patterns True to load the pre-function corpus; false to load ordinary function-start patterns.
+/// @return Parsed patterns in deterministic file and XML order, with an empty result for unsupported machines.
+[[nodiscard]] std::vector<BytePattern> load_patterns(const std::filesystem::path& root, pe::Machine machine,
+                                                     bool pre_patterns) {
     std::vector<BytePattern> patterns;
     if (root.empty() || !std::filesystem::is_directory(root)) {
         return patterns;
@@ -293,15 +315,7 @@ struct BytePattern {
             continue;
         }
         const auto filename = file.path().filename().string();
-        const bool is_pre_pattern_file = filename.ends_with("_prepatterns.xml");
-        if (is_pre_pattern_file != pre_patterns) {
-            continue;
-        }
-        // The current PE context is x86-64. Ordinary corpora are selected by
-        // the x86-64 Windows constraints; the shared x86 pre-corpus is also
-        // the source selected for the x86-64 GCC pre-search constraints.
-        if (!pre_patterns && filename.find("x86") != std::string::npos &&
-            filename.find("x86-64win") == std::string::npos) {
+        if (!matches_pe_pattern_corpus(filename, machine, pre_patterns)) {
             continue;
         }
         std::ifstream input(file.path());
@@ -512,7 +526,8 @@ void collect_candidates(AnalysisContext& context, std::span<const AnalysisEvent>
                         CancellationToken& cancellation, bool pre_patterns) {
     std::set<Address> candidates;
     static_cast<void>(events);
-    const auto patterns = load_patterns(resolve_pattern_root(context), pre_patterns);
+    const auto patterns = load_patterns(resolve_pattern_root(context), context.image().coff_header().machine,
+                                        pre_patterns);
     if (!patterns.empty()) {
         std::array<std::vector<std::size_t>, 256> patterns_by_first_byte;
         std::size_t maximum_pattern_size{};
@@ -964,9 +979,9 @@ void FunctionStartAnalyzer::analyze(AnalysisContext& context, std::span<const An
                                     cancellation.is_cancelled());
         return;
     }
-    if (context.potential_function_starts().empty()) {
-        collect_candidates(context, events, cancellation, false);
-    }
+    // Ghidra creates a fresh searcher for this phase even when Pre Search has already retained candidates; both
+    // corpora contribute independent matches to the same delayed candidate state.
+    collect_candidates(context, events, cancellation, false);
     materialize_candidates(context, cancellation, false, false);
     finish_function_start_phase(span, "memory_search", before, capture_function_start_snapshot(context),
                                 cancellation.is_cancelled());

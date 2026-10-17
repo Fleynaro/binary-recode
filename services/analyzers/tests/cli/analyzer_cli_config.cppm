@@ -12,8 +12,11 @@ import std;
 
 export namespace recode::analyzer::cli {
 
-/// Bounds one fresh CLI analysis pass so a stuck analyzer cannot run indefinitely.
-inline constexpr std::chrono::milliseconds maximum_analysis_pass_duration{std::chrono::minutes{15}};
+/// Gives correctness-focused oracle runs time to finish all enabled analyzers before the later performance pass.
+inline constexpr std::chrono::milliseconds maximum_analysis_pass_duration{std::chrono::minutes{50}};
+
+/// Allows the manager to return its final aggregate after it has reported that all analyzer stages are complete.
+inline constexpr std::chrono::milliseconds analysis_result_finalization_grace_duration{std::chrono::seconds{2}};
 
 /// Limits cleanup time after cooperative cancellation before the watchdog forcefully stops the CLI process.
 inline constexpr std::chrono::milliseconds analysis_cancellation_grace_duration{std::chrono::seconds{2}};
@@ -44,12 +47,18 @@ struct CliConfiguration final {
     std::size_t repeat_count{1};
     /// Number of distinct oracle mismatches tolerated per pass before aborting.
     std::size_t allowed_oracle_errors{};
+    /// Wall-clock deadline for one pass; zero disables the watchdog for an unbounded correctness run.
+    std::chrono::milliseconds analysis_time_limit{maximum_analysis_pass_duration};
     /// File replaced with the most recent detailed progress snapshot.
     std::filesystem::path progress_json_path{"analyzer_progress.json"};
     /// File containing per-pass measurements and aggregate averages at completion.
     std::filesystem::path summary_json_path{"summary.json"};
+    /// Optional instruction or function addresses whose mutation events are copied into progress JSON for diagnosis.
+    std::vector<Address> trace_addresses;
     /// Enables the refreshed terminal dashboard when stdout is an interactive console.
     bool dashboard_enabled{true};
+    /// Suppresses OTLP providers for benchmark runs whose telemetry collector cannot keep up with event volume.
+    bool telemetry_disabled{};
     /// True when the command line explicitly selected or disabled the oracle.
     bool oracle_override{};
     /// Command-line oracle path, retained until JSON settings have been loaded.
@@ -95,6 +104,22 @@ using Json = nlohmann::json;
     const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), parsed);
     if (error != std::errc{} || end != value.data() + value.size()) {
         throw std::runtime_error(std::string{option} + " must be a non-negative integer.");
+    }
+    return parsed;
+}
+
+/// Parses one hexadecimal address used by optional targeted mutation tracing.
+/// @param value JSON string containing hexadecimal digits with an optional `0x` prefix.
+/// @return Parsed virtual address.
+/// @throws std::runtime_error When the value is empty, malformed, or exceeds the address type.
+[[nodiscard]] Address parse_trace_address(std::string_view value) {
+    if (value.starts_with("0x") || value.starts_with("0X")) {
+        value.remove_prefix(2U);
+    }
+    Address parsed{};
+    const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), parsed, 16);
+    if (value.empty() || error != std::errc{} || end != value.data() + value.size()) {
+        throw std::runtime_error("'trace_addresses' entries must be hexadecimal addresses such as '0x140001000'.");
     }
     return parsed;
 }
@@ -371,6 +396,7 @@ void assign_uint64_array(const Json& object, std::string_view name, std::vector<
 
 #define RECODE_INTEGER_OPTION_FIELDS(X) \
     X(non_return_threshold) \
+    X(non_returning_evidence_workers) \
     X(maximum_disassembly_instructions) \
     X(maximum_events) \
     X(aggressive_minimum_functions) \
@@ -385,6 +411,7 @@ void assign_uint64_array(const Json& object, std::string_view name, std::vector<
     X(address_table_pointer_shift) \
     X(address_table_minimum_pointer_address) \
     X(address_table_maximum_distance) \
+    X(address_table_index_workers) \
     X(function_id_minimum_instructions) \
     X(function_id_maximum_matches)
 
@@ -402,6 +429,12 @@ void apply_analysis_options(const Json& object, AnalysisOptions& options) {
 #define APPLY_INTEGER_OPTION(name) assign_unsigned(object, #name, options.name);
     RECODE_INTEGER_OPTION_FIELDS(APPLY_INTEGER_OPTION)
 #undef APPLY_INTEGER_OPTION
+    if (options.non_returning_evidence_workers == 0U || options.non_returning_evidence_workers > 64U) {
+        throw std::runtime_error("'options.non_returning_evidence_workers' must be between 1 and 64.");
+    }
+    if (options.address_table_index_workers == 0U || options.address_table_index_workers > 2U) {
+        throw std::runtime_error("'options.address_table_index_workers' must be between 1 and 2.");
+    }
     assign_path(object, "pattern_root", options.pattern_root);
     assign_path(object, "no_return_names_file", options.no_return_names_file);
     assign_path(object, "ascii_model_file", options.ascii_model_file);
@@ -421,7 +454,8 @@ void apply_analysis_options(const Json& object, AnalysisOptions& options) {
         "scalar_operand_references", "stack", "constant_propagation", "non_returning_functions",
         "known_non_returning_functions", "discovered_non_returning_functions", "create_analysis_bookmarks",
         "seed_provider_functions", "allow_shared_function_body", "create_only_thunks", "create_stack_parameters",
-        "non_return_threshold", "maximum_disassembly_instructions", "maximum_events", "pattern_root",
+        "non_return_threshold", "non_returning_evidence_workers", "maximum_disassembly_instructions",
+        "maximum_events", "pattern_root",
         "no_return_names_file", "aggressive_instruction_finder", "apply_data_archives", "ascii_strings",
         "call_convention_id", "call_fixup_installer", "condense_filler_bytes", "create_address_tables",
         "decompiler_parameter_id", "decompiler_switch_analysis", "demangler_microsoft", "embedded_media",
@@ -434,7 +468,8 @@ void apply_analysis_options(const Json& object, AnalysisOptions& options) {
         "ascii_force_model_reload", "ascii_model_file", "ascii_create_one_time", "filler_minimum_length",
         "filler_byte", "filler_auto_detect", "address_table_minimum_entries", "address_table_alignment",
         "address_table_pointer_alignment", "address_table_pointer_shift", "address_table_minimum_pointer_address",
-        "address_table_maximum_distance", "address_table_create_bookmarks", "address_table_auto_label",
+        "address_table_maximum_distance", "address_table_index_workers", "address_table_create_bookmarks",
+        "address_table_auto_label",
         "address_table_relocation_guide", "address_table_allow_offcuts", "function_id_minimum_instructions",
         "function_id_maximum_matches", "decompiler_timeout_ms", "data_archive_paths", "fid_database_paths",
         "pdb_path", "pdb_function_rvas", "source_language", "apply_source_language_archives",
@@ -707,6 +742,16 @@ void assign_profile_bool(const Json& object, std::string_view name, bool& target
             configuration.dashboard_enabled = false;
             continue;
         }
+        if (argument == "--no-time-limit") {
+            // A correctness run can explicitly opt out of the watchdog while keeping live progress reporting active.
+            configuration.analysis_time_limit = std::chrono::milliseconds::zero();
+            continue;
+        }
+        if (argument == "--no-telemetry") {
+            // main() observes this before provider initialization; the parser retains it for CLI reporting.
+            configuration.telemetry_disabled = true;
+            continue;
+        }
         if (!argument.empty() && argument.front() == '-') {
             throw std::runtime_error("Unknown CLI option '" + std::string{argument} + "'. Use --help for usage.");
         }
@@ -808,6 +853,21 @@ void load_profile_configuration_impl(CliConfiguration& configuration) {
         }
         configuration.summary_json_path = summary->get<std::string>();
     }
+    if (const auto trace_addresses = document.find("trace_addresses"); trace_addresses != document.end()) {
+        if (!trace_addresses->is_array()) {
+            throw std::runtime_error("'trace_addresses' must be an array of hexadecimal address strings.");
+        }
+        configuration.trace_addresses.clear();
+        for (const auto& trace_address : *trace_addresses) {
+            if (!trace_address.is_string()) {
+                throw std::runtime_error("Every 'trace_addresses' entry must be a hexadecimal string.");
+            }
+            const Address address = parse_trace_address(trace_address.get_ref<const std::string&>());
+            if (std::ranges::find(configuration.trace_addresses, address) == configuration.trace_addresses.end()) {
+                configuration.trace_addresses.push_back(address);
+            }
+        }
+    }
     if (const auto analyzers = document.find("analyzers"); analyzers != document.end()) {
         apply_analyzer_selection(*analyzers, configuration.analysis_options);
     }
@@ -877,7 +937,9 @@ Options:
       --progress-json <path>    Detailed live progress file; default: analyzer_progress.json.
       --summary-json <path>     Final per-run and averaged report; default: summary.json.
       --no-dashboard            Disable the refreshed terminal dashboard.
-  Analysis has a 15-minute limit, a two-second cancellation grace, and a forced timeout exit if work does not stop.
+      --no-time-limit           Disable the per-pass watchdog; progress reporting remains active.
+      --no-telemetry             Disable OTLP spans, logs, and metrics for this process.
+  The analysis limit defaults to 50 minutes; --no-time-limit disables it. Bounded runs retain a two-second cancellation grace.
   -h, --help                    Show this help.
 )";
 }

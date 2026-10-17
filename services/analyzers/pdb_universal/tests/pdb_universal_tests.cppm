@@ -483,6 +483,10 @@ TEST(PdbUniversal, AppliesRecordsToAnalysisContext) {
     const auto* function = context.function_at(0x140001000ULL);
     ASSERT_NE(function, nullptr);
     EXPECT_EQ(function->name, "pdb_universal_compute");
+    EXPECT_EQ(function->body_ranges,
+              (std::vector<recode::analyzer::AddressRange>{{0x140001000ULL, 0x140001000ULL}}));
+    EXPECT_TRUE(function->instruction_starts.empty());
+    EXPECT_FALSE(context.instructions().contains(0x140001000ULL));
     ASSERT_TRUE(function->signature_committed);
     EXPECT_EQ(function->signature_source, recode::analyzer::SymbolSource::imported);
     ASSERT_TRUE(function->pdb_signature_type_index);
@@ -507,8 +511,36 @@ TEST(PdbUniversal, AppliesRecordsToAnalysisContext) {
     EXPECT_NE(context.bookmarks().back().comment.find("PDB Loaded: 4d1a0d5b"), std::string::npos);
 }
 
-/// Verifies that PDB application expands PE unwind placeholders after the entry code is available to the decoder.
-TEST(PdbUniversal, RebuildsProviderSeededFunctionBodies) {
+/// Verifies the default analyzer option imports a matching PDB found beside a file-loaded PE without an explicit path.
+TEST(PdbUniversal, FindsMatchingSiblingPdbWithDefaultOptions) {
+    const auto executable_path = std::filesystem::path{ANALYZER_FIXTURE_DIR} / "tests" / "data" /
+                                "test_analyzers_integration.exe";
+    auto sibling_pdb_path = executable_path;
+    sibling_pdb_path.replace_extension(".pdb");
+    ASSERT_TRUE(std::filesystem::is_regular_file(sibling_pdb_path)) << sibling_pdb_path.string();
+    auto image = pe::PeLoader::load_file(executable_path);
+    ASSERT_TRUE(image) << image.error().message;
+    ASSERT_EQ(image->source_path(), std::filesystem::absolute(executable_path).lexically_normal());
+    ASSERT_TRUE(std::ranges::any_of(image->debug_entries(), [](const auto& entry) {
+        return entry.code_view && entry.code_view->valid;
+    }));
+    recode::analyzer::AnalysisContext context(std::move(*image), "x86-64.sla");
+    ASSERT_TRUE(context.options().pdb_universal);
+    ASSERT_TRUE(context.options().pdb_path.empty());
+
+    recode::analyzer::PdbUniversalAnalyzer analyzer;
+    recode::analyzer::CancellationToken cancellation;
+    analyzer.analyze(context, {}, cancellation);
+
+    ASSERT_FALSE(context.pdb_symbols().empty()) << "PDB resolution source was " << context.image().source_path();
+    const auto* function = context.function_at(0x140002090ULL);
+    ASSERT_NE(function, nullptr);
+    EXPECT_EQ(function->name, "kind");
+    EXPECT_EQ(function->name_source, recode::analyzer::SymbolSource::imported);
+}
+
+/// Verifies normal PDB application preserves PE unwind placeholders and leaves code discovery to other analyzers.
+TEST(PdbUniversal, PreservesProviderSeededPlaceholdersWithoutDisassembling) {
     std::filesystem::path pdb_path{ANALYZER_PDB_SNAPSHOT_FIXTURE_PATH};
     auto executable_path = pdb_path;
     executable_path.replace_extension(".exe");
@@ -556,7 +588,10 @@ TEST(PdbUniversal, RebuildsProviderSeededFunctionBodies) {
     const auto* function = context.function_at(*seeded_entry);
     ASSERT_NE(function, nullptr);
     EXPECT_TRUE(function->provider_end.has_value());
-    EXPECT_GT(function->body.size(), 1U);
+    EXPECT_EQ(function->body_ranges,
+              (std::vector<recode::analyzer::AddressRange>{{*seeded_entry, *seeded_entry}}));
+    EXPECT_TRUE(function->instruction_starts.contains(*seeded_entry));
+    EXPECT_FALSE(context.instructions().contains(*seeded_entry));
 }
 
 /// Verifies a valid but unrelated PDB is rejected before it can contribute symbols or an identity bookmark.

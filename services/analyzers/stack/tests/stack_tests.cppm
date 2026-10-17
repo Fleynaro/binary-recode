@@ -4,7 +4,6 @@ module;
 
 export module stack_tests;
 
-import analyzer_disassemble_entry_points;
 import analyzer_stack;
 import analyzer_subroutine_references;
 import analyzer_test_support;
@@ -16,6 +15,8 @@ namespace {
 /// Verifies stack analysis consumes real PE/Sleigh operands and reports golden local names.
 TEST(AnalyzerPipelineTest, FindsStackVariablesAndReferences) {
     auto context = load_fixture("stack");
+    // Match run_ghidra.py's code-only fixture setup without invoking EntryPointAnalyzer's separate body-repair pass.
+    prepare_fixture_listing(context);
     auto& options = context.options();
     options.function_start_search = false;
     options.reference = false;
@@ -24,7 +25,6 @@ TEST(AnalyzerPipelineTest, FindsStackVariablesAndReferences) {
     options.constant_propagation = false;
     options.non_returning_functions = false;
     AutoAnalysisManager manager(context);
-    manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
     manager.register_analyzer(std::make_unique<SubroutineReferencesAnalyzer>());
     manager.register_analyzer(std::make_unique<StackAnalyzer>());
     const auto result = manager.analyze();

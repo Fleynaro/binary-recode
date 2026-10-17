@@ -29,6 +29,18 @@ Original source paths below are relative to `GHIDRA_SOURCE_DIR`.
   mapped-memory validation; eight-byte cells retain the original unshifted value.
 - Search is restricted to initialized regions having at least one read/write/
   execute permission, with table-start and pointer-target alignment enforced.
+- When relocation guidance is enabled and parsed relocations are present, candidate
+  table starts are enumerated from the relocation-cell index. This is equivalent
+  to the Java `isValidRelocationAddress()` gate: every accepted table entry must
+  occupy a relocation cell. The same sorted index also makes each per-cell guard
+  logarithmic instead of rescanning all relocation blocks.
+- Incoming reference destinations are kept as an incrementally refreshed sorted
+  index. `AddressTable.getEntry()` asks for the next reference after each table
+  start; binary-searching that index preserves the same boundary while avoiding a
+  full reference-list scan per candidate.
+- A bounded start log and 30-second aggregate progress logs expose candidate,
+  reference-boundary, and accepted-table counts in Loki. This keeps evidence
+  available if the analyzer span cannot be flushed before a watchdog termination.
 - Repeated instruction and data listing checks use sorted address ranges with
   prefix maximum ends, preserving overlap detection while avoiding a full listing
   scan for each candidate cell. The snapshot is rebuilt after table materialization
@@ -75,6 +87,15 @@ Original source paths below are relative to `GHIDRA_SOURCE_DIR`.
   of an existing instruction. This follows `getFunctionEntries()`'s all-target
   gate; existing instruction starts count as valid but are not disassembled a
   second time.
+- The scheduler event ranges and relocation index are checked before native
+  whole-program reference/listing snapshots are built. When no candidate start
+  can exist inside a changed range, the analyzer returns the same no-match result
+  without those indexes. For nonempty scans, reference and listing snapshots may
+  be built concurrently from const context views; their results are sorted or
+  address-indexed before the existing ordered validation and serial mutations.
+  `address_table_index_workers` defaults to one, and two is the only concurrent
+  setting because there are two independent snapshot builders. This is a native
+  scheduling optimization, not a change to the Java acceptance rules.
 
 ## Differences and Risks
 

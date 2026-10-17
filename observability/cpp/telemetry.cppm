@@ -399,7 +399,10 @@ private:
 /// @param default_service_name Service name used when no telemetry override is configured.
 /// @param environment_file Preferred `.env` path beside the backend executable; an empty path uses the current
 /// working directory. Explicit process environment variables take precedence over this file.
-void initialize(std::string_view default_service_name, const std::filesystem::path& environment_file = {}) noexcept;
+/// @param enabled Whether this process should create OTLP spans, logs, and metrics; false keeps the API inert while
+/// preserving application behavior for isolated benchmark runs.
+void initialize(std::string_view default_service_name, const std::filesystem::path& environment_file = {},
+                bool enabled = true) noexcept;
 
 /// Flushes and shuts down configured exporters before process exit.
 void shutdown() noexcept;
@@ -1971,10 +1974,16 @@ std::string Span::trace_id() const {
 /// @param default_service_name Service name used when no telemetry override is configured.
 /// @param environment_file Preferred dotenv file beside the backend executable; an empty path uses the current
 /// working directory. Explicit process environment variables take precedence over this file.
-void initialize(std::string_view default_service_name, const std::filesystem::path& environment_file) noexcept {
+/// @param enabled Whether this process should create OTLP spans, logs, and metrics; false leaves provider handles null.
+void initialize(std::string_view default_service_name, const std::filesystem::path& environment_file,
+                bool enabled) noexcept {
     auto& current = state();
     try {
-        std::call_once(current.initialize_once, [&current, default_service_name, &environment_file] {
+        std::call_once(current.initialize_once, [&current, default_service_name, &environment_file, enabled] {
+            if (!enabled) {
+                // Large benchmark runs can overwhelm the collector; null providers keep every instrumentation call inert.
+                return;
+            }
             const auto dotenv = read_dotenv_logging_configuration(environment_file);
             const char* process_level = std::getenv("RECODE_LOG_LEVEL");
             const char* process_levels = std::getenv("RECODE_LOG_LEVELS");

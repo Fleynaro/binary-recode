@@ -18,6 +18,9 @@
 #include <intrin.h>
 
 extern "C" volatile unsigned int discovered_sink = 0;
+// A volatile destination keeps the returning import result observable in its exported wrapper.
+extern "C" volatile void* discovered_module = nullptr;
+extern "C" __declspec(dllimport) void* __stdcall GetModuleHandleA(const char* module_name);
 
 // The common target is the function whose evidence count must reach three.
 extern "C" __declspec(dllexport) __declspec(noinline) void discovered_target() {
@@ -57,6 +60,43 @@ extern "C" __declspec(dllexport) __declspec(noinline) void discovered_returning_
     discovered_sink += 4;
 }
 
+// These import-call callers deliberately place INT3 after an indirect IAT call. Ghidra cannot resolve the slot to a
+// function flow target, so these instructions must not vote to classify GetModuleHandleA as non-returning.
+extern "C" __declspec(dllexport) __declspec(noinline) void discovered_import_caller_one() {
+    GetModuleHandleA(nullptr);
+    __debugbreak();
+    discovered_sink += 5;
+}
+
+// The second import caller supplies an independent IAT call site to reach the discovered-analyzer threshold.
+extern "C" __declspec(dllexport) __declspec(noinline) void discovered_import_caller_two() {
+    GetModuleHandleA(nullptr);
+    __debugbreak();
+    discovered_sink += 6;
+}
+
+// The third import caller completes three suspicious sites that should still be ignored without a resolved function.
+extern "C" __declspec(dllexport) __declspec(noinline) void discovered_import_caller_three() {
+    GetModuleHandleA(nullptr);
+    __debugbreak();
+    discovered_sink += 7;
+}
+
+// One suspicious caller forces the below-threshold target-only proof to inspect this function's real return path.
+extern "C" __declspec(dllexport) __declspec(noinline) void discovered_returning_import_wrapper() {
+    discovered_module = GetModuleHandleA(nullptr);
+    if (discovered_module != nullptr) {
+        discovered_sink += 8;
+    }
+}
+
+// The wrapper calls a returning imported API and reaches an ordinary return, so one downstream INT3 must not classify it.
+extern "C" __declspec(dllexport) __declspec(noinline) void discovered_returning_import_single_evidence_caller() {
+    discovered_returning_import_wrapper();
+    __debugbreak();
+    discovered_sink += 9;
+}
+
 // Keeps all callers and the target reachable without adding another evidence
 // site that would make the threshold less explicit.
 extern "C" __declspec(noinline) void fixture_entry() {
@@ -64,4 +104,9 @@ extern "C" __declspec(noinline) void fixture_entry() {
     discovered_caller_two();
     discovered_caller_three();
     discovered_returning_caller();
+    discovered_import_caller_one();
+    discovered_import_caller_two();
+    discovered_import_caller_three();
+    discovered_returning_import_wrapper();
+    discovered_returning_import_single_evidence_caller();
 }

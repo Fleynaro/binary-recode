@@ -1,5 +1,7 @@
 // Module purpose: This module owns PE/Sleigh analysis state and legacy selected-map behavior, while retaining bounded
-// discovery proposals when callers need replayable evidence before duplicate rejection and overlap carving.
+// discovery evidence before duplicate rejection and overlap carving. It indexes PE import-address slots so local flow
+// traversal never mistakes external pointer data in executable sections for instruction streams. Production callers
+// keep replayable proposal bodies; transient benchmarks may retain compact entry provenance without instruction data.
 export module analyzer_context;
 
 import analyzer_types;
@@ -31,6 +33,35 @@ using AnalysisMutationObserver = std::function<void(const AnalysisContext&, cons
 /// @param context Read-only analysis state after the function mutation has been applied.
 /// @param entry Function entry whose current body range set should be reindexed.
 using FunctionBodyMutationObserver = std::function<void(const AnalysisContext&, Address)>;
+
+/// Observes one new instruction committed by a flow traversal before its outgoing edges are processed.
+/// @param address Start address of the newly inserted instruction.
+/// @param length Length of the new instruction in bytes.
+/// @remarks The callback is synchronous and runs after normal mutation observers; it may update a local index without
+/// retaining the instruction or changing analyzer-manager event scheduling.
+using DisassemblyFlowInstructionHandler = std::function<void(Address, std::uint32_t)>;
+
+/// Holds exact aggregate artifact totals maintained by committed context mutations.
+/// @remarks Scheduler and CLI progress snapshots read this value in constant time instead of rescanning the growing
+/// function and reference collections before and after every analyzer callback.
+export struct AnalysisContextArtifactStatistics final {
+    /// Current number of retained stack-variable records across all local functions.
+    std::size_t stack_variables{};
+    /// Current number of functions whose primary name source is not the default source.
+    std::size_t named_functions{};
+    /// Current number of functions with a committed signature.
+    std::size_t committed_signatures{};
+    /// Current number of functions marked as non-returning.
+    std::size_t no_return_functions{};
+    /// Current number of functions marked as thunks.
+    std::size_t thunk_functions{};
+    /// Current number of functions with any nonempty stack-frame metadata or stack variables.
+    std::size_t functions_with_stack_frames{};
+    /// Current number of references whose flow kind is overridden.
+    std::size_t flow_overrides{};
+    /// Current number of imported external symbols marked as non-returning.
+    std::size_t external_no_return_symbols{};
+};
 
 /// Owns PE memory, Sleigh decoding, and all mutable analysis artifacts.
 ///
@@ -151,6 +182,14 @@ private:
         std::string_view outcome_{"rejected"};
     };
 
+    /// Returns whether a function contributes to the aggregate stack-frame count.
+    /// @param function Function record whose recovered frame and variable state is inspected.
+    /// @return True when any stack-frame metadata or stack-variable record is present.
+    [[nodiscard]] static bool has_stack_frame_metadata(const Function& function) noexcept {
+        return function.stack_frame_size != 0U || function.stack_pointer_delta != 0 ||
+               function.frame_pointer.has_value() || !function.stack_variables.empty();
+    }
+
     /// Increments aggregate mutation totals and contains allocation failures so telemetry cannot alter analysis.
     /// @param family Stable low-cardinality artifact family name.
     /// @param outcome Terminal result category selected by the mutation boundary.
@@ -183,6 +222,8 @@ private:
 
     /// Aggregate counts are differenced by the manager around each analyzer invocation.
     std::map<std::string, MutationCounts, std::less<>> mutation_counts_;
+    /// Cached observable entity totals updated only when the corresponding committed mutation changes state.
+    AnalysisContextArtifactStatistics artifact_statistics_;
 
     /// Builds path-independent provenance from the exact compiled decoder selected by the loaded runtime.
     /// @param decoder Already initialized decoder whose immutable compiled-byte identity produced instructions.
@@ -413,7 +454,10 @@ private:
             if (operation.opcode == sleigh_runtime::PcodeOpcode::store) {
                 return true;
             }
-            if (operation.output && operation.output->space == "register") {
+            if (operation.output && operation.output->space != "unique") {
+                // Some native Sleigh outputs encode a direct memory store as COPY into RAM instead of STORE. Only
+                // temporary `unique` outputs are side-effect free; architectural registers and memory must reject a
+                // thunk classification or a state-changing wrapper would lose its tail-jump from the function body.
                 return true;
             }
             if (operation.opcode == sleigh_runtime::PcodeOpcode::call ||
@@ -479,10 +523,16 @@ private:
         return shared_return_instruction_iterator_cache_.size() < maximum_shared_return_instruction_cache_entries;
     }
 
-    /// Converts a concrete p-code target into a mapped code address.
+    /// Converts only an address-space p-code target into a mapped code address.
+    /// @param context PE image used to translate an image-relative code target when needed.
+    /// @param target Sleigh flow target; absent targets and non-RAM varnodes are values or storage locations, not code
+    /// addresses.
+    /// @return A mapped virtual address for a RAM-space target, or no value for an indirect/non-address target.
+    /// @invariant Register, constant, unique, and other non-RAM space offsets must never be reinterpreted as PE RVAs.
     [[nodiscard]] static std::optional<Address> concrete_target(const AnalysisContext& context,
                                                                 const std::optional<sleigh_runtime::Varnode>& target) {
-        if (!target || target->space == "register" || target->space == "const") {
+        if (!target || target->space != "ram") {
+            // P-code temporary offsets can numerically resemble image RVAs; translating them invents direct flow.
             return std::nullopt;
         }
         if (context.image().find_memory_region(target->offset)) {
@@ -531,11 +581,6 @@ private:
         if (const auto start = context.instructions_.find(entry); start != context.instructions_.end()) {
             enqueue_once(start);
         }
-        // Function ownership is immutable during this flow walk, so looking up the provider bound once avoids one
-        // ordered-map search for every popped instruction in the large contiguous-target pass.
-        const Function* const entry_function = context.function_at(entry);
-        const std::optional<Address> provider_end = entry_function == nullptr ? std::nullopt
-                                                                              : entry_function->provider_end;
         const bool report_shared_return_progress = context.active_analyzer_name_ == "Shared Return Calls";
         std::string progress_phase;
         if (report_shared_return_progress) {
@@ -552,20 +597,11 @@ private:
             InstructionIterator instruction = work[next_work_index];
             while (instruction != context.instructions_.end()) {
                 const Address address = instruction->first;
-                if (provider_end && address > *provider_end) {
-                    break;
-                }
                 if (address != entry && !context.options().allow_shared_function_body &&
                     context.function_entry_index_.contains(address)) {
-                    // FollowFlow(..., followIntoFunctions=false) stops at another function entry, including when it
-                    // is the next fall-through instruction in an otherwise linear run.
+                    // Ghidra stops traversal when a queued target is already another function entry; fall-through is
+                    // also guarded before it is queued so an explicit edge cannot bypass that ownership boundary.
                     break;
-                }
-                if (provider_end) {
-                    const auto end = instruction_end(address, instruction->second.instruction.length);
-                    if (!end || *end > *provider_end) {
-                        break;
-                    }
                 }
                 if (report_shared_return_progress) {
                     context.cache_function_body_instruction(instruction);
@@ -604,6 +640,9 @@ private:
                     flow_target_cache_hits += cache_hit ? 1U : 0U;
                     flow_target_cold_lookups += cache_hit ? 0U : 1U;
                     if (target != context.instructions_.end()) {
+                        // PE runtime-function rows describe unwind coverage, not a hard function-body boundary.
+                        // Ghidra's CreateFunctionCmd follows explicit jump flow into reachable code beyond a row;
+                        // only a distinct function entry or a call reference stops this walk.
                         enqueue_once(target);
                     }
                 }
@@ -621,8 +660,18 @@ private:
                 if (fallthrough == context.instructions_.end() || fallthrough->first != *next) {
                     if (const auto exact_fallthrough = context.instructions_.find(*next);
                         exact_fallthrough != context.instructions_.end()) {
+                        if (*next != entry && !context.options().allow_shared_function_body &&
+                            context.function_entry_index_.contains(*next)) {
+                            // Do not queue a sequential successor already owned by another function.
+                            break;
+                        }
                         enqueue_once(exact_fallthrough);
                     }
+                    break;
+                }
+                if (fallthrough->first != entry && !context.options().allow_shared_function_body &&
+                    context.function_entry_index_.contains(fallthrough->first)) {
+                    // The fall-through path stops at an existing entry even when the instruction is already decoded.
                     break;
                 }
                 if (fallthrough->second.last_function_body_visit_generation == visit_generation) {
@@ -1571,6 +1620,164 @@ private:
         }
     }
 
+    /// Visits unresolved fall-through boundaries and direct jump destinations that can extend a committed function.
+    /// @tparam TargetHandler Callable accepting one executable address whose later decode may change body ownership.
+    /// @param function Function whose retained starts, outgoing flow references, and normalized ranges define gaps.
+    /// @param target_handler Callback that records or removes one candidate successor address.
+    /// @return No direct value; invokes the handler for each eligible unresolved edge or fall-through boundary.
+    /// @remarks A jump target may be decoded only after its source function is committed. Indexing that target lets
+    /// the completed flow pass rebuild the body before a later analyzer mistakes a reachable chunk for a new function.
+    /// Call-return overrides suppress ordinary call fall-through, and call references never extend a caller body.
+    template <typename TargetHandler>
+    void visit_function_body_extension_targets(const Function& function, TargetHandler&& target_handler) const {
+        const auto visit_missing_target = [&](Address target) {
+            if (function.instruction_starts.contains(target) || !can_disassemble(target) ||
+                is_instruction_offcut(*this, target)) {
+                return;
+            }
+            target_handler(target);
+        };
+
+        for (const AddressRange& range : function.body_ranges) {
+            auto last_start = function.instruction_starts.upper_bound(range.end);
+            if (last_start == function.instruction_starts.begin()) {
+                continue;
+            }
+            --last_start;
+            const auto instruction = instructions_.find(*last_start);
+            if (instruction == instructions_.end()) {
+                continue;
+            }
+            const auto& decoded = instruction->second.instruction;
+            const auto decoded_end = instruction_end(instruction->first, decoded.length);
+            if (!decoded_end || *decoded_end != range.end ||
+                (!decoded.flow.has_fallthrough && decoded.flow.kind != sleigh_runtime::FlowKind::none)) {
+                continue;
+            }
+
+            // CALL_RETURN changes the edge contract from a call boundary into a non-fall-through call relation.
+            const bool suppressed_call_return = std::ranges::any_of(
+                instruction->second.reference_indices, [&](std::size_t reference_index) {
+                    const auto& reference = references_[reference_index];
+                    return is_call_reference(reference.kind) &&
+                           reference.flow_override == FlowOverride::call_return;
+                });
+            const auto target = checked_add(range.end, 1U);
+            if (!suppressed_call_return && target) {
+                visit_missing_target(*target);
+            }
+        }
+
+        for (const Address source : function.instruction_starts) {
+            const auto instruction = instructions_.find(source);
+            if (instruction == instructions_.end()) {
+                continue;
+            }
+            for (const std::size_t reference_index : instruction->second.reference_indices) {
+                const Reference& reference = references_[reference_index];
+                if (is_flow_reference(reference.kind)) {
+                    visit_missing_target(reference.target);
+                }
+            }
+        }
+    }
+
+    /// Registers unresolved body-extension targets for constant-time instruction-insertion lookup.
+    /// @param function Committed function whose body is represented by a stable node in `functions_`.
+    /// @return No direct value; each eligible successor maps back to this function entry.
+    /// @sideeffects Adds the function entry to the reverse owner list for each distinct boundary address.
+    void add_function_body_extension_targets(const Function& function) {
+        std::vector<Address> targets;
+        visit_function_body_extension_targets(function, [&](Address target) { targets.push_back(target); });
+        if (targets.empty()) {
+            return;
+        }
+        for (const Address target : targets) {
+            auto& owners = function_body_extension_owners_by_target_[target];
+            if (std::ranges::find(owners, function.entry) == owners.end()) {
+                owners.push_back(function.entry);
+            }
+        }
+        function_body_extension_targets_by_entry_[function.entry] = std::move(targets);
+    }
+
+    /// Removes one committed function from every endpoint bucket before its body changes or is erased.
+    /// @param function Existing function whose old body endpoints must stop scheduling refreshes.
+    /// @return No direct value; empty target buckets are erased after their final owner is removed.
+    /// @sideeffects Updates only the auxiliary endpoint index; function bodies and mutation events are untouched.
+    void remove_function_body_extension_targets(const Function& function) {
+        pending_function_body_repair_targets_by_entry_.erase(function.entry);
+        const auto targets = function_body_extension_targets_by_entry_.find(function.entry);
+        if (targets == function_body_extension_targets_by_entry_.end()) {
+            return;
+        }
+        for (const Address target : targets->second) {
+            const auto owners = function_body_extension_owners_by_target_.find(target);
+            if (owners == function_body_extension_owners_by_target_.end()) {
+                continue;
+            }
+            std::erase(owners->second, function.entry);
+            if (owners->second.empty()) {
+                function_body_extension_owners_by_target_.erase(owners);
+            }
+        }
+        function_body_extension_targets_by_entry_.erase(targets);
+    }
+
+    /// Marks indexed function owners whose missing successor has just become a decoded instruction.
+    /// @param address Newly committed instruction start whose exact address may end an existing body boundary.
+    /// @return No direct value; candidate owners are deduplicated until a complete flow traversal can refresh them.
+    /// @sideeffects Adds the target instruction to each matching function's deferred repair evidence.
+    void queue_function_body_repairs(Address address) {
+        if (function_entry_index_.contains(address)) {
+            // A separate function entry remains a FollowFlow barrier, so its predecessor must not absorb this code.
+            return;
+        }
+        const auto owners = function_body_extension_owners_by_target_.find(address);
+        if (owners == function_body_extension_owners_by_target_.end()) {
+            return;
+        }
+        for (const Address entry : owners->second) {
+            auto& pending_targets = pending_function_body_repair_targets_by_entry_[entry];
+            if (std::ranges::find(pending_targets, address) == pending_targets.end()) {
+                pending_targets.push_back(address);
+            }
+        }
+    }
+
+    /// Refreshes function bodies only after every newly reached boundary instruction has completed flow expansion.
+    /// @return No direct value; each still-existing ready candidate is rebuilt once per pending batch.
+    /// @sideeffects May publish function-change events after completed flow or removal of an already-expanded entry.
+    /// @remarks Incomplete/cancelled traversals retain targets whose `flow_expanded` marker was rolled back, so an
+    /// unrelated completed pass cannot publish a partial body while an unfinished target remains.
+    void repair_pending_function_bodies() {
+        while (!pending_function_body_repair_targets_by_entry_.empty()) {
+            std::vector<Address> ready_entries;
+            for (auto pending = pending_function_body_repair_targets_by_entry_.begin();
+                 pending != pending_function_body_repair_targets_by_entry_.end();) {
+                const bool all_targets_expanded = std::ranges::all_of(pending->second, [&](Address target) {
+                    const auto instruction = instructions_.find(target);
+                    return instruction != instructions_.end() && instruction->second.flow_expanded;
+                });
+                if (all_targets_expanded) {
+                    ready_entries.push_back(pending->first);
+                    pending = pending_function_body_repair_targets_by_entry_.erase(pending);
+                } else {
+                    ++pending;
+                }
+            }
+            if (ready_entries.empty()) {
+                // A decoded boundary that belongs to an incomplete/cancelled flow is not yet a safe body snapshot.
+                return;
+            }
+            for (const Address entry : ready_entries) {
+                if (functions_.contains(entry)) {
+                    static_cast<void>(rebuild_function_body(entry));
+                }
+            }
+        }
+    }
+
     /// Rebuilds normalized ranges and optionally the expanded byte-address set from instruction starts.
     /// @param context Analysis state selecting compact or expanded body storage for this run.
     /// @param function Function record whose previous body representation is replaced in place.
@@ -1653,21 +1860,30 @@ private:
     /// @param kind State family that changed and may schedule dependent analyzers.
     /// @param address Address associated with this mutation; manager batches preserve first-seen order.
     /// @param removed True when the event records removal of an existing state item.
+    /// @param memory_range Inclusive mapped block represented by a bulk memory-added event; absent for point events.
     /// @remarks The pending manager queue stores one address vector per event family to avoid one heap allocation per
     /// decoded instruction. The optional observer receives a compact scalar mutation synchronously after the context
     /// change commits, so real-time oracle checks retain their original granularity without a per-event vector.
     /// Observer exceptions propagate.
-    void emit(EventKind kind, Address address, bool removed = false) {
+    void emit(EventKind kind, Address address, bool removed = false,
+              std::optional<AddressRange> memory_range = std::nullopt) {
         const AnalysisMutation mutation{kind, address, next_event_sequence_++, removed};
         const auto key = std::pair{kind, removed};
         if (const auto pending = pending_event_index_.find(key); pending != pending_event_index_.end()) {
             auto& batch = pending_events_[pending->second];
             batch.addresses.push_back(address);
+            if (kind == EventKind::memory_added && memory_range &&
+                std::ranges::find(batch.memory_ranges, *memory_range) == batch.memory_ranges.end()) {
+                batch.memory_ranges.push_back(*memory_range);
+            }
             ++batch.source_event_count;
             batch.last_sequence = mutation.sequence;
         } else {
             const auto index = pending_events_.size();
             AnalysisEvent batch{kind, {address}, mutation.sequence, removed};
+            if (kind == EventKind::memory_added && memory_range) {
+                batch.memory_ranges.push_back(*memory_range);
+            }
             batch.last_sequence = mutation.sequence;
             pending_events_.push_back(std::move(batch));
             pending_event_index_.emplace(key, index);
@@ -1764,8 +1980,8 @@ private:
             }
         }
 
-        // Ghidra's PE loader marks only non-chained rows as function entries. The root bound is widened to include
-        // linked fragments so FollowFlow can recover reachable hot and cold blocks as one function body.
+        // Ghidra's PE loader marks only non-chained rows as function entries. Retain the root's combined unwind end
+        // as provider metadata; CreateFunctionCmd follows explicit control flow even when it crosses that end.
         for (const auto& runtime : runtime_functions) {
             if (runtime.chained_function) {
                 continue;
@@ -1858,6 +2074,12 @@ private:
     /// Exact function entries queried from the per-instruction body-walk loop; `functions_` remains canonical/orderable.
     /// Exact function entries mapped to stable ordered-map nodes for constant-time hot lookups.
     std::unordered_map<Address, Function*> function_entry_index_;
+    /// Maps newly decoded fall-through starts to committed functions whose current body stops immediately before them.
+    std::unordered_map<Address, std::vector<Address>> function_body_extension_owners_by_target_;
+    /// Retains each function's registered endpoint keys so later flow overrides cannot stale the reverse index.
+    std::unordered_map<Address, std::vector<Address>> function_body_extension_targets_by_entry_;
+    /// Newly decoded boundary starts awaiting complete flow expansion before their owning body can be refreshed.
+    std::unordered_map<Address, std::vector<Address>> pending_function_body_repair_targets_by_entry_;
     /// Maps 4 KiB pages to stable, entry-sorted function nodes; each node pointer is removed before its map entry dies.
     std::map<Address, std::set<Function*, FunctionBodyOwnerLess>> function_body_page_owners_;
     /// Caches exact page-clipped overlap results for Shared Return candidates, bounded by a fixed page count.
@@ -1867,6 +2089,8 @@ private:
     std::vector<ConstantFact> constant_facts_;
     /// Maps complete constant-fact hashes to retained positions while preserving the public vector's insertion order.
     std::unordered_multimap<std::size_t, std::size_t> constant_fact_identity_index_;
+    /// Hash index of normal and delay-loaded import slots so indirect flow never decodes them as local code.
+    std::unordered_set<Address> external_iat_addresses_;
     std::vector<ExternalSymbol> external_symbols_;
     std::vector<StringRecord> strings_;
     std::vector<SymbolRecord> symbols_;
@@ -1889,6 +2113,8 @@ private:
     /// Compact duplicate identities used only when proposal payloads are intentionally not retained.
     std::unordered_set<CandidateProposalFingerprint, CandidateProposalFingerprintHash>
         transient_candidate_proposal_fingerprints_;
+    /// Retains unique candidate entries and producer names for benchmark diagnosis without retaining proposal bodies.
+    std::map<std::string, std::unordered_set<Address>, std::less<>> transient_candidate_entries_by_producer_;
     /// Analyzer currently mutating this context; used only to attribute candidate discovery evidence.
     std::string active_analyzer_name_;
     std::vector<AnalysisEvent> pending_events_;
@@ -1927,6 +2153,7 @@ public:
                     symbol.name.empty() && symbol.ordinal ? "Ordinal_" + std::to_string(*symbol.ordinal) : symbol.name;
                 external_symbols_.push_back(
                     ExternalSymbol{descriptor.dll_name, name, symbol.iat_slot_va, symbol.ordinal, false});
+                external_iat_addresses_.insert(symbol.iat_slot_va);
                 emit(EventKind::external_added, symbol.iat_slot_va);
             }
         }
@@ -1936,6 +2163,7 @@ public:
                     symbol.name.empty() && symbol.ordinal ? "Ordinal_" + std::to_string(*symbol.ordinal) : symbol.name;
                 external_symbols_.push_back(
                     ExternalSymbol{descriptor.dll_name, name, symbol.iat_slot_va, symbol.ordinal, true});
+                external_iat_addresses_.insert(symbol.iat_slot_va);
                 emit(EventKind::external_added, symbol.iat_slot_va);
             }
         }
@@ -2136,15 +2364,22 @@ public:
         return decoded && define_instruction(*decoded);
     }
 
-    /// Follows direct flow and fall-through edges from a seed, reusing completed expansions in the context.
+    /// Follows local branches and fall-through before visiting deferred call targets, reusing completed expansions.
     /// Ghidra's entry-point disassembler can reach concrete call destinations; the resulting function bodies still
-    /// apply their own call-boundary rules when ranges are constructed.
+    /// apply their own call-boundary rules when ranges are constructed. Imported IAT slots remain external data even
+    /// when a malformed or packed PE maps them inside an executable section.
     /// @param seed Address at which the flow worklist begins.
     /// @param cancellation Optional cooperative stop signal checked at bounded intervals inside large flows.
     /// @param progress_handler Optional per-seed observer called periodically and once when a traversal stops.
+    /// @param instruction_handler Optional observer called once for each newly inserted instruction in this traversal.
     /// @return Number of instructions newly decoded by this seed before completion, cancellation, or the work limit.
+    /// @remarks The instruction observer runs synchronously after the committed `code_added` mutation and before the
+    /// traversal follows that instruction's outgoing edges. Direct call targets are sorted and deferred until the
+    /// current non-call worklist is empty, matching Ghidra's ordered call-seed phase. Observer exceptions propagate;
+    /// already committed code remains in the context while provisional flow-expansion marks are rolled back.
     [[nodiscard]] std::size_t disassemble_flow(Address seed, CancellationToken* cancellation = nullptr,
-                                               const DisassemblyFlowProgressHandler& progress_handler = {}) {
+                                               const DisassemblyFlowProgressHandler& progress_handler = {},
+                                               const DisassemblyFlowInstructionHandler& instruction_handler = {}) {
         if (total_disassembled_ >= options_.maximum_disassembly_instructions) {
             // The shared cap makes further work impossible; avoid allocating a queue for every remaining seed.
             return 0U;
@@ -2152,9 +2387,14 @@ public:
         const auto seed_instruction = instructions_.find(seed);
         if (seed_instruction != instructions_.end() && seed_instruction->second.flow_expanded) {
             // A prior completed walk already explored every outgoing edge from this seed and its reachable nodes.
+            repair_pending_function_bodies();
             return 0U;
         }
         std::deque<Address> work{seed};
+        // Ghidra defers CALL flows into an ordered seed queue until the current branch/fall-through work is drained.
+        // Keeping a sorted set here mirrors that phase boundary and prevents call targets from stealing bytes before
+        // the caller's return sites have been decoded.
+        std::set<Address> deferred_call_targets;
         std::unordered_set<Address> rejected_addresses;
         std::vector<Address> expanded_addresses;
         std::size_t decoded_count = 0;
@@ -2179,7 +2419,8 @@ public:
                 return;
             }
             try {
-                progress_handler(DisassemblyFlowProgress{addresses_examined, decoded_count, work.size(), finished,
+                progress_handler(DisassemblyFlowProgress{addresses_examined, decoded_count,
+                                                         work.size() + deferred_call_targets.size(), finished,
                                                          cancelled});
                 last_progress_report = std::chrono::steady_clock::now();
             } catch (...) {
@@ -2188,10 +2429,16 @@ public:
         };
 
         try {
-            while (!work.empty() && decoded_count < options_.maximum_disassembly_instructions) {
+            while ((!work.empty() || !deferred_call_targets.empty()) &&
+                   decoded_count < options_.maximum_disassembly_instructions) {
                 if (cancellation != nullptr && (addresses_examined % 256U) == 0U && cancellation->is_cancelled()) {
                     cancellation_requested = true;
                     break;
+                }
+                if (work.empty()) {
+                    // Drain all non-call branch and fall-through paths before starting the next Ghidra-style call seed.
+                    work.push_back(*deferred_call_targets.begin());
+                    deferred_call_targets.erase(deferred_call_targets.begin());
                 }
                 const Address address = work.front();
                 work.pop_front();
@@ -2229,6 +2476,13 @@ public:
                 if (!was_present && disassemble(address)) {
                     ++decoded_count;
                     ++total_disassembled_;
+                    if (instruction_handler) {
+                        // The observer keeps analyzer-local listing indexes current without rescanning the global map.
+                        const auto inserted_instruction = instructions_.find(address);
+                        if (inserted_instruction != instructions_.end()) {
+                            instruction_handler(address, inserted_instruction->second.instruction.length);
+                        }
+                    }
                 } else if (!was_present) {
                     // A failed decode is stable during this flow and should not be retried for duplicate edges.
                     rejected_addresses.insert(address);
@@ -2243,9 +2497,16 @@ public:
                 expanded_addresses.push_back(address);
                 instruction->second.flow_expanded = true;
                 const auto& flow = instruction->second.instruction.flow;
-                if (const auto target = concrete_target(*this, flow.target); target) {
-                    // The queue visit performs the single permission check needed for an existing record or decode.
-                    work.push_back(*target);
+                if (const auto target = concrete_target(*this, flow.target);
+                    target && !is_external_iat_address(*target)) {
+                    const auto outgoing_kind = reference_kind(flow.kind);
+                    if (outgoing_kind && is_call_reference(*outgoing_kind)) {
+                        // Ghidra treats calls as ordered seeds so they cannot preempt caller branch/fall-through work.
+                        deferred_call_targets.insert(*target);
+                    } else {
+                        // The queue visit performs the single permission check needed for an existing record or decode.
+                        work.push_back(*target);
+                    }
                 }
                 if (flow.has_fallthrough || flow.kind == sleigh_runtime::FlowKind::none) {
                     if (const auto next = checked_add(address, instruction->second.instruction.length); next) {
@@ -2263,7 +2524,8 @@ public:
             }
             throw;
         }
-        const bool incomplete = cancellation_requested || work_limit_reached || !work.empty();
+        const bool incomplete = cancellation_requested || work_limit_reached || !work.empty() ||
+                                !deferred_call_targets.empty();
         if (incomplete) {
             // Roll back only this seed's provisional marks so a later resumed pass can revisit queued successors.
             for (const Address address : expanded_addresses) {
@@ -2274,6 +2536,11 @@ public:
         }
         if (addresses_examined != 0U || cancellation_requested || work_limit_reached) {
             publish_progress(true, cancellation_requested);
+        }
+        if (!incomplete) {
+            // Bodies are refreshed only after this seed's reachable instructions are all committed, avoiding partial
+            // function-change events while the worklist can still discover additional fall-through successors.
+            repair_pending_function_bodies();
         }
         return decoded_count;
     }
@@ -2286,15 +2553,32 @@ public:
     /// `code_added` plus direct-flow events after the instruction becomes visible.
     /// @remarks Normal flow disassembly rejects instruction offcuts. Direct insertion remains permissive for
     /// overlapping code units, which disables the fast data-overlap path to preserve exact legacy checks.
+    /// Commits one decoded instruction when its bytes are free of data and duplicate code starts.
+    /// @param instruction Decoded instruction facts whose inclusive address range must fit the address space.
+    /// @return True when the instruction is inserted; false when it is invalid, overlaps data, or duplicates a start.
+    /// @sideeffects Updates instruction and reference indexes and emits a `code_added` event on insertion.
+    /// @remarks The data map is non-overlapping, so ordered neighbors preserve exact overlap rejection without a full
+    /// map scan for every instruction decoded from address-table targets.
     [[nodiscard]] bool define_instruction(sleigh_runtime::Instruction instruction) {
         MutationScope mutation{*this, "instruction"};
         if (instruction.length == 0 || !instruction_end(instruction.address, instruction.length)) {
             return false;
         }
         const Address instruction_end_address = *instruction_end(instruction.address, instruction.length);
-        for (const auto& [data_address, data] : data_) {
-            const auto data_end = checked_add(data_address, static_cast<std::uint64_t>(data.size - 1U));
-            if (data_end && !(instruction_end_address < data_address || instruction.address > *data_end)) {
+        const auto first_at_or_after_start = data_.lower_bound(instruction.address);
+        if (first_at_or_after_start != data_.begin()) {
+            const auto previous = std::prev(first_at_or_after_start);
+            const auto previous_end = checked_add(previous->first,
+                                                 static_cast<std::uint64_t>(previous->second.size - 1U));
+            if (previous_end && *previous_end >= instruction.address) {
+                mutation.finish("overlap_rejected");
+                return false;
+            }
+        }
+        for (auto candidate = first_at_or_after_start;
+             candidate != data_.end() && candidate->first <= instruction_end_address; ++candidate) {
+            const auto data_end = checked_add(candidate->first, static_cast<std::uint64_t>(candidate->second.size - 1U));
+            if (data_end && candidate->first <= instruction_end_address && instruction.address <= *data_end) {
                 mutation.finish("overlap_rejected");
                 return false;
             }
@@ -2311,6 +2595,7 @@ public:
             mutation.finish("duplicate_noop");
             return false;
         }
+        queue_function_body_repairs(address);
         if (instruction_code_units_non_overlapping_) {
             // The insertion iterator exposes both neighbors without another tree search. Direct insertion remains
             // permissive, so mark malformed overlaps and let later data checks build the exact page index.
@@ -2340,7 +2625,11 @@ public:
         emit(EventKind::code_added, address);
         if (kind) {
             const auto target = concrete_target(*this, inserted_instruction->second.instruction.flow.target);
-            if (target && can_disassemble(*target)) {
+            if (target && is_external_iat_address(*target)) {
+                // Ghidra resolves import operands through external symbols rather than local memory flow. The
+                // Reference analyzer records imported calls with operand identity; retaining no computed flow here
+                // avoids both decoding IAT bytes and duplicating that richer external relation.
+            } else if (target && can_disassemble(*target)) {
                 Reference reference{address, *target, *kind, std::nullopt, std::nullopt, FlowOverride::none, false};
                 const auto next = checked_add(address, inserted_instruction->second.instruction.length);
                 if (is_call_reference(*kind)) {
@@ -2359,16 +2648,64 @@ public:
         return true;
     }
 
+    /// Creates the one-byte function that Ghidra's PDB applicator uses before ordinary code analysis runs.
+    /// @param entry Mapped executable procedure entry that has not already been claimed by a function.
+    /// @param name Imported procedure spelling used as the initial primary function name.
+    /// @return True when a placeholder was inserted; false for an existing function or an invalid/conflicting entry.
+    /// @sideeffects Adds a one-byte body to the function indexes and emits one function-added event without decoding.
+    /// @remarks PDB symbol application must not decide function-body flow; later analysis callbacks own disassembly.
+    [[nodiscard]] bool create_function_placeholder(Address entry, std::string name = {}) {
+        MutationScope mutation{*this, "function"};
+        if (functions_.contains(entry)) {
+            mutation.finish("duplicate_noop");
+            return false;
+        }
+        // Native PE addresses are already normalized, but invalid executable entries and instruction offcuts must
+        // retain CreateFunctionCmd's rejection behavior before an address-set placeholder can claim them.
+        if (!can_disassemble(entry) || is_instruction_offcut(*this, entry)) {
+            mutation.finish("overlap_rejected");
+            return false;
+        }
+        if (!options_.allow_shared_function_body && function_containing(entry) != nullptr) {
+            mutation.finish("overlap_rejected");
+            return false;
+        }
+        // The ordered predecessor detects interior bytes of a data unit without scanning the data map per PDB record.
+        auto data = data_.upper_bound(entry);
+        if (data != data_.begin()) {
+            --data;
+            if (data->second.size != 0U) {
+                const auto data_end = checked_add(data->first, static_cast<std::uint64_t>(data->second.size - 1U));
+                if (data_end && entry <= *data_end) {
+                    mutation.finish("overlap_rejected");
+                    return false;
+                }
+            }
+        }
+
+        Function function{entry, name.empty() ? address_name(entry) : std::move(name), {entry}, {}, {}, false, false};
+        function.body_ranges = {AddressRange{entry, entry}};
+        // The body is a listing boundary, not decoded code; leave instruction_starts empty until an analyzer decodes it.
+        const auto inserted = functions_.emplace(entry, std::move(function)).first;
+        function_entry_index_.emplace(entry, std::addressof(inserted->second));
+        add_function_body_index(entry, function_body_index_pages(inserted->second));
+        emit(EventKind::function_added, entry);
+        mutation.finish("applied");
+        return true;
+    }
+
     /// Creates a legacy selected function while retaining its complete proposal before duplicate or overlap loss.
     /// @param entry Entry address being claimed by this function interpretation.
     /// @param name Name observed by the producer; downstream identity treats it as separate from body identity.
     /// @param producer Optional explicit discovery producer; empty uses the active analyzer or direct-call label.
     /// @param work_item_index Optional one-based outer candidate position propagated into long body checkpoints.
     /// @param work_item_total Optional outer candidate count propagated into long body checkpoints.
+    /// @param referring_thunk_addresses Wrapper entries that a recursively created thunk destination must not absorb.
     /// @return True when the legacy selected map accepts a new function; duplicate proposals are retained but return
     /// false.
     [[nodiscard]] bool create_function(Address entry, std::string name = {}, std::string producer = {},
-                                       std::size_t work_item_index = 0U, std::size_t work_item_total = 0U) {
+                                       std::size_t work_item_index = 0U, std::size_t work_item_total = 0U,
+                                       std::vector<Address> referring_thunk_addresses = {}) {
         MutationScope mutation{*this, "function"};
         const auto candidate_started = std::chrono::steady_clock::now();
         // Ghidra retries thunk/function creation around overlapping-function
@@ -2407,10 +2744,7 @@ public:
         const auto thunk_target = simple_thunk_target(entry);
         // An import-address-table slot names an external function but contains no local instruction stream. Ghidra
         // keeps IAT jump wrappers as ordinary local functions, so their creation must not recurse into the slot.
-        const bool thunk_target_is_import =
-            thunk_target && std::ranges::any_of(external_symbols_, [&](const ExternalSymbol& symbol) {
-                return symbol.iat_address == *thunk_target;
-            });
+        const bool thunk_target_is_import = thunk_target && is_external_iat_address(*thunk_target);
         if (thunk_target && *thunk_target != entry && !thunk_target_is_import) {
             if (!instructions_.contains(*thunk_target)) {
                 static_cast<void>(disassemble_flow(*thunk_target));
@@ -2418,18 +2752,39 @@ public:
             if (!instructions_.contains(*thunk_target)) {
                 return false;
             }
-            if (!functions_.contains(*thunk_target) &&
-                !create_function(*thunk_target, {}, {}, work_item_index, work_item_total)) {
-                return false;
+            // CreateThunkFunctionCmd.getReferencedFunction rejects a jump destination that is already owned by any
+            // function body, even when it is not an exact function entry. Keeping that ownership check prevents a
+            // thunk-like shared-return target from cutting a valid interior block out of its existing function.
+            if (!functions_.contains(*thunk_target) && function_containing(*thunk_target) == nullptr) {
+                // Only the existing-function fix-up path supplies this chain in Ghidra; ordinary function creation
+                // keeps its historical recursive behavior without imposing a new body exclusion.
+                if (!referring_thunk_addresses.empty() &&
+                    std::ranges::find(referring_thunk_addresses, entry) == referring_thunk_addresses.end()) {
+                    referring_thunk_addresses.push_back(entry);
+                }
+                if (!create_function(*thunk_target, {}, {}, work_item_index, work_item_total,
+                                     referring_thunk_addresses)) {
+                    return false;
+                }
             }
         }
 
+        // CreateFunctionCmd passes the complete followed body to CreateThunkFunctionCmd. Keep the wrapper's
+        // fall-through instructions and terminal jump even when the thunk target is already decoded; the target
+        // function entry is the flow-walk barrier that prevents its body from being absorbed.
         std::vector<FunctionBodyInstructionIterator> discovered =
-            thunk_target && *thunk_target != entry
-                ? std::vector<FunctionBodyInstructionIterator>{instructions_.find(entry)}
-                : follow_function_body(*this, entry, work_item_index, work_item_total);
+            follow_function_body(*this, entry, work_item_index, work_item_total);
         if (discovered.empty()) {
             discovered.push_back(instructions_.find(entry));
+        }
+        if (std::ranges::any_of(referring_thunk_addresses, [&discovered](Address referring_entry) {
+                return std::ranges::any_of(discovered, [referring_entry](FunctionBodyInstructionIterator item) {
+                    return item->first == referring_entry;
+                });
+            })) {
+            // CreateFunctionCmd refuses a new target function whose computed body reclaims a wrapper that led here.
+            mutation.finish("rejected");
+            return false;
         }
         // Only very large Shared Return bodies emit per-stage timings; this keeps short candidates out of the live
         // history while still exposing the work that can dominate a GTA5-scale tail.
@@ -2571,6 +2926,9 @@ public:
             if (complete_instruction_evidence &&
                 transient_candidate_proposal_fingerprints_.insert(proposal_fingerprint).second) {
                 ++function_candidate_proposal_count_;
+                // Keep only entry-to-producer attribution for oracle diagnosis; complete ranges and instruction bytes
+                // remain discarded so the benchmark's memory-saving contract is preserved.
+                transient_candidate_entries_by_producer_[proposal_producer].insert(entry);
                 record_mutation("function_candidate_proposal", "applied");
             }
         }
@@ -2867,7 +3225,10 @@ public:
 
         // Candidate acceptance is now known, so publish planned owner bodies and their page-index changes together.
         for (auto& edit : planned_body_edits) {
-            assign_body_from_starts(*this, functions_.at(edit.entry), std::move(edit.instruction_starts));
+            auto& owner = functions_.at(edit.entry);
+            remove_function_body_extension_targets(owner);
+            assign_body_from_starts(*this, owner, std::move(edit.instruction_starts));
+            add_function_body_extension_targets(owner);
             if (edit.old_pages != edit.new_pages) {
                 remove_function_body_index(edit.entry, edit.old_pages);
                 add_function_body_index(edit.entry, edit.new_pages);
@@ -2881,20 +3242,26 @@ public:
 
         Function function{entry, proposal_name, {}, {}, {}, false, false};
         assign_body_from_starts(*this, function, std::move(new_starts));
-        if (thunk_target && *thunk_target != entry && !thunk_target_is_import) {
+        if (thunk_target && *thunk_target != entry && !thunk_target_is_import &&
+            functions_.contains(*thunk_target)) {
             function.thunk = true;
             function.thunk_target = thunk_target;
         }
         // Function creation checks the exact entry before planning owner edits; std::map nodes then remain stable as
         // more functions are inserted, allowing the side index to return this exact node directly.
         const auto inserted_function = functions_.emplace(entry, std::move(function)).first;
+        if (inserted_function->second.thunk) {
+            ++artifact_statistics_.thunk_functions;
+        }
         function_entry_index_.emplace(entry, &inserted_function->second);
         add_function_body_index(entry, function_body_index_pages(functions_.at(entry)));
+        add_function_body_extension_targets(inserted_function->second);
         emit(EventKind::function_added, entry);
         for (const auto& edit : planned_body_edits) {
             // CreateFunctionCmd records the already-carved body change; rebuilding from flow could reclaim shared
             // interior code that now belongs to the newly created function.
             emit(EventKind::function_changed, edit.entry);
+            emit(EventKind::function_body_changed, edit.entry);
         }
         // `discovered` already supplied the flow walk, while `new_starts` survived exact overlap carving. Build only
         // the two CFG views here; following flow again would repeat the expensive scan and could reclaim carved bytes.
@@ -2922,6 +3289,21 @@ public:
         const auto old_instruction_starts = function->second.instruction_starts;
         const auto old_blocks = function->second.blocks;
         const auto old_simple_blocks = function->second.simple_blocks;
+        const bool old_thunk = function->second.thunk;
+        const auto old_thunk_target = function->second.thunk_target;
+        remove_function_body_extension_targets(function->second);
+        // EntryPointAnalyzer repairs loader-created one-byte functions after flow decoding. Ghidra's
+        // fixupFunctionBody resolves a newly recognized thunk during that repair, and CreateThunkFunctionCmd
+        // creates a missing local destination function before assigning the wrapper's final body.
+        if (function->second.signature_source == SymbolSource::default_source && !function->second.thunk) {
+            const auto target = simple_thunk_target(entry);
+            if (target && *target != entry && !is_external_iat_address(*target) &&
+                !functions_.contains(*target) && function_containing(*target) == nullptr &&
+                instructions_.contains(*target)) {
+                static_cast<void>(create_function(*target, {}, {}, 0U, 0U, std::vector<Address>{entry}));
+                function = functions_.find(entry);
+            }
+        }
         const auto body = follow_function_body(*this, entry);
         if (!body.empty()) {
             std::set<Address> rebuilt_starts;
@@ -2932,6 +3314,7 @@ public:
             function->second.instruction_starts = std::move(rebuilt_starts);
         }
         if (function->second.instruction_starts.empty()) {
+            add_function_body_extension_targets(function->second);
             return false;
         }
         function->second.body_ranges = build_body_ranges(*this, function->second.instruction_starts);
@@ -2944,14 +3327,29 @@ public:
             }
         }
         if (function->second.instruction_starts.empty()) {
+            add_function_body_extension_targets(function->second);
             return false;
         }
         rebuild_function_control_flow_graph(*this, function->second);
+        add_function_body_extension_targets(function->second);
+        // A provider placeholder can be created while only a leading NOP is decoded. Recheck thunk identity after
+        // its later terminal JMP joins the completed body, provided the target already has a local function row.
+        if (const auto target = simple_thunk_target(entry);
+            target && *target != entry && !is_external_iat_address(*target) && functions_.contains(*target)) {
+            function->second.thunk = true;
+            function->second.thunk_target = target;
+            if (!old_thunk) {
+                ++artifact_statistics_.thunk_functions;
+            }
+        }
         const bool changed = old_body != function->second.body || old_ranges != function->second.body_ranges ||
                              old_instruction_starts != function->second.instruction_starts ||
                              old_blocks != function->second.blocks ||
-                             old_simple_blocks != function->second.simple_blocks;
+                             old_simple_blocks != function->second.simple_blocks || old_thunk != function->second.thunk ||
+                             old_thunk_target != function->second.thunk_target;
         if (changed) {
+            const bool body_changed = old_body != function->second.body || old_ranges != function->second.body_ranges ||
+                                      old_instruction_starts != function->second.instruction_starts;
             if (old_ranges != function->second.body_ranges ||
                 (old_ranges.empty() && old_body != function->second.body)) {
                 const auto old_pages = function_body_index_pages(old_ranges, old_body);
@@ -2966,6 +3364,11 @@ public:
                 }
             }
             emit(EventKind::function_changed, entry);
+            if (body_changed) {
+                // Ghidra's AutoAnalysisManager routes FUNCTION_BODY_CHANGED to function analyzers separately from
+                // signature and modifier notifications; keep that scheduler scope explicit in the native model.
+                emit(EventKind::function_body_changed, entry);
+            }
             mutation.finish("applied");
         } else {
             mutation.finish("duplicate_noop");
@@ -3067,6 +3470,10 @@ public:
         const auto index = references_.size();
         const bool is_stronger_source = !reference.analysis_source;
         references_.push_back(std::move(reference));
+        // Public callers may insert a reference whose flow override was set before it entered the context.
+        if (references_.back().flow_override != FlowOverride::none) {
+            ++artifact_statistics_.flow_overrides;
+        }
         reference_identity_index_.try_emplace(identity, index);
         if (reference_target_index_built_) {
             reference_target_indices_[references_.back().target].push_back(index);
@@ -3087,13 +3494,12 @@ public:
     }
 
     /// Adds one fully mapped data object unless code or another data range overlaps it.
-    /// @param data Candidate data range and listing metadata; zero-sized and overflowing ranges are rejected.
     /// @param data Candidate data object whose full byte range must fit mapped memory and avoid code/data conflicts.
     /// @return True when a new object is stored or an existing object at the same start is enlarged; false for an
     /// invalid, duplicate, code-overlapping, or data-overlapping range.
     /// @sideeffects Updates the ordered data map and emits `data_added` only when retained state changes.
-    /// @remarks Normal non-overlapping instruction listings use neighboring map entries for the code guard. Contexts
-    /// containing permissively inserted overlapping instructions build and query exact page-clipped intervals.
+    /// @remarks The ordered data map remains non-overlapping, so its neighbors bound data conflicts. Normal code
+    /// listings use neighboring instruction entries; permissive overlapping code builds an exact page-clipped index.
     [[nodiscard]] bool add_data(DataObject data) {
         MutationScope mutation{*this, "data"};
         if (data.size == 0) {
@@ -3109,15 +3515,29 @@ public:
             mutation.finish("overlap_rejected");
             return false;
         }
-        for (const auto& [address, existing] : data_) {
-            if (address == data.address) {
+        // The data map is kept non-overlapping by this method and address-table replacement, so a range can only
+        // conflict with the nearest preceding object or objects whose starts fall inside the candidate. Restricting
+        // the check to those ordered neighbors keeps repeated pointer-cell insertion logarithmic as tables grow.
+        const auto first_at_or_after_start = data_.lower_bound(data.address);
+        if (first_at_or_after_start != data_.begin()) {
+            const auto previous = std::prev(first_at_or_after_start);
+            if (previous->first != data.address) {
+                const auto previous_end = checked_add(previous->first,
+                                                      static_cast<std::uint64_t>(previous->second.size - 1U));
+                if (!previous_end || *previous_end >= data.address) {
+                    mutation.finish("overlap_rejected");
+                    return false;
+                }
+            }
+        }
+        for (auto candidate = first_at_or_after_start;
+             candidate != data_.end() && candidate->first <= end.value(); ++candidate) {
+            if (candidate->first == data.address) {
                 continue;
             }
-            const auto existing_end = checked_add(address, static_cast<std::uint64_t>(existing.size - 1U));
-            if (!existing_end || !(end.value() < address || data.address > *existing_end)) {
-                mutation.finish("overlap_rejected");
-                return false;
-            }
+            // Every non-empty object beginning before the inclusive candidate end overlaps this range.
+            mutation.finish("overlap_rejected");
+            return false;
         }
         if (auto existing = data_.find(data.address); existing != data_.end()) {
             if (existing->second.size >= data.size) {
@@ -3216,7 +3636,13 @@ public:
         return true;
     }
 
-    /// Records one discovered address table and emits the table's data event.
+    /// Records one discovered address table and materializes its pointer cells and references.
+    /// @param table Candidate primary pointer entries and optional secondary switch-index bytes.
+    /// @return True when the table is retained; false when its ranges are invalid, conflicting, or duplicate.
+    /// @sideeffects May split replaceable undefined data, add pointer data and references, append the table, and emit
+    /// corresponding mutation events.
+    /// @remarks Preflight preserves defined listing data and instructions while allowing the exact pointer units and
+    /// undefined placeholders that Ghidra's `AddressTable.makeTable()` replaces.
     [[nodiscard]] bool add_address_table(AddressTableRecord table) {
         MutationScope mutation{*this, "address_table"};
         if (table.targets.empty() || table.entry_size == 0) {
@@ -3268,20 +3694,38 @@ public:
                 return false;
             }
             const auto cell_end = checked_add(*cell, table.entry_size - 1U);
-            for (const auto& [instruction_address, instruction] : instructions_) {
-                const auto instruction_end_address =
-                    instruction_end(instruction_address, instruction.instruction.length);
-                if (cell_end && instruction_end_address &&
-                    !(*cell_end < instruction_address || *cell > *instruction_end_address)) {
+            if (!cell_end) {
+                return false;
+            }
+            const auto conflicts_with_defined_data = [&](Address data_address, const DataObject& data) {
+                const auto data_end = checked_add(data_address, static_cast<std::uint64_t>(data.size - 1U));
+                return data_end && !(*cell_end < data_address || *cell > *data_end) &&
+                       !(data_address == *cell && data.size == table.entry_size && data.type == "pointer") &&
+                       !is_undefined_data_type(data.type);
+            };
+            // The shared range query uses ordered neighbors for normal listings and its exact page index when
+            // permissive direct insertions created overlapping code units; scanning millions of instructions for
+            // every pointer cell made large address tables quadratic in listing size.
+            if (instruction_range_overlaps(*cell, *cell_end)) {
+                mutation.finish("overlap_rejected");
+                return false;
+            }
+            // Data objects never overlap each other, so inspect only a predecessor spanning this cell and records
+            // whose starts lie within it. This is equivalent to scanning the complete map under that invariant.
+            const auto first_at_or_after_cell = data_.lower_bound(*cell);
+            if (first_at_or_after_cell != data_.begin()) {
+                const auto previous = std::prev(first_at_or_after_cell);
+                const auto previous_end = checked_add(previous->first,
+                                                      static_cast<std::uint64_t>(previous->second.size - 1U));
+                if (previous_end && *previous_end >= *cell && conflicts_with_defined_data(previous->first,
+                                                                                           previous->second)) {
                     mutation.finish("overlap_rejected");
                     return false;
                 }
             }
-            for (const auto& [data_address, data] : data_) {
-                const auto data_end = checked_add(data_address, data.size - 1U);
-                if (data_end && cell_end && !(*cell_end < data_address || *cell > *data_end) &&
-                    !(data_address == *cell && data.size == table.entry_size && data.type == "pointer") &&
-                    !is_undefined_data_type(data.type)) {
+            for (auto candidate = first_at_or_after_cell;
+                 candidate != data_.end() && candidate->first <= *cell_end; ++candidate) {
+                if (conflicts_with_defined_data(candidate->first, candidate->second)) {
                     mutation.finish("overlap_rejected");
                     return false;
                 }
@@ -3293,13 +3737,13 @@ public:
         // pointer creation replaces only the bytes owned by the table.
         std::vector<DataObject> preserved_undefined;
         std::vector<Address> removed_undefined;
-        for (const auto& [data_address, data] : data_) {
+        const auto preserve_undefined_overlap = [&](Address data_address, const DataObject& data) {
             if (!is_undefined_data_type(data.type)) {
-                continue;
+                return;
             }
-            const auto data_end = checked_add(data_address, data.size - 1U);
+            const auto data_end = checked_add(data_address, static_cast<std::uint64_t>(data.size - 1U));
             if (!data_end || *data_end < table.address || data_address > *table_end) {
-                continue;
+                return;
             }
             removed_undefined.push_back(data_address);
             if (data_address < table.address) {
@@ -3319,6 +3763,17 @@ public:
                 suffix.referenced_address.reset();
                 preserved_undefined.push_back(std::move(suffix));
             }
+        };
+        // Undefined placeholders are split only where they intersect the new table; unrelated data nodes are not
+        // revisited for each accepted table.
+        const auto first_at_or_after_table = data_.lower_bound(table.address);
+        if (first_at_or_after_table != data_.begin()) {
+            const auto previous = std::prev(first_at_or_after_table);
+            preserve_undefined_overlap(previous->first, previous->second);
+        }
+        for (auto candidate = first_at_or_after_table;
+             candidate != data_.end() && candidate->first <= *table_end; ++candidate) {
+            preserve_undefined_overlap(candidate->first, candidate->second);
         }
         for (const Address address : removed_undefined) {
             data_.erase(address);
@@ -3498,6 +3953,13 @@ public:
             function->second.return_type = std::move(return_type);
             function->second.parameters = std::move(parameters);
             function->second.variadic = variadic;
+            if (function->second.signature_committed != committed) {
+                if (committed) {
+                    ++artifact_statistics_.committed_signatures;
+                } else {
+                    --artifact_statistics_.committed_signatures;
+                }
+            }
             function->second.signature_committed = committed;
             function->second.signature_source = source;
             function->second.pdb_signature_type_index = pdb_signature_type_index;
@@ -3539,12 +4001,26 @@ public:
             return false;
         }
         if (name_changed) {
+            const bool previously_named = function->second.name_source != SymbolSource::default_source;
+            const bool newly_named = source != SymbolSource::default_source;
+            if (previously_named != newly_named) {
+                if (newly_named) {
+                    ++artifact_statistics_.named_functions;
+                } else {
+                    --artifact_statistics_.named_functions;
+                }
+            }
             function->second.name = std::move(name);
             function->second.name_source = source;
         }
         if (namespace_name)
             function->second.namespace_name = std::move(*namespace_name);
         emit(EventKind::function_changed, entry);
+        if (name_changed) {
+            // Keep name-dependent analyzers off the much noisier generic function_changed stream, which also carries
+            // body, signature, calling-convention, and no-return updates for every analyzed function.
+            emit(EventKind::function_name_changed, entry);
+        }
         mutation.finish("applied");
         return true;
     }
@@ -3637,7 +4113,12 @@ public:
             mutation.finish("duplicate_noop");
             return false;
         }
+        const bool had_frame_metadata = has_stack_frame_metadata(function->second);
         function->second.stack_variables.push_back(std::move(variable));
+        ++artifact_statistics_.stack_variables;
+        if (!had_frame_metadata) {
+            ++artifact_statistics_.functions_with_stack_frames;
+        }
         emit(EventKind::function_changed, function_entry);
         mutation.finish("applied");
         return true;
@@ -3680,7 +4161,8 @@ public:
             auto& reference = references_[reference_index];
             if ((!target || reference.target == *target) &&
                 (is_call_reference(reference.kind) || reference.kind == ReferenceKind::unconditional_jump ||
-                 reference.kind == ReferenceKind::conditional_jump || reference.flow_original_kind) &&
+                 reference.kind == ReferenceKind::conditional_jump || reference.kind == ReferenceKind::computed_jump ||
+                 reference.flow_original_kind) &&
                 reference.flow_override != override_kind) {
                 if (override_kind == FlowOverride::none && reference.flow_original_kind) {
                     replace_reference_kind(reference_index, *reference.flow_original_kind);
@@ -3688,23 +4170,32 @@ public:
                     reference.flow_original_kind.reset();
                     reference.flow_original_fallthrough.reset();
                     reference.flow_override = FlowOverride::none;
+                    --artifact_statistics_.flow_overrides;
                     changed = true;
                     continue;
                 }
                 if (override_kind == FlowOverride::call_return &&
                     (reference.kind == ReferenceKind::unconditional_jump ||
-                     reference.kind == ReferenceKind::conditional_jump)) {
-                    // SharedReturnJumpAnalyzer converts a jump into a call-like
-                    // edge before ClearFlowAndRepairCmd rebuilds the caller.
+                     reference.kind == ReferenceKind::conditional_jump ||
+                     reference.kind == ReferenceKind::computed_jump)) {
+                    // SharedReturnJumpAnalyzer accepts every unconditional jump type, including COMPUTED_JUMP, and
+                    // the call-like reference kind keeps CFG and flow-override consumers synchronized.
                     reference.flow_original_kind = reference.kind;
                     reference.flow_original_fallthrough = reference.fallthrough;
-                    replace_reference_kind(reference_index,
-                                           reference.kind == ReferenceKind::conditional_jump
-                                               ? ReferenceKind::conditional_call
-                                               : ReferenceKind::unconditional_call);
+                    const ReferenceKind call_kind = reference.kind == ReferenceKind::conditional_jump
+                                                         ? ReferenceKind::conditional_call
+                                                     : reference.kind == ReferenceKind::computed_jump
+                                                         ? ReferenceKind::computed_call
+                                                         : ReferenceKind::unconditional_call;
+                    replace_reference_kind(reference_index, call_kind);
                     if (const auto instruction = instructions_.find(source); instruction != instructions_.end()) {
                         reference.fallthrough = checked_add(source, instruction->second.instruction.length);
                     }
+                }
+                if (reference.flow_override == FlowOverride::none && override_kind != FlowOverride::none) {
+                    ++artifact_statistics_.flow_overrides;
+                } else if (reference.flow_override != FlowOverride::none && override_kind == FlowOverride::none) {
+                    --artifact_statistics_.flow_overrides;
                 }
                 reference.flow_override = override_kind;
                 changed = true;
@@ -3726,6 +4217,11 @@ public:
         if (function == functions_.end() || function->second.no_return == no_return) {
             mutation.finish(function != functions_.end() ? "duplicate_noop" : "rejected");
             return false;
+        }
+        if (no_return) {
+            ++artifact_statistics_.no_return_functions;
+        } else {
+            --artifact_statistics_.no_return_functions;
         }
         function->second.no_return = no_return;
         emit(EventKind::function_changed, entry);
@@ -3767,6 +4263,11 @@ public:
             mutation.finish(function != functions_.end() ? "duplicate_noop" : "rejected");
             return false;
         }
+        if (thunk) {
+            ++artifact_statistics_.thunk_functions;
+        } else {
+            --artifact_statistics_.thunk_functions;
+        }
         function->second.thunk = thunk;
         emit(EventKind::function_changed, entry);
         mutation.finish("applied");
@@ -3788,9 +4289,18 @@ public:
             mutation.finish("duplicate_noop");
             return false;
         }
+        const bool had_frame_metadata = has_stack_frame_metadata(function->second);
         function->second.stack_frame_size = frame_size;
         function->second.stack_pointer_delta = stack_pointer_delta;
         function->second.frame_pointer = std::move(frame_pointer);
+        const bool has_frame_metadata = has_stack_frame_metadata(function->second);
+        if (had_frame_metadata != has_frame_metadata) {
+            if (has_frame_metadata) {
+                ++artifact_statistics_.functions_with_stack_frames;
+            } else {
+                --artifact_statistics_.functions_with_stack_frames;
+            }
+        }
         emit(EventKind::function_changed, entry);
         mutation.finish("applied");
         return true;
@@ -3805,6 +4315,11 @@ public:
             mutation.finish(symbol != external_symbols_.end() ? "duplicate_noop" : "rejected");
             return false;
         }
+        if (no_return) {
+            ++artifact_statistics_.external_no_return_symbols;
+        } else {
+            --artifact_statistics_.external_no_return_symbols;
+        }
         symbol->no_return = no_return;
         emit(EventKind::external_changed, iat_address);
         mutation.finish("applied");
@@ -3818,10 +4333,21 @@ public:
         if (function == functions_.end()) {
             return false;
         }
+        const auto& removed = function->second;
+        artifact_statistics_.stack_variables -= removed.stack_variables.size();
+        artifact_statistics_.named_functions -=
+            removed.name_source != SymbolSource::default_source ? 1U : 0U;
+        artifact_statistics_.committed_signatures -= removed.signature_committed ? 1U : 0U;
+        artifact_statistics_.no_return_functions -= removed.no_return ? 1U : 0U;
+        artifact_statistics_.thunk_functions -= removed.thunk ? 1U : 0U;
+        artifact_statistics_.functions_with_stack_frames -= has_stack_frame_metadata(removed) ? 1U : 0U;
+        remove_function_body_extension_targets(removed);
         remove_function_body_index(entry, function_body_index_pages(function->second));
         functions_.erase(function);
         function_entry_index_.erase(entry);
+        queue_function_body_repairs(entry);
         emit(EventKind::function_changed, entry, true);
+        repair_pending_function_bodies();
         mutation.finish("applied");
         return true;
     }
@@ -3936,6 +4462,12 @@ public:
         return functions_;
     }
 
+    /// Returns exact function/reference-derived counts without traversing their growing backing collections.
+    /// @return A stable read-only summary updated alongside the canonical context mutations.
+    [[nodiscard]] const AnalysisContextArtifactStatistics& artifact_statistics() const noexcept {
+        return artifact_statistics_;
+    }
+
     /// Returns retained function proposals before legacy selected-map normalization.
     /// @return Stable insertion-order proposals with independent producer attribution, or an empty vector when a
     /// transient caller selected count-only proposal tracking.
@@ -3949,6 +4481,15 @@ public:
         return function_candidate_proposal_count_;
     }
 
+    /// Returns compact entry provenance for transient callers that discard complete proposal bodies.
+    /// @return Producer-indexed unique entry addresses; empty when full proposal payload retention is enabled.
+    /// @remarks This bounded diagnostic index identifies candidate producers while avoiding instruction and range
+    /// payload retention in benchmark contexts.
+    [[nodiscard]] const std::map<std::string, std::unordered_set<Address>, std::less<>>&
+    transient_function_candidate_entries_by_producer() const noexcept {
+        return transient_candidate_entries_by_producer_;
+    }
+
     /// Returns the SLA filename used to produce decoder evidence without retaining its machine-local parent path.
     /// @return Stable filename identity associated with decoded instruction bytes in this context.
     [[nodiscard]] const std::string& decoder_identity() const noexcept {
@@ -3959,6 +4500,15 @@ public:
     /// @return Exact loaded-byte fingerprint independent of later changes at the original specification path.
     [[nodiscard]] std::string decoder_specification_fingerprint() const {
         return decoder_.specification_fingerprint();
+    }
+
+    /// Resolves a named processor register through the exact SLA loaded for this analysis context.
+    /// @param name Register name as declared by the active language, such as `RSP` or `ESP`.
+    /// @return Exact byte-addressed storage for the register, or no value when this language has no such register.
+    /// @remarks Analyzer data-flow models use this to seed architecture-specific symbolic state without hard-coding
+    /// register offsets that change between compiled Sleigh specifications.
+    [[nodiscard]] std::optional<sleigh_runtime::Varnode> register_storage(std::string_view name) const {
+        return decoder_.register_storage(name);
     }
 
     /// Returns retained bookmarks in deterministic insertion order.
@@ -3974,6 +4524,14 @@ public:
     /// Returns parsed PE imports represented as external symbols.
     [[nodiscard]] const std::vector<ExternalSymbol>& external_symbols() const noexcept {
         return external_symbols_;
+    }
+
+    /// Reports whether an address is an imported function's IAT slot rather than local code.
+    /// @param address Preferred VA to test against ordinary and delay-loaded import slots.
+    /// @return True when the address names a parsed external symbol slot.
+    /// @remarks The index is built once with the import model so hot flow traversal does not scan the symbol vector.
+    [[nodiscard]] bool is_external_iat_address(Address address) const noexcept {
+        return external_iat_addresses_.contains(address);
     }
 
     /// Returns all strings created by the string model.

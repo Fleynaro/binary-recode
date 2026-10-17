@@ -7,8 +7,16 @@ the owner body after each table. Textual switch labels are not used as target
 evidence because they can belong to another dispatch in the same function.
 The analyzer does not infer targets from ABI conventions or a hardcoded fixture table.
 
+It uses Ghidra's `CODE_ANALYSIS` scheduling priority (`400`). This lets switch recovery inspect established function
+bodies before late speculative analyzers such as Aggressive Instruction Finder.
+
+For large programs, the analyzer builds one address-sorted index of listed indirect-branch instructions, then selects
+only the entries inside each candidate function's exact body ranges. A newly decoded switch case refreshes that index
+before the analyzer checks the function's remaining dispatches. Bounded progress snapshots report the indexed
+instruction count and candidate functions examined, so the CLI remains informative during large passes.
+
 - [`src/decompiler_switch_analysis.cppm`](src/decompiler_switch_analysis.cppm) contains the declaration and implementation.
-- [`tests/decompiler_switch_analysis_tests.cppm`](tests/decompiler_switch_analysis_tests.cppm) covers parser behavior, a dense switch fixture, and both recovered `memset` tables in the analyzer integration executable.
+- [`tests/decompiler_switch_analysis_tests.cppm`](tests/decompiler_switch_analysis_tests.cppm) covers parser behavior, a dense switch fixture, both recovered `memset` tables, and exact Ghidra body ranges for the integration executable's switch functions.
 - [`tests/data/`](tests/data/) contains the original switch fixture and report.
 - [`CMakeLists.txt`](CMakeLists.txt) defines the library and test target.
 - [`build.bat`](build.bat) selects the focused build from `build.bat`.

@@ -27,7 +27,7 @@ instructions itself.
 
 ## Transferred Behavior
 
-- Call references are collected by source event and deduplicated by target.
+- Call references are collected from added-code source addresses and deduplicated by target.
 - Unconditional, conditional, computed, and external call-reference categories
   are considered when the decoded instruction is a call flow.
 - A call whose target equals the actual fall-through is ignored.
@@ -43,8 +43,10 @@ instructions itself.
   creation cannot retain a valid entry.
 - `CALL_RETURN` flow overrides rebuild the caller body, matching
   `FindNoReturnFunctionsAnalyzer.fixCallingFunctionBody()`.
-- The analyzer observes code, reference, and flow-change events and checks
-  cancellation while scanning and creating targets.
+- The analyzer subscribes only to added-code events, matching
+  `FunctionAnalyzer.added()`; reference-only and flow-only mutations do not
+  schedule this pass. Cancellation is checked while scanning and creating
+  targets.
 - `create_only_thunks` implements the original optional thunk-only target filter.
 
 ## Architecture Decision

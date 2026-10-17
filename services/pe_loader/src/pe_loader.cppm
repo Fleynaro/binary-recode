@@ -1029,6 +1029,8 @@ public:
     /// The parser builds this aggregate before transferring it into an image, so callers never observe a partially
     /// initialized storage object; nested views returned by the image remain valid only while that image is alive.
     struct Storage {
+        /// Normalized input path for file-based loads; empty when the image came from an anonymous byte span.
+        std::filesystem::path source_path;
         /// Owned copy of the original file, ensuring the parsed image does not depend on the caller's span lifetime.
         std::vector<Byte> file;
         /// Decoded legacy header containing the validated NT-header offset.
@@ -1204,6 +1206,13 @@ public:
     /// Returns parsed IMAGE_DEBUG_DIRECTORY entries.
     [[nodiscard]] const std::vector<DebugDirectoryEntry>& debug_entries() const noexcept {
         return storage_->debug_entries;
+    }
+
+    /// Returns the normalized source file path when this image was loaded from a filesystem path.
+    /// @return Absolute, lexically normalized source path, or an empty path for span-based loading.
+    /// @remarks The path is descriptive metadata only; loading an image does not retain or reopen the input file.
+    [[nodiscard]] const std::filesystem::path& source_path() const noexcept {
+        return storage_->source_path;
     }
 
     /// Returns decoded runtime-function entries from the exception directory.
@@ -5166,6 +5175,13 @@ public:
             file_span.attribute("recode.pe.parse.mapped_image_size", static_cast<std::int64_t>(parsed->image_size()));
             file_span.attribute("recode.pe.parse.retained_diagnostic_count",
                                 static_cast<std::int64_t>(parsed->parse_diagnostics().size()));
+            std::error_code source_path_error;
+            const auto absolute_source_path = std::filesystem::absolute(path, source_path_error);
+            // Preserve the caller's path if the platform cannot form an absolute path; normal file loads still use a
+            // stable absolute directory so later analyzer callbacks can locate sibling debug artifacts.
+            parsed->storage_->source_path =
+                (source_path_error ? path : absolute_source_path).lexically_normal();
+            file_span.attribute("recode.pe.parse.source_path_available", !parsed->storage_->source_path.empty());
             file_span.result(parsed->is_partial() ? "partial" : "complete");
             return parsed;
         } catch (const std::bad_alloc&) {

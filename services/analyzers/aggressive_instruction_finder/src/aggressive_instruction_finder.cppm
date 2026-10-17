@@ -1,6 +1,6 @@
 // Module purpose: Finds new function starts in executable bytes by combining repeated instruction shapes with bounded
 // flow proofs. It owns the late, opt-in candidate search while delegating decoding and listing mutations to the shared
-// analyzer context, and preserves the existing one-discovery scheduling contract.
+// analyzer context, and preserves Ghidra's one-discovery residual-scan continuation across native callbacks.
 export module analyzer_aggressive_instruction_finder;
 
 import analyzer;
@@ -18,6 +18,42 @@ public:
 
     /// Searches undefined executable bytes for repeated, valid function starts.
     void analyze(AnalysisContext&, std::span<const AnalysisEvent>, CancellationToken&) override;
+
+    /// Applies the instruction mask before a decoded instruction participates in a repeated-start signature.
+    /// @param instruction Decoded instruction whose fixed bits define its Ghidra-compatible signature bytes.
+    /// @return The instruction bytes with relocatable and context-dependent bits cleared.
+    [[nodiscard]] static std::vector<std::uint8_t>
+    masked_instruction_bytes(const sleigh_runtime::Instruction& instruction);
+
+    /// Resets the residual-address cursor after one analysis lifecycle ends.
+    /// @param context Context whose one-time scan state is no longer eligible for callbacks.
+    /// @param cancelled True when the manager stopped the scan before its residual set was exhausted.
+    void analysis_ended(AnalysisContext& context, bool cancelled) override;
+
+private:
+    /// Clears cached frequencies and one-time executable-range continuation state.
+    void reset_search_state();
+
+    /// Context whose memory map and function signatures own the retained scan cursor.
+    const AnalysisContext* scan_context_{};
+    /// Index of the first executable region that still contains an unscanned address.
+    std::size_t next_region_index_{};
+    /// First address not consumed by the prior scan, meaningful within `next_region_index_`.
+    Address next_scan_address_{};
+    /// Total executable address count used to report cumulative scan progress.
+    std::uint64_t total_scan_addresses_{};
+    /// Number of executable addresses already consumed by the residual scan.
+    std::uint64_t scanned_addresses_{};
+    /// Function count at the last signature-frequency rebuild, matching Ghidra's ten-percent refresh rule.
+    std::size_t last_frequency_function_count_{};
+    /// Cached masked-byte signatures reused until the known function population grows by more than ten percent.
+    std::map<std::vector<std::uint8_t>, std::size_t> start_frequencies_;
+    /// Code addresses emitted by the last candidate disassembly that authorize exactly one continuation pass.
+    std::unordered_set<Address> continuation_code_addresses_;
+    /// Whether the executable residual set has been initialized for the current context.
+    bool scan_initialized_{};
+    /// Whether the one-time residual set has been exhausted or rejected by its initial safety gates.
+    bool scan_complete_{};
 };
 } // namespace recode::analyzer
 
@@ -44,12 +80,12 @@ struct CandidateProof {
     bool valid{true};
 };
 
-/// Holds only the decoded fields needed to build a two-instruction shape key.
+/// Holds the masked bytes and length needed to build a two-instruction start signature.
 struct ShapeInstruction {
     /// Exact program address represented by this shape, used to reject ring-cache collisions.
     Address address{};
-    /// Mnemonic used by the frequency key; operands are intentionally omitted.
-    std::string mnemonic;
+    /// Ghidra-compatible fixed instruction bytes after applying the Sleigh instruction mask.
+    std::vector<std::uint8_t> masked_bytes;
     /// Decoded byte length used both in the key and to find the following instruction.
     std::size_t length{};
 };
@@ -80,7 +116,10 @@ struct ShapeDecodeLookaheadCache {
             if (slot && slot->address == address) {
                 slot.reset();
             }
-            return ShapeInstruction{address, listed->second.instruction.mnemonic, listed->second.instruction.length};
+            return ShapeInstruction{address,
+                                    AggressiveInstructionFinderAnalyzer::masked_instruction_bytes(
+                                        listed->second.instruction),
+                                    listed->second.instruction.length};
         }
         if (slot && slot->address == address) {
             ++hits;
@@ -95,7 +134,8 @@ struct ShapeDecodeLookaheadCache {
         if (!decoded) {
             return std::nullopt;
         }
-        return ShapeInstruction{address, std::move(decoded->mnemonic), decoded->length};
+        return ShapeInstruction{
+            address, AggressiveInstructionFinderAnalyzer::masked_instruction_bytes(*decoded), decoded->length};
     }
 
     /// Retains the second instruction so a later scan iteration can reuse its decoded shape.
@@ -148,16 +188,16 @@ struct ShapeDecodeLookaheadCache {
     return key;
 }
 
-/// Returns a two-instruction mnemonic/length key for candidate filtering, reusing listing records and look-ahead decodes.
+/// Returns the masked bytes of two sequential instructions, reusing listing records and look-ahead decodes.
 /// @param context Analysis state providing cached instruction records and decoding for undefined candidate bytes.
-/// @param entry Candidate function entry whose first two sequential instructions define its shape.
-/// @param lookahead_cache Optional invocation-local cache used by the executable-byte scan; null during frequency seeding.
-/// @return A stable mnemonic/length key, or no value when either instruction cannot be decoded safely.
+/// @param entry Candidate function entry whose first two sequential instructions define its signature.
+/// @param lookahead_cache Optional invocation-local cache used by the executable-byte scan; null for direct decoding.
+/// @return A stable masked-byte signature, or no value when either instruction cannot be decoded safely.
 [[nodiscard]] std::optional<std::vector<std::uint8_t>> instruction_shape_key(
     AnalysisContext& context, Address entry, ShapeDecodeLookaheadCache* lookahead_cache = nullptr) {
-    // Existing function starts have already been decoded by earlier analyzers. Borrow their immutable records so this
-    // frequency pass does not pay for a second full Sleigh decode merely to read each mnemonic and length.
-    /// Resolves one exact instruction shape without retaining full p-code or operand state.
+    // Listing records avoid decoding code that earlier analyzers already materialized; undefined candidate bytes still
+    // pass through Sleigh so their fixed-byte signature matches the Java hash key.
+    /// Resolves one exact masked-byte signature component without retaining full p-code or operand state.
     /// @param address Exact instruction address to read or decode.
     /// @param consume_cached Whether a matching future shape has reached its scan address.
     /// @return The compact shape, or no value when the instruction cannot be decoded.
@@ -166,13 +206,17 @@ struct ShapeDecodeLookaheadCache {
             return lookahead_cache->read(context, address, consume_cached);
         }
         if (const auto cached = context.instructions().find(address); cached != context.instructions().end()) {
-            return ShapeInstruction{address, cached->second.instruction.mnemonic, cached->second.instruction.length};
+            return ShapeInstruction{address,
+                                    AggressiveInstructionFinderAnalyzer::masked_instruction_bytes(
+                                        cached->second.instruction),
+                                    cached->second.instruction.length};
         }
         auto decoded = context.decode(address);
         if (!decoded) {
             return std::nullopt;
         }
-        return ShapeInstruction{address, std::move(decoded->mnemonic), decoded->length};
+        return ShapeInstruction{
+            address, AggressiveInstructionFinderAnalyzer::masked_instruction_bytes(*decoded), decoded->length};
     };
     const auto first = shape_at(entry, true);
     if (!first || first->length == 0U || first->length > std::numeric_limits<Address>::max() - first->address) {
@@ -187,15 +231,9 @@ struct ShapeDecodeLookaheadCache {
         lookahead_cache->retain(*second);
     }
     std::vector<std::uint8_t> result;
-    /// Appends the mnemonic and byte length fields consumed by the stable candidate-frequency key.
-    /// @param instruction Compact instruction shape to append.
-    const auto append = [&](const ShapeInstruction& instruction) {
-        result.insert(result.end(), instruction.mnemonic.begin(), instruction.mnemonic.end());
-        result.push_back(0U);
-        result.push_back(static_cast<std::uint8_t>(instruction.length));
-    };
-    append(*first);
-    append(*second);
+    result.reserve(first->masked_bytes.size() + second->masked_bytes.size());
+    result.insert(result.end(), first->masked_bytes.begin(), first->masked_bytes.end());
+    result.insert(result.end(), second->masked_bytes.begin(), second->masked_bytes.end());
     return result;
 }
 
@@ -293,27 +331,33 @@ struct ShapeDecodeLookaheadCache {
         proof.instructions.push_back(InstructionExtent{address, decoded->length});
         ++proof.count;
         const auto kind = decoded->flow.kind;
-        if (kind == sleigh_runtime::FlowKind::call || kind == sleigh_runtime::FlowKind::conditional_call ||
-            kind == sleigh_runtime::FlowKind::indirect_call) {
-            proof.adds_information = true;
-        }
-        // Ghidra's PseudoDisassembler accepts a terminal instruction before
-        // examining its synthetic return target. A RET commonly carries a
-        // register/stack target that is not a mapped program address.
-        if (decoded->flow.terminal) {
-            continue;
-        }
-        if (const auto target = flow_target(context, decoded->flow.target)) {
-            if (kind == sleigh_runtime::FlowKind::branch || kind == sleigh_runtime::FlowKind::conditional_branch ||
-                kind == sleigh_runtime::FlowKind::indirect_branch) {
-                if (context.instructions().contains(*target)) {
-                    proof.adds_information = true;
+        // Ghidra excludes terminal flow types from the adds-information test, but its pseudo-flow walker still
+        // follows mapped jump destinations when proving the candidate body. Keep those two contracts separate.
+        if (kind != sleigh_runtime::FlowKind::return_op) {
+            if (const auto target = flow_target(context, decoded->flow.target)) {
+                if (!decoded->flow.terminal) {
+                    // Ghidra counts a call as useful evidence only when its first flow destination is mapped.
+                    if (kind == sleigh_runtime::FlowKind::call || kind == sleigh_runtime::FlowKind::conditional_call ||
+                        kind == sleigh_runtime::FlowKind::indirect_call) {
+                        proof.adds_information = true;
+                    }
+                    if (kind == sleigh_runtime::FlowKind::branch ||
+                        kind == sleigh_runtime::FlowKind::conditional_branch ||
+                        kind == sleigh_runtime::FlowKind::indirect_branch) {
+                        if (context.instructions().contains(*target)) {
+                            proof.adds_information = true;
+                        }
+                    }
                 }
+                work.push_back(*target);
+            } else if (decoded->flow.target) {
+                proof.valid = false;
+                break;
             }
-            work.push_back(*target);
-        } else if (decoded->flow.target) {
-            proof.valid = false;
-            break;
+        }
+        if (decoded->flow.terminal) {
+            // Returns and unconditional branches have no sequential successor; branch targets were queued above.
+            continue;
         }
         if (decoded->flow.has_fallthrough || kind == sleigh_runtime::FlowKind::none) {
             if (address > std::numeric_limits<Address>::max() - decoded->length) {
@@ -365,7 +409,7 @@ struct ShapeDecodeLookaheadCache {
     std::map<std::vector<std::uint8_t>, std::size_t> frequencies;
     for (const auto& [entry, function] : context.functions()) {
         static_cast<void>(function);
-        const auto key = instruction_shape_key(context, entry);
+        const auto key = start_key(context, entry);
         if (key) {
             ++frequencies[*key];
         }
@@ -375,6 +419,38 @@ struct ShapeDecodeLookaheadCache {
 
 } // namespace
 
+/// Applies the original Sleigh instruction mask to bytes used by function-start hashing.
+/// @param instruction Decoded instruction whose fixed bits contribute to the start signature.
+/// @return Instruction bytes with non-fixed bits cleared; an absent full-length mask preserves stored bytes.
+std::vector<std::uint8_t> AggressiveInstructionFinderAnalyzer::masked_instruction_bytes(
+    const sleigh_runtime::Instruction& instruction) {
+    return masked_bytes(instruction);
+}
+
+/// Clears one-time scan cursors and per-context signature data when the manager closes an analysis lifecycle.
+/// @param context Context whose current scan state is being released.
+/// @param cancelled Whether cancellation interrupted the residual scan before it naturally completed.
+/// @return No direct value; the next independent run starts from a fresh executable address set.
+void AggressiveInstructionFinderAnalyzer::analysis_ended(AnalysisContext& context, bool cancelled) {
+    static_cast<void>(context);
+    static_cast<void>(cancelled);
+    reset_search_state();
+}
+
+/// Discards cached state so a new context cannot inherit another binary's scan cursor or frequencies.
+void AggressiveInstructionFinderAnalyzer::reset_search_state() {
+    scan_context_ = nullptr;
+    next_region_index_ = 0U;
+    next_scan_address_ = 0U;
+    total_scan_addresses_ = 0U;
+    scanned_addresses_ = 0U;
+    last_frequency_function_count_ = 0U;
+    start_frequencies_.clear();
+    continuation_code_addresses_.clear();
+    scan_initialized_ = false;
+    scan_complete_ = false;
+}
+
 /// Returns the opt-in late byte-analysis contract for Aggressive Instruction Finder.
 AnalyzerDescriptor AggressiveInstructionFinderAnalyzer::descriptor() const {
     return {"Aggressive Instruction Finder",
@@ -383,8 +459,8 @@ AnalyzerDescriptor AggressiveInstructionFinderAnalyzer::descriptor() const {
             {}};
 }
 
-/// Searches undefined executable bytes using repeated starts and conservative pseudo-flow evidence.
-void AggressiveInstructionFinderAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEvent>,
+/// Searches the remaining executable address set using repeated masked-byte starts and pseudo-flow evidence.
+void AggressiveInstructionFinderAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEvent> events,
                                                   CancellationToken& cancellation) {
     // Ported from Ghidra:
     // Ghidra/Features/Base/src/main/java/ghidra/app/plugin/prototype/analysis/AggressiveInstructionFinderAnalyzer.java
@@ -408,12 +484,54 @@ void AggressiveInstructionFinderAnalyzer::analyze(AnalysisContext& context, std:
     std::size_t proofs_attempted = 0;
     std::size_t invalid_proofs = 0;
     std::size_t short_body_rejections = 0;
+    std::size_t insufficient_information_rejections = 0;
     std::size_t data_overlap_rejections = 0;
     std::size_t disassembly_rejections = 0;
     bool candidate_found = false;
     std::string candidate_address;
     std::string gate_result = "ready";
+    if (scan_context_ != &context) {
+        // The analyzer instance can be reused by the registry; a context swap must not inherit another image's cursor.
+        reset_search_state();
+        scan_context_ = &context;
+        for (const auto& region : context.image().memory_regions()) {
+            if (!region.executable || region.size == 0U) {
+                continue;
+            }
+            total_scan_addresses_ =
+                region.size > std::numeric_limits<std::uint64_t>::max() - total_scan_addresses_
+                    ? std::numeric_limits<std::uint64_t>::max()
+                    : total_scan_addresses_ + region.size;
+        }
+    }
+    if (scan_complete_) {
+        span.attribute("recode.analyzer.gate_result", "residual_scan_complete");
+        span.result("residual_scan_complete");
+        return;
+    }
+    if (!continuation_code_addresses_.empty()) {
+        bool scheduled_follow_up = false;
+        for (const auto& event : events) {
+            if (event.kind != EventKind::code_added) {
+                continue;
+            }
+            if (std::ranges::any_of(event.addresses, [&](Address address) {
+                    return continuation_code_addresses_.contains(address);
+                })) {
+                scheduled_follow_up = true;
+                break;
+            }
+        }
+        if (!scheduled_follow_up) {
+            // Ghidra reruns this one-time analyzer only for its disassembly continuation, not for unrelated events.
+            span.attribute("recode.analyzer.gate_result", "waiting_for_scheduled_follow_up");
+            span.result("waiting_for_scheduled_follow_up");
+            return;
+        }
+        continuation_code_addresses_.clear();
+    }
     if (!context.options().aggressive_instruction_finder) {
+        scan_complete_ = true;
         gate_result = "disabled";
         span.attribute("recode.analyzer.gate_result", gate_result);
         span.result("disabled");
@@ -427,32 +545,66 @@ void AggressiveInstructionFinderAnalyzer::analyze(AnalysisContext& context, std:
     span.attribute("recode.analyzer.effective_minimum_function_threshold",
                    static_cast<std::int64_t>(minimum_functions));
     if (context.functions().size() < minimum_functions || context.instructions().empty()) {
+        // The Java one-time analyzer does not schedule another pass when its initial safety gates reject the scan.
+        scan_complete_ = true;
         gate_result = context.functions().size() < minimum_functions ? "too_few_functions" : "no_instructions";
         span.attribute("recode.analyzer.gate_result", gate_result);
         span.result(gate_result);
         return;
     }
-    const auto frequencies = function_start_frequencies(context);
-    if (frequencies.empty()) {
+    const std::size_t function_count = context.functions().size();
+    if (start_frequencies_.empty() ||
+        static_cast<long double>(function_count) > static_cast<long double>(last_frequency_function_count_) * 1.10L) {
+        // Ghidra rebuilds the signature table only after the known function population grows by more than ten percent.
+        start_frequencies_ = function_start_frequencies(context);
+        last_frequency_function_count_ = function_count;
+    }
+    if (start_frequencies_.empty()) {
+        scan_complete_ = true;
         gate_result = "no_shape_frequency";
         span.attribute("recode.analyzer.gate_result", gate_result);
         span.result(gate_result);
         return;
     }
-    for (const auto& region : context.image().memory_regions()) {
+    const auto& regions = context.image().memory_regions();
+    if (!scan_initialized_) {
+        next_region_index_ = 0U;
+        next_scan_address_ = 0U;
+        scan_initialized_ = true;
+    }
+    for (std::size_t region_index = next_region_index_; region_index < regions.size(); ++region_index) {
+        const auto& region = regions[region_index];
         if (cancellation.is_cancelled()) {
             return;
         }
         if (!region.executable || region.size == 0U) {
+            next_region_index_ = region_index + 1U;
             continue;
         }
         ++executable_regions;
-        for (std::uint64_t offset = 0; offset < region.size; ++offset) {
+        std::uint64_t offset = 0U;
+        if (region_index == next_region_index_ && next_scan_address_ > region.start) {
+            offset = next_scan_address_ - region.start;
+        }
+        if (offset >= region.size) {
+            next_region_index_ = region_index + 1U;
+            next_scan_address_ = 0U;
+            continue;
+        }
+        for (; offset < region.size; ++offset) {
             if (cancellation.is_cancelled()) {
                 return;
             }
             ++bytes_scanned;
             const Address entry = region.start + offset;
+            ++scanned_addresses_;
+            if (offset + 1U < region.size) {
+                next_region_index_ = region_index;
+                next_scan_address_ = entry + 1U;
+            } else {
+                next_region_index_ = region_index + 1U;
+                next_scan_address_ = 0U;
+            }
             if (is_defined(context, entry)) {
                 ++defined_addresses;
                 continue;
@@ -462,8 +614,8 @@ void AggressiveInstructionFinderAnalyzer::analyze(AnalysisContext& context, std:
                 continue;
             }
             ++shape_candidates;
-            const auto frequency = frequencies.find(*key);
-            if (frequency == frequencies.end() || frequency->second < 4U) {
+            const auto frequency = start_frequencies_.find(*key);
+            if (frequency == start_frequencies_.end() || frequency->second < 4U) {
                 ++frequency_rejections;
                 continue;
             }
@@ -477,15 +629,29 @@ void AggressiveInstructionFinderAnalyzer::analyze(AnalysisContext& context, std:
                 ++short_body_rejections;
                 continue;
             }
+            // Ghidra accepts a weak pseudo-flow only when its two-instruction start is exceptionally common.
+            // Otherwise the flow must call somewhere or jump to code already present in the listing.
+            if (!proof.adds_information && frequency->second < 50U) {
+                ++insufficient_information_rejections;
+                continue;
+            }
             if (body_contains_data(context, proof.instructions)) {
                 ++data_overlap_rejections;
                 continue;
             }
-            if (context.disassemble_flow(entry) == 0U) {
+            std::unordered_set<Address> disassembled_addresses;
+            const DisassemblyFlowInstructionHandler record_continuation_address =
+                [&](Address address, std::uint32_t) { disassembled_addresses.insert(address); };
+            if (context.disassemble_flow(entry, &cancellation, {}, record_continuation_address) == 0U) {
                 ++disassembly_rejections;
                 continue;
             }
             candidate_found = true;
+            continuation_code_addresses_ = std::move(disassembled_addresses);
+            if (continuation_code_addresses_.empty()) {
+                // Without newly emitted code there is no manager event that can represent a Ghidra one-time follow-up.
+                scan_complete_ = true;
+            }
             std::ostringstream address_text;
             address_text << std::hex << std::nouppercase << entry;
             candidate_address = address_text.str();
@@ -498,6 +664,9 @@ void AggressiveInstructionFinderAnalyzer::analyze(AnalysisContext& context, std:
         }
         if (candidate_found || cancellation.is_cancelled()) break;
     }
+    if (!candidate_found && !cancellation.is_cancelled()) {
+        scan_complete_ = true;
+    }
     span.attribute("recode.analyzer.executable_region_count", static_cast<std::int64_t>(executable_regions));
     span.attribute("recode.analyzer.bytes_considered", static_cast<std::int64_t>(bytes_scanned));
     span.attribute("recode.analyzer.defined_address_rejections", static_cast<std::int64_t>(defined_addresses));
@@ -509,9 +678,22 @@ void AggressiveInstructionFinderAnalyzer::analyze(AnalysisContext& context, std:
     span.attribute("recode.analyzer.pseudo_flow_proofs_attempted", static_cast<std::int64_t>(proofs_attempted));
     span.attribute("recode.analyzer.invalid_proofs", static_cast<std::int64_t>(invalid_proofs));
     span.attribute("recode.analyzer.short_body_rejections", static_cast<std::int64_t>(short_body_rejections));
+    span.attribute("recode.analyzer.insufficient_information_rejections",
+                   static_cast<std::int64_t>(insufficient_information_rejections));
     span.attribute("recode.analyzer.data_overlap_rejections", static_cast<std::int64_t>(data_overlap_rejections));
     span.attribute("recode.analyzer.disassembly_rejections", static_cast<std::int64_t>(disassembly_rejections));
     span.attribute("recode.analyzer.cancelled", cancellation.is_cancelled());
+    span.attribute("recode.analyzer.cumulative_addresses_scanned", static_cast<std::int64_t>(scanned_addresses_));
+    context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
+        .analyzer = "Aggressive Instruction Finder",
+        .phase = candidate_found ? "candidate materialized; one-time continuation scheduled"
+                                 : scan_complete_ ? "executable residual set exhausted" : "executable residual scan",
+        .completed = scanned_addresses_,
+        .total = total_scan_addresses_,
+        .instructions_examined = bytes_scanned,
+        .references_examined = proofs_attempted,
+        .functions_examined = context.functions().size(),
+    });
     if (candidate_found) {
         span.attribute("recode.analyzer.candidate_address_hex", "0x" + candidate_address);
         span.attribute("recode.analyzer.gate_result", "candidate_found");

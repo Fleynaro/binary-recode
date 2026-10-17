@@ -1,3 +1,5 @@
+/// This module verifies analyzer scheduling, entry-flow decoding, external-entry promotion, and placeholder repair.
+/// Each scenario uses a small PE fixture so native event semantics stay testable without depending on GTA5-scale runs.
 module;
 
 #include <gtest/gtest.h>
@@ -109,8 +111,8 @@ TEST(AutoAnalysisManagerTest, DispatchesRemovalAndEndLifecycle) {
     EXPECT_TRUE(observer->ended);
 }
 
-/// Verifies the real entry-point pipeline produces instructions but no functions.
-TEST(AnalyzerPipelineTest, DisassemblesEntryPointsWithoutCreatingFunctions) {
+/// Verifies the entry-point pipeline promotes decoded external entries without inventing functions at ordinary seeds.
+TEST(AnalyzerPipelineTest, CreatesFunctionsOnlyForExternalEntries) {
     auto context = load_fixture("disassemble_entry_points");
     auto& options = context.options();
     options.seed_provider_functions = false;
@@ -131,7 +133,147 @@ TEST(AnalyzerPipelineTest, DisassemblesEntryPointsWithoutCreatingFunctions) {
     EXPECT_TRUE(context.instructions().contains(0x140001028));
     EXPECT_TRUE(context.instructions().contains(0x14000106C));
     EXPECT_FALSE(context.instructions().contains(0x140002000));
-    EXPECT_TRUE(context.functions().empty());
+    ASSERT_FALSE(context.functions().empty());
+    EXPECT_TRUE(std::ranges::all_of(context.functions(), [&context](const auto& item) {
+        return context.external_entries().contains(item.first);
+    }));
+}
+
+/// Verifies an external-entry event disassembles its address and creates the function Ghidra's analyzer publishes.
+TEST(AnalyzerPipelineTest, CreatesFunctionForDecodedExternalEntryEvent) {
+    auto context = load_fixture("disassemble_entry_points");
+    context.options().seed_provider_functions = false;
+    constexpr Address entry = 0x140001000ULL;
+    ASSERT_TRUE(context.external_entries().contains(entry));
+    ASSERT_EQ(context.function_at(entry), nullptr);
+
+    DisassembleEntryPointsAnalyzer analyzer;
+    CancellationToken cancellation;
+    const std::array events{AnalysisEvent{.kind = EventKind::external_entry_added, .addresses = {entry}}};
+    analyzer.analyze(context, events, cancellation);
+
+    ASSERT_TRUE(context.instructions().contains(entry));
+    const auto* function = context.function_at(entry);
+    ASSERT_NE(function, nullptr);
+    EXPECT_FALSE(function->body_ranges.empty());
+}
+
+/// Verifies Ghidra's call queue keeps caller fall-through work ahead of a discovered callee entry.
+TEST(AnalysisContextTest, DefersCallTargetsUntilCallerFallthroughIsDecoded) {
+    // The fixture's exported delta entry contains two direct calls behind conditional branches. Ghidra's
+    // DisassemblerQueue places those calls on its ordered-seed queue while it finishes the caller's fall-through
+    // and branch work, so the first return site must appear before the first callee in native decode order too.
+    auto context = load_fixture("disassemble_entry_points");
+    constexpr Address entry = 0x14000106CULL;
+
+    std::vector<Address> decode_order;
+    const auto decoded = context.disassemble_flow(
+        entry, nullptr, {}, [&decode_order](Address address, std::uint64_t) { decode_order.push_back(address); });
+    ASSERT_GT(decoded, 0U);
+
+    const auto first_call = std::find_if(
+        context.instructions().lower_bound(entry), context.instructions().end(), [](const auto& item) {
+            const auto kind = item.second.instruction.flow.kind;
+            return kind == sleigh_runtime::FlowKind::call || kind == sleigh_runtime::FlowKind::conditional_call;
+        });
+    ASSERT_NE(first_call, context.instructions().end());
+    const auto& flow = first_call->second.instruction.flow;
+    ASSERT_TRUE(flow.target.has_value());
+    ASSERT_TRUE(flow.has_fallthrough);
+    const Address call_target = flow.target->offset;
+    const Address return_site = first_call->first + first_call->second.instruction.length;
+    const auto call_index = std::find(decode_order.begin(), decode_order.end(), call_target);
+    const auto return_index = std::find(decode_order.begin(), decode_order.end(), return_site);
+    ASSERT_NE(call_index, decode_order.end());
+    ASSERT_NE(return_index, decode_order.end());
+    EXPECT_GT(call_index, return_index);
+}
+
+/// Verifies bulk memory coverage discovers an export omitted from the event's point seeds and promotes its function.
+TEST(AnalyzerPipelineTest, CreatesFunctionsForExternalEntriesInsideAddedMemoryRange) {
+    auto context = load_fixture("disassemble_entry_points");
+    context.options().seed_provider_functions = false;
+    constexpr Address entry = 0x140001014ULL;
+    const auto region = context.executable_region(entry);
+    ASSERT_TRUE(region.has_value());
+    ASSERT_TRUE(context.external_entries().contains(entry));
+    ASSERT_EQ(context.function_at(entry), nullptr);
+
+    DisassembleEntryPointsAnalyzer analyzer;
+    CancellationToken cancellation;
+    const AddressRange covered_range{entry, entry + 0xFU};
+    const std::array events{AnalysisEvent{.kind = EventKind::memory_added,
+                                          .addresses = {region->start},
+                                          .memory_ranges = {covered_range}}};
+    analyzer.analyze(context, events, cancellation);
+
+    ASSERT_TRUE(context.instructions().contains(entry));
+    const auto* function = context.function_at(entry);
+    ASSERT_NE(function, nullptr);
+    EXPECT_FALSE(function->body_ranges.empty());
+}
+
+/// Verifies a disconnected PE provider entry is promoted from its one-byte loader placeholder after its code is
+/// decoded; Ghidra's fixture oracle identifies memset_repstos as an unreferenced 16-byte function with a REP loop.
+TEST(AnalyzerPipelineTest, RepairsUnreferencedProviderPlaceholderAfterDisassembly) {
+    const auto fixture_path = std::filesystem::path{ANALYZER_FIXTURE_DIR} / "tests" / "data" /
+                              "test_analyzers_integration.exe";
+    auto image = pe::PeLoader::load_file(fixture_path);
+    ASSERT_TRUE(image.has_value()) << (image ? "" : image.error().message);
+
+    AnalysisContext context{std::move(*image), "x86-64.sla"};
+    constexpr Address entry = 0x140005C60ULL;
+    const auto runtime = std::find_if(context.image().exception_functions().begin(),
+                                      context.image().exception_functions().end(),
+                                      [entry](const pe::RuntimeFunction& function) {
+                                          return function.begin_va == entry;
+                                      });
+    ASSERT_NE(runtime, context.image().exception_functions().end());
+
+    EXPECT_FALSE(context.instructions().contains(entry));
+
+    AutoAnalysisManager manager{context};
+    manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
+    // The manager creates PE provider placeholders before dispatching this one metadata seed to the analyzer.
+    const auto result = manager.analyze(std::array<Address, 1>{entry});
+
+    ASSERT_TRUE(result.completed);
+    ASSERT_TRUE(context.functions().contains(entry));
+    ASSERT_TRUE(context.instructions().contains(entry));
+    ASSERT_EQ(context.functions().at(entry).body_ranges.size(), 1U);
+    EXPECT_EQ(context.functions().at(entry).body_ranges.front(), (AddressRange{entry, entry + 0xFU}));
+}
+
+/// Verifies a bulk memory-added range lets EntryPointAnalyzer discover an off-seed PDB-style placeholder.
+TEST(AnalyzerPipelineTest, RepairsPdbPlaceholderInsideAddedMemoryRange) {
+    const auto fixture_path = std::filesystem::path{ANALYZER_FIXTURE_DIR} / "tests" / "data" /
+                              "test_analyzers_integration.exe";
+    auto image = pe::PeLoader::load_file(fixture_path);
+    ASSERT_TRUE(image.has_value()) << (image ? "" : image.error().message);
+
+    AnalysisContext context{std::move(*image), "x86-64.sla"};
+    constexpr Address entry = 0x140002090ULL;
+    const auto region = context.executable_region(entry);
+    ASSERT_TRUE(region.has_value());
+    context.options().seed_provider_functions = false;
+    ASSERT_TRUE(context.create_function_placeholder(entry, "pdb_range_probe"));
+    EXPECT_FALSE(context.instructions().contains(entry));
+
+    AutoAnalysisManager manager{context};
+    manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
+    const std::array<Address, 1> seeds{region->start};
+    const std::array<AddressRange, 1> memory_ranges{
+        AddressRange{region->start, region->start + region->size - 1U}};
+    // The explicit point seed alone does not name the placeholder; the mapped block range supplies Ghidra's
+    // findDummyFunctions scope and must cause the entry's flow to be decoded and its one-byte body repaired.
+    const auto result = manager.analyze(seeds, memory_ranges);
+
+    ASSERT_TRUE(result.completed);
+    ASSERT_TRUE(context.instructions().contains(entry));
+    const auto* function = context.function_at(entry);
+    ASSERT_NE(function, nullptr);
+    ASSERT_EQ(function->body_ranges.size(), 1U);
+    EXPECT_GT(function->body_ranges.front().end, entry);
 }
 
 /// Verifies that a completed flow walk is reused when the same entry seed appears again.

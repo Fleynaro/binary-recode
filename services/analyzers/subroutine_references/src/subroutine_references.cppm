@@ -19,10 +19,9 @@ public:
 namespace recode::analyzer {
 namespace telemetry = recode::observability::telemetry;
 
-/// Returns the Subroutine References priority and code/reference event contract.
+/// Returns the Subroutine References priority and FunctionAnalyzer-compatible code-added subscription.
 AnalyzerDescriptor SubroutineReferencesAnalyzer::descriptor() const {
-    return {
-        "Subroutine References", 399, {EventKind::code_added, EventKind::reference_added, EventKind::flow_changed}, {}};
+    return {"Subroutine References", 399, {EventKind::code_added}, {}};
 }
 
 /// Creates functions only from already materialized call references.
@@ -55,8 +54,7 @@ void SubroutineReferencesAnalyzer::analyze(AnalysisContext& context, std::span<c
     }
     std::set<Address> changed_sources;
     for (const auto& event : events) {
-        if (event.kind == EventKind::code_added || event.kind == EventKind::reference_added ||
-            event.kind == EventKind::flow_changed) {
+        if (event.kind == EventKind::code_added) {
             changed_sources.insert(event.addresses.begin(), event.addresses.end());
         }
     }

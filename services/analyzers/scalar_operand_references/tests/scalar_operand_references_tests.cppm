@@ -129,5 +129,46 @@ TEST(AnalyzerPipelineTest, RejectsTargetCoveredByEarlierOverlappingInstruction) 
     }));
 }
 
+/// Verifies the analyzer processes only instructions named by each code-added batch.
+TEST(ScalarOperandReferencesIntegrationTest, HonorsCodeAddedEventScope)
+{
+    auto context = load_fixture("scalar_operand_references");
+    context.options() = {};
+    context.options().scalar_operand_references = true;
+    const auto executable =
+        std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                     [](const pe::MemoryRegion& region) { return region.executable; });
+    ASSERT_NE(executable, context.image().memory_regions().end());
+    constexpr Address target = 0x140003000ULL;
+    ASSERT_TRUE(context.image().find_memory_region(target));
+    const Address source = executable->start + 0x300U;
+    const Address unrelated_source = executable->start + 0x320U;
+    for (const Address address : {source, unrelated_source}) {
+        sleigh_runtime::Instruction instruction;
+        instruction.address = address;
+        instruction.length = 1U;
+        instruction.operands.push_back(
+            sleigh_runtime::Operand{"0x140003000", sleigh_runtime::OperandKind::immediate, target});
+        ASSERT_TRUE(context.define_instruction(std::move(instruction)));
+    }
+
+    ScalarOperandReferencesAnalyzer analyzer;
+    CancellationToken cancellation;
+    const std::array unrelated_event{AnalysisEvent{EventKind::code_added, {unrelated_source}}};
+    analyzer.analyze(context, unrelated_event, cancellation);
+    EXPECT_FALSE(std::any_of(context.references().begin(), context.references().end(),
+                             [source](const Reference& reference) { return reference.source == source; }));
+    EXPECT_TRUE(std::any_of(context.references().begin(), context.references().end(),
+                           [unrelated_source](const Reference& reference) {
+                               return reference.source == unrelated_source && reference.kind == ReferenceKind::scalar;
+                           }));
+
+    const std::array changed_event{AnalysisEvent{EventKind::code_added, {source}}};
+    analyzer.analyze(context, changed_event, cancellation);
+    EXPECT_TRUE(std::any_of(context.references().begin(), context.references().end(),
+                            [source](const Reference& reference) {
+                                return reference.source == source && reference.kind == ReferenceKind::scalar;
+                            }));
+}
 } // namespace
 } // namespace recode::analyzer::tests

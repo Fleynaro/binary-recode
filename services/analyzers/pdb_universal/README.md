@@ -6,6 +6,14 @@ stream, TPI records, DBI module streams, and CodeView procedure, data, public,
 and COFF-group records. It does not shell out to `llvm-pdbutil`, DIA, or a fake
 function-name list.
 
+The analyzer is enabled by default, matching Ghidra's `PdbUniversalAnalyzer`.
+When no `pdb_path` is configured, a file-loaded PE searches only its own
+directory for the PDB basename recorded by CodeView, then for a PDB with the
+same basename as the executable. The embedded directory is ignored because it
+can refer to a different build machine. A byte-span-loaded PE still needs an
+explicit path. Every selected file must match the PE's CodeView identity before
+the analyzer applies any record.
+
 The reader resolves the CodeView `T_64PFVOID` primitive index (`0x0603`) to a
 64-bit `void *` spelling. Other encoded primitive pointer widths remain
 unsupported in the signature-to-project conversion until their storage width
@@ -33,11 +41,14 @@ incomplete, or receiver-adjusted member signatures are skipped instead of
 replacing existing facts.
 
 PE exception metadata is seeded before analyzer scheduling as a one-byte
-function boundary with a provider end address. When a matching PDB procedure
-later makes code available at that entry, this analyzer rebuilds the existing
-provider function body so the placeholder does not survive in the final
-analysis. The `provider_function_body_rebuilt_count` metric records those
-expansions; the provider end continues to bound the body.
+function boundary with a provider end address. Normal PDB procedure application
+creates a one-byte function placeholder only when no function exists and does
+not disassemble the entry or expand an existing provider placeholder. Later
+code analysis owns body discovery, matching Ghidra's `FunctionSymbolApplier`
+path. The `function_placeholder_created_count` metric records placeholders
+created directly from PDB records; provider bounds remain attached to PE-seeded
+functions. PDB Universal runs before block disassembly so the entry-point
+analyzer can discover these placeholders within imported memory ranges.
 The `functionRvas` analysis
 setting can restrict procedure creation to exact PE-relative entry addresses;
 an empty setting retains the complete import behavior, and data symbols remain

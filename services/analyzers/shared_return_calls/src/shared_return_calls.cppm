@@ -1,6 +1,7 @@
 // Module purpose: Detects jumps that should use call-return flow semantics and discovers only conservative
-// contiguous-function targets. The analyzer consumes stable instruction/reference/function snapshots from
-// AnalysisContext, applies flow overrides through that context, and reports bounded stage progress to the CLI.
+// contiguous-function targets. It excludes imported IAT slots from local jump targets. The analyzer consumes stable
+// instruction/reference/function snapshots from AnalysisContext, applies flow overrides through that context, and
+// reports bounded stage progress to the CLI.
 
 export module analyzer_shared_return_calls;
 
@@ -17,17 +18,11 @@ public:
 
     /// Converts eligible jumps to existing functions into CALL_RETURN flows.
     /// @param context Analysis state whose jump references, function bodies, and flow overrides are read or updated.
-    /// @param events Newly delivered events; accumulated state is scanned because candidate jumps cross event batches.
+    /// @param events Newly delivered code, function, or memory changes that define Ghidra's current analysis scope.
     /// @param cancellation Cooperative stop signal checked during reference and candidate scans.
     /// @return No direct value; flow overrides, discovered functions, and analyzer progress are written to context.
     void analyze(AnalysisContext& context, std::span<const AnalysisEvent> events,
                  CancellationToken& cancellation) override;
-
-private:
-    /// Context whose append-only reference prefix has already been checked for jump relations.
-    const AnalysisContext* indexed_reference_context_{};
-    /// Reference prefix represented by the jump-only callback filter; later appends are checked incrementally.
-    std::size_t indexed_reference_count_{};
 };
 } // namespace recode::analyzer
 
@@ -227,7 +222,9 @@ public:
 /// @param kind Reference category to classify.
 /// @return True only for direct unconditional or conditional jump references.
 [[nodiscard]] bool is_jump_reference(ReferenceKind kind) {
-    return kind == ReferenceKind::unconditional_jump || kind == ReferenceKind::conditional_jump;
+    // RefType.isJump() includes COMPUTED_JUMP as well as direct conditional and unconditional references.
+    return kind == ReferenceKind::unconditional_jump || kind == ReferenceKind::conditional_jump ||
+           kind == ReferenceKind::computed_jump;
 }
 
 /// Reports whether a relation participates in instruction control flow.
@@ -275,15 +272,20 @@ public:
     return result;
 }
 
-/// Mirrors Ghidra's guard against inventing a function where ordinary fallthrough can still reach the address.
-/// @param context Analysis state supplying the target instruction and address-ordered predecessor instructions.
-/// @param target Candidate entry whose incoming fallthrough and terminal status are checked.
-/// @return True when the target is undecoded, terminal, or directly reachable by a predecessor's fallthrough.
+/// Matches SharedReturnAnalysisCmd.checkIfCouldHaveFallThruTo for a decoded target address.
+/// @param context Analysis state supplying the target and address-ordered predecessor instructions.
+/// @param target Candidate entry whose missing-instruction and predecessor-fallthrough cases are checked.
+/// @return True when the target is undecoded, a Ghidra TERMINATOR (such as a return), or reached by an adjacent
+/// instruction's fallthrough.
 [[nodiscard]] bool could_have_fallthrough_to(const AnalysisContext& context, Address target) {
     const auto next_or_after = context.instructions().lower_bound(target);
-    if (next_or_after == context.instructions().end() || next_or_after->first != target ||
-        next_or_after->second.instruction.flow.terminal) {
-        // An undecoded or terminal candidate has no ordinary predecessor fall-through to exclude.
+    if (next_or_after == context.instructions().end() || next_or_after->first != target) {
+        // Ghidra defers creation when no target instruction exists yet, since later analysis may add a fallthrough.
+        return true;
+    }
+    if (next_or_after->second.instruction.flow.kind == sleigh_runtime::FlowKind::return_op) {
+        // FlowInfo::terminal also marks unconditional JMPs because they stop sequential decoding; Ghidra's
+        // RefType.TERMINATOR is narrower and does not include UNCONDITIONAL_JUMP, so only return flow matches it.
         return true;
     }
     if (next_or_after == context.instructions().begin()) {
@@ -297,15 +299,116 @@ public:
     return predecessor->first + length == target && predecessor->second.instruction.flow.has_fallthrough;
 }
 
+/// Inserts one inclusive interval into the sorted, disjoint scan set used by Ghidra's AddressSet algorithm.
+/// @param ranges Mutable normalized intervals whose union represents the eligible jump-source addresses.
+/// @param start Inclusive first address to add.
+/// @param end Inclusive last address to add; callers must ensure start is not greater than end.
+/// @return No direct value; overlapping or adjacent intervals are merged in place.
+void add_scan_range(std::vector<AddressRange>& ranges, Address start, Address end) {
+    if (start > end) {
+        return;
+    }
+    auto first = std::lower_bound(ranges.begin(), ranges.end(), start, [](const AddressRange& range, Address address) {
+        return range.end < address && range.end != std::numeric_limits<Address>::max() && range.end + 1U < address;
+    });
+    while (first != ranges.end() &&
+           (first->start <= end || (end != std::numeric_limits<Address>::max() && first->start == end + 1U))) {
+        start = std::min(start, first->start);
+        end = std::max(end, first->end);
+        first = ranges.erase(first);
+    }
+    ranges.insert(first, AddressRange{start, end});
+}
+
+/// Removes one inclusive interval from the normalized jump-source scan set.
+/// @param ranges Mutable sorted intervals whose union represents eligible source addresses.
+/// @param start Inclusive first address to remove.
+/// @param end Inclusive last address to remove; callers must ensure start is not greater than end.
+/// @return No direct value; overlapping intervals are deleted or split while preserving all remaining addresses.
+void remove_scan_range(std::vector<AddressRange>& ranges, Address start, Address end) {
+    if (start > end) {
+        return;
+    }
+    std::vector<AddressRange> remaining;
+    remaining.reserve(ranges.size() + 1U);
+    for (const auto& range : ranges) {
+        if (range.end < start || range.start > end) {
+            remaining.push_back(range);
+            continue;
+        }
+        if (range.start < start) {
+            remaining.push_back(AddressRange{range.start, start - 1U});
+        }
+        if (range.end > end) {
+            remaining.push_back(AddressRange{end + 1U, range.end});
+        }
+    }
+    ranges = std::move(remaining);
+}
+
+/// Reports whether a source address belongs to the normalized Java-compatible scan set.
+/// @param ranges Sorted disjoint scan intervals constructed from selected function symbols.
+/// @param address Candidate instruction address whose scan eligibility is requested.
+/// @return True when one interval contains the address; false when it falls into an excluded function body or gap.
+[[nodiscard]] bool scan_range_contains(const std::vector<AddressRange>& ranges, Address address) {
+    const auto after = std::upper_bound(ranges.begin(), ranges.end(), address,
+                                        [](Address value, const AddressRange& range) {
+                                            return value < range.start;
+                                        });
+    return after != ranges.begin() && std::prev(after)->contains(address);
+}
+
+/// Builds the address set assembled by SharedReturnAnalysisCmd.checkAboveFunction/checkBelowFunction.
+/// @param context Analysis state whose ordered functions and exact bodies define the Java scan boundaries.
+/// @param selected_entries Function entries represented by the current analyzer address set, in any input order.
+/// @return Sorted disjoint source intervals with Java's direction-specific single-range body deletions applied.
+[[nodiscard]] std::vector<AddressRange> build_java_jump_scan_set(const AnalysisContext& context,
+                                                                 std::vector<Address> selected_entries) {
+    std::ranges::sort(selected_entries);
+    selected_entries.erase(std::unique(selected_entries.begin(), selected_entries.end()), selected_entries.end());
+    std::vector<AddressRange> ranges;
+    for (const Address entry : selected_entries) {
+        const auto function = context.functions().find(entry);
+        if (function == context.functions().end()) {
+            continue;
+        }
+        const auto current = function;
+        const auto previous = current == context.functions().begin() ? context.functions().end()
+                                                                      : std::prev(current);
+        // checkAboveFunction intentionally keeps the preceding function body in this interval. A later selected
+        // function can therefore reintroduce a single-range body that an earlier checkBelowFunction removed.
+        add_scan_range(ranges, previous == context.functions().end() ? Address{0U} : previous->first, entry);
+        if (function->second.body_ranges.size() > 1U) {
+            for (const auto& body_range : function->second.body_ranges) {
+                add_scan_range(ranges, body_range.start, body_range.end);
+            }
+        }
+        const auto next = std::next(current);
+        const Address below_end = next == context.functions().end()
+                                      ? std::numeric_limits<Address>::max()
+                                      : next->first - 1U;
+        add_scan_range(ranges, entry, below_end);
+        if (function->second.body_ranges.size() <= 1U) {
+            // Only checkBelowFunction deletes this selected body's ranges; checkAbove for its successor may add them
+            // back, which is why a blanket source-owner exclusion does not match the original AddressSet contract.
+            for (const auto& body_range : function->second.body_ranges) {
+                remove_scan_range(ranges, body_range.start, body_range.end);
+            }
+        }
+    }
+    return ranges;
+}
+
 /// Records why a potential contiguous jump was excluded before expensive candidate-body discovery.
 struct ContiguousTargetFilterCounts final {
-    /// Sources owned by a single-range function are outside Ghidra's contiguous jump scan set.
-    std::size_t source_inside_contiguous_function{};
+    /// Decoded instruction starts visited inside selected Java scan intervals.
+    std::size_t source_instructions_scanned{};
     /// Sources with multiple control-flow relations cannot provide one unambiguous destination.
     std::size_t source_has_multiple_flows{};
-    /// Unconditional destinations also reached by a conditional flow are excluded by the Java default.
-    std::size_t target_has_conditional_incoming{};
-    /// Undecoded, terminal, or fallthrough-reachable destinations are not safe new function entries.
+    /// Import-address-table slots are external symbols, even when the PE marks their containing section executable.
+    std::size_t target_is_external_import{};
+
+    /// Targets rejected because an instruction may fall through into them or has terminal flow.
     std::size_t target_could_be_fallthrough{};
     /// Candidate destination checks that passed the source, target, and boundary filters.
     std::size_t accepted_candidates{};
@@ -317,13 +420,22 @@ struct ContiguousTargetFilterCounts final {
 /// @param function_owners Current body-range index refreshed whenever a caller body changes.
 /// @param pending_control_flow_rebuilds Output set collecting stable caller entries for the end-of-callback CFG flush.
 /// @param cancellation Cooperative stop signal checked before applying flow changes.
+/// @param computed_jump_overrides_added Output count of computed jump relations converted to call relations.
+/// @param caller_cfg_rebuilds_skipped Output count of overrides whose target lies outside the unchanged caller body.
 /// @return No direct value; eligible flow relations are updated and callers needing a final CFG are recorded.
 void process_jump_to_function(AnalysisContext& context, Reference& jump,
                               FunctionBodyOwnerIndex& function_owners,
                               std::unordered_set<Address>& pending_control_flow_rebuilds,
-                              CancellationToken& cancellation) {
-    if (cancellation.is_cancelled() ||
-        (jump.kind == ReferenceKind::conditional_jump && !context.options().shared_return_allow_conditional_jumps)) {
+                              CancellationToken& cancellation, std::size_t& computed_jump_overrides_added,
+                              std::size_t& caller_cfg_rebuilds_skipped) {
+    if (cancellation.is_cancelled()) {
+        return;
+    }
+    if (context.is_external_iat_address(jump.target)) {
+        // The analyzer only creates local functions; external IAT slots are not local jump destinations.
+        return;
+    }
+    if (jump.kind == ReferenceKind::conditional_jump && !context.options().shared_return_allow_conditional_jumps) {
         // SharedReturnAnalyzer's default option excludes conditional branches.
         return;
     }
@@ -347,22 +459,29 @@ void process_jump_to_function(AnalysisContext& context, Reference& jump,
         flow == nullptr || flow->target != jump.target) {
         return;
     }
-    if (instruction->second.instruction.flow.kind != sleigh_runtime::FlowKind::branch) {
+    if (instruction->second.instruction.flow.kind != sleigh_runtime::FlowKind::branch &&
+        instruction->second.instruction.flow.kind != sleigh_runtime::FlowKind::indirect_branch) {
+        // Ghidra's RefType.isJump() includes COMPUTED_JUMP; retain the direct-reference target when one is known.
         return;
     }
     if (context.set_flow_override(jump.source, FlowOverride::call_return, jump.target)) {
         const auto original_kind = jump.kind;
         // The local snapshot must follow the listing's kind change because the later contiguous pass consumes it.
-        jump.kind = original_kind == ReferenceKind::conditional_jump ? ReferenceKind::conditional_call
-                                                                     : ReferenceKind::unconditional_call;
+        jump.kind = original_kind == ReferenceKind::conditional_jump
+                        ? ReferenceKind::conditional_call
+                    : original_kind == ReferenceKind::computed_jump ? ReferenceKind::computed_call
+                                                                    : ReferenceKind::unconditional_call;
+        computed_jump_overrides_added += original_kind == ReferenceKind::computed_jump ? 1U : 0U;
         if (containing != nullptr) {
-            if (original_kind == ReferenceKind::unconditional_jump) {
-                // An unconditional jump already has no fall-through, and its destination is a different function
-                // entry. CALL_RETURN changes the CFG edge kind but leaves the caller's exact body membership intact.
-                // Rebuild once per owner after the batch; later jumps in this callback cannot observe an intermediate
-                // CFG, and applying all overrides before rebuilding preserves the final graph while avoiding repeated
-                // full block splitting for functions with several converted tail jumps.
-                pending_control_flow_rebuilds.insert(containing->entry);
+            if (original_kind == ReferenceKind::unconditional_jump || original_kind == ReferenceKind::computed_jump) {
+                // The CFG stores only in-body jump successors. A call-return override to another function cannot
+                // change this caller's graph unless the target instruction is also retained in its shared body.
+                if (containing->instruction_starts.contains(jump.target)) {
+                    // Rebuild once per owner after the batch; multiple overrides then share the final graph update.
+                    pending_control_flow_rebuilds.insert(containing->entry);
+                } else {
+                    ++caller_cfg_rebuilds_skipped;
+                }
             } else {
                 // An opted-in conditional jump gains call-return suppression that can remove fall-through bytes.
                 // Preserve the full body walk for that configuration so the owner index observes the exact new body.
@@ -372,66 +491,124 @@ void process_jump_to_function(AnalysisContext& context, Reference& jump,
     }
 }
 
-/// Returns neighboring function entries used by the contiguous-function heuristic.
-/// @param context Analysis state whose ordered function map supplies predecessor and successor entries.
-/// @param source Address compared against the current function entries.
-/// @return Nearest function entry before the source and nearest entry after it, when present.
-[[nodiscard]] std::pair<std::optional<Address>, std::optional<Address>>
-neighboring_functions(const AnalysisContext& context, Address source) {
-    const auto& functions = context.functions();
-    auto after = functions.lower_bound(source);
-    std::optional<Address> before;
-    if (after != functions.begin()) {
-        before = std::prev(after)->first;
-    }
-    if (after != functions.end() && after->first == source) {
-        ++after;
-    }
-    return {before, after == functions.end() ? std::nullopt : std::optional<Address>{after->first}};
+/// Retains the neighboring entries cached by SharedReturnAnalysisCmd while its sorted reference scan advances.
+/// @remarks Ghidra intentionally lets a forward jump advance only the cached next entry. A later backward jump can
+/// therefore keep an earlier previous entry until the scan passes that cached next entry; this observable behavior
+/// prevents some interior backward jumps from creating functions.
+struct JavaFunctionBoundaryCache final {
+    /// Most recently resolved function entry before the previous backward-jump source, when present.
+    std::optional<Address> function_before;
+    /// Most recently resolved function entry after a source, when present.
+    std::optional<Address> function_after;
+    /// True when Ghidra's `Address.NO_ADDRESS` sentinel records that no previous entry was found.
+    bool function_before_missing{};
+    /// True when Ghidra's `Address.NO_ADDRESS` sentinel records that no next entry was found.
+    bool function_after_missing{};
+    /// Source address that most recently refreshed the previous-entry cache, including a missing result.
+    std::optional<Address> function_before_updated_by_source;
+    /// Source address that most recently refreshed the next-entry cache, including a missing result.
+    std::optional<Address> function_after_updated_by_source;
+};
+
+/// Preserves the boundary decision context until the accepted jump target is materialized.
+/// @remarks The CLI stores the current progress phase beside oracle errors, making the cache witness available for
+/// address-level parity diagnosis without retaining full analysis results.
+struct DeferredFunctionTarget final {
+    /// Address whose decoded instruction should become a function entry after the scan snapshot finishes.
+    Address target;
+    /// Jump instruction that first proposed this target in the sorted source scan.
+    Address source;
+    /// Whether the source jump points forward in the flat PE address space.
+    bool forward_jump;
+    /// Whether the candidate came from Ghidra's instruction-analyzer scan scope instead of its function-analyzer scope.
+    bool instruction_scope;
+    /// Stateful Java-compatible function boundaries observed when this source passed the candidate filters.
+    JavaFunctionBoundaryCache boundary_cache;
+};
+
+/// Formats one optional function boundary for the live CLI progress history.
+/// @param address Function entry or update-source address that may be absent when the Java cache is unset.
+/// @return Uppercase hexadecimal address prefixed with `0x`, or `none` for an empty optional.
+[[nodiscard]] std::string format_optional_boundary_address(std::optional<Address> address) {
+    return address ? std::format("0x{:X}", *address) : "none";
 }
 
-/// Creates functions for unconditional jumps that cross a known contiguous function boundary.
+/// Finds the nearest function entry strictly before one jump source.
+/// @param context Analysis state whose ordered function map supplies the previous entry.
+/// @param source Address excluded from the query, matching SharedReturnAnalysisCmd.getFunctionBefore().
+/// @return Nearest lower function entry, or no value when no function precedes the source.
+[[nodiscard]] std::optional<Address> function_entry_before(const AnalysisContext& context, Address source) {
+    const auto before = context.functions().lower_bound(source);
+    return before == context.functions().begin() ? std::nullopt : std::optional<Address>{std::prev(before)->first};
+}
+
+/// Finds the nearest function entry strictly after one jump source.
+/// @param context Analysis state whose ordered function map supplies the next entry.
+/// @param source Address excluded from the query, matching SharedReturnAnalysisCmd.getFunctionAfter().
+/// @return Nearest higher function entry, or no value when no function follows the source.
+[[nodiscard]] std::optional<Address> function_entry_after(const AnalysisContext& context, Address source) {
+    const auto after = context.functions().upper_bound(source);
+    return after == context.functions().end() ? std::nullopt : std::optional<Address>{after->first};
+}
+
+/// Creates functions for unconditional jumps in Ghidra's event-scoped contiguous jump scan set.
 /// @param context Analysis state whose missing target functions and call-return flows may be updated.
 /// @param function_owners Current body-range index used to identify the jump's owning function.
-/// @param jump_references Snapshot containing only direct jump relations; unrelated references need no second scan.
+/// @param scan_ranges Sorted source intervals constructed from the functions in the current event scope.
+/// @param instruction_scope True when this is the code-added target set handled by SharedReturnJumpAnalyzer.
 /// @param pending_control_flow_rebuilds Output set collecting owners whose CFG can be rebuilt after the candidate batch.
 /// @param cancellation Cooperative stop signal checked while indexing and processing candidate jumps.
+/// @param deferred_function_targets Accepted targets paired with their source and Java boundary-cache witness.
+/// @param deferred_target_set Shared deduplication set preventing duplicate queued creations across analyzer scopes.
 /// @param reused_existing_targets Output count of candidates whose target was created by an earlier candidate.
+/// @param computed_jump_overrides_added Output count of computed jump relations converted to call relations.
+/// @param caller_cfg_rebuilds_skipped Output count of external call-return overrides that cannot change caller CFGs.
 /// @param filter_counts Output totals explaining why potential candidates were rejected before body discovery.
+/// @param jump_references_examined Output aggregate count of eligible flow references examined in this pass.
 /// @return No direct value; conservative targets are created and analyzer progress is published through context.
 void discover_contiguous_targets(AnalysisContext& context, FunctionBodyOwnerIndex& function_owners,
-                                const std::vector<Reference>& jump_references,
+                                const std::vector<AddressRange>& scan_ranges,
+                                bool instruction_scope,
                                 std::unordered_set<Address>& pending_control_flow_rebuilds,
+                                std::vector<DeferredFunctionTarget>& deferred_function_targets,
+                                std::unordered_set<Address>& deferred_target_set,
                                 CancellationToken& cancellation, std::size_t& reused_existing_targets,
-                                ContiguousTargetFilterCounts& filter_counts) {
+                                std::size_t& computed_jump_overrides_added,
+                                std::size_t& caller_cfg_rebuilds_skipped,
+                                ContiguousTargetFilterCounts& filter_counts,
+                                std::size_t& jump_references_examined) {
     std::vector<Reference> candidates;
-    std::unordered_set<Address> conditional_jump_targets;
-    std::size_t reference_index{};
-    for (const auto& reference : jump_references) {
-        if ((reference_index % 65536U) == 0U) {
-            context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
-                .analyzer = "Shared Return Calls",
-                .phase = "indexing contiguous jump candidates and conditional targets",
-                .completed = reference_index,
-                .total = jump_references.size(),
-                .references_examined = reference_index,
-                .functions_examined = context.functions().size(),
-            });
-        }
-        ++reference_index;
-        if (cancellation.is_cancelled()) {
-            return;
-        }
-        if (!context.options().shared_return_allow_conditional_jumps &&
-            reference.kind == ReferenceKind::conditional_jump) {
-            // Ghidra memoizes this destination decision; one compact set preserves it without a per-candidate search.
-            conditional_jump_targets.insert(reference.target);
-        }
-        if (reference.kind == ReferenceKind::unconditional_jump && context.function_at(reference.target) == nullptr) {
-            candidates.push_back(reference);
+    std::size_t instruction_index{};
+    for (const auto& range : scan_ranges) {
+        for (auto instruction = context.instructions().lower_bound(range.start);
+             instruction != context.instructions().end() && instruction->first <= range.end; ++instruction) {
+            if ((instruction_index % 65536U) == 0U) {
+                context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
+                    .analyzer = "Shared Return Calls",
+                    .phase = "scanning selected function boundary intervals",
+                    .completed = instruction_index,
+                    .total = 0U,
+                    .instructions_examined = instruction_index,
+                    .functions_examined = context.functions().size(),
+                });
+            }
+            ++instruction_index;
+            if (cancellation.is_cancelled()) {
+                return;
+            }
+            const auto* flow = single_flow_reference(context, instruction->second);
+            if (flow == nullptr ||
+                (flow->kind != ReferenceKind::unconditional_jump && flow->kind != ReferenceKind::computed_jump)) {
+                continue;
+            }
+            candidates.push_back(*flow);
         }
     }
+    filter_counts.source_instructions_scanned += instruction_index;
     std::size_t candidate_index{};
+
+    JavaFunctionBoundaryCache boundary_cache;
+    deferred_target_set.reserve(deferred_target_set.size() + candidates.size());
     for (auto& jump : candidates) {
         if ((candidate_index % 256U) == 0U) {
             context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
@@ -444,10 +621,12 @@ void discover_contiguous_targets(AnalysisContext& context, FunctionBodyOwnerInde
             });
         }
         ++candidate_index;
+        ++jump_references_examined;
         if (cancellation.is_cancelled()) {
             return;
         }
-        if (jump.source == jump.target || context.image().find_memory_region(jump.target) == std::nullopt) {
+        if (context.is_external_iat_address(jump.target)) {
+            ++filter_counts.target_is_external_import;
             continue;
         }
         const auto source_instruction = context.instructions().find(jump.source);
@@ -455,73 +634,139 @@ void discover_contiguous_targets(AnalysisContext& context, FunctionBodyOwnerInde
             continue;
         }
         const auto* sole_flow = single_flow_reference(context, source_instruction->second);
-        if (sole_flow == nullptr || sole_flow->kind != ReferenceKind::unconditional_jump ||
+        if (sole_flow == nullptr ||
+            (sole_flow->kind != ReferenceKind::unconditional_jump && sole_flow->kind != ReferenceKind::computed_jump) ||
             sole_flow->target != jump.target) {
             ++filter_counts.source_has_multiple_flows;
             continue;
         }
-        const auto* source_owner = function_owners.find(context, jump.source);
-        if (source_owner != nullptr && source_owner->body_ranges.size() <= 1U) {
-            // Ghidra deletes contiguous function bodies from jumpScanSet; only gaps and multi-range bodies remain.
-            ++filter_counts.source_inside_contiguous_function;
-            continue;
-        }
-        if (conditional_jump_targets.contains(jump.target)) {
-            ++filter_counts.target_has_conditional_incoming;
-            continue;
-        }
-        if (could_have_fallthrough_to(context, jump.target)) {
-            ++filter_counts.target_could_be_fallthrough;
-            continue;
-        }
-        const auto [before, after] = neighboring_functions(context, jump.source);
-        const bool crosses_forward = after && jump.target >= *after;
-        const bool crosses_backward = before && jump.target < *before;
-        if (!crosses_forward && !crosses_backward) {
-            continue;
-        }
-        ++filter_counts.accepted_candidates;
-        if (context.function_at(jump.target) == nullptr) {
-            // Carry the candidate ordinal into any long nested flow walk so a live checkpoint identifies both the
-            // address being expanded and its position in this very large contiguous-function pass.
-            static_cast<void>(context.create_function(jump.target, {}, {}, candidate_index, candidates.size()));
+        // Java filters the candidate's own conditional flow; a separate conditional incoming edge does not skip this
+        // unconditional source or prevent it from seeding the invocation-local boundary cache.
+        bool crosses_function_boundary{};
+        if (jump.source < jump.target) {
+            // Preserve SharedReturnAnalysisCmd's next-entry cache. Its NO_ADDRESS sentinel skips the remaining
+            // forward candidates once the sorted scan has passed the final function entry.
+            if (boundary_cache.function_after_missing) {
+                continue;
+            }
+            if (!boundary_cache.function_after || *boundary_cache.function_after <= jump.source) {
+                boundary_cache.function_after = function_entry_after(context, jump.source);
+                boundary_cache.function_after_missing = !boundary_cache.function_after.has_value();
+                boundary_cache.function_after_updated_by_source = jump.source;
+                if (boundary_cache.function_after_missing) {
+                    continue;
+                }
+            }
+            crosses_function_boundary = jump.target >= *boundary_cache.function_after;
         } else {
-            // Earlier candidates may already have claimed this destination; reusing it avoids rediscovering its full
-            // flow body and still lets this source receive its own CALL_RETURN override.
-            ++reused_existing_targets;
+            // The Java command primes the next-entry cache for backward jumps and refreshes it only after the source
+            // passes that entry. This deliberately preserves its previous-entry cache across forward jumps.
+            if (!boundary_cache.function_after && !boundary_cache.function_after_missing) {
+                boundary_cache.function_after = function_entry_after(context, jump.source);
+                boundary_cache.function_after_missing = !boundary_cache.function_after.has_value();
+                boundary_cache.function_after_updated_by_source = jump.source;
+            }
+            if (boundary_cache.function_before_missing) {
+                if (boundary_cache.function_after_missing) {
+                    continue;
+                }
+                if (boundary_cache.function_after && jump.source < *boundary_cache.function_after) {
+                    continue;
+                }
+                boundary_cache.function_before.reset();
+                boundary_cache.function_before_missing = false;
+                boundary_cache.function_before_updated_by_source.reset();
+                boundary_cache.function_after = function_entry_after(context, jump.source);
+                boundary_cache.function_after_missing = !boundary_cache.function_after.has_value();
+                boundary_cache.function_after_updated_by_source = jump.source;
+            }
+            if (!(boundary_cache.function_before &&
+                  (boundary_cache.function_after_missing ||
+                   (boundary_cache.function_after && jump.source < *boundary_cache.function_after)))) {
+                boundary_cache.function_before = function_entry_before(context, jump.source);
+                boundary_cache.function_before_missing = !boundary_cache.function_before.has_value();
+                boundary_cache.function_before_updated_by_source = jump.source;
+                if (boundary_cache.function_before_missing) {
+                    continue;
+                }
+            }
+            crosses_function_boundary = boundary_cache.function_before &&
+                                        jump.target < *boundary_cache.function_before;
         }
-        if (context.function_at(jump.target) != nullptr) {
-            // Function creation and overlap carving publish body events that update the index incrementally.
-            process_jump_to_function(context, jump, function_owners, pending_control_flow_rebuilds, cancellation);
+        if (!crosses_function_boundary) {
+            continue;
+        }
+        if (context.function_at(jump.target) == nullptr) {
+            // Java updates its boundary cache before createFunction() rejects a fallthrough, undecoded, or unmapped
+            // target. Keeping this guard after the boundary decision preserves the next/previous cache state.
+            if (jump.source == jump.target || context.image().find_memory_region(jump.target) == std::nullopt ||
+                could_have_fallthrough_to(context, jump.target)) {
+                ++filter_counts.target_could_be_fallthrough;
+                continue;
+            }
+            ++filter_counts.accepted_candidates;
+            // Ghidra queues CreateFunctionCmd through AutoAnalysisManager, so accepted targets must not alter
+            // neighbor lookups while this candidate snapshot is still being evaluated. Materialize each target once
+            // after the scan; the resulting function-added event revisits incoming jumps in a later pass.
+            if (deferred_target_set.insert(jump.target).second) {
+                deferred_function_targets.push_back(DeferredFunctionTarget{
+                    .target = jump.target,
+                    .source = jump.source,
+                    .forward_jump = jump.source < jump.target,
+                    .instruction_scope = instruction_scope,
+                    .boundary_cache = boundary_cache,
+                });
+            }
+        } else {
+            ++filter_counts.accepted_candidates;
+            // Java calls processFunctionJumpReferences when a contiguous target already exists, so revisit every
+            // incoming jump instead of converting only the source that happened to encounter the target.
+            ++reused_existing_targets;
+            const auto* incoming = context.reference_indices_to(jump.target);
+            if (incoming != nullptr) {
+                const std::vector<std::size_t> incoming_snapshot = *incoming;
+                for (const std::size_t index : incoming_snapshot) {
+                    if (index >= context.references().size()) {
+                        continue;
+                    }
+                    Reference reference = context.references()[index];
+                    if (is_jump_reference(reference.kind)) {
+                        process_jump_to_function(context, reference, function_owners, pending_control_flow_rebuilds,
+                                                 cancellation, computed_jump_overrides_added,
+                                                 caller_cfg_rebuilds_skipped);
+                    }
+                }
+            }
         }
     }
     context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
         .analyzer = "Shared Return Calls",
-        .phase = std::format("contiguous scan complete: accepted {}, skipped in-function {}, multi-flow {}, "
-                             "conditional-target {}, possible-fallthrough {}",
-                             filter_counts.accepted_candidates, filter_counts.source_inside_contiguous_function,
-                             filter_counts.source_has_multiple_flows, filter_counts.target_has_conditional_incoming,
+        .phase = std::format("contiguous scan complete: scanned {}, accepted {}, deferred {}, multi-flow {}, "
+                             "external-import {}, possible-fallthrough {}",
+                             filter_counts.source_instructions_scanned, filter_counts.accepted_candidates,
+                             deferred_function_targets.size(),
+                             filter_counts.source_has_multiple_flows, filter_counts.target_is_external_import,
                              filter_counts.target_could_be_fallthrough),
         .completed = candidate_index,
         .total = candidates.size(),
-        .references_examined = reference_index,
+        .instructions_examined = filter_counts.source_instructions_scanned,
         .functions_examined = context.functions().size(),
     });
 }
 
 } // namespace
 
-/// Returns the Shared Return Calls priority and its code/function event contract.
+/// Returns the Shared Return Calls priority and its code/function-body event contract.
 AnalyzerDescriptor SharedReturnCallsAnalyzer::descriptor() const {
     return {"Shared Return Calls",
             398,
-            {EventKind::memory_added, EventKind::code_added, EventKind::reference_added, EventKind::function_added},
+            {EventKind::code_added, EventKind::function_added, EventKind::function_body_changed},
             {}};
 }
 
 /// Finds jump references to functions and applies the CALL_RETURN flow override.
 /// @param context Analysis state whose instructions, references, and function bodies are inspected or updated.
-/// @param events Newly delivered events; accumulated state is scanned because candidate jumps cross event batches.
+/// @param events Newly delivered code, function, or function-body changes that define Ghidra's current analysis scope.
 /// @param cancellation Cooperative stop signal checked during every large scan and jump-processing batch.
 /// @return No direct value; flow overrides, discovered functions, and progress snapshots are written through context.
 void SharedReturnCallsAnalyzer::analyze(AnalysisContext& context, std::span<const AnalysisEvent> events,
@@ -555,126 +800,350 @@ void SharedReturnCallsAnalyzer::analyze(AnalysisContext& context, std::span<cons
     std::size_t computed_jumps{};
     std::size_t contiguous_passes{};
     std::size_t reused_existing_targets{};
+    std::size_t computed_jump_overrides_added{};
+    std::size_t caller_cfg_rebuilds_skipped{};
     ContiguousTargetFilterCounts contiguous_filter_counts;
     bool cancelled = false;
     if (!context.options().shared_return_calls) {
         span.result("disabled");
         return;
     }
-    const std::size_t reference_count_at_start = context.references().size();
-    if (indexed_reference_context_ != &context || indexed_reference_count_ > reference_count_at_start) {
-        // Reference positions belong to one append-only context; rebinding also handles a reused analyzer safely.
-        indexed_reference_context_ = &context;
-        indexed_reference_count_ = 0U;
+    std::set<Address> selected_target_functions;
+    std::set<Address> function_scan_entries;
+    std::set<Address> instruction_scan_entries;
+    std::size_t changed_code_addresses{};
+    std::size_t changed_code_jump_references{};
+    std::size_t function_scope_event_addresses{};
+    for (const auto& event : events) {
+        if (event.removed || event.kind == EventKind::reference_added) {
+            continue;
+        }
+        if (event.kind == EventKind::function_added || event.kind == EventKind::function_body_changed) {
+            function_scope_event_addresses += event.addresses.size();
+            for (const Address address : event.addresses) {
+                const auto* function = context.function_at(address);
+                if (function != nullptr && function->entry == address) {
+                    selected_target_functions.insert(address);
+                    function_scan_entries.insert(address);
+                }
+            }
+        }
+        if (event.kind != EventKind::code_added) {
+            continue;
+        }
+        for (const Address address : event.addresses) {
+            if ((changed_code_addresses % 65536U) == 0U) {
+                context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
+                    .analyzer = "Shared Return Calls",
+                    .phase = "mapping new code to existing jump destinations",
+                    .completed = changed_code_addresses,
+                    .references_examined = changed_code_jump_references,
+                    .functions_examined = context.functions().size(),
+                });
+            }
+            ++changed_code_addresses;
+            if (cancellation.is_cancelled()) {
+                cancelled = true;
+                break;
+            }
+            const auto instruction = context.instructions().find(address);
+            if (instruction == context.instructions().end()) {
+                continue;
+            }
+            // Java's instruction analyzer queries references only for sources in its code-change set. A jump to an
+            // existing function then becomes the smaller address set passed to SharedReturnAnalysisCmd.
+            for (const std::size_t reference_index : instruction->second.reference_indices) {
+                if (reference_index >= context.references().size()) {
+                    continue;
+                }
+                const auto& reference = context.references()[reference_index];
+                if (!is_jump_reference(reference.kind)) {
+                    continue;
+                }
+                ++changed_code_jump_references;
+                const auto* target = context.function_at(reference.target);
+                if (target != nullptr && target->entry == reference.target) {
+                    selected_target_functions.insert(reference.target);
+                    instruction_scan_entries.insert(reference.target);
+                }
+            }
+        }
     }
-    const bool only_added_reference_events =
+    // Ghidra uses a function analyzer for additions/body changes and an instruction analyzer for new code. It does
+    // not start this work from mapped-memory events, so keep each event family inside its own changed address set.
+    span.attribute("recode.analyzer.function_scope_event_address_count",
+                   static_cast<std::int64_t>(function_scope_event_addresses));
+    const bool reference_only_events =
         !events.empty() && std::ranges::all_of(events, [](const AnalysisEvent& event) {
-            return event.kind == EventKind::reference_added && !event.removed;
+            return event.kind == EventKind::reference_added;
         });
-    if (only_added_reference_events) {
-        bool added_jump_reference = false;
-        for (std::size_t index = indexed_reference_count_; index < reference_count_at_start; ++index) {
-            if (is_jump_reference(context.references()[index].kind)) {
-                added_jump_reference = true;
+    if (reference_only_events) {
+        // Ghidra schedules this instruction analyzer for code changes, not for reference-only mutations.
+        context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
+            .analyzer = "Shared Return Calls",
+            .phase = "ignored reference-only changes outside the code-change scope",
+            .completed = changed_code_addresses,
+            .total = changed_code_addresses,
+            .references_examined = changed_code_jump_references,
+            .functions_examined = context.functions().size(),
+        });
+        span.attribute("recode.analyzer.ignored_reference_only_event", true);
+        span.result("reference_only_event");
+        return;
+    }
+    if (cancelled) {
+        span.result("cancelled");
+        return;
+    }
+    if (events.empty()) {
+        // Direct analyzer calls without a scheduler batch model Ghidra's explicit one-time full-context action.
+        for (const auto& [entry, function] : context.functions()) {
+            static_cast<void>(function);
+            selected_target_functions.insert(entry);
+            function_scan_entries.insert(entry);
+        }
+    }
+    span.attribute("recode.analyzer.code_change_addresses_examined",
+                   static_cast<std::int64_t>(changed_code_addresses));
+    span.attribute("recode.analyzer.code_change_jump_references",
+                   static_cast<std::int64_t>(changed_code_jump_references));
+    const std::vector<Address> function_scan_entries_vector(function_scan_entries.begin(),
+                                                            function_scan_entries.end());
+    const std::vector<Address> instruction_scan_entries_vector(instruction_scan_entries.begin(),
+                                                               instruction_scan_entries.end());
+    const auto selected_scan_function_count =
+        function_scan_entries.size() + instruction_scan_entries.size();
+    span.attribute("recode.analyzer.selected_target_function_count",
+                   static_cast<std::int64_t>(selected_target_functions.size()));
+    span.attribute("recode.analyzer.selected_scan_function_count",
+                   static_cast<std::int64_t>(selected_scan_function_count));
+    span.attribute("recode.analyzer.function_scope_selected_function_count",
+                   static_cast<std::int64_t>(function_scan_entries.size()));
+    span.attribute("recode.analyzer.instruction_scope_selected_function_count",
+                   static_cast<std::int64_t>(instruction_scan_entries.size()));
+    if (selected_target_functions.empty() && function_scan_entries.empty() && instruction_scan_entries.empty()) {
+        span.result("no_selected_functions");
+        return;
+    }
+    FunctionBodyOwnerIndex function_owners = [&context] {
+        // Body ownership is a read-only snapshot plus synchronous mutation tracking for the remaining callback stages.
+        telemetry::Span owner_index_span{"analyzer.shared_return_calls.body_owner_index",
+                                         telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                         "analyzer"};
+        FunctionBodyOwnerIndex index{context};
+        owner_index_span.attribute("recode.analyzer.functions_indexed",
+                                   static_cast<std::int64_t>(context.functions().size()));
+        owner_index_span.result("indexed");
+        return index;
+    }();
+    FunctionBodyObserverScope function_body_observer{context, function_owners};
+    std::unordered_set<Address> pending_control_flow_rebuilds;
+    // Keep the first sorted-scan candidate and cache state for each target so live oracle failures expose its decision.
+    std::vector<DeferredFunctionTarget> deferred_function_targets;
+    std::unordered_set<Address> deferred_target_set;
+    {
+        // Match only destinations selected by current function events or code-added source references, as Java does
+        // when its two analyzer types build the callback's target-function address set.
+        telemetry::Span known_target_span{"analyzer.shared_return_calls.known_targets",
+                                         telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                         "analyzer"};
+        std::size_t target_index{};
+        for (const Address target : selected_target_functions) {
+            if ((target_index % 4096U) == 0U) {
+                context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
+                    .analyzer = "Shared Return Calls",
+                    .phase = "processing selected target functions",
+                    .completed = target_index,
+                    .total = selected_target_functions.size(),
+                    .functions_examined = context.functions().size(),
+                });
+            }
+            ++target_index;
+            if (cancellation.is_cancelled()) {
+                cancelled = true;
+                break;
+            }
+            const auto* incoming = context.reference_indices_to(target);
+            if (incoming == nullptr) {
+                continue;
+            }
+            const std::vector<std::size_t> incoming_snapshot = *incoming;
+            std::vector<Reference> incoming_jumps;
+            incoming_jumps.reserve(incoming_snapshot.size());
+            for (const std::size_t index : incoming_snapshot) {
+                if (index >= context.references().size()) {
+                    continue;
+                }
+                const auto& reference = context.references()[index];
+                if (!is_jump_reference(reference.kind)) {
+                    continue;
+                }
+                incoming_jumps.push_back(reference);
+            }
+            std::ranges::sort(incoming_jumps, {}, &Reference::source);
+            for (auto& jump : incoming_jumps) {
+                ++jumps_inspected;
+                direct_jumps += jump.kind == ReferenceKind::unconditional_jump ? 1U : 0U;
+                conditional_jumps += jump.kind == ReferenceKind::conditional_jump ? 1U : 0U;
+                computed_jumps += jump.kind == ReferenceKind::computed_jump ? 1U : 0U;
+                process_jump_to_function(context, jump, function_owners, pending_control_flow_rebuilds, cancellation,
+                                         computed_jump_overrides_added, caller_cfg_rebuilds_skipped);
+                if (cancellation.is_cancelled()) {
+                    cancelled = true;
+                    break;
+                }
+            }
+            if (cancelled) {
                 break;
             }
         }
-        if (!added_jump_reference) {
-            // Operand/data references do not change jump ownership or Shared Return's candidate set.
-            indexed_reference_count_ = reference_count_at_start;
-            context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
-                .analyzer = "Shared Return Calls",
-                .phase = "skipped reference additions without jump relations",
-                .completed = reference_count_at_start,
-                .total = reference_count_at_start,
-                .references_examined = reference_count_at_start,
-                .functions_examined = context.functions().size(),
-            });
-            span.attribute("recode.analyzer.skipped_non_jump_reference_batch", true);
-            span.result("non_jump_reference_batch");
+        known_target_span.attribute("recode.analyzer.target_functions_examined",
+                                    static_cast<std::int64_t>(target_index));
+        known_target_span.attribute("recode.analyzer.jump_references_examined", static_cast<std::int64_t>(jumps_inspected));
+        known_target_span.attribute("recode.analyzer.computed_jump_overrides_added",
+                                    static_cast<std::int64_t>(computed_jump_overrides_added));
+        known_target_span.attribute("recode.analyzer.cfg_rebuild_entries",
+                                    static_cast<std::int64_t>(pending_control_flow_rebuilds.size()));
+        known_target_span.result(cancelled ? "cancelled" : "processed");
+    }
+    // Java applies known-target flow overrides before it asks each SharedReturnAnalysisCmd to build its jumpScanSet.
+    // Caller body repairs can change those ordered function-body intervals, so snapshot them only after that phase.
+    const auto function_scan_ranges = context.options().shared_return_assume_contiguous_functions_only
+                                         ? build_java_jump_scan_set(context, function_scan_entries_vector)
+                                         : std::vector<AddressRange>{};
+    const auto instruction_scan_ranges = context.options().shared_return_assume_contiguous_functions_only
+                                             ? build_java_jump_scan_set(context, instruction_scan_entries_vector)
+                                             : std::vector<AddressRange>{};
+    span.attribute("recode.analyzer.jump_scan_range_count",
+                   static_cast<std::int64_t>(function_scan_ranges.size() + instruction_scan_ranges.size()));
+    span.attribute("recode.analyzer.function_scope_scan_range_count",
+                   static_cast<std::int64_t>(function_scan_ranges.size()));
+    span.attribute("recode.analyzer.instruction_scope_scan_range_count",
+                   static_cast<std::int64_t>(instruction_scan_ranges.size()));
+    // Ghidra runs two analyzer registrations with independent address sets and command-local boundary caches.
+    // Keeping these scans separate prevents one callback's body deletions and candidates from changing the other's cache.
+    const auto discover_scope = [&](const std::vector<AddressRange>& scan_ranges, bool instruction_scope) {
+        if (cancelled || scan_ranges.empty()) {
             return;
         }
-    }
-    static_cast<void>(events);
-    std::vector<Reference> jumps;
-    std::size_t reference_index{};
-    for (const auto& reference : context.references()) {
-        if ((reference_index % 65536U) == 0U) {
-            context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
-                .analyzer = "Shared Return Calls",
-                .phase = "indexing jump references",
-                .completed = reference_index,
-                .total = context.references().size(),
-                .references_examined = reference_index,
-                .functions_examined = context.functions().size(),
-            });
-        }
-        ++reference_index;
-        if (cancellation.is_cancelled()) {
-            cancelled = true;
-            break;
-        }
-        if (is_jump_reference(reference.kind)) {
-            jumps.push_back(reference);
-            ++jumps_inspected;
-            direct_jumps += reference.kind == ReferenceKind::unconditional_jump ? 1U : 0U;
-            conditional_jumps += reference.kind == ReferenceKind::conditional_jump ? 1U : 0U;
-            computed_jumps += reference.kind == ReferenceKind::computed_jump ? 1U : 0U;
-        }
-    }
-    FunctionBodyOwnerIndex function_owners{context};
-    FunctionBodyObserverScope function_body_observer{context, function_owners};
-    std::unordered_set<Address> pending_control_flow_rebuilds;
-    std::size_t jump_index{};
-    for (auto& jump : jumps) {
-        if ((jump_index % 4096U) == 0U) {
-            context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
-                .analyzer = "Shared Return Calls",
-                .phase = "processing jumps to known functions",
-                .completed = jump_index,
-                .total = jumps.size(),
-                .references_examined = jump_index,
-                .functions_examined = context.functions().size(),
-            });
-        }
-        ++jump_index;
-        if (cancellation.is_cancelled()) {
-            cancelled = true;
-            break;
-        }
-        process_jump_to_function(context, jump, function_owners, pending_control_flow_rebuilds, cancellation);
-    }
-    // Conditional-jump body rebuilds can append relations during the preceding pass. Include those new jumps while
-    // avoiding a second walk over every existing data/scalar/call relation.
-    for (std::size_t index = reference_count_at_start; index < context.references().size(); ++index) {
-        const auto& reference = context.references()[index];
-        if (is_jump_reference(reference.kind)) {
-            jumps.push_back(reference);
-        }
-    }
-    // The Java default assumes contiguous functions, but still requires a known
-    // function boundary before it creates a missing target. This pass mirrors that
-    // conservative above/below-function scan without inventing targets in gaps.
-    if (!cancelled && context.options().shared_return_assume_contiguous_functions_only) {
-        contiguous_passes = 1U;
-        discover_contiguous_targets(context, function_owners, jumps, pending_control_flow_rebuilds, cancellation,
-                                    reused_existing_targets,
-                                    contiguous_filter_counts);
+        ++contiguous_passes;
+        telemetry::Span contiguous_span{"analyzer.shared_return_calls.contiguous_targets",
+                                        telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                        "analyzer"};
+        discover_contiguous_targets(context, function_owners, scan_ranges, instruction_scope,
+                                    pending_control_flow_rebuilds, deferred_function_targets,
+                                    deferred_target_set, cancellation, reused_existing_targets,
+                                    computed_jump_overrides_added, caller_cfg_rebuilds_skipped,
+                                    contiguous_filter_counts, jumps_inspected);
+        contiguous_span.attribute("recode.analyzer.scope", instruction_scope ? "instruction" : "function");
+        contiguous_span.attribute("recode.analyzer.scan_range_count", static_cast<std::int64_t>(scan_ranges.size()));
+        contiguous_span.attribute("recode.analyzer.source_instructions_scanned",
+                                  static_cast<std::int64_t>(contiguous_filter_counts.source_instructions_scanned));
+        contiguous_span.attribute("recode.analyzer.jump_references_examined",
+                                  static_cast<std::int64_t>(jumps_inspected));
+        contiguous_span.attribute("recode.analyzer.targets_accepted",
+                                  static_cast<std::int64_t>(contiguous_filter_counts.accepted_candidates));
+        contiguous_span.attribute("recode.analyzer.deferred_function_target_count",
+                                  static_cast<std::int64_t>(deferred_function_targets.size()));
+        contiguous_span.attribute("recode.analyzer.call_return_cfg_rebuild_entries",
+                                  static_cast<std::int64_t>(pending_control_flow_rebuilds.size()));
+        contiguous_span.result(cancellation.is_cancelled() ? "cancelled" : "completed");
         cancelled = cancellation.is_cancelled();
-    }
+    };
+    discover_scope(function_scan_ranges, false);
+    discover_scope(instruction_scan_ranges, true);
     // CFG state is only consumed after this analyzer callback returns. Flushing even after cancellation keeps every
     // already-published flow override paired with a graph that reflects it.
-    for (const Address entry : pending_control_flow_rebuilds) {
-        static_cast<void>(context.rebuild_function_control_flow_graph_only(entry));
+    std::size_t rebuilt_control_flow_graphs{};
+    {
+        // Only shared-body jump edges require CFG work; the common external tail jump now exits this stage untouched.
+        telemetry::Span cfg_flush_span{"analyzer.shared_return_calls.caller_cfg_flush",
+                                       telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                       "analyzer"};
+        for (const Address entry : pending_control_flow_rebuilds) {
+            if ((rebuilt_control_flow_graphs % 4096U) == 0U) {
+                context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
+                    .analyzer = "Shared Return Calls",
+                    .phase = "flushing caller CFG updates",
+                    .completed = rebuilt_control_flow_graphs,
+                    .total = pending_control_flow_rebuilds.size(),
+                    .functions_examined = context.functions().size(),
+                });
+            }
+            static_cast<void>(context.rebuild_function_control_flow_graph_only(entry));
+            ++rebuilt_control_flow_graphs;
+        }
+        cfg_flush_span.attribute("recode.analyzer.cfg_rebuild_entries",
+                                 static_cast<std::int64_t>(pending_control_flow_rebuilds.size()));
+        cfg_flush_span.attribute("recode.analyzer.cfg_rebuilds_skipped",
+                                 static_cast<std::int64_t>(caller_cfg_rebuilds_skipped));
+        cfg_flush_span.result("completed");
+    }
+    context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
+        .analyzer = "Shared Return Calls",
+        .phase = std::format("caller CFG flush complete: {} rebuilds, {} redundant owner rebuilds skipped",
+                             rebuilt_control_flow_graphs, caller_cfg_rebuilds_skipped),
+        .completed = rebuilt_control_flow_graphs,
+        .total = pending_control_flow_rebuilds.size(),
+        .functions_examined = context.functions().size(),
+    });
+    if (!cancelled && !deferred_function_targets.empty()) {
+        // Applying queued targets after the candidate scan preserves the state boundary that Ghidra's analysis
+        // manager enforces between SharedReturnAnalysisCmd and scheduled CreateFunctionCmd commands.
+        telemetry::Span deferred_creation_span{"analyzer.shared_return_calls.deferred_targets",
+                                               telemetry::current_operation_id(), telemetry::SpanKind::internal,
+                                               "analyzer"};
+        std::size_t created_targets{};
+        for (std::size_t index = 0U; index < deferred_function_targets.size(); ++index) {
+            // Carry the exact boundary state into progress so an oracle failure can be traced back to its decision.
+            const auto& candidate = deferred_function_targets[index];
+            context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
+                .analyzer = "Shared Return Calls",
+                .phase = std::format("materializing target 0x{:X} from {}-scope {} jump 0x{:X}; cached previous={} (updated by {}), next={} (updated by {})",
+                                     candidate.target,
+                                     candidate.instruction_scope ? "instruction" : "function",
+                                     candidate.forward_jump ? "forward" : "backward",
+                                     candidate.source,
+                                     format_optional_boundary_address(candidate.boundary_cache.function_before),
+                                     format_optional_boundary_address(
+                                         candidate.boundary_cache.function_before_updated_by_source),
+                                     format_optional_boundary_address(candidate.boundary_cache.function_after),
+                                     format_optional_boundary_address(
+                                         candidate.boundary_cache.function_after_updated_by_source)),
+                .completed = index,
+                .total = deferred_function_targets.size(),
+                .functions_examined = context.functions().size(),
+            });
+            if (cancellation.is_cancelled()) {
+                cancelled = true;
+                break;
+            }
+            // Earlier body expansion may have claimed a queued entry before its own creation turn arrives.
+            if (context.function_at(candidate.target) == nullptr &&
+                context.create_function(candidate.target, {}, {}, index + 1U,
+                                        deferred_function_targets.size())) {
+                ++created_targets;
+            }
+        }
+        deferred_creation_span.attribute("recode.analyzer.deferred_target_count",
+                                         static_cast<std::int64_t>(deferred_function_targets.size()));
+        deferred_creation_span.attribute("recode.analyzer.created_target_count",
+                                         static_cast<std::int64_t>(created_targets));
+        deferred_creation_span.attribute("recode.analyzer.cancelled", cancelled);
+        deferred_creation_span.result(cancelled ? "cancelled" : "materialized");
     }
     span.attribute("recode.analyzer.control_flow_rebuild_entries",
                    static_cast<std::int64_t>(pending_control_flow_rebuilds.size()));
+    span.attribute("recode.analyzer.call_return_cfg_rebuilds_skipped",
+                   static_cast<std::int64_t>(caller_cfg_rebuilds_skipped));
     const auto overrides_after = count_call_return_overrides();
     const auto functions_after = context.functions().size();
     span.attribute("recode.analyzer.jump_references_inspected", static_cast<std::int64_t>(jumps_inspected));
     span.attribute("recode.analyzer.direct_jump_count", static_cast<std::int64_t>(direct_jumps));
     span.attribute("recode.analyzer.conditional_jump_count", static_cast<std::int64_t>(conditional_jumps));
     span.attribute("recode.analyzer.computed_jump_count", static_cast<std::int64_t>(computed_jumps));
+    span.attribute("recode.analyzer.computed_jump_overrides_added",
+                   static_cast<std::int64_t>(computed_jump_overrides_added));
     span.attribute("recode.analyzer.call_return_overrides_before", static_cast<std::int64_t>(overrides_before));
     span.attribute("recode.analyzer.call_return_overrides_after", static_cast<std::int64_t>(overrides_after));
     span.attribute("recode.analyzer.call_return_overrides_added",
@@ -686,12 +1155,13 @@ void SharedReturnCallsAnalyzer::analyze(AnalysisContext& context, std::span<cons
                    static_cast<std::int64_t>(reused_existing_targets));
     span.attribute("recode.analyzer.contiguous_targets_accepted",
                    static_cast<std::int64_t>(contiguous_filter_counts.accepted_candidates));
-    span.attribute("recode.analyzer.contiguous_targets_filtered_inside_functions",
-                   static_cast<std::int64_t>(contiguous_filter_counts.source_inside_contiguous_function));
+    span.attribute("recode.analyzer.contiguous_source_instructions_scanned",
+                   static_cast<std::int64_t>(contiguous_filter_counts.source_instructions_scanned));
     span.attribute("recode.analyzer.contiguous_targets_filtered_multiple_flows",
                    static_cast<std::int64_t>(contiguous_filter_counts.source_has_multiple_flows));
-    span.attribute("recode.analyzer.contiguous_targets_filtered_conditional_incoming",
-                   static_cast<std::int64_t>(contiguous_filter_counts.target_has_conditional_incoming));
+    span.attribute("recode.analyzer.contiguous_targets_filtered_external_import",
+                   static_cast<std::int64_t>(contiguous_filter_counts.target_is_external_import));
+
     span.attribute("recode.analyzer.contiguous_targets_filtered_fallthrough",
                    static_cast<std::int64_t>(contiguous_filter_counts.target_could_be_fallthrough));
     span.attribute("recode.analyzer.cancelled", cancelled);
@@ -700,10 +1170,6 @@ void SharedReturnCallsAnalyzer::analyze(AnalysisContext& context, std::span<cons
                              ? "shared_return_facts_added"
                              : "no_eligible_jumps";
     span.result(outcome);
-    if (!cancelled) {
-        // Keep callback filtering conservative: jumps appended during this callback remain visible to the next event.
-        indexed_reference_count_ = reference_count_at_start;
-    }
     telemetry::log(cancelled ? telemetry::Severity::warning
                              : overrides_after != overrides_before || functions_after != functions_before
                                    ? telemetry::Severity::info
@@ -718,8 +1184,14 @@ void SharedReturnCallsAnalyzer::analyze(AnalysisContext& context, std::span<cons
                               telemetry::Field{"recode.analyzer.functions_created",
                                                static_cast<std::int64_t>(functions_after) -
                                                    static_cast<std::int64_t>(functions_before)},
+                               telemetry::Field{"recode.analyzer.computed_jump_overrides_added",
+                                                static_cast<std::int64_t>(computed_jump_overrides_added)},
+                               telemetry::Field{"recode.analyzer.call_return_cfg_rebuilds_skipped",
+                                                static_cast<std::int64_t>(caller_cfg_rebuilds_skipped)},
                               telemetry::Field{"recode.analyzer.contiguous_targets_reused",
-                                               static_cast<std::int64_t>(reused_existing_targets)}});
+                                               static_cast<std::int64_t>(reused_existing_targets)},
+                              telemetry::Field{"recode.analyzer.external_iat_targets_filtered",
+                                               static_cast<std::int64_t>(contiguous_filter_counts.target_is_external_import)}});
 }
 
 } // namespace recode::analyzer

@@ -136,6 +136,66 @@ private:
     return function.body.contains(address);
 }
 
+/// Rebuilds an address-ordered index of the indirect branches currently present in the listing.
+/// @param context Analysis context that owns the instruction map being indexed.
+/// @param branch_addresses Output vector replaced with all listed indirect-branch instruction starts.
+/// @param instruction_records_examined Cumulative count of instruction records traversed while refreshing the index.
+/// @return No value; the output vector is sorted by address because the context listing is address ordered.
+/// @sideeffects Reads the current listing and appends its inspected record count to the supplied aggregate counter.
+void rebuild_indirect_branch_index(const AnalysisContext& context, std::vector<Address>& branch_addresses,
+                                   std::uint64_t& instruction_records_examined) {
+    branch_addresses.clear();
+    for (const auto& [address, record] : context.instructions()) {
+        ++instruction_records_examined;
+        if (record.instruction.flow.kind == sleigh_runtime::FlowKind::indirect_branch)
+            branch_addresses.push_back(address);
+    }
+}
+
+/// Appends indexed indirect branches contained by a function's exact body intervals.
+/// @param function Function whose compact ranges, or legacy body fallback, define exact membership.
+/// @param branch_addresses Address-sorted indirect-branch starts returned by the current listing index.
+/// @param result Reusable destination vector replaced with sorted, duplicate-free matching branch addresses.
+/// @param branch_records_examined Cumulative number of indexed branch records visited inside body intervals.
+/// @return No value; matching branch starts are written into `result` in ascending address order.
+/// @pre `branch_addresses` is sorted in ascending address order.
+/// @sideeffects Clears and repopulates `result`, and increments `branch_records_examined` for each match candidate.
+void append_indirect_branches_in_body(const Function& function, std::span<const Address> branch_addresses,
+                                     std::vector<Address>& result, std::uint64_t& branch_records_examined) {
+    result.clear();
+    if (function.body_ranges.empty()) {
+        // Legacy byte sets have no compact intervals; search only indexed branch starts in their outer envelope,
+        // then retain exact set membership so holes remain excluded just as they are in the primary range path.
+        if (!function.body.empty()) {
+            const Address first_address = *function.body.begin();
+            const Address last_address = *function.body.rbegin();
+            auto branch = std::ranges::lower_bound(branch_addresses, first_address);
+            while (branch != branch_addresses.end() && *branch <= last_address) {
+                ++branch_records_examined;
+                if (function.body.contains(*branch))
+                    result.push_back(*branch);
+                ++branch;
+            }
+        }
+    } else {
+        const auto append_range = [&](const AddressRange& range) {
+            if (range.start > range.end)
+                return;
+            auto branch = std::ranges::lower_bound(branch_addresses, range.start);
+            while (branch != branch_addresses.end() && *branch <= range.end) {
+                result.push_back(*branch);
+                ++branch_records_examined;
+                ++branch;
+            }
+        };
+        for (const auto& range : function.body_ranges)
+            append_range(range);
+    }
+
+    std::ranges::sort(result);
+    result.erase(std::unique(result.begin(), result.end()), result.end());
+}
+
 /// Runs native flow and switch recovery up to the interval containing one indirect branch.
 /// @param context Accumulated instruction and memory providers.
 /// @param function Function identity and analyzed body intervals.
@@ -231,9 +291,9 @@ std::vector<Address> decompiler_control_flow_addresses(std::string_view control_
     return result;
 }
 
-/// Returns the native switch analyzer scheduling contract.
+/// Returns Ghidra's CODE_ANALYSIS priority and the native function mutation triggers.
 AnalyzerDescriptor DecompilerSwitchAnalysisAnalyzer::descriptor() const {
-    return {"Decompiler Switch Analysis", 902, {EventKind::function_added, EventKind::function_changed}, {}};
+    return {"Decompiler Switch Analysis", 400, {EventKind::function_added, EventKind::function_changed}, {}};
 }
 
 /// Runs the frontend only for functions changed in this event batch, then records reported switch destinations.
@@ -263,6 +323,10 @@ void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::sp
     std::size_t bodies_repaired{};
     std::size_t recovered_functions{};
     std::size_t failed_candidates{};
+    std::size_t candidate_functions_examined{};
+    std::size_t branch_index_rebuild_count{};
+    std::uint64_t instruction_records_examined{};
+    std::uint64_t branch_records_examined{};
     bool cancelled = false;
     if (!context.options().decompiler_switch_analysis) {
         span.result("disabled");
@@ -295,6 +359,32 @@ void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::sp
     const auto unique_end = std::unique(entries.begin(), entries.end());
     duplicate_candidates = static_cast<std::size_t>(entries.end() - unique_end);
     entries.erase(unique_end, entries.end());
+    std::vector<Address> indirect_branch_addresses;
+    // One listing pass replaces a full instruction-map search for every function candidate.
+    context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
+        .analyzer = "Decompiler Switch Analysis",
+        .phase = "indexing indirect branch instructions",
+        .completed = 0U,
+        .total = context.instructions().size(),
+        .instructions_examined = 0U,
+        .functions_examined = 0U});
+    rebuild_indirect_branch_index(context, indirect_branch_addresses, instruction_records_examined);
+    ++branch_index_rebuild_count;
+    auto last_progress_report = std::chrono::steady_clock::now();
+    const auto report_function_progress = [&](bool force) {
+        const auto now = std::chrono::steady_clock::now();
+        if (!force && now - last_progress_report < std::chrono::seconds{1})
+            return;
+        context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
+            .analyzer = "Decompiler Switch Analysis",
+            .phase = "checking candidate function bodies",
+            .completed = candidate_functions_examined,
+            .total = entries.size(),
+            .instructions_examined = instruction_records_examined + branch_records_examined,
+            .functions_examined = candidate_functions_examined});
+        last_progress_report = now;
+    };
+    report_function_progress(true);
     telemetry::Span decompile_span{"analyzer.decompiler_switch_analysis.decompile", telemetry::current_operation_id(),
                                   telemetry::SpanKind::internal, "analyzer"};
     decompile_span.attribute("recode.analyzer.candidate_count", static_cast<std::int64_t>(entries.size()));
@@ -303,12 +393,17 @@ void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::sp
             cancelled = true;
             break;
         }
+        ++candidate_functions_examined;
+        report_function_progress(false);
         const auto* function = context.function_at(entry);
         if (!function)
             continue;
         // Analyze every listed indirect branch in the exact body. A prior table can repair the body and mark the
         // function recovered, but that completion flag must not hide later dispatch tables in the same function.
         std::set<Address> processed_branches;
+        std::vector<Address> function_branch_addresses;
+        append_indirect_branches_in_body(*function, indirect_branch_addresses, function_branch_addresses,
+                                         branch_records_examined);
         bool recovered_function = false;
         bool candidate_failed = false;
         while (true) {
@@ -319,14 +414,12 @@ void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::sp
             function = context.function_at(entry);
             if (!function)
                 break;
-            const auto next_branch = std::ranges::find_if(context.instructions(), [&](const auto& instruction) {
-                return instruction.second.instruction.flow.kind == sleigh_runtime::FlowKind::indirect_branch &&
-                       contains_body_address(*function, instruction.first) &&
-                       !processed_branches.contains(instruction.first);
+            const auto next_branch = std::ranges::find_if(function_branch_addresses, [&](Address branch_address) {
+                return contains_body_address(*function, branch_address) && !processed_branches.contains(branch_address);
             });
-            if (next_branch == context.instructions().end())
+            if (next_branch == function_branch_addresses.end())
                 break;
-            const Address branch = next_branch->first;
+            const Address branch = *next_branch;
             processed_branches.insert(branch);
             ++indirect_branches;
             try {
@@ -346,11 +439,14 @@ void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::sp
                     continue;
                 }
                 const auto targets = switch_targets(context, *function, *result, branch, 0U);
+                bool instruction_listing_changed = false;
                 for (const Address target : targets) {
                     ++resolved_switch_targets;
                     // The native flow view may know case bytes that the listing has not decoded yet; disassemble
                     // each validated destination before its computed reference expands the owning function.
-                    switch_instructions_decoded += context.disassemble_flow(target);
+                    const auto decoded = context.disassemble_flow(target);
+                    switch_instructions_decoded += decoded;
+                    instruction_listing_changed = instruction_listing_changed || decoded != 0U;
                     references_added += context.add_reference(
                                             Reference{branch, target, ReferenceKind::computed_jump, std::nullopt,
                                                       std::nullopt, FlowOverride::none, true, std::nullopt, std::nullopt,
@@ -364,6 +460,17 @@ void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::sp
                     // Rebuild after each table so later branch probes use the newly authoritative body fragments.
                     bodies_repaired += context.rebuild_function_body(entry) ? 1U : 0U;
                     recovered_function = true;
+                }
+                if (instruction_listing_changed) {
+                    // New case instructions can expose another indirect branch, so refresh once per recovered table.
+                    rebuild_indirect_branch_index(context, indirect_branch_addresses, instruction_records_examined);
+                    ++branch_index_rebuild_count;
+                }
+                if (!targets.empty() || instruction_listing_changed) {
+                    function = context.function_at(entry);
+                    if (function != nullptr)
+                        append_indirect_branches_in_body(*function, indirect_branch_addresses, function_branch_addresses,
+                                                         branch_records_examined);
                 }
             } catch (...) {
                 // One unsupported table must not prevent independent dispatches in the same function from running.
@@ -379,9 +486,17 @@ void DecompilerSwitchAnalysisAnalyzer::analyze(AnalysisContext& context, std::sp
         if (processed_branches.empty()) {
             ++no_indirect_branch_evidence_exclusions;
         }
+        report_function_progress(false);
         if (cancelled)
             break;
     }
+    report_function_progress(true);
+    decompile_span.attribute("recode.analyzer.candidate_functions_examined",
+                             static_cast<std::int64_t>(candidate_functions_examined));
+    decompile_span.attribute("recode.analyzer.instruction_records_examined",
+                             static_cast<std::int64_t>(instruction_records_examined + branch_records_examined));
+    decompile_span.attribute("recode.analyzer.branch_index_rebuild_count",
+                             static_cast<std::int64_t>(branch_index_rebuild_count));
     decompile_span.attribute("recode.analyzer.decompile_attempt_count", static_cast<std::int64_t>(decompile_attempts));
     decompile_span.attribute("recode.analyzer.decompile_unavailable_count",
                              static_cast<std::int64_t>(decompile_unavailable));

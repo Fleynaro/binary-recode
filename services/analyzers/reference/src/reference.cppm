@@ -1,5 +1,6 @@
-// Module purpose: Creates direct operand and p-code memory references from decoded instructions. The module owns
-// address-resolution policy and event refresh scope, while AnalysisContext owns listing state and reference insertion.
+// Module purpose: Creates operand and p-code memory references and follows Ghidra's conservative pointer-to-code
+// disassembly path. The module owns address-resolution and bounded pseudo-subroutine validation, while AnalysisContext
+// owns listing mutations and later function discovery from code-added events.
 
 export module analyzer_reference;
 
@@ -19,6 +20,18 @@ public:
     /// @param events Scheduler events bounding code scans or invalidating dependent references.
     /// @param cancellation Token that stops processing before another instruction is visited.
     void analyze(AnalysisContext&, std::span<const AnalysisEvent>, CancellationToken&) override;
+
+private:
+    /// Context owning the append-only indexes used to avoid rebuilding them after every event batch.
+    const AnalysisContext* indexed_context_{};
+    /// Number of constant facts already represented in the path-stable lookup buckets.
+    std::size_t indexed_fact_count_{};
+    /// Hash buckets mapping each function/storage identity to append-ordered fact positions.
+    std::unordered_multimap<std::size_t, std::size_t> constant_fact_index_;
+    /// Sorted instruction addresses that can emit explicit-memory or p-code load/store references.
+    std::vector<Address> reference_candidate_addresses_;
+    /// Marks whether the initial reference-producing instruction inventory is complete.
+    bool candidate_index_initialized_{};
 };
 } // namespace recode::analyzer
 
@@ -58,6 +71,22 @@ using ConstantFactLocationIndex = std::unordered_multimap<std::size_t, std::size
     std::transform(text.begin(), text.end(), text.begin(),
                    [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
     return text.find('[') != std::string::npos || text.find(" ptr") != std::string::npos;
+}
+
+/// Reports whether an instruction can produce a reference handled by this analyzer.
+/// @param record Decoded instruction whose operands and p-code determine reference eligibility.
+/// @return True when an explicit memory operand or p-code LOAD/STORE can create a reference.
+[[nodiscard]] bool has_reference_candidate(const InstructionRecord& record) {
+    if (std::any_of(record.instruction.operands.begin(), record.instruction.operands.end(), [](const auto& operand) {
+            return is_memory_operand(operand) || operand.kind == sleigh_runtime::OperandKind::address;
+        })) {
+        return true;
+    }
+    return std::any_of(record.instruction.pcode.begin(), record.instruction.pcode.end(),
+                       [](const sleigh_runtime::PcodeOp& operation) {
+                           return operation.opcode == sleigh_runtime::PcodeOpcode::load ||
+                                  operation.opcode == sleigh_runtime::PcodeOpcode::store;
+                       });
 }
 
 /// Resolves a p-code address operand into a mapped preferred virtual address.
@@ -236,6 +265,294 @@ using ConstantFactLocationIndex = std::unordered_multimap<std::size_t, std::size
     return access;
 }
 
+/// Retains the decoded byte extents inspected while validating a pointer-to-code target.
+struct ReferenceCodeProof final {
+    /// Whether every followed pseudo-flow path decoded without a conflict.
+    bool valid{true};
+    /// Whether cooperative cancellation stopped validation before a verdict was available.
+    bool cancelled{};
+    /// Whether control flow reached a function that was already known to the listing.
+    bool reached_existing_function{};
+    /// Number of unique pseudo-decoded instruction starts retained in this proof.
+    std::size_t instruction_count{};
+    /// Inclusive byte ranges used to detect data overlap and offcut references.
+    std::vector<AddressRange> body_ranges;
+    /// Exact instruction starts used to reject branch targets into instruction interiors.
+    std::unordered_set<Address> instruction_starts;
+    /// Direct branch destinations retained until the body ranges are known.
+    std::vector<Address> branch_targets;
+};
+
+/// Resolves a Sleigh flow varnode into a mapped preferred virtual address.
+/// @param context Analysis state containing the PE mapping used by the decoder.
+/// @param target Optional flow varnode produced for a decoded instruction.
+/// @return A mapped absolute address, or no value for a register or unmapped flow target.
+[[nodiscard]] std::optional<Address> reference_flow_target(
+    const AnalysisContext& context, const std::optional<sleigh_runtime::Varnode>& target) {
+    if (!target) {
+        return std::nullopt;
+    }
+    if (context.image().find_memory_region(target->offset)) {
+        return target->offset;
+    }
+    const auto translated = context.image().rva_to_va(static_cast<pe::Rva>(target->offset));
+    if (translated && context.image().find_memory_region(*translated)) {
+        return *translated;
+    }
+    return std::nullopt;
+}
+
+/// Reports whether a destination already has a memory read or write relation.
+/// @param context Analysis listing whose incoming-reference index is queried lazily.
+/// @param target Candidate code address whose data-access references disqualify pointer probing.
+/// @return True when any incoming relation explicitly reads or writes the candidate location.
+[[nodiscard]] bool has_data_access_reference(const AnalysisContext& context, Address target) {
+    const auto* incoming = context.reference_indices_to(target);
+    if (incoming == nullptr) {
+        return false;
+    }
+    const auto& references = context.references();
+    return std::any_of(incoming->begin(), incoming->end(), [&](const std::size_t reference_index) {
+        if (reference_index >= references.size()) {
+            return false;
+        }
+        const auto access = references[reference_index].access;
+        return access == ReferenceAccess::read || access == ReferenceAccess::write ||
+               access == ReferenceAccess::read_write;
+    });
+}
+
+/// Applies Ghidra's p-code guard against constants that feed arithmetic instead of code pointers.
+/// @param instruction Source instruction whose p-code consumes the candidate pointer value.
+/// @param target Absolute VA represented by the memory operand.
+/// @return True when the value is used by LOAD/STORE or non-COPY computation and should not seed code discovery.
+[[nodiscard]] bool is_used_for_calculation(const sleigh_runtime::Instruction& instruction, Address target) {
+    std::optional<sleigh_runtime::Varnode> tracked_value;
+    for (const auto& operation : instruction.pcode) {
+        if ((operation.opcode == sleigh_runtime::PcodeOpcode::load ||
+             operation.opcode == sleigh_runtime::PcodeOpcode::store) &&
+            operation.inputs.size() > 1U && tracked_value && operation.inputs[1] == *tracked_value) {
+            return true;
+        }
+        for (const auto& input : operation.inputs) {
+            const bool carries_target = (tracked_value && input == *tracked_value) ||
+                                        (input.space == "const" && input.offset == target);
+            if (!carries_target || operation.opcode == sleigh_runtime::PcodeOpcode::load ||
+                operation.opcode == sleigh_runtime::PcodeOpcode::store) {
+                continue;
+            }
+            if (operation.opcode != sleigh_runtime::PcodeOpcode::copy) {
+                return true;
+            }
+            if (operation.output) {
+                tracked_value = operation.output;
+            }
+        }
+    }
+    return false;
+}
+
+/// Adds a sequential successor after checking address arithmetic for overflow.
+/// @param instruction_address Address of the current pseudo-decoded instruction.
+/// @param instruction_length Number of bytes occupied by that instruction.
+/// @return The next address, or no value when the address space would wrap.
+[[nodiscard]] std::optional<Address> reference_fallthrough(Address instruction_address,
+                                                           std::uint32_t instruction_length) {
+    if (instruction_length == 0U || instruction_length > std::numeric_limits<Address>::max() - instruction_address) {
+        return std::nullopt;
+    }
+    return instruction_address + instruction_length;
+}
+
+/// Pseudo-decodes an instruction reference like Ghidra's `isValidSubroutine(target, allowExisting=false)`.
+/// @param context Read-only listing and decoder used for flow proof and overlap validation.
+/// @param entry Candidate target supplied by an unspecified-access memory reference.
+/// @param cancellation Cooperative stop token checked throughout the bounded 4,000-instruction walk.
+/// @return Decoded body evidence; `valid` is false for invalid flow, memory, or code-unit conflicts.
+[[nodiscard]] ReferenceCodeProof prove_reference_subroutine(const AnalysisContext& context, Address entry,
+                                                            CancellationToken& cancellation) {
+    ReferenceCodeProof proof;
+    constexpr std::size_t maximum_instructions = 4000U;
+    const auto first_word = context.image().read_memory(entry, 8U);
+    if (!first_word || first_word->size() != 8U ||
+        std::all_of(first_word->begin(), first_word->end(), [](const auto byte) { return byte == 0U; })) {
+        proof.valid = false;
+        return proof;
+    }
+
+    std::deque<Address> pending{entry};
+    std::unordered_set<Address> visited;
+    std::map<Address, Address> extents;
+    while (!pending.empty() && proof.instruction_count < maximum_instructions) {
+        if (cancellation.is_cancelled()) {
+            proof.valid = false;
+            proof.cancelled = true;
+            return proof;
+        }
+        const Address address = pending.front();
+        pending.pop_front();
+        if (!visited.insert(address).second) {
+            continue;
+        }
+        if (!context.can_disassemble(address)) {
+            proof.valid = false;
+            return proof;
+        }
+        const auto decoded = context.decode(address);
+        if (!decoded || decoded->length == 0U ||
+            decoded->length - 1U > std::numeric_limits<Address>::max() - address) {
+            proof.valid = false;
+            return proof;
+        }
+        const Address end = address + static_cast<Address>(decoded->length - 1U);
+        const auto next_extent = extents.lower_bound(address);
+        if ((next_extent != extents.end() && end >= next_extent->first) ||
+            (next_extent != extents.begin() && std::prev(next_extent)->second >= address)) {
+            proof.valid = false;
+            return proof;
+        }
+        const auto listed_at_or_after = context.instructions().lower_bound(address);
+        bool overlaps_existing_instruction =
+            listed_at_or_after != context.instructions().end() && listed_at_or_after->first <= end;
+        if (!overlaps_existing_instruction && listed_at_or_after != context.instructions().begin()) {
+            const auto& [listed_start, listed_record] = *std::prev(listed_at_or_after);
+            const auto listed_length = listed_record.instruction.length;
+            overlaps_existing_instruction =
+                listed_length != 0U && listed_length - 1U <= std::numeric_limits<Address>::max() - listed_start &&
+                listed_start + static_cast<Address>(listed_length - 1U) >= address;
+        }
+        if (overlaps_existing_instruction) {
+            // Ghidra passes allowExistingInstructions=false for references originating from instructions.
+            proof.valid = false;
+            return proof;
+        }
+        extents.emplace(address, end);
+        proof.body_ranges.push_back(AddressRange{address, end});
+        proof.instruction_starts.insert(address);
+        ++proof.instruction_count;
+
+        const auto kind = decoded->flow.kind;
+        const auto target = reference_flow_target(context, decoded->flow.target);
+        const bool is_call = kind == sleigh_runtime::FlowKind::call ||
+                             kind == sleigh_runtime::FlowKind::conditional_call ||
+                             kind == sleigh_runtime::FlowKind::indirect_call;
+        const bool is_jump = kind == sleigh_runtime::FlowKind::branch ||
+                             kind == sleigh_runtime::FlowKind::conditional_branch ||
+                             kind == sleigh_runtime::FlowKind::indirect_branch;
+
+        if (is_call) {
+            const Function* called_function = target ? context.function_at(*target) : nullptr;
+            proof.reached_existing_function = proof.reached_existing_function || called_function != nullptr;
+            // Ghidra's pseudo-disassembler follows a call's fall-through, not the callee body.
+            if (called_function == nullptr || !called_function->no_return) {
+                if (decoded->flow.has_fallthrough) {
+                    const auto next = reference_fallthrough(address, decoded->length);
+                    if (!next) {
+                        proof.valid = false;
+                        return proof;
+                    }
+                    pending.push_back(*next);
+                }
+            }
+            continue;
+        }
+
+        if (is_jump) {
+            if (target) {
+                const auto next = reference_fallthrough(address, decoded->length);
+                if (decoded->flow.has_fallthrough && next && *target == *next) {
+                    // x86 has no delay-slot exception for a jump that targets its own fall-through.
+                    proof.valid = false;
+                    return proof;
+                }
+                proof.branch_targets.push_back(*target);
+                if (context.function_at(*target) != nullptr) {
+                    proof.reached_existing_function = true;
+                } else {
+                    pending.push_back(*target);
+                }
+            } else if (decoded->flow.target && kind != sleigh_runtime::FlowKind::indirect_branch) {
+                proof.valid = false;
+                return proof;
+            }
+            if (kind == sleigh_runtime::FlowKind::conditional_branch || decoded->flow.has_fallthrough) {
+                const auto next = reference_fallthrough(address, decoded->length);
+                if (!next) {
+                    proof.valid = false;
+                    return proof;
+                }
+                pending.push_back(*next);
+            }
+            continue;
+        }
+
+        if (kind == sleigh_runtime::FlowKind::return_op || decoded->flow.terminal) {
+            continue;
+        }
+        if (decoded->flow.has_fallthrough || kind == sleigh_runtime::FlowKind::none) {
+            const auto next = reference_fallthrough(address, decoded->length);
+            if (!next) {
+                proof.valid = false;
+                return proof;
+            }
+            pending.push_back(*next);
+        }
+    }
+
+    // Ghidra deliberately accepts a bounded proof after 4,000 instructions and discards untried forward targets.
+    for (const Address branch_target : proof.branch_targets) {
+        const auto containing = extents.upper_bound(branch_target);
+        if (containing == extents.begin()) {
+            continue;
+        }
+        const auto instruction = std::prev(containing);
+        if (branch_target <= instruction->second && !proof.instruction_starts.contains(branch_target)) {
+            proof.valid = false;
+            return proof;
+        }
+    }
+
+    // When no already-known function provides corroboration, Ghidra rejects a one-instruction code pointer.
+    if (proof.instruction_count == 1U && !proof.reached_existing_function) {
+        proof.valid = false;
+        return proof;
+    }
+
+    // The Java body check rejects defined data and every incoming reference except the entry-point reference.
+    for (const auto& [start, end] : extents) {
+        auto data = context.data().upper_bound(end);
+        if (data != context.data().begin()) {
+            --data;
+            if (data->second.size == 0U ||
+                data->second.size - 1U > std::numeric_limits<Address>::max() - data->first) {
+                proof.valid = false;
+                return proof;
+            }
+            const Address data_end = data->first + static_cast<Address>(data->second.size - 1U);
+            if (data_end >= start) {
+                proof.valid = false;
+                return proof;
+            }
+        }
+        if (start != entry) {
+            const auto* incoming = context.reference_indices_to(start);
+            if (incoming != nullptr && !incoming->empty()) {
+                proof.valid = false;
+                return proof;
+            }
+        }
+        for (Address interior = start; interior < end;) {
+            ++interior;
+            const auto* incoming = context.reference_indices_to(interior);
+            if (incoming != nullptr && !incoming->empty()) {
+                proof.valid = false;
+                return proof;
+            }
+        }
+    }
+    return proof;
+}
+
 } // namespace
 
 /// Returns the Reference analyzer priority and code-event contract.
@@ -265,6 +582,7 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
     std::size_t scoped_instructions{};
     std::size_t instructions_skipped_by_scope{};
     std::size_t memory_operands_inspected{};
+    std::size_t address_operands_inspected{};
     std::size_t concrete_memory_operands{};
     std::size_t printed_operand_fallbacks{};
     std::size_t operand_resolution_failures{};
@@ -273,6 +591,14 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
     std::size_t external_call_references{};
     std::size_t references_attempted{};
     std::size_t references_added{};
+    std::size_t subroutine_candidates{};
+    std::size_t subroutine_proofs_attempted{};
+    std::size_t subroutine_proofs_rejected{};
+    std::size_t subroutine_data_access_rejections{};
+    std::size_t subroutine_calculation_rejections{};
+    std::size_t subroutine_existing_code_rejections{};
+    std::size_t subroutine_instructions_proven{};
+    std::size_t subroutine_instructions_disassembled{};
     std::size_t indexed_constant_facts{};
     std::uint64_t constant_fact_index_build_microseconds{};
     bool broad_rescan = events.empty();
@@ -283,9 +609,16 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
     }
     const auto constant_fact_index_started = std::chrono::steady_clock::now();
     const auto& constant_facts = context.constant_facts();
-    ConstantFactLocationIndex constant_fact_index;
-    constant_fact_index.reserve(constant_facts.size());
-    for (std::size_t fact_index = 0U; fact_index < constant_facts.size(); ++fact_index) {
+    const bool reset_indexes = events.empty() || indexed_context_ != &context || indexed_fact_count_ > constant_facts.size();
+    if (reset_indexes) {
+        // A new context or direct full-scan call must not reuse fact positions or instruction candidates.
+        indexed_context_ = &context;
+        indexed_fact_count_ = 0U;
+        constant_fact_index_.clear();
+        reference_candidate_addresses_.clear();
+        candidate_index_initialized_ = false;
+    }
+    for (std::size_t fact_index = indexed_fact_count_; fact_index < constant_facts.size(); ++fact_index) {
         if ((fact_index % 262144U) == 0U) {
             context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
                 .analyzer = "Reference",
@@ -295,19 +628,17 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
                 .functions_examined = context.functions().size(),
             });
             if (cancellation.is_cancelled()) {
-                // A timeout must not spend the remainder of its grace period indexing facts the callback will not use.
                 cancelled = true;
                 break;
             }
         }
-        if (!constant_facts[fact_index].path_stable) {
-            // Unstable joins were never valid address substitutions in the original resolver.
-            continue;
-        }
         const auto& fact = constant_facts[fact_index];
-        // Appending the retained position lets resolution preserve the original newest-usable-fact precedence.
-        constant_fact_index.emplace(constant_fact_location_hash(fact.function_entry, fact.location), fact_index);
-        ++indexed_constant_facts;
+        if (fact.path_stable) {
+            // Retaining append positions preserves the newest-usable-fact rule in the resolver.
+            constant_fact_index_.emplace(constant_fact_location_hash(fact.function_entry, fact.location), fact_index);
+            ++indexed_constant_facts;
+        }
+        indexed_fact_count_ = fact_index + 1U;
     }
     constant_fact_index_build_microseconds = static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
@@ -316,28 +647,55 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
     span.attribute("recode.analyzer.constant_facts_indexed", static_cast<std::int64_t>(indexed_constant_facts));
     span.attribute("recode.analyzer.constant_fact_index_build_us",
                    static_cast<std::int64_t>(constant_fact_index_build_microseconds));
-    const auto is_in_event_scope = [&](Address address) {
-        if (events.empty()) {
-            return true;
-        }
-        for (const auto& event : events) {
-            if (event.kind == EventKind::constant_added || event.kind == EventKind::external_added) {
-                // A changed fact can affect later consumers; refresh broadly until reverse dependencies are modeled.
-                broad_rescan = true;
-                return true;
-            }
-            if (event.kind == EventKind::code_added &&
-                std::find(event.addresses.begin(), event.addresses.end(), address) != event.addresses.end()) {
-                return true;
+    if (cancelled) {
+        span.attribute("recode.analyzer.cancelled", true);
+        span.result("cancelled");
+        return;
+    }
+    if (!candidate_index_initialized_) {
+        for (const auto& [address, record] : context.instructions()) {
+            if (has_reference_candidate(record)) {
+                reference_candidate_addresses_.push_back(address);
             }
         }
-        return false;
-    };
-    for (const auto& [address, record] : context.instructions()) {
-        if (!is_in_event_scope(address)) {
-            ++instructions_skipped_by_scope;
+        candidate_index_initialized_ = true;
+    }
+    std::set<Address> new_candidate_set;
+    broad_rescan = events.empty();
+    for (const auto& event : events) {
+        if (event.kind == EventKind::constant_added || event.kind == EventKind::external_added) {
+            // These dependencies can alter resolved targets or reference kinds beyond the incoming source address.
+            broad_rescan = true;
+        }
+        if (event.kind != EventKind::code_added) {
             continue;
         }
+        for (const Address address : event.addresses) {
+            const auto instruction = context.instructions().find(address);
+            if (instruction == context.instructions().end() || !has_reference_candidate(instruction->second)) {
+                continue;
+            }
+            new_candidate_set.insert(address);
+        }
+    }
+    std::vector<Address> new_candidate_addresses(new_candidate_set.begin(), new_candidate_set.end());
+    if (!new_candidate_addresses.empty()) {
+        std::vector<Address> merged_candidates;
+        merged_candidates.reserve(reference_candidate_addresses_.size() + new_candidate_addresses.size());
+        std::merge(reference_candidate_addresses_.begin(), reference_candidate_addresses_.end(),
+                   new_candidate_addresses.begin(), new_candidate_addresses.end(),
+                   std::back_inserter(merged_candidates));
+        merged_candidates.erase(std::unique(merged_candidates.begin(), merged_candidates.end()), merged_candidates.end());
+        reference_candidate_addresses_ = std::move(merged_candidates);
+    }
+    const auto& candidate_addresses = broad_rescan ? reference_candidate_addresses_ : new_candidate_addresses;
+    std::set<Address> subroutine_targets;
+    for (const Address address : candidate_addresses) {
+        const auto instruction = context.instructions().find(address);
+        if (instruction == context.instructions().end()) {
+            continue;
+        }
+        const auto& record = instruction->second;
         if (cancellation.is_cancelled()) {
             cancelled = true;
             break;
@@ -345,23 +703,36 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
         ++scoped_instructions;
         for (std::size_t operand_index = 0; operand_index < record.instruction.operands.size(); ++operand_index) {
             const auto& operand = record.instruction.operands[operand_index];
-            if (is_memory_operand(operand)) {
-                ++memory_operands_inspected;
-                concrete_memory_operands += operand.value.has_value() ? 1U : 0U;
-                printed_operand_fallbacks += operand.value.has_value() ? 0U : 1U;
+            const bool memory_operand = is_memory_operand(operand);
+            const bool address_operand = operand.kind == sleigh_runtime::OperandKind::address;
+            if (memory_operand || address_operand) {
+                memory_operands_inspected += memory_operand ? 1U : 0U;
+                address_operands_inspected += address_operand ? 1U : 0U;
+                concrete_memory_operands += memory_operand && operand.value.has_value() ? 1U : 0U;
+                printed_operand_fallbacks += memory_operand && !operand.value.has_value() ? 1U : 0U;
                 const auto target = operand.value ? operand_address(context, *operand.value)
                                                   : printed_operand_address(context, operand.text);
                 if (target) {
+                    const auto flow_kind = record.instruction.flow.kind;
                     const bool external =
                         std::any_of(context.external_symbols().begin(), context.external_symbols().end(),
                                     [&](const ExternalSymbol& symbol) { return symbol.iat_address == *target; });
-                    const bool call_flow = record.instruction.flow.kind == sleigh_runtime::FlowKind::conditional_call ||
-                                           record.instruction.flow.kind == sleigh_runtime::FlowKind::call ||
-                                           record.instruction.flow.kind == sleigh_runtime::FlowKind::indirect_call;
+                    const bool call_flow = flow_kind == sleigh_runtime::FlowKind::conditional_call ||
+                                           flow_kind == sleigh_runtime::FlowKind::call ||
+                                           flow_kind == sleigh_runtime::FlowKind::indirect_call;
+                    const bool jump_flow = flow_kind == sleigh_runtime::FlowKind::branch ||
+                                           flow_kind == sleigh_runtime::FlowKind::conditional_branch ||
+                                           flow_kind == sleigh_runtime::FlowKind::indirect_branch;
+                    // Ghidra consumes address references already attached to an instruction but skips flow references;
+                    // this native boundary materializes the absent LEA-style reference only for non-flow instructions.
+                    if (address_operand && (call_flow || jump_flow)) {
+                        continue;
+                    }
                     std::optional<Address> fallthrough;
                     if (external && call_flow) {
                         fallthrough = address + record.instruction.length;
                     }
+                    const ReferenceAccess access = access_for_operand(record, operand_index, *target);
                     Reference reference{address,
                                         *target,
                                         external && call_flow ? ReferenceKind::external : ReferenceKind::data,
@@ -369,10 +740,18 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
                                         fallthrough,
                                         FlowOverride::none,
                                         true};
-                    reference.access = access_for_operand(record, operand_index, *target);
+                    reference.access = access;
                     ++references_attempted;
                     references_added += context.add_reference(std::move(reference)) ? 1U : 0U;
                     external_call_references += external && call_flow ? 1U : 0U;
+
+                    if (!call_flow && !jump_flow && access == ReferenceAccess::unspecified &&
+                        context.can_disassemble(*target) && !is_used_for_calculation(record.instruction, *target)) {
+                        subroutine_targets.insert(*target);
+                    } else if (!call_flow && !jump_flow && access == ReferenceAccess::unspecified &&
+                               is_used_for_calculation(record.instruction, *target)) {
+                        ++subroutine_calculation_rejections;
+                    }
                 } else {
                     ++operand_resolution_failures;
                 }
@@ -384,7 +763,7 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
                 continue;
             }
             ++pcode_load_store_inspected;
-            const auto target = memory_operand(context, address, operation, constant_fact_index);
+            const auto target = memory_operand(context, address, operation, constant_fact_index_);
             if (!target || !context.image().find_memory_region(*target)) {
                 ++pcode_resolution_failures;
                 continue;
@@ -412,11 +791,88 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
             external_call_references += external && call_flow ? 1U : 0U;
         }
     }
+
+    subroutine_candidates = subroutine_targets.size();
+    std::set<Address> validated_subroutine_targets;
+    std::size_t subroutine_targets_examined{};
+    for (const Address target : subroutine_targets) {
+        if (cancellation.is_cancelled()) {
+            cancelled = true;
+            break;
+        }
+        ++subroutine_targets_examined;
+        if ((subroutine_targets_examined % 128U) == 0U) {
+            context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
+                .analyzer = "Reference",
+                .phase = "validating operand references as subroutine candidates",
+                .completed = subroutine_targets_examined,
+                .total = subroutine_candidates,
+                .instructions_examined = subroutine_instructions_proven,
+                .references_examined = references_attempted,
+                .functions_examined = context.functions().size(),
+            });
+        }
+        if (context.function_containing(target) != nullptr) {
+            ++subroutine_existing_code_rejections;
+            continue;
+        }
+        if (context.instructions().contains(target)) {
+            // Ghidra routes an already listed target through its existing-code check; it does not schedule decoding.
+            ++subroutine_existing_code_rejections;
+            continue;
+        }
+        if (has_data_access_reference(context, target)) {
+            ++subroutine_data_access_rejections;
+            continue;
+        }
+        const auto proof = prove_reference_subroutine(context, target, cancellation);
+        subroutine_instructions_proven += proof.instruction_count;
+        if (proof.cancelled) {
+            cancelled = true;
+            break;
+        }
+        ++subroutine_proofs_attempted;
+        if (!proof.valid) {
+            ++subroutine_proofs_rejected;
+            continue;
+        }
+        validated_subroutine_targets.insert(target);
+    }
+
+    // OperandReferenceAnalyzer schedules validated targets for later disassembly and deliberately does not create
+    // functions from them. Code-added events therefore let FunctionAnalyzer and the other normal consumers decide.
+    std::size_t validated_target_index{};
+    for (const Address target : validated_subroutine_targets) {
+        if (cancellation.is_cancelled()) {
+            cancelled = true;
+            break;
+        }
+        ++validated_target_index;
+        if (!context.instructions().contains(target)) {
+            const std::size_t previously_disassembled = subroutine_instructions_disassembled;
+            const DisassemblyFlowProgressHandler report_target_progress =
+                [&](const DisassemblyFlowProgress& progress) {
+                    context.report_analyzer_work_progress(AnalyzerWorkProgressSnapshot{
+                        .analyzer = "Reference",
+                        .phase = "disassembling validated operand code targets",
+                        .completed = validated_target_index,
+                        .total = validated_subroutine_targets.size(),
+                        .instructions_examined = previously_disassembled + progress.instructions_decoded,
+                        .references_examined = references_attempted,
+                        .functions_examined = context.functions().size(),
+                    });
+                };
+            subroutine_instructions_disassembled +=
+                context.disassemble_flow(target, &cancellation, report_target_progress);
+        }
+    }
+    instructions_skipped_by_scope = context.instructions().size() - scoped_instructions;
     span.attribute("recode.analyzer.broad_rescan", broad_rescan);
     span.attribute("recode.analyzer.scoped_instructions", static_cast<std::int64_t>(scoped_instructions));
     span.attribute("recode.analyzer.instructions_skipped_by_scope",
                    static_cast<std::int64_t>(instructions_skipped_by_scope));
     span.attribute("recode.analyzer.memory_operands_inspected", static_cast<std::int64_t>(memory_operands_inspected));
+    span.attribute("recode.analyzer.address_operands_inspected", static_cast<std::int64_t>(address_operands_inspected));
     span.attribute("recode.analyzer.concrete_memory_operands", static_cast<std::int64_t>(concrete_memory_operands));
     span.attribute("recode.analyzer.printed_operand_fallbacks", static_cast<std::int64_t>(printed_operand_fallbacks));
     span.attribute("recode.analyzer.operand_resolution_failures", static_cast<std::int64_t>(operand_resolution_failures));
@@ -425,8 +881,26 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
     span.attribute("recode.analyzer.external_call_references", static_cast<std::int64_t>(external_call_references));
     span.attribute("recode.analyzer.references_attempted", static_cast<std::int64_t>(references_attempted));
     span.attribute("recode.analyzer.references_added", static_cast<std::int64_t>(references_added));
+    span.attribute("recode.analyzer.subroutine_candidates", static_cast<std::int64_t>(subroutine_candidates));
+    span.attribute("recode.analyzer.subroutine_proofs_attempted",
+                   static_cast<std::int64_t>(subroutine_proofs_attempted));
+    span.attribute("recode.analyzer.subroutine_proofs_rejected",
+                   static_cast<std::int64_t>(subroutine_proofs_rejected));
+    span.attribute("recode.analyzer.subroutine_data_access_rejections",
+                   static_cast<std::int64_t>(subroutine_data_access_rejections));
+    span.attribute("recode.analyzer.subroutine_calculation_rejections",
+                   static_cast<std::int64_t>(subroutine_calculation_rejections));
+    span.attribute("recode.analyzer.subroutine_existing_code_rejections",
+                   static_cast<std::int64_t>(subroutine_existing_code_rejections));
+    span.attribute("recode.analyzer.subroutine_instructions_proven",
+                   static_cast<std::int64_t>(subroutine_instructions_proven));
+    span.attribute("recode.analyzer.subroutine_instructions_disassembled",
+                   static_cast<std::int64_t>(subroutine_instructions_disassembled));
     span.attribute("recode.analyzer.cancelled", cancelled);
-    const auto outcome = cancelled ? "cancelled" : references_added != 0U ? "references_added" : "no_reference_changes";
+    const auto outcome = cancelled ? "cancelled"
+                                   : references_added != 0U || subroutine_instructions_disassembled != 0U
+                                         ? "references_or_subroutine_code_added"
+                                         : "no_reference_changes";
     span.result(outcome);
     telemetry::log(cancelled ? telemetry::Severity::warning
                              : references_added != 0U ? telemetry::Severity::info : telemetry::Severity::debug,
@@ -436,6 +910,12 @@ void ReferenceAnalyzer::analyze(AnalysisContext& context, std::span<const Analys
                                                static_cast<std::int64_t>(references_attempted)},
                               telemetry::Field{"recode.analyzer.references_added",
                                                static_cast<std::int64_t>(references_added)},
+                              telemetry::Field{"recode.analyzer.subroutine_candidates",
+                                               static_cast<std::int64_t>(subroutine_candidates)},
+                              telemetry::Field{"recode.analyzer.subroutine_proofs_attempted",
+                                               static_cast<std::int64_t>(subroutine_proofs_attempted)},
+                              telemetry::Field{"recode.analyzer.subroutine_instructions_disassembled",
+                                               static_cast<std::int64_t>(subroutine_instructions_disassembled)},
                               telemetry::Field{"recode.analyzer.pcode_resolution_failures",
                                                static_cast<std::int64_t>(pcode_resolution_failures)}});
 }

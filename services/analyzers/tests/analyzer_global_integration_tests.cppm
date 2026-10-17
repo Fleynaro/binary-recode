@@ -470,7 +470,16 @@ TEST(AnalyzerGlobalIntegrationTest, RunsCompleteBuiltinPipelineAndRemainsStable)
         repeated.errors.begin(), repeated.errors.end(), std::string{},
         [](std::string left, const std::string& right) { return left.empty() ? right : left + "; " + right; });
     EXPECT_TRUE(repeated.errors.empty());
-    EXPECT_EQ(fingerprint(context), before_repeat);
+    const auto after_repeat = fingerprint(context);
+    EXPECT_EQ(after_repeat.functions, before_repeat.functions) << "Function state changed during re-analysis.";
+    EXPECT_EQ(after_repeat.data, before_repeat.data) << "Data/alignment state changed during re-analysis.";
+    EXPECT_EQ(after_repeat.references, before_repeat.references) << "Reference state changed during re-analysis.";
+    EXPECT_EQ(after_repeat.strings, before_repeat.strings) << "String state changed during re-analysis.";
+    EXPECT_EQ(after_repeat.symbols, before_repeat.symbols) << "Symbol state changed during re-analysis.";
+    EXPECT_EQ(after_repeat.bookmarks, before_repeat.bookmarks) << "Bookmark state changed during re-analysis.";
+    EXPECT_EQ(after_repeat.tables, before_repeat.tables) << "Address-table state changed during re-analysis.";
+    EXPECT_EQ(after_repeat.media, before_repeat.media) << "Embedded-media state changed during re-analysis.";
+    EXPECT_EQ(after_repeat.constants, before_repeat.constants) << "Constant state changed during re-analysis.";
     EXPECT_TRUE(has_unique_references(context));
     EXPECT_FALSE(has_overlapping_functions(context));
 }
