@@ -3046,3 +3046,41 @@ Continue P8/G06 by validating a recursive call component that has both a grounde
 #### Final Outcome
 - Added a reviewed recursive memory regression and categorized Markdown report. The call-output query preserves `0x77` and `0x99` under distinct paths, marks the result partial with `no_dominating_exact_store`, and does not claim finite alternatives exhaust the unbounded recursive case. Shared-memory traversal shows both writers and the caller's LOAD with an explicit `global_memory_order_unknown` frontier.
 - The focused test, full Global DFG suite, Mermaid validation, and diff check pass. This closes a conservative mixed-alternative regression slice only; it does not implement the general iterative recursive value/memory SCC solver or complete the Program Semantic Model. Commit this checkpoint and continue with the remaining P8/P0-P12 gates.
+
+### Milestone start 2026-10-17 18:45 UTC - durable identity gate audit
+
+#### Task Statement
+Continue the Program Semantic Model plan by auditing P1's durable source identity and node-kind-safe lookup gates against the current Core contracts, implementation, and tests. Identify any unproven invariant, add or fix focused coverage where needed, and update the live gate only when its acceptance evidence is complete.
+
+#### Execution Timeline
+- 2026-10-17 18:45:07 UTC: Started the P1 identity audit after committing `f0e0967f`.
+- 18:45-18:46 UTC: Inspected P1 requirements, Core identity/build contracts, canonical function/model digest code, lookup validation, and existing identity/reload/cancellation tests.
+- 18:46-18:48 UTC: Extended the loop-carried pointer PHI regression to prove the back-edge value really depends on its own PHI and that a stable PHI reference resolves after portable snapshot reload.
+- 18:46-18:48 UTC: Rebuilt the affected Class Recovery target and ran the focused CTest path; the build took about 92 seconds and both registered tests passed.
+- 18:48 UTC: Ran the target GoogleTest directly, then ran the identity, portable reload, cancellation, and PHI cases together (8/8 passed).
+- 18:49-18:50 UTC: Updated the live P1 checklist to distinguish verified base coverage from the durable-anchor and manifest work that remains open; ran `git diff --check`.
+
+#### Implementation Details
+- Existing Core contracts already provide a PSM model, query surface, bounded build policy, cancellation callback, typed errors, and content-qualified source references. The implementation computes a versioned function content digest from schema, Low P-code, CFG edges, memory accesses, and ABI/effect profiles; sorted lookup keys include the function content and `SemanticNodeKind`.
+- Existing tests cover independent service instances and graph-install order, portable snapshot reload, stale body rejection, overlapping operation/value numeric IDs, ABI/effect profile invalidation, and cancellation without publishing a partial staging model.
+- Extended [`class_recovery_stress_tests.cppm`](../services/class-recovery/tests/class_recovery_stress_tests.cppm) so the loop-carried pointer fixture proves its back-edge PHI input flows through a stride addition that consumes the PHI itself. The test now reloads the portable graph into fresh service instances, compares function/model identities, and verifies the previously issued PHI reference is still present.
+- Updated [`RECODE_PROGRAM_SEMANTIC_MODEL_DESIGN.md`](../todo/class-recovery/RECODE_PROGRAM_SEMANTIC_MODEL_DESIGN.md) to record only the verified P1 sub-gates and keep the full gate open. Remaining identity work includes module/image-relative identity, explicit operation/value/PHI/edge/global-storage anchors, collision-verification material, a complete reproducibility manifest, a true process-boundary check, and relocated-image remapping.
+
+#### Problems and Resolutions
+- No implementation failure remained. The audit found that current durability is content-qualified and survives independent service reconstruction, but it is not yet ASLR-independent and it does not retain enough canonical material to verify a digest collision. The current Global DFG inventory also does not expose the module image mapping needed to derive an RVA; these requirements remain explicitly open rather than being represented by the existing absolute-address digest as complete.
+
+#### Validation
+- `.\build.bat class_recovery --test --snapshot-mode=verify --gtest_filter=ClassRecoveryStress.LoopCarriedPointerPhiKeepsFieldEvidenceAndTerminates` — build completed in about 92.4 s; CTest ran `class_recovery_tests` and `class_recovery_mermaid_validation`, 2/2 passed (CTest total 14.90 s). The command reconfigured because the changed module had to be recompiled; installed dependencies were already present.
+- `.\build\services\class-recovery\tests\class_recovery_tests.exe --gtest_filter=ClassRecoveryStress.LoopCarriedPointerPhiKeepsFieldEvidenceAndTerminates` — 1/1 passed in 0.29 s wall time.
+- `.\build\services\class-recovery\tests\class_recovery_tests.exe --gtest_filter=ClassRecoveryIdentityTest.*:ClassRecoverySnapshotTest.ReloadingGraphAndSemanticCachesPreservesContentAndRejectsStaleBodies:ClassRecoveryMutationTest.MidBuildCancellationPreservesPreviousGeneration:ClassRecoveryStress.LoopCarriedPointerPhiKeepsFieldEvidenceAndTerminates` — 8/8 passed in 0.55 s wall time.
+- `git diff --check` — passed in 0.35 s; Git reported only the repository's LF-to-CRLF working-copy notices.
+- The full Class Recovery suite and unrelated project suites were not rerun; this milestone changed one existing stress test and P1 plan tracking, so focused identity, reload, cancellation, and loop-cycle validation was used.
+
+#### Performance and Process Reflection
+- Total wall-clock duration was about 4m55s (18:45:07-18:50:02 UTC). Estimated breakdown: roughly 1m35s investigation, 45s editing and report/plan updates, 1m33s build/test waiting, and about 1m02s review and orchestration; these phase estimates overlap slightly with tool output and are approximate.
+- Validation commands: one focused wrapper build/test, two direct GoogleTest invocations (1 and 8 cases), and one diff check. The affected feature build was necessary because the stress module changed; direct tests gave visible case-level evidence after CTest.
+- The wrapper reconfigured the existing CMake tree and rebuilt the feature dependency chain (about 29 Ninja steps), taking longer than the actual test cases. No package downloads, retries, agent conflicts, worktree conflicts, or duplicated implementation occurred.
+- A future P1 pass should add the missing source-image identity inputs before attempting module-relative anchors; deriving RVAs from absolute addresses without authoritative image mapping would create unsound identity.
+
+#### Final Outcome
+- P1 now has an explicit regression for hashing and reloading a real cyclic PHI, and the existing node-kind, stale-reference, ordering, reload, profile, and cancellation evidence was audited. The P1 gate remains open because complete image-relative anchors, collision evidence, and the source/data/profile/rule/policy manifest are not implemented. This checkpoint is ready to preserve before continuing with the remaining P1 work.

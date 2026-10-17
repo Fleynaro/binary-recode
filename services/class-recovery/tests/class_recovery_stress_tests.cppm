@@ -2521,6 +2521,36 @@ TEST(ClassRecoveryStress, LoopCarriedPointerPhiKeepsFieldEvidenceAndTerminates) 
     ASSERT_EQ(pointer_phi->inputs.size(), 2U);
     ASSERT_EQ(pointer_phi->phi_incoming_edges.size(), 2U);
     EXPECT_NE(pointer_phi->phi_incoming_edges[0], pointer_phi->phi_incoming_edges[1]);
+    const auto back_edge_slot = std::ranges::find_if(
+        pointer_phi->phi_incoming_edges, [&](GlobalDfgId incoming_edge) {
+            return std::ranges::any_of((*graph)->cfg_edges, [&](const GlobalDfgCfgEdge& edge) {
+                return edge.id == incoming_edge && edge.is_back_edge;
+            });
+        });
+    ASSERT_NE(back_edge_slot, pointer_phi->phi_incoming_edges.end());
+    const auto back_edge_index = static_cast<std::size_t>(
+        std::distance(pointer_phi->phi_incoming_edges.begin(), back_edge_slot));
+    ASSERT_LT(back_edge_index, pointer_phi->inputs.size());
+    const auto back_edge_value = std::ranges::find((*graph)->values, pointer_phi->inputs[back_edge_index],
+                                                   &GlobalDfgValue::id);
+    ASSERT_NE(back_edge_value, (*graph)->values.end());
+    ASSERT_TRUE(back_edge_value->defining_operation);
+    const auto back_edge_copy = std::ranges::find((*graph)->operations, *back_edge_value->defining_operation,
+                                                  &GlobalDfgOperation::id);
+    ASSERT_NE(back_edge_copy, (*graph)->operations.end());
+    ASSERT_EQ(back_edge_copy->low_pcode.opcode, PcodeOpcode::copy);
+    ASSERT_EQ(back_edge_copy->inputs.size(), 1U);
+    const auto advanced_pointer = std::ranges::find((*graph)->values, back_edge_copy->inputs.front(),
+                                                    &GlobalDfgValue::id);
+    ASSERT_NE(advanced_pointer, (*graph)->values.end());
+    ASSERT_TRUE(advanced_pointer->defining_operation);
+    const auto stride_add = std::ranges::find((*graph)->operations, *advanced_pointer->defining_operation,
+                                              &GlobalDfgOperation::id);
+    ASSERT_NE(stride_add, (*graph)->operations.end());
+    ASSERT_EQ(stride_add->low_pcode.opcode, PcodeOpcode::int_add);
+    ASSERT_FALSE(stride_add->inputs.empty());
+    EXPECT_EQ(stride_add->inputs.front(), pointer_phi->id)
+        << "The back-edge value depends on the PHI itself, so source provenance contains a real cyclic value flow.";
     const auto back_edge_count = std::ranges::count_if((*graph)->cfg_edges, [&](const GlobalDfgCfgEdge& edge) {
         return edge.id == pointer_phi->phi_incoming_edges[0] || edge.id == pointer_phi->phi_incoming_edges[1]
                    ? edge.is_back_edge
@@ -2531,6 +2561,14 @@ TEST(ClassRecoveryStress, LoopCarriedPointerPhiKeepsFieldEvidenceAndTerminates) 
     const auto model_result = semantic_service->build(*global_dfg, "stress-loop-carried-pointer-v1");
     ASSERT_TRUE(model_result) << model_result.error().message;
     const auto& model = **model_result;
+    const auto phi_occurrence = std::ranges::find_if(model.occurrences, [&](const SemanticOccurrence& occurrence) {
+        return occurrence.function_index == 0U && occurrence.kind == SemanticNodeKind::value &&
+               occurrence.local_id == pointer_phi->id;
+    });
+    ASSERT_NE(phi_occurrence, model.occurrences.end());
+    const auto stable_phi = stable_node_reference(
+        model, static_cast<std::uint32_t>(std::distance(model.occurrences.begin(), phi_occurrence)));
+    ASSERT_TRUE(stable_phi) << stable_phi.error().message;
     EXPECT_LT(model.statistics.pointer_propagation_depth, 32U)
         << "The cyclic value relation must be summarized with bounded work, not recursively unfolded.";
     const auto loop_field = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& field) {
@@ -2547,6 +2585,25 @@ TEST(ClassRecoveryStress, LoopCarriedPointerPhiKeepsFieldEvidenceAndTerminates) 
     EXPECT_TRUE(std::ranges::any_of(model.frontiers, [](const SemanticFrontier& frontier) {
         return frontier.reason == "field_guard_unresolved";
     }));
+
+    // Portable graph reload allocates a fresh service graph revision, while the content-qualified PHI identity must
+    // stay reusable because the function digest hashes canonical operations and CFG records without walking SSA.
+    const auto graph_snapshot = global_dfg->save_portable_snapshot();
+    ASSERT_TRUE(graph_snapshot) << graph_snapshot.error().message;
+    auto reloaded_global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    ASSERT_TRUE(reloaded_global_dfg->load_portable_snapshot(*graph_snapshot));
+    auto reloaded_semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto reloaded_model = reloaded_semantic_service->build(
+        *reloaded_global_dfg, "stress-loop-carried-pointer-v1");
+    ASSERT_TRUE(reloaded_model) << reloaded_model.error().message;
+    EXPECT_EQ((*reloaded_model)->functions.front().function_content_id,
+              model.functions.front().function_content_id);
+    EXPECT_EQ((*reloaded_model)->model_id, model.model_id)
+        << "A PHI cycle must not make durable identity depend on recursive value hashing or process-local revisions.";
+    const auto reloaded_phi = reloaded_semantic_service->explain(**reloaded_model, *stable_phi);
+    ASSERT_TRUE(reloaded_phi) << reloaded_phi.error().message;
+    EXPECT_TRUE(reloaded_phi->source_present)
+        << "A stable reference to the loop PHI must resolve after a fresh service reload.";
 
     const std::vector<SemanticReportFunction> report_functions{{
         input, *graph,

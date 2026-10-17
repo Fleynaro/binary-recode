@@ -1201,11 +1201,13 @@ Each milestone is a reviewable implementation unit with comments, in-place READM
 
 ### P1 — Contracts and durable source identities
 
-- [ ] Add Core PSM identities, model/query/policy contracts and service build registration.
-- [ ] Implement G01 canonical anchors and node-kind-safe source lookup.
-- [ ] Specify source/data/profile/rule/policy manifest and cancellation/error contracts.
+- [x] Add the base Core PSM model, query, and build-policy contracts and register the service and its tests.
+- [x] Provide deterministic function/content digests and node-kind-qualified lookup for the current content-qualified local-node references (G01 baseline).
+- [ ] Complete the durable anchor hierarchy with module/image-relative function anchors, explicit operation/value/PHI/edge/global-storage anchors, and retained collision-verification material.
+- [ ] Persist a complete source/data/profile/rule/build-policy manifest; current digests include machine/profile inputs, but the model does not expose a complete reproducibility manifest.
+- [x] Define and test cancellation and typed build/query error outcomes without publishing a cancelled staging generation.
 
-**Gate:** across-process/order/reload identity tests pass; stale references reject and PHI cycles do not recurse in hashing.
+**Gate:** existing tests prove identity across independent service instances, install order, and portable snapshot reload; reject stale content and distinguish overlapping node namespaces; and resolve a stable PHI reference after hashing a cyclic value flow. The strict gate remains open until a true process-boundary determinism check, relocated-image remapping, complete durable anchors, collision evidence, and reproducibility manifest are implemented and tested.
 
 ### P2 — Coherent Global DFG sessions and program access
 
