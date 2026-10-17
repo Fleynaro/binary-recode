@@ -113,6 +113,32 @@ and workflow timing.
 T06 adds [`input_manifest.cppm`](../runtime/project/input_manifest.cppm), which captures the primary executable into the T05 immutable object store and publishes a checksummed manifest binding the exact source digest and size to its PE loader/mapping facts. Legacy projects capture bytes from their known path on first load; portable projects restore verified bytes from the immutable object after the original path disappears. Reopening rejects a changed original file, verifies object integrity, and preserves the old locator only as provenance. Project loading, resource currentness, and compatibility analysis now read the verified materialization. Large PE inputs (16 MiB and above) retain their source bytes in a read-only OS mapping rather than a second complete heap copy. The manifest distinguishes section file-backed bytes from zero-fill and records relocations/preferred base without claiming that this loader applies relocations or project patches.
 
 Coverage includes source deletion followed by session reopen and analysis, same-size mutation rejection, corrupted-object rejection, sparse section tails, and copied-project portability. The required final serial backend gate passed 62/62; CTest took 249.04 seconds. One earlier final-code attempt was 61/62 due a timing-sensitive debugger pause timeout; the isolated debugger case and subsequent full gate passed. Details, all retries, logs, and timing estimates are in the [T06 execution report](2026-10-17_02-42-34_t06-pin-capture-binary-artifacts.md). T06 is complete in the scoped commit `storage(input): pin and capture binary artifacts`.
+
+## T07 Completion Summary
+
+T07 adds [`instruction_chunk.cppm`](../runtime/storage/listing/instruction_chunk.cppm) and
+[`instruction_chunk_directory.cppm`](../runtime/storage/listing/instruction_chunk_directory.cppm): deterministic
+version-one 256 KiB aligned scopes, full-width address deltas, context intervals, ambiguity/provenance, sparse masks
+and typed extension facts, exact/range/overlap lookup, candidate-safe context validation, and immutable scope
+replacement/partial repair. The format caps records at 200,000, context values and expanded text at explicit bounds,
+one instruction at 1 MiB, and the complete chunk at 64 MiB. Tests include 100,001 entries, 300-byte instruction
+lengths, interleaved context intervals, malformed offsets, unsupported versions, repairs, and parity against the
+legacy listing event on a real PE executable. The real decoder identity binds the SLA digest and versioned PE/Sleigh
+adapter tokens. Durable directory publication and replay integration remain T08 responsibilities.
+
+The standalone benchmark compares delta/fixed-width starts and AoS/SoA layouts, and raw/LZ4/Zstandard packs for
+100,001 synthetic records and 153,734 decoded instructions from a real PE slice. In the final single run, delta layouts
+used 200,002 bytes for synthetic records and 307,469 bytes for the PE sample, versus 800,008 and 1,229,872 bytes for
+fixed-width offsets. The complete measured chunks ranged from 1,009,058 to 1,712,342 uncompressed bytes. LZ4 and
+Zstandard reduced the synthetic pack to 8,128 and 5,338 bytes; on the PE sample they used 203,216 and 102,759 bytes.
+These are one-run measurements, not production codec defaults; the benchmark JSON and the full metric table are in
+[`tests/storage_scaling/README.md`](../tests/storage_scaling/README.md).
+
+The final serial backend gate passed 62/62; CTest took 250.74 seconds and the complete `build.bat all --test`
+command took 7 minutes 2.8 seconds. The scoped commit subject is
+`storage(listing): define and verify instruction chunks`. Implementation details, every failed attempt, focused
+validation, benchmark measurements, and process timing are in the [T07 execution report]
+(2026-10-17_03-29-16_t07-instruction-chunk-format.md).
 ## Problems and Resolutions
 
 - The first focused build attempts exposed source-structure and test-cleanup errors; these were fixed within T00 and
@@ -144,6 +170,7 @@ Coverage includes source deletion followed by session reopen and analysis, same-
 - `cmd /c build.bat all --test` — exit code 0; full backend CTest suite passed 62/62 tests. CTest reported 247.78
   seconds total test time; the complete command took an estimated 9 minutes 4 seconds including the full build.
 - `ctest --test-dir build -N` — after the full build, listed 62 registered tests with no missing-executable warnings.
+- T07 final `cmd /c "set CTEST_PARALLEL_LEVEL=1&& build.bat all --test > build\t07-full-backend-test-final.log 2>&1"` passed all 62 tests. CTest reported 250.74 seconds; log creation-to-close time was 7 minutes 2.8 seconds. The focused runtime suite passed 1/1, and the standalone real-PE/layout/codec benchmark passed after byte-for-byte reconstruction checks.
 - `git diff --check` — passed during final review; the check will be repeated after the task reports are staged.
 - `cmd /c build.bat runtime --test` — T01 focused runtime gate passed twice, with `recode_runtime_tests` 1/1 each
   time. The latest run took 36.9 seconds including build/reconfiguration, and CTest reported 5.85 seconds.
@@ -219,4 +246,4 @@ and retry costs are in
 
 ## Final Outcome
 
-T00-T06 are complete in scoped commits, each with a dedicated execution report and full backend validation. T07-T26 remain outstanding.
+T00-T07 are complete in scoped commits, each with a dedicated execution report and full backend validation. T08-T26 remain outstanding.

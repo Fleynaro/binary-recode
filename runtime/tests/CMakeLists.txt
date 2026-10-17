@@ -8,6 +8,7 @@ if(BUILD_TESTING)
             event_history_description_tests.cppm
             event_projection_runtime_tests.cppm
             event_store_runtime_tests.cppm
+            instruction_chunk_tests.cppm
             object_store_runtime_tests.cppm
             external_input_currentness_tests.cppm
             fixed_result_analyzer.cppm
@@ -17,11 +18,13 @@ if(BUILD_TESTING)
             runtime_tests.cppm
             worker_pool_runtime_tests.cppm
     )
-    target_link_libraries(recode_runtime_tests PRIVATE ReCode::Runtime ReCode::Observability ReCode::TestReportSnapshots GTest::gtest_main)
+    target_link_libraries(recode_runtime_tests PRIVATE ReCode::Runtime ReCode::PeLoader ReCode::SleighRuntime
+        ReCode::Observability ReCode::TestReportSnapshots GTest::gtest_main)
     target_compile_features(recode_runtime_tests PRIVATE cxx_std_23)
     target_compile_definitions(recode_runtime_tests PRIVATE
         RECODE_RUNTIME_TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
         RECODE_RUNTIME_TEST_OUTPUT_DIR="${CMAKE_BINARY_DIR}/test-reports/runtime"
+        RECODE_INSTRUCTION_CHUNK_SELF_PATH="$<TARGET_FILE:recode_runtime_tests>"
     )
     add_test(NAME recode_runtime_tests COMMAND recode_runtime_tests)
     # Bound persistence fixtures that launch a child process or exercise recovery from incomplete writes.

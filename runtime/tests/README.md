@@ -16,10 +16,13 @@ This directory owns focused GoogleTest coverage for runtime worker, event, persi
 - [`analysis_input_tests.cppm`](analysis_input_tests.cppm) covers bounded analyzer inputs, deterministic work keys, safe result reuse, concurrent coalescing, failure, and cancellation.
 - [`external_input_currentness_tests.cppm`](external_input_currentness_tests.cppm) verifies artifact digest and decoder-identity checks.
 - [`event_history_description_tests.cppm`](event_history_description_tests.cppm) verifies bounded event-history summaries and payload handling.
+- [`instruction_chunk_tests.cppm`](instruction_chunk_tests.cppm) verifies compact scope round trips, candidate/context
+  invariants, length and mask overrides, malformed-input rejection, replacement/repair, and legacy listing parity on
+  a real PE executable.
 
 ## Build and dependencies
 
-[`CMakeLists.txt`](CMakeLists.txt) registers all module interfaces in the `recode_runtime_tests` executable. The target depends on the runtime, observability, test-report snapshot, and GoogleTest targets; runtime implementation dependencies are declared by [`../CMakeLists.txt`](../CMakeLists.txt). Build configuration is inherited from the repository root [`../../CMakeLists.txt`](../../CMakeLists.txt) and the [`../../build.bat`](../../build.bat) wrapper.
+[`CMakeLists.txt`](CMakeLists.txt) registers all module interfaces in the `recode_runtime_tests` executable. The target depends on the runtime, PE loader, Sleigh runtime, observability, test-report snapshot, and GoogleTest targets; runtime implementation dependencies are declared by [`../CMakeLists.txt`](../CMakeLists.txt). Build configuration is inherited from the repository root [`../../CMakeLists.txt`](../../CMakeLists.txt) and the [`../../build.bat`](../../build.bat) wrapper.
 
 From the repository root, compile and run this focused suite with:
 

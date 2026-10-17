@@ -29,6 +29,21 @@ target_compile_definitions(recode_projection_apply_benchmark PRIVATE
     RECODE_STORAGE_SCALE_OUTPUT_DIR="${CMAKE_BINARY_DIR}/test-reports/storage-scaling"
 )
 
+add_executable(recode_instruction_chunk_benchmark instruction_chunk_benchmark.cpp)
+target_link_libraries(recode_instruction_chunk_benchmark PRIVATE
+    ReCode::Runtime
+    ReCode::PeLoader
+    ReCode::SleighRuntime
+    recode_storage_scale_fixture
+    Psapi
+)
+target_compile_features(recode_instruction_chunk_benchmark PRIVATE cxx_std_23)
+target_compile_definitions(recode_instruction_chunk_benchmark PRIVATE
+    RECODE_STORAGE_SCALE_OUTPUT_DIR="${CMAKE_BINARY_DIR}/test-reports/storage-scaling"
+    RECODE_STORAGE_SCALE_BUILD_CONFIG="$<CONFIG>"
+    RECODE_INSTRUCTION_CHUNK_BENCH_SELF_PATH="$<TARGET_FILE:recode_instruction_chunk_benchmark>"
+)
+
 if(BUILD_TESTING)
     find_package(GTest CONFIG REQUIRED)
     add_executable(storage_scale_fixture_tests)

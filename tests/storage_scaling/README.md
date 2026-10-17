@@ -25,6 +25,9 @@ runner builds bounded batches instead of retaining a full generated workload in 
 - [`projection_apply_benchmark.cpp`](projection_apply_benchmark.cpp) compares batch staging against populated model
   size while concurrent checkpoint reads observe only complete revision boundaries. It records sampled working-set,
   apply-time, and checkpoint-latency measurements as build-tree JSON.
+- [`instruction_chunk_benchmark.cpp`](instruction_chunk_benchmark.cpp) compares delta-coded and fixed-width starts in
+  array-of-structures and structure-of-arrays layouts, then measures raw, LZ4, and Zstandard packs for both a
+  100,001-record synthetic scope and instructions decoded from the benchmark executable's real PE image.
 - [`CMakeLists.txt`](CMakeLists.txt) builds the fixture library, standalone benchmark, and CTest fixture suite.
 
 The projection apply measurement populates a large symbol model, then changes a bounded number of existing rows while
@@ -36,9 +39,11 @@ with a full-model-sized population.
 ## Build, dependencies, and tests
 
 The parent test directory is [`../CMakeLists.txt`](../CMakeLists.txt), which is included from the root
-[`../../CMakeLists.txt`](../../CMakeLists.txt). The fixture depends on `ReCode::Core`; the benchmark also links
-`ReCode::Runtime` and Windows `Psapi`; fixture tests use the project's GoogleTest dependency. Build configuration and
-vcpkg dependencies are inherited from the repository root and [`../../build.bat`](../../build.bat);
+[`../../CMakeLists.txt`](../../CMakeLists.txt). The fixture depends on `ReCode::Core`; the event, projection, and
+instruction-chunk benchmarks link `ReCode::Runtime` and Windows `Psapi`. The instruction-chunk benchmark also links
+`ReCode::PeLoader` and `ReCode::SleighRuntime` to decode a real executable slice. Fixture tests use the project's
+GoogleTest dependency. Build configuration and vcpkg dependencies are inherited from the repository root and
+[`../../build.bat`](../../build.bat);
 [`build.bat`](build.bat) selects the focused benchmark and fixture-test targets.
 
 The deterministic generator checks run as part of the backend test suite:
@@ -162,6 +167,52 @@ Use `--mode=all` to run both measurements for one size. The SQLite comparison re
 keys and samples both recent-cache hits and older indexed lookups; it does not prove the recovery, repair, or
 transaction protocol needed for a production durable index. The RAM byte estimate is a lower bound that excludes
 allocator node overhead, while the SQLite measurement is the actual database file size after close.
+
+### Instruction-chunk layout and codec benchmark
+
+The instruction-chunk runner uses a fixed 256 KiB logical address scope and 64 KiB independently decodable object
+segments. It first compares delta-varint versus bounded 32-bit offsets and AoS versus SoA for record starts and
+lengths; those layout figures intentionally exclude chunk identity, masks, context intervals, and extension metadata.
+It then measures the complete canonical version-one chunk through the production object store with raw, LZ4, and
+Zstandard codecs. Each codec case checks publication, full integrity verification, 64 deterministic random 64-byte
+range reads, one complete sequential reconstruction, and a one-record scope replacement that republishes a new
+immutable object. JSON records encode and scan times, update and write time, random p50/p95, stored and
+filesystem-allocated bytes, segment counts, and process working-set snapshots. Working-set values are
+process-wide observations, so use them to compare runs of the same executable rather than as isolated per-codec
+allocation totals.
+
+```powershell
+..\..\build.bat storage_scaling
+..\..\build\tests\storage_scaling\recode_instruction_chunk_benchmark.exe
+```
+
+The executable synthesizes 100,001 non-contiguous boundaries with context intervals, sparse masks, variable lengths,
+and tagged flow facts. Its second workload loads its own PE image, decodes one executable slice with the compiled
+x86-64 Sleigh specification, and records the resulting boundaries. Results are emitted under
+`build/test-reports/storage-scaling/instruction-chunks-*/instruction-chunk-benchmark.json`. This is an opt-in
+measurement, not a production codec-selection or format-layout switch.
+
+One Windows x64 run of the T07 implementation produced the following record-layout sizes. Except for the first
+scope-relative address, the delta and length fields used one byte each in these workloads; the 32-bit layouts use
+eight bytes per row.
+
+| Dataset | Instructions | Delta AoS / SoA | Fixed AoS / SoA |
+| --- | ---: | ---: | ---: |
+| Synthetic | 100,001 | 200,002 B | 800,008 B |
+| Real PE slice | 153,734 | 307,469 B | 1,229,872 B |
+
+The same run measured complete chunks with 64 KiB object segments. These are single-run timings and filesystem
+allocation sizes from this build; use the emitted JSON for every field and repeat runs before choosing production
+defaults.
+
+| Dataset | Codec | Stored / allocated bytes | Write / update ms | Random 64 B p95 | Sequential read ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Synthetic | Raw | 1,009,679 / 1,011,712 | 14.96 / 68.97 | 226.4 µs | 1.10 |
+| Synthetic | LZ4 | 8,128 / 8,192 | 8.94 / 60.49 | 174.9 µs | 0.60 |
+| Synthetic | Zstandard | 5,338 / 8,192 | 9.74 / 62.36 | 184.5 µs | 0.70 |
+| Real PE slice | Raw | 1,713,315 / 1,716,224 | 23.20 / 89.81 | 195.6 µs | 1.83 |
+| Real PE slice | LZ4 | 203,216 / 204,800 | 17.68 / 89.57 | 201.3 µs | 1.69 |
+| Real PE slice | Zstandard | 102,759 / 106,496 | 20.23 / 96.14 | 285.6 µs | 2.18 |
 
 ## Navigation
 
