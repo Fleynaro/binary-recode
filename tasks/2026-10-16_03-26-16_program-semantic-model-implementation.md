@@ -3002,3 +3002,47 @@ Continue P8/G10 by testing one call whose installed target is explicitly marked 
 #### Final Outcome
 - Known no-return direct calls with provider-supplied exceptional continuations now have explicit combined contract coverage: the normal call-return edge is removed while the unknown exceptional route and terminal no-return edge remain distinct through snapshot reload. Telemetry counts both edge categories, and the full Global DFG suite passes.
 - This closes only one G10 transfer-combination case. General exception typing/unwind semantics, arbitrary machine alias behavior, iterative recursive value/memory SCC solving, and the overall PSM remain incomplete. Commit this test/documentation checkpoint before continuing.
+
+### Milestone start 2026-10-17 18:32 UTC - recursive memory writes with grounded exits
+
+#### Task Statement
+Continue P8/G06 by validating a recursive call component that has both a grounded terminating path and a memory-writing recursive path. The analysis must preserve known reachable write alternatives, keep unmodeled recursive depth conservative, and never claim caller memory is preserved after a reachable write. Extend the resolver only if the test demonstrates a correctness or completeness gap, and record the bound precisely.
+
+#### Execution Timeline
+- 18:32 UTC: Started after committing the no-return/exception continuation checkpoint `f951f094`; selected the recursive memory-value case as the next P8 gap.
+- 18:33-18:35 UTC: Inspected the existing no-write recursive memory summary and authored a self-recursive RAM writer with a zero-case exit, one post-call STORE, and a caller seed/load.
+- 18:35-18:39 UTC: The first compile found an invalid test-side field lookup; after resolving the call's operation ID through its graph, the first execution exposed an overly strict expected-Unknown assertion. The resolver instead returned two exact values with an open result envelope.
+- 18:39-18:41 UTC: Inspected the generated Markdown diff, corrected its observed-result description, and rewrote the new golden after confirming the graph and partial memory-order frontier.
+- 18:41-18:44 UTC: Parsed the categorized memory reports, passed focused VERIFY, added explicit guard separation assertions, reran the focused test and the complete Global DFG suite, then reviewed whitespace and the final diff.
+
+#### Implementation Details
+- Added `RecursiveMemoryWriteRetainsGroundedBaseAndConservativeCycle` to [global_dfg_integration_tests.cppm](../../services/global_dfg/tests/global_dfg_integration_tests.cppm). It builds a machine-only self-recursive callee whose RCX==0 exit preserves caller memory and whose other path recurses without changing RCX, then writes `0x99`; the caller seeds the shared RAM slot with `0x77` and loads it after the call.
+- Assertions verify `resolve_call_output` retains both exact constants under separate guards, confines the `0x99` route to RCX!=0, and reports a partial envelope with a stable reason. A traversal rooted at the shared RAM interval reaches both writer functions and the post-call LOAD. Captured OTel spans include the public call-output query.
+- Added [RecursiveMemoryWriteRetainsGroundedBaseAndConservativeCycle.md](../../services/global_dfg/tests/reports/memory/RecursiveMemoryWriteRetainsGroundedBaseAndConservativeCycle.md). Its query observations show the two values and result reason; its final Mermaid traversal diagrams show writers, reader, and the global-memory order frontiers.
+- Updated the [Global DFG test guide](../../services/global_dfg/tests/README.md) and [PSM design plan](../../todo/class-recovery/RECODE_PROGRAM_SEMANTIC_MODEL_DESIGN.md). No production resolver change was justified by this fixture: it already preserves the known alternatives conservatively. General recursive value/memory SCC solving remains open.
+
+#### Problems and Resolutions
+- The first build took about 91 seconds, then failed because the test looked for `instruction_address` on `GlobalDfgCallBoundary`; that record owns an operation ID, while the address is on `GlobalDfgOperation`. The assertion now resolves the operation before reading its address.
+- The first executable test run rejected the absence of a `GlobalDfgValueKind::unknown` alternative even though the result was already partial and both concrete memory values were present. The fixture now checks the uncertainty envelope and reason instead of requiring an extra Unknown varnode; forcing one would not improve this exact mixed result.
+- The next VERIFY run differed from the baseline at the result-observation text. The baseline had been created by the prior run, whose nonfatal assertion still allowed report generation. The generated-vs-baseline diff showed only the outdated observation wording; after review, REWRITE and VERIFY both passed.
+- Switching snapshot modes triggered two CMake/vcpkg reconfigurations and broad module rebuild steps. All packages were already installed; no dependency was downloaded.
+
+#### Validation
+- Failed focused compile: `.\build.bat global_dfg --test --snapshot-mode=verify --gtest_filter=GlobalDfgLowPcodeReports.RecursiveMemoryWriteRetainsGroundedBaseAndConservativeCycle` (about 91 seconds; build failure before test execution due to the invalid call-boundary member access).
+- Failed focused execution after the compile fix: same filter, about 23.9 seconds total with CTest 0.45 seconds; the only failed assertion incorrectly required an Unknown alternative despite a partial result envelope.
+- Failed focused VERIFY after correcting the expected result shape: same filter, about 21.3 seconds total with CTest 0.11 seconds; only the newly generated observation text differed from the baseline created during the prior run.
+- Passed focused REWRITE: `.\build.bat global_dfg --test --snapshot-mode=rewrite --gtest_filter=GlobalDfgLowPcodeReports.RecursiveMemoryWriteRetainsGroundedBaseAndConservativeCycle` (about 61.5 seconds including reconfigure/rebuild; CTest 0.43 seconds).
+- Passed focused VERIFY after returning to VERIFY mode (same filter; about 61.0 seconds including reconfigure/rebuild; CTest 0.28 seconds).
+- Passed Mermaid validation: `node .\validate_mermaid_reports.mjs ..\..\..\..\build\test-reports\global_dfg\memory ..\..\..\global_dfg\tests\reports\memory` from `services/class-recovery/tests/mermaid_validation` (7.9 seconds; 120 diagrams across 12 reports parsed).
+- Passed focused VERIFY after adding base/recursive guard assertions (same filter; 26.3 seconds total; CTest 0.12 seconds).
+- Passed complete affected suite twice: `.\build.bat global_dfg --test --snapshot-mode=verify` (14.1 seconds total, CTest 11.39 seconds; then 12.95 seconds total, CTest 10.39 seconds).
+- Passed `git diff --check` (0.5 seconds; only line-ending notices). No class-recovery suite or full-project build ran because the milestone changed only Global DFG tests/reports/docs. No formatter or static analysis ran.
+
+#### Performance and Process Reflection
+- Wall-clock duration was about 11 minutes 41 seconds (18:32:38-18:44:19 UTC). Estimated command wait time was 5 minutes 20 seconds, including roughly 5 minutes 12 seconds in build/test commands and 8 seconds for Mermaid parsing; investigation, editing, report review, and documentation used the remaining approximately 6 minutes 20 seconds.
+- The focused test ran six times: one compile failure, one assertion failure caused by the test's expectation, one snapshot wording mismatch, and three passing executions (REWRITE, VERIFY, and the final guard-strengthened VERIFY). The full Global DFG suite ran twice and passed. Mermaid validation ran once. The two snapshot-mode changes each caused a broad incremental rebuild; this was the most expensive process overhead and was required to refresh and re-verify the golden.
+- No agents, parallel worktrees, merge conflicts, rebases, dependency changes, or duplicated implementation work were involved. A faster loop would have resolved call-boundary metadata ownership before writing the address assertion and distinguished an open result envelope from a mandatory Unknown alternative before the first executable run.
+
+#### Final Outcome
+- Added a reviewed recursive memory regression and categorized Markdown report. The call-output query preserves `0x77` and `0x99` under distinct paths, marks the result partial with `no_dominating_exact_store`, and does not claim finite alternatives exhaust the unbounded recursive case. Shared-memory traversal shows both writers and the caller's LOAD with an explicit `global_memory_order_unknown` frontier.
+- The focused test, full Global DFG suite, Mermaid validation, and diff check pass. This closes a conservative mixed-alternative regression slice only; it does not implement the general iterative recursive value/memory SCC solver or complete the Program Semantic Model. Commit this checkpoint and continue with the remaining P8/P0-P12 gates.

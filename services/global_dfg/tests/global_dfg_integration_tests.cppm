@@ -2858,6 +2858,176 @@ uint64_t recursive_C(uint64_t value) {
         false, {}, {}, std::move(traversal_origins));
 }
 
+/// Verifies a recursive memory writer keeps a terminating entry-state route beside its concrete post-call write.
+/// The unchanged recursive predicate can cycle indefinitely, so the resolver must retain an unresolved remainder.
+TEST(GlobalDfgLowPcodeReports, RecursiveMemoryWriteRetainsGroundedBaseAndConservativeCycle) {
+    constexpr std::uint64_t recursive_entry = 0x13800U;
+    constexpr std::uint64_t caller_entry = 0x13900U;
+    constexpr std::uint64_t shared_slot = 0x7800U;
+    constexpr std::uint64_t initial_value = 0x77U;
+    constexpr std::uint64_t recursive_value = 0x99U;
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto condition = storage("unique", 0x20U, 1U);
+    const auto loaded = storage("unique", 0x28U, 4U);
+    const auto memory_location = GlobalDfgLocation{storage("const", shared_slot, 4U), true,
+                                                   AddressSpaceId{"ram"}};
+
+    LowPcodeFixture recursive{"recursive_memory_update", recursive_entry};
+    recursive.emit(operation(PcodeOpcode::int_equal, condition, {rcx, storage("const", 0U, 8U)}));
+    recursive.cbranch("base_case", condition);
+    // The unchanged RCX intentionally leaves a real recursive cycle; a return from that cycle remains uncertain.
+    recursive.call(recursive_entry);
+    recursive.emit(operation(PcodeOpcode::store, std::nullopt,
+                             {storage("const", 1U, 8U), storage("const", shared_slot, 8U),
+                              storage("const", recursive_value, 4U)}, memory_space("ram")));
+    recursive.return_from_function();
+    recursive.label("base_case");
+    recursive.return_from_function();
+    const auto recursive_input = recursive.finish();
+
+    LowPcodeFixture caller{"recursive_memory_caller", caller_entry};
+    caller.emit(operation(PcodeOpcode::store, std::nullopt,
+                          {storage("const", 1U, 8U), storage("const", shared_slot, 8U),
+                           storage("const", initial_value, 4U)}, memory_space("ram")));
+    const auto call_address = caller.call(recursive_entry);
+    caller.emit(operation(PcodeOpcode::load, loaded,
+                          {storage("const", 1U, 8U), storage("const", shared_slot, 8U)}, memory_space("ram")));
+    caller.return_from_function();
+    const auto caller_input = caller.finish();
+
+    telemetry::SpanCaptureScope spans;
+    GlobalDataFlowService service;
+    const std::array inputs{recursive_input, caller_input};
+    const auto published = service.build_functions(inputs);
+    ASSERT_TRUE(published);
+    const auto recursive_graph = service.get_local_graph(recursive_input.function.key);
+    const auto caller_graph = service.get_local_graph(caller_input.function.key);
+    ASSERT_TRUE(recursive_graph);
+    ASSERT_TRUE(caller_graph);
+    const auto* call = find_direct_call(**caller_graph, recursive_entry);
+    ASSERT_NE(call, nullptr);
+    const auto call_operation = std::ranges::find((*caller_graph)->operations, call->operation,
+                                                 &GlobalDfgOperation::id);
+    ASSERT_NE(call_operation, (*caller_graph)->operations.end());
+    EXPECT_EQ(call_operation->instruction_address.offset, call_address);
+
+    // The base edge preserves the caller's seed, while the returning recursive edge executes the later STORE.
+    const auto resolved = service.resolve_call_output(call->id, memory_location);
+    ASSERT_TRUE(resolved);
+    EXPECT_TRUE(resolved->has_unresolved_remainder)
+        << "The recursive path has no ranking argument, so an arbitrary-depth return cannot be proven complete.";
+    EXPECT_FALSE(resolved->incomplete_reason.empty());
+    const auto has_constant = [&](std::uint64_t expected) {
+        return std::ranges::any_of(resolved->alternatives, [&](const auto& alternative) {
+            return alternative.value.kind == GlobalDfgValueKind::constant &&
+                   alternative.value.constant_value == expected;
+        });
+    };
+    EXPECT_TRUE(has_constant(initial_value))
+        << "The terminating RCX == 0 path must retain the pre-call memory byte sequence.";
+    EXPECT_TRUE(has_constant(recursive_value))
+        << "A returning recursive route executes the exact STORE after its nested call.";
+    const auto initial_alternative = std::ranges::find_if(resolved->alternatives, [&](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::constant &&
+               alternative.value.constant_value == initial_value;
+    });
+    const auto recursive_alternative = std::ranges::find_if(resolved->alternatives, [&](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::constant &&
+               alternative.value.constant_value == recursive_value;
+    });
+    ASSERT_NE(initial_alternative, resolved->alternatives.end());
+    ASSERT_NE(recursive_alternative, resolved->alternatives.end());
+    EXPECT_NE(initial_alternative->guard, recursive_alternative->guard)
+        << "Base and recursive writes must remain separate path alternatives.";
+    EXPECT_NE(recursive_alternative->guard.find("register:8:8 != const:0:8"), std::string::npos)
+        << "The 0x99 write is reachable only on the nonzero RCX recursion branch.";
+
+    const auto recursive_store = std::ranges::find_if((*recursive_graph)->memory_accesses, [](const auto& access) {
+        return access.is_write && access.size_bytes == 4U && access.normalized_offset == 0;
+    });
+    const auto caller_store = std::ranges::find_if((*caller_graph)->memory_accesses, [](const auto& access) {
+        return access.is_write && access.size_bytes == 4U && access.normalized_offset == 0;
+    });
+    const auto caller_load = std::ranges::find_if((*caller_graph)->memory_accesses, [](const auto& access) {
+        return !access.is_write && access.size_bytes == 4U && access.normalized_offset == 0;
+    });
+    ASSERT_NE(recursive_store, (*recursive_graph)->memory_accesses.end());
+    ASSERT_NE(caller_store, (*caller_graph)->memory_accesses.end());
+    ASSERT_NE(caller_load, (*caller_graph)->memory_accesses.end());
+
+    GlobalDfgSliceOrigin memory_origin{};
+    memory_origin.global_memory_location = GlobalDfgGlobalMemoryLocation{"ram", shared_slot, 4U};
+    const auto backward = service.backward_slice(memory_origin);
+    const auto forward = service.forward_slice(memory_origin);
+    EXPECT_TRUE(std::ranges::any_of(backward.nodes, [&](const auto& node) {
+        return node.function == recursive_input.function.key;
+    })) << "The shared-memory backward route must expose the recursive writer function.";
+    EXPECT_TRUE(std::ranges::any_of(backward.nodes, [&](const auto& node) {
+        return node.function == caller_input.function.key;
+    })) << "The shared-memory backward route must also expose the caller's initial seed store.";
+    EXPECT_TRUE(std::ranges::any_of(forward.nodes, [&](const auto& node) {
+        return node.function == caller_input.function.key && node.is_operation && node.id == caller_load->operation;
+    })) << "The shared-memory forward route must reach the caller's post-call LOAD.";
+
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const auto& span) {
+        return span.name == "global_dfg.query.resolve_call_output";
+    })) << "The recursive memory query must remain observable at the service boundary.";
+
+    std::string rendered_alternatives;
+    for (const auto& alternative : resolved->alternatives) {
+        if (!rendered_alternatives.empty())
+            rendered_alternatives += "; ";
+        if (alternative.value.kind == GlobalDfgValueKind::constant && alternative.value.constant_value)
+            rendered_alternatives += "constant 0x" + std::format("{:x}", *alternative.value.constant_value);
+        else if (alternative.value.kind == GlobalDfgValueKind::unknown)
+            rendered_alternatives += "Unknown";
+        else
+            rendered_alternatives += "other symbolic value";
+        rendered_alternatives += " / " + alternative.guard;
+    }
+    if (rendered_alternatives.empty())
+        rendered_alternatives = "no concrete alternatives";
+    const auto result_status = resolved->has_unresolved_remainder
+                                   ? "partial (`" + resolved->incomplete_reason + "`)"
+                                   : std::string{"complete"};
+
+    report::verify_function_report(
+        service, "RecursiveMemoryWriteRetainsGroundedBaseAndConservativeCycle",
+        "The caller seeds one shared RAM slot with 0x77, then calls a function that returns unchanged when RCX is zero. "
+        "On the other branch the function recursively calls itself with unchanged RCX, writes 0x99 after that call, "
+        "and returns. The result therefore includes a grounded base value, a known returning write, and an explicit "
+        "unresolved recursive frontier.",
+        {{recursive_input, *recursive_graph,
+          {{"register:0x8:8", "RCX"}, {"unique:0x20:1", "zero comparison"}},
+          R"c(void recursive_memory_update(void) {
+    extern uint32_t shared_slot;
+    if (RCX == 0U) {
+        return;
+    }
+    // This recursion deliberately has no decrement, so the analyzer cannot prove that every call returns.
+    recursive_memory_update();
+    shared_slot = 0x99U;
+})c"},
+         {caller_input, *caller_graph,
+          {{"unique:0x28:4", "post-call memory read"}},
+          R"c(void recursive_memory_update(void);
+extern uint32_t shared_slot;
+
+void recursive_memory_caller(void) {
+    shared_slot = 0x77U;
+    recursive_memory_update();
+    volatile uint32_t observed = shared_slot;
+    (void)observed;
+})c"}},
+        {"The recursive function has a real RCX == 0 exit and a self-call path with no ranking/decrement evidence.",
+         "The caller's 0x77 STORE reaches the recursive function's base exit without being replaced.",
+         "A normally returning recursive route executes the exact four-byte 0x99 STORE after the nested call.",
+         "resolve_call_output returns " + rendered_alternatives + "; its completeness is " + result_status +
+             ", so the concrete alternatives are not claimed exhaustive.",
+         "The shared-memory backward traversal reaches both the caller seed and recursive writer; the forward traversal reaches the caller's post-call LOAD."},
+        false, {}, {}, {memory_origin});
+}
+
 /// Verifies a two-arm diamond joins distinct definitions through a PHI indexed by both incoming CFG edges.
 /// The report keeps the edge slots visible so the merge can be checked against the true and false predecessor paths.
 TEST(GlobalDfgLowPcodeReports, DiamondJoinUsesExactIncomingEdgePhi) {

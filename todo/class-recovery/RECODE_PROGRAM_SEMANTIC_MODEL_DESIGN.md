@@ -136,6 +136,14 @@ the normal continuation is removed, the exceptional and terminal no-return edges
 reconstructs both. The exception predicate remains unknown and keeps `has_unmodeled_control_flow` set; this does not
 infer exception type or claim general language-level unwind semantics.
 
+The recursive memory regression now also combines a grounded zero-case exit with a self-call whose RCX does not
+change and a four-byte STORE after the call. `resolve_call_output` retains the exact caller seed `0x77` and the
+returning recursive write `0x99` under separate guards, while its envelope remains partial with
+`no_dominating_exact_store`; it does not claim those finite alternatives exhaust a potentially unbounded recursion.
+The report starts traversal at the shared RAM region and shows both writers and the caller's post-call LOAD, while
+preserving the separate unknown global execution-order frontier. This validates conservative mixed alternatives, not
+the still-missing general recursive value/memory SCC solver.
+
 G01-G05 and G08 are architectural prerequisites for a durable whole-program model. G06/G07/G10 must land before the associated advanced fixture gates are declared complete. An initial useful model may precede them but must expose the exact missing capability.
 
 G05 must return contextual flow endpoints, not only bare node IDs: source node/range plus call binding, predicate and memory-state handles. A transition also identifies its destination context and boundary substitution. Otherwise two invocations of one static callee can collide when a client reconstructs paths from the returned node list. Existing materialized results remain available for compatibility.

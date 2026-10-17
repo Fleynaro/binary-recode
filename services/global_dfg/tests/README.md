@@ -107,6 +107,10 @@ fragments, contextual tag filtering, persistence, scale, telemetry, and report o
   terminal no-return edges across portable snapshot reload. A guarded branch-return
   leaf behind a transit relay keeps both constant alternatives tied to their distinct RCX == 0 / RCX != 0 paths, and
   its `GuardedBranchReturnsThroughTransitRelay` report visualizes each branch-specific return route.
+  `RecursiveMemoryWriteRetainsGroundedBaseAndConservativeCycle` checks a recursive RAM writer with a concrete base
+  exit: call-output resolution retains the caller's 0x77 seed and the returning recursive 0x99 store under separate
+  guards, while the result remains partial for the unbounded self-call. Its graph-only memory traversal connects
+  both writers and the caller's post-call load, with the global execution-order frontier still explicit.
 - [global_dfg_bit_range_integration_tests.cppm](global_dfg_bit_range_integration_tests.cppm) is a separate integration
   module for operation-transparent range traversal. Its SIMD fixtures cover explicit little- and big-endian mapping
   from a 16-byte XMM STORE to a four-byte lane at offset `+4`, and verify that absent byte-order metadata leaves the
