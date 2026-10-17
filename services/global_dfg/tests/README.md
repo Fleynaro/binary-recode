@@ -22,7 +22,11 @@ fragments, contextual tag filtering, persistence, scale, telemetry, and report o
   convergence, nested signed pointer-offset normalization, nested and compound-negation tag compatibility,
   dominance/control dependence, and malformed persistence rollback. `GlobalDfgLocalGraph.ExceptionalCallSuccessorIsTypedAndPreservesNormalContinuation`
   checks that provider-supplied exceptional routes are separately typed from implicit normal call returns, round-trip
-  through schema-v3 snapshots, and default to normal when an older snapshot lacks the new tag. Context tests distinguish incomplete predicate
+  through schema-v4 snapshots, and default to normal when an older snapshot lacks the new tag. Its companion
+  `GlobalDfgLocalGraph.KnownDirectNoReturnTargetRebuildsCallersAndRestoresUnknownContinuation` checks incremental
+  publication, no-return state changes, removal, a typed no-return edge, and telemetry; `BatchNoReturnTargetsAreOrderIndependentAndAliasConservative`
+  checks complete-catalog batch building, portable reload, and a returning alias that must keep continuation open.
+  Context tests distinguish incomplete predicate
   interpretation from missing CFG route coverage: known tag atoms on an enumerated path can reject an incompatible
   caller, while an untyped disjunction remains Unknown. The scale case builds more than one million combined
   operation/value nodes, then queries

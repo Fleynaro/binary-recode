@@ -7,7 +7,7 @@ A configured pointer-transfer cap preserves local field evidence while explicitl
 | Item | Value |
 |---|---|
 | Program identity | `stress-pointer-depth-limit-v1` |
-| Model identity | `psm-model-sha256-v12-a8d27b43a0a8a2022474b40228960618117b145db8b9e61d4689e232cd97653d` |
+| Model identity | `psm-model-sha256-v12-3cf5201c6c6595ef658f0f36c6941db8a700217381ed83360aae4d6028e417be` |
 | Rule set | `program-semantic-model.rules.v14` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |

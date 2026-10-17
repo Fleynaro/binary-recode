@@ -107,9 +107,18 @@ struct OperationPosition final {
 /// Builds a portable function graph from its raw Low P-code and decoded instruction flow.
 class LocalGraphBuilder final {
 public:
-    /// Captures one immutable function snapshot as the source of all graph facts.
+    /// Captures one immutable function snapshot and the exact callee facts that affect its normal call continuations.
     /// @param input Function body, decoded instructions, and optional architecture ABI profiles.
-    explicit LocalGraphBuilder(const GlobalDfgFunctionInput& input) : input_(input) {
+    /// @param known_no_return_entry_keys Closed entry keys whose installed function facts prove no normal return.
+    /// @param added_no_return_entry_keys Entries newly proven no-return in this publication.
+    /// @param removed_no_return_entry_keys Entries whose no-return proof is removed in this publication.
+    explicit LocalGraphBuilder(const GlobalDfgFunctionInput& input,
+                               const std::unordered_set<std::string>& known_no_return_entry_keys = {},
+                               const std::unordered_set<std::string>& added_no_return_entry_keys = {},
+                               const std::unordered_set<std::string>& removed_no_return_entry_keys = {})
+        : input_(input), known_no_return_entry_keys_(known_no_return_entry_keys),
+          added_no_return_entry_keys_(added_no_return_entry_keys),
+          removed_no_return_entry_keys_(removed_no_return_entry_keys) {
         graph_.function = input.function.key;
         graph_.graph_version = input.body_revision;
         graph_.effect_profile = input.effect_profile;
@@ -320,6 +329,7 @@ private:
     [[nodiscard]] Result<void> build_cfg() {
         telemetry::Span span{"global_dfg.build_cfg", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "global_dfg"};
+        std::size_t non_returning_call_count{};
         std::set<std::size_t> leaders{0U};
         for (std::size_t index = 0; index < instructions_.size(); ++index) {
             const auto& instruction = *instructions_[index];
@@ -395,6 +405,9 @@ private:
                 block_index + 1U < leader_indices.size() ? leader_indices[block_index + 1U] - 1U : instructions_.size() - 1U;
             const auto& instruction = *instructions_[last_instruction_index];
             const auto flow = effective_flow(instruction);
+            const auto non_returning_target = known_no_returning_target(instruction);
+            // A conditional call still has a not-taken route even when the callee cannot return.
+            const bool no_return_applies = non_returning_target.has_value() && flow != FlowKind::conditional_call;
             const auto branch_target = local_branch_target(instruction);
             const auto target_index = branch_target ? instruction_indices_.find(address_key(*branch_target))
                                                     : instruction_indices_.end();
@@ -417,9 +430,16 @@ private:
                     return successor.source_instruction == instruction.key.address;
                 });
             if (has_explicit_successors) {
+                const bool is_call = flow == FlowKind::call || flow == FlowKind::conditional_call ||
+                                     flow == FlowKind::indirect_call;
                 bool has_explicit_normal_continuation = false;
                 for (const auto& successor : input_.explicit_successors) {
                     if (successor.source_instruction != instruction.key.address)
+                        continue;
+                    // A closed direct target's no-return fact removes only its normal return route; provider-supplied
+                    // exception handlers remain possible and keep their own edge identities.
+                    if (is_call && no_return_applies &&
+                        successor.transfer_kind == GlobalDfgControlTransferKind::normal)
                         continue;
                     has_explicit_normal_continuation = has_explicit_normal_continuation ||
                         successor.transfer_kind == GlobalDfgControlTransferKind::normal;
@@ -443,14 +463,31 @@ private:
                                                          successor.predicate == GlobalDfgEdgePredicate::unknown ||
                                                          successor.guard_expression.starts_with("unknown");
                 }
-                const bool is_call = flow == FlowKind::call || flow == FlowKind::conditional_call ||
-                                     flow == FlowKind::indirect_call;
+                if (is_call && no_return_applies) {
+                    const auto edge_id = append_cfg_edge(graph_.blocks[block_index].id, std::nullopt,
+                                                         GlobalDfgEdgePredicate::unconditional,
+                                                         "known_no_return_call", false,
+                                                         GlobalDfgControlTransferKind::non_returning);
+                    graph_.cfg_edges[static_cast<std::size_t>(edge_id - 1U)].external_target = non_returning_target;
+                    ++non_returning_call_count;
+                }
                 // Exception handlers supplement the ordinary return route from a call. If the input only supplied
                 // exceptional successors, keep the decoded normal continuation as a separate edge; an explicitly
                 // listed normal successor remains authoritative and prevents a duplicate edge.
-                if (is_call && can_fallthrough && !has_explicit_normal_continuation && next_block)
+                if (is_call && !no_return_applies && can_fallthrough && !has_explicit_normal_continuation &&
+                    next_block)
                     append_cfg_edge(graph_.blocks[block_index].id, next_block,
                                     GlobalDfgEdgePredicate::unconditional, "call_normal_return");
+                continue;
+            }
+            if (no_return_applies &&
+                (flow == FlowKind::call || flow == FlowKind::conditional_call || flow == FlowKind::indirect_call)) {
+                const auto edge_id = append_cfg_edge(graph_.blocks[block_index].id, std::nullopt,
+                                                     GlobalDfgEdgePredicate::unconditional,
+                                                     "known_no_return_call", false,
+                                                     GlobalDfgControlTransferKind::non_returning);
+                graph_.cfg_edges[static_cast<std::size_t>(edge_id - 1U)].external_target = non_returning_target;
+                ++non_returning_call_count;
                 continue;
             }
             if (flow == FlowKind::branch) {
@@ -504,9 +541,30 @@ private:
                            graph_.cfg_edges, [](const GlobalDfgCfgEdge& edge) {
                                return edge.transfer_kind == GlobalDfgControlTransferKind::exceptional;
                            })));
+        span.attribute("recode.global_dfg.non_returning_call_count",
+                       static_cast<std::int64_t>(non_returning_call_count));
         span.attribute("recode.global_dfg.cfg_incomplete", graph_.cfg_incomplete);
         span.result(graph_.cfg_incomplete ? "partial" : "ok");
         return {};
+    }
+
+    /// Finds an exact direct CALL operand whose installed function snapshot is proven not to return normally.
+    /// @param instruction Decoded machine instruction owning one or more Low P-code operations.
+    /// @return Matching callee entry address, or empty for indirect, unresolved, or returning calls.
+    [[nodiscard]] std::optional<Address> known_no_returning_target(const Instruction& instruction) const {
+        for (const auto& operation : instruction.pcode.operations) {
+            if (operation.opcode != PcodeOpcode::call || operation.inputs.empty() ||
+                !is_constant(operation.inputs.front()))
+                continue;
+            const Address target{input_.function.key.entry.space, operation.inputs.front().offset};
+            const auto target_key = address_key(target);
+            if (removed_no_return_entry_keys_.contains(target_key))
+                return std::nullopt;
+            if (added_no_return_entry_keys_.contains(target_key) ||
+                known_no_return_entry_keys_.contains(target_key))
+                return target;
+        }
+        return std::nullopt;
     }
 
     /// Marks DFS cycle-closing edges independently of block IDs or code-address order.
@@ -2227,6 +2285,12 @@ private:
 
     /// Immutable function facts borrowed while the graph is built.
     const GlobalDfgFunctionInput& input_;
+    /// Closed no-return callees from the owning service's currently published program view.
+    const std::unordered_set<std::string>& known_no_return_entry_keys_;
+    /// Entry keys newly proven no-return in the graph publication being staged.
+    const std::unordered_set<std::string>& added_no_return_entry_keys_;
+    /// Entry keys whose no-return proof is removed by the graph publication being staged.
+    const std::unordered_set<std::string>& removed_no_return_entry_keys_;
     /// Mutable graph under construction, moved out only after every index is complete.
     GlobalDfgLocalGraph graph_;
     /// In-scope machine instructions sorted by code address.
@@ -2263,10 +2327,18 @@ export namespace recode::services::global_dfg {
 
 /// Builds one independent Low P-code function graph using the service's canonical local semantics.
 /// @param input Function metadata, decoded instruction flow, and raw Low P-code machine facts.
+/// @param known_no_return_entry_keys Closed installed callee entries that suppress only matching direct normal returns.
+/// @param added_no_return_entry_keys Entries newly proven no-return for the current publication.
+/// @param removed_no_return_entry_keys Entries whose no-return proof was removed for the current publication.
 /// @return Immutable-ready portable local graph or a typed input/build diagnostic.
 [[nodiscard]] recode::core::Result<recode::core::contracts::GlobalDfgLocalGraph>
-build_global_dfg_local_graph(const recode::core::contracts::GlobalDfgFunctionInput& input) {
-    return recode::services::global_dfg::detail::LocalGraphBuilder{input}.run();
+build_global_dfg_local_graph(
+    const recode::core::contracts::GlobalDfgFunctionInput& input,
+    const std::unordered_set<std::string>& known_no_return_entry_keys = {},
+    const std::unordered_set<std::string>& added_no_return_entry_keys = {},
+    const std::unordered_set<std::string>& removed_no_return_entry_keys = {}) {
+    return recode::services::global_dfg::detail::LocalGraphBuilder{
+        input, known_no_return_entry_keys, added_no_return_entry_keys, removed_no_return_entry_keys}.run();
 }
 
 } // namespace recode::services::global_dfg

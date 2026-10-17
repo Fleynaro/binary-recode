@@ -1114,7 +1114,8 @@ TEST(ClassRecoveryStress, UnknownCfgAlternativesKeepFieldEvidenceUncertain) {
 
 /// Exercises normal, exceptional, and non-returning call routes with a known handler and dead post-noreturn code.
 /// The test ensures the service preserves both outcomes of a potentially throwing call, labels the exceptional edge,
-/// and never upgrades a field read after an explicitly terminal call into reachable MUST evidence.
+/// derives the second call's terminal route from its installed callee metadata, and never upgrades the later field
+/// read into reachable MUST evidence.
 TEST(ClassRecoveryControlTransferIntegration, ExceptionalAndNoReturnTransfersKeepPathsSeparate) {
     constexpr std::uint64_t caller_entry = 0x936000U;
     constexpr std::uint64_t returning_entry = 0x936100U;
@@ -1131,8 +1132,7 @@ TEST(ClassRecoveryControlTransferIntegration, ExceptionalAndNoReturnTransfersKee
     FlowInfo terminating_call_flow;
     terminating_call_flow.kind = FlowKind::call;
     terminating_call_flow.target = Address{AddressSpaceId{"ram"}, noreturn_entry};
-    terminating_call_flow.has_fallthrough = false;
-    terminating_call_flow.terminal = true;
+    terminating_call_flow.has_fallthrough = true;
 
     const auto normal_field_address = storage("unique", caller_entry + 0x120U, 8U);
     const auto normal_field_value = storage("unique", caller_entry + 0x128U, 4U);
@@ -1227,6 +1227,17 @@ TEST(ClassRecoveryControlTransferIntegration, ExceptionalAndNoReturnTransfersKee
     ASSERT_NE(exception_route, caller_graph.cfg_edges.end());
     EXPECT_EQ(normal_route->transfer_kind, GlobalDfgControlTransferKind::normal);
     EXPECT_EQ(exception_route->transfer_kind, GlobalDfgControlTransferKind::exceptional);
+    bool has_non_returning_route = false;
+    for (const auto& edge : caller_graph.cfg_edges) {
+        if (edge.source == normal_continuation_block->id &&
+            edge.transfer_kind == GlobalDfgControlTransferKind::non_returning &&
+            edge.external_target == Address{AddressSpaceId{"ram"}, noreturn_entry}) {
+            has_non_returning_route = true;
+            break;
+        }
+    }
+    EXPECT_TRUE(has_non_returning_route)
+        << "The installed callee's no-return fact is represented as an explicit typed terminal call route.";
     EXPECT_FALSE(std::ranges::any_of(caller_graph.cfg_edges, [&](const GlobalDfgCfgEdge& edge) {
         return edge.source == normal_continuation_block->id && edge.destination == dead_after_noreturn_block->id;
     })) << "The explicit non-returning call has no normal successor into later instructions.";
@@ -1272,8 +1283,9 @@ TEST(ClassRecoveryControlTransferIntegration, ExceptionalAndNoReturnTransfersKee
     verify_semantic_reports(
         *global_dfg, "ExceptionalAndNoReturnTransfersKeepPathsSeparate",
         "A returning call has both its normal continuation and a provider-supplied exceptional handler edge. The normal "
-        "continuation then calls an explicitly non-returning function; later normal-path memory code is unreachable. "
-        "The exception route remains possible but its throw condition and type are unknown.",
+        "continuation then calls a function whose installed snapshot declares no_return, although decoded machine "
+        "flow permits fallthrough; the service derives a terminal no-return edge and the later memory code is "
+        "unreachable. The exception route remains possible but its throw condition and type are unknown.",
         report_functions, model,
         {"The throwing call has distinct normal and exceptional CFG edges.",
          "The terminal call has no normal edge to the following read.",

@@ -7,7 +7,7 @@ The caller installs a runtime vptr with a local STORE, reloads it, then dispatch
 | Item | Value |
 |---|---|
 | Program identity | `constructor-local-vptr-fixture-v1` |
-| Model identity | `psm-model-sha256-v12-6ccf3559ce8bd5ba8668af9afb86e75096df47a8198c36a8438fbb4a8fde8207` |
+| Model identity | `psm-model-sha256-v12-2589f307e8b83c4de2dea67c23d97aa1286a06757e47c6103e65432e8a75b0bc` |
 | Rule set | `program-semantic-model.rules.v14` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 1 |

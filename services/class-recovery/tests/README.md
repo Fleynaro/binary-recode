@@ -79,9 +79,10 @@ documentation-only oracles and are never passed to the analyzer.
   tag fact crosses the open call effect. It emits paired semantic-model/raw-DFG reports and traverses both the tag
   value and indirect-target PHI.
 - ClassRecoveryControlTransferIntegration.ExceptionalAndNoReturnTransfersKeepPathsSeparate supplies a typed exception
-  handler edge beside a normal call return, then places a field read after a terminal no-return call. It checks the
-  exception predicate remains unknown, the normal path stops at the terminal call, and the post-call read cannot be
-  promoted beyond unreachable/unknown evidence. Its paired reports show both routes and the dead block explicitly.
+  handler edge beside a normal call return, then calls a callee whose `FunctionSnapshot::no_return` fact is true while
+  the machine `FlowInfo` still permits fallthrough. It checks the exception predicate remains unknown, the graph
+  derives a typed no-return edge and stops the normal path, and the post-call read cannot be promoted beyond
+  unreachable/unknown evidence. Its paired reports show both routes and the dead block explicitly.
 - [class_recovery_stress_tests.cppm](class_recovery_stress_tests.cppm) verifies that edge-specific PHI alternatives
   retain two distinct object sources and two distinct contexts when both alternatives reach the same field offset.
   It rejects unsupported same-object and same-type conclusions, checks a loop-carried object pointer with a bounded

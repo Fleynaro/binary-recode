@@ -7,7 +7,7 @@ A pointer slot and the object reached through its loaded contents produce distin
 | Item | Value |
 |---|---|
 | Program identity | `stress-pointer-slot-child-v1` |
-| Model identity | `psm-model-sha256-v12-ff29ec0e87c84918fb214c34e0f18e224399297c586e58dbc27ada7e4da69d02` |
+| Model identity | `psm-model-sha256-v12-59e321dc937a30008b539faddb7502a685f0bc8d698d4ffb798dfdd803dc6d2e` |
 | Rule set | `program-semantic-model.rules.v14` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |

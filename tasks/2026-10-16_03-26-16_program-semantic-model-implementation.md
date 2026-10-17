@@ -2409,3 +2409,67 @@ Automatic static-dispatch discovery now iterates across bounded immutable overla
 - Exceptional call routes now have a typed, portable CFG contract; known handlers remain distinct from normal call return and do not imply a known throw condition or exception type. Explicit terminal calls have no normal continuation, and post-call dead reads are not promoted to MUST field evidence.
 - Schema v1/v2 compatibility, schema-v3 persistence, aggregate telemetry, raw/semantic reports, full Global DFG tests, full Class Recovery tests, and Mermaid parsing all pass.
 - This milestone only covers the explicit G10/S3.8 control-transfer slice. Target-completeness proofs, remaining mandatory fixture matrix, recursive solver and summary gates, durable body eviction/reload, compact-index scale validation, and release audit remain outstanding; the full Program Semantic Model goal remains active.
+## Milestone 2026-10-17 11:25 UTC - Derive no-return CFG semantics from exact direct targets
+
+### Execution Timeline
+
+- 2026-10-17 11:25 UTC: Began checking whether `FunctionSnapshot::no_return` reaches direct caller CFG construction. Confirmed the current terminal-call regression only sets the call instruction's `FlowInfo` to terminal and does not test known callee metadata.
+
+### Implementation Details
+
+- Investigation found that local graph construction currently adds normal call continuation from decoded `FlowInfo`, while service call-target lookup resolves direct constant targets against installed function entries. The `FunctionSnapshot::no_return` bit is not consumed in `services/global_dfg`.
+- The next implementation slice is to propagate exact closed direct-call no-return facts into local CFG construction and cover batch/incremental publication behavior without pruning uncertain indirect or residual targets.
+
+### Problems and Resolutions
+
+- No implementation issue has been encountered yet. Open design question: preserve an explicit typed no-return control-transfer edge in the local graph so the missing normal successor has auditable provenance rather than appearing as an unexplained block exit.
+### Milestone completion update - 2026-10-17 12:14 UTC
+
+#### Task Statement
+
+Continue the active Program Semantic Model implementation after the user's instruction to create a checkpoint commit and proceed. Complete the in-progress Global DFG no-return control-transfer slice, make it scale for single-function updates, retain conservative CFG behavior for uncertain and conditional calls, refresh and inspect generated reports, run the affected test suites, and commit the validated checkpoint. The overall Program Semantic Model goal remains active after this milestone.
+
+#### Execution Timeline
+
+- 2026-10-17 11:25 UTC: Started from the existing partial no-return implementation and reviewed the local builder, function publication paths, snapshot codec, report output, and the earlier draft milestone notes.
+- 2026-10-17 11:25-11:45 UTC (estimated): Added the alias-count index and set-based target lookup so a single graph update no longer copies and scans the whole function returnability catalog; connected incremental build, removal, batch publication, and portable reload to that index.
+- 2026-10-17 11:45-12:03 UTC (estimated): Ran focused and full service validations, found that schema v6 changed stable semantic model identities in old report snapshots, rewrote the reports, and confirmed VERIFY.
+- 2026-10-17 12:03-12:14 UTC: Reviewed the no-return reports, found and fixed the conditional-call fallthrough case, improved the semantic CFG report's external-target display, re-ran both affected suites, refreshed documentation, and completed final checks.
+
+#### Implementation Details
+
+- services/global_dfg/src/global_dfg_service.cppm now maintains a compact summary per entry address (identity_count, no_return_count) and an O(1)-expected set of entries whose aliases all explicitly declare no-return. Single-function updates and removals compute a delta from at most two affected addresses and rebuild only indexed direct callers when the proof changes. Batch publication builds the complete catalog once and reconstructs the summary index once; portable reload swaps in the rebuilt indexes.
+- services/global_dfg/src/global_dfg_builder.cppm recognizes exact direct Low P-code CALL constants only when every installed identity at the target entry agrees on no-return. It removes the ordinary return continuation and emits a typed non_returning CFG edge with the concrete target and known_no_return_call guard. Provider exceptional routes remain independent. Conditional calls keep their not-taken continuation.
+- core/contracts/global_dfg.cppm advances local graph schema to v6 and portable input snapshot schema to v4. services/global_dfg/src/global_dfg_snapshot_codec.cppm persists the no_return function bit, keeps v1/v2/v3 decoding compatible, and rejects the new transfer tag in older schemas where it is invalid.
+- services/global_dfg/tests/global_dfg_tests.cppm verifies incremental publication, returnability changes, callee removal, batch order independence, portable reload, entry aliases, and conditional-call continuation. services/class-recovery/tests/class_recovery_stress_tests.cppm now proves that installed callee metadata alone can make a later field read unreachable even when decoded call flow allows fallthrough.
+- The semantic report generator in services/class-recovery/tests/class_recovery_tests.cppm now renders exact external CFG addresses in its edge table and labels the non-returning call route. The paired reports are [ExceptionalAndNoReturnTransfersKeepPathsSeparate.md](../services/class-recovery/tests/reports/semantic_model/ExceptionalAndNoReturnTransfersKeepPathsSeparate.md) and [raw Global DFG report](../services/class-recovery/tests/reports/global_dfg/interprocedural/ExceptionalAndNoReturnTransfersKeepPathsSeparate.md). Their no-return edge points to ram:0x936200; the +0x08 post-call read is unreachable; the exceptional handler remains possible with unknown condition/type.
+- Updated the service and test READMEs with schema compatibility and direct no-return behavior.
+
+#### Problems and Resolutions
+
+- The first complete Class Recovery VERIFY run failed 60 report-snapshot comparisons while the Mermaid test passed. Inspection showed stale model-identity hashes after the deliberate Global DFG schema v6 change; the graph behavior and test assertions were not the cause. Regenerated the categorized snapshots and then reran Class Recovery VERIFY successfully.
+- Review found that applying a direct callee's no-return fact to conditional_call would incorrectly prune the call's not-taken path. Restricted no-return edge derivation to unconditional call routes and added a regression that retains a local normal edge for a conditional call.
+- The initial single-function implementation built a complete map of all function returnability facts on each update. Replaced that scan with per-address counts and staged added/removed key sets. Batch rebuild remains a one-pass operation because it already publishes a complete replacement set.
+- A forced core.autocrlf=false diff-check experiment interpreted repository CRLF files as trailing whitespace and emitted excessive output. This was an environment/configuration artifact; the normal repository-configured git diff --check passed.
+- No compiler failure, dependency failure, parallel-agent conflict, or worktree conflict occurred. Snapshot mode switches trigger CMake reconfiguration and repeated module compilation; those rebuilds were required to verify both REWRITE and VERIFY modes.
+
+#### Validation
+
+- .\build.bat global_dfg --test --gtest_filter=GlobalDfgLocalGraph.KnownDirectNoReturnTargetRebuildsCallersAndRestoresUnknownContinuation:GlobalDfgLocalGraph.BatchNoReturnTargetsAreOrderIndependentAndAliasConservative:GlobalDfgLocalGraph.ExceptionalCallSuccessorIsTypedAndPreservesNormalContinuation --snapshot-mode=verify - passed; 3 focused tests, final focused run CTest time 0.12 seconds. This command was run twice during the milestone (the first compile/test run passed before the conditional-call regression was added).
+- .\build.bat global_dfg --test --snapshot-mode=verify - passed, full Global DFG test target; final CTest time 8.03 seconds. The full suite ran twice during the milestone, before and after the final service/builder edits.
+- .\build.bat class_recovery --test --snapshot-mode=verify - first run failed on stale report identities (GoogleTest 8.52 seconds; Mermaid validation passed in 11.72 seconds); after snapshot rewrite, the final VERIFY passed with GoogleTest 9.21 seconds and Mermaid validation 11.70 seconds.
+- .\build.bat class_recovery --test --snapshot-mode=rewrite - passed twice; the final run passed GoogleTest in 9.50 seconds and Mermaid validation in 12.16 seconds. It refreshed 140 report baselines: 138 changed only their model-identity line, and the two exceptional/no-return reports also changed to show the derived edge, target address, and unreachable downstream read.
+- The final no-return report was inspected directly; git diff --check passed under the repository's normal line-ending configuration. Mermaid validation passed for all generated Class Recovery reports.
+- No whole-project build/test was run because this checkpoint changes only the Global DFG contract/service/builder and directly dependent Class Recovery integration reports.
+
+#### Performance and Process Reflection
+
+- This continuation took approximately 49 minutes wall-clock, from 11:25 to 12:14 UTC. Exact measured command waits total about 11 minutes: focused Global DFG (~89 seconds and ~79 seconds), two full Global DFG runs (~9 and ~61 seconds), one stale-snapshot Class Recovery VERIFY (~66 seconds), two Class Recovery REWRITE runs (~86 and ~90 seconds), and two Class Recovery VERIFY runs (~81 and ~93 seconds). Editing, review, report inspection, and documentation used approximately 38 minutes by subtraction; these durations are estimates from UTC timestamps and tool waits.
+- Switching snapshot modes repeatedly caused CMake/vcpkg reconfiguration and recompilation of C++ module dependents; this was the main avoidable time cost. The first Class Recovery VERIFY was still useful because it exposed the expected model-identity snapshot drift before baselines were updated. After snapshots were rewritten, VERIFY was run again at the final milestone boundary.
+- No tests or full builds were skipped for the affected services. No formatting or static-analysis tools were requested or run. A similar milestone would be faster if the wrapper could update snapshot mode without rebuilding every dependent C++ module, and if model-identity-only report diffs were summarized before reviewing individual reports.
+
+#### Final Outcome
+
+- The no-return metadata slice is implemented, alias-conservative, incremental for single-function returnability changes, persistent through v4 input snapshots, and covered by focused and full service tests. Conditional-call fallthrough and explicit exceptional routes remain conservative and separately represented.
+- Both affected service test suites pass in VERIFY mode; all generated Mermaid reports pass validation. The no-return report now shows the concrete target address and unreachable code accurately.
+- This milestone is ready for a checkpoint commit. The overall Program Semantic Model goal is still incomplete: indirect-call no-return closure, recursive type/layout solver work, remaining design fixture gates, durable graph eviction, and the broader scale/release audit remain outstanding.

@@ -5,11 +5,14 @@ The source modules implement a Low P-code-only function graph builder and a read
 - [global_dfg_builder.cppm](global_dfg_builder.cppm) validates and orders the function input, constructs basic blocks
   and exact edge occurrences, snapshots operations, places sparse entries, edge-indexed PHIs and explicitly profiled
   partial-register compositions lazily, traces local input reads back to original entry slices, marks demanded call
-  effects, and indexes memory facts and local guards. Schema-v5 local CFG edges also retain typed predicates for
+  effects, and indexes memory facts and local guards. Exact direct calls to installed all-aliases no-return entries
+  receive a separate typed terminal edge; exception routes remain independent, while indirect or ambiguous targets
+  preserve normal continuation. Schema-v6 local CFG edges also retain typed predicates for
   simple SSA comparisons, including operand identities, bit widths, signedness, BOOL_NEGATE, and taken/fallthrough
   polarity; compound or merged conditions stay text-only/unknown rather than being guessed from storage labels.
 - [global_dfg_service.cppm](global_dfg_service.cppm) publishes immutable local graphs individually or in an atomic
-  batch with one cross-function index refresh. Batch spans classify empty no-ops as `ok` and add the bounded
+  batch with one cross-function index refresh. It uses the complete function catalog for direct no-return calls and
+  rebuilds indexed direct callers when a target's no-return proof changes or disappears. Batch spans classify empty no-ops as `ok` and add the bounded
   `recode.global_dfg.batch_result=empty` attribute; successful non-empty publication uses `published`. The service
   stores versioned external and
   analysis-owned call-target sets, maintains reverse caller indexes, and implements register, stack, memory, summary, slice, context, and
@@ -40,8 +43,9 @@ The source modules implement a Low P-code-only function graph builder and a read
   range-flow APIs remain available for one-shot callers.
 - [global_dfg_snapshot_codec.cppm](global_dfg_snapshot_codec.cppm) owns schema-versioned JSON encoding and decoding
   for portable source snapshots, call-target overlays, and mapped machine data/relocations; it serializes canonical
-  Low P-code inputs and image facts, then rebuilds derived graph IDs on load. Schema v3 persists typed exceptional CFG
-  successor routes; the decoder also accepts schema-v1/v2 snapshots and defaults their untagged routes to normal.
+  Low P-code inputs and image facts, then rebuilds derived graph IDs and no-return caller edges on load. Schema v4
+  persists typed exceptional/no-return successor tags; the decoder also accepts schema-v1/v2/v3 snapshots and defaults
+  their untagged routes to normal.
 - The graph service contract is [../../../core/contracts/global_dfg.cppm](../../../core/contracts/global_dfg.cppm).
 - Parent configuration is [../CMakeLists.txt](../CMakeLists.txt); the source files are exported through the
   recode_global_dfg CMake module file set.

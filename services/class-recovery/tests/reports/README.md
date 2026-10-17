@@ -71,8 +71,9 @@ Markdown golden snapshot comparison.
   [global_dfg/control_flow/](global_dfg/control_flow/).
 - [Exceptional and no-return transfer report](semantic_model/ExceptionalAndNoReturnTransfersKeepPathsSeparate.md)
   distinguishes a call's normal return edge from its provider-supplied exceptional handler edge, then shows that code
-  after an explicit terminal call is unreachable. The handler predicate stays unknown; the paired CFG marks its
-  exceptional edge under [global_dfg/interprocedural/](global_dfg/interprocedural/).
+  after a direct call to an installed `no_return` callee is unreachable, even though machine `FlowInfo` allows a
+  fallthrough. The derived no-return edge is separate, the handler predicate stays unknown, and the paired CFG marks
+  both transfer kinds under [global_dfg/interprocedural/](global_dfg/interprocedural/).
 - [Hidden-sret ABI report](semantic_model/HiddenSretAndExplicitReceiverKeepAbiPortsSeparate.md) follows the caller's
   stack result buffer through RCX while tracing the explicit receiver through RDX, shows separate result/receiver
   field-owner groups, and retains MAY call-argument confidence. Its paired raw ABI graph report is under

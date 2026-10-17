@@ -7,7 +7,7 @@ The same object address receives base and derived vptr stores, dispatches the de
 | Item | Value |
 |---|---|
 | Program identity | `ordered-vptr-lifetimes-v1` |
-| Model identity | `psm-model-sha256-v12-872a7e56b325c366bea7700882e19a8e52d3472ef0fe862e35e035710192ecc5` |
+| Model identity | `psm-model-sha256-v12-059c6f5b36e5acf93afdeccdc8112a77eab7d42849a1e29c74b6b8d6560875bf` |
 | Rule set | `program-semantic-model.rules.v14` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |

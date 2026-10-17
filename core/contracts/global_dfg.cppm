@@ -80,6 +80,8 @@ enum class GlobalDfgControlTransferKind : std::uint8_t {
     /// Control transfers to an exception handler or unwind destination after a throwing operation; no exception type
     /// or catch predicate is inferred by this tag alone.
     exceptional,
+    /// A call transfers to a known callee that cannot return normally; exception routes may still coexist separately.
+    non_returning,
 };
 
 /// Names a comparison that can be preserved as a typed local CFG condition.
@@ -574,7 +576,7 @@ struct GlobalDfgLocalGraph final {
     /// Body revision used to invalidate nodes after a machine-body change.
     std::uint64_t graph_version{};
     /// Stable graph-format version for portable consumers.
-    std::uint32_t schema_version{5U};
+    std::uint32_t schema_version{6U};
     /// Address-ordered immutable local blocks.
     std::vector<GlobalDfgBlock> blocks;
     /// Individually identified CFG edge occurrences.
@@ -1533,7 +1535,7 @@ struct GlobalDfgMachineDataReadPolicy final {
 /// Portable rebuild input for an isolated service instance; contains no native pointers or derived graph handles.
 struct GlobalDfgPortableSnapshot final {
     /// Snapshot schema version used by the deterministic JSON codec.
-    std::uint32_t schema_version{3U};
+    std::uint32_t schema_version{4U};
     /// Raw function snapshots in canonical function-key order when serialized.
     std::vector<GlobalDfgFunctionInput> functions;
     /// Service default retained so later function builds after restore use the same optional convention policy.

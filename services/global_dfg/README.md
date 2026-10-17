@@ -43,9 +43,10 @@ GlobalDataFlowService consumes GlobalDfgFunctionInput snapshots. The builder der
 value, block, CFG-edge, call-site, memory-access, and sparse input identities. PHIs retain incoming edge slots, and
 local inputs are created only after real Low P-code operands demand them. Calls retain opaque state barriers even when
 no target is known; provider-supplied exceptional handler routes remain separately typed beside the normal call return,
-without inferring exception classes or catch predicates. Schema-v5 CFG edges retain typed SSA predicates for simple comparisons, including exact operand
-identities, widths, signedness, BOOL_NEGATE, and taken/fallthrough polarity; unsupported compound guards remain
-untyped. Updating call targets changes only the virtual interprocedural relation and its reverse caller
+without inferring exception classes or catch predicates. Schema-v6 CFG edges retain typed SSA predicates for simple
+comparisons, including exact operand identities, widths, signedness, BOOL_NEGATE, and taken/fallthrough polarity;
+unsupported compound guards remain untyped. They also distinguish exceptional routes and derived direct-call
+no-return exits. Updating call targets changes only the virtual interprocedural relation and its reverse caller
 index; it does not rebuild a local graph. External analysis can publish candidates either by stable call-site ID or
 by the owning function and exact transfer instruction address, supplying one or more callee entry addresses without
 constructing FunctionKey values. Address candidates remain attached before their bodies are built; unresolved body
@@ -55,9 +56,13 @@ explicit local successors stays local control flow.
 
 `replace_machine_data` and `read_machine_data` expose a separate revision-pinned view of loader-mapped bytes. Reads
 return covered chunks only, preserve unmapped gaps, and carry relocation formulas plus optional region byte order;
-they do not zero-fill holes or infer pointers from relocation placeholders. Portable snapshot schema v3 persists the
-image map and typed exceptional successor routes while the decoder continues to accept schema-v1/v2 snapshots. Image replacement
-advances a dedicated image revision and the coherent program revision so a whole-program consumer cannot publish a
+they do not zero-fill holes or infer pointers from relocation placeholders. Portable snapshot schema v4 persists the
+image map, typed successor routes, and function no-return metadata while the decoder continues to accept
+schema-v1/v2/v3 snapshots. Graphs also derive a typed non-returning call edge when an exact direct `CALL` target is
+installed, every function identity
+at that entry is explicitly marked no-return, and no residual target remains. Batch loads and target returnability
+updates re-evaluate direct callers atomically; indirect calls and ambiguous entry aliases keep their normal route.
+Image replacement advances a dedicated image revision and the coherent program revision so a whole-program consumer cannot publish a
 model assembled from mixed graph, target, and image generations.
 
 `replace_analysis_call_targets` publishes a complete, replaceable candidate contribution owned by one analysis

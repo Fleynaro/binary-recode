@@ -7,7 +7,7 @@ The same external target has a complete summary that permits lifetime terminatio
 | Item | Value |
 |---|---|
 | Program identity | `external-lifetime-contract-may-end-v1` |
-| Model identity | `psm-model-sha256-v12-bdf66484866d42cd4e4d1751e992a3dd581996a1d8dc1cda9ec17c1823c6d585` |
+| Model identity | `psm-model-sha256-v12-b73f04936384e75fcccaf0b31f489cb19d5766b7b748fbab5848c05a5a3efe98` |
 | Rule set | `program-semantic-model.rules.v14` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |

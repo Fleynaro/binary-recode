@@ -465,6 +465,7 @@ using Json = nlohmann::json;
                                   {"guard", successor.guard_expression}});
     return Json{{"function", encode_function_key(input.function.key)},
                 {"name", input.function.name},
+                {"noReturn", input.function.no_return},
                 {"instructionStarts", std::move(starts)},
                 {"bodyRevision", input.body_revision},
                 {"cfgSuccessorsComplete", input.cfg_successors_complete},
@@ -477,11 +478,14 @@ using Json = nlohmann::json;
 
 /// Decodes one portable function record and restores only the metadata required by the graph builder.
 /// @param value JSON object containing one function's machine inputs.
+/// @param schema_version Snapshot schema that determines whether explicit no-return metadata is available.
 /// @return Rebuilt function input with deterministic instruction identities.
-[[nodiscard]] GlobalDfgFunctionInput decode_function_input(const Json& value) {
+[[nodiscard]] GlobalDfgFunctionInput decode_function_input(const Json& value, std::uint32_t schema_version) {
     GlobalDfgFunctionInput input;
     input.function.key = decode_function_key(value.at("function"));
     input.function.name = value.at("name").get<std::string>();
+    if (schema_version >= 4U)
+        input.function.no_return = value.at("noReturn").get<bool>();
     input.body_revision = value.at("bodyRevision").get<std::uint64_t>();
     input.cfg_successors_complete = value.at("cfgSuccessorsComplete").get<bool>();
     input.effect_profile = decode_effect_profile(value.at("effectProfile"));
@@ -502,7 +506,7 @@ using Json = nlohmann::json;
         auto transfer_kind = GlobalDfgControlTransferKind::normal;
         if (successor_value.contains("transferKind")) {
             const auto encoded_kind = successor_value.at("transferKind").get<std::uint8_t>();
-            if (encoded_kind > static_cast<std::uint8_t>(GlobalDfgControlTransferKind::exceptional))
+            if (encoded_kind > static_cast<std::uint8_t>(GlobalDfgControlTransferKind::non_returning))
                 throw std::invalid_argument("successor transfer kind is invalid");
             transfer_kind = static_cast<GlobalDfgControlTransferKind>(encoded_kind);
         }
@@ -541,7 +545,7 @@ export namespace recode::services::global_dfg {
     const recode::core::contracts::GlobalDfgPortableSnapshot& snapshot) {
     using namespace recode::services::global_dfg::snapshot_detail;
     try {
-        if (snapshot.schema_version != 3U)
+        if (snapshot.schema_version != 4U)
             return std::unexpected(invalid_snapshot_error());
         std::vector<const GlobalDfgFunctionInput*> functions;
         functions.reserve(snapshot.functions.size());
@@ -633,7 +637,7 @@ decode_global_dfg_snapshot(std::string_view encoded_snapshot) {
     try {
         const auto root = Json::parse(encoded_snapshot);
         const auto schema_version = root.at("schemaVersion").get<std::uint32_t>();
-        if ((schema_version != 1U && schema_version != 2U && schema_version != 3U) ||
+        if ((schema_version != 1U && schema_version != 2U && schema_version != 3U && schema_version != 4U) ||
             !root.at("functions").is_array() || !root.at("callTargets").is_array() ||
             root.at("functions").size() > maximum_function_count ||
             root.at("callTargets").size() > maximum_target_count)
@@ -650,7 +654,13 @@ decode_global_dfg_snapshot(std::string_view encoded_snapshot) {
                 function_value.at("instructions").size() > 1000000U ||
                 function_value.at("explicitSuccessors").size() > 1000000U)
                 return std::unexpected(invalid_snapshot_error());
-            auto function = decode_function_input(function_value);
+            auto function = decode_function_input(function_value, schema_version);
+            if (schema_version < 4U && std::ranges::any_of(
+                                          function.explicit_successors, [](const GlobalDfgControlSuccessor& edge) {
+                                              return edge.transfer_kind ==
+                                                     GlobalDfgControlTransferKind::non_returning;
+                                          }))
+                return std::unexpected(invalid_snapshot_error());
             if (!function_keys.insert(function_order_key(function.function.key)).second)
                 return std::unexpected(invalid_snapshot_error());
             snapshot.functions.push_back(std::move(function));

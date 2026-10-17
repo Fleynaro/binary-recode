@@ -747,15 +747,22 @@ export [[nodiscard]] std::string render_semantic_model_report(
             }
             if (edge.destination) {
                 output << "  B_F" << function_index << "_" << edge.source << " -->|e" << edge.id << " / "
-                       << (edge.guard_expression == "true" ? "unconditional" : "guarded") << "| B_F"
+                       << (edge.guard_expression == "true" ? "unconditional" : "guarded")
+                       << (edge.transfer_kind == GlobalDfgControlTransferKind::exceptional ? " / exceptional" : "")
+                       << (edge.transfer_kind == GlobalDfgControlTransferKind::non_returning ? " / no return" : "")
+                       << "| B_F"
                        << function_index << "_" << *edge.destination << "\n";
             } else if (edge.external_target) {
+                // Keep an exact external callee address distinct from a genuinely unresolved CFG successor.
                 const auto external_id = "EXT_F" + std::to_string(function_index) + "_E" +
                                          std::to_string(edge.id);
                 output << "  " << external_id << "[\"external "
                        << recode::core::format_address(*edge.external_target) << "\"]\n"
                        << "  B_F" << function_index << "_" << edge.source << " -->|e" << edge.id
-                       << " / external target| " << external_id << "\n";
+                       << (edge.transfer_kind == GlobalDfgControlTransferKind::non_returning
+                               ? " / non-returning call"
+                               : " / external target")
+                       << "| " << external_id << "\n";
             } else {
                 const auto unknown_id = "UNKNOWN_F" + std::to_string(function_index) + "_E" +
                                         std::to_string(edge.id);
@@ -769,9 +776,13 @@ export [[nodiscard]] std::string render_semantic_model_report(
                    << function_index << "_" << graph.blocks.front().id << "\n";
         output << "```\n\n| Edge | Source | Destination | Guard | Back edge |\n"
                   "|---:|---:|---:|---|---|\n";
+        // External destinations retain their concrete address so derived no-return exits remain auditable in text.
         for (const auto& edge : graph.cfg_edges)
             output << "| " << edge.id << " | " << (edge.source == 0U ? "entry" : std::to_string(edge.source)) << " | "
-                   << (edge.destination ? std::to_string(*edge.destination) : "unresolved") << " | `"
+                   << (edge.destination ? std::to_string(*edge.destination)
+                                        : edge.external_target ? recode::core::format_address(*edge.external_target)
+                                                               : "unresolved")
+                   << " | `"
                    << edge.guard_expression << "` | " << (edge.is_back_edge ? "yes" : "no") << " |\n";
         output << "\n### Memory observations\n\n"
                   "| Access | Operation | Width | Kind | Normalized offset | Unknown effect |\n"

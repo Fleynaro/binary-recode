@@ -930,10 +930,20 @@ TEST(GlobalDfgLocalGraph, ExceptionalCallSuccessorIsTypedAndPreservesNormalConti
         return edge.transfer_kind == GlobalDfgControlTransferKind::exceptional;
     }));
 
+    auto legacy_v3 = *encoded;
+    const auto schema_v4 = legacy_v3.find("\"schemaVersion\":4");
+    ASSERT_NE(schema_v4, std::string::npos);
+    legacy_v3.replace(schema_v4, std::string{"\"schemaVersion\":4"}.size(), "\"schemaVersion\":3");
+    const auto decoded_v3 = decode_global_dfg_snapshot(legacy_v3);
+    ASSERT_TRUE(decoded_v3);
+    EXPECT_EQ(decoded_v3->functions.front().explicit_successors.front().transfer_kind,
+              GlobalDfgControlTransferKind::exceptional)
+        << "Schema v3 must preserve its exceptional edge tag when schema v4 adds no-return routes.";
+
     auto legacy_v2 = *encoded;
-    const auto schema_version = legacy_v2.find("\"schemaVersion\":3");
+    const auto schema_version = legacy_v2.find("\"schemaVersion\":4");
     ASSERT_NE(schema_version, std::string::npos);
-    legacy_v2.replace(schema_version, std::string{"\"schemaVersion\":3"}.size(), "\"schemaVersion\":2");
+    legacy_v2.replace(schema_version, std::string{"\"schemaVersion\":4"}.size(), "\"schemaVersion\":2");
     const auto typed_route = legacy_v2.find(",\"transferKind\":1");
     ASSERT_NE(typed_route, std::string::npos);
     legacy_v2.erase(typed_route, std::string{",\"transferKind\":1"}.size());
@@ -950,6 +960,193 @@ TEST(GlobalDfgLocalGraph, ExceptionalCallSuccessorIsTypedAndPreservesNormalConti
     malformed.replace(invalid_transfer, std::string{"\"transferKind\":1"}.size(), "\"transferKind\":255");
     EXPECT_FALSE(decode_global_dfg_snapshot(malformed))
         << "An unsupported transfer value must not be coerced to a normal edge.";
+}
+
+/// Verifies direct no-return call edges follow the closed callee catalog across incremental graph publication.
+/// The call instruction remains architecturally fallthrough-capable; only the installed callee's explicit metadata
+/// removes the normal route, and changing or removing that metadata restores the caller continuation.
+TEST(GlobalDfgLocalGraph, KnownDirectNoReturnTargetRebuildsCallersAndRestoresUnknownContinuation) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t caller_entry = 0x23e0U;
+    constexpr std::uint64_t callee_entry = 0x9000U;
+    FlowInfo call_flow;
+    call_flow.kind = FlowKind::call;
+    call_flow.target = Address{AddressSpaceId{"ram"}, callee_entry};
+    call_flow.has_fallthrough = true;
+    auto caller = function_input(
+        "incremental_noreturn_caller", "ram", caller_entry,
+        {one_operation_instruction("incremental_noreturn_caller", "ram", caller_entry,
+                                   operation(PcodeOpcode::call, std::nullopt,
+                                             {storage("const", callee_entry, 8U)}), call_flow),
+         one_operation_instruction("incremental_noreturn_caller", "ram", caller_entry + 1U,
+                                   operation(PcodeOpcode::copy, storage("register", 0x80U, 4U),
+                                             {storage("const", 1U, 4U)})),
+         one_operation_instruction("incremental_noreturn_caller", "ram", caller_entry + 2U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U, 8U)}), return_flow())});
+    auto callee = function_input(
+        "incremental_noreturn_callee", "ram", callee_entry,
+        {one_operation_instruction("incremental_noreturn_callee", "ram", callee_entry,
+                                   operation(PcodeOpcode::branch, std::nullopt,
+                                             {storage("const", callee_entry, 8U)}),
+                                   branch_flow("ram", callee_entry))});
+    callee.function.no_return = true;
+
+    /// Checks whether the caller graph contains the exact fallthrough to its next instruction block.
+    /// @param graph Immutable caller graph revision being inspected.
+    /// @return True when a normal call-return CFG edge reaches the next instruction.
+    const auto has_normal_continuation = [&](const GlobalDfgLocalGraph& graph) {
+        const auto call_block = std::ranges::find_if(graph.blocks, [&](const GlobalDfgBlock& block) {
+            return std::ranges::find(block.instructions, Address{AddressSpaceId{"ram"}, caller_entry}) !=
+                   block.instructions.end();
+        });
+        const auto continuation = std::ranges::find_if(graph.blocks, [&](const GlobalDfgBlock& block) {
+            return std::ranges::find(block.instructions, Address{AddressSpaceId{"ram"}, caller_entry + 1U}) !=
+                   block.instructions.end();
+        });
+        if (call_block == graph.blocks.end() || continuation == graph.blocks.end())
+            return false;
+        return std::ranges::any_of(graph.cfg_edges, [&](const GlobalDfgCfgEdge& edge) {
+            return edge.source == call_block->id && edge.destination == continuation->id &&
+                   edge.transfer_kind == GlobalDfgControlTransferKind::normal;
+        });
+    };
+
+    GlobalDataFlowService service;
+    const auto initial_graph = service.build_function(caller);
+    ASSERT_TRUE(initial_graph);
+    ASSERT_TRUE(has_normal_continuation(**initial_graph));
+
+    ASSERT_TRUE(service.build_function(callee));
+    auto caller_graph = service.get_local_graph(caller.function.key);
+    ASSERT_TRUE(caller_graph);
+    EXPECT_NE((*caller_graph)->graph_version, (*initial_graph)->graph_version)
+        << "Publishing a newly proven no-return target must replace dependent caller CFG revisions.";
+    EXPECT_FALSE(has_normal_continuation(**caller_graph));
+    const auto terminal_edge = std::ranges::find_if((*caller_graph)->cfg_edges, [&](const GlobalDfgCfgEdge& edge) {
+        return edge.transfer_kind == GlobalDfgControlTransferKind::non_returning &&
+               edge.external_target == Address{AddressSpaceId{"ram"}, callee_entry};
+    });
+    ASSERT_NE(terminal_edge, (*caller_graph)->cfg_edges.end());
+    EXPECT_EQ(terminal_edge->guard_expression, "known_no_return_call");
+
+    const auto rebuild_span = std::ranges::find_if(spans.spans(), [](const auto& record) {
+        return record.name == "global_dfg.service.build_function" &&
+               std::ranges::any_of(record.attributes, [](const telemetry::Field& field) {
+                   return field.key == "recode.global_dfg.no_return_dependent_graph_count" &&
+                          std::holds_alternative<std::int64_t>(field.value) &&
+                          std::get<std::int64_t>(field.value) == 1;
+               });
+    });
+    ASSERT_NE(rebuild_span, spans.spans().end())
+        << "Target returnability changes must be observable as one bounded dependent-graph rebuild count.";
+
+    callee.function.no_return = false;
+    ASSERT_TRUE(service.build_function(callee));
+    caller_graph = service.get_local_graph(caller.function.key);
+    ASSERT_TRUE(caller_graph);
+    EXPECT_TRUE(has_normal_continuation(**caller_graph))
+        << "A now-returning target restores the ordinary call continuation.";
+
+    callee.function.no_return = true;
+    ASSERT_TRUE(service.build_function(callee));
+    caller_graph = service.get_local_graph(caller.function.key);
+    ASSERT_TRUE(caller_graph);
+    EXPECT_FALSE(has_normal_continuation(**caller_graph));
+    ASSERT_TRUE(service.remove_function(callee.function.key));
+    caller_graph = service.get_local_graph(caller.function.key);
+    ASSERT_TRUE(caller_graph);
+    EXPECT_TRUE(has_normal_continuation(**caller_graph))
+        << "Removing the only closed target removes the no-return proof and restores conservative fallthrough.";
+}
+
+/// Verifies batch order independence and refuses a no-return proof when entry aliases disagree.
+/// A direct target address is closed only when all installed identities for that address agree on no-return.
+TEST(GlobalDfgLocalGraph, BatchNoReturnTargetsAreOrderIndependentAndAliasConservative) {
+    constexpr std::uint64_t caller_entry = 0x23f0U;
+    constexpr std::uint64_t callee_entry = 0x9010U;
+    FlowInfo call_flow;
+    call_flow.kind = FlowKind::call;
+    call_flow.target = Address{AddressSpaceId{"ram"}, callee_entry};
+    call_flow.has_fallthrough = true;
+    auto caller = function_input(
+        "batch_noreturn_caller", "ram", caller_entry,
+        {one_operation_instruction("batch_noreturn_caller", "ram", caller_entry,
+                                   operation(PcodeOpcode::call, std::nullopt,
+                                             {storage("const", callee_entry, 8U)}), call_flow),
+         one_operation_instruction("batch_noreturn_caller", "ram", caller_entry + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U, 8U)}), return_flow())});
+    auto noreturn = function_input(
+        "batch_noreturn_callee", "ram", callee_entry,
+        {one_operation_instruction("batch_noreturn_callee", "ram", callee_entry,
+                                   operation(PcodeOpcode::branch, std::nullopt,
+                                             {storage("const", callee_entry, 8U)}),
+                                   branch_flow("ram", callee_entry))});
+    noreturn.function.no_return = true;
+
+    /// Confirms a call has the modeled no-return route and no local normal fallthrough.
+    /// @param graph Caller graph built from the supplied batch.
+    /// @return True when its call edge has the explicit no-return transfer kind.
+    const auto has_noreturn_edge = [&](const GlobalDfgLocalGraph& graph) {
+        return std::ranges::any_of(graph.cfg_edges, [](const GlobalDfgCfgEdge& edge) {
+            return edge.transfer_kind == GlobalDfgControlTransferKind::non_returning;
+        });
+    };
+    GlobalDataFlowService closed_service;
+    const std::array closed_inputs{caller, noreturn};
+    const auto closed_batch = closed_service.build_functions(closed_inputs);
+    ASSERT_TRUE(closed_batch);
+    ASSERT_EQ(closed_batch->size(), 2U);
+    EXPECT_TRUE(has_noreturn_edge(*closed_batch->front()))
+        << "The complete batch catalog applies even when the caller precedes its callee in input order.";
+    const auto closed_snapshot = closed_service.save_portable_snapshot();
+    ASSERT_TRUE(closed_snapshot);
+    GlobalDataFlowService restored_service;
+    ASSERT_TRUE(restored_service.load_portable_snapshot(*closed_snapshot));
+    const auto restored_caller = restored_service.get_local_graph(caller.function.key);
+    ASSERT_TRUE(restored_caller);
+    EXPECT_TRUE(has_noreturn_edge(**restored_caller))
+        << "Portable reload must rebuild derived no-return edges from the complete restored function catalog.";
+
+    auto returning_alias = function_input(
+        "batch_returning_alias", "ram", callee_entry,
+        {one_operation_instruction("batch_returning_alias", "ram", callee_entry,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U, 8U)}), return_flow())});
+    GlobalDataFlowService ambiguous_service;
+    const std::array ambiguous_inputs{caller, noreturn, returning_alias};
+    const auto ambiguous_batch = ambiguous_service.build_functions(ambiguous_inputs);
+    ASSERT_TRUE(ambiguous_batch);
+    const auto ambiguous_caller = ambiguous_service.get_local_graph(caller.function.key);
+    ASSERT_TRUE(ambiguous_caller);
+    EXPECT_FALSE(has_noreturn_edge(**ambiguous_caller))
+        << "A returning function identity at the same entry address prevents a false exhaustive no-return proof.";
+
+    // A conditional call retains its not-taken continuation because a no-return callee only constrains the taken
+    // invocation path; suppressing every normal edge here would incorrectly make the caller's false path dead.
+    FlowInfo conditional_call_flow = call_flow;
+    conditional_call_flow.kind = FlowKind::conditional_call;
+    auto conditional_caller = function_input(
+        "batch_conditional_noreturn_caller", "ram", caller_entry + 0x20U,
+        {one_operation_instruction("batch_conditional_noreturn_caller", "ram", caller_entry + 0x20U,
+                                   operation(PcodeOpcode::call, std::nullopt,
+                                             {storage("const", callee_entry, 8U)}), conditional_call_flow),
+         one_operation_instruction("batch_conditional_noreturn_caller", "ram", caller_entry + 0x21U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U, 8U)}), return_flow())});
+    GlobalDataFlowService conditional_service;
+    const std::array conditional_inputs{conditional_caller, noreturn};
+    const auto conditional_batch = conditional_service.build_functions(conditional_inputs);
+    ASSERT_TRUE(conditional_batch);
+    ASSERT_EQ(conditional_batch->size(), 2U);
+    const auto conditional_graph = conditional_service.get_local_graph(conditional_caller.function.key);
+    ASSERT_TRUE(conditional_graph);
+    EXPECT_FALSE(has_noreturn_edge(**conditional_graph));
+    EXPECT_TRUE(std::ranges::any_of((*conditional_graph)->cfg_edges, [](const GlobalDfgCfgEdge& edge) {
+        return edge.source != 0U && edge.destination.has_value() &&
+               edge.transfer_kind == GlobalDfgControlTransferKind::normal;
+    })) << "The conditional not-taken route remains reachable even though the known callee is non-returning.";
 }
 
 /// Verifies partially overlapping register writes do not masquerade as preservation of the entire old value.

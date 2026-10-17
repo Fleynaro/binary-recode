@@ -1,13 +1,13 @@
 # ExceptionalAndNoReturnTransfersKeepPathsSeparate
 
-A returning call has both its normal continuation and a provider-supplied exceptional handler edge. The normal continuation then calls an explicitly non-returning function; later normal-path memory code is unreachable. The exception route remains possible but its throw condition and type are unknown.
+A returning call has both its normal continuation and a provider-supplied exceptional handler edge. The normal continuation then calls a function whose installed snapshot declares no_return, although decoded machine flow permits fallthrough; the service derives a terminal no-return edge and the later memory code is unreachable. The exception route remains possible but its throw condition and type are unknown.
 
 ## Analysis manifest
 
 | Item | Value |
 |---|---|
 | Program identity | `exception-noreturn-routes-v1` |
-| Model identity | `psm-model-sha256-v12-bea70a3925272333d691ee8acd97e2f3240e77cb5406776a878b8fb652152579` |
+| Model identity | `psm-model-sha256-v12-c5593128c75b0aa1a75657ead9ad401e55b4d3031d6c21046bfca397d297c3dc` |
 | Rule set | `program-semantic-model.rules.v14` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
@@ -59,8 +59,10 @@ flowchart TD
   B_F0_3["block 3"]
   B_F0_4["block 4"]
   ENTRY_F0 -->|entry e1| B_F0_1
-  B_F0_1 -->|e2 / guarded| B_F0_4
+  B_F0_1 -->|e2 / guarded / exceptional| B_F0_4
   B_F0_1 -->|e3 / guarded| B_F0_2
+  EXT_F0_E4["external ram:0x936200"]
+  B_F0_2 -->|e4 / non-returning call| EXT_F0_E4
 ```
 
 | Edge | Source | Destination | Guard | Back edge |
@@ -68,6 +70,7 @@ flowchart TD
 | 1 | entry | 1 | `true` | no |
 | 2 | 1 | 4 | `unknown(exceptional_handler)` | no |
 | 3 | 1 | 2 | `call_normal_return` | no |
+| 4 | 2 | ram:0x936200 | `known_no_return_call` | no |
 
 ### Memory observations
 

@@ -7,7 +7,7 @@ The same relocation formulas are present in a writable image region. The analyze
 | Item | Value |
 |---|---|
 | Program identity | `relocation-virtual-dispatch-fixture-v1` |
-| Model identity | `psm-model-sha256-v12-394dcba541abe5a104326327cd485637f3f53bee9e0ba96eaca9530260d13aaa` |
+| Model identity | `psm-model-sha256-v12-3c63e8972cff32a798c9555488a2d767d3c4155b588d0dfa9bc7617dd5ec442b` |
 | Rule set | `program-semantic-model.rules.v14` |
 | Global DFG target epoch | 7 |
 | Global DFG machine-data epoch | 3 |

@@ -636,7 +636,7 @@ struct GlobalDfgReportRoots final {
 
 /// Adds only non-normal transfer tags to CFG labels so ordinary historical report snapshots remain unchanged.
 /// @param kind Typed control-transfer meaning retained by the Global DFG edge.
-/// @return Empty text for normal flow, or the readable exceptional route suffix.
+/// @return Empty text for normal flow, or a readable exceptional/non-returning route suffix.
 [[nodiscard]] std::string_view transfer_kind_suffix(
     recode::core::contracts::GlobalDfgControlTransferKind kind) {
     using recode::core::contracts::GlobalDfgControlTransferKind;
@@ -645,6 +645,8 @@ struct GlobalDfgReportRoots final {
             return {};
         case GlobalDfgControlTransferKind::exceptional:
             return " / exceptional";
+        case GlobalDfgControlTransferKind::non_returning:
+            return " / no return";
     }
     return " / unknown transfer";
 }

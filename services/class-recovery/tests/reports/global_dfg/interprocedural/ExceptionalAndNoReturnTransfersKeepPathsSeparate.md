@@ -1,6 +1,6 @@
 # Global DFG Integration Report: ExceptionalAndNoReturnTransfersKeepPathsSeparate
 
-A returning call has both its normal continuation and a provider-supplied exceptional handler edge. The normal continuation then calls an explicitly non-returning function; later normal-path memory code is unreachable. The exception route remains possible but its throw condition and type are unknown.
+A returning call has both its normal continuation and a provider-supplied exceptional handler edge. The normal continuation then calls a function whose installed snapshot declares no_return, although decoded machine flow permits fallthrough; the service derives a terminal no-return edge and the later memory code is unreachable. The exception route remains possible but its throw condition and type are unknown.
 
 ## Call graph
 
@@ -23,7 +23,7 @@ class CALL_F2 reportFunction;
 
 ## Analysis-owned target view
 
-Interprocedural queries use immutable view `psm-model-sha256-v12-bea70a3925272333d691ee8acd97e2f3240e77cb5406776a878b8fb652152579` (epoch 1) pinned to Global DFG target revision 1. This view supplies the call graph and traversal queries without publishing derived rows into the shared target registry.
+Interprocedural queries use immutable view `psm-model-sha256-v12-c5593128c75b0aa1a75657ead9ad401e55b4d3031d6c21046bfca397d297c3dc` (epoch 1) pinned to Global DFG target revision 1. This view supplies the call graph and traversal queries without publishing derived rows into the shared target registry.
 
 ## Analysis boundary
 
@@ -105,6 +105,8 @@ F0_B4["B4\nram:0x936006 … ram:0x936007\nops=3"]
 F0_ENTRY -->|entry e1| F0_B1
 F0_B1 -->|e2 unknown / exceptional / in-slot 0| F0_B4
 F0_B1 -->|e3 unconditional / in-slot 0| F0_B2
+F0_EXT4["external ram:0x936200"]
+F0_B2 -->|e4 unconditional / no return| F0_EXT4
 class F0_ENTRY entryPoint;
 classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 ```
@@ -117,6 +119,7 @@ classDef entryPoint fill:#f4cccc,stroke:#cc0000,stroke-width:2px,color:#222;
 | e1 | entry | 0 | B1 | 0 | unconditional | true | no |
 | e2 | B1 | 0 | B4 | 0 | unknown / exceptional | unknown(exceptional_handler) | no |
 | e3 | B1 | 1 | B2 | 0 | unconditional | call_normal_return | no |
+| e4 | B2 | 0 | ram:0x936200 | — | unconditional / no return | known_no_return_call | no |
 </details>
 
 ### Local DFG

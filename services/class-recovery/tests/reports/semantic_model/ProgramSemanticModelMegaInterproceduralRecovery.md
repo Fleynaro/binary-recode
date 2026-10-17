@@ -7,7 +7,7 @@ Composed whole-program fixture: two discriminator-based object families and two 
 | Item | Value |
 |---|---|
 | Program identity | `program-semantic-model-mega-fixture-v1` |
-| Model identity | `psm-model-sha256-v12-96cd2de00f262b4ab1aeb62afb3dd2ead1f5c9ecf9aa26ed4d7bc3cebd976693` |
+| Model identity | `psm-model-sha256-v12-8d97c52a19408f5ba60d1d36188df1f02a8961ab9ed604ef15fa890c52a52e68` |
 | Rule set | `program-semantic-model.rules.v14` |
 | Global DFG target epoch | 14 |
 | Global DFG machine-data epoch | 0 |
