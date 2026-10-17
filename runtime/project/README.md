@@ -6,6 +6,24 @@ Project commands mutate direct function snapshots, references, symbols, and type
 
 Primary-binary listings and analysis-result publications are split into bounded event-log frames by the project commit coordinator. Each frame is visible and atomic. If a later frame fails, the error identifies that a prefix committed; retry the complete operation with its original idempotency keys so completed frames are recognized and only unfinished events are added. On project reopen, the event store validates complete frames and the session streams them into the projection, which restores the visible prefix.
 
+## Primary input artifacts
+
+The first successful project load captures the selected executable as a `binary-input` object under
+`.recode/runtime/objects/`, using the streaming writer and the source SHA-256 as its content address. The versioned
+[`input_manifest.cppm`](input_manifest.cppm) manifest at `.recode/runtime/input-manifest.v1` binds the logical artifact,
+informational original path, digest, size, object reference, PE loader rules, preferred base, entry RVA, relocation
+metadata, and section mappings. Section records separate file-backed bytes from PE zero-fill tails; the current offline
+loader records relocations but does not apply them, and the manifest explicitly records zero applied project patches.
+The event's locator remains provenance, while loader reads, compatibility analysis, and artifact currentness use an
+8 MiB paged materialization restored from the verified object store. A portable project can therefore reopen, analyze,
+and validate publication freshness after its original path disappears or after its folder is copied to another location.
+
+If the original path still exists after capture, it is streamed and checked against the manifest. Changed bytes at the
+same path fail with a digest conflict instead of silently changing project identity. Older projects without a manifest
+remain openable while their known binary path exists; that first load captures the actual file bytes and publishes the
+manifest. A missing old path with no manifest fails clearly because no source bytes can be inferred. There is currently
+no external-reference mode: newly loaded projects always capture a portable copy.
+
 Queue limits, worker-pool ownership, and retry behavior remain in project and analysis modules rather than in core domain values. Project integration coverage lives in [`tests/README.md`](tests/README.md), with target registration in [`tests/CMakeLists.txt`](tests/CMakeLists.txt).
 
 The parent runtime and build workflow are documented in [`../README.md`](../README.md) and [`../../build.bat`](../../build.bat). Markdown contract reports use the shared policy in [`../../tests/README.md`](../../tests/README.md).

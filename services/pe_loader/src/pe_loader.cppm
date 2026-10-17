@@ -2,6 +2,19 @@
 // preferred virtual addresses distinct, while `LoadedPeImage` exposes immutable metadata and mapped bytes to
 // callers without depending on Ghidra's Program/Memory database. The private Reader and Parser stages validate
 // attacker-controlled ranges before decoding headers, mapping sections, and interpreting supported directories.
+module;
+
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 export module pe_loader;
 
 import std;
@@ -90,6 +103,104 @@ struct ParseError {
     /// Human-readable diagnostic suitable for logs or user-facing errors; it contains no raw input bytes.
     std::string message;
 };
+
+namespace detail {
+
+/// Owns a read-only mapping for large file-backed PE inputs so parsers can use random access without a full heap copy.
+class MappedFile final {
+public:
+    /// Maps one existing file read-only and rejects lengths that cannot be represented by the host process.
+    /// @param path File opened for the synchronous PE parse and retained as the source-byte view.
+    /// @return Shared mapping owner, or a categorized I/O/resource-limit parse error.
+    [[nodiscard]] static std::expected<std::shared_ptr<MappedFile>, ParseError>
+    open(const std::filesystem::path& path) {
+        auto mapped = std::shared_ptr<MappedFile>{new MappedFile{}};
+#if defined(_WIN32)
+        mapped->file_handle_ = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
+                                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+        if (mapped->file_handle_ == INVALID_HANDLE_VALUE)
+            return std::unexpected(ParseError{ParseErrorCode::io_failure, 0, "Unable to open PE input for mapping"});
+        LARGE_INTEGER length{};
+        if (!GetFileSizeEx(mapped->file_handle_, &length) || length.QuadPart < 0)
+            return std::unexpected(ParseError{ParseErrorCode::io_failure, 0, "Unable to query mapped PE input size"});
+        const auto size = static_cast<std::uint64_t>(length.QuadPart);
+        if (size > std::numeric_limits<std::size_t>::max())
+            return std::unexpected(ParseError{ParseErrorCode::limit_exceeded, 0,
+                                              "PE file is too large for this process address space"});
+        mapped->size_ = static_cast<std::size_t>(size);
+        if (mapped->size_ == 0U)
+            return mapped;
+        mapped->mapping_handle_ = CreateFileMappingW(mapped->file_handle_, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        if (mapped->mapping_handle_ == nullptr)
+            return std::unexpected(ParseError{ParseErrorCode::io_failure, 0, "Unable to create a read-only PE mapping"});
+        mapped->view_ = static_cast<const Byte*>(MapViewOfFile(mapped->mapping_handle_, FILE_MAP_READ, 0, 0, 0));
+        if (mapped->view_ == nullptr)
+            return std::unexpected(ParseError{ParseErrorCode::io_failure, 0, "Unable to map PE input into the process"});
+#else
+        mapped->file_descriptor_ = ::open(path.c_str(), O_RDONLY);
+        if (mapped->file_descriptor_ < 0)
+            return std::unexpected(ParseError{ParseErrorCode::io_failure, 0, "Unable to open PE input for mapping"});
+        struct stat status {};
+        if (::fstat(mapped->file_descriptor_, &status) != 0 || status.st_size < 0)
+            return std::unexpected(ParseError{ParseErrorCode::io_failure, 0, "Unable to query mapped PE input size"});
+        const auto size = static_cast<std::uint64_t>(status.st_size);
+        if (size > std::numeric_limits<std::size_t>::max())
+            return std::unexpected(ParseError{ParseErrorCode::limit_exceeded, 0,
+                                              "PE file is too large for this process address space"});
+        mapped->size_ = static_cast<std::size_t>(size);
+        if (mapped->size_ == 0U)
+            return mapped;
+        const auto view = ::mmap(nullptr, mapped->size_, PROT_READ, MAP_PRIVATE, mapped->file_descriptor_, 0);
+        if (view == MAP_FAILED)
+            return std::unexpected(ParseError{ParseErrorCode::io_failure, 0, "Unable to map PE input into the process"});
+        mapped->view_ = static_cast<const Byte*>(view);
+#endif
+        return mapped;
+    }
+
+    /// Releases the view and operating-system handles after every borrowed source-byte span has expired.
+    ~MappedFile() {
+#if defined(_WIN32)
+        if (view_ != nullptr)
+            UnmapViewOfFile(view_);
+        if (mapping_handle_ != nullptr)
+            CloseHandle(mapping_handle_);
+        if (file_handle_ != INVALID_HANDLE_VALUE)
+            CloseHandle(file_handle_);
+#else
+        if (view_ != nullptr)
+            ::munmap(const_cast<Byte*>(view_), size_);
+        if (file_descriptor_ >= 0)
+            ::close(file_descriptor_);
+#endif
+    }
+
+    /// Returns the immutable full-file view retained by the mapping owner.
+    /// @return Borrowed bytes whose lifetime is bounded by this `MappedFile` value.
+    [[nodiscard]] std::span<const Byte> bytes() const noexcept {
+        return {view_, size_};
+    }
+
+private:
+    /// Constructs an empty owner whose native handles are initialized to their invalid sentinels.
+    MappedFile() = default;
+
+#if defined(_WIN32)
+    /// Read-only source file handle kept alive to stabilize the mapped view.
+    HANDLE file_handle_{INVALID_HANDLE_VALUE};
+    /// Native file-mapping handle owning the address-space view.
+    HANDLE mapping_handle_{};
+#else
+    /// Read-only source file descriptor retained until the mapped view is released.
+    int file_descriptor_{-1};
+#endif
+    /// Base address of the immutable mapping, or null for an empty source file.
+    const Byte* view_{};
+    /// Exact mapped file length, including overlay bytes outside the declared PE image.
+    std::size_t size_{};
+};
+
+} // namespace detail
 
 /// Identifies a failed translation between PE address spaces.
 enum class AddressErrorCode {
@@ -1019,18 +1130,21 @@ struct LoadOptions {
     std::uint32_t maximum_resource_depth{32};
 };
 
-/// Owns the source file, decoded PE metadata, and a zero-filled section-aware image view.
+/// Owns or maps the source file, decoded PE metadata, and a zero-filled section-aware image view.
 /// The value is move-only because its internal storage is unique; accessors expose immutable references/spans whose
-/// lifetime ends when the image is moved from or destroyed. Address conversions use the preferred ImageBase and
-/// checked RVA/file mappings; this type describes imports and relocations but does not resolve or apply them.
+/// lifetime ends when the image is moved from or destroyed. Large file loads retain a read-only mapping instead of a
+/// complete source-byte heap copy. Address conversions use preferred ImageBase and checked RVA/file mappings; this
+/// type describes imports and relocations but does not resolve or apply them.
 class LoadedPeImage {
 public:
     /// Holds every input byte, decoded header, parsed directory, and mapping behind immutable public accessors.
     /// The parser builds this aggregate before transferring it into an image, so callers never observe a partially
     /// initialized storage object; nested views returned by the image remain valid only while that image is alive.
     struct Storage {
-        /// Owned copy of the original file, ensuring the parsed image does not depend on the caller's span lifetime.
+        /// Owned copy for byte-span loads, which have no operating-system mapping owner.
         std::vector<Byte> file;
+        /// Read-only file mapping retained for large file loads to avoid a duplicate full-file heap allocation.
+        std::shared_ptr<const detail::MappedFile> mapped_source;
         /// Decoded legacy header containing the validated NT-header offset.
         DosHeader dos;
         /// Optional Rich metadata; empty when absent or when its decoding option was disabled.
@@ -1266,9 +1380,15 @@ public:
         return storage_->parse_diagnostics;
     }
 
-    /// Returns an immutable view of the original file bytes.
+    /// Returns an immutable view of the original file bytes, backed by a mapping for large file loads.
     [[nodiscard]] std::span<const Byte> file_bytes() const noexcept {
-        return storage_->file;
+        return storage_->mapped_source ? storage_->mapped_source->bytes() : std::span<const Byte>{storage_->file};
+    }
+
+    /// Reports whether original source bytes are retained in a read-only file mapping.
+    /// @return True for file loads at or above the mapping threshold; byte-span loads retain their owned copy.
+    [[nodiscard]] bool source_file_mapped() const noexcept {
+        return static_cast<bool>(storage_->mapped_source);
     }
 
     /// Returns the image size declared by the optional header.
@@ -1355,7 +1475,7 @@ public:
         if (rva >= storage_->optional.size_of_image) {
             return std::unexpected(AddressError{AddressErrorCode::outside_image, rva, 1, "RVA is outside SizeOfImage"});
         }
-        if (rva < storage_->optional.size_of_headers && rva < storage_->file.size()) {
+        if (rva < storage_->optional.size_of_headers && rva < file_bytes().size()) {
             return static_cast<FileOffset>(rva);
         }
         for (const auto& section : storage_->sections) {
@@ -1378,7 +1498,7 @@ public:
     /// @return Corresponding RVA, or an error when the offset is unmapped or the result would overflow.
     /// Failure: Returns `unmapped` or `overflow`; the input image remains unchanged.
     [[nodiscard]] std::expected<Rva, AddressError> file_offset_to_rva(FileOffset offset) const {
-        if (offset < storage_->optional.size_of_headers && offset < storage_->file.size()) {
+        if (offset < storage_->optional.size_of_headers && offset < file_bytes().size()) {
             return static_cast<Rva>(offset);
         }
         for (const auto& section : storage_->sections) {
@@ -1983,8 +2103,9 @@ public:
     /// @param options Parsing switches and attacker-input limits copied into the parser for this operation.
     /// @param route Entry route used to distinguish caller-owned bytes from a file-read invocation.
     /// @post The parser owns no reference beyond the synchronous parse call and starts with empty decoded storage.
-    Parser(std::span<const Byte> bytes, const LoadOptions& options, std::string_view route = "bytes")
-        : reader_(bytes), options_(options), route_(route) {}
+    Parser(std::span<const Byte> bytes, const LoadOptions& options, std::string_view route = "bytes",
+           std::shared_ptr<const detail::MappedFile> mapped_source = {})
+        : reader_(bytes), options_(options), route_(route), mapped_source_(std::move(mapped_source)) {}
 
     /// Runs all validation and returns an owning loaded image on success.
     /// @return Image that owns a copy of the source bytes and all decoded/mapped data.
@@ -2019,6 +2140,11 @@ public:
         };
 
         auto input_copy = observe_stage("input_copy", [this]() -> std::expected<void, ParseError> {
+            if (mapped_source_) {
+                // Transfer ownership of the mapped view so every source-byte span remains valid without a heap copy.
+                storage_.mapped_source = mapped_source_;
+                return {};
+            }
             try {
                 storage_.file.assign(reader_.bytes().begin(), reader_.bytes().end());
                 return {};
@@ -4989,6 +5115,8 @@ private:
     LoadOptions options_;
     /// Public load route captured so direct parser use stays distinct from service conversion work.
     std::string route_;
+    /// Optional large-file mapping owner transferred into public image storage on successful parse.
+    std::shared_ptr<const detail::MappedFile> mapped_source_;
     /// Mutable aggregate populated in validation order and moved into the public image only on success.
     LoadedPeImage::Storage storage_;
     /// File offset of the validated NT signature, reused as the upper bound for DOS-stub metadata searches.
@@ -5057,10 +5185,10 @@ public:
         }
     }
 
-    /// Reads a file and parses it using the same checked loader pipeline.
-    /// @param path Filesystem path to the PE input; it is used only for this synchronous open/read operation.
+    /// Reads or maps a file and parses it using the same checked loader pipeline.
+    /// @param path Filesystem path to the PE input; large-file mappings retain a read-only source handle for the image lifetime.
     /// @param options Strictness and parser resource limits applied after the file has been read.
-    /// @return Owning parsed image when file access and parsing succeed.
+    /// @return Owning parsed image when file access and parsing succeed. Files of 16 MiB or more use a read-only mapping.
     /// Failure: Returns `io_failure` for open/size/read errors, a limit error for unrepresentable allocation, or a
     /// parse error.
     [[nodiscard]] static std::expected<LoadedPeImage, ParseError> load_file(const std::filesystem::path& path,
@@ -5119,6 +5247,46 @@ public:
         if (size > std::numeric_limits<std::size_t>::max()) {
             return fail_file_stage(ParseError{ParseErrorCode::limit_exceeded, 0,
                                               "PE file is too large for this process"}, "size");
+        }
+        // Keep large source files in the OS page cache so parsing does not allocate a second full-file byte vector.
+        constexpr std::uint64_t mapped_file_threshold{16U * 1024U * 1024U};
+        if (size >= mapped_file_threshold) {
+            telemetry::Span mapping_span{"pe_loader.file_read.mapping", telemetry::current_operation_id(),
+                                         telemetry::SpanKind::internal, "pe_loader"};
+            mapping_span.attribute("recode.pe.parse.input_file_size", static_cast<std::int64_t>(size));
+            auto mapping = detail::MappedFile::open(path);
+            if (!mapping) {
+                mapping_span.fail(mapping.error().message);
+                return fail_file_stage(mapping.error(), "mapping");
+            }
+            if ((*mapping)->bytes().size() != static_cast<std::size_t>(size)) {
+                ParseError error{ParseErrorCode::io_failure, 0,
+                                 "PE input changed size while the file mapping was opened"};
+                mapping_span.fail(error.message);
+                return fail_file_stage(std::move(error), "mapping_size_check");
+            }
+            mapping_span.result("mapped");
+            file_span.attribute("recode.pe.parse.route", "mapped_file");
+            file_span.attribute("recode.pe.parse.mapped_source_bytes", static_cast<std::int64_t>(size));
+            try {
+                auto parsed = Parser((*mapping)->bytes(), options, "mapped_file", *mapping).run();
+                if (!parsed) {
+                    record_parse_error(file_span, parsed.error(), "parse",
+                                       parsed.error().code == ParseErrorCode::invalid_certificate ? "file_offset" : "rva");
+                    file_span.fail("PE parser rejected the mapped file input");
+                    file_span.result(parsed.error().code == ParseErrorCode::limit_exceeded ? "limit_exceeded" : "error");
+                    return std::unexpected(parsed.error());
+                }
+                file_span.attribute("recode.pe.parse.mapped_image_size",
+                                    static_cast<std::int64_t>(parsed->image_size()));
+                file_span.attribute("recode.pe.parse.retained_diagnostic_count",
+                                    static_cast<std::int64_t>(parsed->parse_diagnostics().size()));
+                file_span.result(parsed->is_partial() ? "partial" : "complete");
+                return parsed;
+            } catch (const std::bad_alloc&) {
+                return fail_file_stage(ParseError{ParseErrorCode::limit_exceeded, 0,
+                                                  "PE parsing exceeded available memory"}, "mapped_parse");
+            }
         }
         std::vector<Byte> bytes;
         telemetry::Span allocation_span{"pe_loader.file_read.allocation", telemetry::current_operation_id(),

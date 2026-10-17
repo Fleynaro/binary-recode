@@ -7,6 +7,7 @@ import analyzer;
 import recode.core;
 import recode.runtime.project.analysis.legacy_analysis_adapter;
 import recode.runtime.project.config;
+import recode.runtime.project.input_manifest;
 import recode.runtime.project.state;
 import recode.observability.telemetry;
 import recode.runtime.projections.software_model;
@@ -63,15 +64,25 @@ public:
             span.fail("Project is closed");
             return std::unexpected(core::Error::make(core::DiagnosticCode::project_closed, "Project is closed"));
         }
+        auto prepared_input = InputArtifactManifestStore::prepare(config.directory, config.primary_artifact);
+        if (!prepared_input) {
+            state.status = ProjectStatus::failed;
+            span.fail(prepared_input.error(), "prepare_pinned_input");
+            return std::unexpected(prepared_input.error());
+        }
+        // The descriptor locator remains provenance; only this private loader copy points at verified project bytes.
+        auto resolved_artifact = config.primary_artifact;
+        resolved_artifact.locator = prepared_input->resolved_path.string();
+        config.primary_artifact_content_location = prepared_input->resolved_path;
         state.status = ProjectStatus::loading;
         const auto correlation = core::CorrelationId{core::make_identifier("load", next_operation++)};
-        auto loaded = loader.load(config.primary_artifact, config.load_options);
+        auto loaded = loader.load(resolved_artifact, config.load_options);
         if (!loaded) {
             state.status = ProjectStatus::failed;
             span.fail(loaded.error(), "pe_parse_load");
             return std::unexpected(loaded.error());
         }
-        auto image = loader.open(config.primary_artifact.locator, config.load_options);
+        auto image = loader.open(prepared_input->resolved_path, config.load_options);
         if (!image) {
             state.status = ProjectStatus::failed;
             span.fail(image.error(), "pe_image_open");
@@ -91,7 +102,16 @@ public:
             span.fail(error, "source_identity_changed_during_load");
             return std::unexpected(error);
         }
-        config.primary_artifact = loaded->artifact;
+        if (const auto recorded = InputArtifactManifestStore::record_loaded_image(
+                *prepared_input, config.load_options, (*image)->parsed_image());
+            !recorded) {
+            state.status = ProjectStatus::failed;
+            span.fail(recorded.error(), "record_pinned_input_mapping");
+            return std::unexpected(recorded.error());
+        }
+        // Preserve the original path in project history while updating only the digest facts established by parsing.
+        config.primary_artifact.byte_size = loaded->artifact.byte_size;
+        config.primary_artifact.sha256 = loaded->artifact.sha256;
         span.attribute("recode.pe.input.artifact_digest", config.primary_artifact.sha256);
         span.attribute("recode.pe.input.byte_size_bytes",
                        static_cast<std::int64_t>(config.primary_artifact.byte_size));

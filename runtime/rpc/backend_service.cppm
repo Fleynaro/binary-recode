@@ -1507,8 +1507,6 @@ private:
                 throw RpcError{-32602, "fixtureProfile must be 'test-analyzers-integration' when provided."};
             next.fixtureProfile = fixture->string();
         }
-        if (!std::filesystem::is_regular_file(next.binaryPath))
-            throw RpcError{-32001, "Binary does not exist: " + next.binaryPath};
         close_project(state_lock);
         if (!project_state_.cleanup_error.empty()) {
             const auto failure = std::exchange(project_state_.cleanup_error, {});
@@ -1520,7 +1518,13 @@ private:
         artifact.display_name = project_state_.descriptor.name;
         artifact.format = "PE";
         artifact.locator = project_state_.descriptor.binaryPath;
-        artifact.byte_size = std::filesystem::file_size(project_state_.descriptor.binaryPath);
+        // A portable project may have no source at this locator; the manifest supplies identity while size stays advisory.
+        std::error_code input_path_error;
+        if (std::filesystem::is_regular_file(project_state_.descriptor.binaryPath, input_path_error) &&
+            !input_path_error)
+            artifact.byte_size = std::filesystem::file_size(project_state_.descriptor.binaryPath, input_path_error);
+        if (input_path_error)
+            artifact.byte_size = 0U;
         artifact.architecture_hint = project_state_.descriptor.architecture;
         artifact.primary = true;
         project::ProjectConfig config;

@@ -4,6 +4,7 @@ target_sources(recode_runtime_project PUBLIC
     BASE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/../api" "${CMAKE_CURRENT_SOURCE_DIR}/../dispatcher"
     FILES
         project_config.cppm
+        input_manifest.cppm
         project_state.cppm
         loading/primary_binary_loader.cppm
         analysis/analysis_coordinator.cppm

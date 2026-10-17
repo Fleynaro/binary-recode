@@ -59,6 +59,11 @@ goal was created for this work.
 - Approximately 00:32–00:45 UTC — Final review caught and fixed same-batch EventBus delivery after an in-callback unsubscribe. Added a regression test, then reran the full backend suite: 62/62 passed with 312.97 seconds of CTest time.
 - 2026-10-17 00:46:55 UTC — Committed T02 as `perf(events): stream and bound history processing` and verified the paired worktree clean before starting T03.
 
+- 2026-10-17 02:42:34 UTC - Started T06 and created its required execution report before source investigation.
+- Approximately 03:06-03:11 UTC - T06 first serial full backend gate passed 62/62. Final source review then found analysis paths still depending on the informational source locator; those paths and the recovery test were corrected.
+- Approximately 03:14-03:19 UTC - T06 full rerun passed 61/62 because of one debugger pause timeout; the focused debugger test passed, and the final serial full gate passed 62/62 by 03:24 UTC.
+- 2026-10-17 03:28:40 UTC - Committed T06 as `storage(input): pin and capture binary artifacts` after the final 62/62 backend gate; both paired worktrees were clean.
+
 ## Implementation Details
 
 - Backend work is isolated in the dedicated `storage-scaling` worktree/branch; the paired frontend worktree is
@@ -103,6 +108,11 @@ backend suite passed 62/62. T04 is committed as `perf(sqlite): batch prepared wr
 execution report](2026-10-17_01-29-10_t04-sqlite-write-path.md) for benchmarks, fault-injection coverage, validation,
 and workflow timing.
 
+## T06 Completion Summary
+
+T06 adds [`input_manifest.cppm`](../runtime/project/input_manifest.cppm), which captures the primary executable into the T05 immutable object store and publishes a checksummed manifest binding the exact source digest and size to its PE loader/mapping facts. Legacy projects capture bytes from their known path on first load; portable projects restore verified bytes from the immutable object after the original path disappears. Reopening rejects a changed original file, verifies object integrity, and preserves the old locator only as provenance. Project loading, resource currentness, and compatibility analysis now read the verified materialization. Large PE inputs (16 MiB and above) retain their source bytes in a read-only OS mapping rather than a second complete heap copy. The manifest distinguishes section file-backed bytes from zero-fill and records relocations/preferred base without claiming that this loader applies relocations or project patches.
+
+Coverage includes source deletion followed by session reopen and analysis, same-size mutation rejection, corrupted-object rejection, sparse section tails, and copied-project portability. The required final serial backend gate passed 62/62; CTest took 249.04 seconds. One earlier final-code attempt was 61/62 due a timing-sensitive debugger pause timeout; the isolated debugger case and subsequent full gate passed. Details, all retries, logs, and timing estimates are in the [T06 execution report](2026-10-17_02-42-34_t06-pin-capture-binary-artifacts.md). T06 is complete in the scoped commit `storage(input): pin and capture binary artifacts`.
 ## Problems and Resolutions
 
 - The first focused build attempts exposed source-structure and test-cleanup errors; these were fixed within T00 and
@@ -158,6 +168,10 @@ one compile-only failure was fixed. The final `cmd /c "set CTEST_PARALLEL_LEVEL=
 build\\t04-full-backend-test.log 2>&1"` gate passed all 62 tests; CTest reported 300.03 seconds and the full command
 took about 10 minutes 45 seconds. Its output is at [`build/t04-full-backend-test.log`](../build/t04-full-backend-test.log).
 
+T06 took approximately 46 minutes from its 02:42:34 UTC start through the 03:28 UTC commit. Estimated time: 7 minutes investigation, 10 minutes implementation/review, 21 minutes build/test execution and waits, and 8 minutes reporting, worktree review, and commit. Three full suite attempts were required: two passed 62/62 and one failed only the debugger pause timing case. Focused source/currentness and debugger checks passed. No worktree conflicts, rebases, or duplicate work occurred. Further timing and retry detail is recorded in the T06 report.
+
+T06 validation had two green full backend gates (62/62), one 61/62 run with a debugger timing failure, a passing focused retry, and a final 62/62 serial gate. The final command was `cmd /c "set CTEST_PARALLEL_LEVEL=1&& build.bat all --test > build\t06-full-backend-test-rerun.log 2>&1"`; CTest reported 249.04 seconds. See the [T06 report](2026-10-17_02-42-34_t06-pin-capture-binary-artifacts.md) for the focused commands and earlier failures.
+
 ## Performance and Process Reflection
 
 - Elapsed time from task start at 22:23:46 UTC to the current T00 review at approximately 22:52 UTC is about 28
@@ -205,4 +219,4 @@ and retry costs are in
 
 ## Final Outcome
 
-T00 is complete in commit `9bc8de9b`, T01 is complete in commit `a7f1531b` (`perf(events): index idempotency checks`), T02 is complete in commit `dffa1f6f` (`perf(events): stream and bound history processing`), T03 is complete in its scoped commit, T04 is complete in commit `perf(sqlite): batch prepared writes and checkpointing`, and T05 is complete in commit `storage(objects): add immutable verified object packs`. T00–T05 have dedicated execution reports and full backend validation. T06–T26 remain outstanding.
+T00-T06 are complete in scoped commits, each with a dedicated execution report and full backend validation. T07-T26 remain outstanding.

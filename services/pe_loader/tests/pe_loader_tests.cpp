@@ -1280,4 +1280,32 @@ TEST(PeLoaderSynthetic, RejectsMalformedRanges) {
     EXPECT_EQ(size_result.error().code, pe::ParseErrorCode::invalid_image_size);
 }
 
+/// Confirms large file loads keep source bytes in a read-only mapping while preserving normal checked PE access.
+TEST(PeLoaderFile, MapsLargeSourceWithoutBuildingASecondFullFileBuffer) {
+    static std::atomic_uint64_t sequence{};
+    const auto source = std::filesystem::path{PE_LOADER_TEST_FIXTURE};
+    const auto mapped_path = std::filesystem::temp_directory_path() /
+                             ("recode-pe-mapped-" + std::to_string(sequence.fetch_add(1U)) + ".exe");
+    std::error_code error;
+    std::filesystem::copy_file(source, mapped_path, std::filesystem::copy_options::overwrite_existing, error);
+    ASSERT_FALSE(error) << error.message();
+    std::fstream extended{mapped_path, std::ios::binary | std::ios::in | std::ios::out};
+    ASSERT_TRUE(extended);
+    constexpr std::uint64_t mapped_file_threshold{16U * 1024U * 1024U};
+    extended.seekp(static_cast<std::streamoff>(mapped_file_threshold));
+    extended.put('\0');
+    extended.close();
+    ASSERT_TRUE(extended);
+
+    auto image = pe::PeLoader::load_file(mapped_path);
+    ASSERT_TRUE(image) << (image ? "" : image.error().message);
+    EXPECT_TRUE(image->source_file_mapped());
+    EXPECT_EQ(image->file_bytes().size(), mapped_file_threshold + 1U);
+    EXPECT_EQ(image->file_bytes()[0], static_cast<pe::Byte>('M'));
+    EXPECT_FALSE(image->sections().empty());
+    std::filesystem::remove(mapped_path, error);
+    EXPECT_FALSE(error) << error.message();
+    EXPECT_EQ(image->file_bytes()[1], static_cast<pe::Byte>('Z'));
+}
+
 } // namespace

@@ -15,6 +15,8 @@ struct ProjectConfig {
     std::filesystem::path directory;
     /// Binary artifact selected as the project's primary input.
     core::BinaryArtifact primary_artifact;
+    /// Project-local verified materialization used to read the pinned input during this session.
+    std::filesystem::path primary_artifact_content_location;
     /// Options used to map and materialize the primary binary.
     core::contracts::LoadOptions load_options;
     /// Filesystem path to the Sleigh language specification.
@@ -28,6 +30,13 @@ struct ProjectConfig {
     // Promotes the compatibility analyzer context into canonical runtime
     // events for consumers that require durable post-analysis projections.
     bool promote_legacy_analysis{false};
+
+    /// Resolves the verified current-session input path, falling back to the caller's locator before first load.
+    /// @return Project-local captured bytes after loading, or the configured original path before capture.
+    [[nodiscard]] std::filesystem::path primary_input_content_path() const {
+        return primary_artifact_content_location.empty() ? std::filesystem::path{primary_artifact.locator}
+                                                         : primary_artifact_content_location;
+    }
 };
 
 /// Identifies the project resource set captured by one load operation.

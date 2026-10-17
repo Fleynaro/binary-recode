@@ -10,6 +10,7 @@ if(BUILD_TESTING)
     target_sources(recode_project_tests PRIVATE
         FILE_SET cxx_modules TYPE CXX_MODULES FILES
             analysis_coordinator_retry_tests.cppm
+            input_manifest_tests.cppm
             project_tests.cppm
             software_model_reference_tests.cppm
     )
@@ -18,6 +19,7 @@ if(BUILD_TESTING)
     target_compile_definitions(recode_project_tests PRIVATE
         RECODE_PROJECT_FIXTURE_DIR="${CMAKE_SOURCE_DIR}"
         RECODE_PROJECT_TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+        PE_INPUT_MANIFEST_TEST_FIXTURE="${CMAKE_SOURCE_DIR}/services/pe_loader/tests/data/test.exe"
     )
     add_test(NAME recode_project_tests COMMAND recode_project_tests)
 endif()

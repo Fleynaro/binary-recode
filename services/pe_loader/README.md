@@ -12,6 +12,12 @@ allowing instruction decoders to avoid both a heap copy and a second region look
 and is invalidated when the image is moved or destroyed; callers needing independent ownership can continue to use
 `read_memory`.
 
+`PeLoader::load_file` reads files smaller than 16 MiB into owned storage and uses a read-only operating-system file
+mapping for larger inputs. The mapped source remains valid for the returned image lifetime and avoids allocating a
+second whole-file heap buffer while preserving the `file_bytes()` view. The mapping holds a read handle until the image
+is destroyed; project loading maps a digest-verified cache file, and callers should treat mapped input files as
+immutable while the image is open.
+
 The loaded image retains the public header/section order and builds a separate address-sorted region index. Point
 lookups, executable permission checks, and mapped byte reads use binary search instead of rescanning every section.
 PE validation rejects overlapping virtual regions before this index is built, so the index returns the same owning

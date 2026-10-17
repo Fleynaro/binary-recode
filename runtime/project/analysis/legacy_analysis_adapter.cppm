@@ -224,7 +224,7 @@ public:
             .stage = "loading_binary",
             .message = "Loading the executable and analysis inputs",
         });
-        auto legacy_image = pe::PeLoader::load_file(config.primary_artifact.locator);
+        auto legacy_image = pe::PeLoader::load_file(config.primary_input_content_path());
         if (!legacy_image) {
             span.fail("Legacy analyzer profile could not load the PE image");
             return std::unexpected(core::Error::make(core::DiagnosticCode::parse_failure,

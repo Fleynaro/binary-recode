@@ -313,7 +313,7 @@ public:
             std::vector<core::ResourceIdentity> analysis_resources{
                 core::ResourceIdentity{"primary", config.primary_artifact.id.value(), config.primary_artifact.sha256,
                                        config.primary_artifact.byte_size, "PE", "", true,
-                                       config.primary_artifact.locator}};
+                                       config.primary_input_content_path().string()}};
             const auto capture_external_resource = [&](std::string_view kind, std::string logical_id,
                                                        const std::filesystem::path& path,
                                                        std::string_view format) -> core::Result<void> {

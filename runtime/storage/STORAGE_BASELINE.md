@@ -45,7 +45,7 @@ The source defines 12 named durable project event types. The detailed producer/r
 | Event kind | Current schema | Payload builder | Current materialization |
 |---|---:|---|---|
 | `ProjectCreated` | 1 | [`project_events.cppm`](../../core/events/project_events.cppm) | Shared history/checkpoint rows; project metadata is initialized separately. |
-| `ProjectInputsChanged` | 1 | [`project_events.cppm`](../../core/events/project_events.cppm) | Shared history only; input bytes remain at the external locator. |
+| `ProjectInputsChanged` | 1 | [`project_events.cppm`](../../core/events/project_events.cppm) | Shared history only; primary input bytes are captured separately by the versioned project input manifest and immutable object store. |
 | `MemoryStateChanged` | 1 | [`memory_events.cppm`](../../core/events/memory_events.cppm) | `memory_regions` plus the RAM region map. |
 | `ListingStateChanged` | 1 | [`code_events.cppm`](../../core/events/code_events.cppm) | Compact `instructions` row, RAM instruction map, and direct-flow reference rows. |
 | `FunctionStateChanged` | 1 | [`function_events.cppm`](../../core/events/function_events.cppm) | Compact `functions` row and RAM function map. |
@@ -86,7 +86,7 @@ provide an alternate durable source.
 | Typed data object | No named durable event builder exists. | `data_objects` is declared with summary columns, but current event reducer does not insert/update/delete rows. | `DataObject` exists in the domain/query vocabulary but current persistence/replay has no durable reducer, so this is not a verified round trip. |
 | Data type and generated type file | Type schema 2 serializes descriptor fields and indexed child fields/enums/signature parameters; file schema 1 serializes relative path, read-only flag, revision, and ordered type IDs. | `data_types` and `data_type_files` keep full payloads plus compact indexed columns. | RAM reducers decode these event payloads; current RPC paths use those typed query values. Type deletion leaves event history. |
 | High-Pcode/DFG/High CFG | No authoritative project event currently publishes these graphs. | No current subject-state table. | Generated function artifacts are process-local derived state; restart loses the cached High-Pcode/DFG graph. |
-| Primary binary bytes | `ProjectInputsChanged` carries locator, display name, format, SHA-256, and size, not the input bytes. | Shared event/history rows only; there is no captured-input object manifest/table. | Loader queries still depend on the external input locator. A path that changes or disappears is not repaired by event replay. |
+| Primary binary bytes | `ProjectInputsChanged` carries locator, display name, format, SHA-256, and size, not the input bytes. | A checksummed versioned input manifest records the object address and PE mapping; bytes are stored in the project-local immutable object store, outside SQLite. | The loader restores a bounded cache from the verified object when the original locator is absent and rejects changed bytes at a still-present original path. |
 
 ### Current query and replay route
 

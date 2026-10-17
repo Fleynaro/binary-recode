@@ -117,9 +117,9 @@ SqliteProjectionStore::open inserts project_metadata(project_id, state='ready') 
 
 ### 5.2. ProjectInputsChanged
 
-project_inputs_changed is called from PrimaryBinaryLoader::load_primary_binary after the PE loader resolved the primary artifact and checked that the memory provider opened bytes with the same digest and size. The envelope uses aggregate_kind=project, aggregate_id=<project id>, and source_service=pe_loader; its idempotency key is based on the artifact SHA-256.
+project_inputs_changed is called from PrimaryBinaryLoader after the PE loader resolved bytes from the project-local verified materialization and checked that the memory provider opened bytes with the same digest and size. The envelope uses aggregate_kind=project, aggregate_id=<project id>, and source_service=pe_loader; its idempotency key is based on the artifact SHA-256. The original locator remains provenance only; `.recode/runtime/input-manifest.v1` binds the artifact to its immutable object and records loader mapping facts.
 
-The payload contains artifact, name, format, locator, sha256, and size. It records the identity/manifest of the input, not the binary bytes. There is no project_inputs SQLite table, and this event does not update project_metadata.
+The payload contains artifact, name, format, locator, sha256, and size. It records the input identity, not the binary bytes. There is no project_inputs SQLite table, and this event does not update project_metadata; the checksummed file manifest and object pack live under `.recode/runtime/` outside the event projection.
 
 ### 5.3. MemoryStateChanged
 
