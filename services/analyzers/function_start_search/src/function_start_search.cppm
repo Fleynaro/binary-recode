@@ -611,7 +611,12 @@ void collect_candidates(AnalysisContext& context, std::span<const AnalysisEvent>
                             }
                             auto properties = pattern.properties;
                             properties.pattern_mark_offset = pattern.mark_offset;
+                            // Retain this match in the trace because delayed action validation can reject it without
+                            // ever reaching the shared function-creation routine.
                             if (candidates.insert(effective).second) {
+                                context.report_function_candidate_decision(
+                                    effective, "Function Start Search", "observed",
+                                    "byte_pattern_match:index=" + std::to_string(pattern_index));
                                 static_cast<void>(context.mark_potential_function_start(
                                     effective, pattern_index, std::move(properties)));
                                 break;
@@ -638,7 +643,11 @@ void collect_candidates(AnalysisContext& context, std::span<const AnalysisEvent>
                             }
                             auto properties = pattern.properties;
                             properties.pattern_mark_offset = pattern.mark_offset;
+                            // Keep the fallback read path's decision evidence aligned with the optimized chunk path.
                             if (candidates.insert(effective).second) {
+                                context.report_function_candidate_decision(
+                                    effective, "Function Start Search", "observed",
+                                    "byte_pattern_match:index=" + std::to_string(pattern_index));
                                 static_cast<void>(context.mark_potential_function_start(
                                     effective, pattern_index, std::move(properties)));
                                 break;
@@ -779,16 +788,24 @@ void collect_candidates(AnalysisContext& context, std::span<const AnalysisEvent>
 /// @param address Candidate pattern mark whose action properties are being validated.
 /// @param properties Ghidra-compatible delayed action constraints retained with the pattern match.
 /// @param cancellation Cooperative stop signal used during any bounded disassembly or CFG validation.
+/// @param rejection_reason Optional output populated with the first failed predicate for differential diagnostics.
 /// @return True when every property permits the associated action at this address.
 [[nodiscard]] bool satisfies_properties(AnalysisContext& context, Address address,
                                         const FunctionStartProperties& properties,
-                                        CancellationToken& cancellation) {
-    if (!satisfies_after(context, address, properties.after))
+                                        CancellationToken& cancellation, std::string* rejection_reason) {
+    // Preserve the first failed predicate so one trace event explains why the original early-return path stopped.
+    const auto reject = [&](std::string_view reason) {
+        if (rejection_reason != nullptr) {
+            *rejection_reason = reason;
+        }
         return false;
+    };
+    if (!satisfies_after(context, address, properties.after))
+        return reject("predecessor_constraint_failed");
     if (properties.section) {
         const auto region = context.image().find_memory_region(address);
         if (!region)
-            return false;
+            return reject("section_constraint_has_no_memory_region");
         std::string expression = *properties.section;
         bool ignore_case = expression.starts_with("(?i)");
         if (ignore_case)
@@ -798,24 +815,24 @@ void collect_candidates(AnalysisContext& context, std::span<const AnalysisEvent>
             if (ignore_case)
                 flags |= std::regex::icase;
             if (!std::regex_match(region->name, std::regex(expression, flags)))
-                return false;
+                return reject("section_name_did_not_match_pattern");
         } catch (const std::regex_error&) {
-            return false;
+            return reject("section_pattern_is_invalid");
         }
     }
     if (properties.alignment_bits != 0) {
         const auto mask = (std::uint64_t{1} << std::min(properties.alignment_bits, 63U)) - 1U;
         const Address raw = address - properties.pattern_mark_offset;
         if (((raw + static_cast<Address>(properties.alignment_mark)) & mask) != 0)
-            return false;
+            return reject("alignment_constraint_failed");
     }
     // Function Start Search uses a pseudo-disassembler and must never turn a byte-pattern match in the middle of an
     // existing instruction into code; x86 candidates use the architectural 15-byte bound above.
     if (starts_inside_instruction(context, address)) {
-        return false;
+        return reject("candidate_starts_inside_existing_instruction");
     }
     if (properties.valid_code.existing_function)
-        return context.function_at(address) != nullptr;
+        return context.function_at(address) != nullptr || reject("valid_code_requires_existing_function_entry");
     const bool has_valid_code_constraint = properties.valid_code.minimum_instructions != 0 ||
                                            properties.valid_code.maximum_instructions.has_value() ||
                                            properties.valid_code.subroutine;
@@ -825,7 +842,7 @@ void collect_candidates(AnalysisContext& context, std::span<const AnalysisEvent>
         static_cast<void>(context.disassemble_flow(address, &cancellation));
     }
     if (!context.instructions().contains(address))
-        return false;
+        return reject("valid_code_entry_has_no_decoded_instruction");
     std::uint32_t count = 0;
     bool terminal = false;
     std::deque<Address> work{address};
@@ -834,7 +851,7 @@ void collect_candidates(AnalysisContext& context, std::span<const AnalysisEvent>
         properties.valid_code.minimum_instructions == 0 ? 256U : properties.valid_code.minimum_instructions);
     while (!work.empty() && count < maximum) {
         if (cancellation.is_cancelled()) {
-            return false;
+            return reject("validation_cancelled");
         }
         const Address cursor = work.front();
         work.pop_front();
@@ -865,8 +882,9 @@ void collect_candidates(AnalysisContext& context, std::span<const AnalysisEvent>
         }
     }
     if (count < properties.valid_code.minimum_instructions)
-        return false;
-    return !properties.valid_code.subroutine || terminal;
+        return reject("valid_code_minimum_instruction_count_not_met");
+    return !properties.valid_code.subroutine || terminal ||
+           reject("valid_code_subroutine_has_no_terminal_instruction");
 }
 
 /// Creates validated candidates and applies their delayed Function Start actions in address order.
@@ -899,15 +917,32 @@ void materialize_candidates(AnalysisContext& context, CancellationToken& cancell
         const FunctionStartProperties properties = properties_it == context.potential_function_properties().end()
                                                        ? FunctionStartProperties{}
                                                        : properties_it->second;
-        if (properties.possible && !allow_possible)
+        // These delayed gates intentionally precede function creation; recording them keeps a non-attempt visible.
+        if (properties.possible && !allow_possible) {
+            context.report_function_candidate_decision(address, "Function Start Search", "deferred",
+                                                       "possible_candidate_waits_for_later_validation_phase");
             continue;
-        if (only_existing_function && !properties.valid_code.existing_function)
+        }
+        if (only_existing_function && !properties.valid_code.existing_function) {
+            context.report_function_candidate_decision(address, "Function Start Search", "deferred",
+                                                       "post_function_phase_requires_existing_function_action");
             continue;
-        if (context.function_containing(address) && !context.function_at(address))
+        }
+        if (const Function* owner = context.function_containing(address);
+            owner != nullptr && !context.function_at(address)) {
+            context.report_function_candidate_decision(address, "Function Start Search", "rejected",
+                                                       "pattern_entry_owned_by_another_function_body", owner->entry);
             continue;
-        if (!satisfies_properties(context, address, properties, cancellation))
+        }
+        std::string rejection_reason;
+        if (!satisfies_properties(context, address, properties, cancellation, &rejection_reason)) {
+            context.report_function_candidate_decision(address, "Function Start Search", "rejected",
+                                                       "pattern_action_rejected:" + rejection_reason);
             continue;
+        }
         if (properties.valid_code.existing_function) {
+            context.report_function_candidate_decision(address, "Function Start Search", "accepted",
+                                                       "pattern_action_targets_existing_function");
             if (properties.no_return && context.set_function_no_return(address, true)) {
                 static_cast<void>(
                     context.add_bookmark(Bookmark{address, "Function Start Search", "Existing function action"}));
@@ -918,6 +953,8 @@ void materialize_candidates(AnalysisContext& context, CancellationToken& cancell
         }
         static_cast<void>(context.disassemble_flow(address, &cancellation));
         if (!context.instructions().contains(address)) {
+            context.report_function_candidate_decision(address, "Function Start Search", "rejected",
+                                                       "pattern_candidate_disassembly_produced_no_instruction");
             continue;
         }
         if (context.create_function(address, properties.label.value_or(std::string{}))) {

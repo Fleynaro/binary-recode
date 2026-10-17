@@ -8,6 +8,7 @@ module;
 export module analyzer_cli_runner;
 
 import analyzer_cli_config;
+import analyzer_cli_differential;
 import analyzer_cli_oracle;
 import analyzer_cli_progress;
 import analyzer_context;
@@ -82,6 +83,11 @@ private:
         std::optional<AnalysisProgressSnapshot> latest_progress;
         std::optional<DisassemblyProgressSnapshot> latest_disassembly_progress;
         std::optional<AnalyzerWorkProgressSnapshot> latest_analyzer_work_progress;
+        std::unique_ptr<DifferentialTraceWriter> differential_trace;
+        std::optional<std::filesystem::path> differential_pass_directory;
+        std::optional<std::size_t> differential_discrepancy_count;
+        std::optional<std::string> traced_active_analyzer;
+        std::map<std::string, std::size_t, std::less<>> traced_invocation_counts;
         std::atomic_bool analyzer_results_ready{};
         std::map<std::string, std::uint64_t, std::less<>> observer_overhead_by_analyzer;
         AnalysisResult analysis_result;
@@ -108,9 +114,64 @@ private:
                                                        configuration_.allowed_oracle_errors,
                                                        configuration_.require_all_functions);
             }
+            if (configuration_.differential_report_directory) {
+                if (oracle == nullptr) {
+                    throw std::runtime_error("Differential reports require an initialized function oracle.");
+                }
+                auto report_directory = *configuration_.differential_report_directory;
+                if (configuration_.repeat_count > 1U) {
+                    std::ostringstream run_directory;
+                    run_directory << "run_" << std::setfill('0') << std::setw(3) << run_index;
+                    report_directory /= run_directory.str();
+                }
+                std::filesystem::create_directories(report_directory);
+                differential_pass_directory = report_directory;
+                differential_trace = std::make_unique<DifferentialTraceWriter>(
+                    report_directory / "native-trace.jsonl");
+                differential_trace->write("trace_started", "native", std::nullopt, "enabled",
+                                           "differential_trace_configured",
+                                           {{"target", configuration_.executable_path.string()},
+                                            {"oracle", configuration_.oracle_path.string()}});
+            }
             AutoAnalysisManager manager(*context);
             manager.register_builtin_analyzers();
             manager.set_progress_handler([&](const AnalysisProgressSnapshot& progress) {
+                if (differential_trace != nullptr) {
+                    if (traced_active_analyzer &&
+                        (!progress.active_analyzer_id || *traced_active_analyzer != *progress.active_analyzer_id)) {
+                        const auto previous = std::ranges::find_if(
+                            progress.analyzers, [&](const AnalyzerProgressEntry& analyzer) {
+                                return analyzer.id == *traced_active_analyzer;
+                            });
+                        const bool failed = previous != progress.analyzers.end() &&
+                                            previous->state == AnalyzerProgressState::failed;
+                        differential_trace->write(
+                            "analyzer_exit",
+                            previous == progress.analyzers.end() ? *traced_active_analyzer : previous->name,
+                            std::nullopt, failed ? "failed" : "completed", "analyzer_dispatch_transition",
+                            {{"stage", progress.stage}, {"message", progress.message}});
+                        traced_active_analyzer.reset();
+                    }
+                    if (progress.active_analyzer_id) {
+                        const auto active = std::ranges::find_if(
+                            progress.analyzers, [&](const AnalyzerProgressEntry& analyzer) {
+                                return analyzer.id == *progress.active_analyzer_id;
+                            });
+                        if (active != progress.analyzers.end()) {
+                            const auto [seen, inserted] = traced_invocation_counts.try_emplace(
+                                active->id, active->invocation_count);
+                            if (inserted || active->invocation_count > seen->second) {
+                                seen->second = active->invocation_count;
+                                differential_trace->write(
+                                    "analyzer_enter", active->name, std::nullopt, "running",
+                                    "analyzer_callback_entered",
+                                    {{"id", active->id}, {"invocation_count", active->invocation_count},
+                                     {"stage", progress.stage}, {"message", progress.message}});
+                            }
+                            traced_active_analyzer = active->id;
+                        }
+                    }
+                }
                 latest_progress = progress;
                 if (progress.stage == "analyzer_results_ready") {
                     // This manager checkpoint follows every analyzer callback; only its bounded result handoff may
@@ -128,6 +189,53 @@ private:
                 progress_monitor_->on_analyzer_work_progress(progress, *context, oracle.get());
             });
             context->set_event_observer([&](const AnalysisContext& observed_context, const AnalysisMutation& event) {
+                const bool function_mutation_event =
+                    event.kind == EventKind::function_added || event.kind == EventKind::function_changed ||
+                    event.kind == EventKind::function_body_changed || event.kind == EventKind::function_name_changed;
+                if (differential_trace != nullptr && function_mutation_event) {
+                    const Function* changed = observed_context.function_at(event.address);
+                    nlohmann::json fields{{"mutation_sequence", event.sequence},
+                                          {"mutation", event.kind == EventKind::function_added
+                                                            ? "function_added"
+                                                            : event.removed
+                                                                  ? "function_removed"
+                                                                  : event.kind == EventKind::function_body_changed
+                                                                        ? "function_body_changed"
+                                                                        : event.kind == EventKind::function_name_changed
+                                                                              ? "function_name_changed"
+                                                                              : "function_changed"},
+                                          {"removed", event.removed}};
+                    if (changed != nullptr) {
+                        nlohmann::json body_ranges = nlohmann::json::array();
+                        for (const auto& range : changed->body_ranges) {
+                            std::ostringstream start;
+                            std::ostringstream end;
+                            start << "0x" << std::uppercase << std::hex << range.start;
+                            end << "0x" << std::uppercase << std::hex << range.end;
+                            body_ranges.push_back({{"start", start.str()}, {"end", end.str()}});
+                        }
+                        fields["name"] = changed->name;
+                        fields["body_ranges"] = std::move(body_ranges);
+                        fields["instruction_count"] = changed->instruction_starts.size();
+                        fields["no_return"] = changed->no_return;
+                        fields["is_thunk"] = changed->thunk;
+                        if (changed->thunk_target) {
+                            std::ostringstream target;
+                            target << "0x" << std::uppercase << std::hex << *changed->thunk_target;
+                            fields["thunk_target"] = target.str();
+                        }
+                    }
+                    const std::string_view mutation_analyzer =
+                        latest_progress && latest_progress->active_analyzer_id
+                            ? std::string_view{*latest_progress->active_analyzer_id}
+                            : std::string_view{"analysis_setup"};
+                    // Capture the reason before moving `fields`; argument evaluation order must not make this JSON
+                    // lookup observe a moved-from object while the trace writer copies the remaining payload.
+                    const std::string mutation_reason = fields.at("mutation").get<std::string>();
+                    differential_trace->write("function_mutation", mutation_analyzer, event.address,
+                                              event.removed ? "removed" : "committed", mutation_reason,
+                                              std::move(fields));
+                }
                 const bool trace_event = std::ranges::find(configuration_.trace_addresses, event.address) !=
                                          configuration_.trace_addresses.end();
                 const bool oracle_function_event =
@@ -169,6 +277,25 @@ private:
                                                  : diagnostics.back());
                 }
             });
+            context->set_function_candidate_decision_handler(
+                [&](Address entry, std::string_view producer, std::string_view outcome, std::string_view reason,
+                    std::optional<Address> conflicting_owner) {
+                    if (differential_trace == nullptr || oracle == nullptr) {
+                        return;
+                    }
+                    const bool expected_entry = oracle->expected_functions().contains(entry);
+                    if (!expected_entry && outcome == "rejected") {
+                        return;
+                    }
+                    nlohmann::json fields{{"producer", producer}, {"conflicting_owner", nullptr}};
+                    if (conflicting_owner) {
+                        std::ostringstream owner;
+                        owner << "0x" << std::uppercase << std::hex << *conflicting_owner;
+                        fields["conflicting_owner"] = owner.str();
+                    }
+                    differential_trace->write("function_candidate", producer, entry, outcome, reason,
+                                              std::move(fields));
+                });
 
             const auto analysis_time_limit = configuration_.analysis_time_limit;
             pass_span.attribute("recode.analysis.time_limit_ms", static_cast<std::int64_t>(analysis_time_limit.count()));
@@ -269,6 +396,42 @@ private:
             progress_monitor_->record_error(context == nullptr ? "setup" : "analysis", failure_message);
         }
 
+        if (differential_trace != nullptr && differential_pass_directory && context != nullptr && oracle != nullptr) {
+            try {
+                if (traced_active_analyzer) {
+                    differential_trace->write("analyzer_exit", *traced_active_analyzer, std::nullopt,
+                                              pass_status == "failed" ? "failed" : "completed",
+                                              "analysis_pass_ended");
+                    traced_active_analyzer.reset();
+                }
+                differential_trace->write("trace_finished", "native", std::nullopt, pass_status,
+                                          "analysis_pass_finished");
+                differential_trace->flush();
+                std::vector<std::string> analyzer_names;
+                if (latest_progress) {
+                    for (const auto& analyzer : latest_progress->analyzers) {
+                        const bool internal_function_start_phase =
+                            analyzer.name.starts_with("Function Start ") && analyzer.name != "Function Start Search";
+                        if (analyzer.state != AnalyzerProgressState::disabled && !internal_function_start_phase) {
+                            analyzer_names.push_back(analyzer.name);
+                        }
+                    }
+                }
+                differential_discrepancy_count = write_differential_report(
+                    *context, *oracle, *differential_pass_directory, analyzer_names,
+                    configuration_.analysis_options,
+                    *differential_pass_directory / "native-trace.jsonl", configuration_.ghidra_trace_path);
+            } catch (const std::exception& error) {
+                failure_message = std::string{"Differential report generation failed: "} + error.what();
+                pass_status = "failed";
+                progress_monitor_->record_error("differential_report", failure_message);
+            } catch (...) {
+                failure_message = "Differential report generation failed with an unknown exception.";
+                pass_status = "failed";
+                progress_monitor_->record_error("differential_report", failure_message);
+            }
+        }
+
         const auto elapsed = std::chrono::steady_clock::now() - run_started;
         if (context != nullptr) {
             const std::string message = pass_status == "failed"
@@ -300,10 +463,22 @@ private:
                                                    static_cast<std::int64_t>(oracle == nullptr ? 0U
                                                                                               : oracle->error_count())}});
 
-        return make_run_summary(run_index, pass_status, run_started_utc, elapsed, context.get(), oracle.get(),
-                                latest_progress, latest_disassembly_progress, latest_analyzer_work_progress,
-                                observer_overhead_by_analyzer,
-                                analysis_result, failure_message, pass_timed_out);
+        auto run_summary = make_run_summary(run_index, pass_status, run_started_utc, elapsed, context.get(), oracle.get(),
+                                            latest_progress, latest_disassembly_progress, latest_analyzer_work_progress,
+                                            observer_overhead_by_analyzer,
+                                            analysis_result, failure_message, pass_timed_out);
+        if (differential_pass_directory) {
+            run_summary["differential_report"] = {
+                {"directory", differential_pass_directory->string()},
+                {"discrepant_functions", differential_discrepancy_count.value_or(0U)},
+                {"index", (*differential_pass_directory / "index.md").string()},
+                {"native_trace", (*differential_pass_directory / "native-trace.jsonl").string()},
+                {"ghidra_trace", configuration_.ghidra_trace_path.empty()
+                                     ? nlohmann::json(nullptr)
+                                     : nlohmann::json(configuration_.ghidra_trace_path.string())},
+            };
+        }
+        return run_summary;
     }
 
     /// Attributes synchronous CLI oracle/progress observer time to the active analyzer for fairer timing summaries.

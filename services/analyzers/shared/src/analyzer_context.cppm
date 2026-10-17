@@ -28,6 +28,9 @@ class AnalysisContext;
 /// @remarks Observers run before the manager dispatches queued work. An exception propagates to the active analyzer
 /// callback so diagnostic tools can stop the current run when an invariant fails.
 using AnalysisMutationObserver = std::function<void(const AnalysisContext&, const AnalysisMutation&)>;
+/// Receives function creation decisions without taking ownership of diagnostic storage.
+using FunctionCandidateDecisionHandler =
+    std::function<void(Address, std::string_view, std::string_view, std::string_view, std::optional<Address>)>;
 
 /// Observes committed function insertion, body-change, and removal events while a body-dependent index is active.
 /// @param context Read-only analysis state after the function mutation has been applied.
@@ -2029,6 +2032,8 @@ private:
     bool materialize_function_body_bytes_{true};
     /// Optional synchronous observer used by diagnostic tools to verify mutations before later dispatch.
     AnalysisMutationObserver event_observer_;
+    /// Optional decision observer used by the differential CLI to preserve rejected-candidate provenance.
+    FunctionCandidateDecisionHandler function_candidate_decision_handler_;
     /// Optional synchronous observer used by temporary indexes that track function-body ownership mutations.
     FunctionBodyMutationObserver function_body_observer_;
     /// Optional bounded callback used by CLI and benchmark adapters to expose active flow work.
@@ -2204,6 +2209,32 @@ public:
     /// only; throwing aborts the current analyzer invocation and is reported by AutoAnalysisManager.
     void set_event_observer(AnalysisMutationObserver observer) {
         event_observer_ = std::move(observer);
+    }
+
+    /// Installs a best-effort observer for function candidate acceptance and rejection decisions.
+    /// @param handler Callback receiving the entry, producer, outcome, reason, and conflicting owner when known.
+    /// @sideeffects Replaces the context's current diagnostic callback; an empty handler disables decision tracing.
+    void set_function_candidate_decision_handler(FunctionCandidateDecisionHandler handler) {
+        function_candidate_decision_handler_ = std::move(handler);
+    }
+
+    /// Reports one function candidate decision while keeping diagnostic failures outside analysis semantics.
+    /// @param entry Candidate entry address evaluated by CreateFunctionCmd-compatible logic.
+    /// @param producer Analyzer identity responsible for the candidate, or a direct-creation label.
+    /// @param outcome Stable decision category such as observed, rejected, or accepted.
+    /// @param reason Concise machine-readable explanation of the decision.
+    /// @param conflicting_owner Existing function entry that blocked the candidate, when known.
+    void report_function_candidate_decision(Address entry, std::string_view producer, std::string_view outcome,
+                                            std::string_view reason,
+                                            std::optional<Address> conflicting_owner = std::nullopt) const noexcept {
+        if (!function_candidate_decision_handler_) {
+            return;
+        }
+        try {
+            function_candidate_decision_handler_(entry, producer, outcome, reason, conflicting_owner);
+        } catch (...) {
+            // Differential tracing is observational and must never alter a candidate's acceptance result.
+        }
     }
 
     /// Temporarily replaces the function-body observer and returns the callback that was previously installed.
@@ -2708,10 +2739,16 @@ public:
                                        std::vector<Address> referring_thunk_addresses = {}) {
         MutationScope mutation{*this, "function"};
         const auto candidate_started = std::chrono::steady_clock::now();
+        const std::string_view decision_producer =
+            !producer.empty() ? std::string_view{producer}
+                              : active_analyzer_name_.empty() ? std::string_view{"direct-create-function"}
+                                                              : std::string_view{active_analyzer_name_};
+        report_function_candidate_decision(entry, decision_producer, "observed", "function_creation_requested");
         // Ghidra retries thunk/function creation around overlapping-function
         // exceptions.  This guard supplies the equivalent circular-thunk
         // protection for the native recursive target-creation path.
         if (!function_creation_stack_.insert(entry).second) {
+            report_function_candidate_decision(entry, decision_producer, "rejected", "recursive_creation_guard");
             mutation.finish("duplicate_noop");
             return false;
         }
@@ -2724,6 +2761,7 @@ public:
         // CreateFunctionCmd refuses an entry in the middle of an existing
         // instruction; accepting it would create an invalid offcut function body.
         if (is_instruction_offcut(*this, entry)) {
+            report_function_candidate_decision(entry, decision_producer, "rejected", "entry_is_instruction_offcut");
             mutation.finish("overlap_rejected");
             return false;
         }
@@ -2732,12 +2770,15 @@ public:
         // an entry-point analyzer, but an unresolved call target must not be
         // guessed into a function by this command.
         if (!instructions_.contains(entry) && !can_disassemble(entry)) {
+            report_function_candidate_decision(entry, decision_producer, "rejected",
+                                               "entry_not_decodable_in_executable_memory");
             return false;
         }
         if (!instructions_.contains(entry)) {
             static_cast<void>(disassemble_flow(entry));
         }
         if (!instructions_.contains(entry)) {
+            report_function_candidate_decision(entry, decision_producer, "rejected", "entry_disassembly_failed");
             return false;
         }
 
@@ -2750,6 +2791,8 @@ public:
                 static_cast<void>(disassemble_flow(*thunk_target));
             }
             if (!instructions_.contains(*thunk_target)) {
+                report_function_candidate_decision(entry, decision_producer, "rejected",
+                                                   "thunk_target_disassembly_failed", *thunk_target);
                 return false;
             }
             // CreateThunkFunctionCmd.getReferencedFunction rejects a jump destination that is already owned by any
@@ -2764,8 +2807,16 @@ public:
                 }
                 if (!create_function(*thunk_target, {}, {}, work_item_index, work_item_total,
                                      referring_thunk_addresses)) {
+                    report_function_candidate_decision(entry, decision_producer, "rejected",
+                                                       "thunk_target_function_creation_failed", *thunk_target);
                     return false;
                 }
+            } else if (!functions_.contains(*thunk_target)) {
+                const Function* owner = function_containing(*thunk_target);
+                report_function_candidate_decision(entry, decision_producer, "deferred",
+                                                   "thunk_target_owned_by_another_function",
+                                                   owner == nullptr ? std::nullopt
+                                                                    : std::optional<Address>{owner->entry});
             }
         }
 
@@ -2783,6 +2834,8 @@ public:
                 });
             })) {
             // CreateFunctionCmd refuses a new target function whose computed body reclaims a wrapper that led here.
+            report_function_candidate_decision(entry, decision_producer, "rejected",
+                                               "candidate_body_contains_referring_thunk");
             mutation.finish("rejected");
             return false;
         }
@@ -2875,6 +2928,9 @@ public:
         report_candidate_stage("body normalization and fingerprint", normalization_started,
                                std::format("{} starts, {} ranges", proposed_starts.size(), new_body_ranges.size()));
         if (new_body_ranges.empty() || !body_ranges_contain_address(new_body_ranges, entry)) {
+            report_function_candidate_decision(entry, decision_producer, "rejected",
+                                               new_body_ranges.empty() ? "candidate_body_is_empty"
+                                                                       : "candidate_body_excludes_entry");
             mutation.finish("rejected");
             return false;
         }
@@ -2937,6 +2993,7 @@ public:
         // The second proposal at an occupied entry remains evidence, but changing the legacy selected row here would
         // violate existing clients' one-function-per-entry contract.
         if (entry_already_selected) {
+            report_function_candidate_decision(entry, decision_producer, "rejected", "entry_already_has_function");
             mutation.finish("duplicate_noop");
             return false;
         }
@@ -3193,6 +3250,10 @@ public:
                                            unchanged_owner_bodies_skipped,
                                            static_cast<double>(owner_range_rebuild_microseconds) / 1000.0));
         if (!body_ranges_contain_address(new_body_ranges, entry)) {
+            const Function* owner = function_containing(entry);
+            report_function_candidate_decision(entry, decision_producer, "rejected",
+                                               "overlap_carving_removed_candidate_entry",
+                                               owner == nullptr ? std::nullopt : std::optional<Address>{owner->entry});
             mutation.finish("overlap_rejected");
             return false;
         }
@@ -3219,6 +3280,10 @@ public:
             }
         }
         if (new_starts.empty()) {
+            const Function* owner = function_containing(entry);
+            report_function_candidate_decision(entry, decision_producer, "rejected",
+                                               "overlap_carving_removed_all_instruction_starts",
+                                               owner == nullptr ? std::nullopt : std::optional<Address>{owner->entry});
             mutation.finish("overlap_rejected");
             return false;
         }
@@ -3268,6 +3333,7 @@ public:
         static_cast<void>(build_function_control_flow_graph_for_new_function(entry));
         report_candidate_stage("body commit and CFG build", commit_started,
                                std::format("{} retained instruction starts", functions_.at(entry).instruction_starts.size()));
+        report_function_candidate_decision(entry, decision_producer, "accepted", "function_body_committed");
         mutation.finish("applied");
         return true;
     }

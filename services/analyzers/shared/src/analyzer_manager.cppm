@@ -77,7 +77,9 @@ private:
         if (analyzer_name == "Data Reference") return options.data_reference;
         if (analyzer_name == "Decompiler Parameter ID") return options.decompiler_parameter_id;
         if (analyzer_name == "Decompiler Switch Analysis") return options.decompiler_switch_analysis;
-        if (analyzer_name == "Microsoft Demangler") return options.demangler_microsoft;
+        // Keep the live analyzer label and the option key aligned so a disabled demangler is not reported as selected.
+        if (analyzer_name == "Demangler Microsoft" || analyzer_name == "Microsoft Demangler")
+            return options.demangler_microsoft;
         if (analyzer_name == "Disassemble Entry Points") return options.disassemble_entry_points;
         if (analyzer_name == "Embedded Media") return options.embedded_media;
         if (analyzer_name == "External Entry References") return options.external_entry_references;

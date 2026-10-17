@@ -86,6 +86,8 @@ void SubroutineReferencesAnalyzer::analyze(AnalysisContext& context, std::span<c
         if (reference.kind != ReferenceKind::unconditional_call && reference.kind != ReferenceKind::conditional_call &&
             reference.kind != ReferenceKind::computed_call && reference.kind != ReferenceKind::external) {
             ++non_call_references;
+            context.report_function_candidate_decision(reference.target, "Subroutine References", "rejected",
+                                                        "call_instruction_reference_kind_is_not_call");
             continue;
         }
         // FunctionAnalyzer.fallthroughCall() compares the actual fall-through
@@ -95,6 +97,8 @@ void SubroutineReferencesAnalyzer::analyze(AnalysisContext& context, std::span<c
             targets.insert(reference.target);
         } else {
             ++fallthrough_self_references;
+            context.report_function_candidate_decision(reference.target, "Subroutine References", "rejected",
+                                                        "call_target_equals_fallthrough_address");
         }
     }
     unique_call_targets = targets.size();
@@ -105,6 +109,8 @@ void SubroutineReferencesAnalyzer::analyze(AnalysisContext& context, std::span<c
             break;
         }
         if (const auto existing = context.function_at(target); existing) {
+            context.report_function_candidate_decision(target, "Subroutine References", "observed",
+                                                        "call_target_already_has_function_entry");
             // FunctionAnalyzer repairs importer-created one-instruction
             // placeholders when a real call reference supplies the target.
             const auto target_instruction = context.instructions().find(target);
@@ -129,6 +135,8 @@ void SubroutineReferencesAnalyzer::analyze(AnalysisContext& context, std::span<c
             // removing existing function symbols, so placeholder repair above
             // remains active while ordinary missing targets are ignored.
             ++thunk_only_exclusions;
+            context.report_function_candidate_decision(target, "Subroutine References", "rejected",
+                                                        "create_only_thunks_target_is_not_a_thunk");
             continue;
         }
         // CreateFunctionCmd only succeeds when a code unit already exists at
@@ -138,6 +146,10 @@ void SubroutineReferencesAnalyzer::analyze(AnalysisContext& context, std::span<c
             functions_created += context.create_function(target) ? 1U : 0U;
         } else {
             ++undecoded_target_exclusions;
+            context.report_function_candidate_decision(
+                target, "Subroutine References", "rejected",
+                !context.executable_region(target) ? "call_target_is_not_in_executable_memory"
+                                                   : "call_target_has_no_decoded_instruction");
         }
     }
     span.attribute("recode.analyzer.changed_source_count", static_cast<std::int64_t>(changed_source_count));

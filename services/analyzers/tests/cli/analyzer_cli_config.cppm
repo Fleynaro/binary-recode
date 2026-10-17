@@ -53,6 +53,10 @@ struct CliConfiguration final {
     std::filesystem::path progress_json_path{"analyzer_progress.json"};
     /// File containing per-pass measurements and aggregate averages at completion.
     std::filesystem::path summary_json_path{"summary.json"};
+    /// Optional directory receiving per-function differential Markdown and native event JSONL artifacts.
+    std::optional<std::filesystem::path> differential_report_directory;
+    /// Optional Java-side event trace created by the paired Ghidra run.
+    std::filesystem::path ghidra_trace_path;
     /// Optional instruction or function addresses whose mutation events are copied into progress JSON for diagnosis.
     std::vector<Address> trace_addresses;
     /// Enables the refreshed terminal dashboard when stdout is an interactive console.
@@ -73,6 +77,10 @@ struct CliConfiguration final {
     std::optional<std::filesystem::path> progress_override;
     /// Explicit command-line summary file overrides the JSON profile.
     std::optional<std::filesystem::path> summary_override;
+    /// Explicit command-line differential report directory.
+    std::optional<std::filesystem::path> differential_report_override;
+    /// Explicit command-line Ghidra trace path used to correlate Java events into the report.
+    std::optional<std::filesystem::path> ghidra_trace_override;
 };
 
 namespace detail {
@@ -738,6 +746,16 @@ void assign_profile_bool(const Json& object, std::string_view name, bool& target
                 std::filesystem::path{required_value(argc, argv, index, argument)};
             continue;
         }
+        if (argument == "--differential-report") {
+            configuration.differential_report_override =
+                std::filesystem::path{required_value(argc, argv, index, argument)};
+            continue;
+        }
+        if (argument == "--ghidra-trace") {
+            configuration.ghidra_trace_override =
+                std::filesystem::path{required_value(argc, argv, index, argument)};
+            continue;
+        }
         if (argument == "--no-dashboard") {
             configuration.dashboard_enabled = false;
             continue;
@@ -905,6 +923,12 @@ void load_profile_configuration_impl(CliConfiguration& configuration) {
     if (configuration.summary_override) {
         configuration.summary_json_path = *configuration.summary_override;
     }
+    if (configuration.differential_report_override) {
+        configuration.differential_report_directory = *configuration.differential_report_override;
+    }
+    if (configuration.ghidra_trace_override) {
+        configuration.ghidra_trace_path = *configuration.ghidra_trace_override;
+    }
     if (configuration.repeat_count == 0U || configuration.repeat_count > 1000U) {
         throw std::runtime_error("'repeat_count' must be between 1 and 1000.");
     }
@@ -915,6 +939,22 @@ void load_profile_configuration_impl(CliConfiguration& configuration) {
     if (configuration.summary_json_path.is_relative()) {
         configuration.summary_json_path =
             std::filesystem::absolute(std::filesystem::current_path() / configuration.summary_json_path);
+    }
+    if (configuration.differential_report_directory &&
+        configuration.differential_report_directory->is_relative()) {
+        configuration.differential_report_directory = std::filesystem::absolute(
+            std::filesystem::current_path() / *configuration.differential_report_directory);
+    }
+    if (!configuration.ghidra_trace_path.empty() && configuration.ghidra_trace_path.is_relative()) {
+        configuration.ghidra_trace_path =
+            std::filesystem::absolute(std::filesystem::current_path() / configuration.ghidra_trace_path);
+    }
+    if (configuration.differential_report_directory && !configuration.oracle_enabled) {
+        throw std::runtime_error("--differential-report requires an enabled --oracle so function differences can be identified.");
+    }
+    if (!configuration.ghidra_trace_path.empty() &&
+        !std::filesystem::is_regular_file(configuration.ghidra_trace_path)) {
+        throw std::runtime_error("Ghidra differential trace does not exist: '" + configuration.ghidra_trace_path.string() + "'.");
     }
 }
 
@@ -936,6 +976,8 @@ Options:
       --allowed-errors <count>  Oracle mismatches tolerated per pass; default: 0.
       --progress-json <path>    Detailed live progress file; default: analyzer_progress.json.
       --summary-json <path>     Final per-run and averaged report; default: summary.json.
+      --differential-report <dir> Write index.md and one diagnostic Markdown file per function mismatch.
+      --ghidra-trace <path>     Correlate Java-side differential events from the paired Ghidra run.
       --no-dashboard            Disable the refreshed terminal dashboard.
       --no-time-limit           Disable the per-pass watchdog; progress reporting remains active.
       --no-telemetry             Disable OTLP spans, logs, and metrics for this process.

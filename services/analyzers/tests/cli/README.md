@@ -54,6 +54,8 @@ Positional invocation is also supported:
 | --allowed-errors count | Number of confirmed oracle mismatches tolerated per pass. Unexpected entries can exceed the limit immediately; body-range candidates are confirmed after the analyzer queue drains. |
 | --progress-json path | Detailed live progress report. Defaults to analyzer_progress.json in the current directory. |
 | --summary-json path | Final per-pass and averaged report. Defaults to summary.json in the current directory. |
+| --differential-report dir | Write an index and one detailed Markdown dossier per differing function, plus native-trace.jsonl. Requires an oracle. |
+| --ghidra-trace path | Optional Ghidra JSONL trace to merge into the per-function dossiers. |
 | --no-dashboard | Disable terminal progress rendering. JSON progress is still written. |
 | --no-time-limit | Disable the normal 50-minute watchdog for a full correctness pass. Progress reporting remains active. |
 | --no-telemetry | Skip OTLP span, log, and metric providers for isolated runs; progress and summary files remain active. |
@@ -88,6 +90,61 @@ with `timed_out: true`.
 The build wrapper supports analyzer_cli --start followed by any CLI arguments. Build configuration flags are not parsed
 in this mode so names such as --config remain CLI arguments.
 
+## Three-analyzer differential reports
+
+[`differential_minimal.json`](differential_minimal.json) explicitly enables only Disassemble Entry Points, Subroutine
+References, and Function Start Search. Its parameters are recorded in the profile; the Ghidra runner records the
+effective Ghidra defaults for those same analyzers in `SUMMARY.md`. The native CLI's index lists the native settings
+and copies an adjacent Ghidra `SUMMARY.md` into the report directory as `ghidra-summary.md`, keeping the report link
+valid even when the two runs are on separate Windows volumes. The paired GTA5 command points the native
+`pattern_root` at the selected Ghidra installation's x86 pattern directory; this makes both runtimes consume the same
+installed pattern corpus even when the portable feature corpus comes from a newer Ghidra source checkout.
+
+First create a fresh Ghidra inventory from the same executable with only those exact analyzer names. The address filter
+below uses the older all-analyzer GTA oracle only to bound noisy event tracing; it is not used as the comparison
+oracle. `--skip-function-reports` avoids decompiling and writing one Ghidra Markdown file for each of the 160k functions.
+
+~~~powershell
+$result = 'build\analyzer_cli_results\gta5_three_analyzer_differential'
+$exe = 'C:\path\to\GTA5.exe'
+$oldOracle = 'tests\ghidra_analysis_oracle\data\report\gta5\functions.json'
+$effectiveConfig = Get-Content services\analyzers\tests\cli\differential_minimal.json -Raw | ConvertFrom-Json
+$effectiveConfig.options.pattern_root = Join-Path $env:GHIDRA_INSTALL_DIR 'Ghidra\Processors\x86\data\patterns'
+$runConfig = Join-Path $result 'differential_minimal.json'
+New-Item -ItemType Directory -Force $result | Out-Null
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+[System.IO.File]::WriteAllText($runConfig, ($effectiveConfig | ConvertTo-Json -Depth 30), $utf8NoBom)
+New-Item -ItemType Directory -Force "$result\ghidra" | Out-Null
+.\scripts\run_ghidra_python.bat tests\ghidra_analysis_oracle\data\run_ghidra.py `
+  --input $exe `
+  --analyzers 'Disassemble Entry Points,Subroutine References,Function Start Search' `
+  --output-dir "$result\ghidra" --max-functions 0 --functions-json --skip-function-reports `
+  --differential-trace "$result\ghidra\ghidra-trace.jsonl" `
+  --differential-address-filter $oldOracle
+~~~
+
+Then use the new three-analyzer inventory as the native oracle. The report directory contains `index.md`, one
+`functions/FUN_<address>.md` for every difference, and `native-trace.jsonl`; the per-function reports describe evidence
+without asserting why a difference occurred. Function reports include exact expected/actual body ranges, instruction
+coverage across expected body ranges, executable-memory and decode probes, current body ownership, incoming CALL/JUMP
+counts and samples, thunk facts, candidate producers, and matching Java/native trace decisions.
+
+~~~powershell
+.\build.bat analyzer_cli --start `
+  --exe $exe `
+  --config "$result\differential_minimal.json" `
+  --oracle "$result\ghidra\functions.json" `
+  --differential-report "$result" `
+  --ghidra-trace "$result\ghidra\ghidra-trace.jsonl" `
+  --progress-json "$result\native-progress.json" `
+  --summary-json "$result\native-summary.json" --no-dashboard
+~~~
+
+The Java event stream is available when the selected `GHIDRA_INSTALL_DIR` has the rebuilt `Base` and `BytePatterns`
+classes from the Ghidra source checkout. A trace without `--ghidra-trace` still produces the native-only dossiers and
+explicitly marks Java events as unavailable. Differential reports are written after the pass so every function
+discrepancy can be listed; live oracle checking remains enabled during analysis.
+
 ## Shipped profiles
 
 The profile files and [JSON Schema](analyzer_config.schema.json) live beside this README and are copied beside the built
@@ -99,6 +156,7 @@ settings are reviewable in JSON instead of being inferred from C++ profile branc
 | all | Enables every registered analyzer and analyzer phase, including decompiler, PDB, and data-archive analyzers. Optional analyzers that need files remain inactive until their paths are configured. |
 | default | Uses the Ghidra comparison set, including Create Address Tables, Aggressive Instruction Finder, and Decompiler Switch Analysis. Decompiler Parameter ID and the optional after-code/after-data function searches remain disabled. |
 | minimal | Enables entry-point disassembly, function-start search, reference, and subroutine_references, while disabling deep enrichment and optional analyzers. Provider function seeds remain available. |
+| differential_minimal | Separate full-pass baseline profile enabling only Disassemble Entry Points, Subroutine References, and Function Start Search; uses a fresh matching oracle and allows all function differences to be reported. |
 
 ### Bounded GTA5 smoke pass
 
@@ -113,7 +171,8 @@ functions were analyzed. It writes its progress and summary under `build/analyze
 Run it from the repository root:
 
 ~~~powershell
-.\build.bat analyzer_cli --start --exe "C:\Users\Fleynaro\Downloads\GTA5.exe" --config services\analyzers\tests\cli\gta5_minimal_smoke.json --oracle tests\ghidra_analysis_oracle\data\report\gta5\functions.json --no-dashboard
+$exe = 'C:\path\to\GTA5.exe'
+.\build.bat analyzer_cli --start --exe $exe --config services\analyzers\tests\cli\gta5_minimal_smoke.json --oracle tests\ghidra_analysis_oracle\data\report\gta5\functions.json --no-dashboard
 ~~~
 
 The profile allows zero oracle errors, so this strict command stops on the first unexpected entry. For a bounded

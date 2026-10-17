@@ -229,11 +229,45 @@ def analyzer_name_list(value: str, argument_name: str) -> list[str]:
     return list(dict.fromkeys(names))
 
 
+def read_differential_address_filter(path: Path) -> list[str]:
+    """Read function entry addresses from functions.json without materializing its large JSON document.
+
+    @param path Existing function inventory used to restrict noisy decision events to known oracle entries.
+    @return Original hexadecimal entry spellings in inventory order.
+    @raises ValueError when the document has no top-level functions array or contains an invalid entry address.
+    """
+    addresses = []
+    inside_functions = False
+    found_functions_array = False
+    with path.open("r", encoding="utf-8") as filter_file:
+        for line in filter_file:
+            stripped = line.strip()
+            if not inside_functions:
+                if stripped.startswith('"functions"') and "[" in stripped:
+                    inside_functions = True
+                    found_functions_array = True
+                continue
+            if stripped.startswith("]"):
+                break
+            if not stripped.startswith('"entry_address"'):
+                continue
+            value = stripped.split(":", 1)[1].strip().rstrip(",").strip('"')
+            try:
+                int(value, 0)
+            except ValueError as error:
+                raise ValueError(f"Invalid function entry address in differential filter: {value!r}") from error
+            addresses.append(value)
+    if not found_functions_array:
+        raise ValueError("Differential address filter must contain a top-level functions array")
+    return addresses
+
+
 def configure_analysis(
     project: object,
     program: object,
     analyzer_selection: str,
     excluded_analyzers: list[str],
+    create_thunks_early: bool | None,
 ) -> tuple[list[str], list[str], dict[str, list[tuple[str, str, str]]], str, list[str]]:
     """Apply a named preset or exact analyzer list and snapshot its parameters.
 
@@ -241,6 +275,7 @@ def configure_analysis(
     @param program Imported program to configure before auto-analysis starts.
     @param analyzer_selection `default`, `all`, or a comma-separated exact-name list.
     @param excluded_analyzers Exact names removed from the requested set.
+    @param create_thunks_early Optional override for the Subroutine References nested thunk pass.
     @return Enabled names, unavailable requested names, parameter values,
         normalized selection mode, and the exclusions supplied by the caller.
     @raises RuntimeError when Ghidra provides no analyzer configuration or the
@@ -270,6 +305,12 @@ def configure_analysis(
 
     exclusions = set(excluded_analyzers)
     requested -= exclusions
+    if create_thunks_early is not None:
+        if "Subroutine References" not in requested or "Subroutine References" not in available:
+            raise RuntimeError("--create-thunks-early requires Subroutine References to be selected and available")
+        # This nested option controls Ghidra's separate early thunk analyzer, while the root toggle keeps normal
+        # Subroutine References enabled. The native comparison profile has no early-only companion pass.
+        options.getOptions("Subroutine References").setBoolean("Create Thunks Early", create_thunks_early)
     for name in available:
         # Set only analyzer switches; leave each selected analyzer's own
         # parameter values at Ghidra's defaults unless configured separately.
@@ -767,6 +808,7 @@ def render_summary(
     excluded_analyzers: list[str],
     shuffle: bool,
     functions_json: bool,
+    function_reports_enabled: bool,
     timings: dict[str, float],
 ) -> str:
     """Render the run manifest and index of generated function reports.
@@ -784,6 +826,7 @@ def render_summary(
     @param excluded_analyzers Analyzer names explicitly excluded from selection.
     @param shuffle Whether the selected subset was sampled randomly.
     @param functions_json Whether the complete JSON inventory was generated.
+    @param function_reports_enabled Whether individual per-function Markdown files were generated.
     @param timings Measured stage durations in seconds for analysis and export.
     @return Summary Markdown including environment, binary, architecture, and index.
     """
@@ -847,51 +890,59 @@ def render_summary(
         "",
         f"- **Local functions before analysis:** `{before_count}`",
         f"- **Local functions after analysis:** `{len(functions)}`",
-        f"- **Functions exported in this run:** `{len(selected)}`",
+        f"- **Functions selected by sample limit:** `{len(selected)}`",
+        f"- **Individual function reports written:** `{len(selected) if function_reports_enabled else 0}`",
         f"- **Functions omitted by sample limit:** `{len(functions) - len(selected)}`",
         f"- **Sample selection:** `{'random subset, displayed by entry address' if shuffle and len(selected) < len(functions) else 'ascending entry address'}`",
         f"- **Complete function JSON:** `{'functions.json' if functions_json else 'disabled'}`",
         "",
-        "## Exported functions",
-        "",
-        "| Entry address | Name | Report |",
-        "| --- | --- | --- |",
     ]
-    for function in selected:
-        address = address_value(function.getEntryPoint())
-        filename = f"FUN_{address:X}.md"
-        lines.append(
-            f"| `{address_text(function.getEntryPoint())}` | `{markdown_cell(function.getName())}` | [{filename}]({filename}) |"
+    if function_reports_enabled:
+        lines.extend(["## Exported functions", "", "| Entry address | Name | Report |", "| --- | --- | --- |"])
+        for function in selected:
+            address = address_value(function.getEntryPoint())
+            filename = f"FUN_{address:X}.md"
+            lines.append(
+                f"| `{address_text(function.getEntryPoint())}` | `{markdown_cell(function.getName())}` | [{filename}]({filename}) |"
+            )
+        lines.extend(
+            [
+                "",
+                "## Complete local function inventory",
+                "",
+                "| Entry address | Name | Body ranges | Individual report |",
+                "| --- | --- | --- | --- |",
+            ]
         )
-    lines.extend(
-        [
-            "",
-            "## Complete local function inventory",
-            "",
-            "| Entry address | Name | Body ranges | Individual report |",
-            "| --- | --- | --- | --- |",
-        ]
-    )
-    selected_addresses = {address_value(function.getEntryPoint()) for function in selected}
-    for function in functions:
-        address = address_value(function.getEntryPoint())
-        ranges = ", ".join(
-            f"{address_text(start)}-{address_text(end)}" for start, end in body_ranges(function)
-        ) or "<empty body>"
-        report_name = f"FUN_{address:X}.md"
-        report_status = f"[{report_name}]({report_name})" if address in selected_addresses else "not exported in this sample"
-        lines.append(
-            f"| `{address_text(function.getEntryPoint())}` | `{markdown_cell(function.getName())}` | `{ranges}` | {report_status} |"
+        selected_addresses = {address_value(function.getEntryPoint()) for function in selected}
+        for function in functions:
+            address = address_value(function.getEntryPoint())
+            ranges = ", ".join(
+                f"{address_text(start)}-{address_text(end)}" for start, end in body_ranges(function)
+            ) or "<empty body>"
+            report_name = f"FUN_{address:X}.md"
+            report_status = f"[{report_name}]({report_name})" if address in selected_addresses else "not exported in this sample"
+            lines.append(
+                f"| `{address_text(function.getEntryPoint())}` | `{markdown_cell(function.getName())}` | `{ranges}` | {report_status} |"
+            )
+        lines.extend(
+            [
+                "",
+                "## Sample link coverage",
+                "",
+                "Call-relationship links to local functions omitted by the sample limit keep their expected `FUN_<address>.md` target and are marked as not exported in this sample.",
+                "",
+            ]
         )
-    lines.append("")
-    lines.extend(
-        [
-            "## Sample link coverage",
-            "",
-            "Call-relationship links to local functions omitted by the sample limit keep their expected `FUN_<address>.md` target and are marked as not exported in this sample.",
-            "",
-        ]
-    )
+    else:
+        lines.extend(
+            [
+                "## Function report export",
+                "",
+                "Individual per-function Markdown output was skipped for this inventory run. The complete `functions.json` file is the function oracle; per-function differential reports are generated by the native analyzer CLI.",
+                "",
+            ]
+        )
     lines.extend(format_analyzers(enabled, missing, parameters, analyzer_selection, excluded_analyzers))
     return "\n".join(lines)
 
@@ -905,7 +956,9 @@ def parse_arguments() -> argparse.Namespace:
     script_dir = Path(__file__).resolve().parent
     repo_root = script_dir.parents[2]
     default_input = repo_root / "services" / "analyzers" / "tests" / "data" / "test_analyzers_integration.exe"
-    parser = argparse.ArgumentParser(description=__doc__)
+    # Response files keep long headless invocations intact through the shared
+    # Windows wrapper, whose batch argument forwarding has a nine-slot limit.
+    parser = argparse.ArgumentParser(description=__doc__, fromfile_prefix_chars="@")
     parser.add_argument("--input", type=Path, default=default_input, help="Executable to import; defaults to the all-analyzers integration binary.")
     parser.add_argument(
         "--analyzers",
@@ -918,6 +971,12 @@ def parse_arguments() -> argparse.Namespace:
         default=[],
         metavar="NAMES",
         help="Comma-separated analyzer names to exclude from the selected preset or explicit list.",
+    )
+    parser.add_argument(
+        "--create-thunks-early",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Override Subroutine References' nested early-thunk pass setting; omit to keep the Ghidra default.",
     )
     output_group = parser.add_mutually_exclusive_group()
     output_group.add_argument("--report-name", help="Name under data/report/ for generated artifacts (default: analyzers_integration).")
@@ -943,6 +1002,21 @@ def parse_arguments() -> argparse.Namespace:
         "--analysis-only",
         action="store_true",
         help="Import and analyze the executable, then exit without creating reports or JSON.",
+    )
+    parser.add_argument(
+        "--skip-function-reports",
+        action="store_true",
+        help="Skip per-function Markdown and decompilation while still writing the complete functions.json inventory.",
+    )
+    parser.add_argument(
+        "--differential-trace",
+        type=Path,
+        help="Write Java analyzer lifecycle, function mutation, and filtered decision events as JSONL.",
+    )
+    parser.add_argument(
+        "--differential-address-filter",
+        type=Path,
+        help="functions.json whose entries filter noisy function-start and call-target decision events.",
     )
     return parser.parse_args()
 
@@ -991,6 +1065,27 @@ def main() -> int:
     import pyghidra
 
     pyghidra.start()
+    differential_telemetry = None
+    if arguments.differential_trace is not None:
+        from ghidra.app.plugin.core.analysis import AnalyzerTelemetry
+        from java.util import ArrayList
+
+        trace_path = arguments.differential_trace.resolve()
+        trace_addresses = ArrayList()
+        if arguments.differential_address_filter is not None:
+            filter_path = arguments.differential_address_filter.resolve()
+            if not filter_path.is_file():
+                print(f"Differential address filter does not exist: {filter_path}", file=sys.stderr)
+                return 2
+            try:
+                addresses = read_differential_address_filter(filter_path)
+            except (OSError, UnicodeError, ValueError) as error:
+                print(f"Could not read differential address filter: {error}", file=sys.stderr)
+                return 2
+            for address in addresses:
+                trace_addresses.add(address)
+        AnalyzerTelemetry.configureDifferentialTrace(str(trace_path), trace_addresses)
+        differential_telemetry = AnalyzerTelemetry
     from ghidra.app.decompiler import DecompInterface
     from ghidra.app.script import GhidraScriptUtil
     from ghidra.base.project import GhidraProject
@@ -1026,7 +1121,11 @@ def main() -> int:
         before_count = len(function_rows(program))
         try:
             enabled, missing, parameters, analyzer_selection, excluded_analyzers = configure_analysis(
-                project, program, arguments.analyzers, arguments.exclude_analyzers
+                project,
+                program,
+                arguments.analyzers,
+                arguments.exclude_analyzers,
+                arguments.create_thunks_early,
             )
         except (argparse.ArgumentTypeError, RuntimeError) as error:
             print(f"Analyzer configuration failed: {error}", file=sys.stderr)
@@ -1076,13 +1175,18 @@ def main() -> int:
         exported_addresses = {address_value(function.getEntryPoint()) for function in selected}
 
         markdown_reports_started = time.perf_counter()
-        decompiler = DecompInterface()
-        if not decompiler.openProgram(program):
-            raise RuntimeError(f"Ghidra decompiler could not open the program: {decompiler.getLastMessage()}")
+        if not arguments.skip_function_reports:
+            decompiler = DecompInterface()
+            if not decompiler.openProgram(program):
+                raise RuntimeError(f"Ghidra decompiler could not open the program: {decompiler.getLastMessage()}")
 
-        expected_names = {f"FUN_{address_value(function.getEntryPoint()):X}.md" for function in selected}
-        # The output folder is script-owned: discard stale files matching its
-        # generated naming contract so a limited sample cannot masquerade as a full export.
+        expected_names = (
+            {f"FUN_{address_value(function.getEntryPoint()):X}.md" for function in selected}
+            if not arguments.skip_function_reports
+            else set()
+        )
+        # The output folder is script-owned: discard stale generated files so an inventory-only pass cannot leave
+        # reports from an older sample that appear to belong to the current analyzer set.
         for existing in output_dir.iterdir():
             if existing.is_file() and GENERATED_NAME.fullmatch(existing.name) and existing.name not in expected_names:
                 existing.unlink()
@@ -1092,21 +1196,22 @@ def main() -> int:
             # JSON generation for the current output folder.
             inventory_json_path.unlink()
 
-        for function in selected:
-            address = address_value(function.getEntryPoint())
-            report_path = output_dir / f"FUN_{address:X}.md"
-            report_path.write_text(
-                render_function_report(
-                    program,
-                    function,
-                    decompiler,
-                    exported_addresses,
-                    relationships_by_address[address],
-                ),
-                encoding="utf-8",
-                newline="\n",
-            )
-            print(f"[+] Wrote {report_path}")
+        if not arguments.skip_function_reports:
+            for function in selected:
+                address = address_value(function.getEntryPoint())
+                report_path = output_dir / f"FUN_{address:X}.md"
+                report_path.write_text(
+                    render_function_report(
+                        program,
+                        function,
+                        decompiler,
+                        exported_addresses,
+                        relationships_by_address[address],
+                    ),
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                print(f"[+] Wrote {report_path}")
         markdown_reports_seconds = time.perf_counter() - markdown_reports_started
 
         program_save_started = time.perf_counter()
@@ -1152,12 +1257,14 @@ def main() -> int:
                 excluded_analyzers,
                 arguments.shuffle,
                 arguments.functions_json,
+                not arguments.skip_function_reports,
                 timings,
             ),
             encoding="utf-8",
             newline="\n",
         )
-        print(f"[+] Analyzed {len(functions)} local functions; exported {len(selected)}")
+        report_count = len(selected) if not arguments.skip_function_reports else 0
+        print(f"[+] Analyzed {len(functions)} local functions; wrote {report_count} per-function reports")
         print(f"[+] Ghidra auto-analysis: {auto_analysis_seconds:.2f} seconds")
         print(f"[+] Report generation: {report_generation_seconds:.2f} seconds")
         print(f"[+] Wrote {summary_path}")
@@ -1165,6 +1272,8 @@ def main() -> int:
     finally:
         # Close the decompiler before the program and project release their
         # shared database handles; then remove only the temporary project.
+        if differential_telemetry is not None:
+            differential_telemetry.closeDifferentialTrace()
         if decompiler is not None:
             decompiler.closeProgram()
             decompiler.dispose()

@@ -217,6 +217,8 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
             }
         } else {
             ++non_disassemblable_seeds;
+            context.report_function_candidate_decision(seed, "Disassemble Entry Points", "rejected",
+                                                       "entry_seed_cannot_be_disassembled");
         }
         ++seeds_completed;
         const auto now = std::chrono::steady_clock::now();
@@ -241,7 +243,15 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
     if (!cancelled) {
         for (const Address entry : external_entry_candidates) {
             // Ghidra promotes only an exact decoded external entry that no current function body owns.
-            if (!context.instructions().contains(entry) || context.function_containing(entry) != nullptr) {
+            if (!context.instructions().contains(entry)) {
+                context.report_function_candidate_decision(entry, "Disassemble Entry Points", "rejected",
+                                                           "external_entry_has_no_decoded_instruction");
+                continue;
+            }
+            if (const Function* owner = context.function_containing(entry); owner != nullptr) {
+                context.report_function_candidate_decision(entry, "Disassemble Entry Points", "rejected",
+                                                           "external_entry_is_owned_by_another_function_body",
+                                                           owner->entry);
                 continue;
             }
             // EntryPointAnalyzer creates a function only after disassembly produced an instruction at the export.
@@ -254,18 +264,27 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
             if (instruction == context.instructions().end()) {
                 // Preserve the loader placeholder when decoding never produced a real instruction at its entry.
                 ++single_byte_functions_without_code;
+                context.report_function_candidate_decision(entry, "Disassemble Entry Points", "rejected",
+                                                           "provider_placeholder_entry_has_no_decoded_instruction");
                 continue;
             }
             if (!std::binary_search(completed_placeholder_flow_entries.begin(),
                                     completed_placeholder_flow_entries.end(), entry)) {
                 // The entry may exist even when cancellation or a work bound left its reachable body incomplete.
                 ++single_byte_functions_with_incomplete_flow;
+                context.report_function_candidate_decision(entry, "Disassemble Entry Points", "deferred",
+                                                           "provider_placeholder_flow_was_not_completed");
                 continue;
             }
             ++single_byte_function_candidates;
             ++function_body_repair_attempts;
             if (context.rebuild_function_body(entry)) {
                 ++function_bodies_repaired;
+                context.report_function_candidate_decision(entry, "Disassemble Entry Points", "accepted",
+                                                           "provider_placeholder_body_rebuilt");
+            } else {
+                context.report_function_candidate_decision(entry, "Disassemble Entry Points", "rejected",
+                                                           "provider_placeholder_body_rebuild_failed");
             }
         }
     }

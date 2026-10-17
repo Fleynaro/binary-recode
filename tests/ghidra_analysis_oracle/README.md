@@ -25,7 +25,9 @@ Generated reports are local artifacts: Git ignores the complete
 Set `GHIDRA_INSTALL_DIR` to the installed Ghidra directory and initialize its
 PyGhidra virtual environment once if needed. The repository wrapper
 [`scripts/run_ghidra_python.bat`](../../scripts/run_ghidra_python.bat) selects
-that environment and must be used to launch the script.
+that environment and must be used to launch the script. For a long invocation,
+put one argument per line in a UTF-8 response file and pass it as `@<file>`;
+this preserves all options through the Windows batch wrapper.
 
 ## Run the default executable
 
@@ -142,6 +144,9 @@ scripts\run_ghidra_python.bat tests\ghidra_analysis_oracle\data\run_ghidra.py --
 
 REM Enable everything except the selected analyzers.
 scripts\run_ghidra_python.bat tests\ghidra_analysis_oracle\data\run_ghidra.py --analyzers all --exclude-analyzers "PDB MSDIA,Embedded Media" --max-functions 0
+
+REM Match the native Subroutine References pass without Ghidra's separate early-thunk companion.
+scripts\run_ghidra_python.bat tests\ghidra_analysis_oracle\data\run_ghidra.py --analyzers "Disassemble Entry Points,Subroutine References,Function Start Search" --no-create-thunks-early --max-functions 0
 ```
 
 `--exclude-analyzers` accepts a comma-separated list of exact names and can be
@@ -157,6 +162,12 @@ The script selects analyzer toggles only. Dotted names such as
 `ASCII Strings.Create Strings Containing References` are analyzer parameters,
 not separate analyzers; selecting `all` does not force those parameters on.
 Each analyzer's current parameter values remain visible in `SUMMARY.md`.
+
+`--create-thunks-early` and `--no-create-thunks-early` explicitly override the
+nested `Subroutine References.Create Thunks Early` option. Omitting this flag
+preserves the Ghidra build's default. The negative form is useful when matching
+the native Subroutine References pass, which does not have Ghidra's separate
+early-only thunk companion analyzer.
 
 ### Analyzer catalog
 

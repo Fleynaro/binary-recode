@@ -178,6 +178,29 @@ public:
         return require_all_functions_;
     }
 
+    /// Returns all oracle functions in address order for offline differential report generation.
+    /// @return Expected entry addresses and their normalized inclusive body ranges.
+    [[nodiscard]] const std::unordered_map<Address, std::vector<AddressRange>>& expected_functions() const noexcept {
+        return functions_by_entry_;
+    }
+
+    /// Returns compact Ghidra metadata retained for one function without keeping the parsed 100 MB JSON document.
+    /// @param entry Expected function entry address.
+    /// @return Selected identity, thunk, instruction, and call-count fields, or an empty JSON object.
+    [[nodiscard]] const nlohmann::json& expected_metadata(Address entry) const noexcept {
+        static const nlohmann::json empty = nlohmann::json::object();
+        const auto found = expected_metadata_by_entry_.find(entry);
+        return found == expected_metadata_by_entry_.end() ? empty : found->second;
+    }
+
+    /// Returns Ghidra's no-return expectation when the oracle row supplied it.
+    /// @param entry Expected function entry address.
+    /// @return Expected flag, or no value when the source report omitted the field.
+    [[nodiscard]] std::optional<bool> expected_no_return(Address entry) const noexcept {
+        const auto found = no_return_by_entry_.find(entry);
+        return found == no_return_by_entry_.end() ? std::nullopt : std::optional<bool>{found->second};
+    }
+
     /// Returns detailed mismatch diagnostics accumulated for this pass.
     /// @return Stable diagnostic messages in first-detection order.
     [[nodiscard]] const std::vector<std::string>& errors() const noexcept {
@@ -661,6 +684,16 @@ private:
                 }
                 oracle_names_by_entry_.emplace(entry, row["name"].get<std::string>());
             }
+            nlohmann::json metadata = nlohmann::json::object();
+            for (const std::string_view key : {"name", "function_kind", "is_thunk", "body_address_count",
+                                               "original_instruction_count", "called_function_count",
+                                               "calling_function_count"}) {
+                const auto field = row.find(std::string{key});
+                if (field != row.end()) {
+                    metadata[std::string{key}] = *field;
+                }
+            }
+            expected_metadata_by_entry_.emplace(entry, std::move(metadata));
         }
         if (document.contains("function_count") && document["function_count"].is_number_integer()) {
             const auto declared = document["function_count"].get<std::size_t>();
@@ -947,6 +980,8 @@ private:
     std::unordered_map<Address, bool> no_return_by_entry_;
     /// Oracle names included only as diagnostic context when no-return classifications differ.
     std::unordered_map<Address, std::string> oracle_names_by_entry_;
+    /// Small oracle fields used by per-function reports after the large input document has been discarded.
+    std::unordered_map<Address, nlohmann::json> expected_metadata_by_entry_;
     /// Last verified state per expected entry, used to update dashboard counts in constant time.
     std::unordered_map<Address, FunctionProgressState> progress_state_by_entry_;
     /// Number of currently observed functions whose body exactly matches the oracle.
