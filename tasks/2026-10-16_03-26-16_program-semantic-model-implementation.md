@@ -2968,3 +2968,37 @@ Continue P8/G06 by validating a branch-returning leaf behind an exact call/retur
 - Branch-returning leaves behind exact transit-only relay functions now preserve both mutually exclusive RAX definitions, their RCX guards, and the matched producer -> relay -> caller provenance route. The new report shows each backward route separately and the forward continuation to the real caller use.
 - The focused test, full Global DFG suite, and Mermaid validation all pass in VERIFY mode. The branch-return summary subcase of G06 has direct integration coverage; recursive value/memory SCC lattices, deterministic widening/certification, and full P8 remain incomplete.
 - Previous checkpoint `fd6f6f49` is preserved. Commit this branch-return test and report before continuing to another P8/G10 gate.
+
+### Milestone start 2026-10-17 18:26 UTC - no-return calls with exceptional continuations
+
+#### Task Statement
+Continue P8/G10 by testing one call whose installed target is explicitly marked no-return while the provider supplies an exceptional handler edge. The CFG must remove only the normal return continuation, retain separate exceptional and non-returning edges, preserve the uncertainty of the exception condition, and reconstruct the same facts after portable snapshot reload.
+
+#### Execution Timeline
+- 18:26 UTC: Started the combined no-return/exception continuation contract test.
+- 18:27 UTC: Added a machine-only caller with a no-return callee and an explicitly supplied unknown-predicate handler route; the first compile exposed a GoogleTest macro parsing issue in the inline address expectation.
+- 18:28-18:30 UTC: Replaced the inline aggregate with a named expected address, passed the focused test and the full Global DFG suite, and documented the tested subset in the design and test guides.
+
+#### Implementation Details
+- Added `KnownNoReturnCallRetainsExceptionalHandlerWithoutNormalContinuation` to [global_dfg_tests.cppm](../../services/global_dfg/tests/global_dfg_tests.cppm). The installed callee is explicitly no-return; its caller also supplies one concrete exceptional handler edge with an unknown condition. The test proves the ordinary continuation is absent, the handler and terminal no-return edges remain separate, the exception uncertainty stays visible, and both routes reconstruct after portable snapshot reload.
+- The test checks `global_dfg.build_cfg` telemetry reports one exceptional edge and one no-return call for the caller. No production code change was needed: the builder already implements this conservative combination, and the new test closes an uncovered contract boundary.
+- Updated the [Global DFG test guide](../../services/global_dfg/tests/README.md) and [PSM design plan](../../todo/class-recovery/RECODE_PROGRAM_SEMANTIC_MODEL_DESIGN.md) to record the tested no-return/exception combination while keeping general G10 limitations open.
+
+#### Problems and Resolutions
+- The first focused build failed after about 93 seconds because two `EXPECT_EQ` invocations contained braced `Address` initializers with commas, which the preprocessor treated as extra macro arguments. The test now compares against one named `Address` value, so assertions remain readable without macro-specific wrapping.
+- CMake reran and rebuilt the Global DFG module graph before reaching the test compile; all vcpkg dependencies were already installed, so this was incremental build setup rather than package acquisition.
+
+#### Validation
+- Failed: `.\build.bat global_dfg --test --snapshot-mode=verify --gtest_filter=GlobalDfgLocalGraph.KnownNoReturnCallRetainsExceptionalHandlerWithoutNormalContinuation`; about 93 seconds including CMake reconfigure and module rebuild. C++ compilation stopped at the two macro-argument expressions; no test case ran.
+- Passed focused retry after naming the expected target: same command, 22.2 seconds total; CTest 0.25 seconds.
+- Passed full affected suite: `.\build.bat global_dfg --test --snapshot-mode=verify` (9.7 seconds total; CTest 7.72 seconds).
+- Passed `git diff --check` (about 0.2 seconds; only Git line-ending warnings). No Markdown report changed, so Mermaid validation and report REWRITE were not needed. No formatting/static analysis or unrelated full-project build was run.
+
+#### Performance and Process Reflection
+- Wall-clock duration was about 3.3 minutes (18:26-18:30 UTC). Estimated active time was 1.3 minutes inspecting the builder contract, editing the test/docs, and reviewing; build/test waits were about 1.9 minutes including the failed 93-second compile plus the passing focused and full-suite checks.
+- The focused test ran twice (one compile failure and one pass); the complete Global DFG suite ran once and passed. The broad reconfigure was caused by CMake detecting changed inputs, not by dependency downloads. The failed macro compile cost most of the iteration time; naming the expected address fixed both occurrences at once.
+- There were no agent/worktree conflicts, rebases, package changes, or report snapshot changes. No formatter, static analysis, or full-project test suite was run.
+
+#### Final Outcome
+- Known no-return direct calls with provider-supplied exceptional continuations now have explicit combined contract coverage: the normal call-return edge is removed while the unknown exceptional route and terminal no-return edge remain distinct through snapshot reload. Telemetry counts both edge categories, and the full Global DFG suite passes.
+- This closes only one G10 transfer-combination case. General exception typing/unwind semantics, arbitrary machine alias behavior, iterative recursive value/memory SCC solving, and the overall PSM remain incomplete. Commit this test/documentation checkpoint before continuing.

@@ -131,6 +131,11 @@ reference, and reports visualize both known routes beside the open frontier. A m
 tail-adjustor `JMP` remain negative cases for the value-only summary; these tests do not close the broader G10
 exceptional-transfer or machine-alias requirements.
 
+The explicit-transfer subset also tests a known no-return direct call with a provider-supplied exceptional handler:
+the normal continuation is removed, the exceptional and terminal no-return edges remain distinct, and portable reload
+reconstructs both. The exception predicate remains unknown and keeps `has_unmodeled_control_flow` set; this does not
+infer exception type or claim general language-level unwind semantics.
+
 G01-G05 and G08 are architectural prerequisites for a durable whole-program model. G06/G07/G10 must land before the associated advanced fixture gates are declared complete. An initial useful model may precede them but must expose the exact missing capability.
 
 G05 must return contextual flow endpoints, not only bare node IDs: source node/range plus call binding, predicate and memory-state handles. A transition also identifies its destination context and boundary substitution. Otherwise two invocations of one static callee can collide when a client reconstructs paths from the returned node list. Existing materialized results remain available for compatibility.

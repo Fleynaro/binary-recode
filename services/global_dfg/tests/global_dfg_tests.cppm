@@ -962,6 +962,153 @@ TEST(GlobalDfgLocalGraph, ExceptionalCallSuccessorIsTypedAndPreservesNormalConti
         << "An unsupported transfer value must not be coerced to a normal edge.";
 }
 
+/// Verifies a proven no-return call removes only normal return flow while retaining its explicit exception handler.
+/// The test also reloads the portable inputs and checks that both edge contracts are rebuilt without conflation.
+TEST(GlobalDfgLocalGraph, KnownNoReturnCallRetainsExceptionalHandlerWithoutNormalContinuation) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t caller_entry = 0x23d0U;
+    constexpr std::uint64_t handler_entry = caller_entry + 0x10U;
+    constexpr std::uint64_t callee_entry = 0x90f0U;
+    const Address expected_callee_address{AddressSpaceId{"ram"}, callee_entry};
+    FlowInfo call_flow;
+    call_flow.kind = FlowKind::call;
+    call_flow.target = expected_callee_address;
+    call_flow.has_fallthrough = true;
+
+    auto caller = function_input(
+        "noreturn_exception_caller", "ram", caller_entry,
+        {one_operation_instruction("noreturn_exception_caller", "ram", caller_entry,
+                                   operation(PcodeOpcode::call, std::nullopt,
+                                             {storage("const", callee_entry, 8U)}), call_flow),
+         one_operation_instruction("noreturn_exception_caller", "ram", caller_entry + 1U,
+                                   operation(PcodeOpcode::copy, storage("register", 0x80U, 4U),
+                                             {storage("const", 1U, 4U)})),
+         one_operation_instruction("noreturn_exception_caller", "ram", caller_entry + 2U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U, 8U)}), return_flow()),
+         one_operation_instruction("noreturn_exception_caller", "ram", handler_entry,
+                                   operation(PcodeOpcode::copy, storage("register", 0x84U, 4U),
+                                             {storage("const", 2U, 4U)})),
+         one_operation_instruction("noreturn_exception_caller", "ram", handler_entry + 1U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U, 8U)}), return_flow())});
+    caller.explicit_successors = {GlobalDfgControlSuccessor{
+        Address{AddressSpaceId{"ram"}, caller_entry}, Address{AddressSpaceId{"ram"}, handler_entry},
+        GlobalDfgEdgePredicate::unknown, std::nullopt, "unknown(exception_handler)",
+        GlobalDfgControlTransferKind::exceptional}};
+
+    auto callee = function_input(
+        "noreturn_exception_target", "ram", callee_entry,
+        {one_operation_instruction("noreturn_exception_target", "ram", callee_entry,
+                                   operation(PcodeOpcode::branch, std::nullopt,
+                                             {storage("const", callee_entry, 8U)}),
+                                   branch_flow("ram", callee_entry))});
+    callee.function.no_return = true;
+
+    GlobalDataFlowService service;
+    const std::array inputs{caller, callee};
+    const auto published = service.build_functions(inputs);
+    ASSERT_TRUE(published);
+    const auto caller_graph = service.get_local_graph(caller.function.key);
+    ASSERT_TRUE(caller_graph);
+
+    /// Locates the unique basic block containing one decoded instruction address.
+    /// @param graph Immutable graph whose block ownership is inspected.
+    /// @param address Machine address of the instruction to locate.
+    /// @return Matching block iterator or the end iterator when no block owns the address.
+    const auto block_for = [](const GlobalDfgLocalGraph& graph, std::uint64_t address) {
+        return std::ranges::find_if(graph.blocks, [&](const GlobalDfgBlock& block) {
+            return std::ranges::find(block.instructions, Address{AddressSpaceId{"ram"}, address}) !=
+                   block.instructions.end();
+        });
+    };
+    const auto call_block = block_for(**caller_graph, caller_entry);
+    const auto normal_block = block_for(**caller_graph, caller_entry + 1U);
+    const auto handler_block = block_for(**caller_graph, handler_entry);
+    ASSERT_NE(call_block, (*caller_graph)->blocks.end());
+    ASSERT_NE(normal_block, (*caller_graph)->blocks.end());
+    ASSERT_NE(handler_block, (*caller_graph)->blocks.end());
+
+    /// Checks one exact call-owned route by endpoints, transfer category, and its machine guard text.
+    /// @param graph Immutable CFG revision containing the call.
+    /// @param source Call block identity owning the outgoing edge.
+    /// @param destination Expected local destination, or empty for an external terminal route.
+    /// @param transfer_kind Normal, exceptional, or non-returning route classification.
+    /// @param guard Exact bounded guard expression attached to this route.
+    /// @return True when one edge matches every requested property.
+    const auto has_call_edge = [&](const GlobalDfgLocalGraph& graph, GlobalDfgId source,
+                                   std::optional<GlobalDfgId> destination,
+                                   GlobalDfgControlTransferKind transfer_kind,
+                                   std::string_view guard) {
+        return std::ranges::any_of(graph.cfg_edges, [&](const GlobalDfgCfgEdge& edge) {
+            return edge.source == source && edge.destination == destination &&
+                   edge.transfer_kind == transfer_kind && edge.guard_expression == guard;
+        });
+    };
+    EXPECT_FALSE(has_call_edge(**caller_graph, call_block->id, normal_block->id,
+                               GlobalDfgControlTransferKind::normal, "true"))
+        << "The known no-return target cannot resume at the ordinary post-call instruction.";
+    EXPECT_TRUE(has_call_edge(**caller_graph, call_block->id, handler_block->id,
+                              GlobalDfgControlTransferKind::exceptional, "unknown(exception_handler)"))
+        << "The explicit exception route remains distinct even when no normal return is possible.";
+    EXPECT_TRUE(has_call_edge(**caller_graph, call_block->id, std::nullopt,
+                              GlobalDfgControlTransferKind::non_returning, "known_no_return_call"));
+    const auto no_return_edge = std::ranges::find_if((*caller_graph)->cfg_edges, [&](const auto& edge) {
+        return edge.source == call_block->id && !edge.destination &&
+               edge.transfer_kind == GlobalDfgControlTransferKind::non_returning;
+    });
+    ASSERT_NE(no_return_edge, (*caller_graph)->cfg_edges.end());
+    ASSERT_TRUE(no_return_edge->external_target);
+    EXPECT_EQ(*no_return_edge->external_target, expected_callee_address);
+    EXPECT_FALSE((*caller_graph)->cfg_incomplete)
+        << "The provider supplied all successor destinations, although the exception predicate is not typed.";
+    EXPECT_TRUE((*caller_graph)->has_unmodeled_control_flow)
+        << "The unknown exception condition must remain visible as an unresolved control fact.";
+
+    // Aggregate CFG telemetry must count both the exceptional route and the call's non-returning target evidence.
+    const auto cfg_span = std::ranges::find_if(spans.spans(), [](const auto& span) {
+        return span.name == "global_dfg.build_cfg" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                   return field.key == "recode.global_dfg.non_returning_call_count" &&
+                          std::holds_alternative<std::int64_t>(field.value) &&
+                          std::get<std::int64_t>(field.value) == 1;
+               });
+    });
+    ASSERT_NE(cfg_span, spans.spans().end());
+    EXPECT_TRUE(std::ranges::any_of(cfg_span->attributes, [](const telemetry::Field& field) {
+        return field.key == "recode.global_dfg.exceptional_control_edge_count" &&
+               std::holds_alternative<std::int64_t>(field.value) &&
+               std::get<std::int64_t>(field.value) == 1;
+    }));
+
+    const auto snapshot = service.save_portable_snapshot();
+    ASSERT_TRUE(snapshot);
+    GlobalDataFlowService restored;
+    ASSERT_TRUE(restored.load_portable_snapshot(*snapshot));
+    const auto restored_graph = restored.get_local_graph(caller.function.key);
+    ASSERT_TRUE(restored_graph);
+    const auto restored_call_block = block_for(**restored_graph, caller_entry);
+    const auto restored_normal_block = block_for(**restored_graph, caller_entry + 1U);
+    const auto restored_handler_block = block_for(**restored_graph, handler_entry);
+    ASSERT_NE(restored_call_block, (*restored_graph)->blocks.end());
+    ASSERT_NE(restored_normal_block, (*restored_graph)->blocks.end());
+    ASSERT_NE(restored_handler_block, (*restored_graph)->blocks.end());
+    EXPECT_FALSE(has_call_edge(**restored_graph, restored_call_block->id, restored_normal_block->id,
+                               GlobalDfgControlTransferKind::normal, "true"));
+    EXPECT_TRUE(has_call_edge(**restored_graph, restored_call_block->id, restored_handler_block->id,
+                              GlobalDfgControlTransferKind::exceptional, "unknown(exception_handler)"));
+    EXPECT_TRUE(has_call_edge(**restored_graph, restored_call_block->id, std::nullopt,
+                              GlobalDfgControlTransferKind::non_returning, "known_no_return_call"));
+    const auto restored_no_return_edge = std::ranges::find_if(
+        (*restored_graph)->cfg_edges, [&](const auto& edge) {
+            return edge.source == restored_call_block->id && !edge.destination &&
+                   edge.transfer_kind == GlobalDfgControlTransferKind::non_returning;
+        });
+    ASSERT_NE(restored_no_return_edge, (*restored_graph)->cfg_edges.end());
+    ASSERT_TRUE(restored_no_return_edge->external_target);
+    EXPECT_EQ(*restored_no_return_edge->external_target, expected_callee_address);
+}
+
 /// Verifies direct no-return call edges follow the closed callee catalog across incremental graph publication.
 /// The call instruction remains architecturally fallthrough-capable; only the installed callee's explicit metadata
 /// removes the normal route, and changing or removing that metadata restores the caller continuation.
