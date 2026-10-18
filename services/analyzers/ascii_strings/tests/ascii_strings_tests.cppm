@@ -30,6 +30,34 @@ TEST(AsciiStringsAnalyzerTest, CreatesExpectedTerminatedStrings) {
                              [](const StringRecord& item) { return item.address == 0x14000202cULL; }));
 }
 
+/// Verifies the late whole-image string pass preserves a function body already decoded from the same PE fixture.
+TEST(AsciiStringsAnalyzerTest, StringDiscoveryDoesNotChangeExistingFunctionBody) {
+    auto context = load_fixture("ascii_strings");
+    const auto entry_symbol =
+        std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                     [](const auto& symbol) { return symbol.name && *symbol.name == "ascii_strings_entry"; });
+    ASSERT_NE(entry_symbol, context.image().exported_symbols().end());
+    const Address entry = entry_symbol->address_va;
+    ASSERT_TRUE(context.create_function(entry, "ascii_strings_entry", "fixture"));
+    const Function* before = context.function_at(entry);
+    ASSERT_NE(before, nullptr);
+    const auto original_body = before->body;
+    const auto original_body_ranges = before->body_ranges;
+    const auto original_instruction_starts = before->instruction_starts;
+
+    CancellationToken cancellation;
+    AsciiStringsAnalyzer analyzer;
+    analyzer.analyze(context, {}, cancellation);
+
+    const Function* after = context.function_at(entry);
+    ASSERT_NE(after, nullptr);
+    EXPECT_EQ(context.functions().size(), 1U);
+    EXPECT_EQ(after->body, original_body);
+    EXPECT_EQ(after->body_ranges, original_body_ranges);
+    EXPECT_EQ(after->instruction_starts, original_instruction_starts);
+    EXPECT_EQ(context.strings().size(), 2U);
+}
+
 /// Verifies a whole-memory scan publishes bounded byte progress and terminates at the eligible memory total.
 TEST(AsciiStringsAnalyzerTest, ReportsInitializedMemoryScanProgress) {
     auto context = load_fixture("ascii_strings");

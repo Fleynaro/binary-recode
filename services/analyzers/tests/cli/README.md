@@ -245,6 +245,63 @@ The `--no-create-thunks-early` override is part of the matched comparison contra
 pass has no separate early-thunk companion pass, so leaving Ghidra's default `Create Thunks Early=true` enabled would
 compare different analyzer schedules.
 
+### Stage 4: ASCII Strings
+
+[`differential_ascii_strings.json`](differential_ascii_strings.json) extends the exact five-analyzer Reference stage
+with only **ASCII Strings**. It records the Java defaults for minimum length 5, null termination, start alignment 1,
+end alignment 4, accessible-memory scanning, existing-substring and middle-reference handling, and the
+`StringModel.sng` file. Native string-model scoring remains a documented limitation of the port. The focused ASCII
+fixture checks that string creation in `.rdata` leaves an existing function body unchanged; its checked-in one-function
+Ghidra inventory lives at [`test_ascii_strings_functions.json`](../../ascii_strings/tests/data/test_ascii_strings_functions.json).
+
+First compare the small PE fixture with the six exact analyzer names, then run GTA5 with the same profile and a freshly
+generated matched Ghidra inventory:
+
+~~~powershell
+$stage = 'build\analyzer_cli_results\ascii_strings_stage4'
+$fixture = 'services\analyzers\ascii_strings\tests\data\test_ascii_strings.exe'
+$profile = 'services\analyzers\tests\cli\differential_ascii_strings.json'
+$ghidraArguments = Join-Path $stage 'ghidra-arguments.txt'
+New-Item -ItemType Directory -Force "$stage\ghidra" | Out-Null
+$utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+[System.IO.File]::WriteAllLines($ghidraArguments, [string[]]@(
+  '--input', $fixture,
+  '--analyzers', 'Disassemble Entry Points,Subroutine References,Function Start Search,Create Address Tables,Reference,ASCII Strings',
+  '--no-create-thunks-early',
+  '--output-dir', "$stage\ghidra",
+  '--max-functions', '0',
+  '--functions-json',
+  '--skip-function-reports'
+), $utf8NoBom)
+# The wrapper forwards at most nine command-line slots; the response file keeps this invocation intact.
+.\scripts\run_ghidra_python.bat tests\ghidra_analysis_oracle\data\run_ghidra.py "@$ghidraArguments"
+.\build\analyzer_cli.exe --exe $fixture --config $profile `
+  --oracle "$stage\ghidra\functions.json" `
+  --differential-report "$stage\fixture-differential" `
+  --progress-json "$stage\fixture-progress.json" `
+  --summary-json "$stage\fixture-summary.json" --no-dashboard
+
+$exe = 'C:\path\to\GTA5.exe'
+$gtaStage = Join-Path $stage 'gta5'
+New-Item -ItemType Directory -Force "$gtaStage\ghidra" | Out-Null
+$gtaArguments = Join-Path $gtaStage 'ghidra-arguments.txt'
+[System.IO.File]::WriteAllLines($gtaArguments, [string[]]@(
+  '--input', $exe,
+  '--analyzers', 'Disassemble Entry Points,Subroutine References,Function Start Search,Create Address Tables,Reference,ASCII Strings',
+  '--no-create-thunks-early',
+  '--output-dir', "$gtaStage\ghidra",
+  '--max-functions', '0',
+  '--functions-json',
+  '--skip-function-reports'
+), $utf8NoBom)
+.\scripts\run_ghidra_python.bat tests\ghidra_analysis_oracle\data\run_ghidra.py "@$gtaArguments"
+.\build\analyzer_cli.exe --exe $exe --config $profile `
+  --oracle "$gtaStage\ghidra\functions.json" `
+  --differential-report "$gtaStage\differential" `
+  --progress-json "$gtaStage\progress.json" `
+  --summary-json "$gtaStage\summary.json"
+~~~
+
 ## Shipped profiles
 
 The profile files and [JSON Schema](analyzer_config.schema.json) live beside this README and are copied beside the built
@@ -259,6 +316,7 @@ settings are reviewable in JSON instead of being inferred from C++ profile branc
 | differential_minimal | Separate full-pass baseline profile enabling only Disassemble Entry Points, Subroutine References, and Function Start Search; uses a fresh matching oracle and allows all function differences to be reported. |
 | differential_create_address_tables | Incremental baseline that adds only Create Address Tables to the exact three-analyzer differential set. |
 | differential_reference | Incremental baseline that adds only Reference to the exact four-analyzer stage-2 set; records its Java nested option defaults in the profile description. |
+| differential_ascii_strings | Incremental baseline that adds only ASCII Strings to the exact five-analyzer Reference stage; all Java string options are explicit in the profile. |
 
 ### Bounded GTA5 smoke pass
 
@@ -491,7 +549,7 @@ Both files can be redirected independently:
 ### Directory layout, dependencies, and validation
 
 This CLI directory is a child of the [analyzer test support directory](../). It currently has no child directories.
-Its local configuration consists of [all.json](all.json), [default.json](default.json), and [minimal.json](minimal.json).
+Its local configuration includes [all.json](all.json), [default.json](default.json), [minimal.json](minimal.json), and the staged `differential_*.json` profiles.
 The five implementation files are listed below; [the test CMake file](../CMakeLists.txt) owns the opt-in target and
 the root [build.bat](../../../../build.bat) selects it without adding it to the default `all` build.
 

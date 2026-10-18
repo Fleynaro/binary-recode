@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "generated_at_utc": "2026-10-18T11:00:29+00:00",
+  "input": {
+    "path": "services/analyzers/ascii_strings/tests/data/test_ascii_strings.exe",
+    "sha256": "8bc6d92d0d69474ee74932e4c73f928265b5e71afd2e9366ff8bfd7251f45888",
+    "format": "Portable Executable (PE)",
+    "language_id": "x86:LE:64:default"
+  },
+  "function_count": 1,
+  "functions": [
+    {
+      "entry_address": "0x140001000",
+      "name": "ascii_strings_entry",
+      "namespace": "Global",
+      "signature": "undefined ascii_strings_entry(void)",
+      "body_ranges": [
+        {
+          "start": "0x140001000",
+          "end": "0x14000100E"
+        }
+      ],
+      "body_address_count": 15,
+      "function_kind": "ordinary",
+      "is_thunk": false,
+      "no_return": false,
+      "calling_convention": "unknown",
+      "original_instruction_count": 3,
+      "pcode_operation_count": 5,
+      "pcode_extraction_error_count": 0,
+      "called_function_count": 0,
+      "calling_function_count": 0
+    }
+  ]
+}
