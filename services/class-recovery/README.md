@@ -29,6 +29,9 @@ intended to support later type and semantic-tag consumers as well.
   the applicable machine profile declares that complete vector-class slot. The S1.14 ABI fixture checks partial
   register write rules, opaque truncated-pointer views, explicit vector argument profiles, fifth stack-argument
   rebasing, hidden sret versus receiver storage, and rejection of an unassigned register as a formal input.
+  The S1.15 lifetime fixture reuses a frame slot across an unknown-effect boundary, follows a stack address published
+  in global storage into another function, and proves that an RSP-based receiver spill is not merged with the
+  receiver's field view. Paired reports include DFG traversals and verify the fixture omits RBP.
 - [Parent services directory](../README.md) owns CMake service registration and shared build dependencies.
 - [Global DFG](../global_dfg/README.md) owns Low P-code graph construction, CFG/SSA, and interprocedural traversal.
 - [CMake target](CMakeLists.txt) defines ReCode::ClassRecovery; [build.bat](build.bat) selects the focused

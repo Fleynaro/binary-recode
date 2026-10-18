@@ -86,6 +86,11 @@ documentation-only oracles and are never passed to the analyzer.
   [PartialEaxAndTruncatedPointerKeepMachineRanges](reports/semantic_model/S1_14PartialEaxAndTruncatedPointerKeepMachineRanges.md)
   and [VectorArgumentFifthStackAndHiddenSretPorts](reports/semantic_model/S1_14VectorArgumentFifthStackAndHiddenSretPorts.md),
   with raw Global DFG diagrams in [reports/global_dfg/abi/](reports/global_dfg/abi/).
+- [class_recovery_lifetime_integration_tests.cppm](class_recovery_lifetime_integration_tests.cppm) closes the S1.15
+  stack-origin cases: it reuses an RSP-relative slot after an unknown-effect boundary, publishes a local stack address
+  through a global pointer slot and follows it into a second function, and keeps an RCX receiver spill separate from
+  its +0x20 pointee field. Its paired semantic and raw graph reports include traversals and verify frame-pointer
+  omission.
 - [class_recovery_dispatch_integration_tests.cppm](class_recovery_dispatch_integration_tests.cppm) verifies a
   covariant pointer return through a secondary-base thunk. The non-null path receives the `+0x10` view adjustment,
   the null path reaches the merge unchanged, and the caller's `+0x08` field read is traced from the thunk result.

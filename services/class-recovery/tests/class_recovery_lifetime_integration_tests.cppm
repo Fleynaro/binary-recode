@@ -1,0 +1,512 @@
+// Module purpose: This module closes the stack-origin acceptance gap with machine-only fixtures for frame-slot
+// lifetime changes, stack-address escape through shared memory, and receiver spills. It exercises the public
+// Program Semantic Model over the real Global DFG and emits paired reports so clients can inspect both object
+// ownership conclusions and the interprocedural value routes that support them.
+module;
+
+#include <gtest/gtest.h>
+
+export module recode.service.class_recovery.lifetime_integration_tests;
+
+import std;
+import recode.core.abi_calling_convention;
+import recode.core.address;
+import recode.core.address_space;
+import recode.core.contracts.class_recovery;
+import recode.core.contracts.global_dfg;
+import recode.core.flow;
+import recode.core.function;
+import recode.core.instruction;
+import recode.core.pcode;
+import recode.core.pcode_opcode;
+import recode.core.storage_location;
+import recode.runtime.telemetry;
+import recode.service.class_recovery;
+import recode.service.class_recovery.tests;
+import recode.service.global_dfg;
+import global_dfg.report_generator;
+import global_dfg.test_support;
+
+namespace recode::services::class_recovery::lifetime_integration_tests {
+
+using namespace recode::core::contracts;
+using recode::core::Address;
+using recode::core::AddressSpaceId;
+using recode::core::FlowInfo;
+using recode::core::FlowKind;
+using recode::core::PcodeOpcode;
+using recode::core::StorageLocation;
+using recode::services::class_recovery::tests::SemanticReportFunction;
+using recode::services::class_recovery::tests::verify_semantic_reports;
+using recode::services::global_dfg::tests::function_input;
+using recode::services::global_dfg::tests::instruction;
+using recode::services::global_dfg::tests::memory_space;
+using recode::services::global_dfg::tests::one_operation_instruction;
+using recode::services::global_dfg::tests::operation;
+using recode::services::global_dfg::tests::return_flow;
+using recode::services::global_dfg::tests::storage;
+namespace telemetry = recode::runtime::telemetry;
+
+/// Finds one exact materialized SSA value so traversal roots cannot accidentally select a same-width neighbor.
+/// @param graph Immutable local Global DFG containing the fixture value.
+/// @param kind Required SSA role, such as a local entry or operation output.
+/// @param exact_storage Complete address-space-qualified byte range identifying the requested value.
+/// @return Matching value row or null when the Low P-code did not materialize that precise value.
+[[nodiscard]] const GlobalDfgValue* value_at(
+    const GlobalDfgLocalGraph& graph, GlobalDfgValueKind kind, const StorageLocation& exact_storage) {
+    const auto found = std::ranges::find_if(graph.values, [&](const GlobalDfgValue& value) {
+        return value.kind == kind && value.storage == exact_storage;
+    });
+    return found == graph.values.end() ? nullptr : &*found;
+}
+
+/// Builds established Microsoft x64 machine facts for tests that address a local frame through RSP.
+/// @param profile Calling convention whose preserved-register set must agree with this frame profile.
+/// @return Effect contract identifying RSP, the return-address width, and the established ABI.
+[[nodiscard]] GlobalDfgMachineEffectProfile stack_effects(
+    const recode::core::AbiCallingConventionProfile& profile) {
+    GlobalDfgMachineEffectProfile effects;
+    effects.id = "class-recovery-s1-15-stack-frame-effects-v1";
+    effects.return_address_size = 8U;
+    effects.stack_pointer = storage("register", 0x20U, 8U);
+    effects.preserved_storage = profile.callee_preserved_registers;
+    effects.convention_is_established = true;
+    return effects;
+}
+
+/// Reuses one RSP-relative slot on both sides of a direct call with no installed body or effect summary.
+/// @param entry Function code entry that scopes the Low P-code temporaries and operation addresses.
+/// @param profile Established calling convention attached to the graph for stable ABI interpretation.
+/// @param effects Machine contract describing the entry stack-pointer coordinate system.
+/// @return Function whose first and second writes address entry-RSP-0x20 around a possible lifetime boundary.
+[[nodiscard]] GlobalDfgFunctionInput stack_slot_reuse_fixture(
+    std::uint64_t entry, const recode::core::AbiCallingConventionProfile& profile,
+    const GlobalDfgMachineEffectProfile& effects) {
+    const std::string name{"stack_slot_reuse_after_unknown_effect"};
+    const auto frame_slot = storage("unique", entry + 0x100U, 8U);
+    const auto observed = storage("unique", entry + 0x108U, 8U);
+    constexpr std::uint64_t unknown_target = 0xDEAD7000U;
+    auto input = function_input(name, "ram", entry, {
+        one_operation_instruction(name, "ram", entry,
+            operation(PcodeOpcode::int_sub, storage("register", 0x20U, 8U),
+                      {storage("register", 0x20U, 8U), storage("const", 0x40U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 1U,
+            operation(PcodeOpcode::int_add, frame_slot,
+                      {storage("register", 0x20U, 8U), storage("const", 0x20U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 2U,
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), frame_slot, storage("const", 1U, 8U)},
+                      memory_space("ram"))),
+        one_operation_instruction(name, "ram", entry + 3U,
+            operation(PcodeOpcode::call, std::nullopt, {storage("const", unknown_target, 8U)}),
+            FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, unknown_target}, std::nullopt, true, false}),
+        one_operation_instruction(name, "ram", entry + 4U,
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), frame_slot, storage("const", 2U, 8U)},
+                      memory_space("ram"))),
+        one_operation_instruction(name, "ram", entry + 5U,
+            operation(PcodeOpcode::load, observed,
+                      {storage("const", 1U, 8U), frame_slot}, memory_space("ram"))),
+        one_operation_instruction(name, "ram", entry + 6U,
+            operation(PcodeOpcode::int_add, storage("register", 0x20U, 8U),
+                      {storage("register", 0x20U, 8U), storage("const", 0x40U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 7U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    }, effects);
+    input.calling_convention_profile = profile;
+    return input;
+}
+
+/// Publishes the address of an RSP-relative local object into a process-global pointer slot.
+/// @param entry Function code entry that scopes the local stack allocation and its operations.
+/// @param global_pointer_slot Absolute RAM address used to make the local address escape its defining function.
+/// @param profile Established calling convention attached for consistent graph metadata.
+/// @param effects Machine contract describing RSP and the entry-frame coordinate system.
+/// @return Machine-only writer that initializes local +8, stores its base globally, and restores RSP before return.
+[[nodiscard]] GlobalDfgFunctionInput stack_address_escape_publisher(
+    std::uint64_t entry, std::uint64_t global_pointer_slot,
+    const recode::core::AbiCallingConventionProfile& profile,
+    const GlobalDfgMachineEffectProfile& effects) {
+    const std::string name{"stack_address_escape_publisher"};
+    const auto local_base = storage("unique", entry + 0x100U, 8U);
+    const auto local_field = storage("unique", entry + 0x108U, 8U);
+    auto input = function_input(name, "ram", entry, {
+        one_operation_instruction(name, "ram", entry,
+            operation(PcodeOpcode::int_sub, storage("register", 0x20U, 8U),
+                      {storage("register", 0x20U, 8U), storage("const", 0x40U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 1U,
+            operation(PcodeOpcode::int_add, local_base,
+                      {storage("register", 0x20U, 8U), storage("const", 0x20U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 2U,
+            operation(PcodeOpcode::int_add, local_field,
+                      {local_base, storage("const", 0x08U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 3U,
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), local_field, storage("const", 0x1234U, 8U)},
+                      memory_space("ram"))),
+        one_operation_instruction(name, "ram", entry + 4U,
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), storage("const", global_pointer_slot, 8U), local_base},
+                      memory_space("ram"))),
+        one_operation_instruction(name, "ram", entry + 5U,
+            operation(PcodeOpcode::int_add, storage("register", 0x20U, 8U),
+                      {storage("register", 0x20U, 8U), storage("const", 0x40U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 6U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    }, effects);
+    input.calling_convention_profile = profile;
+    return input;
+}
+
+/// Loads an escaped local pointer from the global slot and reads the local object's +8 field.
+/// @param entry Function code entry that scopes the consumer's Low P-code values.
+/// @param global_pointer_slot Absolute RAM slot previously written by stack_address_escape_publisher.
+/// @param profile Established ABI profile used by the consumer graph.
+/// @return Function whose pointer value is obtained only from shared memory, not a nominated local root.
+[[nodiscard]] GlobalDfgFunctionInput stack_address_escape_reader(
+    std::uint64_t entry, std::uint64_t global_pointer_slot,
+    const recode::core::AbiCallingConventionProfile& profile) {
+    const std::string name{"stack_address_escape_reader"};
+    const auto loaded_pointer = storage("unique", entry + 0x100U, 8U);
+    const auto field_address = storage("unique", entry + 0x108U, 8U);
+    const auto field_value = storage("unique", entry + 0x110U, 8U);
+    auto input = function_input(name, "ram", entry, {
+        one_operation_instruction(name, "ram", entry,
+            operation(PcodeOpcode::load, loaded_pointer,
+                      {storage("const", 1U, 8U), storage("const", global_pointer_slot, 8U)},
+                      memory_space("ram"))),
+        one_operation_instruction(name, "ram", entry + 1U,
+            operation(PcodeOpcode::int_add, field_address,
+                      {loaded_pointer, storage("const", 0x08U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 2U,
+            operation(PcodeOpcode::load, field_value,
+                      {storage("const", 1U, 8U), field_address}, memory_space("ram"))),
+        one_operation_instruction(name, "ram", entry + 3U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+    input.calling_convention_profile = profile;
+    return input;
+}
+
+/// Spills the incoming RCX receiver to a local slot, reloads it, and reads a separate receiver-relative field.
+/// @param entry Function code entry that scopes the frame slot and temporary identities.
+/// @param profile Established ABI profile identifying RCX as the first pointer argument.
+/// @param effects Machine contract describing the local RSP frame and preserved-register set.
+/// @return Frame-pointer-omitted Low P-code with a stack spill at entry-RSP-0x18 and object field at +0x20.
+[[nodiscard]] GlobalDfgFunctionInput receiver_spill_fixture(
+    std::uint64_t entry, const recode::core::AbiCallingConventionProfile& profile,
+    const GlobalDfgMachineEffectProfile& effects) {
+    const std::string name{"receiver_spill_and_object_field"};
+    const auto spill_address = storage("unique", entry + 0x100U, 8U);
+    const auto reloaded_receiver = storage("unique", entry + 0x108U, 8U);
+    const auto object_field_address = storage("unique", entry + 0x110U, 8U);
+    const auto object_field_value = storage("unique", entry + 0x118U, 4U);
+    auto input = function_input(name, "ram", entry, {
+        one_operation_instruction(name, "ram", entry,
+            operation(PcodeOpcode::int_sub, storage("register", 0x20U, 8U),
+                      {storage("register", 0x20U, 8U), storage("const", 0x38U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 1U,
+            operation(PcodeOpcode::int_add, spill_address,
+                      {storage("register", 0x20U, 8U), storage("const", 0x20U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 2U,
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), spill_address, storage("register", 0x08U, 8U)},
+                      memory_space("ram"))),
+        one_operation_instruction(name, "ram", entry + 3U,
+            operation(PcodeOpcode::load, reloaded_receiver,
+                      {storage("const", 1U, 8U), spill_address}, memory_space("ram"))),
+        one_operation_instruction(name, "ram", entry + 4U,
+            operation(PcodeOpcode::int_add, object_field_address,
+                      {reloaded_receiver, storage("const", 0x20U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 5U,
+            operation(PcodeOpcode::load, object_field_value,
+                      {storage("const", 1U, 8U), object_field_address}, memory_space("ram"))),
+        one_operation_instruction(name, "ram", entry + 6U,
+            operation(PcodeOpcode::int_add, storage("register", 0x20U, 8U),
+                      {storage("register", 0x20U, 8U), storage("const", 0x38U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 7U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    }, effects);
+    input.calling_convention_profile = profile;
+    return input;
+}
+
+/// Checks stack lifetime separation, an interprocedurally escaped stack address, and a receiver spill negative case.
+/// The assertions pin each conclusion to exact Low P-code values and access operations: equal frame coordinates
+/// across a possible lifetime boundary split, a pointer stored globally reaches a second function, and no RBP or
+/// receiver-field merge is inferred from the local RCX spill.
+TEST(ClassRecoveryLifetimeIntegration, StackEscapePointerSlotReuseAndReceiverSpillRemainDistinct) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t reuse_entry = 0xA21000U;
+    constexpr std::uint64_t publisher_entry = 0xA21100U;
+    constexpr std::uint64_t reader_entry = 0xA21200U;
+    constexpr std::uint64_t spill_entry = 0xA21300U;
+    constexpr std::uint64_t shared_pointer_slot = 0xB02000U;
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    const auto& profile = **profile_result;
+    const auto effects = stack_effects(profile);
+    std::vector<GlobalDfgFunctionInput> inputs{
+        stack_slot_reuse_fixture(reuse_entry, profile, effects),
+        stack_address_escape_publisher(publisher_entry, shared_pointer_slot, profile, effects),
+        stack_address_escape_reader(reader_entry, shared_pointer_slot, profile),
+        receiver_spill_fixture(spill_entry, profile, effects),
+    };
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph_batch = global_dfg->build_functions(inputs);
+    ASSERT_TRUE(graph_batch) << graph_batch.error().message;
+    ASSERT_EQ(graph_batch->size(), inputs.size());
+    std::vector<SemanticReportFunction> report_functions;
+    report_functions.reserve(inputs.size());
+    for (std::size_t index = 0U; index < inputs.size(); ++index) {
+        ASSERT_TRUE((*graph_batch)[index]);
+        report_functions.push_back(SemanticReportFunction{inputs[index], (*graph_batch)[index], {}});
+    }
+    const auto& reuse_graph = *(*graph_batch)[0];
+    const auto& publisher_graph = *(*graph_batch)[1];
+    const auto& reader_graph = *(*graph_batch)[2];
+    const auto& spill_graph = *(*graph_batch)[3];
+
+    ASSERT_EQ(reuse_graph.memory_accesses.size(), 3U);
+    ASSERT_EQ(reuse_graph.call_boundaries.size(), 1U);
+    EXPECT_TRUE(reuse_graph.call_boundaries.front().residual_unknown_target)
+        << "The call has no installed target summary, so its effect remains open at the reuse boundary.";
+    ASSERT_EQ(publisher_graph.memory_accesses.size(), 2U);
+    ASSERT_EQ(reader_graph.memory_accesses.size(), 2U);
+    ASSERT_EQ(spill_graph.memory_accesses.size(), 3U);
+    EXPECT_TRUE(std::ranges::none_of(spill_graph.operations, [](const GlobalDfgOperation& operation_value) {
+        // RBP's ABI preservation entry does not imply that this frame actually uses RBP as a base register.
+        const auto is_rbp = [](const StorageLocation& location) {
+            return location.space.name() == "register" && location.offset == 0x28U;
+        };
+        return (operation_value.low_pcode.output && is_rbp(*operation_value.low_pcode.output)) ||
+               std::ranges::any_of(operation_value.low_pcode.inputs, is_rbp);
+    })) << "This frame uses RSP throughout and must not acquire a fabricated RBP-based object root.";
+
+    const auto stack_base = value_at(publisher_graph, GlobalDfgValueKind::operation_output,
+                                     storage("unique", publisher_entry + 0x100U, 8U));
+    const auto reader_pointer = value_at(reader_graph, GlobalDfgValueKind::operation_output,
+                                         storage("unique", reader_entry + 0x100U, 8U));
+    const auto reused_slot = value_at(reuse_graph, GlobalDfgValueKind::operation_output,
+                                      storage("unique", reuse_entry + 0x100U, 8U));
+    const auto reloaded_receiver = value_at(spill_graph, GlobalDfgValueKind::operation_output,
+                                            storage("unique", spill_entry + 0x108U, 8U));
+    ASSERT_NE(stack_base, nullptr);
+    ASSERT_NE(reader_pointer, nullptr);
+    ASSERT_NE(reused_slot, nullptr);
+    ASSERT_NE(reloaded_receiver, nullptr);
+
+    /// Finds one function operation by its machine instruction address and canonical opcode.
+    /// @param graph Immutable graph owning the candidate operation.
+    /// @param address Exact code address from the fixture's Low P-code instruction sequence.
+    /// @param opcode Required canonical p-code operation.
+    /// @return Matching operation row or null when graph construction changed the expected machine precondition.
+    const auto operation_at = [](const GlobalDfgLocalGraph& graph, std::uint64_t address, PcodeOpcode opcode)
+        -> const GlobalDfgOperation* {
+        const auto found = std::ranges::find_if(graph.operations, [&](const GlobalDfgOperation& candidate) {
+            return candidate.instruction_address == Address{AddressSpaceId{"ram"}, address} &&
+                   candidate.low_pcode.opcode == opcode;
+        });
+        return found == graph.operations.end() ? nullptr : &*found;
+    };
+    const auto* first_slot_store = operation_at(reuse_graph, reuse_entry + 2U, PcodeOpcode::store);
+    const auto* later_slot_store = operation_at(reuse_graph, reuse_entry + 4U, PcodeOpcode::store);
+    const auto* pointer_publication = operation_at(publisher_graph, publisher_entry + 4U, PcodeOpcode::store);
+    const auto* reader_field_load = operation_at(reader_graph, reader_entry + 2U, PcodeOpcode::load);
+    const auto* spill_store = operation_at(spill_graph, spill_entry + 2U, PcodeOpcode::store);
+    const auto* spill_reload = operation_at(spill_graph, spill_entry + 3U, PcodeOpcode::load);
+    const auto* receiver_field_load = operation_at(spill_graph, spill_entry + 5U, PcodeOpcode::load);
+    ASSERT_NE(first_slot_store, nullptr);
+    ASSERT_NE(later_slot_store, nullptr);
+    ASSERT_NE(pointer_publication, nullptr);
+    ASSERT_NE(reader_field_load, nullptr);
+    ASSERT_NE(spill_store, nullptr);
+    ASSERT_NE(spill_reload, nullptr);
+    ASSERT_NE(receiver_field_load, nullptr);
+    ASSERT_EQ(pointer_publication->inputs.size(), 3U);
+    EXPECT_EQ(pointer_publication->inputs[2], stack_base->id)
+        << "The absolute global STORE must carry the computed local stack base as its stored value.";
+
+    const auto model_result = semantic_service->build(*global_dfg, "s1-15-stack-origin-lifetimes-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+
+    /// Resolves a fixture function to the stable function ordinal used by model occurrence rows.
+    /// @param key Function identity captured from the installed Low P-code graph.
+    /// @return Function ordinal, or no value if the model omitted the fixture function.
+    const auto function_index_for = [&](const recode::core::FunctionKey& key) -> std::optional<std::uint32_t> {
+        const auto found = std::ranges::find(model.functions, key, &SemanticFunctionManifest::function);
+        if (found == model.functions.end())
+            return std::nullopt;
+        return static_cast<std::uint32_t>(found - model.functions.begin());
+    };
+    /// Resolves a field observation by its exact owning function and memory operation.
+    /// @param function_key Function whose local operation owns the field observation.
+    /// @param operation_id Local Global DFG operation identity of the LOAD or STORE.
+    /// @return Matching field row, or no value if semantic construction did not retain that access.
+    const auto field_for_operation = [&](const recode::core::FunctionKey& function_key,
+                                         GlobalDfgId operation_id) -> const SemanticFieldObservation* {
+        const auto function_index = function_index_for(function_key);
+        if (!function_index)
+            return nullptr;
+        const auto occurrence = std::ranges::find_if(model.occurrences, [&](const SemanticOccurrence& item) {
+            return item.kind == SemanticNodeKind::operation && item.function_index == *function_index &&
+                   item.local_id == operation_id;
+        });
+        if (occurrence == model.occurrences.end())
+            return nullptr;
+        const auto occurrence_index = static_cast<std::uint32_t>(occurrence - model.occurrences.begin());
+        const auto field = std::ranges::find(model.fields, occurrence_index,
+                                             &SemanticFieldObservation::operation_occurrence);
+        return field == model.fields.end() ? nullptr : &*field;
+    };
+    const auto* first_slot_field = field_for_operation(inputs[0].function.key, first_slot_store->id);
+    const auto* later_slot_field = field_for_operation(inputs[0].function.key, later_slot_store->id);
+    const auto* pointer_slot_write_field = field_for_operation(inputs[1].function.key, pointer_publication->id);
+    const auto* reader_data_field = field_for_operation(inputs[2].function.key, reader_field_load->id);
+    const auto* spill_field = field_for_operation(inputs[3].function.key, spill_store->id);
+    const auto* object_field = field_for_operation(inputs[3].function.key, receiver_field_load->id);
+    ASSERT_NE(first_slot_field, nullptr);
+    ASSERT_NE(later_slot_field, nullptr);
+    ASSERT_NE(pointer_slot_write_field, nullptr);
+    ASSERT_NE(reader_data_field, nullptr);
+    ASSERT_NE(spill_field, nullptr);
+    ASSERT_NE(object_field, nullptr);
+    EXPECT_EQ(first_slot_field->byte_offset, -0x20);
+    EXPECT_EQ(later_slot_field->byte_offset, -0x20);
+    EXPECT_NE(first_slot_field->owner_group, later_slot_field->owner_group)
+        << "An unresolved call may end a stack object's lifetime, so a later allocation at the same slot is a new view.";
+    EXPECT_TRUE(std::ranges::any_of(model.frontiers, [&](const SemanticFrontier& frontier) {
+        return frontier.reason == "object_lifetime_may_have_changed" &&
+               frontier.object_group == later_slot_field->owner_group;
+    })) << "The second slot view must disclose that the opaque call left object lifetime uncertain.";
+
+    ASSERT_LT(pointer_slot_write_field->owner_group, model.object_groups.size());
+    ASSERT_TRUE(model.object_groups[pointer_slot_write_field->owner_group].origin);
+    EXPECT_EQ(model.object_groups[pointer_slot_write_field->owner_group].origin->kind,
+              SemanticObjectOriginKind::absolute_storage)
+        << "The pointer container is a process-global slot, separate from the local object it stores.";
+    EXPECT_EQ(pointer_slot_write_field->byte_offset, 0);
+    EXPECT_EQ(reader_data_field->byte_offset, 8)
+        << "The consumer's LOAD must remain relative to the escaped stack pointer, not the global slot.";
+    EXPECT_NE(pointer_slot_write_field->owner_group, reader_data_field->owner_group)
+        << "The global pointer container is not the object reached through the pointer it stores.";
+    EXPECT_TRUE(std::ranges::any_of(model.frontiers, [](const SemanticFrontier& frontier) {
+        return frontier.reason == "global_memory_order_unknown";
+    })) << "The semantic model must disclose that independent global accesses do not prove which pointer value the "
+           "reader observes.";
+    const auto& reader_origin = model.object_groups[reader_data_field->owner_group].origin;
+    EXPECT_FALSE(reader_origin && reader_origin->kind == SemanticObjectOriginKind::absolute_storage)
+        << "The global address identifies the pointer slot, not the stack object reached by dereferencing its contents.";
+    // If stack provenance survives the open global-memory route, preserve its true defining activation.
+    if (reader_origin && reader_origin->kind == SemanticObjectOriginKind::stack_frame) {
+        EXPECT_EQ(reader_origin->function_scope,
+                  function_index_for(inputs[1].function.key))
+            << "If the escaped pointer retains a stack origin, that origin belongs to the publisher activation.";
+    }
+
+    EXPECT_EQ(spill_field->byte_offset, -0x18);
+    EXPECT_EQ(object_field->byte_offset, 0x20);
+    EXPECT_NE(spill_field->owner_group, object_field->owner_group)
+        << "A receiver pointer saved to a local stack slot does not make that slot a field of the receiver.";
+    ASSERT_LT(spill_field->owner_group, model.object_groups.size());
+    ASSERT_LT(object_field->owner_group, model.object_groups.size());
+    ASSERT_TRUE(model.object_groups[spill_field->owner_group].origin);
+    EXPECT_EQ(model.object_groups[spill_field->owner_group].origin->kind, SemanticObjectOriginKind::stack_frame);
+    EXPECT_FALSE(model.object_groups[object_field->owner_group].origin &&
+                 model.object_groups[object_field->owner_group].origin->kind == SemanticObjectOriginKind::stack_frame)
+        << "The receiver's pointee remains a separate object view with unknown allocation origin.";
+
+    const auto escaped_route = global_dfg->forward_slice(
+        {inputs[1].function.key, stack_base->id, false, publisher_graph.graph_version});
+    EXPECT_TRUE(escaped_route.incomplete)
+        << "Independent global-memory accesses have no proven execution order, even though their may-flow route is "
+           "retained.";
+    EXPECT_EQ(escaped_route.incomplete_reason, "global_memory_order_unknown");
+    EXPECT_TRUE(std::ranges::any_of(escaped_route.nodes, [&](const GlobalDfgNodeRef& node) {
+        return node.function == inputs[2].function.key && node.id == reader_pointer->id && !node.is_operation;
+    })) << "The published stack address must flow through the shared global-memory vertex into the second function.";
+    EXPECT_TRUE(std::ranges::any_of(escaped_route.nodes, [&](const GlobalDfgNodeRef& node) {
+        return node.function == inputs[2].function.key && node.id == reader_field_load->id && node.is_operation;
+    })) << "The escaped address route must continue into the consumer's actual +8 LOAD.";
+    EXPECT_TRUE(std::ranges::any_of(escaped_route.edges, [](const GlobalDfgSliceEdge& edge) {
+        return edge.kind == GlobalDfgEdgeKind::global_memory_content &&
+               edge.certainty != GlobalDfgProofState::must;
+    })) << "The route must expose a non-must cross-function global-memory content transition explicitly.";
+
+    const auto* first_slot_address = value_at(reuse_graph, GlobalDfgValueKind::operation_output,
+                                              storage("unique", reuse_entry + 0x100U, 8U));
+    ASSERT_NE(first_slot_address, nullptr);
+    const std::vector<GlobalDfgSliceOrigin> traversal_origins{
+        {inputs[0].function.key, first_slot_address->id, false, reuse_graph.graph_version},
+        {inputs[1].function.key, stack_base->id, false, publisher_graph.graph_version},
+        {inputs[3].function.key, reloaded_receiver->id, false, spill_graph.graph_version},
+    };
+    report_functions[0].source_oracle =
+        "void reuse_stack_slot(void) {\n"
+        "    unsigned long long first = 1;\n"
+        "    opaque_call();\n"
+        "    unsigned long long second = 2;\n"
+        "    (void)second;\n"
+        "}";
+    report_functions[1].source_oracle =
+        "struct LocalRecord { unsigned long long escaped_field; };\n"
+        "LocalRecord *shared_local;\n"
+        "void publish_stack_address(void) {\n"
+        "    LocalRecord local; local.escaped_field = 0x1234;\n"
+        "    shared_local = &local;\n"
+        "}";
+    report_functions[2].source_oracle =
+        "// The later machine-level observation may use a dangling pointer; it is not a lifetime-validity claim.\n"
+        "unsigned long long consume_escaped_local(void) {\n"
+        "    return shared_local->escaped_field;\n"
+        "}";
+    report_functions[3].source_oracle =
+        "struct Receiver { unsigned int field_0x20; };\n"
+        "unsigned int receiver_method(Receiver *self) {\n"
+        "    Receiver *saved = self;\n"
+        "    return saved->field_0x20;\n"
+        "}";
+    verify_semantic_reports(
+        *global_dfg, "S1_15StackEscapePointerSlotReuse",
+        "An RSP-relative slot is reused after an unknown-effect call, a local object's address is published through "
+        "global memory and later observed by a second function, and a spilled receiver remains separate from its +0x20 "
+        "object field. The stack-address route demonstrates provenance only; it does not claim the local remains alive "
+        "after its publisher returns. The graphs omit RBP and retain exact frame and cross-function routes.",
+        report_functions, model,
+        {"The first and later accesses use the same exact entry-RSP-relative slot at -0x20.",
+         "The unresolved direct call creates a possible lifetime boundary, and the later access is kept in a separate "
+         "stack-object view with an explicit lifetime frontier.",
+         "The publisher stores the exact local stack base in an absolute global pointer slot; forward traversal reaches "
+         "the reader's loaded pointer and +0x08 field access.",
+         "The receiver spill at -0x18 has a stack-frame origin while the receiver's +0x20 field is a separate object "
+         "view.",
+         "Frame-pointer omission is visible in the raw P-code: no operation reads or writes RBP."},
+        {"The reader may retain the publisher activation as the escaped pointer's stack origin when the value-flow "
+         "evidence supports that interpretation; returning or storing a stack address does not make it a heap object.",
+         "The reader's machine-level LOAD demonstrates where the escaped value flows, not that the local object remains "
+         "alive after the publisher returns."},
+        {"Equal RSP-relative coordinates before and after an unknown-effect boundary are one uninterrupted object "
+         "lifetime.",
+         "The global pointer slot itself is the stack object or has the stack object's +0x08 field.",
+         "The receiver spill at -0x18 is a field of the object reached through RCX.",
+         "An RSP-only fixture contains an RBP-based address or stack-field coordinate."},
+        {}, traversal_origins,
+        {"Backward and forward slices from the reused slot, escaped local base, and reloaded receiver show stack "
+         "address formation, the lifetime boundary, the global-memory pointer transfer, and the receiver spill-to-field "
+         "route without merging the stack slot into the pointee."});
+
+    const auto build_span = std::ranges::find(spans.spans(), "class_recovery.build",
+                                              &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(build_span, spans.spans().end());
+    EXPECT_TRUE(std::ranges::any_of(build_span->attributes, [](const telemetry::Field& attribute) {
+        return attribute.key == "class_recovery.possible_lifetime_boundary_count" &&
+               std::holds_alternative<std::int64_t>(attribute.value) &&
+               std::get<std::int64_t>(attribute.value) > 0;
+    })) << "The aggregate span must report that a possible lifetime boundary was analyzed.";
+}
+
+} // namespace recode::services::class_recovery::lifetime_integration_tests

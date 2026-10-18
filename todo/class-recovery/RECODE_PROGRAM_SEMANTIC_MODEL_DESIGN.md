@@ -978,6 +978,13 @@ The detailed source declarations, bodies and variants remain in [the original sp
 | S1.15 | Distinct global/TLS/stack origins, stack lifetimes, spills and escaping addresses | No merge by shape or stack spills as heap fields |
 | S1.16 | Distinct same-shaped Account/Car source origins and generic helper bindings | No proved SameType from shape, helper or PHI |
 
+S1.15's dedicated lifetime fixture is in [class_recovery_lifetime_integration_tests.cppm](../../services/class-recovery/tests/class_recovery_lifetime_integration_tests.cppm).
+It complements the existing RAM/TLS/dynamic-realignment coverage with an unknown-effect stack-slot reuse boundary,
+a stack address published through a global pointer slot and consumed from another function, and a receiver pointer
+spilled to an RSP-relative slot. The generated paired reports are
+[S1_15StackEscapePointerSlotReuse](../../services/class-recovery/tests/reports/semantic_model/S1_15StackEscapePointerSlotReuse.md)
+and its raw [Global DFG traversal report](../../services/class-recovery/tests/reports/global_dfg/memory/S1_15StackEscapePointerSlotReuse.md).
+
 ### 17.2 S2: virtual dispatch and inheritance mechanisms
 
 | Case | Required positive result | Required negative/uncertainty result |
