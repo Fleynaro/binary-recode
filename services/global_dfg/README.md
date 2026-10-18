@@ -213,6 +213,9 @@ aliases, path-dependent writes, endian-ambiguous scalar reconstruction, and unkn
 Normal calls account for the configured return-address width when mapping a stack slot; tail transfers do not add
 another return address. Local guards, caller contexts, and discriminator evidence preserve uncertainty instead of
 presenting guesses as exact facts.
+Backward slices from caller return effects also treat a recognized terminal tail-transfer block as a modeled function
+exit. They resolve the tail target's requested return register and keep the original caller continuation, rather than
+dropping the result because the tail block has an external CFG successor instead of an empty successor list.
 
 Backward and forward slices also use an interval index over reachable constant-address LOADs and STOREs from all
 installed function graphs. Overlapping accesses connect through a shared global-memory vertex whose address range is

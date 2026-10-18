@@ -83,6 +83,13 @@ Markdown golden snapshot comparison.
   after a direct call to an installed `no_return` callee is unreachable, even though machine `FlowInfo` allows a
   fallthrough. The derived no-return edge is separate, the handler predicate stays unknown, and the paired CFG marks
   both transfer kinds under [global_dfg/interprocedural/](global_dfg/interprocedural/).
+- [S3.7 BRANCHIND/CALLIND report](semantic_model/S3_7BranchindSwitchEdgesStaySeparateFromCallindDispatch.md)
+  shows two recovered local switch successors without treating the computed branch target as a function. The paired
+  [raw CFG report](global_dfg/control_flow/S3_7BranchindSwitchEdgesStaySeparateFromCallindDispatch.md) retains the
+  unresolved CALLIND target as a frontier. [The tail-adjustor semantic report](semantic_model/S3_7TailAdjustorKeepsOneReturnFrameAndFifthStackArgument.md)
+  and its [raw interprocedural graph](global_dfg/interprocedural/S3_7TailAdjustorKeepsOneReturnFrameAndFifthStackArgument.md)
+  trace RCX adjustment, the fifth stack argument, exact-bit C-to-A RAX return mapping with MAY confidence, and
+  backward/forward traversal through the tail continuation without adding another stack frame.
 - [Hidden-sret ABI report](semantic_model/HiddenSretAndExplicitReceiverKeepAbiPortsSeparate.md) follows the caller's
   stack result buffer through RCX while tracing the explicit receiver through RDX, shows separate result/receiver
   field-owner groups, and retains MAY call-argument confidence. Its paired raw ABI graph report is under

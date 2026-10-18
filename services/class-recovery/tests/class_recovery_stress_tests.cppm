@@ -7833,4 +7833,505 @@ TEST(ClassRecoveryStress, HiddenSretAndExplicitReceiverKeepAbiPortsSeparate) {
         {"Backward and forward traversal from callee RCX and RDX must follow separate ABI bindings and reach the matching STORE or LOAD."});
 }
 
+/// Verifies a local BRANCHIND jump table is represented only by CFG edges while a real CALLIND remains a call.
+/// The provider supplies every local switch destination but cannot provide its predicates; neither that uncertainty
+/// nor the computed branch target may be promoted into a virtual-function target or a call-return boundary.
+TEST(ClassRecoveryControlTransferIntegration, BranchindSwitchEdgesStaySeparateFromCallindDispatch) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t entry = 0x937000U;
+    const std::string function_name{"switch_then_indirect_call"};
+    const auto jump_target = storage("register", 0x40U, 8U);
+    const auto indirect_target = storage("register", 0x48U, 8U);
+    const auto preserved_dispatch_value = storage("unique", entry + 0x100U, 8U);
+
+    FlowInfo jump_flow;
+    jump_flow.kind = FlowKind::indirect_branch;
+    jump_flow.has_fallthrough = false;
+    jump_flow.terminal = true;
+    FlowInfo call_flow;
+    call_flow.kind = FlowKind::indirect_call;
+    call_flow.has_fallthrough = true;
+    auto input = function_input(
+        function_name, "ram", entry,
+        {one_operation_instruction(
+             function_name, "ram", entry,
+             operation(PcodeOpcode::copy, preserved_dispatch_value,
+                       {storage("register", 0x08U, 8U)})),
+         one_operation_instruction(
+             function_name, "ram", entry + 1U,
+             operation(PcodeOpcode::branch_ind, std::nullopt, {jump_target}), jump_flow),
+         one_operation_instruction(
+             function_name, "ram", entry + 2U,
+             operation(PcodeOpcode::call_ind, std::nullopt, {indirect_target}), call_flow),
+         one_operation_instruction(
+             function_name, "ram", entry + 3U,
+             operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+         one_operation_instruction(
+             function_name, "ram", entry + 4U,
+             operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow())});
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    input.calling_convention_profile = **profile_result;
+    input.cfg_successors_complete = true;
+    input.explicit_successors = {
+        recode::core::contracts::GlobalDfgControlSuccessor{
+            Address{AddressSpaceId{"ram"}, entry + 1U}, Address{AddressSpaceId{"ram"}, entry + 2U},
+            recode::core::contracts::GlobalDfgEdgePredicate::unknown, std::nullopt,
+            "jump_table_case_call"},
+        recode::core::contracts::GlobalDfgControlSuccessor{
+            Address{AddressSpaceId{"ram"}, entry + 1U}, Address{AddressSpaceId{"ram"}, entry + 4U},
+            recode::core::contracts::GlobalDfgEdgePredicate::unknown, std::nullopt,
+            "jump_table_case_return"}};
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph_result = global_dfg->build_function(input);
+    ASSERT_TRUE(graph_result) << graph_result.error().message;
+    const auto graph = *graph_result;
+    ASSERT_EQ(graph->call_boundaries.size(), 1U)
+        << "A BRANCHIND is a local dispatch terminator; only the explicit CALLIND creates a call boundary.";
+    const auto& call_boundary = graph->call_boundaries.front();
+    EXPECT_EQ(call_boundary.kind, GlobalDfgCallKind::indirect);
+    const auto branch_operation = std::ranges::find_if(graph->operations, [](const GlobalDfgOperation& candidate) {
+        return candidate.low_pcode.opcode == PcodeOpcode::branch_ind;
+    });
+    const auto call_operation = std::ranges::find_if(graph->operations, [](const GlobalDfgOperation& candidate) {
+        return candidate.low_pcode.opcode == PcodeOpcode::call_ind;
+    });
+    ASSERT_NE(branch_operation, graph->operations.end());
+    ASSERT_NE(call_operation, graph->operations.end());
+    EXPECT_EQ(call_boundary.operation, call_operation->id);
+    EXPECT_NE(call_boundary.operation, branch_operation->id);
+    EXPECT_EQ(std::ranges::count_if(graph->cfg_edges, [&](const GlobalDfgCfgEdge& edge) {
+        return edge.source == graph->operation_blocks.at(branch_operation->id) && edge.destination.has_value();
+    }), 2U);
+
+    FixtureOracleManifest manifest;
+    manifest.case_id = "s3-7-branchind-versus-callind";
+    manifest.abi_profile_id = (**profile_result).id;
+    manifest.pointer_width_bits = 64U;
+    manifest.machine_calls = {FixtureExpectedMachineCall{
+        FixtureOperationAnchor{input.function.key, Address{AddressSpaceId{"ram"}, entry + 2U}, 0U},
+        GlobalDfgCallKind::indirect, std::nullopt}};
+    const std::vector<FixtureOracleFunctionGraph> oracle_graphs{{input.function.key, graph}};
+    ASSERT_TRUE(verify_fixture_machine_manifest(manifest, oracle_graphs));
+
+    const auto model_result = semantic_service->build(*global_dfg, manifest.case_id);
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    const auto branch_occurrence = fixture_occurrence(
+        model, FixtureNodeAnchor{input.function.key, SemanticNodeKind::operation, branch_operation->id});
+    const auto call_occurrence = fixture_occurrence(
+        model, FixtureNodeAnchor{input.function.key, SemanticNodeKind::operation, call_operation->id});
+    ASSERT_TRUE(branch_occurrence);
+    ASSERT_TRUE(call_occurrence);
+    EXPECT_TRUE(std::ranges::none_of(model.indirect_call_targets, [&](const SemanticIndirectCallTargetFact& target) {
+        return target.call_occurrence == *branch_occurrence;
+    })) << "A local BRANCHIND must never be indexed as a function target.";
+    EXPECT_TRUE(model.indirect_call_targets.empty())
+        << "The CALLIND has no target candidate because this fixture supplies no function-pointer evidence.";
+
+    const auto branch_value = std::ranges::find_if(graph->values, [&](const GlobalDfgValue& value) {
+        return value.kind == GlobalDfgValueKind::local_entry && value.storage == jump_target;
+    });
+    const auto call_value = std::ranges::find_if(graph->values, [&](const GlobalDfgValue& value) {
+        return value.kind == GlobalDfgValueKind::local_entry && value.storage == indirect_target;
+    });
+    ASSERT_NE(branch_value, graph->values.end());
+    ASSERT_NE(call_value, graph->values.end());
+    ASSERT_EQ(branch_operation->inputs.size(), 1U);
+    ASSERT_EQ(call_operation->inputs.size(), 1U);
+    EXPECT_EQ(branch_operation->inputs.front(), branch_value->id)
+        << "BRANCHIND must consume its own dispatch value, not the separate CALLIND target register.";
+    EXPECT_EQ(call_operation->inputs.front(), call_value->id)
+        << "CALLIND must consume its own function-pointer value, not BRANCHIND's local switch value.";
+    EXPECT_EQ(call_boundary.target_value, std::optional<GlobalDfgId>{call_value->id});
+    const std::vector<SemanticReportFunction> report_functions{{
+        input, graph,
+        "void switch_then_indirect_call(unsigned long long dispatch, void (*target)(void)) {\n"
+        "    switch (dispatch) {\n"
+        "    case 0: target(); return;\n"
+        "    default: return;\n"
+        "    }\n"
+        "}"}};
+    verify_semantic_reports(
+        *global_dfg, "S3_7BranchindSwitchEdgesStaySeparateFromCallindDispatch",
+        "A recovered local BRANCHIND switch reaches either one block with a real CALLIND or a return block. The "
+        "branch target remains local CFG control flow; only CALLIND creates an indirect function-target fact, and "
+        "that call remains unresolved without machine evidence for its callee.",
+        report_functions, model,
+        {"BRANCHIND contributes two local CFG successors and no call boundary.",
+         "CALLIND contributes the sole indirect call boundary; no candidate target row is invented without evidence."},
+        {"The CALLIND target remains an open unknown function candidate."},
+        {"The jump-table/branch target is treated as a virtual-function or CALLIND target.",
+         "The two local switch destinations prove a closed indirect function target set."},
+        {},
+        {GlobalDfgSliceOrigin{input.function.key, branch_value->id, false, graph->graph_version},
+         GlobalDfgSliceOrigin{input.function.key, call_value->id, false, graph->graph_version}});
+
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.build" && span.outcome == "partial";
+    })) << "The semantic build trace must preserve the unresolved indirect function target.";
+}
+
+/// Verifies a receiver-adjusting tail thunk returns the real callee's RAX through the caller's one matching frame.
+/// The fifth stack argument distinguishes a correct tail continuation from an invented extra return-address shift.
+TEST(ClassRecoveryControlTransferIntegration, TailAdjustorKeepsOneReturnFrameAndFifthStackArgument) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t caller_entry = 0x938000U;
+    constexpr std::uint64_t adjustor_entry = 0x938100U;
+    constexpr std::uint64_t method_entry = 0x938200U;
+    const std::string caller_name{"tail_adjustor_caller"};
+    const std::string adjustor_name{"tail_adjustor_thunk"};
+    const std::string method_name{"tail_adjustor_method"};
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto rdx = storage("register", 0x10U, 8U);
+    const auto rax = storage("register", 0x00U, 8U);
+    const auto adjustment = storage("unique", adjustor_entry + 0x100U, 8U);
+    const auto receiver_address = storage("unique", method_entry + 0x100U, 8U);
+    const auto receiver_value = storage("unique", method_entry + 0x108U, 8U);
+    const auto fifth_argument = storage("unique", method_entry + 0x110U, 8U);
+    const auto extra_address = storage("unique", method_entry + 0x118U, 8U);
+    const auto extra_value = storage("unique", method_entry + 0x120U, 8U);
+    const auto combined_value = storage("unique", method_entry + 0x128U, 8U);
+
+    FlowInfo caller_call_flow;
+    caller_call_flow.kind = FlowKind::call;
+    caller_call_flow.target = Address{AddressSpaceId{"ram"}, adjustor_entry};
+    caller_call_flow.has_fallthrough = true;
+    auto caller = function_input(
+        caller_name, "ram", caller_entry,
+        {one_operation_instruction(caller_name, "ram", caller_entry,
+                                   operation(PcodeOpcode::copy, storage("stack", 0x20U, 8U), {rdx})),
+         one_operation_instruction(caller_name, "ram", caller_entry + 1U,
+                                   operation(PcodeOpcode::copy, storage("stack", 0x28U, 8U),
+                                             {storage("const", 0xdeadU, 8U)})),
+         one_operation_instruction(caller_name, "ram", caller_entry + 2U,
+                                   operation(PcodeOpcode::call, std::nullopt,
+                                             {storage("const", adjustor_entry, 8U)}), caller_call_flow),
+         one_operation_instruction(caller_name, "ram", caller_entry + 3U,
+                                   operation(PcodeOpcode::int_add, combined_value, {rax, storage("const", 1U, 8U)})),
+         one_operation_instruction(caller_name, "ram", caller_entry + 4U,
+                                   operation(PcodeOpcode::copy, rax, {combined_value})),
+         one_operation_instruction(caller_name, "ram", caller_entry + 5U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U, 8U)}), return_flow())});
+
+    auto adjustor = function_input(
+        adjustor_name, "ram", adjustor_entry,
+        {one_operation_instruction(adjustor_name, "ram", adjustor_entry,
+                                   operation(PcodeOpcode::int_sub, adjustment, {rcx, storage("const", 0x10U, 8U)})),
+         one_operation_instruction(adjustor_name, "ram", adjustor_entry + 1U,
+                                   operation(PcodeOpcode::copy, rcx, {adjustment})),
+         one_operation_instruction(adjustor_name, "ram", adjustor_entry + 2U,
+                                   operation(PcodeOpcode::branch, std::nullopt,
+                                             {storage("const", method_entry, 8U)}),
+                                   branch_flow("ram", method_entry))});
+
+    auto method = function_input(
+        method_name, "ram", method_entry,
+        {one_operation_instruction(method_name, "ram", method_entry,
+                                   operation(PcodeOpcode::int_add, receiver_address,
+                                             {rcx, storage("const", 0x20U, 8U)})),
+         one_operation_instruction(method_name, "ram", method_entry + 1U,
+                                   operation(PcodeOpcode::load, receiver_value,
+                                             {storage("const", 1U, 8U), receiver_address}, memory_space("ram"))),
+         one_operation_instruction(method_name, "ram", method_entry + 2U,
+                                   operation(PcodeOpcode::copy, fifth_argument,
+                                             {storage("stack", 0x28U, 8U)})),
+         one_operation_instruction(method_name, "ram", method_entry + 3U,
+                                   operation(PcodeOpcode::int_add, extra_address,
+                                             {fifth_argument, storage("const", 0x40U, 8U)})),
+         one_operation_instruction(method_name, "ram", method_entry + 4U,
+                                   operation(PcodeOpcode::load, extra_value,
+                                             {storage("const", 1U, 8U), extra_address}, memory_space("ram"))),
+         one_operation_instruction(method_name, "ram", method_entry + 5U,
+                                   operation(PcodeOpcode::int_add, combined_value,
+                                             {receiver_value, extra_value})),
+         one_operation_instruction(method_name, "ram", method_entry + 6U,
+                                   operation(PcodeOpcode::copy, rax, {combined_value})),
+         one_operation_instruction(method_name, "ram", method_entry + 7U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U, 8U)}), return_flow())});
+
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    const auto& profile = **profile_result;
+    const auto effects = stack_frame_effect_profile(profile);
+    for (auto* function : {&caller, &adjustor, &method}) {
+        function->calling_convention_profile = profile;
+        function->effect_profile = effects;
+    }
+    const std::vector<GlobalDfgFunctionInput> inputs{caller, adjustor, method};
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph_batch = global_dfg->build_functions(inputs);
+    ASSERT_TRUE(graph_batch) << graph_batch.error().message;
+    ASSERT_EQ(graph_batch->size(), inputs.size());
+    const auto caller_graph = (*graph_batch)[0];
+    const auto adjustor_graph = (*graph_batch)[1];
+    const auto method_graph = (*graph_batch)[2];
+    ASSERT_TRUE(caller_graph);
+    ASSERT_TRUE(adjustor_graph);
+    ASSERT_TRUE(method_graph);
+    ASSERT_EQ(caller_graph->call_boundaries.size(), 1U);
+    ASSERT_EQ(adjustor_graph->call_boundaries.size(), 1U);
+    const auto& caller_call = caller_graph->call_boundaries.front();
+    const auto& tail_call = adjustor_graph->call_boundaries.front();
+    EXPECT_EQ(caller_call.kind, GlobalDfgCallKind::direct);
+    EXPECT_EQ(caller_call.direct_target, std::optional<std::uint64_t>{adjustor_entry});
+    EXPECT_EQ(tail_call.kind, GlobalDfgCallKind::tail);
+    EXPECT_EQ(tail_call.direct_target, std::optional<std::uint64_t>{method_entry});
+    EXPECT_EQ(adjustor_graph->operations.size(), 3U)
+        << "The adjustor ends at its BRANCH; no synthetic CALL, post-tail continuation, or RETURN belongs in it.";
+    EXPECT_FALSE(std::ranges::any_of(adjustor_graph->operations, [](const GlobalDfgOperation& operation) {
+        return operation.low_pcode.opcode == PcodeOpcode::return_op ||
+               operation.low_pcode.opcode == PcodeOpcode::call ||
+               operation.low_pcode.opcode == PcodeOpcode::call_ind;
+    }));
+    EXPECT_FALSE(std::ranges::any_of(adjustor_graph->values, [&](const GlobalDfgValue& value) {
+        return value.kind == GlobalDfgValueKind::call_effect && value.call_site == tail_call.id;
+    })) << "A tail transfer preserves its caller continuation and creates no post-call effect frame.";
+
+    const auto caller_stack_argument = std::ranges::find_if(
+        caller_graph->values, [](const GlobalDfgValue& value) {
+            return value.kind == GlobalDfgValueKind::operation_output &&
+                   value.storage == std::optional<StorageLocation>{storage("stack", 0x20U, 8U)};
+        });
+    const auto callee_return_value = std::ranges::find_if(
+        method_graph->values, [&](const GlobalDfgValue& value) {
+            return value.kind == GlobalDfgValueKind::operation_output &&
+                   value.storage == std::optional<StorageLocation>{rax};
+        });
+    ASSERT_NE(caller_stack_argument, caller_graph->values.end());
+    ASSERT_NE(callee_return_value, method_graph->values.end());
+    const auto stack_route = global_dfg->resolve_call_input(
+        tail_call.id, GlobalDfgLocation{storage("stack", 0x28U, 8U), false, {}});
+    ASSERT_TRUE(stack_route) << (stack_route ? "" : stack_route.error().message);
+    EXPECT_FALSE(stack_route->has_unresolved_remainder) << stack_route->incomplete_reason;
+    ASSERT_EQ(stack_route->alternatives.size(), 1U);
+    EXPECT_EQ(stack_route->alternatives.front().value.function, std::optional<FunctionKey>{caller.function.key});
+    EXPECT_EQ(stack_route->alternatives.front().value.value_id,
+              std::optional<GlobalDfgId>{caller_stack_argument->id})
+        << "C's fifth stack argument maps through the tail transfer and the caller's one real CALL frame. The "
+           "decoy at caller entry +0x28 must not be selected by an invented second return-address shift.";
+
+    const auto receiver_route = global_dfg->resolve_call_input(
+        tail_call.id, GlobalDfgLocation{rcx, false, {}});
+    ASSERT_TRUE(receiver_route) << (receiver_route ? "" : receiver_route.error().message);
+    ASSERT_EQ(receiver_route->alternatives.size(), 1U);
+    EXPECT_EQ(receiver_route->alternatives.front().value.function,
+              std::optional<FunctionKey>{adjustor.function.key});
+    ASSERT_TRUE(receiver_route->alternatives.front().value.value_id);
+    const auto adjusted_receiver = std::ranges::find(
+        adjustor_graph->values, *receiver_route->alternatives.front().value.value_id, &GlobalDfgValue::id);
+    ASSERT_NE(adjusted_receiver, adjustor_graph->values.end());
+    ASSERT_TRUE(adjusted_receiver->defining_operation);
+    const auto receiver_definition = std::ranges::find(
+        adjustor_graph->operations, *adjusted_receiver->defining_operation, &GlobalDfgOperation::id);
+    ASSERT_NE(receiver_definition, adjustor_graph->operations.end());
+    EXPECT_EQ(receiver_definition->low_pcode.opcode, PcodeOpcode::copy)
+        << "The callee receiver is the adjusted RCX version produced before the tail transfer.";
+
+    const auto returned = global_dfg->resolve_call_output(caller_call.id, GlobalDfgLocation{rax, false, {}});
+    ASSERT_TRUE(returned) << (returned ? "" : returned.error().message);
+    EXPECT_FALSE(returned->has_unresolved_remainder) << returned->incomplete_reason;
+    ASSERT_EQ(returned->alternatives.size(), 1U);
+    EXPECT_EQ(returned->alternatives.front().value.function, std::optional<FunctionKey>{method.function.key});
+    EXPECT_EQ(returned->alternatives.front().value.value_id,
+              std::optional<GlobalDfgId>{callee_return_value->id})
+        << "A's ordinary call receives C's RAX definition by following B's terminal tail edge.";
+
+    FixtureOracleManifest manifest;
+    manifest.case_id = "s3-7-tail-adjustor-matched-continuation";
+    manifest.abi_profile_id = profile.id;
+    manifest.pointer_width_bits = 64U;
+    manifest.machine_accesses = {
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{method.function.key, Address{AddressSpaceId{"ram"}, method_entry + 1U}, 0U},
+            8U, false, 0x20, 0U, true, PcodeOpcode::load, AddressSpaceId{"ram"}},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{method.function.key, Address{AddressSpaceId{"ram"}, method_entry + 4U}, 0U},
+            8U, false, 0x40, 0U, true, PcodeOpcode::load, AddressSpaceId{"ram"}}};
+    manifest.machine_calls = {FixtureExpectedMachineCall{
+        FixtureOperationAnchor{caller.function.key, Address{AddressSpaceId{"ram"}, caller_entry + 2U}, 0U},
+        GlobalDfgCallKind::direct, adjustor_entry}};
+    manifest.fields = {
+        FixtureExpectedField{
+            FixtureOperationAnchor{method.function.key, Address{AddressSpaceId{"ram"}, method_entry + 1U}, 0U},
+            0x20, 8U, std::nullopt, false, SemanticEvidenceStrength::must},
+        FixtureExpectedField{
+            FixtureOperationAnchor{method.function.key, Address{AddressSpaceId{"ram"}, method_entry + 4U}, 0U},
+            0x40, 8U, std::nullopt, false, SemanticEvidenceStrength::must}};
+    const std::vector<FixtureOracleFunctionGraph> oracle_graphs{
+        {caller.function.key, caller_graph}, {adjustor.function.key, adjustor_graph},
+        {method.function.key, method_graph}};
+    ASSERT_TRUE(verify_fixture_machine_manifest(manifest, oracle_graphs));
+
+    const auto model_result = semantic_service->build(*global_dfg, manifest.case_id);
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    verify_fixture_semantic_manifest(manifest, model, oracle_graphs);
+    EXPECT_FALSE(std::ranges::any_of(model.indirect_call_targets, [&](const SemanticIndirectCallTargetFact& target) {
+        return target.call_occurrence < model.occurrences.size() &&
+               model.occurrences[target.call_occurrence].function_index < model.functions.size() &&
+               model.functions[model.occurrences[target.call_occurrence].function_index].function ==
+                   adjustor.function.key;
+    })) << "A direct tail BRANCH must not be rewritten into an indirect virtual call.";
+
+    const auto call_effect = std::ranges::find_if(caller_graph->values, [&](const GlobalDfgValue& value) {
+        return value.kind == GlobalDfgValueKind::call_effect && value.storage == std::optional<StorageLocation>{rax};
+    });
+    const auto caller_result = std::ranges::find_if(caller_graph->values, [&](const GlobalDfgValue& value) {
+        return value.kind == GlobalDfgValueKind::operation_output &&
+               value.storage == std::optional<StorageLocation>{rax};
+    });
+    ASSERT_NE(call_effect, caller_graph->values.end());
+    ASSERT_NE(caller_result, caller_graph->values.end());
+    const auto callee_return_occurrence = fixture_occurrence(
+        model, FixtureNodeAnchor{method.function.key, SemanticNodeKind::value, callee_return_value->id});
+    const auto caller_effect_occurrence = fixture_occurrence(
+        model, FixtureNodeAnchor{caller.function.key, SemanticNodeKind::value, call_effect->id});
+    const auto caller_call_occurrence = fixture_occurrence(
+        model, FixtureNodeAnchor{caller.function.key, SemanticNodeKind::operation, caller_call.operation});
+    ASSERT_TRUE(callee_return_occurrence);
+    ASSERT_TRUE(caller_effect_occurrence);
+    ASSERT_TRUE(caller_call_occurrence);
+    EXPECT_TRUE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::call_return &&
+               relation.source_occurrence == *callee_return_occurrence &&
+               relation.destination_occurrence == *caller_effect_occurrence &&
+               relation.boundary_occurrence == *caller_call_occurrence &&
+               relation.transformation == SemanticTransformationKind::call_return;
+    })) << "The semantic return relation must preserve the actual C-to-A RAX source under A's CALL boundary.";
+
+    const auto caller_sum = std::ranges::find_if(caller_graph->values, [&](const GlobalDfgValue& value) {
+        return value.kind == GlobalDfgValueKind::operation_output &&
+               value.storage == std::optional<StorageLocation>{combined_value};
+    });
+    ASSERT_NE(caller_sum, caller_graph->values.end());
+    // The local arithmetic mapping and the matched interprocedural return are asserted separately so the caller's
+    // INT_ADD remains a computed dependency instead of being mistaken for exact RAX identity.
+    const auto local_return_flow = global_dfg->backward_value_flow(GlobalDfgValueFlowOrigin{
+        caller.function.key, caller_result->id, caller_graph->graph_version, {}});
+    EXPECT_TRUE(std::ranges::any_of(local_return_flow.transitions, [&](const GlobalDfgValueFlowTransition& transition) {
+        return transition.source == std::optional<GlobalDfgNodeRef>{GlobalDfgNodeRef{
+                   caller.function.key, caller_graph->graph_version, call_effect->id, false}} &&
+               transition.destination == GlobalDfgNodeRef{
+                   caller.function.key, caller_graph->graph_version, caller_sum->id, false};
+    })) << "A's post-call addition must expose the call result as one of its computed inputs.";
+
+    const auto return_flow = global_dfg->backward_value_flow(GlobalDfgValueFlowOrigin{
+        caller.function.key, call_effect->id, caller_graph->graph_version, {}});
+    const auto forward_return_flow = global_dfg->forward_value_flow(GlobalDfgValueFlowOrigin{
+        method.function.key, callee_return_value->id, method_graph->graph_version, {}});
+    std::string return_flow_diagnostics;
+    for (const auto& transition : return_flow.transitions) {
+        return_flow_diagnostics += "\n  ";
+        return_flow_diagnostics += transition.source
+                                       ? transition.source->function.entity.value() + "/" +
+                                             std::to_string(transition.source->id)
+                                       : std::string{"<frontier>"};
+        return_flow_diagnostics += " -> " + transition.destination.function.entity.value() + "/" +
+                                  std::to_string(transition.destination.id) + " call-sites=" +
+                                  std::to_string(transition.call_chain.size()) + " detail=" + transition.detail;
+    }
+    EXPECT_TRUE(std::ranges::any_of(return_flow.transitions, [&](const GlobalDfgValueFlowTransition& transition) {
+        return transition.source == std::optional<GlobalDfgNodeRef>{GlobalDfgNodeRef{
+                   method.function.key, method_graph->graph_version, callee_return_value->id, false}} &&
+               transition.destination == GlobalDfgNodeRef{
+                   caller.function.key, caller_graph->graph_version, call_effect->id, false} &&
+               !transition.call_chain.empty() &&
+               transition.semantics == GlobalDfgValueFlowSemantics::exact_identity &&
+               transition.precision == GlobalDfgValueFlowPrecision::exact_mapping &&
+               transition.certainty == GlobalDfgProofState::may;
+    })) << "Backward flow must preserve C's exact RAX bit mapping and matched call path while retaining MAY confidence."
+        << " visited=" << return_flow.visited_states << " incomplete=" << return_flow.incomplete << "/"
+        << return_flow.incomplete_reason << " transitions=" << return_flow.transitions.size()
+        << return_flow_diagnostics;
+    EXPECT_TRUE(std::ranges::any_of(forward_return_flow.transitions, [&](const GlobalDfgValueFlowTransition& transition) {
+        return transition.source == std::optional<GlobalDfgNodeRef>{GlobalDfgNodeRef{
+                   method.function.key, method_graph->graph_version, callee_return_value->id, false}} &&
+               transition.destination == GlobalDfgNodeRef{
+                   caller.function.key, caller_graph->graph_version, call_effect->id, false} &&
+               !transition.call_chain.empty() &&
+               transition.semantics == GlobalDfgValueFlowSemantics::exact_identity &&
+               transition.precision == GlobalDfgValueFlowPrecision::exact_mapping &&
+               transition.certainty == GlobalDfgProofState::may;
+    })) << "Forward flow must preserve C's exact RAX bit mapping and matched call path while retaining MAY confidence."
+        << " visited=" << forward_return_flow.visited_states << " incomplete=" << forward_return_flow.incomplete << "/"
+        << forward_return_flow.incomplete_reason << " transitions=" << forward_return_flow.transitions.size();
+
+    const std::vector<SemanticReportFunction> report_functions{
+        {caller, caller_graph,
+         "struct Object { unsigned long long value_0x20; };\n"
+         "struct Extra { unsigned char reserved[0x40]; unsigned long long value_0x40; };\n"
+         "unsigned long long call_adjustor(Object *subobject, Extra *extra, uintptr_t ignored3,\n"
+         "                                 uintptr_t ignored4) {\n"
+         "    // The fixture stages extra in the outgoing fifth-argument slot at caller RSP+0x20.\n"
+         "    return adjustor_thunk(subobject, extra, ignored3, ignored4, extra) + 1;\n"
+         "}"},
+        {adjustor, adjustor_graph,
+         "unsigned long long adjustor_thunk(Object *subobject, Extra *second, uintptr_t ignored3,\n"
+         "                                   uintptr_t ignored4, Extra *fifth) {\n"
+         "    // Low P-code subtracts 0x10 from RCX, then ends with an out-of-body BRANCH.\n"
+         "    // There is no local CALL or RETURN frame at this tail-transfer boundary.\n"
+         "    return real_method((Object *)((char *)subobject - 0x10), second, ignored3, ignored4, fifth);\n"
+         "}"},
+        {method, method_graph,
+         "unsigned long long real_method(Object *object, uintptr_t ignored2, uintptr_t ignored3,\n"
+         "                               uintptr_t ignored4, Extra *fifth) {\n"
+         "    return object->value_0x20 + fifth->value_0x40;\n"
+         "}"}};
+    const auto caller_rdx_entry = std::ranges::find_if(caller_graph->values, [&](const GlobalDfgValue& value) {
+        return value.kind == GlobalDfgValueKind::local_entry &&
+               value.storage == std::optional<StorageLocation>{rdx};
+    });
+    const auto method_combined_value = std::ranges::find_if(method_graph->values, [&](const GlobalDfgValue& value) {
+        return value.kind == GlobalDfgValueKind::operation_output &&
+               value.storage == std::optional<StorageLocation>{combined_value};
+    });
+    ASSERT_NE(caller_rdx_entry, caller_graph->values.end());
+    ASSERT_NE(method_combined_value, method_graph->values.end());
+    std::vector<GlobalDfgSliceOrigin> traversal_origins{
+        GlobalDfgSliceOrigin{caller.function.key, call_effect->id, false, caller_graph->graph_version},
+        GlobalDfgSliceOrigin{caller.function.key, caller_rdx_entry->id, false, caller_graph->graph_version},
+        GlobalDfgSliceOrigin{adjustor.function.key, adjusted_receiver->id, false, adjustor_graph->graph_version},
+        GlobalDfgSliceOrigin{method.function.key, method_combined_value->id, false, method_graph->graph_version}};
+    verify_semantic_reports(
+        *global_dfg, "S3_7TailAdjustorKeepsOneReturnFrameAndFifthStackArgument",
+        "A calls an RCX-adjusting thunk B with a fifth pointer argument in its outgoing stack slot. B subtracts "
+        "0x10 from RCX and tail-branches to C without a local CALL or RETURN. C reads fields at adjusted receiver "
+        "+0x20 and fifth-argument pointee +0x40, computes RAX, and returns through A's one real call frame. A "
+        "different decoy at entry-RSP+0x28 makes an extra tail return-address shift observable.",
+        report_functions, model,
+        {"The receiver adjustment is applied before C reads its +0x20 field.",
+         "C's entry-RSP+0x28 fifth argument resolves to A's outgoing entry-RSP+0x20 RDX store through one normal "
+         "CALL and one frame-preserving tail branch.",
+         "A's call-return relation and backward value-flow route preserve C's exact RAX bit mapping with MAY confidence.",
+         "The return transition carries exact identity ranges while A's following INT_ADD remains computed."},
+        {"The context-qualified field evidence does not name source-level types beyond its observed ranges."},
+        {"The tail branch adds a second return-address frame or selects A's +0x28 decoy.",
+         "The adjustor receives a synthetic post-tail CALL effect or RETURN instruction.",
+         "The branch target is treated as a virtual function or indirect CALL."},
+        {}, std::move(traversal_origins),
+        {"The C RAX result reaches A's post-call RAX effect through the matched tail continuation.",
+         "C's fifth argument traces back through A's stack STORE without an extra return-address displacement."});
+
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "global_dfg.query.resolve_call_output";
+    })) << "The output resolver must expose the nested tail continuation in telemetry.";
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "global_dfg.query.backward_value_flow";
+    })) << "The backward traversal boundary must be observable while tracing the returned RAX value.";
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "global_dfg.query.forward_value_flow";
+    })) << "The forward traversal boundary must be observable while tracing the same return route.";
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.build" && span.outcome == "ok";
+    })) << "The semantic build boundary must record a successful complete model for the known tail path.";
+}
+
 } // namespace recode::services::class_recovery::stress_tests

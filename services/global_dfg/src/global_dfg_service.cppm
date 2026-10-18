@@ -12360,7 +12360,12 @@ private:
                         const auto reachable_blocks = reachable_block_ids(*target->second);
                         bool found_exit = false;
                         for (const auto& block : target->second->blocks) {
-                            if (!reachable_blocks.contains(block.id) || !block.successors.empty())
+                            const auto tail_boundary = std::ranges::find_if(
+                                target->second->call_boundaries, [&](const GlobalDfgCallBoundary& boundary) {
+                                    return boundary.block == block.id && boundary.kind == GlobalDfgCallKind::tail;
+                                });
+                            if (!reachable_blocks.contains(block.id) ||
+                                (!block.successors.empty() && tail_boundary == target->second->call_boundaries.end()))
                                 continue;
                             found_exit = true;
                             if (block.operations.empty()) {
@@ -12369,13 +12374,37 @@ private:
                             }
                             const auto last_operation = block.operations.back();
                             std::set<std::string> active_calls;
-                            auto exit_state = resolve_local_locked(
-                                *target->second, GlobalDfgProgramPoint{last_operation, GlobalDfgPointPosition::after},
-                                GlobalDfgLocation{*value->storage, false, {}}, policy, active_calls,
-                                current.call_depth + 1U);
-                            if (!exit_state) {
-                                result.incomplete = true;
-                                continue;
+                            std::optional<GlobalDfgResolutionResult> exit_state;
+                            if (tail_boundary != target->second->call_boundaries.end()) {
+                                // A tail branch is a function exit even though its CFG edge has an external
+                                // destination. Resolve its target's return register under the same caller frame;
+                                // treating this block as an ordinary non-exit would silently drop the return path.
+                                const auto tail_call = locate_call_locked(tail_boundary->id);
+                                active_calls.insert(*value->call_site);
+                                exit_state = resolve_call_output_locked(
+                                    tail_call, GlobalDfgLocation{*value->storage, false, {}}, policy, active_calls,
+                                    current.call_depth + 1U);
+                                const auto remaining_states = policy.maximum_visited_states -
+                                    std::min(result.visited_states, policy.maximum_visited_states);
+                                if (exit_state->visited_states > remaining_states) {
+                                    result.visited_states = policy.maximum_visited_states;
+                                    result.incomplete = true;
+                                    if (result.incomplete_reason.empty())
+                                        result.incomplete_reason = "visited_state_budget";
+                                    continue;
+                                }
+                                result.visited_states += exit_state->visited_states;
+                            } else {
+                                auto local_exit = resolve_local_locked(
+                                    *target->second,
+                                    GlobalDfgProgramPoint{last_operation, GlobalDfgPointPosition::after},
+                                    GlobalDfgLocation{*value->storage, false, {}}, policy, active_calls,
+                                    current.call_depth + 1U);
+                                if (!local_exit) {
+                                    result.incomplete = true;
+                                    continue;
+                                }
+                                exit_state = std::move(*local_exit);
                             }
                             const auto context = enter_call(current.call_context, *value->call_site, target_key);
                             if (exit_state->has_unresolved_remainder) {

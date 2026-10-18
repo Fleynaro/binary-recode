@@ -111,6 +111,13 @@ documentation-only oracles and are never passed to the analyzer.
   for the table and receiver values, and a code-pointer role for the slot contents. See the paired
   [semantic-model report](reports/semantic_model/S3_6VtableSlotOffsetDoesNotBecomeInstanceField.md) and
   [raw Global DFG report](reports/global_dfg/control_flow/S3_6VtableSlotOffsetDoesNotBecomeInstanceField.md).
+- [class_recovery_stress_tests.cppm](class_recovery_stress_tests.cppm) adds S3.7 adversarial control-transfer cases:
+  a recovered local BRANCHIND switch stays separate from an unresolved CALLIND, while an RCX-adjusting tail thunk
+  carries a fifth stack argument and the exact RAX result across one caller continuation. The tail case also checks
+  backward and forward value-flow transitions, the caller's decoy stack slot, and the absence of a synthetic tail
+  return frame while preserving exact RAX bit mapping with MAY confidence. See the paired [semantic-model report](reports/semantic_model/S3_7TailAdjustorKeepsOneReturnFrameAndFifthStackArgument.md),
+  [tail-transfer Global DFG report](reports/global_dfg/interprocedural/S3_7TailAdjustorKeepsOneReturnFrameAndFifthStackArgument.md),
+  and [BRANCHIND/CALLIND report](reports/global_dfg/control_flow/S3_7BranchindSwitchEdgesStaySeparateFromCallindDispatch.md).
 - [class_recovery_dispatch_integration_tests.cppm](class_recovery_dispatch_integration_tests.cppm) verifies a
   covariant pointer return through a secondary-base thunk. The non-null path receives the `+0x10` view adjustment,
   the null path reaches the merge unchanged, and the caller's `+0x08` field read is traced from the thunk result.
