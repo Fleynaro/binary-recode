@@ -583,6 +583,7 @@ private:
         telemetry::Span span{"global_dfg.build_cfg", telemetry::current_operation_id(),
                              telemetry::SpanKind::internal, "global_dfg"};
         std::size_t non_returning_call_count{};
+        std::size_t unsupported_terminal_transfer_count{};
         std::set<std::size_t> leaders{0U};
         for (std::size_t index = 0; index < instructions_.size(); ++index) {
             const auto& instruction = *instructions_[index];
@@ -769,6 +770,14 @@ private:
                 append_cfg_edge(graph_.blocks[block_index].id, std::nullopt,
                                 GlobalDfgEdgePredicate::unknown, "unknown_indirect_target");
                 graph_.has_unmodeled_control_flow = true;
+            } else if (flow == FlowKind::none && instruction.flow.terminal) {
+                // A provider-known terminal instruction without a supported transfer kind may leave through an
+                // unwind, trap, or architecture-specific route. Keep that exit open so following decoded bytes
+                // cannot be mislabeled unreachable or inherit a fabricated normal-flow guard.
+                append_cfg_edge(graph_.blocks[block_index].id, std::nullopt,
+                                GlobalDfgEdgePredicate::unknown, "unknown_terminal_transfer");
+                graph_.has_unmodeled_control_flow = true;
+                ++unsupported_terminal_transfer_count;
             } else if (flow != FlowKind::return_op && !instruction.flow.terminal && can_fallthrough && next_block) {
                 // Calls end a local block but resume at the following block; an ordinary gap is an unknown route.
                 const auto next = instruction.key.address.add(static_cast<std::uint64_t>(instruction.length));
@@ -796,8 +805,16 @@ private:
                            })));
         span.attribute("recode.global_dfg.non_returning_call_count",
                        static_cast<std::int64_t>(non_returning_call_count));
+        span.attribute("recode.global_dfg.unsupported_terminal_transfer_count",
+                       static_cast<std::int64_t>(unsupported_terminal_transfer_count));
         span.attribute("recode.global_dfg.cfg_incomplete", graph_.cfg_incomplete);
         span.result(graph_.cfg_incomplete ? "partial" : "ok");
+        if (unsupported_terminal_transfer_count != 0U) {
+            telemetry::log(telemetry::Severity::debug, "global_dfg",
+                           "Unsupported terminal control transfers remain open CFG frontiers",
+                           std::array{telemetry::Field{"recode.global_dfg.unsupported_terminal_transfer_count",
+                                                       static_cast<std::int64_t>(unsupported_terminal_transfer_count)}});
+        }
         return {};
     }
 
@@ -2220,7 +2237,11 @@ private:
                     path_incomplete = path_incomplete || incomplete[static_cast<std::size_t>(edge.source - 1U)];
                     path_incomplete = path_incomplete || edge.is_back_edge;
                 }
-                std::string candidate = path_incomplete && paths.empty() ? "unknown(cfg_path)" : join_guards(paths);
+                // An unresolved transfer can target any decoded block, so a block with no represented predecessor
+                // remains possible under an incomplete CFG instead of being falsely certified unreachable.
+                std::string candidate = paths.empty() && (path_incomplete || graph_.cfg_incomplete)
+                                            ? "unknown(cfg_path)"
+                                            : join_guards(paths);
                 if (path_incomplete && !candidate.starts_with("unknown"))
                     candidate = "unknown(widened:" + candidate + ")";
                 if (candidate != block_guards[static_cast<std::size_t>(block.id - 1U)]) {

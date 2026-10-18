@@ -1903,6 +1903,7 @@ export [[nodiscard]] std::string render_semantic_model_report(
 /// @param dfg_observations Bounded raw Global DFG query outcomes to explain in the report.
 /// @param semantic_report_row_limit Maximum detail rows per semantic section; oversized sections are sampled.
 /// @param value_flow_policy Optional dependency switches for the paired transparent traversal diagrams.
+/// @param trim_global_report_terminal_blank_line Removes one renderer-added final blank line from the raw DFG report.
 /// @return No value; records report I/O or complete-text snapshot differences in the active GoogleTest case.
 export void verify_semantic_reports(
     const recode::core::contracts::IGlobalDataFlowService& global_dfg, std::string report_name,
@@ -1913,7 +1914,7 @@ export void verify_semantic_reports(
     std::vector<GlobalDfgSliceOrigin> traversal_origins = {},
     std::vector<std::string> dfg_observations = {},
     std::size_t semantic_report_row_limit = std::numeric_limits<std::size_t>::max(),
-    GlobalDfgValueFlowPolicy value_flow_policy = {}) {
+    GlobalDfgValueFlowPolicy value_flow_policy = {}, bool trim_global_report_terminal_blank_line = false) {
     std::vector<recode::services::global_dfg::report::GlobalDfgReportFunction> dfg_functions;
     std::vector<recode::services::global_dfg::report::GlobalDfgCallInputReportObservation> call_input_observations;
     dfg_functions.reserve(functions.size());
@@ -2061,7 +2062,7 @@ export void verify_semantic_reports(
         std::filesystem::path{RECODE_CLASS_RECOVERY_GOLDEN_REPORT_PATH} / "global_dfg"};
     recode::services::global_dfg::report::verify_function_report(
         global_dfg, report_name, description, std::move(dfg_functions), std::move(dfg_observations), false, {},
-        std::move(call_input_observations), std::move(traversal_origins), false,
+        std::move(call_input_observations), std::move(traversal_origins), trim_global_report_terminal_blank_line,
         std::move(value_flow_origins), dfg_roots, semantic_query_policy, value_flow_policy);
 
     const auto semantic_report = render_semantic_model_report(report_name, description, functions, model,

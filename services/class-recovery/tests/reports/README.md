@@ -81,8 +81,13 @@ Markdown golden snapshot comparison.
 - [Exceptional and no-return transfer report](semantic_model/ExceptionalAndNoReturnTransfersKeepPathsSeparate.md)
   distinguishes a call's normal return edge from its provider-supplied exceptional handler edge, then shows that code
   after a direct call to an installed `no_return` callee is unreachable, even though machine `FlowInfo` allows a
-  fallthrough. The derived no-return edge is separate, the handler predicate stays unknown, and the paired CFG marks
-  both transfer kinds under [global_dfg/interprocedural/](global_dfg/interprocedural/).
+  fallthrough. The derived no-return edge is separate, the handler predicate stays unknown without tainting the
+  normal successor, and the paired CFG marks both transfer kinds under [global_dfg/interprocedural/](global_dfg/interprocedural/).
+- [Unsupported terminal transfer report](semantic_model/S3_8UnsupportedTerminalTransferRemainsAnOpenFrontier.md)
+  shows a terminal CALLOTHER with no supported destination as an explicit open CFG frontier. The earlier +0x08 read
+  retains its exact MUST evidence, while the later +0x10 read remains unknown instead of being mislabeled unreachable.
+  Its [raw CFG and traversal report](global_dfg/control_flow/S3_8UnsupportedTerminalTransferRemainsAnOpenFrontier.md)
+  shows the unresolved terminal edge and both data-flow directions.
 - [S3.7 BRANCHIND/CALLIND report](semantic_model/S3_7BranchindSwitchEdgesStaySeparateFromCallindDispatch.md)
   shows two recovered local switch successors without treating the computed branch target as a function. The paired
   [raw CFG report](global_dfg/control_flow/S3_7BranchindSwitchEdgesStaySeparateFromCallindDispatch.md) retains the

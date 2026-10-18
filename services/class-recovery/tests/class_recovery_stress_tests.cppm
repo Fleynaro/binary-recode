@@ -1674,6 +1674,19 @@ TEST(ClassRecoveryControlTransferIntegration, ExceptionalAndNoReturnTransfersKee
     ASSERT_NE(normal_continuation_block, caller_graph.blocks.end());
     ASSERT_NE(dead_after_noreturn_block, caller_graph.blocks.end());
     ASSERT_NE(handler_block, caller_graph.blocks.end());
+    const auto no_return_call = std::ranges::find_if(
+        caller_graph.call_boundaries, [&](const GlobalDfgCallBoundary& boundary) {
+            return boundary.direct_target == std::optional<std::uint64_t>{noreturn_entry};
+        });
+    ASSERT_NE(no_return_call, caller_graph.call_boundaries.end());
+    const auto normal_call_guard = caller_graph.operation_guards.find(no_return_call->operation);
+    ASSERT_NE(normal_call_guard, caller_graph.operation_guards.end());
+    EXPECT_NE(normal_call_guard->second.expression.find("call_normal_return"), std::string::npos)
+        << "The unknown unwind predicate belongs to the handler route and must not remain on the normal route.";
+    EXPECT_EQ(normal_call_guard->second.expression.find("unknown"), std::string::npos)
+        << "The normal return route must not inherit the exceptional route's unresolved guard.";
+    EXPECT_TRUE(normal_call_guard->second.complete)
+        << "A complete normal continuation must keep its own guard proof despite a sibling unwind edge.";
     const auto normal_route = std::ranges::find_if(caller_graph.cfg_edges, [&](const GlobalDfgCfgEdge& edge) {
         return edge.source == throwing_call_block->id && edge.destination == normal_continuation_block->id;
     });
@@ -1705,6 +1718,15 @@ TEST(ClassRecoveryControlTransferIntegration, ExceptionalAndNoReturnTransfersKee
     const auto dead_guard = caller_graph.operation_guards.find(dead_read->operation);
     ASSERT_NE(dead_guard, caller_graph.operation_guards.end());
     EXPECT_EQ(dead_guard->second.expression, "unreachable");
+    const auto handler_read = std::ranges::find_if(caller_graph.memory_accesses, [&](const GlobalDfgMemoryAccess& access) {
+        return !access.is_write && access.normalized_offset == std::optional<std::int64_t>{0x10};
+    });
+    ASSERT_NE(handler_read, caller_graph.memory_accesses.end());
+    const auto handler_guard = caller_graph.operation_guards.find(handler_read->operation);
+    ASSERT_NE(handler_guard, caller_graph.operation_guards.end());
+    EXPECT_TRUE(handler_guard->second.expression.starts_with("unknown"));
+    EXPECT_FALSE(handler_guard->second.complete)
+        << "Only the exceptional handler inherits the unresolved unwind predicate.";
 
     const auto model_result = semantic_service->build(*global_dfg, "exception-noreturn-routes-v1");
     ASSERT_TRUE(model_result) << model_result.error().message;
@@ -1751,6 +1773,152 @@ TEST(ClassRecoveryControlTransferIntegration, ExceptionalAndNoReturnTransfersKee
         {"The exception route is explicitly typed as exceptional while its runtime condition remains unresolved."},
         {"An exceptional edge is presented as ordinary normal fallthrough.",
          "Instructions after the terminal call are certified as reachable or MUST evidence."});
+}
+
+/// Verifies unsupported terminal control flow stays open and cannot make later decoded bytes falsely unreachable.
+/// A field read before the transfer keeps its local must context, while a later decoded block stays uncertain because
+/// the unresolved transfer may target it.
+TEST(ClassRecoveryControlTransferIntegration, UnsupportedTerminalTransferRemainsAnOpenFrontier) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t entry = 0x936300U;
+    const std::string function_name{"unsupported_terminal_transfer"};
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto early_address = storage("unique", entry + 0x100U, 8U);
+    const auto early_value = storage("unique", entry + 0x108U, 4U);
+    const auto later_address = storage("unique", entry + 0x110U, 8U);
+    const auto later_value = storage("unique", entry + 0x118U, 4U);
+
+    FlowInfo opaque_terminal_flow;
+    opaque_terminal_flow.kind = FlowKind::none;
+    opaque_terminal_flow.has_fallthrough = false;
+    opaque_terminal_flow.terminal = true;
+    auto input = function_input(
+        function_name, "ram", entry,
+        {instruction(function_name, Address{AddressSpaceId{"ram"}, entry}, {
+             operation(PcodeOpcode::int_add, early_address, {rcx, storage("const", 0x08U, 8U)}),
+             operation(PcodeOpcode::load, early_value,
+                       {storage("const", 1U, 8U), early_address}, memory_space("ram"))}),
+         one_operation_instruction(function_name, "ram", entry + 1U,
+                                   operation(PcodeOpcode::call_other, std::nullopt,
+                                             {storage("const", 0xfeedU, 8U)}), opaque_terminal_flow),
+         instruction(function_name, Address{AddressSpaceId{"ram"}, entry + 2U}, {
+             operation(PcodeOpcode::int_add, later_address, {rcx, storage("const", 0x10U, 8U)}),
+             operation(PcodeOpcode::load, later_value,
+                       {storage("const", 1U, 8U), later_address}, memory_space("ram"))}),
+         one_operation_instruction(function_name, "ram", entry + 3U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U, 8U)}), return_flow())});
+    const auto profile = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile) << profile.error().message;
+    ASSERT_TRUE(profile->has_value());
+    input.calling_convention_profile = **profile;
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto built = global_dfg->build_function(input);
+    ASSERT_TRUE(built) << built.error().message;
+    const auto graph = *built;
+    EXPECT_TRUE(graph->cfg_incomplete)
+        << "A terminal operation without a supported destination must leave an explicit unresolved CFG exit.";
+    EXPECT_TRUE(graph->has_unmodeled_control_flow);
+
+    const auto terminal_operation = std::ranges::find_if(graph->operations, [&](const GlobalDfgOperation& candidate) {
+        return candidate.low_pcode.opcode == PcodeOpcode::call_other &&
+               candidate.instruction_address == Address{AddressSpaceId{"ram"}, entry + 1U};
+    });
+    ASSERT_NE(terminal_operation, graph->operations.end());
+    const auto terminal_block = std::ranges::find_if(graph->blocks, [&](const GlobalDfgBlock& block) {
+        return std::ranges::find(block.instructions, Address{AddressSpaceId{"ram"}, entry + 1U}) !=
+               block.instructions.end();
+    });
+    ASSERT_NE(terminal_block, graph->blocks.end());
+    const auto unsupported_edge = std::ranges::find_if(graph->cfg_edges, [&](const GlobalDfgCfgEdge& edge) {
+        return edge.source == terminal_block->id && !edge.destination &&
+               edge.predicate == GlobalDfgEdgePredicate::unknown &&
+               edge.guard_expression == "unknown_terminal_transfer";
+    });
+    ASSERT_NE(unsupported_edge, graph->cfg_edges.end());
+
+    // Select each read by its normalized object displacement so the assertions do not depend on access ordering.
+    const auto access_at = [&](std::int64_t offset) {
+        return std::ranges::find_if(graph->memory_accesses, [&](const GlobalDfgMemoryAccess& access) {
+            return !access.is_write && access.normalized_offset == std::optional<std::int64_t>{offset};
+        });
+    };
+    const auto early_read = access_at(0x08);
+    const auto later_read = access_at(0x10);
+    ASSERT_NE(early_read, graph->memory_accesses.end());
+    ASSERT_NE(later_read, graph->memory_accesses.end());
+    const auto early_guard = graph->operation_guards.find(early_read->operation);
+    const auto later_guard = graph->operation_guards.find(later_read->operation);
+    ASSERT_NE(early_guard, graph->operation_guards.end());
+    ASSERT_NE(later_guard, graph->operation_guards.end());
+    EXPECT_EQ(early_guard->second.expression, "true")
+        << "An unsupported exit discovered later cannot leave a stale unwind guard on an earlier access.";
+    EXPECT_EQ(later_guard->second.expression, "unknown(cfg_path)")
+        << "A disconnected decoded block is possible under an unresolved terminal transfer, not proven unreachable.";
+
+    const auto model_result = semantic_service->build(*global_dfg, "s3-8-unsupported-terminal-transfer-frontier");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    const auto early_field = std::ranges::find_if(model.fields, [](const SemanticFieldObservation& field) {
+        return !field.is_write && field.byte_offset == 0x08;
+    });
+    const auto later_field = std::ranges::find_if(model.fields, [](const SemanticFieldObservation& field) {
+        return !field.is_write && field.byte_offset == 0x10;
+    });
+    ASSERT_NE(early_field, model.fields.end());
+    ASSERT_NE(later_field, model.fields.end());
+    EXPECT_EQ(early_field->guard, "true");
+    EXPECT_EQ(early_field->strength, SemanticEvidenceStrength::must)
+        << "The known read before an unsupported terminal operation remains valid machine evidence.";
+    EXPECT_TRUE(later_field->guard.starts_with("unknown"));
+    EXPECT_EQ(later_field->strength, SemanticEvidenceStrength::unknown)
+        << "The read after the unsupported operation cannot be certified as reachable or dead.";
+    EXPECT_FALSE(model.complete);
+
+    const auto cfg_span = std::ranges::find_if(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "global_dfg.build_cfg" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                   return field.key == "recode.global_dfg.unsupported_terminal_transfer_count" &&
+                          std::holds_alternative<std::int64_t>(field.value) &&
+                          std::get<std::int64_t>(field.value) == 1;
+               });
+    });
+    ASSERT_NE(cfg_span, spans.spans().end());
+    EXPECT_EQ(cfg_span->outcome, "partial");
+
+    const std::vector<SemanticReportFunction> report_functions{{
+        input, graph,
+        "struct Record { unsigned int before_transfer; unsigned int after_transfer; };\n"
+        "void inspect_before_opaque_terminal(Record *p) {\n"
+        "    read(p->before_transfer);\n"
+        "    opaque_terminal_transfer();\n"
+        "    read(p->after_transfer); // Target reachability is intentionally unresolved.\n"
+        "}"}};
+    std::vector<GlobalDfgSliceOrigin> traversal_origins;
+    for (const auto* access : {&*early_read, &*later_read}) {
+        ASSERT_TRUE(access->content_value);
+        traversal_origins.push_back(GlobalDfgSliceOrigin{
+            input.function.key, *access->content_value, false, graph->graph_version});
+    }
+    verify_semantic_reports(
+        *global_dfg, "S3_8UnsupportedTerminalTransferRemainsAnOpenFrontier",
+        "A precise +0x08 field read executes before an opaque terminal transfer. The provider identifies neither its "
+        "destination nor whether it is an unwind, trap, or architecture-specific transfer. The later decoded +0x10 "
+        "read therefore remains an open route: it is not falsely labeled unreachable, and its uncertainty does not "
+        "flow backward to the already established read.",
+        report_functions, model,
+        {"The earlier +0x08 read keeps its exact true context and MUST field evidence.",
+         "The terminal opaque transfer creates one explicit unresolved CFG edge and an incomplete-graph frontier."},
+        {"The later +0x10 read remains visible under an unknown CFG path and is not certified as reachable or dead."},
+        {"The opaque terminal operation is silently treated as an ordinary function exit.",
+         "The later read is reported as definitely unreachable despite the unresolved transfer destination.",
+         "An unknown unwind guard from the later frontier contaminates the earlier +0x08 read."},
+        {}, std::move(traversal_origins),
+        {"The CFG diagram keeps the unknown terminal edge separate from all normal edges.",
+         "Backward and forward data traversal retain the early and later LOADs with the latter's incomplete-path context."},
+        std::numeric_limits<std::size_t>::max(), {}, true);
 }
 
 /// Verifies a fresh semantic generation retracts support from a replaced body without mutating the old generation.
@@ -7968,7 +8136,8 @@ TEST(ClassRecoveryControlTransferIntegration, BranchindSwitchEdgesStaySeparateFr
          "The two local switch destinations prove a closed indirect function target set."},
         {},
         {GlobalDfgSliceOrigin{input.function.key, branch_value->id, false, graph->graph_version},
-         GlobalDfgSliceOrigin{input.function.key, call_value->id, false, graph->graph_version}});
+         GlobalDfgSliceOrigin{input.function.key, call_value->id, false, graph->graph_version}},
+        {}, std::numeric_limits<std::size_t>::max(), {}, true);
 
     EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
         return span.name == "class_recovery.build" && span.outcome == "partial";
@@ -8318,7 +8487,8 @@ TEST(ClassRecoveryControlTransferIntegration, TailAdjustorKeepsOneReturnFrameAnd
          "The branch target is treated as a virtual function or indirect CALL."},
         {}, std::move(traversal_origins),
         {"The C RAX result reaches A's post-call RAX effect through the matched tail continuation.",
-         "C's fifth argument traces back through A's stack STORE without an extra return-address displacement."});
+         "C's fifth argument traces back through A's stack STORE without an extra return-address displacement."},
+        std::numeric_limits<std::size_t>::max(), {}, true);
 
     EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
         return span.name == "global_dfg.query.resolve_call_output";

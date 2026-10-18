@@ -7,7 +7,10 @@ The source modules implement a Low P-code-only function graph builder and a read
   partial-register compositions lazily, traces local input reads back to original entry slices, marks demanded call
   effects, and indexes memory facts and local guards. Exact direct calls to installed all-aliases no-return entries
   receive a separate typed terminal edge; exception routes remain independent, while indirect or ambiguous targets
-  preserve normal continuation. It also computes digest-only source-body coverage and exact contiguous instruction
+  preserve normal continuation. A provider-marked terminal instruction with an unsupported flow kind retains an
+  `unknown_terminal_transfer` edge and incomplete-CFG telemetry; disconnected decoded blocks stay unknown rather than
+  being labeled unreachable. The builder counts these frontiers in a span attribute and emits one aggregate debug
+  log. It also computes digest-only source-body coverage and exact contiguous instruction
   ranges before releasing the decoded inputs; missing or partial encodings cannot produce a complete-body digest.
   Schema-v7 local CFG graphs retain that provenance, while schema-v6 edges retain typed predicates for
   simple SSA comparisons, including operand identities, bit widths, signedness, BOOL_NEGATE, and taken/fallthrough

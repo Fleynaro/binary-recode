@@ -66,6 +66,11 @@ byte provenance. Graphs also derive a typed non-returning call edge when an exac
 installed, every function identity
 at that entry is explicitly marked no-return, and no residual target remains. Batch loads and target returnability
 updates re-evaluate direct callers atomically; indirect calls and ambiguous entry aliases keep their normal route.
+When a decoded instruction is explicitly terminal but its flow kind has no supported transfer model, the graph keeps
+an `unknown_terminal_transfer` CFG frontier, marks the CFG incomplete, and emits the bounded
+`recode.global_dfg.unsupported_terminal_transfer_count` span attribute plus an aggregate debug log. A disconnected
+decoded block under any incomplete CFG receives an unknown path guard rather than an `unreachable` claim; known
+normal and exceptional successors retain their own route-local guards.
 Image replacement advances a dedicated image revision and the coherent program revision so a whole-program consumer cannot publish a
 model assembled from mixed graph, target, and image generations.
 

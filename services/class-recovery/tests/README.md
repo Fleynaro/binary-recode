@@ -232,7 +232,13 @@ documentation-only oracles and are never passed to the analyzer.
   handler edge beside a normal call return, then calls a callee whose `FunctionSnapshot::no_return` fact is true while
   the machine `FlowInfo` still permits fallthrough. It checks the exception predicate remains unknown, the graph
   derives a typed no-return edge and stops the normal path, and the post-call read cannot be promoted beyond
-  unreachable/unknown evidence. Its paired reports show both routes and the dead block explicitly.
+  unreachable/unknown evidence. It also verifies the handler's unresolved guard does not contaminate the known normal
+  continuation. Its paired reports show both routes and the dead block explicitly.
+- `ClassRecoveryControlTransferIntegration.UnsupportedTerminalTransferRemainsAnOpenFrontier` supplies a provider-
+  terminal CALLOTHER whose transfer destination is unsupported, then includes a later decoded field read. It requires
+  an explicit unresolved CFG edge and telemetry count, keeps the later read unknown rather than unreachable, and
+  preserves the exact earlier +0x08 MUST read without a stale opaque-unwind guard. Its paired reports show the open
+  CFG route and backward/forward data slices.
 - `ClassRecoveryGuardContextIntegration.KeepsPacketOverlayLayoutsConditionalAndNonHierarchical` reads a 16-bit
   opcode followed by overlapping four-byte and eight-byte payload LOADs at the same offset under opcodes 5 and 6.
   It checks that public object queries retain the separate exact guard contexts, raw discriminator evidence maps each
