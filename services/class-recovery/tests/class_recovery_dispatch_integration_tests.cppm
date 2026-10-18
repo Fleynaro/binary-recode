@@ -2098,6 +2098,433 @@ TEST(ClassRecoveryDispatchIntegration, ResolvesCanonicalPositiveVbtableRoutesInR
     }));
 }
 
+/// Verifies indirect calls through left, right, and shared-virtual-base views preserve their distinct receiver values.
+/// Each image-backed table slot intentionally selects one shared implementation, so target identity cannot stand in
+/// for receiver identity; exact call-boundary argument edges must bind all three pointers to the same RCX formal.
+TEST(ClassRecoveryDispatchIntegration, CallsThroughEachDiamondViewKeepDistinctReceivers) {
+    recode::runtime::telemetry::SpanCaptureScope spans;
+    recode::runtime::telemetry::DiagnosticCaptureScope logs;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    const auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    const auto profile = **profile_result;
+    constexpr std::uint64_t entry = 0xd34000U;
+    constexpr std::uint64_t method_entry = 0xd35000U;
+    constexpr std::uint64_t object_address = 0x8c0000U;
+    constexpr std::uint64_t left_vtable = 0x8d0000U;
+    constexpr std::uint64_t right_vtable = 0x8d0100U;
+    constexpr std::uint64_t virtual_base_vtable = 0x8d0200U;
+    constexpr std::uint64_t right_vbtable = 0x8d0300U;
+    const std::string function_name{"diamond_dispatch_from_left_right_and_vbase"};
+    const std::string method_name{"diamond_shared_virtual_method"};
+
+    const auto complete_pointer = storage("unique", entry + 0x100U, 8U);
+    const auto right_base = storage("unique", entry + 0x108U, 8U);
+    const auto right_vbptr_slot = storage("unique", entry + 0x110U, 8U);
+    const auto vbtable_pointer = storage("unique", entry + 0x118U, 8U);
+    const auto vbtable_entry_address = storage("unique", entry + 0x120U, 8U);
+    const auto vbtable_delta32 = storage("unique", entry + 0x128U, 4U);
+    const auto vbtable_delta64 = storage("unique", entry + 0x130U, 8U);
+    const auto virtual_base_pointer = storage("unique", entry + 0x138U, 8U);
+    const auto left_vptr = storage("unique", entry + 0x140U, 8U);
+    const auto left_slot_address = storage("unique", entry + 0x148U, 8U);
+    const auto left_target = storage("unique", entry + 0x150U, 8U);
+    const auto right_vptr = storage("unique", entry + 0x158U, 8U);
+    const auto right_slot_address = storage("unique", entry + 0x160U, 8U);
+    const auto right_target = storage("unique", entry + 0x168U, 8U);
+    const auto virtual_base_vptr = storage("unique", entry + 0x170U, 8U);
+    const auto virtual_base_slot_address = storage("unique", entry + 0x178U, 8U);
+    const auto virtual_base_target = storage("unique", entry + 0x180U, 8U);
+    const auto receiver_register = storage("register", 0x08U, 8U);
+
+    auto input = function_input(function_name, "ram", entry, {
+        instruction(function_name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::copy, complete_pointer, {storage("const", object_address, 8U)}),
+            operation(PcodeOpcode::int_add, right_base,
+                      {complete_pointer, storage("const", 0x18U, 8U)}),
+            operation(PcodeOpcode::int_add, right_vbptr_slot,
+                      {right_base, storage("const", 0x08U, 8U)}),
+            operation(PcodeOpcode::load, vbtable_pointer,
+                      {storage("const", 1U, 8U), right_vbptr_slot}, memory_space("ram")),
+            operation(PcodeOpcode::int_add, vbtable_entry_address,
+                      {vbtable_pointer, storage("const", 4U, 8U)}),
+            operation(PcodeOpcode::load, vbtable_delta32,
+                      {storage("const", 1U, 8U), vbtable_entry_address}, memory_space("ram")),
+            operation(PcodeOpcode::int_sext, vbtable_delta64, {vbtable_delta32}),
+            operation(PcodeOpcode::int_add, virtual_base_pointer,
+                      {right_vbptr_slot, vbtable_delta64}),
+            // Resolve every table target before any unknown call effect can make later image reads uncertain.
+            operation(PcodeOpcode::int_add, left_slot_address,
+                      {complete_pointer, storage("const", 0U, 8U)}),
+            operation(PcodeOpcode::load, left_vptr,
+                      {storage("const", 1U, 8U), left_slot_address}, memory_space("ram")),
+            operation(PcodeOpcode::int_add, left_slot_address,
+                      {left_vptr, storage("const", 0U, 8U)}),
+            operation(PcodeOpcode::load, left_target,
+                      {storage("const", 1U, 8U), left_slot_address}, memory_space("ram")),
+            operation(PcodeOpcode::int_add, right_slot_address,
+                      {right_base, storage("const", 0U, 8U)}),
+            operation(PcodeOpcode::load, right_vptr,
+                      {storage("const", 1U, 8U), right_slot_address}, memory_space("ram")),
+            operation(PcodeOpcode::int_add, right_slot_address,
+                      {right_vptr, storage("const", 0U, 8U)}),
+            operation(PcodeOpcode::load, right_target,
+                      {storage("const", 1U, 8U), right_slot_address}, memory_space("ram")),
+            operation(PcodeOpcode::int_add, virtual_base_slot_address,
+                      {virtual_base_pointer, storage("const", 0U, 8U)}),
+            operation(PcodeOpcode::load, virtual_base_vptr,
+                      {storage("const", 1U, 8U), virtual_base_slot_address}, memory_space("ram")),
+            operation(PcodeOpcode::int_add, virtual_base_slot_address,
+                      {virtual_base_vptr, storage("const", 0U, 8U)}),
+            operation(PcodeOpcode::load, virtual_base_target,
+                      {storage("const", 1U, 8U), virtual_base_slot_address}, memory_space("ram")),
+            // Each call now consumes an independently computed receiver and its already resolved target value.
+            operation(PcodeOpcode::copy, receiver_register, {complete_pointer}),
+            operation(PcodeOpcode::call_ind, std::nullopt, {left_target}),
+            operation(PcodeOpcode::copy, receiver_register, {right_base}),
+            operation(PcodeOpcode::call_ind, std::nullopt, {right_target}),
+            operation(PcodeOpcode::copy, receiver_register, {virtual_base_pointer}),
+            operation(PcodeOpcode::call_ind, std::nullopt, {virtual_base_target}),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+    input.calling_convention_profile = profile;
+    auto method_input = function_input(method_name, "ram", method_entry, {
+        instruction(method_name, Address{AddressSpaceId{"ram"}, method_entry}, {
+            operation(PcodeOpcode::copy, storage("unique", method_entry + 0x100U, 8U),
+                      {storage("register", 0x08U, 8U)}),
+            operation(PcodeOpcode::copy, storage("register", 0x00U, 8U), {storage("const", 0U, 8U)}),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+    method_input.calling_convention_profile = profile;
+    const auto graph = global_dfg->build_function(input);
+    ASSERT_TRUE(graph) << graph.error().message;
+    const auto method_graph = global_dfg->build_function(method_input);
+    ASSERT_TRUE(method_graph) << method_graph.error().message;
+
+    // Three distinct tables intentionally target one implementation; receiver identity remains callsite-specific.
+    std::vector<std::uint8_t> right_vbtable_bytes(8U, 0U);
+    right_vbtable_bytes[4U] = 0x20U;
+    const std::vector<GlobalDfgMachineDataRegion> machine_data_regions{
+        {Address{AddressSpaceId{"ram"}, object_address}, std::vector<std::uint8_t>(0x50U, 0U),
+         true, false, false},
+        {Address{AddressSpaceId{"ram"}, left_vtable}, std::vector<std::uint8_t>(8U, 0U),
+         true, false, false},
+        {Address{AddressSpaceId{"ram"}, right_vtable}, std::vector<std::uint8_t>(8U, 0U),
+         true, false, false},
+        {Address{AddressSpaceId{"ram"}, virtual_base_vtable}, std::vector<std::uint8_t>(8U, 0U),
+         true, false, false},
+        {Address{AddressSpaceId{"ram"}, right_vbtable}, right_vbtable_bytes, true, false, false}};
+    const std::vector<GlobalDfgMachineDataRelocation> machine_data_relocations{
+        {Address{AddressSpaceId{"ram"}, object_address + 0x00U}, 8U,
+         Address{AddressSpaceId{"ram"}, left_vtable}, 0, GlobalDfgRelocationKind::absolute},
+        {Address{AddressSpaceId{"ram"}, object_address + 0x18U}, 8U,
+         Address{AddressSpaceId{"ram"}, right_vtable}, 0, GlobalDfgRelocationKind::absolute},
+        {Address{AddressSpaceId{"ram"}, object_address + 0x20U}, 8U,
+         Address{AddressSpaceId{"ram"}, right_vbtable}, 0, GlobalDfgRelocationKind::absolute},
+        {Address{AddressSpaceId{"ram"}, object_address + 0x40U}, 8U,
+         Address{AddressSpaceId{"ram"}, virtual_base_vtable}, 0, GlobalDfgRelocationKind::absolute},
+        {Address{AddressSpaceId{"ram"}, left_vtable}, 8U,
+         Address{AddressSpaceId{"ram"}, method_entry}, 0, GlobalDfgRelocationKind::absolute},
+        {Address{AddressSpaceId{"ram"}, right_vtable}, 8U,
+         Address{AddressSpaceId{"ram"}, method_entry}, 0, GlobalDfgRelocationKind::absolute},
+        {Address{AddressSpaceId{"ram"}, virtual_base_vtable}, 8U,
+         Address{AddressSpaceId{"ram"}, method_entry}, 0, GlobalDfgRelocationKind::absolute}};
+    const auto image_revision = global_dfg->replace_machine_data(machine_data_regions, machine_data_relocations);
+    ASSERT_TRUE(image_revision) << image_revision.error().message;
+
+    // Independently validate the exact table slot relocations and the signed displacement before recovery runs.
+    for (const auto table_address : {left_vtable, right_vtable, virtual_base_vtable}) {
+        const auto slot = global_dfg->read_machine_data(
+            Address{AddressSpaceId{"ram"}, table_address}, 8U,
+            GlobalDfgMachineDataReadPolicy{4096U, *image_revision});
+        ASSERT_TRUE(slot) << slot.error().message;
+        ASSERT_EQ(slot->relocations.size(), 1U);
+        ASSERT_TRUE(slot->relocations.front().target.has_value());
+        EXPECT_EQ(*slot->relocations.front().target, (Address{AddressSpaceId{"ram"}, method_entry}));
+    }
+    const auto vbtable_entry = global_dfg->read_machine_data(
+        Address{AddressSpaceId{"ram"}, right_vbtable + 4U}, 4U,
+        GlobalDfgMachineDataReadPolicy{4096U, *image_revision});
+    ASSERT_TRUE(vbtable_entry) << vbtable_entry.error().message;
+    ASSERT_TRUE(vbtable_entry->complete);
+    EXPECT_EQ(vbtable_entry->chunks.front().bytes, (std::vector<std::uint8_t>{0x20U, 0U, 0U, 0U}));
+
+    FixtureOracleManifest machine_manifest;
+    machine_manifest.case_id = "diamond-distinct-receivers-through-three-vfptrs";
+    machine_manifest.abi_profile_id = profile.id;
+    machine_manifest.pointer_width_bits = 64U;
+    machine_manifest.machine_accesses = {
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{input.function.key, Address{AddressSpaceId{"ram"}, entry}, 5U},
+            4U, false, 0x04, std::nullopt, false, PcodeOpcode::load, AddressSpaceId{"ram"}},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{input.function.key, Address{AddressSpaceId{"ram"}, entry}, 11U},
+            8U, false, std::nullopt, std::nullopt, false, PcodeOpcode::load, AddressSpaceId{"ram"}, false},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{input.function.key, Address{AddressSpaceId{"ram"}, entry}, 15U},
+            8U, false, std::nullopt, std::nullopt, false, PcodeOpcode::load, AddressSpaceId{"ram"}, false},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{input.function.key, Address{AddressSpaceId{"ram"}, entry}, 19U},
+            8U, false, std::nullopt, std::nullopt, false, PcodeOpcode::load, AddressSpaceId{"ram"}, false},
+    };
+    machine_manifest.machine_calls = {
+        {FixtureOperationAnchor{input.function.key, Address{AddressSpaceId{"ram"}, entry}, 21U},
+         GlobalDfgCallKind::indirect, std::nullopt},
+        {FixtureOperationAnchor{input.function.key, Address{AddressSpaceId{"ram"}, entry}, 23U},
+         GlobalDfgCallKind::indirect, std::nullopt},
+        {FixtureOperationAnchor{input.function.key, Address{AddressSpaceId{"ram"}, entry}, 25U},
+         GlobalDfgCallKind::indirect, std::nullopt},
+    };
+    const std::vector<FixtureOracleFunctionGraph> raw_functions{
+        {input.function.key, *graph}, {method_input.function.key, *method_graph}};
+    ASSERT_TRUE(verify_fixture_machine_manifest(machine_manifest, raw_functions));
+
+    const auto model_result = service->build(*global_dfg, "diamond-three-receiver-vfptr-routes-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    EXPECT_EQ(model.machine_data_snapshot_version, *image_revision);
+    /// Looks up one operation by its source P-code ordinal for identity-based evidence checks below.
+    /// @param ordinal Zero-based ordinal inside the single instruction in the driver fixture.
+    /// @return The immutable operation row, or null when the requested ordinal is absent.
+    /// @pre `graph` is the successfully built driver graph for this test.
+    const auto operation_at = [&](std::uint32_t ordinal) -> const GlobalDfgOperation* {
+        const auto found = std::ranges::find_if((*graph)->operations, [&](const GlobalDfgOperation& operation) {
+            return operation.instruction_address == Address{AddressSpaceId{"ram"}, entry} &&
+                   operation.pcode_ordinal == ordinal;
+        });
+        return found == (*graph)->operations.end() ? nullptr : &*found;
+    };
+    /// Resolves an operation's output ID to its immutable local SSA record.
+    /// @param operation Low P-code operation that defines the selected output.
+    /// @return The output value, or null when the operation has no output or the graph lacks the value row.
+    /// @pre `operation` belongs to the driver graph.
+    const auto output_value_for = [&](const GlobalDfgOperation* operation) -> const GlobalDfgValue* {
+        if (!operation || !operation->output)
+            return nullptr;
+        const auto found = std::ranges::find((*graph)->values, *operation->output, &GlobalDfgValue::id);
+        return found == (*graph)->values.end() ? nullptr : &*found;
+    };
+    const auto* left_call_operation = operation_at(21U);
+    const auto* right_call_operation = operation_at(23U);
+    const auto* virtual_base_call_operation = operation_at(25U);
+    const auto* left_receiver_value = output_value_for(operation_at(20U));
+    const auto* right_receiver_value = output_value_for(operation_at(22U));
+    const auto* virtual_base_receiver_value = output_value_for(operation_at(24U));
+    const auto* right_base_value = output_value_for(operation_at(1U));
+    const auto* virtual_base_value = output_value_for(operation_at(7U));
+    const auto* complete_pointer_value = output_value_for(operation_at(0U));
+    ASSERT_NE(left_call_operation, nullptr);
+    ASSERT_NE(right_call_operation, nullptr);
+    ASSERT_NE(virtual_base_call_operation, nullptr);
+    ASSERT_NE(left_receiver_value, nullptr);
+    ASSERT_NE(right_receiver_value, nullptr);
+    ASSERT_NE(virtual_base_receiver_value, nullptr);
+    ASSERT_NE(right_base_value, nullptr);
+    ASSERT_NE(virtual_base_value, nullptr);
+    ASSERT_NE(complete_pointer_value, nullptr);
+    EXPECT_NE(left_receiver_value->id, right_receiver_value->id);
+    EXPECT_NE(right_receiver_value->id, virtual_base_receiver_value->id);
+    EXPECT_NE(left_receiver_value->id, virtual_base_receiver_value->id);
+
+    const auto method_receiver = std::ranges::find_if(
+        (**method_graph).values, [](const GlobalDfgValue& value) {
+            return value.kind == GlobalDfgValueKind::local_entry &&
+                   value.storage == StorageLocation{"register", 0x08U, 8U};
+        });
+    ASSERT_NE(method_receiver, (**method_graph).values.end());
+    const auto method_receiver_occurrence = dispatch_model_occurrence(
+        model, method_input.function.key, SemanticNodeKind::value, method_receiver->id);
+    ASSERT_TRUE(method_receiver_occurrence);
+
+    const auto complete_address_root = std::ranges::find_if((*graph)->values, [&](const GlobalDfgValue& value) {
+        return value.kind == GlobalDfgValueKind::constant && value.constant_value == object_address;
+    });
+    ASSERT_NE(complete_address_root, (*graph)->values.end());
+    const auto complete_constant_occurrence = dispatch_model_occurrence(
+        model, input.function.key, SemanticNodeKind::value, complete_address_root->id);
+    const auto complete_address_occurrence = dispatch_model_occurrence(
+        model, input.function.key, SemanticNodeKind::value, complete_pointer_value->id);
+    const auto right_base_occurrence = dispatch_model_occurrence(
+        model, input.function.key, SemanticNodeKind::value, right_base_value->id);
+    const auto virtual_base_occurrence = dispatch_model_occurrence(
+        model, input.function.key, SemanticNodeKind::value, virtual_base_value->id);
+    ASSERT_TRUE(complete_constant_occurrence);
+    ASSERT_TRUE(complete_address_occurrence);
+    ASSERT_TRUE(right_base_occurrence);
+    ASSERT_TRUE(virtual_base_occurrence);
+    EXPECT_TRUE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::exact_bits &&
+               relation.source_occurrence == *complete_constant_occurrence &&
+               relation.destination_occurrence == *complete_address_occurrence;
+    })) << "The complete-object pointer is an exact COPY of the independent constant root.";
+    EXPECT_TRUE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::subobject &&
+               relation.source_occurrence == *complete_address_occurrence &&
+               relation.destination_occurrence == *right_base_occurrence &&
+               relation.byte_displacement == std::optional<std::int64_t>{0x18} &&
+               relation.transformation == SemanticTransformationKind::address_calculation &&
+               relation.strength == SemanticEvidenceStrength::must;
+    }));
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::same_object &&
+               ((relation.source_occurrence == *right_base_occurrence &&
+                 relation.destination_occurrence == *virtual_base_occurrence) ||
+                (relation.source_occurrence == *virtual_base_occurrence &&
+                 relation.destination_occurrence == *right_base_occurrence));
+    })) << "The intermediate VRight view at +0x18 must not be merged with VBase at +0x40.";
+    const auto virtual_base_relation = std::ranges::find_if(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::subobject &&
+               relation.source_occurrence == *complete_constant_occurrence &&
+               relation.destination_occurrence == *virtual_base_occurrence &&
+               relation.byte_displacement == std::optional<std::int64_t>{0x40} &&
+               relation.transformation == SemanticTransformationKind::address_calculation &&
+               relation.strength == SemanticEvidenceStrength::must;
+    });
+    ASSERT_NE(virtual_base_relation, model.relations.end());
+    const auto* vbtable_entry_load_operation = operation_at(5U);
+    ASSERT_NE(vbtable_entry_load_operation, nullptr);
+    const auto vbtable_entry_load_occurrence = dispatch_model_occurrence(
+        model, input.function.key, SemanticNodeKind::operation, vbtable_entry_load_operation->id);
+    ASSERT_TRUE(vbtable_entry_load_occurrence);
+    EXPECT_NE(std::ranges::find(virtual_base_relation->support_occurrences, *vbtable_entry_load_occurrence),
+              virtual_base_relation->support_occurrences.end())
+        << "The +0x40 virtual-base view must retain the exact signed vbtable-entry LOAD as provenance.";
+
+    const auto method_target_occurrence = Address{AddressSpaceId{"ram"}, method_entry};
+    const std::array<std::pair<std::uint32_t, std::uint32_t>, 3U> receiver_copy_routes{{
+        {0U, 20U}, {1U, 22U}, {7U, 24U}}};
+    for (const auto [source_ordinal, receiver_ordinal] : receiver_copy_routes) {
+        const auto* source_value = output_value_for(operation_at(source_ordinal));
+        const auto* receiver_value = output_value_for(operation_at(receiver_ordinal));
+        ASSERT_NE(source_value, nullptr);
+        ASSERT_NE(receiver_value, nullptr);
+        const auto source_occurrence = dispatch_model_occurrence(
+            model, input.function.key, SemanticNodeKind::value, source_value->id);
+        const auto receiver_occurrence = dispatch_model_occurrence(
+            model, input.function.key, SemanticNodeKind::value, receiver_value->id);
+        ASSERT_TRUE(source_occurrence);
+        ASSERT_TRUE(receiver_occurrence);
+        EXPECT_TRUE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+            return relation.kind == SemanticRelationKind::exact_bits &&
+                   relation.source_occurrence == *source_occurrence &&
+                   relation.destination_occurrence == *receiver_occurrence &&
+                   relation.strength == SemanticEvidenceStrength::must;
+        })) << "Each RCX COPY must preserve exactly its own base-view pointer before the call.";
+    }
+    const std::array<std::pair<std::uint32_t, std::uint32_t>, 3U> call_routes{{
+        {21U, 20U}, {23U, 22U}, {25U, 24U}}};
+    std::vector<GlobalDfgSliceOrigin> traversal_origins;
+    for (const auto [call_ordinal, receiver_ordinal] : call_routes) {
+        const auto* call_operation = operation_at(call_ordinal);
+        const auto* receiver_value = output_value_for(operation_at(receiver_ordinal));
+        ASSERT_NE(call_operation, nullptr);
+        ASSERT_NE(receiver_value, nullptr);
+        const auto call_occurrence = dispatch_model_occurrence(
+            model, input.function.key, SemanticNodeKind::operation, call_operation->id);
+        const auto receiver_occurrence = dispatch_model_occurrence(
+            model, input.function.key, SemanticNodeKind::value, receiver_value->id);
+        ASSERT_TRUE(call_occurrence);
+        ASSERT_TRUE(receiver_occurrence);
+        const auto target_fact = std::ranges::find_if(
+            model.indirect_call_targets, [&](const SemanticIndirectCallTargetFact& target) {
+                return target.call_occurrence == *call_occurrence;
+            });
+        ASSERT_NE(target_fact, model.indirect_call_targets.end());
+        EXPECT_TRUE(target_fact->expression_resolution_complete)
+            << "All three target values are captured from image-backed table slots before any call effect.";
+        EXPECT_TRUE(target_fact->residual_unknown);
+        EXPECT_NE(std::ranges::find(target_fact->candidate_entries, method_target_occurrence),
+                  target_fact->candidate_entries.end());
+        const auto call_argument = std::ranges::find_if(model.relations, [&](const SemanticRelationFact& relation) {
+            return relation.kind == SemanticRelationKind::call_argument &&
+                   relation.source_occurrence == *receiver_occurrence &&
+                   relation.destination_occurrence == *method_receiver_occurrence &&
+                   relation.boundary_occurrence == call_occurrence;
+        });
+        ASSERT_NE(call_argument, model.relations.end());
+        EXPECT_EQ(call_argument->strength, SemanticEvidenceStrength::may)
+            << "The concrete target is a supported candidate, but the residual unknown alternative keeps this "
+               "interprocedural receiver transfer conditional.";
+        traversal_origins.push_back(
+            {input.function.key, receiver_value->id, false, (*graph)->graph_version});
+    }
+
+    const std::vector<SemanticReportFunction> report_functions{
+        {input, *graph,
+         "struct fx_VBaseImage {\n"
+         "    void **vfptr;\n"
+         "    unsigned int shared_value;\n"
+         "};\n"
+         "struct fx_VLeftImage {\n"
+         "    void **vfptr;\n"
+         "    void **vbptr;\n"
+         "};\n"
+         "struct fx_VRightImage {\n"
+         "    void **vfptr;\n"
+         "    void **vbptr;\n"
+         "};\n"
+         "struct fx_VDiamondImage {\n"
+         "    fx_VLeftImage left;                 // +0x00\n"
+         "    unsigned long long gap_10;          // +0x10\n"
+         "    fx_VRightImage right;                // +0x18\n"
+         "    unsigned long long own_value;        // +0x28\n"
+         "    unsigned long long reserved_30;      // +0x30\n"
+         "    unsigned long long reserved_38;      // +0x38\n"
+         "    fx_VBaseImage shared;                // +0x40\n"
+         "};\n"
+         "unsigned int fx_shared_method(void *self);\n"
+         "void call_each_view(fx_VDiamondImage *d) {\n"
+         "    fx_VLeftImage *left = &d->left;\n"
+         "    fx_VRightImage *right = &d->right;\n"
+         "    fx_VBaseImage *base = (fx_VBaseImage *)((char *)d + 0x20 + 0x20);\n"
+         "    left->vfptr[0](left);\n"
+         "    right->vfptr[0](right);\n"
+         "    base->vfptr[0](base);\n"
+         "}\n",
+         machine_data_regions, machine_data_relocations},
+        {method_input, *method_graph,
+         "unsigned int fx_shared_method(void *self) {\n"
+         "    (void)self;\n"
+         "    return 0;\n"
+         "}\n"},
+    };
+    verify_semantic_reports(
+        *global_dfg, "DiamondDispatchKeepsThreeReceiverViewsDistinct",
+        "Three independent vfptr routes call one shared method body through VLeft*, VRight*, and the table-resolved "
+        "VBase*. Their RCX actuals are complete-object +0x00, +0x18, and +0x40; each callsite keeps a distinct "
+        "candidate receiver-to-formal relation even though all three image-backed slots identify the same code address.",
+        report_functions, model,
+        {"The VLeft call uses the complete-object address, the VRight call uses the +0x18 subobject view, and the "
+         "VBase call uses the vbtable-resolved +0x40 shared-base view.",
+         "The three independently computed receiver SSA values are copied into RCX immediately before their own "
+         "CALLIND operations; each concrete callsite-to-formal edge remains conditional because the target set "
+         "retains an unknown alternative."},
+        {"All three target expressions are read from image-backed tables before any call effect, so candidate "
+         "discovery is complete. The concrete shared-method candidate is still not treated as the only possible "
+         "runtime target, and its receiver transfer is therefore a may relation."},
+        {"Shared code identity proves that the three receiver pointers have equal addresses or are one subobject.",
+         "The right intermediate base at +0x18 is merged with the shared base at +0x40."},
+        {}, traversal_origins,
+        {"The raw report keeps the three vfptr relocations, three slot relocations, and the signed right vbtable "
+         "entry visible beside the call-boundary traversals. Backward traversal from VBase stops partially at an "
+         "image-backed LOAD dependency because raw Global DFG traversal does not turn the external image snapshot "
+         "into a local SSA input edge; the paired semantic model records a MUST +0x40 view relation supported by "
+         "that exact table-entry LOAD and the captured bytes. "
+         "Forward traversals show the may call-input edge into the shared method and retain an unmodeled-relation "
+         "frontier rather than claiming a complete interprocedural walk."});
+
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const auto& span) {
+        return span.name == "class_recovery.build";
+    }));
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const auto& record) {
+        return record.component == "class_recovery";
+    }));
+}
+
 /// Exercises base-phase and derived-phase virtual dispatch across ordered vptr stores, destruction, and address reuse.
 /// Reaching-store routes must select each phase's current table target, while an unresolved deallocator wrapper chain
 /// prevents later field observations from being merged into the earlier object view.

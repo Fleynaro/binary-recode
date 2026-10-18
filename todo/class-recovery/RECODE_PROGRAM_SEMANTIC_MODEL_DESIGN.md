@@ -1098,9 +1098,22 @@ unmodeled image-memory dependency; the semantic model itself is complete with no
 that these are separate boundaries. The focused three-case REWRITE/VERIFY checks and the full Class Recovery VERIFY
 pass, including Mermaid validation.
 
-S2.8 is not closed yet. The stress fixture still requires explicit calls through `VLeft*`, `VRight*`, and `VBase*`
-with distinct receiver addresses that remain tied to one complete object, plus construction-phase vbptr writes. Keep
-the S2.8 matrix open until those receiver and phase cases have paired reports and pass the full focused suite.
+`CallsThroughEachDiamondViewKeepDistinctReceivers` now exercises three `CALLIND` operations that use one common
+method target through receiver addresses complete-object `+0x00`, right-base `+0x18`, and table-resolved virtual-base
+`+0x40`. It computes all three targets from the image before invoking any callee, verifies all three candidate sets
+retain the same method entry and an explicit unknown alternative, and checks three distinct RCX actuals map to the
+same method formal only as MAY call-argument relations. The `+0x40` SubobjectAt fact must cite the exact signed
+vbtable-entry LOAD, while `+0x18` remains a separate intermediate view. Its paired
+[semantic-model report](../../services/class-recovery/tests/reports/semantic_model/DiamondDispatchKeepsThreeReceiverViewsDistinct.md)
+and [raw Global DFG report](../../services/class-recovery/tests/reports/global_dfg/control_flow/DiamondDispatchKeepsThreeReceiverViewsDistinct.md)
+show the relocation-backed targets and every receiver traversal. The raw backward traversal through the virtual-base
+address remains explicitly partial at an image-backed LOAD dependency because the local SSA traversal does not
+materialize external image bytes as an input node; the semantic model separately records the byte-supported view
+relation. Raw forward traversals also retain a frontier after exposing each conditional call-input edge. These
+limits are shown in the report rather than presented as complete walks.
+
+S2.8 remains open only for construction-phase vbptr writes and their temporal selection/retraction behavior. Keep the
+matrix open until that phase case has a paired report and passes the full focused suite.
 
 ### 17.3 S3: adversarial paths
 

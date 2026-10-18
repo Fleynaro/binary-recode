@@ -131,9 +131,15 @@ documentation-only oracles and are never passed to the analyzer.
   [table mutation](reports/semantic_model/VbtableDataMutationRetractsSharedVirtualBase.md), and
   [unmapped entry](reports/semantic_model/UnmappedVbtableEntryRemainsUnresolved.md), with raw graphs under
   [reports/global_dfg/control_flow/](reports/global_dfg/control_flow/).
-  Separate receiver-call paths through both intermediate bases and constructor-time vbptr phase changes remain
-  required before the complete S2.8 variant matrix is closed. The same phase fixture now dispatches through the Entity
-  table before the derived Vehicle vptr store and through the
+  `CallsThroughEachDiamondViewKeepDistinctReceivers` adds three calls to one method through the complete `VLeft*`,
+  `VRight*` at `+0x18`, and vbtable-resolved `VBase*` at `+0x40` views. It computes all three table targets before the
+  calls, checks each distinct receiver-to-`RCX` candidate relation and exact vbtable-LOAD provenance, and retains the
+  residual unknown target alternative. Its paired [semantic-model report](reports/semantic_model/DiamondDispatchKeepsThreeReceiverViewsDistinct.md)
+  and [raw Global DFG report](reports/global_dfg/control_flow/DiamondDispatchKeepsThreeReceiverViewsDistinct.md)
+  show the call routes and traversals. Raw backward traversal from the virtual-base receiver remains explicitly
+  partial at the image-backed LOAD boundary; the semantic model records the supported `+0x40` view, and the report
+  keeps the two levels distinct. Constructor-phase vbptr writes remain pending before S2.8 closes. The same phase
+  fixture now dispatches through the Entity table before the derived Vehicle vptr store and through the
   Vehicle table after it, pinning base-to-derived chronology without carrying both candidates into one call. This
   covers S2.2 while retaining a residual unknown alternative at every dispatch. The
   `VtableDiscoveryUnlocksMoreDiscovery` scenario separately proves the initial image relocation, initially empty
