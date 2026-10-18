@@ -7,7 +7,7 @@ The canonical image places the left and right vbptr slots at complete-object +0x
 | Item | Value |
 |---|---|
 | Program identity | `canonical-vbtable-diamond-positive-v1` |
-| Model identity | `psm-model-sha256-v15-fb81bb7159113489e11ba861a32be75989fe545a471bbd957c0350e94ffce1a4` |
+| Model identity | `psm-model-sha256-v16-3f7f1481998faec5d6c9cb50cc9182de98d3a3fbb805d5717d386e17a6c3aabe` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |

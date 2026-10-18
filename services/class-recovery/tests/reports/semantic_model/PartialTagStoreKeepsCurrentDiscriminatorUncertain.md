@@ -7,7 +7,7 @@ An unknown one-byte write overlaps byte +1 of a four-byte discriminator after a 
 | Item | Value |
 |---|---|
 | Program identity | `stress-partial-tag-store-v1` |
-| Model identity | `psm-model-sha256-v15-a24c3b01cdb3f3f3484bad71c73ad44bf2cfdf1bce264a006284aac78f44f4b0` |
+| Model identity | `psm-model-sha256-v16-8c35bbc40fd8bbb52a2058ddca116741c98c4ef1e02f7a595ed7f231a80a3044` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |

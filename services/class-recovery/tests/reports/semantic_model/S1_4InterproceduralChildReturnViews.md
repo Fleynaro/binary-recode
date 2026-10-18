@@ -7,7 +7,7 @@ A pointer field LOAD returns a child object through one function, while another 
 | Item | Value |
 |---|---|
 | Program identity | `stress-s1-4-child-return-v1` |
-| Model identity | `psm-model-sha256-v15-08e6d3a62abb6af0b60ffdf96efa4c02c76220ac1e2e4a5c91dca736b2d5c0ff` |
+| Model identity | `psm-model-sha256-v16-25cf408d33bb7a531db15ad1c78f2842dc970adb62807faed950e62ceb9689b0` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |

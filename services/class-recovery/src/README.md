@@ -43,12 +43,14 @@ semantic model.
   relocation-normalized region digests, maps complete ranges and relocation endpoints to module RVAs when possible,
   records absolute fallbacks, and derives a module image ID only after every byte in the provider-declared image range
   is covered and every relocation equation has stable mapped coordinates. A whole image-set ID additionally requires
-  a known target architecture and stable identities for all modules; unknown relocation formulas stay unresolved.
+  a known target architecture, stable identities for all modules, and an explicit provider attestation that the module
+  list is exhaustive; unknown relocation formulas stay unresolved. Set hashing uses module identities, not current
+  load-address order, so independently relocated modules may exchange positions without changing the set digest.
   No image bytes are copied into the PSM. Aggregate spans and lifecycle logs report bounded region,
   relocation, byte, and coverage counts.
-- [semantic_snapshot_codec.cppm](semantic_snapshot_codec.cppm) writes deterministic schema-v23 value-only model
-  generations and reads schemas v2-v23 independently of source graph residency. The optional source manifest retains
-  target architecture, whole-image-set identity, and canonically ordered module content/mapping facts; mapped function
+- [semantic_snapshot_codec.cppm](semantic_snapshot_codec.cppm) writes deterministic schema-v26 value-only model
+  generations and reads schemas v2-v26 independently of source graph residency. The optional source manifest retains
+  target architecture, whole-image-set identity, exhaustive-module attestation, and canonically ordered module content/mapping facts; mapped function
   manifests record module identity and RVA. Durable node and CFG-edge anchors store only node/edge-local descriptors;
   their function owner is reconstructed from the deduplicated manifest when validating snapshot digests. Snapshot
   validation rejects overlapping/overflowing module ranges and
@@ -58,19 +60,19 @@ semantic model.
   guard paths (conjunctions within a route, disjunctions across routes), reversible client-hypothesis provenance,
   compact machine-read and indirect-target evidence, per-read static-image content digests without raw bytes, and
   a digest-only machine-data inventory with exact and relocation-normalized identities, per-module coverage, stable
-  whole-image-set identities, and mapped relocation targets; operation-level dispatch routes; the service rebuilds
+  whole-image-set identities only when exhaustive coverage is attested, and mapped relocation targets; operation-level dispatch routes; the service rebuilds
   transient query postings after reload.
 - The build span and required lifecycle log include aggregate typed-guard route, atom, incomplete-route, masked-
   operand, exact address-adjustment, pointer-call prepass, and rebased field-view counts. These stage metrics make path widening, receiver
   rebasing, and mask projection visible without per-operation logs. Static-dispatch feedback rounds, productive rounds,
   and target-expression evaluations are also bounded aggregate telemetry fields.
 - Build policy may include exact-address external lifetime-effect contracts. These contracts are content-qualified in
-  current schema-v23 snapshots and can state that an external target does or does not end existing object lifetimes; memory,
+  current schema-v26 snapshots and can state that an external target does or does not end existing object lifetimes; memory,
   allocation, exception, and return effects remain outside this narrow capability.
 - Typed guard projection recognizes bounded width-preserving COPY/CAST and constant INT_AND chains. It records the
   original compared SSA value and composed operand mask, so a packed discriminator is not reduced to an anonymous
   temporary; masks, signed address deltas, and callsite-qualified field projections participate in the v9 model
-  identity v12 and schema-v18 snapshot validation.
+  identity v13 and schema-v18 profile validation.
 - [Parent service documentation](../README.md) explains the public responsibilities and focused build.
 - [Core contracts](../../../core/contracts/class_recovery.cppm) define the value-only result and caller API.
 - [Global DFG source](../../global_dfg/src/README.md) documents the graph builder, query service, and snapshot codec

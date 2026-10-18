@@ -123,7 +123,11 @@ absolute constants retain their exact bits. Durable function, operation, value, 
 anchors are persisted as a compact lookup directory; node and edge descriptors omit owner digests already interned
 in the function manifest. Schema v22 persists the pinned digest-only machine-data inventory, exact and relocation-
 normalized range IDs, module-relative relocation coordinates, coverage counts, and derived full-module IDs without
-raw bytes; schema v23 adds the relocation-stable derived image-set identity without replacing the provider ID.
+raw bytes; schema v23 adds the relocation-stable derived image-set identity without replacing the provider ID. Schema
+v26 requires an explicit provider attestation that the module mapping lists every module in the image set before that
+derived identity can be published. The image-set digest sorts by stable module identity rather than current load
+address, so rebasing may exchange module address order without changing the content identity. Snapshots older than
+v26 retain their module and profile data but migrate without an unproven exhaustive-module claim or derived set ID.
 Schema v24 adds bounded, digest-only table[-1] metadata reads and separate optional Itanium `type_info` and MSVC x64
 Complete Object Locator evidence. Schema v25 adds provider contract IDs to asynchronous callback capture/event
 relations and preserves the new relation kinds while older snapshots remain readable without fabricated callback

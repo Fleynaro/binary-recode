@@ -7,7 +7,7 @@ Three machine-only virtual-dispatch fixtures pin the real address point from an 
 | Item | Value |
 |---|---|
 | Program identity | `S2.10_optional_vtable_metadata_schemas` |
-| Model identity | `psm-model-sha256-v15-e4ff2f806f2ebea2911f8dabf9bfcf76effbbfaef97d79932ff1b4cc1e813131` |
+| Model identity | `psm-model-sha256-v16-28e9726675270e1efef4fa11c1c366cad3a73f32d41165c8283c316aaa5d78c3` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
@@ -22,11 +22,15 @@ Three machine-only virtual-dispatch fixtures pin the real address point from an 
 
 ## Provider-supplied source image mapping
 
-This section records only source metadata explicitly supplied to the build. Load bases describe the current image mapping; function anchors use module-relative entries when available.
+This section records only source metadata explicitly supplied to the build. Load bases describe the current image mapping; function anchors use module-relative entries when available. A whole image-set identity is withheld unless the provider also attests that this module list is exhaustive.
 
 | Target architecture | Image-set content ID |
 |---|---|
 | `x86_64_optional_rtti_fixture_v1` | `sha256:optional-rtti-fixture-image-set` |
+
+| Module inventory completeness | Provider attested complete |
+|---|---|
+| not attested |
 
 | Module identity | Image content ID | Current load base | Mapped size |
 |---|---|---:|---:|

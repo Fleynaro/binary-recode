@@ -576,18 +576,23 @@ void append_machine_data_relocation_identity(StableIdentityAccumulator& identity
     identity.integer(manifest.relocations.size());
     for (const auto& relocation : manifest.relocations)
         append_machine_data_relocation_identity(identity, relocation);
-    identity.integer(manifest.modules.size());
-    for (const auto& module : manifest.modules) {
-        identity.component(module.module_identity);
-        identity.integer(module.image_size);
-        identity.integer(module.covered_byte_count);
-        identity.integer(module.region_count);
-        identity.integer(module.relocation_count);
-        identity.integer(module.complete_image_coverage ? 1U : 0U);
-        identity.integer(module.relocation_normalized_content_id.has_value() ? 1U : 0U);
-        if (module.relocation_normalized_content_id)
-            identity.component(*module.relocation_normalized_content_id);
-        identity.integer(module.identity_is_module_relative ? 1U : 0U);
+    std::vector<const SemanticModuleDataIdentity*> ordered_modules;
+    ordered_modules.reserve(manifest.modules.size());
+    for (const auto& module : manifest.modules)
+        ordered_modules.push_back(&module);
+    std::ranges::sort(ordered_modules, {}, [](const auto* module) { return module->module_identity; });
+    identity.integer(ordered_modules.size());
+    for (const auto* module : ordered_modules) {
+        identity.component(module->module_identity);
+        identity.integer(module->image_size);
+        identity.integer(module->covered_byte_count);
+        identity.integer(module->region_count);
+        identity.integer(module->relocation_count);
+        identity.integer(module->complete_image_coverage ? 1U : 0U);
+        identity.integer(module->relocation_normalized_content_id.has_value() ? 1U : 0U);
+        if (module->relocation_normalized_content_id)
+            identity.component(*module->relocation_normalized_content_id);
+        identity.integer(module->identity_is_module_relative ? 1U : 0U);
     }
     identity.integer(manifest.all_modules_fully_covered ? 1U : 0U);
     const auto prefix = relocation_normalized ? "psm-source-data-normalized-sha256-v1-"
@@ -603,7 +608,7 @@ void append_machine_data_relocation_identity(StableIdentityAccumulator& identity
 [[nodiscard]] SemanticProgramDataManifest make_semantic_program_data_manifest(
     const GlobalDfgMachineDataManifest& source, const SemanticProgramSourceManifest& source_manifest) {
     SemanticProgramDataManifest manifest;
-    manifest.manifest_version = 2U;
+    manifest.manifest_version = 3U;
     manifest.snapshot_version = source.snapshot_version;
     manifest.global_dfg_content_id = source.content_id;
     manifest.mapped_byte_count = source.mapped_byte_count;
@@ -728,23 +733,30 @@ void append_machine_data_relocation_identity(StableIdentityAccumulator& identity
         std::ranges::all_of(manifest.modules, [](const SemanticModuleDataIdentity& module) {
             return module.complete_image_coverage;
         });
-    const bool stable_complete_image_set = source_manifest.target_architecture_identity &&
+    const bool stable_complete_image_set = source_manifest.module_mapping_is_complete &&
+        source_manifest.target_architecture_identity &&
         manifest.all_modules_fully_covered &&
         std::ranges::all_of(manifest.modules, [](const SemanticModuleDataIdentity& module) {
             return module.identity_is_module_relative && module.relocation_normalized_content_id.has_value();
         });
     if (stable_complete_image_set) {
         StableIdentityAccumulator image_set_identity;
-        image_set_identity.component("recode.program_semantic_model.derived_image_set.v1");
+        image_set_identity.component("recode.program_semantic_model.derived_image_set.v2");
         image_set_identity.component(*source_manifest.target_architecture_identity);
-        image_set_identity.integer(manifest.modules.size());
-        for (const auto& module : manifest.modules) {
-            image_set_identity.component(module.module_identity);
-            image_set_identity.integer(module.image_size);
-            image_set_identity.component(*module.relocation_normalized_content_id);
+        std::vector<const SemanticModuleDataIdentity*> ordered_modules;
+        ordered_modules.reserve(manifest.modules.size());
+        for (const auto& module : manifest.modules)
+            ordered_modules.push_back(&module);
+        // Runtime address order may change when independently relocated modules cross in the address map.
+        std::ranges::sort(ordered_modules, {}, [](const auto* module) { return module->module_identity; });
+        image_set_identity.integer(ordered_modules.size());
+        for (const auto* module : ordered_modules) {
+            image_set_identity.component(module->module_identity);
+            image_set_identity.integer(module->image_size);
+            image_set_identity.component(*module->relocation_normalized_content_id);
         }
         manifest.derived_image_set_content_id =
-            "psm-derived-image-set-sha256-v1-" + image_set_identity.finish();
+            "psm-derived-image-set-sha256-v2-" + image_set_identity.finish();
     }
     manifest.content_id = make_semantic_data_manifest_content_id(manifest, false);
     manifest.relocation_normalized_content_id = make_semantic_data_manifest_content_id(manifest, true);
@@ -951,14 +963,14 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
 /// @return Versioned identity stable across process order and equivalent Global DFG snapshot revisions.
 [[nodiscard]] std::string make_semantic_model_identity(const ProgramSemanticModel& model) {
     StableIdentityAccumulator identity;
-    const bool has_source_data_manifest = model.data_manifest.manifest_version == 1U ||
-                                          model.data_manifest.manifest_version == 2U;
-    const bool has_derived_image_set_identity = model.data_manifest.manifest_version == 2U;
+    const bool has_source_data_manifest = model.data_manifest.manifest_version >= 1U &&
+                                          model.data_manifest.manifest_version <= 3U;
+    const bool has_derived_image_set_identity = model.data_manifest.manifest_version == 3U;
     const bool has_source_body_manifest = std::ranges::any_of(
         model.functions, [](const SemanticFunctionManifest& function) {
             return !function.source_body_manifest_id.empty();
         });
-    identity.component(has_derived_image_set_identity ? "recode.program_semantic_model.identity.v12"
+    identity.component(has_derived_image_set_identity ? "recode.program_semantic_model.identity.v13"
                        : has_source_data_manifest ? "recode.program_semantic_model.identity.v11"
                        : has_source_body_manifest ? "recode.program_semantic_model.identity.v10"
                                                   : "recode.program_semantic_model.identity.v9");
@@ -968,19 +980,25 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
         !model.source_manifest.modules.empty()) {
         // Load bases describe one process generation, while target and image content identities define the
         // reproducible source set. Excluding bases keeps the manifest content identity relocation independent.
-        identity.component("program-source-manifest.v1");
+        identity.component("program-source-manifest.v2");
         identity.integer(model.source_manifest.target_architecture_identity ? 1U : 0U);
         if (model.source_manifest.target_architecture_identity)
             identity.component(*model.source_manifest.target_architecture_identity);
         identity.integer(model.source_manifest.image_set_content_id ? 1U : 0U);
         if (model.source_manifest.image_set_content_id)
             identity.component(*model.source_manifest.image_set_content_id);
-        identity.integer(model.source_manifest.modules.size());
-        for (const auto& module : model.source_manifest.modules) {
-            identity.component(module.module_identity);
-            identity.component(module.image_content_id);
-            identity.component(module.load_base.space.name());
-            identity.integer(module.image_size);
+        identity.integer(model.source_manifest.module_mapping_is_complete ? 1U : 0U);
+        std::vector<const SemanticModuleImageMapping*> ordered_modules;
+        ordered_modules.reserve(model.source_manifest.modules.size());
+        for (const auto& module : model.source_manifest.modules)
+            ordered_modules.push_back(&module);
+        std::ranges::sort(ordered_modules, {}, [](const auto* module) { return module->module_identity; });
+        identity.integer(ordered_modules.size());
+        for (const auto* module : ordered_modules) {
+            identity.component(module->module_identity);
+            identity.component(module->image_content_id);
+            identity.component(module->load_base.space.name());
+            identity.integer(module->image_size);
         }
     }
     if (has_source_data_manifest) {
@@ -1005,18 +1023,23 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
         identity.integer(model.data_manifest.relocations.size());
         for (const auto& relocation : model.data_manifest.relocations)
             append_machine_data_relocation_identity(identity, relocation);
-        identity.integer(model.data_manifest.modules.size());
-        for (const auto& module : model.data_manifest.modules) {
-            identity.component(module.module_identity);
-            identity.integer(module.image_size);
-            identity.integer(module.covered_byte_count);
-            identity.integer(module.region_count);
-            identity.integer(module.relocation_count);
-            identity.integer(module.complete_image_coverage ? 1U : 0U);
-            identity.integer(module.relocation_normalized_content_id.has_value() ? 1U : 0U);
-            if (module.relocation_normalized_content_id)
-                identity.component(*module.relocation_normalized_content_id);
-            identity.integer(module.identity_is_module_relative ? 1U : 0U);
+        std::vector<const SemanticModuleDataIdentity*> ordered_modules;
+        ordered_modules.reserve(model.data_manifest.modules.size());
+        for (const auto& module : model.data_manifest.modules)
+            ordered_modules.push_back(&module);
+        std::ranges::sort(ordered_modules, {}, [](const auto* module) { return module->module_identity; });
+        identity.integer(ordered_modules.size());
+        for (const auto* module : ordered_modules) {
+            identity.component(module->module_identity);
+            identity.integer(module->image_size);
+            identity.integer(module->covered_byte_count);
+            identity.integer(module->region_count);
+            identity.integer(module->relocation_count);
+            identity.integer(module->complete_image_coverage ? 1U : 0U);
+            identity.integer(module->relocation_normalized_content_id.has_value() ? 1U : 0U);
+            if (module->relocation_normalized_content_id)
+                identity.component(*module->relocation_normalized_content_id);
+            identity.integer(module->identity_is_module_relative ? 1U : 0U);
         }
         identity.integer(model.data_manifest.all_modules_fully_covered ? 1U : 0U);
         if (has_derived_image_set_identity) {
@@ -1471,7 +1494,7 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
     identity.integer(model.statistics.call_input_queries);
     identity.integer(model.statistics.call_output_queries);
     identity.integer(model.statistics.pointer_propagation_depth);
-    const auto model_id_prefix = has_derived_image_set_identity ? "psm-model-sha256-v15-"
+    const auto model_id_prefix = has_derived_image_set_identity ? "psm-model-sha256-v16-"
                                 : has_source_data_manifest ? "psm-model-sha256-v14-"
                                 : has_source_body_manifest ? "psm-model-sha256-v13-"
                                                            : "psm-model-sha256-v12-";
@@ -4638,6 +4661,7 @@ public:
                        source_manifest.target_architecture_identity.has_value());
         span.attribute("class_recovery.module_mapping_count",
                        static_cast<std::int64_t>(source_manifest.modules.size()));
+        span.attribute("class_recovery.module_mapping_is_complete", source_manifest.module_mapping_is_complete);
         span.attribute("class_recovery.maximum_functions", static_cast<std::int64_t>(policy.maximum_functions));
         span.attribute("class_recovery.maximum_static_dispatch_feedback_rounds",
                        static_cast<std::int64_t>(policy.maximum_static_dispatch_feedback_rounds));
@@ -4853,8 +4877,13 @@ public:
                                          })));
         data_manifest_span.attribute("class_recovery.data_all_modules_fully_covered",
                                      data_manifest.all_modules_fully_covered);
-        data_manifest_span.result(data_manifest.all_modules_fully_covered ? "complete_image_coverage"
-                                                                          : "partial_or_unmapped_image_data");
+        data_manifest_span.attribute("class_recovery.data_module_mapping_is_complete",
+                                     canonical_source_manifest.module_mapping_is_complete);
+        data_manifest_span.attribute("class_recovery.derived_image_set_identity_available",
+                                     data_manifest.derived_image_set_content_id.has_value());
+        data_manifest_span.result(data_manifest.derived_image_set_content_id ? "complete_image_set_identity"
+                              : data_manifest.all_modules_fully_covered ? "complete_module_coverage_only"
+                                                                        : "partial_or_unmapped_image_data");
         telemetry::log_required(
             telemetry::Severity::info, "class_recovery", "Digest-only source-data inventory captured",
             std::array{telemetry::Field{"region_count", static_cast<std::int64_t>(data_manifest.regions.size())},
@@ -4865,7 +4894,11 @@ public:
                                data_manifest.mapped_byte_count,
                                static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())))},
                        telemetry::Field{"module_count", static_cast<std::int64_t>(data_manifest.modules.size())},
-                       telemetry::Field{"all_modules_fully_covered", data_manifest.all_modules_fully_covered}});
+                       telemetry::Field{"all_modules_fully_covered", data_manifest.all_modules_fully_covered},
+                       telemetry::Field{"module_mapping_is_complete",
+                                         canonical_source_manifest.module_mapping_is_complete},
+                       telemetry::Field{"derived_image_set_identity_available",
+                                         data_manifest.derived_image_set_content_id.has_value()}});
 
         std::vector<FunctionWork> work;
         work.reserve(inventory.functions.size());

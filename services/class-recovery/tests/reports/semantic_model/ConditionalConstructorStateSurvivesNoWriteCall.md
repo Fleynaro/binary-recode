@@ -7,7 +7,7 @@ The graph initializes kind to one, conditionally overwrites it with two across a
 | Item | Value |
 |---|---|
 | Program identity | `s1-6-no-write-call-state-v1` |
-| Model identity | `psm-model-sha256-v15-b22be27e9ad4bcceb08ed16f186e982706fffd286d1f62c1bf44b0968103c32a` |
+| Model identity | `psm-model-sha256-v16-545a6fdfe21d37c8343e61bcaf997368e2d0a005fb2ea88ec198e3f8eeef4047` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |

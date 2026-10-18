@@ -7,7 +7,7 @@ Keep known image fragments and unmapped fallback bytes visible without inventing
 | Item | Value |
 |---|---|
 | Program identity | `derived-data-partial-v1` |
-| Model identity | `psm-model-sha256-v15-f03a313466e3047cd07eeda96d83368320fa2f7b00eea3e2d68c1325702756e2` |
+| Model identity | `psm-model-sha256-v16-c166a49021eea34fe524fcb687dcbdc3da150c20528379e39fd9f389599cc68d` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
@@ -22,11 +22,15 @@ Keep known image fragments and unmapped fallback bytes visible without inventing
 
 ## Provider-supplied source image mapping
 
-This section records only source metadata explicitly supplied to the build. Load bases describe the current image mapping; function anchors use module-relative entries when available.
+This section records only source metadata explicitly supplied to the build. Load bases describe the current image mapping; function anchors use module-relative entries when available. A whole image-set identity is withheld unless the provider also attests that this module list is exhaustive.
 
 | Target architecture | Image-set content ID |
 |---|---|
 | `x86_64-windows-msvc-v1` | `sha256:derived-data-identity-fixture` |
+
+| Module inventory completeness | Provider attested complete |
+|---|---|
+| yes |
 
 | Module identity | Image content ID | Current load base | Mapped size |
 |---|---|---:|---:|

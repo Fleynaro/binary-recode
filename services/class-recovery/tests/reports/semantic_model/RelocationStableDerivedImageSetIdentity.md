@@ -7,7 +7,7 @@ Derive a load-base-independent identity for two complete modules using every kno
 | Item | Value |
 |---|---|
 | Program identity | `relocation-stable-image-set-v1` |
-| Model identity | `psm-model-sha256-v15-4ed28b21baf80249b59677ab38418f9f507dd77fc03abd9b0a492baeaf93a551` |
+| Model identity | `psm-model-sha256-v16-616a90fcfd31ddb7c7d79e3487af9f337a04078f65cd80babd0c1fc55356334d` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
@@ -22,11 +22,15 @@ Derive a load-base-independent identity for two complete modules using every kno
 
 ## Provider-supplied source image mapping
 
-This section records only source metadata explicitly supplied to the build. Load bases describe the current image mapping; function anchors use module-relative entries when available.
+This section records only source metadata explicitly supplied to the build. Load bases describe the current image mapping; function anchors use module-relative entries when available. A whole image-set identity is withheld unless the provider also attests that this module list is exhaustive.
 
 | Target architecture | Image-set content ID |
 |---|---|
 | `x86_64-windows-msvc-v1` | `sha256:provider-image-set-v1` |
+
+| Module inventory completeness | Provider attested complete |
+|---|---|
+| yes |
 
 | Module identity | Image content ID | Current load base | Mapped size |
 |---|---|---:|---:|
@@ -54,7 +58,7 @@ Global DFG publishes a digest-only inventory of every mapped machine-data region
 | Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v2-227ebd39194a5960...` |
 | Exact known source-data identity | `psm-source-data-exact-sha256-v1-8064f7df775c874e...` |
 | Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-4238c8c661fb407c...` |
-| Derived complete image-set identity | `psm-derived-image-set-sha256-v1-efaf7ce78cbb0fac...` |
+| Derived complete image-set identity | `psm-derived-image-set-sha256-v2-22a9c06a22287444...` |
 | Known mapped bytes / regions / relocations | 96 B / 2 / 5 |
 | All provider-mapped modules fully covered | yes |
 

@@ -7,7 +7,7 @@ One Low P-code caller observes the same field layout through a direct helper, a 
 | Item | Value |
 |---|---|
 | Program identity | `S2.11_direct_indirect_inline_field_equivalence` |
-| Model identity | `psm-model-sha256-v15-9bdbc959fdfdfb91ceed1d5fcf31702e0447f2969df6d0b8dbf7dca61b7a1375` |
+| Model identity | `psm-model-sha256-v16-c89bec12d14a1bbfdfb71a74b7813e69e3dd137c1d25f1034a5396b2f6d92055` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |

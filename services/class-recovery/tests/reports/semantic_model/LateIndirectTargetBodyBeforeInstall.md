@@ -7,7 +7,7 @@ The CALLIND expression names a code address for which this program view has no i
 | Item | Value |
 |---|---|
 | Program identity | `late-indirect-body-v1` |
-| Model identity | `psm-model-sha256-v15-7c41a67b07547a1847b48edf72ccb6fe07b2b84bfb714ce17c111187ec1f01b4` |
+| Model identity | `psm-model-sha256-v16-af594499663bfe970b10e72513da73547473e5de2152c9d868b34c64feff85c0` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |

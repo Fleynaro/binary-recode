@@ -7,7 +7,7 @@ The same local callee body is invoked twice with distinct RCX inputs; each call'
 | Item | Value |
 |---|---|
 | Program identity | `two-callsite-identity-fixture-v1` |
-| Model identity | `psm-model-sha256-v15-029c570e5c191702ff8892f6b670ae36ff6b9617a4f25d3352a983aabb4dba0e` |
+| Model identity | `psm-model-sha256-v16-fbbd0ad8002f9c8303ef07883e164c1902928b96df2091dbfe15a824044ff352` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |

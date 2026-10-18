@@ -7,7 +7,7 @@ Retain a fully mapped image with an unresolved relocation while withholding a re
 | Item | Value |
 |---|---|
 | Program identity | `unknown-relocation-image-set-v1` |
-| Model identity | `psm-model-sha256-v15-0638dc3b7751d23ddc3567d66d961e263c21f07e6ae23b6c66bb2c2f311f3fd9` |
+| Model identity | `psm-model-sha256-v16-5f6e575f5470109e3dbb9e1645abfd37cabfee5276ece48d9ca2a57a77606d7d` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
@@ -22,11 +22,15 @@ Retain a fully mapped image with an unresolved relocation while withholding a re
 
 ## Provider-supplied source image mapping
 
-This section records only source metadata explicitly supplied to the build. Load bases describe the current image mapping; function anchors use module-relative entries when available.
+This section records only source metadata explicitly supplied to the build. Load bases describe the current image mapping; function anchors use module-relative entries when available. A whole image-set identity is withheld unless the provider also attests that this module list is exhaustive.
 
 | Target architecture | Image-set content ID |
 |---|---|
 | `x86_64-windows-msvc-v1` | `sha256:unknown-relocation-fixture` |
+
+| Module inventory completeness | Provider attested complete |
+|---|---|
+| yes |
 
 | Module identity | Image content ID | Current load base | Mapped size |
 |---|---|---:|---:|

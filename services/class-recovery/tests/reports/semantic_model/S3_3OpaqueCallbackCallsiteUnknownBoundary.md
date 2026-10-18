@@ -7,7 +7,7 @@ An opaque registration routine receives the same callback with two different obj
 | Item | Value |
 |---|---|
 | Program identity | `S3.3_opaque_callback_registry` |
-| Model identity | `psm-model-sha256-v15-1cd77186c60c28147bfadb6b097f458468c6248ce2e70974d3634e904af3702a` |
+| Model identity | `psm-model-sha256-v16-cebf9fcdf59c5ee0cd14eb4aa0a2b3320e83a0e1f56ca76c138893b1f14420c0` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |

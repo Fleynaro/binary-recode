@@ -7,7 +7,7 @@ Keep a fully mapped module unresolved when a known absolute relocation points ou
 | Item | Value |
 |---|---|
 | Program identity | `unmapped-relocation-target-v1` |
-| Model identity | `psm-model-sha256-v15-1288192fe62982bdfa37be581d7898a8b757cb6b5ea36e0c5559dd16f38d093d` |
+| Model identity | `psm-model-sha256-v16-3fe45103623dfb540aa185fc0bef2f19903c88a117dafbc4d04a00f46655b5c6` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
@@ -22,11 +22,15 @@ Keep a fully mapped module unresolved when a known absolute relocation points ou
 
 ## Provider-supplied source image mapping
 
-This section records only source metadata explicitly supplied to the build. Load bases describe the current image mapping; function anchors use module-relative entries when available.
+This section records only source metadata explicitly supplied to the build. Load bases describe the current image mapping; function anchors use module-relative entries when available. A whole image-set identity is withheld unless the provider also attests that this module list is exhaustive.
 
 | Target architecture | Image-set content ID |
 |---|---|
 | `x86_64-windows-msvc-v1` | `sha256:unmapped-relocation-fixture` |
+
+| Module inventory completeness | Provider attested complete |
+|---|---|
+| yes |
 
 | Module identity | Image content ID | Current load base | Mapped size |
 |---|---|---:|---:|

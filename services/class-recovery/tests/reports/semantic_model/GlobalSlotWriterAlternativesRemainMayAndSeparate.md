@@ -7,7 +7,7 @@ Two unrelated functions may store distinct object pointers into one global slot;
 | Item | Value |
 |---|---|
 | Program identity | `stress-global-slot-alternatives-v1` |
-| Model identity | `psm-model-sha256-v15-1f95849d91670351c7fd2f17d0711e2203828970394959408e14089f7a68b1c7` |
+| Model identity | `psm-model-sha256-v16-1f30f2306aeef0927640dd35998e568ef58dcb3c699671accebeb2cb99e2b93b` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |

@@ -7,7 +7,7 @@ Derive exact known-byte identity and a rebase-comparable complete-module identit
 | Item | Value |
 |---|---|
 | Program identity | `derived-data-identity-v1` |
-| Model identity | `psm-model-sha256-v15-ff80fe929ce71fdd4af686a1db8b642ba6f9ad698deb6f7d7a37e2a36a3cd434` |
+| Model identity | `psm-model-sha256-v16-a24872533e2967066fa23301c1f21def0395180d59584a4acc979e39d7605065` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
@@ -22,11 +22,15 @@ Derive exact known-byte identity and a rebase-comparable complete-module identit
 
 ## Provider-supplied source image mapping
 
-This section records only source metadata explicitly supplied to the build. Load bases describe the current image mapping; function anchors use module-relative entries when available.
+This section records only source metadata explicitly supplied to the build. Load bases describe the current image mapping; function anchors use module-relative entries when available. A whole image-set identity is withheld unless the provider also attests that this module list is exhaustive.
 
 | Target architecture | Image-set content ID |
 |---|---|
 | `x86_64-windows-msvc-v1` | `sha256:derived-data-identity-fixture` |
+
+| Module inventory completeness | Provider attested complete |
+|---|---|
+| yes |
 
 | Module identity | Image content ID | Current load base | Mapped size |
 |---|---|---:|---:|
@@ -53,7 +57,7 @@ Global DFG publishes a digest-only inventory of every mapped machine-data region
 | Global DFG inventory identity | `gdf-machine-data-inventory-sha256-v2-ca1e1aadd8a76145...` |
 | Exact known source-data identity | `psm-source-data-exact-sha256-v1-4fe65c92332d8f36...` |
 | Relocation-normalized identity | `psm-source-data-normalized-sha256-v1-5af1200c4b60c3c5...` |
-| Derived complete image-set identity | `psm-derived-image-set-sha256-v1-5e02dc50ac970a50...` |
+| Derived complete image-set identity | `psm-derived-image-set-sha256-v2-b5b11ca7e2f5bf6c...` |
 | Known mapped bytes / regions / relocations | 64 B / 1 / 1 |
 | All provider-mapped modules fully covered | yes |
 

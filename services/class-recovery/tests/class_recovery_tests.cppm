@@ -472,7 +472,8 @@ export [[nodiscard]] std::string render_semantic_model_report(
         !model.source_manifest.modules.empty()) {
         output << "## Provider-supplied source image mapping\n\n"
                   "This section records only source metadata explicitly supplied to the build. Load bases describe "
-                  "the current image mapping; function anchors use module-relative entries when available.\n\n"
+                  "the current image mapping; function anchors use module-relative entries when available. A whole "
+                  "image-set identity is withheld unless the provider also attests that this module list is exhaustive.\n\n"
                   "| Target architecture | Image-set content ID |\n|---|---|\n| `"
                << (model.source_manifest.target_architecture_identity
                        ? escape_markdown_table_cell(*model.source_manifest.target_architecture_identity)
@@ -481,7 +482,9 @@ export [[nodiscard]] std::string render_semantic_model_report(
                << (model.source_manifest.image_set_content_id
                        ? escape_markdown_table_cell(*model.source_manifest.image_set_content_id)
                        : std::string{"unknown"})
-               << "` |\n\n";
+               << "` |\n\n"
+               << "| Module inventory completeness | Provider attested complete |\n|---|---|\n| "
+               << (model.source_manifest.module_mapping_is_complete ? "yes" : "not attested") << " |\n\n";
         if (!model.source_manifest.modules.empty()) {
             output << "| Module identity | Image content ID | Current load base | Mapped size |\n"
                       "|---|---|---:|---:|\n";
@@ -2807,10 +2810,33 @@ export void verify_semantic_reports(
     return true;
 }
 
+/// Removes the schema-v26 exhaustive-module attestation to recreate the schema-v25 migration boundary.
+/// @param snapshot Deterministic schema-v26 JSON emitted by the current semantic snapshot encoder.
+/// @return Schema-v25 bytes with the newer completeness claim removed, or no value when the source is stale.
+export [[nodiscard]] std::optional<std::string> schema_v25_snapshot_from_v26(std::string snapshot) {
+    constexpr std::string_view schema_marker{"\"schema\":26"};
+    if (snapshot.find(schema_marker) == std::string::npos ||
+        !erase_json_property(snapshot, "module_mapping_is_complete"))
+        return std::nullopt;
+    const auto manifest_version = snapshot.find("\"manifest_version\":3");
+    if (manifest_version != std::string::npos)
+        snapshot.replace(manifest_version, std::string_view{"\"manifest_version\":3"}.size(),
+                         "\"manifest_version\":2");
+    const auto marker = snapshot.find(schema_marker);
+    snapshot.replace(marker, schema_marker.size(), "\"schema\":25");
+    return snapshot;
+}
+
 /// Removes the schema-v25 callback provenance field to recreate the immediately preceding schema-v24 contract.
-/// @param snapshot Deterministic schema-v25 JSON emitted by the current semantic snapshot encoder.
+/// @param snapshot Deterministic schema-v25 or schema-v26 JSON emitted by the current semantic snapshot encoder.
 /// @return Schema-v24 bytes when no callback relation requires the new field, or no value when unsafe to downgrade.
 export [[nodiscard]] std::optional<std::string> schema_v24_snapshot_from_v25(std::string snapshot) {
+    if (snapshot.find("\"schema\":26") != std::string::npos) {
+        auto schema_v25 = schema_v25_snapshot_from_v26(std::move(snapshot));
+        if (!schema_v25)
+            return std::nullopt;
+        snapshot = std::move(*schema_v25);
+    }
     constexpr std::string_view schema_marker{"\"schema\":25"};
     if (snapshot.find(schema_marker) == std::string::npos)
         return std::nullopt;
@@ -2835,7 +2861,8 @@ export [[nodiscard]] std::optional<std::string> schema_v24_snapshot_from_v25(std
 /// @param snapshot Deterministic schema-v24 or callback-free schema-v25 JSON emitted by the production encoder.
 /// @return Schema-v23 bytes with all earlier machine facts retained, or no value when conversion is unsafe.
 export [[nodiscard]] std::optional<std::string> schema_v23_snapshot_from_v24(std::string snapshot) {
-    if (snapshot.find("\"schema\":25") != std::string::npos) {
+    if (snapshot.find("\"schema\":26") != std::string::npos ||
+        snapshot.find("\"schema\":25") != std::string::npos) {
         auto schema_v24 = schema_v24_snapshot_from_v25(std::move(snapshot));
         if (!schema_v24)
             return std::nullopt;
@@ -2860,7 +2887,8 @@ export [[nodiscard]] std::optional<std::string> schema_v22_snapshot_from_v23(std
 /// @param snapshot Deterministic schema-v23 JSON emitted by the production semantic snapshot encoder.
 /// @return Schema-v20 bytes with durable node/edge/storage identities retained, or no value when stale.
 export [[nodiscard]] std::optional<std::string> schema_v20_snapshot_from_v21(std::string snapshot) {
-    if (snapshot.find("\"schema\":25") != std::string::npos ||
+    if (snapshot.find("\"schema\":26") != std::string::npos ||
+        snapshot.find("\"schema\":25") != std::string::npos ||
         snapshot.find("\"schema\":24") != std::string::npos ||
         snapshot.find("\"schema\":23") != std::string::npos) {
         auto schema_v22 = schema_v22_snapshot_from_v23(std::move(snapshot));
@@ -2896,7 +2924,8 @@ export [[nodiscard]] std::optional<std::string> schema_v20_snapshot_from_v21(std
 /// @param snapshot Deterministic schema-v22 through schema-v25 JSON emitted by the production encoder.
 /// @return Schema-v21 bytes with all source-body facts retained, or no value when the source shape is stale.
 export [[nodiscard]] std::optional<std::string> schema_v21_snapshot_from_v22(std::string snapshot) {
-    if (snapshot.find("\"schema\":25") != std::string::npos ||
+    if (snapshot.find("\"schema\":26") != std::string::npos ||
+        snapshot.find("\"schema\":25") != std::string::npos ||
         snapshot.find("\"schema\":24") != std::string::npos ||
         snapshot.find("\"schema\":23") != std::string::npos) {
         auto schema_v22 = schema_v22_snapshot_from_v23(std::move(snapshot));
@@ -2917,7 +2946,8 @@ export [[nodiscard]] std::optional<std::string> schema_v21_snapshot_from_v22(std
 /// @param snapshot Deterministic schema-v23, schema-v24, or callback-free schema-v25 JSON from the encoder.
 /// @return Schema-v22 bytes with the image-set field removed and its data contract marked version one.
 export [[nodiscard]] std::optional<std::string> schema_v22_snapshot_from_v23(std::string snapshot) {
-    if (snapshot.find("\"schema\":25") != std::string::npos ||
+    if (snapshot.find("\"schema\":26") != std::string::npos ||
+        snapshot.find("\"schema\":25") != std::string::npos ||
         snapshot.find("\"schema\":24") != std::string::npos) {
         auto schema_v23 = schema_v23_snapshot_from_v24(std::move(snapshot));
         if (!schema_v23)
@@ -2943,7 +2973,8 @@ export [[nodiscard]] std::optional<std::string> schema_v22_snapshot_from_v23(std
 /// schema-v21 through schema-v25 bytes whose newer provenance rows are first removed by the downgrade helpers.
 /// @return Schema-v19 bytes with module mappings retained and new identity fields removed, or no value when stale.
 export [[nodiscard]] std::optional<std::string> schema_v19_snapshot_from_v20(std::string snapshot) {
-    if (snapshot.find("\"schema\":25") != std::string::npos ||
+    if (snapshot.find("\"schema\":26") != std::string::npos ||
+        snapshot.find("\"schema\":25") != std::string::npos ||
         snapshot.find("\"schema\":24") != std::string::npos ||
         snapshot.find("\"schema\":23") != std::string::npos ||
         snapshot.find("\"schema\":22") != std::string::npos ||
@@ -2972,7 +3003,8 @@ export [[nodiscard]] std::optional<std::string> schema_v19_snapshot_from_v20(std
 /// @param snapshot Deterministic schema-v19 JSON emitted by the production semantic snapshot encoder.
 /// @return Schema-v18 bytes with all earlier fields retained, or no value when the source shape is stale.
 export [[nodiscard]] std::optional<std::string> schema_v18_snapshot_from_v19(std::string snapshot) {
-    if (snapshot.find("\"schema\":25") != std::string::npos ||
+    if (snapshot.find("\"schema\":26") != std::string::npos ||
+        snapshot.find("\"schema\":25") != std::string::npos ||
         snapshot.find("\"schema\":24") != std::string::npos ||
         snapshot.find("\"schema\":23") != std::string::npos ||
         snapshot.find("\"schema\":22") != std::string::npos ||
@@ -2999,7 +3031,8 @@ export [[nodiscard]] std::optional<std::string> schema_v18_snapshot_from_v19(std
 /// @param snapshot Deterministic schema-v19 JSON emitted by the production semantic snapshot encoder.
 /// @return Schema-v17 bytes with all pre-v18 fields retained, or no value when the source shape is stale.
 export [[nodiscard]] std::optional<std::string> schema_v17_snapshot_from_v18(std::string snapshot) {
-    if (snapshot.find("\"schema\":25") != std::string::npos ||
+    if (snapshot.find("\"schema\":26") != std::string::npos ||
+        snapshot.find("\"schema\":25") != std::string::npos ||
         snapshot.find("\"schema\":24") != std::string::npos ||
         snapshot.find("\"schema\":23") != std::string::npos ||
         snapshot.find("\"schema\":22") != std::string::npos ||
@@ -3027,7 +3060,8 @@ export [[nodiscard]] std::optional<std::string> schema_v17_snapshot_from_v18(std
 /// @param snapshot Deterministic schema-v19 JSON emitted by the production semantic snapshot encoder.
 /// @return Schema-v16 bytes with all prior fields retained, or no value when the source shape is stale.
 export [[nodiscard]] std::optional<std::string> schema_v16_snapshot_from_v17(std::string snapshot) {
-    if (snapshot.find("\"schema\":25") != std::string::npos ||
+    if (snapshot.find("\"schema\":26") != std::string::npos ||
+        snapshot.find("\"schema\":25") != std::string::npos ||
         snapshot.find("\"schema\":24") != std::string::npos ||
         snapshot.find("\"schema\":23") != std::string::npos ||
         snapshot.find("\"schema\":22") != std::string::npos ||
@@ -3658,7 +3692,7 @@ TEST(ClassRecoveryHypothesisTest, ReplacesAndRemovesSameTypeAndFieldLayoutHypoth
 
     const auto encoded = service->encode_snapshot(**applied);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":25"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":26"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->model_id, (*applied)->model_id);
@@ -3948,7 +3982,7 @@ TEST(ClassRecoveryIdentityTest, ModuleRelativeFunctionAnchorSurvivesLoadBaseRelo
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":25"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":26"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->source_manifest, (*first_model)->source_manifest);
@@ -4097,7 +4131,7 @@ TEST(ClassRecoveryIdentityTest, CapturesMappedSourceBodyBytesAndCoverage) {
 
     const auto encoded = service->encode_snapshot(*first);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":25"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":26"), std::string::npos);
     const auto schema_v21 = schema_v21_snapshot_from_v22(*encoded);
     ASSERT_TRUE(schema_v21) << "Schema-v21 compatibility must retain source-body facts while dropping only data provenance.";
     const auto decoded_v21 = service->decode_snapshot(*schema_v21);
@@ -4241,6 +4275,7 @@ TEST(ClassRecoveryIdentityTest, DerivesRelocationNormalizedModuleDataIdentity) {
         SemanticProgramSourceManifest source;
         source.target_architecture_identity = "x86_64-windows-msvc-v1";
         source.image_set_content_id = "sha256:derived-data-identity-fixture";
+        source.module_mapping_is_complete = true;
         source.modules.push_back(SemanticModuleImageMapping{
             "derived-data-image", "sha256:provider-image-id",
             recode::core::Address{recode::core::AddressSpaceId{"ram"}, base}, image_size});
@@ -4254,6 +4289,7 @@ TEST(ClassRecoveryIdentityTest, DerivesRelocationNormalizedModuleDataIdentity) {
     ASSERT_TRUE(second_model) << second_model.error().message;
     const auto& first_data = (*first_model)->data_manifest;
     const auto& second_data = (*second_model)->data_manifest;
+    ASSERT_EQ(first_data.manifest_version, 3U);
     ASSERT_EQ(first_data.snapshot_version, *first_image_revision);
     ASSERT_EQ(second_data.snapshot_version, *second_image_revision);
     ASSERT_EQ(first_data.regions.size(), 1U);
@@ -4279,14 +4315,24 @@ TEST(ClassRecoveryIdentityTest, DerivesRelocationNormalizedModuleDataIdentity) {
     ASSERT_TRUE(first_data.relocations.front().target_module_relative);
     EXPECT_EQ(*first_data.relocations.front().target_module_relative, 32U);
     EXPECT_TRUE(first_data.modules.front().identity_is_module_relative);
+    ASSERT_TRUE(first_data.derived_image_set_content_id);
+    EXPECT_EQ(first_data.derived_image_set_content_id, second_data.derived_image_set_content_id);
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":25"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":26"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->data_manifest, first_data)
-        << "Schema-v23 preserves exact digests, normalized IDs, coverage, and relocation coordinates.";
+        << "Schema-v26 preserves exact digests, normalized IDs, completeness attestation, and relocation coordinates.";
+    const auto schema_v25 = schema_v25_snapshot_from_v26(*encoded);
+    ASSERT_TRUE(schema_v25) << "The migration fixture must remove the exhaustive-module attestation.";
+    const auto decoded_v25 = service->decode_snapshot(*schema_v25);
+    ASSERT_TRUE(decoded_v25) << decoded_v25.error().message;
+    EXPECT_FALSE((*decoded_v25)->source_manifest.module_mapping_is_complete)
+        << "Legacy snapshots cannot recover provider evidence that was never stored.";
+    EXPECT_FALSE((*decoded_v25)->data_manifest.derived_image_set_content_id)
+        << "A legacy derived ID is withdrawn because its module list had no completeness attestation.";
     const auto schema_v22 = schema_v22_snapshot_from_v23(*encoded);
     ASSERT_TRUE(schema_v22);
     const auto decoded_v22 = service->decode_snapshot(*schema_v22);
@@ -4363,7 +4409,7 @@ TEST(ClassRecoveryIdentityTest, DerivesRelocationNormalizedModuleDataIdentity) {
         << "The SDK capture stores the metric-safe outcome bucket separately from the exact recode.result attribute.";
     EXPECT_TRUE(std::ranges::any_of(data_span->attributes, [](const telemetry::Field& field) {
         return field.key == "recode.result" && std::get_if<std::string>(&field.value) &&
-               *std::get_if<std::string>(&field.value) == "complete_image_coverage";
+               *std::get_if<std::string>(&field.value) == "complete_image_set_identity";
     }));
     EXPECT_TRUE(std::ranges::any_of(data_span->attributes, [](const telemetry::Field& field) {
         return field.key == "class_recovery.data_region_count" &&
@@ -4436,6 +4482,7 @@ TEST(ClassRecoveryIdentityTest, DerivesImageSetIdentityAcrossRelocationFormulaKi
         SemanticProgramSourceManifest source;
         source.target_architecture_identity = "x86_64-windows-msvc-v1";
         source.image_set_content_id = "sha256:provider-image-set-v1";
+        source.module_mapping_is_complete = true;
         source.modules = {
             SemanticModuleImageMapping{
                 "image-a", "sha256:provider-module-a",
@@ -4465,10 +4512,10 @@ TEST(ClassRecoveryIdentityTest, DerivesImageSetIdentityAcrossRelocationFormulaKi
     ASSERT_TRUE(second_model) << second_model.error().message;
     const auto& first_data = (*first_model)->data_manifest;
     const auto& second_data = (*second_model)->data_manifest;
-    ASSERT_EQ(first_data.manifest_version, 2U);
+    ASSERT_EQ(first_data.manifest_version, 3U);
     ASSERT_TRUE(first_data.derived_image_set_content_id);
     ASSERT_TRUE(second_data.derived_image_set_content_id);
-    EXPECT_TRUE(first_data.derived_image_set_content_id->starts_with("psm-derived-image-set-sha256-v1-"));
+    EXPECT_TRUE(first_data.derived_image_set_content_id->starts_with("psm-derived-image-set-sha256-v2-"));
     EXPECT_EQ(first_data.derived_image_set_content_id, second_data.derived_image_set_content_id)
         << "A stable image-set identity combines complete module digests by module-relative identity.";
     EXPECT_NE(first_data.content_id, second_data.content_id)
@@ -4490,6 +4537,30 @@ TEST(ClassRecoveryIdentityTest, DerivesImageSetIdentityAcrossRelocationFormulaKi
         return relocation.place_module_relative && relocation.target_module_identity &&
                relocation.target_module_relative;
     })) << "Every relocation place and target is anchored to a stable module RVA.";
+
+    // A legal image layout may reverse module address order after relocation; durable set identities stay semantic.
+    constexpr std::uint64_t reordered_a_base = 0x810000U;
+    constexpr std::uint64_t reordered_b_base = 0x720000U;
+    auto reordered_global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    const auto reordered_input = arithmetic_fixture(reordered_a_base + 0x30U);
+    const auto reordered_graph = reordered_global_dfg->build_function(reordered_input);
+    ASSERT_TRUE(reordered_graph) << reordered_graph.error().message;
+    auto [reordered_regions, reordered_relocations] = make_machine_data(reordered_a_base, reordered_b_base);
+    ASSERT_TRUE(reordered_global_dfg->replace_machine_data(std::move(reordered_regions),
+                                                           std::move(reordered_relocations)));
+    const auto reordered_model = service->build(*reordered_global_dfg, "relocation-stable-image-set-v1", {},
+                                                make_source_manifest(reordered_a_base, reordered_b_base));
+    ASSERT_TRUE(reordered_model) << reordered_model.error().message;
+    EXPECT_EQ((*reordered_model)->data_manifest.derived_image_set_content_id,
+              first_data.derived_image_set_content_id)
+        << "Image-set hashing follows stable module identity, not current base-address order.";
+    EXPECT_EQ((*reordered_model)->data_manifest.relocation_normalized_content_id,
+              first_data.relocation_normalized_content_id)
+        << "Normalized source-data identity remains stable when independent module mappings exchange order.";
+    ASSERT_EQ((*reordered_model)->functions.size(), 1U);
+    ASSERT_EQ((*first_model)->functions.size(), 1U);
+    EXPECT_EQ((*reordered_model)->functions.front().function_anchor,
+              (*first_model)->functions.front().function_anchor);
 
     // The digest must change when a normalized loader equation changes, even though the slot remains masked.
     auto changed_global_dfg = recode::services::global_dfg::make_global_dfg_service();
@@ -4529,7 +4600,7 @@ TEST(ClassRecoveryIdentityTest, DerivesImageSetIdentityAcrossRelocationFormulaKi
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":25"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":26"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->data_manifest, first_data);
@@ -4563,6 +4634,86 @@ TEST(ClassRecoveryIdentityTest, DerivesImageSetIdentityAcrossRelocationFormulaKi
     })) << "The telemetry stage reports bounded complete-module coverage without enumerating every row.";
 }
 
+/// Verifies complete bytes alone cannot turn an un-attested module subset into a whole image-set identity.
+/// Module-level digests remain valid because the one image is fully mapped, but the provider has not proved that
+/// no additional modules belong to the program. Adding that explicit evidence enables the set identity.
+TEST(ClassRecoveryIdentityTest, RequiresProviderAttestationForCompleteModuleInventory) {
+    telemetry::SpanCaptureScope spans;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    constexpr std::uint64_t base = 0xa10000U;
+    constexpr std::uint64_t image_size = 64U;
+    const auto input = arithmetic_fixture(base + 0x30U);
+    const auto graph = global_dfg->build_function(input);
+    ASSERT_TRUE(graph) << graph.error().message;
+
+    const GlobalDfgMachineDataRegion region{
+        recode::core::Address{recode::core::AddressSpaceId{"ram"}, base},
+        std::vector<std::uint8_t>(image_size, 0x6aU), true, false, false};
+    ASSERT_TRUE(global_dfg->replace_machine_data({region}));
+
+    SemanticProgramSourceManifest source;
+    source.target_architecture_identity = "x86_64-windows-msvc-v1";
+    source.modules.push_back(SemanticModuleImageMapping{
+        "possibly-partial-module-set", "sha256:complete-single-module",
+        recode::core::Address{recode::core::AddressSpaceId{"ram"}, base}, image_size});
+    const auto unattested_model = service->build(*global_dfg, "module-completeness-attestation-v1", {}, source);
+    ASSERT_TRUE(unattested_model) << unattested_model.error().message;
+    ASSERT_EQ((*unattested_model)->data_manifest.modules.size(), 1U);
+    EXPECT_TRUE((*unattested_model)->data_manifest.all_modules_fully_covered);
+    EXPECT_TRUE((*unattested_model)->data_manifest.modules.front().complete_image_coverage);
+    EXPECT_TRUE((*unattested_model)->data_manifest.modules.front().relocation_normalized_content_id);
+    EXPECT_FALSE((*unattested_model)->data_manifest.derived_image_set_content_id)
+        << "The complete module digest says nothing about whether the provider omitted another module.";
+
+    std::vector<SemanticReportFunction> report_functions{
+        SemanticReportFunction{input, *graph,
+                               "void inspect_unattested_module_set(void) { /* one mapped module, set unknown */ }",
+                               {region}, {}}};
+    verify_semantic_reports(*global_dfg, "UnattestedModuleInventoryKeepsImageSetIdentityUnresolved",
+                            "Withhold a whole-image-set identity until the provider attests that every module is "
+                            "represented, while preserving the complete digest for the one mapped module.",
+                            report_functions, **unattested_model,
+                            {"The mapped module has exact complete byte coverage.",
+                             "The provider has not attested that the module list covers the complete image set."},
+                            {}, {"A module-level digest is not presented as a whole-program identity."});
+
+    source.module_mapping_is_complete = true;
+    const auto complete_model = service->build(*global_dfg, "module-completeness-attestation-v1", {}, source);
+    ASSERT_TRUE(complete_model) << complete_model.error().message;
+    ASSERT_TRUE((*complete_model)->data_manifest.derived_image_set_content_id);
+    EXPECT_TRUE((*complete_model)->data_manifest.derived_image_set_content_id->starts_with(
+        "psm-derived-image-set-sha256-v2-"));
+    EXPECT_NE((*complete_model)->model_id, (*unattested_model)->model_id)
+        << "Provider completeness is semantic identity input, not display-only metadata.";
+
+    auto revoked_attestation = **complete_model;
+    revoked_attestation.source_manifest.module_mapping_is_complete = false;
+    EXPECT_FALSE(service->encode_snapshot(revoked_attestation))
+        << "Snapshot validation must reject a whole-set ID whose required provider evidence was removed.";
+
+    SemanticProgramSourceManifest impossible_empty_set;
+    impossible_empty_set.module_mapping_is_complete = true;
+    const auto empty_set_model = service->build(*global_dfg, "empty-complete-image-set-v1", {}, impossible_empty_set);
+    EXPECT_FALSE(empty_set_model)
+        << "A provider cannot attest an exhaustive module mapping while supplying no module mappings.";
+
+    const auto data_span = std::ranges::find(spans.spans(), "class_recovery.build_machine_data_manifest",
+                                             &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(data_span, spans.spans().end());
+    EXPECT_TRUE(std::ranges::any_of(data_span->attributes, [](const telemetry::Field& field) {
+        return field.key == "class_recovery.derived_image_set_identity_available" &&
+               std::get_if<bool>(&field.value) && !*std::get_if<bool>(&field.value);
+    })) << "The span exposes that full per-module bytes alone did not justify a whole-set identity.";
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.build_machine_data_manifest" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                   return field.key == "class_recovery.derived_image_set_identity_available" &&
+                          std::get_if<bool>(&field.value) && *std::get_if<bool>(&field.value);
+               });
+    })) << "A provider-attested complete set publishes the corresponding bounded span outcome.";
+}
+
 /// Verifies an unknown relocation formula cannot be promoted to a stable derived image identity.
 /// Complete bytes are insufficient when a masked loader slot has no stable target/formula to normalize.
 TEST(ClassRecoveryIdentityTest, UnknownRelocationKeepsImageSetIdentityUnresolved) {
@@ -4586,6 +4737,7 @@ TEST(ClassRecoveryIdentityTest, UnknownRelocationKeepsImageSetIdentityUnresolved
     SemanticProgramSourceManifest source;
     source.target_architecture_identity = "x86_64-windows-msvc-v1";
     source.image_set_content_id = "sha256:unknown-relocation-fixture";
+    source.module_mapping_is_complete = true;
     source.modules.push_back(SemanticModuleImageMapping{
         "unknown-relocation-image", "sha256:unknown-relocation-module",
         recode::core::Address{recode::core::AddressSpaceId{"ram"}, base}, image_size});
@@ -4641,6 +4793,7 @@ TEST(ClassRecoveryIdentityTest, UnmappedRelocationTargetKeepsImageSetIdentityUnr
     SemanticProgramSourceManifest source;
     source.target_architecture_identity = "x86_64-windows-msvc-v1";
     source.image_set_content_id = "sha256:unmapped-relocation-fixture";
+    source.module_mapping_is_complete = true;
     source.modules.push_back(SemanticModuleImageMapping{
         "mapped-place-image", "sha256:mapped-place-module",
         recode::core::Address{recode::core::AddressSpaceId{"ram"}, base}, image_size});
@@ -5013,7 +5166,7 @@ TEST(ClassRecoverySnapshotTest, PersistsInspectableFunctionMachineProfiles) {
 
     const auto encoded = service->encode_snapshot(**model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":25"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":26"), std::string::npos);
     EXPECT_NE(encoded->find("\"calling_convention_profile\""), std::string::npos);
     EXPECT_NE(encoded->find("\"machine_effect_profile\""), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
@@ -5109,7 +5262,7 @@ TEST(ClassRecoverySnapshotTest, PersistsAndValidatesBuildPolicyManifest) {
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":25"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":26"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     ASSERT_TRUE((*decoded)->build_policy_manifest);
@@ -5453,7 +5606,7 @@ TEST(ClassRecoveryGuardContextIntegration, KeepsTypedDiscriminatorAtomsFunctionS
     EXPECT_EQ(reloaded.guard_alternatives.front().predicates.front().controlling_edge,
               reloaded.typed_predicates.front().controlling_edge);
 
-    EXPECT_NE(encoded->find("\"schema\":25"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":26"), std::string::npos);
     const auto schema_v12 = schema_v12_snapshot_from_v17(*encoded);
     ASSERT_TRUE(schema_v12);
     const auto decoded_v12 = service->decode_snapshot(*schema_v12);
@@ -5703,7 +5856,7 @@ TEST(ClassRecoveryGuardContextIntegration, RetainsMaskedGuardOperandAndConstantM
 
     const auto encoded = service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":25"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":26"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     const auto& restored = (*decoded)->contexts[field->context_id];
@@ -5838,7 +5991,7 @@ TEST(ClassRecoveryAddressExpressionIntegration, ReplacingThunkDeltaRebasesFields
 
     const auto before_snapshot = service->encode_snapshot(*before_model);
     ASSERT_TRUE(before_snapshot) << before_snapshot.error().message;
-    EXPECT_NE(before_snapshot->find("\"schema\":25"), std::string::npos);
+    EXPECT_NE(before_snapshot->find("\"schema\":26"), std::string::npos);
     const auto before_decoded = service->decode_snapshot(*before_snapshot);
     ASSERT_TRUE(before_decoded) << before_decoded.error().message;
     EXPECT_EQ((*before_decoded)->model_id, before_model->model_id)
@@ -6144,7 +6297,7 @@ TEST(ClassRecoveryAddressExpressionIntegration, ComposesAdjustorDeltaAcrossCallA
 
     const auto before_snapshot = service->encode_snapshot(*before_model);
     ASSERT_TRUE(before_snapshot) << before_snapshot.error().message;
-    EXPECT_NE(before_snapshot->find("\"schema\":25"), std::string::npos);
+    EXPECT_NE(before_snapshot->find("\"schema\":26"), std::string::npos);
     const auto before_decoded = service->decode_snapshot(*before_snapshot);
     ASSERT_TRUE(before_decoded) << before_decoded.error().message;
     EXPECT_TRUE(std::ranges::any_of((*before_decoded)->fields, [&](const auto& field) {

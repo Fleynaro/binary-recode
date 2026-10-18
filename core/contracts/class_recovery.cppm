@@ -182,6 +182,8 @@ struct SemanticProgramSourceManifest final {
     std::optional<std::string> target_architecture_identity;
     /// Content identity of the complete mapped image set, absent when only individual module IDs are available.
     std::optional<std::string> image_set_content_id;
+    /// True only when the provider enumerated every module belonging to this source image set.
+    bool module_mapping_is_complete{};
     /// Canonically ordered module mappings; load bases describe this generation and are excluded from content IDs.
     std::vector<SemanticModuleImageMapping> modules;
 
@@ -268,7 +270,8 @@ struct SemanticModuleDataIdentity final {
 
 /// Aggregates exact and relocation-normalized Global DFG machine data without retaining source bytes.
 struct SemanticProgramDataManifest final {
-    /// Digest inventory contract version; zero is absent, one is schema v22, and two adds a derived image-set ID.
+    /// Digest inventory contract version; zero is absent, one is schema v22, two is legacy v23, and three requires
+    /// explicit exhaustive module-mapping evidence before publishing a derived image-set identity.
     std::uint32_t manifest_version{};
     /// Global DFG image revision captured by the function inventory used for this semantic build.
     std::uint64_t snapshot_version{};
@@ -295,9 +298,10 @@ struct SemanticProgramDataManifest final {
     friend bool operator==(const SemanticProgramDataManifest&, const SemanticProgramDataManifest&) = default;
 };
 
-/// Validates bounded module identities and non-overlapping address ranges in canonical order.
+/// Validates bounded module identities, non-overlapping ranges, and nonempty exhaustive-inventory attestations.
 /// @param manifest Source image facts supplied to a semantic-model build or loaded from a snapshot.
-/// @return True when optional identities and every module mapping are valid and deterministically ordered.
+/// @return True when optional identities and every module mapping are valid, deterministically ordered, and any
+///         complete-inventory claim has at least one declared module.
 inline bool semantic_program_source_manifest_is_valid(const SemanticProgramSourceManifest& manifest) {
     constexpr std::size_t maximum_module_count = 4096U;
     constexpr std::size_t maximum_identity_bytes = 256U;
@@ -306,7 +310,8 @@ inline bool semantic_program_source_manifest_is_valid(const SemanticProgramSourc
           manifest.target_architecture_identity->size() > maximum_identity_bytes)) ||
         (manifest.image_set_content_id &&
          (manifest.image_set_content_id->empty() || manifest.image_set_content_id->size() > maximum_identity_bytes)) ||
-        manifest.modules.size() > maximum_module_count)
+        manifest.modules.size() > maximum_module_count ||
+        (manifest.module_mapping_is_complete && manifest.modules.empty()))
         return false;
 
     std::set<std::string, std::less<>> module_identities;
@@ -394,15 +399,15 @@ inline bool semantic_program_data_manifest_is_valid(
                !data.all_modules_fully_covered;
 
     // The Global DFG identity versions, row budgets, and module count are the compatibility boundary for durable data.
-    if ((data.manifest_version != 1U && data.manifest_version != 2U) ||
+    if ((data.manifest_version != 1U && data.manifest_version != 2U && data.manifest_version != 3U) ||
         !semantic_digest_label_is_valid(data.global_dfg_content_id, "gdf-machine-data-inventory-sha256-v2-") ||
         !semantic_digest_label_is_valid(data.content_id, "psm-source-data-exact-sha256-v1-") ||
         !semantic_digest_label_is_valid(data.relocation_normalized_content_id,
                                         "psm-source-data-normalized-sha256-v1-") ||
-        (data.manifest_version == 1U && data.derived_image_set_content_id) ||
+        (data.manifest_version < 3U && data.derived_image_set_content_id) ||
         (data.derived_image_set_content_id &&
          !semantic_digest_label_is_valid(*data.derived_image_set_content_id,
-                                         "psm-derived-image-set-sha256-v1-")) ||
+                                         "psm-derived-image-set-sha256-v2-")) ||
         data.regions.size() > maximum_machine_data_rows || data.relocations.size() > maximum_machine_data_rows ||
         data.modules.size() != source_manifest.modules.size() || data.modules.size() > maximum_module_count)
         return false;
@@ -561,10 +566,11 @@ inline bool semantic_program_data_manifest_is_valid(
     const bool all_modules_covered = !data.modules.empty() && complete_module_count == data.modules.size();
     if (data.all_modules_fully_covered != all_modules_covered)
         return false;
-    if (data.manifest_version == 1U)
+    if (data.manifest_version < 3U)
         return !data.derived_image_set_content_id;
 
-    const bool stable_complete_image_set = source_manifest.target_architecture_identity && all_modules_covered &&
+    const bool stable_complete_image_set = source_manifest.module_mapping_is_complete &&
+        source_manifest.target_architecture_identity && all_modules_covered &&
         std::ranges::all_of(data.modules, [](const SemanticModuleDataIdentity& module) {
             return module.identity_is_module_relative && module.relocation_normalized_content_id.has_value();
         });

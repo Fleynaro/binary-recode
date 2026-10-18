@@ -423,7 +423,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                       ? Json(*module.relocation_normalized_content_id) : Json(nullptr)},
                  {"identity_is_module_relative", module.identity_is_module_relative}});
 
-    Json root{{"schema", 25U},
+    Json root{{"schema", 26U},
               {"model_id", model.model_id},
               {"program_identity", model.program_identity},
               {"source_manifest",
@@ -433,6 +433,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                     {"image_set_content_id", model.source_manifest.image_set_content_id
                                                   ? Json(*model.source_manifest.image_set_content_id)
                                                   : Json(nullptr)},
+                    {"module_mapping_is_complete", model.source_manifest.module_mapping_is_complete},
                     {"modules", Json::array()}}},
               {"complete", model.complete},
               {"target_snapshot_version", model.target_snapshot_version},
@@ -1760,7 +1761,8 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                   root.value("schema", 0U) != 18U && root.value("schema", 0U) != 19U &&
                                   root.value("schema", 0U) != 20U && root.value("schema", 0U) != 21U &&
                                   root.value("schema", 0U) != 22U && root.value("schema", 0U) != 23U &&
-                                  root.value("schema", 0U) != 24U && root.value("schema", 0U) != 25U))
+                                  root.value("schema", 0U) != 24U && root.value("schema", 0U) != 25U &&
+                                  root.value("schema", 0U) != 26U))
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Semantic snapshot schema is missing or unsupported"));
     try {
@@ -1772,7 +1774,8 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
             if (!root.contains("source_manifest") || !root.at("source_manifest").is_object() ||
                 !root.at("source_manifest").contains("target_architecture_identity") ||
                 !root.at("source_manifest").contains("image_set_content_id") ||
-                !root.at("source_manifest").contains("modules"))
+                !root.at("source_manifest").contains("modules") ||
+                (schema >= 26U && !root.at("source_manifest").contains("module_mapping_is_complete")))
                 return std::unexpected(Error::make(
                     DiagnosticCode::invalid_argument,
                     "Schema-v19 semantic snapshots require an explicit source-manifest section"));
@@ -1782,6 +1785,9 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                     source.at("target_architecture_identity").get<std::string>();
             if (!source.at("image_set_content_id").is_null())
                 model.source_manifest.image_set_content_id = source.at("image_set_content_id").get<std::string>();
+            if (schema >= 26U)
+                model.source_manifest.module_mapping_is_complete =
+                    source.at("module_mapping_is_complete").get<bool>();
             for (const auto& row : source.at("modules"))
                 model.source_manifest.modules.push_back(SemanticModuleImageMapping{
                     row.at("identity").get<std::string>(), row.at("image_content_id").get<std::string>(),
@@ -1813,6 +1819,10 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 if (!data.at("derived_image_set_content_id").is_null())
                     model.data_manifest.derived_image_set_content_id =
                         data.at("derived_image_set_content_id").get<std::string>();
+                // Older snapshots did not record that the provider's module list was exhaustive. Their derived
+                // digest described the listed mappings only, so migration withdraws the stronger whole-set claim.
+                if (schema < 26U)
+                    model.data_manifest.derived_image_set_content_id.reset();
             }
             model.data_manifest.mapped_byte_count = data.at("mapped_byte_count").get<std::uint64_t>();
             model.data_manifest.all_modules_fully_covered = data.at("all_modules_fully_covered").get<bool>();

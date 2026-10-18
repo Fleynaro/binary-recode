@@ -7,7 +7,7 @@ A read-only callback registry has a pointer-at-zero and a code-pointer slot, so 
 | Item | Value |
 |---|---|
 | Program identity | `S2.4_callback_table_false_positive` |
-| Model identity | `psm-model-sha256-v15-5a0c18cd8a245aa7cd7c5ec52a11db9bfcc559283330ce455a7b79f3bdaf7593` |
+| Model identity | `psm-model-sha256-v16-286a074eece38c5aab42f4b000b6c9969e430c63196ea2b06479acf01b246173` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |

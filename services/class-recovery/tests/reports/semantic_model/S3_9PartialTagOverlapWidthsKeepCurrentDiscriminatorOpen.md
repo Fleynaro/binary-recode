@@ -7,7 +7,7 @@ Three independent fixtures write one, two, or four bytes beginning at tag byte +
 | Item | Value |
 |---|---|
 | Program identity | `stress-partial-tag-overlap-widths-v1` |
-| Model identity | `psm-model-sha256-v15-bb394d1a9dd8a9a3b65c3dfb1369c22d31d0d0f5e6817dd87042cb79dd10fe0d` |
+| Model identity | `psm-model-sha256-v16-8ce8d74b38de2740e854d199ed35c9d8283281e7656df5f53bba1645c6c63f40` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
