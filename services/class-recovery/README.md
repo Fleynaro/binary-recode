@@ -31,7 +31,10 @@ intended to support later type and semantic-tag consumers as well.
   rebasing, hidden sret versus receiver storage, and rejection of an unassigned register as a formal input.
   The S1.15 lifetime fixture reuses a frame slot across an unknown-effect boundary, follows a stack address published
   in global storage into another function, and proves that an RSP-based receiver spill is not merged with the
-  receiver's field view. Paired reports include DFG traversals and verify the fixture omits RBP.
+  receiver's field view. The S1.16 decoy fixture independently reads matching Account and Car fields, then passes both
+  origins through one untyped helper at separate callsites and through a PHI-selected pointer. It checks that owner
+  groups stay separate while their measured layout shape is shared, and that layout compatibility never becomes
+  nominal type or object identity. Paired reports retain the matched call routes and source provenance.
 - [Parent services directory](../README.md) owns CMake service registration and shared build dependencies.
 - [Global DFG](../global_dfg/README.md) owns Low P-code graph construction, CFG/SSA, and interprocedural traversal.
 - [CMake target](CMakeLists.txt) defines ReCode::ClassRecovery; [build.bat](build.bat) selects the focused

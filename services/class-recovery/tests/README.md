@@ -91,6 +91,11 @@ documentation-only oracles and are never passed to the analyzer.
   through a global pointer slot and follows it into a second function, and keeps an RCX receiver spill separate from
   its +0x20 pointee field. Its paired semantic and raw graph reports include traversals and verify frame-pointer
   omission.
+- [class_recovery_decoy_integration_tests.cppm](class_recovery_decoy_integration_tests.cppm) completes the S1.16
+  shared-helper negative case: independent Account and Car readers observe the same +0x10/8B slot, yielding distinct
+  owner groups and one shared layout shape. Both origins then reach one untyped reader through separate callsites and
+  through a real two-edge PHI. Resolver, relation, traversal, and paired-report assertions preserve source provenance
+  without promoting layout compatibility to SameType or SameObject.
 - [class_recovery_dispatch_integration_tests.cppm](class_recovery_dispatch_integration_tests.cppm) verifies a
   covariant pointer return through a secondary-base thunk. The non-null path receives the `+0x10` view adjustment,
   the null path reaches the merge unchanged, and the caller's `+0x08` field read is traced from the thunk result.

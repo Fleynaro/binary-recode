@@ -1,0 +1,818 @@
+// Module purpose: This module tests the Program Semantic Model's negative type-equality contract when distinct
+// same-shaped machine objects flow through one untyped helper or a PHI-selected helper argument. It uses only Low
+// P-code and the public Global DFG and semantic-model services; source declarations exist solely to explain the
+// machine fixture in paired reports.
+module;
+
+#include <gtest/gtest.h>
+
+export module recode.service.class_recovery.decoy_integration_tests;
+
+import std;
+import recode.core.abi_calling_convention;
+import recode.core.address;
+import recode.core.address_space;
+import recode.core.contracts.class_recovery;
+import recode.core.contracts.global_dfg;
+import recode.core.flow;
+import recode.core.function;
+import recode.core.instruction;
+import recode.core.pcode;
+import recode.core.pcode_opcode;
+import recode.core.storage_location;
+import recode.service.class_recovery;
+import recode.service.class_recovery.tests;
+import recode.service.class_recovery.fixture_oracle;
+import recode.service.global_dfg;
+import global_dfg.report_generator;
+import global_dfg.test_support;
+
+namespace recode::services::class_recovery::decoy_integration_tests {
+
+using namespace recode::core::contracts;
+using recode::core::Address;
+using recode::core::AddressSpaceId;
+using recode::core::FlowInfo;
+using recode::core::FlowKind;
+using recode::core::FunctionKey;
+using recode::core::PcodeOpcode;
+using recode::core::StorageLocation;
+using recode::services::class_recovery::tests::SemanticReportFunction;
+using recode::services::class_recovery::tests::verify_semantic_reports;
+using namespace recode::services::class_recovery::tests::fixture_oracle;
+using recode::services::global_dfg::tests::branch_flow;
+using recode::services::global_dfg::tests::conditional_flow;
+using recode::services::global_dfg::tests::function_input;
+using recode::services::global_dfg::tests::instruction;
+using recode::services::global_dfg::tests::memory_space;
+using recode::services::global_dfg::tests::microsoft_x64_test_profile;
+using recode::services::global_dfg::tests::operation;
+using recode::services::global_dfg::tests::return_flow;
+using recode::services::global_dfg::tests::storage;
+
+/// Finds a graph value by its exact kind and storage slice, preventing same-width values from being confused.
+/// @param graph Immutable local graph that owns the requested SSA values.
+/// @param kind Required local-entry, PHI, or operation-output role.
+/// @param location Exact address-space-qualified storage interval assigned to the value.
+/// @return Matching value row, or null when Low P-code construction did not materialize the requested value.
+[[nodiscard]] const GlobalDfgValue* find_value(
+    const GlobalDfgLocalGraph& graph, GlobalDfgValueKind kind, const StorageLocation& location) {
+    const auto found = std::ranges::find_if(graph.values, [&](const GlobalDfgValue& value) {
+        return value.kind == kind && value.storage == std::optional<StorageLocation>{location};
+    });
+    return found == graph.values.end() ? nullptr : &*found;
+}
+
+/// Finds one Low P-code operation by its exact instruction address and opcode.
+/// @param graph Immutable graph containing the machine operation.
+/// @param address Instruction address from the fixture definition.
+/// @param opcode Canonical opcode expected at that instruction.
+/// @return Matching operation row, or null if graph construction did not preserve the anchor.
+[[nodiscard]] const GlobalDfgOperation* find_operation(
+    const GlobalDfgLocalGraph& graph, std::uint64_t address, PcodeOpcode opcode) {
+    const auto found = std::ranges::find_if(graph.operations, [&](const GlobalDfgOperation& candidate) {
+        return candidate.instruction_address == Address{AddressSpaceId{"ram"}, address} &&
+               candidate.low_pcode.opcode == opcode;
+    });
+    return found == graph.operations.end() ? nullptr : &*found;
+}
+
+/// Finds a direct call boundary at one machine instruction and target entry.
+/// @param graph Caller graph that owns the call site.
+/// @param instruction_address Exact machine address of the call instruction.
+/// @param target_entry Direct callee entry address encoded by the P-code and flow facts.
+/// @return Matching boundary row, or null when the graph has no such resolved call edge.
+[[nodiscard]] const GlobalDfgCallBoundary* find_direct_call(
+    const GlobalDfgLocalGraph& graph, std::uint64_t instruction_address, std::uint64_t target_entry) {
+    const auto found = std::ranges::find_if(graph.call_boundaries, [&](const GlobalDfgCallBoundary& boundary) {
+        if (boundary.direct_target != target_entry)
+            return false;
+        return find_operation(graph, instruction_address, PcodeOpcode::call) != nullptr &&
+               std::ranges::any_of(graph.operations, [&](const GlobalDfgOperation& operation_record) {
+                   return operation_record.id == boundary.operation &&
+                          operation_record.instruction_address == Address{AddressSpaceId{"ram"}, instruction_address};
+               });
+    });
+    return found == graph.call_boundaries.end() ? nullptr : &*found;
+}
+
+/// Builds one field-reading body reused for typed readers and the untyped helper.
+/// @param name Function identity shown in the machine graph and its report-only source sketch.
+/// @param entry Function entry address used to qualify Low P-code operations and temporary storage.
+/// @param profile Established Microsoft x64 register mapping used for the helper's RCX pointer input.
+/// @return Machine-only function graph that returns one eight-byte LOAD at receiver offset +0x10 in RAX.
+/// @pre The profile identifies RCX as the helper's first pointer-sized argument.
+/// @post No source-language type or prototype metadata is added to the machine graph, even for typed report names.
+[[nodiscard]] GlobalDfgFunctionInput machine_field_reader(
+    std::string name, std::uint64_t entry, const recode::core::AbiCallingConventionProfile& profile) {
+    const auto address = storage("unique", entry + 0x100U, 8U);
+    const auto value = storage("unique", entry + 0x108U, 8U);
+    auto input = function_input(name, "ram", entry, {
+        recode::services::global_dfg::tests::one_operation_instruction(name, "ram", entry,
+            operation(PcodeOpcode::int_add, address,
+                      {storage("register", 0x08U, 8U), storage("const", 0x10U, 8U)})),
+        recode::services::global_dfg::tests::one_operation_instruction(name, "ram", entry + 1U,
+            operation(PcodeOpcode::load, value,
+                      {storage("const", 1U, 8U), address}, memory_space("ram"))),
+        recode::services::global_dfg::tests::one_operation_instruction(name, "ram", entry + 2U,
+            operation(PcodeOpcode::copy, storage("register", 0x00U, 8U), {value})),
+        recode::services::global_dfg::tests::one_operation_instruction(name, "ram", entry + 3U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+    input.calling_convention_profile = profile;
+    return input;
+}
+
+/// Emits a direct CALL with the explicit continuation required for ABI-sensitive argument resolution.
+/// @param caller Name of the function whose instruction stream owns the call.
+/// @param address Machine address of this call instruction.
+/// @param target Entry address of the known helper body.
+/// @return Low P-code call instruction and direct-call flow with a fallthrough continuation.
+/// @pre The target body is included in the same Global DFG build batch.
+/// @post Argument locations remain demand-driven ABI facts rather than fabricated call operands.
+[[nodiscard]] recode::core::Instruction direct_helper_call(
+    std::string_view caller, std::uint64_t address, std::uint64_t target) {
+    FlowInfo flow;
+    flow.kind = FlowKind::call;
+    flow.target = Address{AddressSpaceId{"ram"}, target};
+    flow.has_fallthrough = true;
+    return instruction(caller, Address{AddressSpaceId{"ram"}, address},
+                       {operation(PcodeOpcode::call, std::nullopt, {storage("const", target, 8U)})},
+                       std::move(flow));
+}
+
+/// Builds a caller that sends distinct Account and Car sources through typed readers and one untyped helper.
+/// @param entry Caller entry address used to qualify the two argument origins and call instructions.
+/// @param account_entry Direct target address of the Account field reader.
+/// @param car_entry Direct target address of the Car field reader.
+/// @param helper_entry Direct target address of the shared generic field reader.
+/// @param profile Established ABI used to model RCX, RDX, and call argument bindings.
+/// @return Machine-only body that sends each separately rooted object through its matching reader and both through
+///         the same generic helper.
+[[nodiscard]] GlobalDfgFunctionInput two_object_helper_dispatch(
+    std::uint64_t entry, std::uint64_t account_entry, std::uint64_t car_entry, std::uint64_t helper_entry,
+    const recode::core::AbiCallingConventionProfile& profile) {
+    const std::string name{"s1_16_two_object_helper_dispatch"};
+    auto input = function_input(name, "ram", entry, {
+        instruction(name, Address{AddressSpaceId{"ram"}, entry}, {
+            // These SSA snapshots materialize the two ABI input sources before the helper calls begin.
+            operation(PcodeOpcode::copy, storage("unique", entry + 0x100U, 8U),
+                      {storage("register", 0x08U, 8U)}),
+            operation(PcodeOpcode::copy, storage("unique", entry + 0x108U, 8U),
+                      {storage("register", 0x10U, 8U)}),
+        }),
+        direct_helper_call(name, entry + 1U, account_entry),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 2U}, {
+            // Restore the Car pointer from its saved SSA value after the Account call's volatile-register boundary.
+            operation(PcodeOpcode::copy, storage("register", 0x08U, 8U),
+                      {storage("unique", entry + 0x108U, 8U)}),
+        }),
+        direct_helper_call(name, entry + 3U, car_entry),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 4U}, {
+            // Re-select Account for the first generic invocation so each context has an explicit caller value.
+            operation(PcodeOpcode::copy, storage("register", 0x08U, 8U),
+                      {storage("unique", entry + 0x100U, 8U)}),
+        }),
+        direct_helper_call(name, entry + 5U, helper_entry),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 6U}, {
+            // Re-select Car for the second generic invocation, retaining separate source provenance.
+            operation(PcodeOpcode::copy, storage("register", 0x08U, 8U),
+                      {storage("unique", entry + 0x108U, 8U)}),
+        }),
+        direct_helper_call(name, entry + 7U, helper_entry),
+        recode::services::global_dfg::tests::one_operation_instruction(name, "ram", entry + 8U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+    input.calling_convention_profile = profile;
+    return input;
+}
+
+/// Builds an actual branch join that selects Account or Car before invoking the same generic helper.
+/// @param entry Caller entry address used to qualify the selector, branch blocks, and join values.
+/// @param helper_entry Direct target address of the shared generic field reader.
+/// @param profile Established Microsoft x64 ABI used by both pointer inputs and the helper call.
+/// @return Machine-only body with two predecessor-edge-specific pointer alternatives at a real SSA PHI.
+/// @post The source choice is not converted into a type equality; each incoming route keeps its own guard context.
+[[nodiscard]] GlobalDfgFunctionInput phi_object_helper_dispatch(
+    std::uint64_t entry, std::uint64_t helper_entry,
+    const recode::core::AbiCallingConventionProfile& profile) {
+    const std::string name{"s1_16_phi_object_helper_dispatch"};
+    const auto condition = storage("unique", entry + 0x100U, 1U);
+    const auto selected = storage("unique", entry + 0x108U, 8U);
+    constexpr std::uint64_t account_path = 1U;
+    constexpr std::uint64_t car_path = 0x10U;
+    constexpr std::uint64_t join = 0x20U;
+    auto input = function_input(name, "ram", entry, {
+        instruction(name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::int_equal, condition,
+                      {storage("register", 0x40U, 8U), storage("const", 1U, 8U)}),
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", entry + car_path, 8U), condition}),
+        }, conditional_flow("ram", entry + car_path)),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + account_path}, {
+            operation(PcodeOpcode::copy, selected, {storage("register", 0x08U, 8U)}),
+            operation(PcodeOpcode::branch, std::nullopt,
+                      {storage("const", entry + join, 8U)}),
+        }, branch_flow("ram", entry + join)),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + car_path}, {
+            operation(PcodeOpcode::copy, selected, {storage("register", 0x10U, 8U)}),
+            operation(PcodeOpcode::branch, std::nullopt,
+                      {storage("const", entry + join, 8U)}),
+        }, branch_flow("ram", entry + join)),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + join}, {
+            operation(PcodeOpcode::copy, storage("register", 0x08U, 8U), {selected}),
+        }),
+        direct_helper_call(name, entry + join + 1U, helper_entry),
+        recode::services::global_dfg::tests::one_operation_instruction(name, "ram", entry + join + 2U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+    input.calling_convention_profile = profile;
+    return input;
+}
+
+/// Finds the machine COPY source behind a value returned by the call-input resolver.
+/// @param graph Caller graph that owns the resolved actual value.
+/// @param value_id Stable local SSA ID returned for the caller-side argument state.
+/// @return The sole source value of a defining COPY, or no value if the route is not that exact shape.
+[[nodiscard]] std::optional<GlobalDfgId> copied_source(
+    const GlobalDfgLocalGraph& graph, GlobalDfgId value_id) {
+    const auto value = std::ranges::find(graph.values, value_id, &GlobalDfgValue::id);
+    if (value == graph.values.end() || !value->defining_operation)
+        return std::nullopt;
+    const auto definition = std::ranges::find(graph.operations, *value->defining_operation,
+                                              &GlobalDfgOperation::id);
+    if (definition == graph.operations.end() || definition->low_pcode.opcode != PcodeOpcode::copy ||
+        definition->inputs.size() != 1U)
+        return std::nullopt;
+    return definition->inputs.front();
+}
+
+/// Reports whether either orientation of a must SameType or SameObject fact connects two occurrences.
+/// @param model Immutable semantic generation under inspection.
+/// @param kind Equality relation that must remain absent for the decoy inputs.
+/// @param first First endpoint occurrence.
+/// @param second Second endpoint occurrence.
+/// @return True when the model contains a must-strength relation in either endpoint order.
+[[nodiscard]] bool has_proven_equality(
+    const ProgramSemanticModel& model, SemanticRelationKind kind,
+    std::uint32_t first, std::uint32_t second) {
+    return std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == kind && relation.strength == SemanticEvidenceStrength::must &&
+               ((relation.source_occurrence == first && relation.destination_occurrence == second) ||
+                (relation.source_occurrence == second && relation.destination_occurrence == first));
+    });
+}
+
+/// Verifies common untyped-helper calls and PHI-selected calls preserve distinct source origins and avoid type union.
+/// Account and Car deliberately have identical machine layouts through +0x10, so only source-side names differ in
+/// the explanatory sketch. The analyzer sees the same helper body, exact caller arguments, and branch-edge PHI.
+TEST(ClassRecoveryDecoyIntegration, GenericHelperAndPhiKeepAccountCarOriginsSeparate) {
+    constexpr std::uint64_t helper_entry = 0xA43000U;
+    constexpr std::uint64_t account_reader_entry = 0xA43040U;
+    constexpr std::uint64_t car_reader_entry = 0xA43080U;
+    constexpr std::uint64_t pair_entry = 0xA43100U;
+    constexpr std::uint64_t phi_entry = 0xA43200U;
+    constexpr std::uint64_t account_call = pair_entry + 1U;
+    constexpr std::uint64_t car_call = pair_entry + 3U;
+    constexpr std::uint64_t first_call = pair_entry + 5U;
+    constexpr std::uint64_t second_call = pair_entry + 7U;
+    constexpr std::uint64_t phi_call = phi_entry + 0x21U;
+    auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    const auto profile = **profile_result;
+
+    std::vector<GlobalDfgFunctionInput> inputs{
+        machine_field_reader("s1_16_generic_field_reader", helper_entry, profile),
+        machine_field_reader("s1_16_account_use", account_reader_entry, profile),
+        machine_field_reader("s1_16_car_use", car_reader_entry, profile),
+        two_object_helper_dispatch(pair_entry, account_reader_entry, car_reader_entry, helper_entry, profile),
+        phi_object_helper_dispatch(phi_entry, helper_entry, profile),
+    };
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto batch = global_dfg->build_functions(inputs);
+    ASSERT_TRUE(batch) << batch.error().message;
+    ASSERT_EQ(batch->size(), inputs.size());
+    std::vector<std::shared_ptr<const GlobalDfgLocalGraph>> graphs;
+    graphs.reserve(batch->size());
+    for (const auto& built : *batch) {
+        ASSERT_TRUE(built);
+        graphs.push_back(built);
+    }
+    const auto& helper_graph = *graphs[0];
+    const auto& account_reader_graph = *graphs[1];
+    const auto& car_reader_graph = *graphs[2];
+    const auto& pair_graph = *graphs[3];
+    const auto& phi_graph = *graphs[4];
+    const auto* helper_load = find_operation(helper_graph, helper_entry + 1U, PcodeOpcode::load);
+    const auto* account_load = find_operation(account_reader_graph, account_reader_entry + 1U, PcodeOpcode::load);
+    const auto* car_load = find_operation(car_reader_graph, car_reader_entry + 1U, PcodeOpcode::load);
+    ASSERT_NE(helper_load, nullptr);
+    ASSERT_NE(account_load, nullptr);
+    ASSERT_NE(car_load, nullptr);
+    ASSERT_TRUE(helper_load->memory_access);
+    /// Verifies one function's raw field read is the exact expected machine span before semantic modeling begins.
+    /// @param graph Local graph owning the LOAD operation.
+    /// @param load Exact LOAD operation anchor selected from its instruction address.
+    /// @return True when its memory record is a read of eight bytes at normalized receiver offset +0x10.
+    const auto is_expected_read = [](const GlobalDfgLocalGraph& graph, const GlobalDfgOperation& load) {
+        if (!load.memory_access)
+            return false;
+        const auto access = std::ranges::find(graph.memory_accesses, *load.memory_access,
+                                              &GlobalDfgMemoryAccess::id);
+        return access != graph.memory_accesses.end() && access->size_bytes == 8U &&
+               access->normalized_offset == 0x10 && !access->is_write;
+    };
+    EXPECT_TRUE(is_expected_read(helper_graph, *helper_load));
+    EXPECT_TRUE(is_expected_read(account_reader_graph, *account_load));
+    EXPECT_TRUE(is_expected_read(car_reader_graph, *car_load));
+
+    const auto* account_boundary = find_direct_call(pair_graph, account_call, account_reader_entry);
+    const auto* car_boundary = find_direct_call(pair_graph, car_call, car_reader_entry);
+    const auto* first_boundary = find_direct_call(pair_graph, first_call, helper_entry);
+    const auto* second_boundary = find_direct_call(pair_graph, second_call, helper_entry);
+    const auto* phi_boundary = find_direct_call(phi_graph, phi_call, helper_entry);
+    ASSERT_NE(account_boundary, nullptr);
+    ASSERT_NE(car_boundary, nullptr);
+    ASSERT_NE(first_boundary, nullptr);
+    ASSERT_NE(second_boundary, nullptr);
+    ASSERT_NE(phi_boundary, nullptr);
+
+    const GlobalDfgLocation helper_receiver{storage("register", 0x08U, 8U), false, {}};
+    const auto account_actual = global_dfg->resolve_call_input(account_boundary->id, helper_receiver);
+    const auto car_typed_actual = global_dfg->resolve_call_input(car_boundary->id, helper_receiver);
+    const auto first_actual = global_dfg->resolve_call_input(first_boundary->id, helper_receiver);
+    const auto second_actual = global_dfg->resolve_call_input(second_boundary->id, helper_receiver);
+    const auto phi_actual = global_dfg->resolve_call_input(phi_boundary->id, helper_receiver);
+    ASSERT_TRUE(account_actual) << account_actual.error().message;
+    ASSERT_TRUE(car_typed_actual) << car_typed_actual.error().message;
+    ASSERT_TRUE(first_actual) << first_actual.error().message;
+    ASSERT_TRUE(second_actual) << second_actual.error().message;
+    ASSERT_TRUE(phi_actual) << phi_actual.error().message;
+    ASSERT_FALSE(account_actual->has_unresolved_remainder) << account_actual->incomplete_reason;
+    ASSERT_FALSE(car_typed_actual->has_unresolved_remainder) << car_typed_actual->incomplete_reason;
+    ASSERT_EQ(account_actual->alternatives.size(), 1U);
+    ASSERT_EQ(car_typed_actual->alternatives.size(), 1U);
+    ASSERT_FALSE(first_actual->has_unresolved_remainder) << first_actual->incomplete_reason;
+    ASSERT_FALSE(second_actual->has_unresolved_remainder) << second_actual->incomplete_reason;
+    ASSERT_FALSE(phi_actual->has_unresolved_remainder) << phi_actual->incomplete_reason;
+    ASSERT_EQ(first_actual->alternatives.size(), 1U);
+    ASSERT_EQ(second_actual->alternatives.size(), 1U);
+    ASSERT_EQ(phi_actual->alternatives.size(), 1U)
+        << "The queried call state is one SSA value; its PHI definition carries the branch alternatives.";
+    ASSERT_EQ(first_actual->alternatives.front().value.function,
+              std::optional<FunctionKey>{pair_graph.function});
+    ASSERT_EQ(second_actual->alternatives.front().value.function,
+              std::optional<FunctionKey>{pair_graph.function});
+    ASSERT_EQ(account_actual->alternatives.front().value.function,
+              std::optional<FunctionKey>{pair_graph.function});
+    ASSERT_EQ(car_typed_actual->alternatives.front().value.function,
+              std::optional<FunctionKey>{pair_graph.function});
+    ASSERT_EQ(phi_actual->alternatives.front().value.function,
+              std::optional<FunctionKey>{phi_graph.function});
+    /// Rebinds an implicit caller entry to its persistent local node when a query result has no value ID.
+    /// @param graph Caller graph owning the query's source function.
+    /// @param alternative Resolver alternative whose source endpoint is inspected.
+    /// @return Persistent caller value identity when present or exactly recoverable from an implicit entry.
+    /// @pre Any rebound entry uses the same complete storage slice returned by the resolver.
+    const auto resolved_local_value = [](const GlobalDfgLocalGraph& graph,
+                                         const GlobalDfgResolutionAlternative& alternative)
+        -> std::optional<GlobalDfgId> {
+        if (alternative.value.value_id)
+            return alternative.value.value_id;
+        if (alternative.value.kind != GlobalDfgValueKind::local_entry || !alternative.value.storage)
+            return std::nullopt;
+        const auto entry = std::ranges::find_if(graph.values, [&](const GlobalDfgValue& value) {
+            return value.kind == GlobalDfgValueKind::local_entry &&
+                   value.storage == alternative.value.storage;
+        });
+        if (entry == graph.values.end())
+            return std::nullopt;
+        return entry->id;
+    };
+    const auto first_actual_id = resolved_local_value(pair_graph, first_actual->alternatives.front());
+    const auto second_actual_id = resolved_local_value(pair_graph, second_actual->alternatives.front());
+    const auto account_actual_id = resolved_local_value(pair_graph, account_actual->alternatives.front());
+    const auto car_typed_actual_id = resolved_local_value(pair_graph, car_typed_actual->alternatives.front());
+    const auto phi_actual_id = resolved_local_value(phi_graph, phi_actual->alternatives.front());
+    ASSERT_TRUE(account_actual_id);
+    ASSERT_TRUE(car_typed_actual_id);
+    ASSERT_TRUE(first_actual_id)
+        << "An untouched RCX transit is intentionally implicit; rebind its exact caller local entry for provenance.";
+    ASSERT_TRUE(second_actual_id);
+    ASSERT_TRUE(phi_actual_id);
+    const auto* car_entry = find_value(pair_graph, GlobalDfgValueKind::local_entry, storage("register", 0x10U, 8U));
+    const auto* account_entry = find_value(pair_graph, GlobalDfgValueKind::local_entry,
+                                           storage("register", 0x08U, 8U));
+    ASSERT_NE(car_entry, nullptr);
+    ASSERT_NE(account_entry, nullptr);
+    EXPECT_EQ(*account_actual_id, account_entry->id)
+        << "The typed Account reader sees the original Win64 RCX input.";
+    const auto* saved_account = find_value(pair_graph, GlobalDfgValueKind::operation_output,
+                                           storage("unique", pair_entry + 0x100U, 8U));
+    const auto* saved_car = find_value(pair_graph, GlobalDfgValueKind::operation_output,
+                                       storage("unique", pair_entry + 0x108U, 8U));
+    ASSERT_NE(saved_account, nullptr);
+    ASSERT_NE(saved_car, nullptr);
+    EXPECT_EQ(copied_source(pair_graph, saved_account->id), std::optional<GlobalDfgId>{account_entry->id});
+    EXPECT_EQ(copied_source(pair_graph, saved_car->id), std::optional<GlobalDfgId>{car_entry->id})
+        << "The retained Car source must preserve its exact origin in the caller's RDX entry.";
+    EXPECT_EQ(copied_source(pair_graph, *car_typed_actual_id), std::optional<GlobalDfgId>{saved_car->id});
+    EXPECT_EQ(copied_source(pair_graph, *first_actual_id), std::optional<GlobalDfgId>{saved_account->id});
+    EXPECT_EQ(copied_source(pair_graph, *second_actual_id), std::optional<GlobalDfgId>{saved_car->id});
+
+    const auto phi_call_actual_source = copied_source(phi_graph, *phi_actual_id);
+    ASSERT_TRUE(phi_call_actual_source)
+        << "The helper argument must be the branch-joined pointer copied into RCX.";
+    const auto phi_value = std::ranges::find_if(phi_graph.values, [&](const GlobalDfgValue& value) {
+        return value.kind == GlobalDfgValueKind::phi && value.id == *phi_call_actual_source;
+    });
+    ASSERT_NE(phi_value, phi_graph.values.end());
+    ASSERT_EQ(phi_value->inputs.size(), 2U);
+    ASSERT_EQ(phi_value->phi_incoming_edges.size(), 2U);
+    EXPECT_NE(phi_value->phi_incoming_edges[0], phi_value->phi_incoming_edges[1]);
+    const auto* account_phi_entry = find_value(phi_graph, GlobalDfgValueKind::local_entry,
+                                               storage("register", 0x08U, 8U));
+    const auto* car_phi_entry = find_value(phi_graph, GlobalDfgValueKind::local_entry,
+                                           storage("register", 0x10U, 8U));
+    ASSERT_NE(account_phi_entry, nullptr);
+    ASSERT_NE(car_phi_entry, nullptr);
+    std::set<GlobalDfgId> phi_source_values;
+    for (const auto phi_input_id : phi_value->inputs) {
+        const auto incoming_source = copied_source(phi_graph, phi_input_id);
+        ASSERT_TRUE(incoming_source) << "Each PHI input is expected to be a branch-local pointer COPY.";
+        phi_source_values.insert(*incoming_source);
+    }
+    EXPECT_EQ(phi_source_values,
+              (std::set<GlobalDfgId>{account_phi_entry->id, car_phi_entry->id}));
+
+    FixtureOracleManifest manifest;
+    manifest.case_id = "S1.16_generic_helper_and_phi_keep_origins_separate";
+    manifest.abi_profile_id = profile.id;
+    manifest.pointer_width_bits = 64U;
+    manifest.machine_accesses = {
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{inputs[0].function.key, Address{AddressSpaceId{"ram"}, helper_entry + 1U}, 0U},
+            8U, false, 0x10, 0U, true, PcodeOpcode::load, AddressSpaceId{"ram"}},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{inputs[1].function.key,
+                                   Address{AddressSpaceId{"ram"}, account_reader_entry + 1U}, 0U},
+            8U, false, 0x10, 0U, true, PcodeOpcode::load, AddressSpaceId{"ram"}},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{inputs[2].function.key,
+                                   Address{AddressSpaceId{"ram"}, car_reader_entry + 1U}, 0U},
+            8U, false, 0x10, 0U, true, PcodeOpcode::load, AddressSpaceId{"ram"}},
+    };
+    manifest.machine_calls = {
+        FixtureExpectedMachineCall{
+            FixtureOperationAnchor{inputs[3].function.key, Address{AddressSpaceId{"ram"}, account_call}, 0U},
+            GlobalDfgCallKind::direct, account_reader_entry},
+        FixtureExpectedMachineCall{
+            FixtureOperationAnchor{inputs[3].function.key, Address{AddressSpaceId{"ram"}, car_call}, 0U},
+            GlobalDfgCallKind::direct, car_reader_entry},
+        FixtureExpectedMachineCall{
+            FixtureOperationAnchor{inputs[3].function.key, Address{AddressSpaceId{"ram"}, first_call}, 0U},
+            GlobalDfgCallKind::direct, helper_entry},
+        FixtureExpectedMachineCall{
+            FixtureOperationAnchor{inputs[3].function.key, Address{AddressSpaceId{"ram"}, second_call}, 0U},
+            GlobalDfgCallKind::direct, helper_entry},
+        FixtureExpectedMachineCall{
+            FixtureOperationAnchor{inputs[4].function.key, Address{AddressSpaceId{"ram"}, phi_call}, 0U},
+            GlobalDfgCallKind::direct, helper_entry},
+    };
+    manifest.fields = {
+        FixtureExpectedField{
+            FixtureOperationAnchor{inputs[0].function.key, Address{AddressSpaceId{"ram"}, helper_entry + 1U}, 0U},
+            0x10, 8U, std::nullopt, false, SemanticEvidenceStrength::must},
+        FixtureExpectedField{
+            FixtureOperationAnchor{inputs[1].function.key,
+                                   Address{AddressSpaceId{"ram"}, account_reader_entry + 1U}, 0U},
+            0x10, 8U, std::nullopt, false, SemanticEvidenceStrength::must},
+        FixtureExpectedField{
+            FixtureOperationAnchor{inputs[2].function.key,
+                                   Address{AddressSpaceId{"ram"}, car_reader_entry + 1U}, 0U},
+            0x10, 8U, std::nullopt, false, SemanticEvidenceStrength::must},
+    };
+    const auto* account_pair_entry = account_entry;
+    const auto* account_reader_formal = find_value(
+        account_reader_graph, GlobalDfgValueKind::local_entry, storage("register", 0x08U, 8U));
+    const auto* car_reader_formal = find_value(
+        car_reader_graph, GlobalDfgValueKind::local_entry, storage("register", 0x08U, 8U));
+    ASSERT_NE(account_reader_formal, nullptr);
+    ASSERT_NE(car_reader_formal, nullptr);
+    manifest.relations = {
+        FixtureExpectedRelation{
+            FixtureNodeAnchor{inputs[1].function.key, SemanticNodeKind::value, account_reader_formal->id},
+            FixtureNodeAnchor{inputs[2].function.key, SemanticNodeKind::value, car_reader_formal->id},
+            SemanticRelationKind::same_type, FixtureOracleCertainty::must_not,
+            SemanticEvidenceStrength::must, true},
+        FixtureExpectedRelation{
+            FixtureNodeAnchor{inputs[1].function.key, SemanticNodeKind::value, account_reader_formal->id},
+            FixtureNodeAnchor{inputs[2].function.key, SemanticNodeKind::value, car_reader_formal->id},
+            SemanticRelationKind::same_object, FixtureOracleCertainty::must_not,
+            SemanticEvidenceStrength::must, true},
+        FixtureExpectedRelation{
+            FixtureNodeAnchor{inputs[3].function.key, SemanticNodeKind::value, account_pair_entry->id},
+            FixtureNodeAnchor{inputs[3].function.key, SemanticNodeKind::value, car_entry->id},
+            SemanticRelationKind::same_type, FixtureOracleCertainty::must_not,
+            SemanticEvidenceStrength::must, true},
+        FixtureExpectedRelation{
+            FixtureNodeAnchor{inputs[3].function.key, SemanticNodeKind::value, account_pair_entry->id},
+            FixtureNodeAnchor{inputs[3].function.key, SemanticNodeKind::value, car_entry->id},
+            SemanticRelationKind::same_object, FixtureOracleCertainty::must_not,
+            SemanticEvidenceStrength::must, true},
+        FixtureExpectedRelation{
+            FixtureNodeAnchor{inputs[4].function.key, SemanticNodeKind::value, account_phi_entry->id},
+            FixtureNodeAnchor{inputs[4].function.key, SemanticNodeKind::value, car_phi_entry->id},
+            SemanticRelationKind::same_type, FixtureOracleCertainty::must_not,
+            SemanticEvidenceStrength::must, true},
+        FixtureExpectedRelation{
+            FixtureNodeAnchor{inputs[4].function.key, SemanticNodeKind::value, account_phi_entry->id},
+            FixtureNodeAnchor{inputs[4].function.key, SemanticNodeKind::value, car_phi_entry->id},
+            SemanticRelationKind::same_object, FixtureOracleCertainty::must_not,
+            SemanticEvidenceStrength::must, true},
+    };
+    const std::vector<FixtureOracleFunctionGraph> oracle_graphs{
+        {inputs[0].function.key, graphs[0]}, {inputs[1].function.key, graphs[1]},
+        {inputs[2].function.key, graphs[2]}, {inputs[3].function.key, graphs[3]},
+        {inputs[4].function.key, graphs[4]},
+    };
+    ASSERT_TRUE(verify_fixture_machine_manifest(manifest, oracle_graphs));
+    const auto model_result = semantic_service->build(*global_dfg, manifest.case_id);
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    verify_fixture_semantic_manifest(manifest, model, oracle_graphs);
+
+    /// Finds the model occurrence for a persisted local SSA value while respecting its owning function identity.
+    /// @param function Function key that scopes the local value ID.
+    /// @param value Local Global DFG value whose occurrence is requested.
+    /// @return Stable semantic occurrence index, or no value if the model omitted that graph node.
+    const auto occurrence_for = [&](const FunctionKey& function, GlobalDfgId value)
+        -> std::optional<std::uint32_t> {
+        const auto function_row = std::ranges::find(model.functions, function, &SemanticFunctionManifest::function);
+        if (function_row == model.functions.end())
+            return std::nullopt;
+        const auto function_index = static_cast<std::uint32_t>(function_row - model.functions.begin());
+        const auto row = std::ranges::find_if(model.occurrences, [&](const SemanticOccurrence& occurrence) {
+            return occurrence.kind == SemanticNodeKind::value && occurrence.function_index == function_index &&
+                   occurrence.local_id == value;
+        });
+        if (row == model.occurrences.end())
+            return std::nullopt;
+        return static_cast<std::uint32_t>(row - model.occurrences.begin());
+    };
+    /// Finds the operation occurrence corresponding to a concrete local-graph operation identity.
+    /// @param function Function key owning the local operation identity.
+    /// @param operation Local DFG operation whose semantic occurrence is requested.
+    /// @return Stable semantic operation-occurrence index, or no value if the model omitted that operation.
+    const auto operation_occurrence_for = [&](const FunctionKey& function, GlobalDfgId operation)
+        -> std::optional<std::uint32_t> {
+        const auto function_row = std::ranges::find(model.functions, function, &SemanticFunctionManifest::function);
+        if (function_row == model.functions.end())
+            return std::nullopt;
+        const auto function_index = static_cast<std::uint32_t>(function_row - model.functions.begin());
+        const auto row = std::ranges::find_if(model.occurrences, [&](const SemanticOccurrence& occurrence) {
+            return occurrence.kind == SemanticNodeKind::operation && occurrence.function_index == function_index &&
+                   occurrence.local_id == operation;
+        });
+        if (row == model.occurrences.end())
+            return std::nullopt;
+        return static_cast<std::uint32_t>(row - model.occurrences.begin());
+    };
+    const auto pair_account_occurrence = occurrence_for(pair_graph.function, account_pair_entry->id);
+    const auto pair_car_occurrence = occurrence_for(pair_graph.function, car_entry->id);
+    const auto phi_account_occurrence = occurrence_for(phi_graph.function, account_phi_entry->id);
+    const auto phi_car_occurrence = occurrence_for(phi_graph.function, car_phi_entry->id);
+    const auto phi_value_occurrence = occurrence_for(phi_graph.function, phi_value->id);
+    const auto account_reader_occurrence = occurrence_for(account_reader_graph.function, account_reader_formal->id);
+    const auto car_reader_occurrence = occurrence_for(car_reader_graph.function, car_reader_formal->id);
+    ASSERT_TRUE(pair_account_occurrence);
+    ASSERT_TRUE(pair_car_occurrence);
+    ASSERT_TRUE(phi_account_occurrence);
+    ASSERT_TRUE(phi_car_occurrence);
+    ASSERT_TRUE(phi_value_occurrence);
+    ASSERT_TRUE(account_reader_occurrence);
+    ASSERT_TRUE(car_reader_occurrence);
+    EXPECT_FALSE(has_proven_equality(model, SemanticRelationKind::same_type,
+                                     *pair_account_occurrence, *pair_car_occurrence));
+    EXPECT_FALSE(has_proven_equality(model, SemanticRelationKind::same_object,
+                                     *pair_account_occurrence, *pair_car_occurrence));
+    EXPECT_FALSE(has_proven_equality(model, SemanticRelationKind::same_type,
+                                     *phi_account_occurrence, *phi_car_occurrence));
+    EXPECT_FALSE(has_proven_equality(model, SemanticRelationKind::same_object,
+                                     *phi_account_occurrence, *phi_car_occurrence));
+    EXPECT_FALSE(has_proven_equality(model, SemanticRelationKind::same_type,
+                                     *account_reader_occurrence, *car_reader_occurrence));
+    EXPECT_FALSE(has_proven_equality(model, SemanticRelationKind::same_object,
+                                     *account_reader_occurrence, *car_reader_occurrence));
+
+    /// Finds the field row sourced by one exact LOAD instead of matching only its offset and width.
+    /// @param function Function identity that scopes the operation occurrence.
+    /// @param load Field LOAD selected by its raw machine instruction address.
+    /// @return Semantic field observation attached to that LOAD, or the end iterator if it was omitted.
+    const auto field_for_load = [&](const FunctionKey& function, const GlobalDfgOperation& load) {
+        const auto operation_occurrence = operation_occurrence_for(function, load.id);
+        if (!operation_occurrence)
+            return model.fields.end();
+        return std::ranges::find(model.fields, *operation_occurrence,
+                                 &SemanticFieldObservation::operation_occurrence);
+    };
+    const auto account_field = field_for_load(account_reader_graph.function, *account_load);
+    const auto car_field = field_for_load(car_reader_graph.function, *car_load);
+    const auto helper_field = field_for_load(helper_graph.function, *helper_load);
+    ASSERT_NE(account_field, model.fields.end());
+    ASSERT_NE(car_field, model.fields.end());
+    ASSERT_NE(helper_field, model.fields.end());
+    for (const auto* field : {&*account_field, &*car_field, &*helper_field}) {
+        EXPECT_EQ(field->byte_offset, 0x10);
+        EXPECT_EQ(field->access_width_bytes, 8U);
+        EXPECT_FALSE(field->is_write);
+        EXPECT_EQ(field->strength, SemanticEvidenceStrength::must);
+    }
+    EXPECT_NE(account_field->owner_group, car_field->owner_group)
+        << "Separate Account and Car LOADs must retain separate owner views even when their shape matches.";
+    ASSERT_LT(account_field->owner_group, model.object_groups.size());
+    ASSERT_LT(car_field->owner_group, model.object_groups.size());
+    const auto& account_group = model.object_groups[account_field->owner_group];
+    const auto& car_group = model.object_groups[car_field->owner_group];
+    ASSERT_TRUE(account_group.observed_layout_shape);
+    ASSERT_TRUE(car_group.observed_layout_shape);
+    EXPECT_EQ(account_group.observed_layout_shape, car_group.observed_layout_shape)
+        << "Deduplicating the measured byte shape must not merge its nominal owner groups.";
+    ASSERT_LT(*account_group.observed_layout_shape, model.observed_layout_shapes.size());
+    const auto& shared_shape = model.observed_layout_shapes[*account_group.observed_layout_shape];
+    ASSERT_EQ(shared_shape.fields.size(), 1U);
+    EXPECT_EQ(shared_shape.fields.front().byte_offset, 0x10);
+    EXPECT_EQ(shared_shape.fields.front().access_width_bytes, 8U);
+    EXPECT_NE(shared_shape.object_groups.end(),
+              std::ranges::find(shared_shape.object_groups, account_field->owner_group));
+    EXPECT_NE(shared_shape.object_groups.end(),
+              std::ranges::find(shared_shape.object_groups, car_field->owner_group));
+    EXPECT_NE(shared_shape.object_groups.end(),
+              std::ranges::find(shared_shape.object_groups, helper_field->owner_group));
+    EXPECT_NE(shared_shape.support_field_indexes.end(),
+              std::ranges::find(shared_shape.support_field_indexes,
+                                static_cast<std::uint32_t>(account_field - model.fields.begin())));
+    EXPECT_NE(shared_shape.support_field_indexes.end(),
+              std::ranges::find(shared_shape.support_field_indexes,
+                                static_cast<std::uint32_t>(car_field - model.fields.begin())));
+    EXPECT_NE(shared_shape.support_field_indexes.end(),
+              std::ranges::find(shared_shape.support_field_indexes,
+                                static_cast<std::uint32_t>(helper_field - model.fields.begin())));
+    EXPECT_EQ(shared_shape.object_groups.size(), 3U)
+        << "The one normalized +0x10/8B shape should have exactly the Account, Car, and generic-helper views.";
+    EXPECT_EQ(shared_shape.support_field_indexes.size(), 3U)
+        << "Each independent machine LOAD must remain represented as supporting shape provenance.";
+
+    const auto helper_formal = find_value(helper_graph, GlobalDfgValueKind::local_entry,
+                                          storage("register", 0x08U, 8U));
+    ASSERT_NE(helper_formal, nullptr);
+    const auto helper_formal_occurrence = occurrence_for(helper_graph.function, helper_formal->id);
+    ASSERT_TRUE(helper_formal_occurrence);
+    std::string call_argument_summary;
+    for (const auto& relation : model.relations) {
+        if (relation.kind != SemanticRelationKind::call_argument)
+            continue;
+        call_argument_summary += "source=" + std::to_string(relation.source_occurrence) +
+                                 " destination=" + std::to_string(relation.destination_occurrence) +
+                                 " boundary=" + (relation.boundary_occurrence
+                                                       ? std::to_string(*relation.boundary_occurrence)
+                                                       : std::string{"none"}) +
+                                 " strength=" + std::to_string(static_cast<unsigned>(relation.strength)) + "\n";
+    }
+    std::vector<std::uint32_t> helper_invocation_boundaries;
+    for (const auto& relation : model.relations) {
+        if (relation.kind == SemanticRelationKind::call_argument &&
+            relation.destination_occurrence == *helper_formal_occurrence && relation.boundary_occurrence)
+            helper_invocation_boundaries.push_back(*relation.boundary_occurrence);
+    }
+    std::ranges::sort(helper_invocation_boundaries);
+    helper_invocation_boundaries.erase(
+        std::unique(helper_invocation_boundaries.begin(), helper_invocation_boundaries.end()),
+        helper_invocation_boundaries.end());
+    EXPECT_EQ(helper_invocation_boundaries.size(), 3U)
+        << "Both pair-dispatch callsites and the PHI caller need distinct contextual arguments at the one shared "
+           "helper formal. Expected formal occurrence "
+        << *helper_formal_occurrence << "; all call_argument rows:\n" << call_argument_summary;
+
+    /// Checks that one object origin reaches a selected callee LOAD over its exact call boundary.
+    /// @param function Caller function whose pointer origin seeds the forward slice.
+    /// @param graph Caller graph that owns the origin and static callsite.
+    /// @param value Pointer value from that caller.
+    /// @param target_graph Callee graph that owns the selected LOAD operation.
+    /// @param target_load Exact LOAD that must be reached by the interprocedural slice.
+    /// @param boundary Exact call boundary expected on the route.
+    /// @return True when the result contains both the selected callee LOAD and its matched call context.
+    const auto route_reaches_load = [&](const FunctionKey& function, const GlobalDfgLocalGraph& graph,
+                                        GlobalDfgId value, const GlobalDfgLocalGraph& target_graph,
+                                        const GlobalDfgOperation& target_load,
+                                        const GlobalDfgCallBoundary& boundary) {
+        const auto route = global_dfg->forward_slice(
+            GlobalDfgSliceOrigin{function, value, false, graph.graph_version});
+        const bool load_is_reached = std::ranges::any_of(route.nodes, [&](const GlobalDfgNodeRef& node) {
+            return node.function == target_graph.function && node.id == target_load.id && node.is_operation;
+        });
+        const bool call_context_is_retained = std::ranges::any_of(route.edges, [&](const GlobalDfgSliceEdge& edge) {
+            return std::ranges::find(edge.call_chain, boundary.id) != edge.call_chain.end();
+        });
+        return load_is_reached && call_context_is_retained;
+    };
+    EXPECT_TRUE(route_reaches_load(pair_graph.function, pair_graph, account_pair_entry->id,
+                                   account_reader_graph, *account_load, *account_boundary))
+        << "Account's typed reader must reach its own +0x10 read through the Account call context.";
+    EXPECT_TRUE(route_reaches_load(pair_graph.function, pair_graph, car_entry->id,
+                                   car_reader_graph, *car_load, *car_boundary))
+        << "Car's typed reader must reach its own +0x10 read through the Car call context.";
+    EXPECT_TRUE(route_reaches_load(pair_graph.function, pair_graph, account_pair_entry->id,
+                                   helper_graph, *helper_load, *first_boundary))
+        << "Account's first call must reach the shared field read through its own matched context.";
+    EXPECT_TRUE(route_reaches_load(pair_graph.function, pair_graph, car_entry->id,
+                                   helper_graph, *helper_load, *second_boundary))
+        << "Car's second call must retain a different matched context into the same helper body.";
+    EXPECT_TRUE(route_reaches_load(phi_graph.function, phi_graph, phi_value->id,
+                                   helper_graph, *helper_load, *phi_boundary))
+        << "The PHI-selected pointer must keep its own call context while reaching the shared helper LOAD.";
+    EXPECT_TRUE(route_reaches_load(phi_graph.function, phi_graph, account_phi_entry->id,
+                                   helper_graph, *helper_load, *phi_boundary))
+        << "The Account PHI predecessor must have a forward route through the merge into the helper.";
+    EXPECT_TRUE(route_reaches_load(phi_graph.function, phi_graph, car_phi_entry->id,
+                                   helper_graph, *helper_load, *phi_boundary))
+        << "The Car PHI predecessor must have a forward route through the merge into the helper.";
+
+    const std::vector<SemanticReportFunction> report_functions{
+        {inputs[0], graphs[0],
+         "struct fx_DecoyAccount { unsigned long long id; unsigned int state; unsigned int pad; "
+         "unsigned long long balance; };\n"
+         "struct fx_DecoyCar { unsigned long long id; unsigned int state; unsigned int pad; "
+         "unsigned long long mileage; };\n"
+         "unsigned long long fx_generic_print(void *p) {\n"
+         "    return *(unsigned long long *)((unsigned char *)p + 0x10);\n"
+         "}"},
+        {inputs[1], graphs[1],
+         "struct fx_DecoyAccount { unsigned long long id; unsigned int state; unsigned int pad; "
+         "unsigned long long balance; };\n"
+         "unsigned long long fx_account_use(struct fx_DecoyAccount *a) {\n"
+         "    return a->balance;\n"
+         "}"},
+        {inputs[2], graphs[2],
+         "struct fx_DecoyCar { unsigned long long id; unsigned int state; unsigned int pad; "
+         "unsigned long long mileage; };\n"
+         "unsigned long long fx_car_use(struct fx_DecoyCar *c) {\n"
+         "    return c->mileage;\n"
+         "}"},
+        {inputs[3], graphs[3],
+         "struct fx_DecoyAccount { unsigned long long id; unsigned int state; unsigned int pad; "
+         "unsigned long long balance; };\n"
+         "struct fx_DecoyCar { unsigned long long id; unsigned int state; unsigned int pad; "
+         "unsigned long long mileage; };\n"
+         "unsigned long long fx_account_use(struct fx_DecoyAccount *a);\n"
+         "unsigned long long fx_car_use(struct fx_DecoyCar *c);\n"
+         "unsigned long long fx_generic_print(void *p);\n"
+         "void fx_decoy_dispatch(struct fx_DecoyAccount *a, struct fx_DecoyCar *c) {\n"
+         "    fx_account_use(a);\n"
+         "    fx_car_use(c);\n"
+         "    fx_generic_print(a);\n"
+         "    fx_generic_print(c);\n"
+         "}"},
+        {inputs[4], graphs[4],
+         "struct fx_DecoyAccount;\n"
+         "struct fx_DecoyCar;\n"
+         "unsigned long long fx_generic_print(void *p);\n"
+         "void fx_decoy_phi_dispatch(struct fx_DecoyAccount *a, struct fx_DecoyCar *c, bool select_car) {\n"
+         "    void *selected = select_car ? (void *)c : (void *)a;\n"
+         "    fx_generic_print(selected);\n"
+         "}"},
+    };
+    const std::vector<GlobalDfgSliceOrigin> traversal_origins{
+        {pair_graph.function, account_pair_entry->id, false, pair_graph.graph_version},
+        {pair_graph.function, car_entry->id, false, pair_graph.graph_version},
+        {phi_graph.function, account_phi_entry->id, false, phi_graph.graph_version},
+        {phi_graph.function, car_phi_entry->id, false, phi_graph.graph_version},
+        {phi_graph.function, phi_value->id, false, phi_graph.graph_version},
+    };
+    verify_semantic_reports(
+        *global_dfg, "S1_16GenericHelperAndPhiKeepOriginsSeparate",
+        "Distinct same-shaped Account and Car origins each have a typed +0x10 read and also reach one untyped helper "
+        "through two callsites and a separate PHI-selected call. The model retains separate owner views with one "
+        "deduplicated observed layout shape, while all traversal routes preserve their caller and invocation contexts. "
+        "Compatible layout does not prove SameType or SameObject.",
+        report_functions, model,
+        {"The independent Account and Car reader bodies each perform an exact eight-byte read at +0x10.",
+         "Account and Car retain different owner groups while their equal +0x10/8B observations share one shape candidate.",
+         "The same helper body performs one exact eight-byte read at +0x10 for each of three matched invocations.",
+         "The first and second direct call inputs resolve to the independent RCX Account and RDX Car entries.",
+         "The third helper call consumes a real two-edge PHI whose branch-local inputs trace to Account and Car.",
+         "Forward traversals from both source pointers and the PHI reach the shared helper LOAD through their own call contexts.",
+         "Typed Account and Car calls reach the corresponding reader body and field observation."},
+        {"Account and Car retain compatible observed byte shapes across the typed reads and generic helper access."},
+        {"The shared void-pointer helper proves Account and Car have the same nominal type.",
+         "The helper's one static LOAD proves all invocation actuals denote one runtime object.",
+         "A PHI between Account and Car collapses its predecessor provenance into a proven SameType or SameObject."},
+        {}, traversal_origins,
+        {"The call-input resolver binds the pair dispatch's first call to RCX and its second call to the exact COPY "
+         "of RDX; the helper entry itself is reused rather than cloned.",
+         "The PHI fixture retains two distinct incoming CFG edges and a callsite-specific helper traversal."});
+}
+
+} // namespace recode::services::class_recovery::decoy_integration_tests
