@@ -96,6 +96,11 @@ documentation-only oracles and are never passed to the analyzer.
   owner groups and one shared layout shape. Both origins then reach one untyped reader through separate callsites and
   through a real two-edge PHI. Resolver, relation, traversal, and paired-report assertions preserve source provenance
   without promoting layout compatibility to SameType or SameObject.
+- [class_recovery_virtual_family_integration_tests.cppm](class_recovery_virtual_family_integration_tests.cppm) begins
+  S2.1 with an oracle-only Entity/Vehicle/Ped source family and explicitly encoded 0x20-byte base, derived payloads,
+  and three-slot image tables. Generic Low P-code names, read-only image regions, and absolute relocations drive two
+  CALLIND targets; machine and semantic reports preserve the canonical image evidence without feeding source names
+  or declarations into the analyzer.
 - [class_recovery_dispatch_integration_tests.cppm](class_recovery_dispatch_integration_tests.cppm) verifies a
   covariant pointer return through a secondary-base thunk. The non-null path receives the `+0x10` view adjustment,
   the null path reaches the merge unchanged, and the caller's `+0x08` field read is traced from the thunk result.

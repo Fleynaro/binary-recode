@@ -16,6 +16,7 @@ target_sources(class_recovery_tests
             class_recovery_dispatch_integration_tests.cppm
             class_recovery_lifetime_integration_tests.cppm
             class_recovery_decoy_integration_tests.cppm
+            class_recovery_virtual_family_integration_tests.cppm
             class_recovery_stress_tests.cppm
             ../../global_dfg/tests/global_dfg_test_support.cppm
             ../../global_dfg/tests/global_dfg_report_generator.cppm

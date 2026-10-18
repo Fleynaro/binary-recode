@@ -35,6 +35,8 @@ intended to support later type and semantic-tag consumers as well.
   origins through one untyped helper at separate callsites and through a PHI-selected pointer. It checks that owner
   groups stay separate while their measured layout shape is shared, and that layout compatibility never becomes
   nominal type or object identity. Paired reports retain the matched call routes and source provenance.
+  The S2.1 virtual-family fixture separately defines a canonical Entity/Vehicle/Ped object and three-slot table image,
+  resolves update calls from relocations, and keeps source class names confined to report-only oracle sketches.
 - [Parent services directory](../README.md) owns CMake service registration and shared build dependencies.
 - [Global DFG](../global_dfg/README.md) owns Low P-code graph construction, CFG/SSA, and interprocedural traversal.
 - [CMake target](CMakeLists.txt) defines ReCode::ClassRecovery; [build.bat](build.bat) selects the focused

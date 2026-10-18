@@ -1001,6 +1001,15 @@ and its raw [Global DFG traversal report](../../services/class-recovery/tests/re
 | S2.10 | Table[-1] metadata provenance and distinct optional MSVC/Itanium schemas | No arbitrary data treated as RTTI; RTTI absence remains open |
 | S2.11 | Equivalent field observations from direct/indirect/inlined lowering | No invented virtual call for an inlined body; dead fields not demanded |
 
+S2.1's independent source oracle and canonical object/table image fixture are implemented in
+[class_recovery_virtual_family_integration_tests.cppm](../../services/class-recovery/tests/class_recovery_virtual_family_integration_tests.cppm).
+The paired [semantic-model report](../../services/class-recovery/tests/reports/semantic_model/S2_1CanonicalVirtualFamilyImageOracle.md)
+and [raw Global DFG report](../../services/class-recovery/tests/reports/global_dfg/control_flow/S2_1CanonicalVirtualFamilyImageOracle.md)
+show the oracle-only Entity/Vehicle/Ped declarations, exact 0x20-byte base and derived field offsets, three-slot table
+images, both vptr relocations, and separate `+0x08` update-slot CALLIND routes. The fixture verifies that analyzer
+inputs contain only generic machine labels and image/relocation facts. This closes the S2.1 fixture gate; all remaining
+S2 and S3 rows remain required.
+
 ### 17.3 S3: adversarial paths
 
 | Case | Required positive result | Required negative/uncertainty result |
