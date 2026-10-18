@@ -5049,6 +5049,59 @@ TEST(GlobalDfgMemory, DiamondJoinRetainsBothGuardedStores) {
     })) << "guards/values: " << contents->alternatives[0].guard << ", " << contents->alternatives[1].guard;
 }
 
+/// Verifies an exceptional predecessor retains a possible exact memory write but cannot claim it is the only state.
+/// The provider supplies control reachability without a machine-state transfer contract, so the query must expose an
+/// explicit Unknown alternative alongside the normal-path constant and remain incomplete.
+TEST(GlobalDfgMemory, ExceptionalPredecessorKeepsMemoryStateUnknown) {
+    constexpr std::uint64_t entry = 0x4a90U;
+    constexpr std::uint64_t memory_address = 0x680U;
+    constexpr std::uint32_t written_value = 0x5aU;
+    const auto load_output = storage("unique", 0x20U, 4U);
+    auto input = function_input(
+        "exceptional_memory_state", "ram", entry,
+        {one_operation_instruction("exceptional_memory_state", "ram", entry,
+                                   operation(PcodeOpcode::store, std::nullopt,
+                                             {storage("const", 1U), storage("const", memory_address, 8U),
+                                              storage("const", written_value, 4U)},
+                                             memory_space("ram"))),
+         one_operation_instruction("exceptional_memory_state", "ram", entry + 1U,
+                                   operation(PcodeOpcode::int_div, storage("unique", 0x28U, 4U),
+                                             {storage("const", 8U, 4U), storage("const", 2U, 4U)})),
+         one_operation_instruction("exceptional_memory_state", "ram", entry + 2U,
+                                   operation(PcodeOpcode::load, load_output,
+                                             {storage("const", 1U), storage("const", memory_address, 8U)},
+                                             memory_space("ram"))),
+         one_operation_instruction("exceptional_memory_state", "ram", entry + 3U,
+                                   operation(PcodeOpcode::return_op, std::nullopt,
+                                             {storage("const", 0U)}),
+                                   return_flow())});
+    input.explicit_successors.push_back(GlobalDfgControlSuccessor{
+        Address{AddressSpaceId{"ram"}, entry + 1U}, Address{AddressSpaceId{"ram"}, entry + 2U},
+        GlobalDfgEdgePredicate::unknown, std::nullopt, "unknown(exceptional_completion)",
+        GlobalDfgControlTransferKind::exceptional});
+
+    GlobalDataFlowService service;
+    const auto graph = service.build_function(input);
+    ASSERT_TRUE(graph);
+    ASSERT_FALSE((*graph)->cfg_incomplete);
+    const auto load = std::ranges::find_if((*graph)->operations, [](const auto& candidate) {
+        return candidate.low_pcode.opcode == PcodeOpcode::load;
+    });
+    ASSERT_NE(load, (*graph)->operations.end());
+    const auto result = service.resolve_value_at(
+        input.function.key, GlobalDfgProgramPoint{load->id, GlobalDfgPointPosition::before},
+        GlobalDfgLocation{storage("const", memory_address, 4U), true, AddressSpaceId{"ram"}});
+    ASSERT_TRUE(result);
+    EXPECT_TRUE(result->has_unresolved_remainder) << result->incomplete_reason;
+    EXPECT_EQ(result->incomplete_reason, "exceptional_control_transfer");
+    EXPECT_TRUE(std::ranges::any_of(result->alternatives, [](const auto& alternative) {
+        return alternative.value.constant_value == written_value;
+    })) << "The normal route's exact STORE remains useful evidence despite the exceptional route.";
+    EXPECT_TRUE(std::ranges::any_of(result->alternatives, [](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::unknown;
+    })) << "The exceptional route must not inherit a complete memory-state claim from its predecessor.";
+}
+
 /// Verifies an unknown call after a store prevents the resolver from treating stale memory as unchanged.
 /// The exact earlier store remains provenance, but the result carries an explicit unresolved call-effect alternative.
 TEST(GlobalDfgMemory, UnknownCallAfterStoreKeepsMemoryRemainder) {

@@ -1928,6 +1928,7 @@ TEST(GlobalDfgReturnRelaySummaries, ExceptionalEdgeDisqualifiesReturnRelaySummar
     telemetry::SpanCaptureScope span_capture;
     const auto result = service.resolve_call_output(outer_call->id, GlobalDfgLocation{rax, false, {}});
     ASSERT_TRUE(result);
+    EXPECT_TRUE(result->has_unresolved_remainder) << result->incomplete_reason;
     EXPECT_TRUE(std::ranges::any_of(result->alternatives, [&](const auto& alternative) {
         return alternative.value.function == std::optional<FunctionKey>{leaf.function.key} &&
                alternative.value.graph_version == (*leaf_graph)->graph_version &&

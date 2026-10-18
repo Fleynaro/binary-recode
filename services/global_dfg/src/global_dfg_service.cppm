@@ -4256,11 +4256,24 @@ public:
                                                     *tag_access->normalized_base);
                         }) &&
                         !std::ranges::any_of(graph.call_boundaries, [&](const GlobalDfgCallBoundary& boundary) {
-                            return boundary.operation > tag_access->operation &&
-                                   boundary.operation < field_access.operation;
+                            if (boundary.operation <= tag_access->operation ||
+                                boundary.operation >= field_access.operation)
+                                return false;
+                            // Call-effect nodes are demand placeholders even for ABI-preserved registers. The
+                            // established machine effect profile, rather than placeholder presence, determines
+                            // whether this exact base remains the same object across the boundary.
+                            if (!graph.effect_profile || !graph.effect_profile->convention_is_established ||
+                                !std::ranges::any_of(graph.effect_profile->preserved_storage,
+                                    [&](const StorageLocation& preserved) {
+                                        return storage_covers(preserved, *tag_access->normalized_base);
+                                    }))
+                                return true;
+                            return std::ranges::any_of(graph.effect_profile->volatile_storage,
+                                [&](const StorageLocation& volatile_slice) {
+                                    return storage_overlaps(volatile_slice, *tag_access->normalized_base);
+                                });
                         });
-                    std::optional<std::uint64_t> current_value;
-                    std::vector<std::tuple<GlobalDfgId, std::string, GlobalDfgProofState>>
+                    std::vector<std::tuple<GlobalDfgId, std::string, GlobalDfgProofState, std::uint64_t>>
                         reaching_store_alternatives;
                     if (current_store_state_proven) {
                         const auto point = operation_position(graph, field_access.operation);
@@ -4288,11 +4301,6 @@ public:
                                         break;
                                     }
                                     const auto path_value = *alternative.value.constant_value & width_mask;
-                                    if (current_value && *current_value != path_value) {
-                                        current_store_state_proven = false;
-                                        break;
-                                    }
-                                    current_value = path_value;
                                     const auto store = std::ranges::find_if(
                                         alternative.provenance, [&](const GlobalDfgNodeRef& reference) {
                                             if (reference.function != graph.function ||
@@ -4316,8 +4324,11 @@ public:
                                         current_store_state_proven = false;
                                         break;
                                     }
+                                    // A complete path set may carry different exact tags. Preserve each
+                                    // store/value route independently; only unknown or untraced alternatives
+                                    // invalidate the state proof.
                                     const auto route = std::tuple{store->id, alternative.guard,
-                                                                  alternative.certainty};
+                                                                  alternative.certainty, path_value};
                                     if (std::ranges::find(reaching_store_alternatives, route) ==
                                         reaching_store_alternatives.end())
                                         reaching_store_alternatives.push_back(route);
@@ -4325,9 +4336,8 @@ public:
                             }
                         }
                     }
-                    if (current_store_state_proven && current_value &&
-                        !reaching_store_alternatives.empty()) {
-                        for (const auto& [store_id, state_guard, state_certainty] :
+                    if (current_store_state_proven && !reaching_store_alternatives.empty()) {
+                        for (const auto& [store_id, state_guard, state_certainty, state_value] :
                              reaching_store_alternatives) {
                             const auto store_operation = find_operation(graph, store_id);
                             if (store_operation == graph.operations.end() || !store_operation->memory_access)
@@ -4337,7 +4347,7 @@ public:
                             evidence.field_access = field_access.id;
                             evidence.discriminator_access = *store_operation->memory_access;
                             evidence.discriminator_function = graph.function;
-                            evidence.discriminator_value = *current_value;
+                            evidence.discriminator_value = state_value;
                             evidence.discriminator_offset = constraint.field_offset;
                             evidence.guard = field_guard->second.expression;
                             evidence.same_object_proven = true;
@@ -6287,7 +6297,7 @@ private:
                                                    ? graph.operation_guards.at(point.operation).expression
                                                    : "unknown",
                                                call_depth}};
-        std::set<std::string> visited;
+        std::set<std::tuple<GlobalDfgId, std::size_t, std::string, std::size_t>> visited;
         while (!pending.empty()) {
             if (result.visited_states >= policy.maximum_visited_states) {
                 result.has_unresolved_remainder = true;
@@ -6298,12 +6308,12 @@ private:
             }
             const auto current = std::move(pending.back());
             pending.pop_back();
-            const auto state_key = std::to_string(current.block) + "/" + std::to_string(current.operation_count) +
-                                   "/" + storage_key(location.storage);
+            const auto state_key = std::tuple{current.block, current.operation_count, current.guard,
+                                              current.call_depth};
             if (!visited.insert(state_key).second) {
-                result.has_unresolved_remainder = true;
-                if (result.incomplete_reason.empty())
-                    result.incomplete_reason = "loop_reaching_definition_cycle";
+                // Converging predecessor routes can revisit one exact query state in an acyclic CFG. Keep guards
+                // distinct so the route facts are retained; an identical bounded state adds no new reaching
+                // definitions because its predecessor closure was already enumerated.
                 continue;
             }
             ++result.visited_states;
@@ -6420,6 +6430,18 @@ private:
                                            ? current.guard
                                            : conjoin_guard_expressions(current.guard + " && " +
                                                                        edge.guard_expression);
+                if (edge.transfer_kind == GlobalDfgControlTransferKind::exceptional) {
+                    // Exceptional edges currently describe control only; without an edge-specific machine-state
+                    // contract, neither a register nor its reaching value is proven to survive the transfer.
+                    result.has_unresolved_remainder = true;
+                    if (result.incomplete_reason.empty())
+                        result.incomplete_reason = "exceptional_control_transfer";
+                    auto unknown = unknown_alternative(
+                        graph.function, location.storage,
+                        "exceptional control flow has no explicit register-state transfer contract");
+                    unknown.guard = guard;
+                    append_alternative(result, std::move(unknown));
+                }
                 pending.push_back(LocalQueryPoint{edge.source, source_block.operations.size(), guard,
                                                   current.call_depth});
             }
@@ -6732,6 +6754,7 @@ private:
         bool hit_state_budget = false;
         bool hit_alias_budget = false;
         bool saw_unresolved_call = false;
+        bool saw_exceptional_transfer = false;
 
         // A LOAD result used as the base of another address represents a pointer value, not an object identity.
         // Resolve that first read, substitute only constant pointer alternatives, then query the resulting concrete
@@ -7248,6 +7271,16 @@ private:
                     if (guard.size() > 512U)
                         guard = "unknown(memory_guard_budget)";
                 }
+                if (edge.transfer_kind == GlobalDfgControlTransferKind::exceptional) {
+                    // An exceptional route may include partial effects from the throwing operation. Preserve the
+                    // normal-path store candidates, but keep a separate Unknown state until a transfer contract exists.
+                    saw_exceptional_transfer = true;
+                    auto unknown = unknown_alternative(
+                        graph.function, location.storage,
+                        "exceptional control flow has no explicit memory-state transfer contract");
+                    unknown.guard = guard;
+                    append_alternative(result, std::move(unknown));
+                }
                 pending.push_back(MemoryPoint{edge.source,
                                               graph.blocks[static_cast<std::size_t>(edge.source - 1U)].operations.size(),
                                               std::move(guard)});
@@ -7269,6 +7302,8 @@ private:
             result.incomplete_reason = "alias_candidate_budget";
         else if (saw_unresolved_call)
             result.incomplete_reason = "unknown_call_or_memory_history";
+        else if (saw_exceptional_transfer)
+            result.incomplete_reason = "exceptional_control_transfer";
         else if (graph.cfg_incomplete)
             result.incomplete_reason = "incomplete_local_cfg";
         else if (reached_memory_entry && result.incomplete_reason.empty())

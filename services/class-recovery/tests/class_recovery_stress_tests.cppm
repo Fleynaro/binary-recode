@@ -286,6 +286,142 @@ TEST(ClassRecoveryFixtureOracle, ReturnsMalformedManifestFailureToTheOwningTest)
     });
 }
 
+/// Builds a multi-block constructor-state caller with a call between each discriminator guard and payload read.
+/// The fixture stores discriminator one on every path, conditionally overwrites it with two, then branches on the
+/// loaded tag before a direct or indirect call. This makes memory-state resolution cross the call while keeping the
+/// original path guard explicit.
+/// @param entry Caller function entry used to derive instruction addresses and unique temporaries.
+/// @param name Stable caller identity distinguishing the closed and unresolved target scenarios in reports.
+/// @param no_write_target Entry address of the body-proven no-write direct target; ignored for an open CALLIND.
+/// @param unresolved_indirect True emits CALLIND through an unconstrained incoming register; false emits direct CALLs.
+/// @param profile Explicit ABI profile that preserves RSI and binds its copied value to RCX at each call boundary.
+/// @return Caller graph input with complete local CFG and calls on both tag-selected routes.
+[[nodiscard]] GlobalDfgFunctionInput conditional_constructor_state_caller(
+    std::uint64_t entry, std::string name, std::uint64_t no_write_target, bool unresolved_indirect,
+    const recode::core::AbiCallingConventionProfile& profile) {
+    const auto receiver = storage("register", 0x08U, 8U);
+    const auto object = storage("register", 0x30U, 8U);
+    const auto initial_tag_address = storage("unique", entry + 0x100U, 8U);
+    const auto overwrite_tag_address = storage("unique", entry + 0x108U, 8U);
+    const auto current_tag_address = storage("unique", entry + 0x110U, 8U);
+    const auto external_choice = storage("register", 0x90U, 1U);
+    const auto target = storage("register", 0x00U, 8U);
+    const auto current_tag = storage("register", 0x10U, 4U);
+    const auto equals_one = storage("unique", entry + 0x118U, 1U);
+    const auto equals_two = storage("unique", entry + 0x119U, 1U);
+    const auto first_field_address = storage("unique", entry + 0x120U, 8U);
+    const auto first_field = storage("unique", entry + 0x128U, 8U);
+    const auto second_field_address = storage("unique", entry + 0x130U, 8U);
+    const auto second_field = storage("unique", entry + 0x138U, 8U);
+    const auto shared_field_address = storage("unique", entry + 0x140U, 8U);
+    const auto shared_field = storage("unique", entry + 0x148U, 8U);
+    const auto call_target = unresolved_indirect ? target : storage("const", no_write_target, 8U);
+    const auto call_operation = operation(unresolved_indirect ? PcodeOpcode::call_ind : PcodeOpcode::call,
+                                          std::nullopt, {call_target});
+    const auto call_flow = unresolved_indirect
+        ? FlowInfo{FlowKind::indirect_call, std::nullopt, target, true, false}
+        : FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, no_write_target}, std::nullopt, true, false};
+    auto input = function_input(name, "ram", entry, {
+        instruction(name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::copy, object, {receiver}),
+            operation(PcodeOpcode::int_add, initial_tag_address, {object, storage("const", 4U, 8U)}),
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), initial_tag_address, storage("const", 1U, 4U)},
+                      memory_space("ram")),
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", entry + 3U, 8U), external_choice}),
+        }, conditional_flow("ram", entry + 3U)),
+        one_operation_instruction(name, "ram", entry + 1U,
+            operation(PcodeOpcode::branch, std::nullopt, {storage("const", entry + 4U, 8U)}),
+            branch_flow("ram", entry + 4U)),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 3U}, {
+            operation(PcodeOpcode::int_add, overwrite_tag_address,
+                      {object, storage("const", 4U, 8U)}),
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), overwrite_tag_address, storage("const", 2U, 4U)},
+                      memory_space("ram")),
+            operation(PcodeOpcode::branch, std::nullopt, {storage("const", entry + 4U, 8U)}),
+        }, branch_flow("ram", entry + 4U)),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 4U}, {
+            operation(PcodeOpcode::int_add, current_tag_address,
+                      {object, storage("const", 4U, 8U)}),
+            operation(PcodeOpcode::load, current_tag,
+                      {storage("const", 1U, 8U), current_tag_address}, memory_space("ram")),
+            operation(PcodeOpcode::int_equal, equals_one,
+                      {current_tag, storage("const", 1U, 4U)}),
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", entry + 7U, 8U), equals_one}),
+        }, conditional_flow("ram", entry + 7U)),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 5U}, {
+            operation(PcodeOpcode::int_equal, equals_two,
+                      {current_tag, storage("const", 2U, 4U)}),
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", entry + 9U, 8U), equals_two}),
+        }, conditional_flow("ram", entry + 9U)),
+        one_operation_instruction(name, "ram", entry + 6U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 7U}, {
+            operation(PcodeOpcode::copy, receiver, {object}),
+            call_operation,
+        }, call_flow),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 8U}, {
+            operation(PcodeOpcode::int_add, first_field_address,
+                      {object, storage("const", 0x20U, 8U)}),
+            operation(PcodeOpcode::load, first_field,
+                      {storage("const", 1U, 8U), first_field_address}, memory_space("ram")),
+            operation(PcodeOpcode::branch, std::nullopt, {storage("const", entry + 12U, 8U)}),
+        }, branch_flow("ram", entry + 12U)),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 9U}, {
+            operation(PcodeOpcode::copy, receiver, {object}),
+            call_operation,
+        }, call_flow),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 10U}, {
+            operation(PcodeOpcode::int_add, second_field_address,
+                      {object, storage("const", 0x28U, 8U)}),
+            operation(PcodeOpcode::load, second_field,
+                      {storage("const", 1U, 8U), second_field_address}, memory_space("ram")),
+            operation(PcodeOpcode::branch, std::nullopt, {storage("const", entry + 12U, 8U)}),
+        }, branch_flow("ram", entry + 12U)),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 12U}, {
+            operation(PcodeOpcode::int_add, shared_field_address,
+                      {object, storage("const", 0x30U, 8U)}),
+            operation(PcodeOpcode::load, shared_field,
+                      {storage("const", 1U, 8U), shared_field_address}, memory_space("ram")),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+    input.calling_convention_profile = profile;
+    // The caller keeps the object in a nonvolatile register while calls may change volatile argument/result ports.
+    GlobalDfgMachineEffectProfile effects;
+    effects.id = "s1-6-microsoft-x64-call-preservation";
+    effects.preserved_storage = profile.callee_preserved_registers;
+    effects.convention_is_established = true;
+    input.effect_profile = std::move(effects);
+    return input;
+}
+
+/// Builds a known call candidate whose body returns a defined scalar without touching caller memory.
+/// @param entry Function entry installed as the CALLIND candidate target.
+/// @param profile Explicit ABI metadata used to keep call-boundary interpretation consistent with the caller.
+/// @return Minimal machine body with an exact RAX return and no local memory STORE.
+[[nodiscard]] GlobalDfgFunctionInput no_write_call_target(
+    std::uint64_t entry, const recode::core::AbiCallingConventionProfile& profile) {
+    const std::string name{"conditional_constructor_no_write_target"};
+    auto input = function_input(name, "ram", entry, {
+        instruction(name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::copy, storage("register", 0x00U, 8U), {storage("const", 0U, 8U)}),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+    input.calling_convention_profile = profile;
+    GlobalDfgMachineEffectProfile effects;
+    effects.id = "s1-6-microsoft-x64-call-preservation";
+    effects.preserved_storage = profile.callee_preserved_registers;
+    effects.convention_is_established = true;
+    input.effect_profile = std::move(effects);
+    return input;
+}
+
 /// Builds a guarded object-tag read followed by a path-dependent store through a potentially aliased pointer.
 /// @param entry Function entry address used to qualify the body and temporary value identities.
 /// @return Low P-code with an exact `p.kind = 1`, a `kind == 1` branch, conditional `q = p`, and `q.kind = 2`.
@@ -3906,6 +4042,357 @@ TEST(ClassRecoveryStress, OpaqueCallKeepsHistoricalGuardAndLeavesCurrentTagOpen)
         {"A post-call equality test retains its own discriminator observation and guard subject."},
         {"The exact pre-call STORE is reported as the current tag value after an unresolved call.",
          "The branch's earlier kind == 1 predicate is rewritten to describe post-call memory."});
+}
+
+/// Verifies constructor stores survive a direct body-proven no-write call, while a separate opaque CALLIND keeps the
+/// same current tag open. The CFG carries the initial tag through one arm and conditionally overwrites it in the other,
+/// so the closed route must retain the complete {1,2} path set and the unknown route must expose a may-clobber frontier.
+TEST(ClassRecoveryStress, ConstructorStateSurvivesNoWriteCallAndWidensForUnknownTarget) {
+    constexpr std::uint64_t caller_entry = 0xA20A00U;
+    constexpr std::uint64_t target_entry = 0xA20B00U;
+    constexpr std::uint64_t unknown_entry = 0xA20C00U;
+    telemetry::SpanCaptureScope spans;
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    auto caller_input = conditional_constructor_state_caller(
+        caller_entry, "conditional_constructor_direct_caller", target_entry, false, **profile_result);
+    auto target_input = no_write_call_target(target_entry, **profile_result);
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto target_graph_result = global_dfg->build_function(target_input);
+    ASSERT_TRUE(target_graph_result) << target_graph_result.error().message;
+    EXPECT_TRUE(std::ranges::none_of((*target_graph_result)->memory_accesses,
+                                     [](const GlobalDfgMemoryAccess& access) { return access.is_write; }))
+        << "The known target is a memory no-write callee even though its scalar return is modeled.";
+    const auto target_return_copy = std::ranges::find_if(
+        (*target_graph_result)->operations, [](const GlobalDfgOperation& candidate) {
+            return candidate.low_pcode.opcode == PcodeOpcode::copy && candidate.output.has_value();
+        });
+    ASSERT_NE(target_return_copy, (*target_graph_result)->operations.end());
+    const auto target_return_value = std::ranges::find((*target_graph_result)->values, *target_return_copy->output,
+                                                       &GlobalDfgValue::id);
+    ASSERT_NE(target_return_value, (*target_graph_result)->values.end());
+    ASSERT_TRUE(target_return_value->storage);
+    EXPECT_EQ(*target_return_value->storage, storage("register", 0x00U, 8U));
+    const auto caller_graph_result = global_dfg->build_function(caller_input);
+    ASSERT_TRUE(caller_graph_result) << caller_graph_result.error().message;
+    const auto caller_graph = *caller_graph_result;
+    ASSERT_FALSE(caller_graph->cfg_incomplete);
+    ASSERT_TRUE(caller_graph->effect_profile);
+    EXPECT_TRUE(caller_graph->effect_profile->convention_is_established);
+    EXPECT_NE(std::ranges::find(caller_graph->effect_profile->preserved_storage,
+                                storage("register", 0x30U, 8U)),
+              caller_graph->effect_profile->preserved_storage.end())
+        << "The raw call contract must prove that the object base in RSI survives each direct call.";
+
+    const auto call = std::ranges::find_if(caller_graph->call_boundaries, [](const GlobalDfgCallBoundary& boundary) {
+        return boundary.kind == GlobalDfgCallKind::direct;
+    });
+    ASSERT_NE(call, caller_graph->call_boundaries.end());
+    ASSERT_EQ(call->direct_target, std::optional<std::uint64_t>{target_entry});
+    ASSERT_EQ(std::ranges::count_if(caller_graph->call_boundaries, [](const GlobalDfgCallBoundary& boundary) {
+        return boundary.kind == GlobalDfgCallKind::direct;
+    }), 2);
+    const auto tag_load = std::ranges::find_if(caller_graph->operations, [&](const GlobalDfgOperation& operation) {
+        return operation.instruction_address == Address{AddressSpaceId{"ram"}, caller_entry + 4U} &&
+               operation.pcode_ordinal == 1U && operation.low_pcode.opcode == PcodeOpcode::load;
+    });
+    ASSERT_NE(tag_load, caller_graph->operations.end());
+    ASSERT_TRUE(tag_load->memory_access);
+    ASSERT_EQ(caller_graph->memory_accesses.size(), 6U)
+        << "The raw graph must contain two constructor writes, one tag read and three payload reads.";
+
+    FixtureOracleManifest manifest;
+    manifest.case_id = "s1-6-conditional-constructor-state-and-no-write-call";
+    manifest.abi_profile_id = (**profile_result).id;
+    manifest.pointer_width_bits = 64U;
+    manifest.machine_accesses = {
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{caller_input.function.key,
+                                   Address{AddressSpaceId{"ram"}, caller_entry}, 2U},
+            4U, true, 4, 0U, true, PcodeOpcode::store, AddressSpaceId{"ram"}},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{caller_input.function.key,
+                                   Address{AddressSpaceId{"ram"}, caller_entry + 3U}, 1U},
+            4U, true, 4, 0U, true, PcodeOpcode::store, AddressSpaceId{"ram"}},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{caller_input.function.key,
+                                   Address{AddressSpaceId{"ram"}, caller_entry + 4U}, 1U},
+            4U, false, 4, 0U, true, PcodeOpcode::load, AddressSpaceId{"ram"}},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{caller_input.function.key,
+                                   Address{AddressSpaceId{"ram"}, caller_entry + 8U}, 1U},
+            8U, false, 0x20, 0U, true, PcodeOpcode::load, AddressSpaceId{"ram"}},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{caller_input.function.key,
+                                   Address{AddressSpaceId{"ram"}, caller_entry + 10U}, 1U},
+            8U, false, 0x28, 0U, true, PcodeOpcode::load, AddressSpaceId{"ram"}},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{caller_input.function.key,
+                                   Address{AddressSpaceId{"ram"}, caller_entry + 12U}, 1U},
+            8U, false, 0x30, 0U, true, PcodeOpcode::load, AddressSpaceId{"ram"}},
+    };
+    manifest.machine_calls = {
+        FixtureExpectedMachineCall{
+            FixtureOperationAnchor{caller_input.function.key,
+                                   Address{AddressSpaceId{"ram"}, caller_entry + 7U}, 1U},
+            GlobalDfgCallKind::direct, target_entry},
+        FixtureExpectedMachineCall{
+            FixtureOperationAnchor{caller_input.function.key,
+                                   Address{AddressSpaceId{"ram"}, caller_entry + 9U}, 1U},
+            GlobalDfgCallKind::direct, target_entry},
+    };
+    const std::vector<FixtureOracleFunctionGraph> raw_graphs{
+        {caller_input.function.key, caller_graph},
+        {target_input.function.key, *target_graph_result},
+    };
+    std::ostringstream raw_access_summary;
+    for (const auto& access : caller_graph->memory_accesses) {
+        const auto operation = std::ranges::find(caller_graph->operations, access.operation,
+                                                 &GlobalDfgOperation::id);
+        raw_access_summary << " op=" << access.operation;
+        if (operation != caller_graph->operations.end())
+            raw_access_summary << " @" << operation->instruction_address.offset << '/' << operation->pcode_ordinal;
+        raw_access_summary << " write=" << access.is_write << " offset=";
+        if (access.normalized_offset)
+            raw_access_summary << *access.normalized_offset;
+        else
+            raw_access_summary << "unknown";
+        raw_access_summary << " base=";
+        if (access.normalized_base)
+            raw_access_summary << access.normalized_base->space.name() << ":0x" << std::hex
+                               << access.normalized_base->offset << std::dec;
+        else
+            raw_access_summary << "unknown";
+        raw_access_summary << ';';
+    }
+    ASSERT_TRUE(verify_fixture_machine_manifest(manifest, raw_graphs)) << raw_access_summary.str();
+
+    const auto object = storage("register", 0x30U, 8U);
+    const GlobalDfgLocation tag_location{storage("unique", 0U, 4U), true, AddressSpaceId{"ram"}, object, 4};
+    std::set<std::uint64_t> preserved_values;
+    for (const auto& direct_call : caller_graph->call_boundaries) {
+        if (direct_call.kind != GlobalDfgCallKind::direct)
+            continue;
+        const auto preserved_state = global_dfg->resolve_call_output(direct_call.id, tag_location);
+        ASSERT_TRUE(preserved_state) << preserved_state.error().message;
+        EXPECT_FALSE(preserved_state->has_unresolved_remainder) << preserved_state->incomplete_reason;
+        for (const auto& alternative : preserved_state->alternatives) {
+            ASSERT_TRUE(alternative.value.constant_value)
+                << "A complete no-write call must preserve the branch's concrete current-tag value.";
+            preserved_values.insert(*alternative.value.constant_value);
+        }
+    }
+    EXPECT_EQ(preserved_values, (std::set<std::uint64_t>{1U, 2U}));
+
+    const auto shared_access = std::ranges::find_if(caller_graph->memory_accesses, [](const auto& access) {
+        return !access.is_write && access.normalized_offset == std::optional<std::int64_t>{0x30};
+    });
+    ASSERT_NE(shared_access, caller_graph->memory_accesses.end());
+    const auto merged_raw_state = global_dfg->resolve_value_at(
+        caller_input.function.key,
+        GlobalDfgProgramPoint{shared_access->operation, GlobalDfgPointPosition::before,
+                              caller_graph->graph_version},
+        tag_location);
+    ASSERT_TRUE(merged_raw_state) << merged_raw_state.error().message;
+    EXPECT_FALSE(merged_raw_state->has_unresolved_remainder) << merged_raw_state->incomplete_reason;
+    std::set<std::uint64_t> merged_raw_tags;
+    for (const auto& alternative : merged_raw_state->alternatives)
+        if (alternative.value.constant_value)
+            merged_raw_tags.insert(*alternative.value.constant_value);
+    EXPECT_EQ(merged_raw_tags, (std::set<std::uint64_t>{1U, 2U}))
+        << "The CFG join after two proven no-write calls must retain both exact current tag values.";
+
+    const auto known_discriminator = global_dfg->analyze_discriminator(
+        GlobalDfgObjectFamilyCandidate{caller_input.function.key, object, 0x20, 0x38,
+                                       caller_graph->graph_version});
+    std::set<std::uint64_t> joined_discriminator_values;
+    for (const auto& evidence : known_discriminator.evidence) {
+        if (evidence.field_access != shared_access->id ||
+            evidence.kind != GlobalDfgDiscriminatorEvidenceKind::exact_reaching_store ||
+            evidence.state_certainty != GlobalDfgProofState::must || !evidence.state_alternatives_complete)
+            continue;
+        if (evidence.discriminator_value)
+            joined_discriminator_values.insert(*evidence.discriminator_value);
+    }
+    EXPECT_EQ(joined_discriminator_values, (std::set<std::uint64_t>{1U, 2U}))
+        << "Discriminator analysis must report separate exact STORE evidence for each joined tag value.";
+
+    const auto known_model_result = semantic_service->build(*global_dfg, "s1-6-no-write-call-state-v1");
+    ASSERT_TRUE(known_model_result) << known_model_result.error().message;
+    const auto& known_model = **known_model_result;
+    EXPECT_TRUE(known_model.complete)
+        << "Both conditional constructor paths and the exhaustive no-write target are modeled.";
+    for (const auto offset : {0x20, 0x28, 0x30}) {
+        EXPECT_TRUE(std::ranges::any_of(known_model.fields, [&](const SemanticFieldObservation& field) {
+            return !field.is_write && field.byte_offset == offset && field.access_width_bytes == 8U;
+        })) << "Each branch-selected payload access remains a machine-backed field.";
+    }
+    std::set<std::uint64_t> indexed_current_tags;
+    for (const auto& state : known_model.memory_state_facts) {
+        if (state.byte_offset != 4 || state.access_width_bytes != 4U)
+            continue;
+        for (const auto& alternative : state.alternatives)
+            if (alternative.constant_value)
+                indexed_current_tags.insert(*alternative.constant_value);
+    }
+    EXPECT_EQ(indexed_current_tags, (std::set<std::uint64_t>{1U, 2U}))
+        << "The semantic index must preserve both current constructor epochs rather than choosing one path.";
+    const auto shared_field = std::ranges::find_if(known_model.fields, [](const SemanticFieldObservation& field) {
+        return !field.is_write && field.byte_offset == 0x30 && field.access_width_bytes == 8U;
+    });
+    ASSERT_NE(shared_field, known_model.fields.end());
+    std::set<std::uint64_t> joined_current_tags;
+    for (const auto& state : known_model.memory_state_facts) {
+        if (state.access_operation_occurrence != shared_field->operation_occurrence || !state.complete)
+            continue;
+        for (const auto& alternative : state.alternatives)
+            if (alternative.constant_value)
+                joined_current_tags.insert(*alternative.constant_value);
+    }
+    EXPECT_EQ(joined_current_tags, (std::set<std::uint64_t>{1U, 2U}))
+        << "The shared post-call access must keep both exact values as separate reaching STORE alternatives.";
+
+    const std::vector<SemanticReportFunction> report_functions{
+        {caller_input, caller_graph,
+         "struct TaggedObject { unsigned int reserved; unsigned int kind; unsigned long long first; "
+         "unsigned long long second; };\n"
+         "void constructor_state(TaggedObject *p, bool overwrite) {\n"
+         "    p->kind = 1;\n"
+         "    if (overwrite) p->kind = 2;\n"
+         "    if (p->kind == 1) { proven_no_write_target(p); observe(p->first); }\n"
+         "    else if (p->kind == 2) { proven_no_write_target(p); observe(p->second); }\n"
+         "    observe(p->shared);\n"
+         "}"},
+        {target_input, *target_graph_result,
+         "unsigned long long proven_no_write_target(TaggedObject *p) {\n"
+         "    // The machine body defines its RAX result and performs no memory STORE.\n"
+         "    return 0;\n"
+         "}"},
+    };
+    verify_semantic_reports(
+        *global_dfg, "ConditionalConstructorStateSurvivesNoWriteCall",
+        "The graph initializes kind to one, conditionally overwrites it with two across a CFG join, and reaches a "
+        "direct call whose installed body has no memory write. The post-call memory query must preserve both "
+        "current tag values and the corresponding payload observations.",
+        report_functions, known_model,
+        {"Both reaching constructor STOREs remain available as the complete current kind set {1,2}.",
+         "The +0x20 and +0x28 payload LOADs remain separate branch-guarded field observations.",
+         "The exact direct target body proves no memory clobber for this generation."},
+        {"The two values are alternatives from different CFG paths, not one object with both tags simultaneously."},
+        {"The conditional overwrite is treated as unconditional.",
+         "A body-proven no-write call destroys all constructor-state evidence.",
+         "The two payload offsets are merged into one field."});
+
+    auto unknown_input = conditional_constructor_state_caller(
+        unknown_entry, "conditional_constructor_unknown_caller", target_entry, true, **profile_result);
+    const auto unknown_graph_result = global_dfg->build_function(unknown_input);
+    ASSERT_TRUE(unknown_graph_result) << unknown_graph_result.error().message;
+    const auto unknown_graph = *unknown_graph_result;
+    ASSERT_FALSE(unknown_graph->cfg_incomplete);
+    const auto unknown_call = std::ranges::find_if(unknown_graph->call_boundaries,
+        [](const GlobalDfgCallBoundary& boundary) { return boundary.kind == GlobalDfgCallKind::indirect; });
+    ASSERT_NE(unknown_call, unknown_graph->call_boundaries.end());
+
+    FixtureOracleManifest unknown_manifest;
+    unknown_manifest.case_id = "s1-6-opaque-indirect-call-opens-current-tag";
+    unknown_manifest.abi_profile_id = (**profile_result).id;
+    unknown_manifest.pointer_width_bits = 64U;
+    unknown_manifest.machine_accesses = manifest.machine_accesses;
+    for (auto& access : unknown_manifest.machine_accesses) {
+        access.operation.function = unknown_input.function.key;
+        access.operation.instruction_address.offset += unknown_entry - caller_entry;
+    }
+    unknown_manifest.machine_calls = {
+        FixtureExpectedMachineCall{
+            FixtureOperationAnchor{unknown_input.function.key,
+                                   Address{AddressSpaceId{"ram"}, unknown_entry + 7U}, 1U},
+            GlobalDfgCallKind::indirect, std::nullopt},
+        FixtureExpectedMachineCall{
+            FixtureOperationAnchor{unknown_input.function.key,
+                                   Address{AddressSpaceId{"ram"}, unknown_entry + 9U}, 1U},
+            GlobalDfgCallKind::indirect, std::nullopt},
+    };
+    const std::vector<FixtureOracleFunctionGraph> unknown_raw_graphs{
+        {unknown_input.function.key, unknown_graph},
+        {target_input.function.key, *target_graph_result},
+    };
+    ASSERT_TRUE(verify_fixture_machine_manifest(unknown_manifest, unknown_raw_graphs));
+
+    const GlobalDfgLocation unknown_tag_location{
+        storage("unique", 0U, 4U), true, AddressSpaceId{"ram"}, object, 4};
+    for (const auto& indirect_call : unknown_graph->call_boundaries) {
+        if (indirect_call.kind != GlobalDfgCallKind::indirect)
+            continue;
+        const auto widened_state = global_dfg->resolve_call_output(indirect_call.id, unknown_tag_location);
+        ASSERT_TRUE(widened_state) << widened_state.error().message;
+        EXPECT_TRUE(widened_state->has_unresolved_remainder)
+            << "Adding an open target alternative must invalidate the previous no-clobber proof.";
+        EXPECT_TRUE(std::ranges::any_of(widened_state->alternatives, [](const auto& alternative) {
+            return alternative.value.kind == GlobalDfgValueKind::unknown;
+        })) << "The residual target may write through the object pointer and must remain explicit.";
+    }
+
+    const auto widened_discriminator = global_dfg->analyze_discriminator(
+        GlobalDfgObjectFamilyCandidate{unknown_input.function.key, object, 0x20, 0x38,
+                                       unknown_graph->graph_version});
+    EXPECT_TRUE(widened_discriminator.incomplete)
+        << "An unresolved target prevents a complete current-state discriminator proof.";
+    EXPECT_FALSE(std::ranges::any_of(widened_discriminator.evidence, [](const auto& evidence) {
+        return evidence.kind == GlobalDfgDiscriminatorEvidenceKind::exact_reaching_store &&
+               evidence.state_certainty == GlobalDfgProofState::must && evidence.state_alternatives_complete;
+    })) << "The known STORE alternatives cannot remain a must-current certificate after target widening.";
+
+    const auto widened_model_result = semantic_service->build(*global_dfg, "s1-6-open-target-state-v1");
+    ASSERT_TRUE(widened_model_result) << widened_model_result.error().message;
+    const auto& widened_model = **widened_model_result;
+    EXPECT_FALSE(widened_model.complete);
+    EXPECT_TRUE(std::ranges::any_of(widened_model.frontiers, [](const SemanticFrontier& frontier) {
+        return frontier.reason == "stale_local_discriminator_evidence" ||
+               frontier.reason == "call_return_incomplete" || frontier.reason == "residual_unknown_call_target";
+    })) << "The report must explain why an unknown may-alias target opens the current tag state.";
+    EXPECT_FALSE(std::ranges::any_of(widened_model.memory_state_facts, [&](const SemanticMemoryStateFact& state) {
+        if (state.complete && state.strength == SemanticEvidenceStrength::must &&
+            state.access_operation_occurrence < widened_model.occurrences.size()) {
+            const auto function_index = widened_model.occurrences[state.access_operation_occurrence].function_index;
+            return function_index < widened_model.functions.size() &&
+                   widened_model.functions[function_index].function == unknown_input.function.key;
+        }
+        return false;
+    })) << "No current memory-state row may claim a complete must result under the residual target.";
+    const std::vector<SemanticReportFunction> widened_report_functions{
+        report_functions.front(), report_functions.back(),
+        {unknown_input, unknown_graph,
+         "void unknown_target_state(TaggedObject *p) {\n"
+         "    p->kind = 1;\n"
+         "    if (runtime_choice()) p->kind = 2;\n"
+         "    call_indirect(unknown_target, p);\n"
+         "    if (p->kind == 1) observe(p->first);\n"
+         "    else if (p->kind == 2) observe(p->second);\n"
+         "    observe(p->shared);\n"
+         "}"},
+    };
+    verify_semantic_reports(
+        *global_dfg, "ConditionalConstructorStateAfterUnknownTargetWidening",
+        "A separate CALLIND caller uses an unconstrained incoming target after the same conditional constructor "
+        "state. Historical STORE and payload observations remain in the graph, while current discriminator state "
+        "becomes explicitly incomplete because the unknown target may mutate the object.",
+        widened_report_functions, widened_model,
+        {"Both raw constructor STORE operations and both payload accesses remain available.",
+         "The CALLIND retains an explicit unresolved target remainder."},
+        {"The historical branch and path-specific field observations remain machine evidence."},
+        {"A direct no-write target's result is applied to the independent CALLIND caller.",
+         "The known values {1,2} are reported as a complete must-current tag set after the unknown call.",
+         "The unresolved CALLIND is treated as a no-clobber operation."});
+
+    const auto current_caller_graph = global_dfg->get_local_graph(caller_input.function.key);
+    ASSERT_TRUE(current_caller_graph) << current_caller_graph.error().message;
+    EXPECT_EQ((*current_caller_graph)->graph_version, caller_graph->graph_version)
+        << "Adding an independent unknown caller leaves the immutable no-write caller graph revision intact.";
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.build";
+    })) << "Both semantic generations remain observable as normal aggregate build spans.";
 }
 
 /// Verifies a branch-dependent pointer alias preserves competing current-tag stores instead of selecting one.

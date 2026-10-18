@@ -587,7 +587,7 @@ class F0_V32_BACKWARD_FRONTIER_0 traversalFrontier;
 
 #### Forward traversal
 
-Completeness: **partial**; reason: `loop_reaching_definition_cycle`; traversed states: **42**; nodes: **18**; edges: **44**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
+Completeness: **partial**; reason: `unmodeled_dependency_relation`; traversed states: **42**; nodes: **18**; edges: **44**; frontiers: **1**. Arrows show this traversal's direction; dotted edges are may/unknown alternatives.
 
 ```mermaid
 graph LR
@@ -655,7 +655,7 @@ F0_O27 -->|value / def-use / must / &#40;value:v9&#91;register:152:4&#93; != 0x0
 F0_O27 -->|value / def-use / must| F0_V17
 F0_O27 -->|value / def-use / must / unknown&#40;slice_loop_guard&#41;| F0_V17
 classDef traversalOrigin fill:#fff2cc,stroke:#d98200,stroke-width:3px,color:#222;
-F0_V32_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: loop_reaching_definition_cycle<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
+F0_V32_FORWARD_FRONTIER_0{{"Traversal frontier<br/>reason: unmodeled_dependency_relation<br/>scope: traversal result; exact stop node unavailable<br/>guard: unknown<br/>certainty: unknown"}}
 classDef traversalFrontier fill:#fff4e5,stroke:#c77900,stroke-dasharray:5 5,color:#332211;
 class F0_V32_FORWARD_FRONTIER_0 traversalFrontier;
 ```
