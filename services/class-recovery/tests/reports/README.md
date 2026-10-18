@@ -83,6 +83,11 @@ Markdown golden snapshot comparison.
   method and its +0x20/8 observation, while keeping the external slot read and residual target uncertainty explicit.
   The paired [raw control-flow report](global_dfg/control_flow/S3_11KnownTableAndExternalVptrAlternativeRemainOpen.md)
   shows both vptr STORE routes and the shared post-join target expression.
+- [Externally constructed dispatch report](semantic_model/S3_13ExternalObjectDispatchShapeRemainsUnknown.md) has no
+  constructor, static table bytes, relocation, or installed callee. It preserves the +0x00 receiver read, the
+  dependent +0x08 table-slot read, code-pointer use, and unresolved target-family frontier without inventing a
+  concrete vptr or concluding that the object is non-virtual. The paired [raw Global DFG report](global_dfg/control_flow/S3_13ExternalObjectDispatchShapeRemainsUnknown.md)
+  shows both LOAD routes into CALLIND and bidirectional traversals from each loaded value.
 - [Exceptional and no-return transfer report](semantic_model/ExceptionalAndNoReturnTransfersKeepPathsSeparate.md)
   distinguishes a call's normal return edge from its provider-supplied exceptional handler edge, then shows that code
   after a direct call to an installed `no_return` callee is unreachable, even though machine `FlowInfo` allows a

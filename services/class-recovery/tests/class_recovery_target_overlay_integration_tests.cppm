@@ -1,6 +1,7 @@
-// Module purpose: This integration module exercises replaceable indirect-call target epochs against one fixed set
-// of Global DFG graphs. It verifies that each fresh Program Semantic Model retracts stale callee-derived support,
-// keeps open target remainders conservative, and produces stage-specific reports for the same machine fixture.
+// Module purpose: This integration module exercises replaceable indirect-call target epochs and unresolved
+// externally constructed dispatch shapes against isolated Global DFG graphs. It verifies that each fresh Program
+// Semantic Model retracts stale callee-derived support, keeps open target remainders conservative, and emits paired
+// reports that distinguish observed pointer-table access patterns from proven table contents or call targets.
 module;
 
 #include <gtest/gtest.h>
@@ -567,6 +568,171 @@ TEST(ClassRecoveryStaticDispatchIntegration, KnownTableAndExternalVptrAlternativ
         {"The raw CFG shows the branch that installs the external table and the branch that installs the known table.",
          "The call-target occurrence is the shared post-join value, so the two table alternatives cannot be mistaken "
          "for separate callsites."});
+}
+
+/// Verifies that an object arriving from outside the analyzed program retains its observed dispatch shape without
+/// inventing a constructor, table address, or closed set of virtual-looking callees.
+/// The two dependent LOADs expose a vfptr-like field and a table-slot access, while the open target frontier records
+/// that those machine facts alone cannot identify any runtime target family.
+TEST(ClassRecoveryStaticDispatchIntegration, ExternalObjectDispatchShapeRemainsUnknown) {
+    recode::runtime::telemetry::SpanCaptureScope spans;
+    const auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    const auto& profile = **profile_result;
+
+    constexpr std::uint64_t dispatcher_entry = 0xe33000U;
+    const std::string dispatcher_name{"fx_external_virtual_call"};
+    const auto vptr_address = storage("unique", dispatcher_entry + 0x100U, 8U);
+    const auto table_slot_address = storage("unique", dispatcher_entry + 0x108U, 8U);
+    const auto loaded_vptr = storage("unique", dispatcher_entry + 0x110U, 8U);
+    const auto loaded_target = storage("unique", dispatcher_entry + 0x118U, 8U);
+
+    // No constructor, constant vptr STORE, static image, or target overlay is installed: the object and its table
+    // both enter as runtime state, so only the pointer dereferences and indirect transfer are machine evidence.
+    auto dispatcher = function_input(dispatcher_name, "ram", dispatcher_entry, {
+        one_operation_instruction(dispatcher_name, "ram", dispatcher_entry,
+            operation(PcodeOpcode::int_add, vptr_address,
+                      {storage("register", 0x08U, 8U), storage("const", 0U, 8U)})),
+        one_operation_instruction(dispatcher_name, "ram", dispatcher_entry + 1U,
+            operation(PcodeOpcode::load, loaded_vptr,
+                      {storage("const", 1U, 8U), vptr_address}, memory_space("ram"))),
+        one_operation_instruction(dispatcher_name, "ram", dispatcher_entry + 2U,
+            operation(PcodeOpcode::int_add, table_slot_address,
+                      {loaded_vptr, storage("const", 8U, 8U)})),
+        one_operation_instruction(dispatcher_name, "ram", dispatcher_entry + 3U,
+            operation(PcodeOpcode::load, loaded_target,
+                      {storage("const", 1U, 8U), table_slot_address}, memory_space("ram"))),
+        one_operation_instruction(dispatcher_name, "ram", dispatcher_entry + 4U,
+            operation(PcodeOpcode::call_ind, std::nullopt,
+                      {loaded_target, storage("register", 0x08U, 8U)})),
+        one_operation_instruction(dispatcher_name, "ram", dispatcher_entry + 5U,
+            operation(PcodeOpcode::return_op, std::nullopt,
+                      {storage("const", 0U, 8U)}), return_flow()),
+    });
+    dispatcher.calling_convention_profile = profile;
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph_result = global_dfg->build_function(dispatcher);
+    ASSERT_TRUE(graph_result) << graph_result.error().message;
+    const auto& graph = **graph_result;
+    ASSERT_EQ(graph.call_boundaries.size(), 1U);
+    ASSERT_EQ(graph.call_boundaries.front().kind, GlobalDfgCallKind::indirect);
+    ASSERT_TRUE(graph.call_boundaries.front().target_value);
+    ASSERT_EQ(graph.memory_accesses.size(), 2U)
+        << "Only the object vfptr-like slot and the table method slot are read by this fixture.";
+    EXPECT_TRUE(std::ranges::none_of(graph.memory_accesses, &GlobalDfgMemoryAccess::is_write));
+    EXPECT_EQ(std::ranges::count_if(graph.operations, [](const GlobalDfgOperation& item) {
+        return item.low_pcode.opcode == PcodeOpcode::load;
+    }), 2);
+    EXPECT_EQ(std::ranges::count_if(graph.operations, [](const GlobalDfgOperation& item) {
+        return item.low_pcode.opcode == PcodeOpcode::call_ind;
+    }), 1);
+
+    const auto target_snapshot = global_dfg->get_call_site_snapshot(graph.call_boundaries.front().id);
+    ASSERT_TRUE(target_snapshot) << target_snapshot.error().message;
+    EXPECT_TRUE(target_snapshot->targets.functions.empty());
+    EXPECT_TRUE(target_snapshot->targets.entries.empty());
+    EXPECT_TRUE(target_snapshot->targets.residual_unknown)
+        << "The call-site contract must retain the possible runtime target family as an open alternative.";
+
+    const auto model_result = semantic_service->build(*global_dfg, "s3-13-external-object-unknown-table-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    ASSERT_EQ(model.functions.size(), 1U)
+        << "Only the externally supplied dispatcher body exists; there is no analyzed constructor or method body.";
+    EXPECT_FALSE(model.complete);
+    EXPECT_TRUE(model.machine_data_reads.empty())
+        << "No static-image read is available to fabricate a table address or relocation-backed method.";
+    EXPECT_TRUE(model.indirect_call_targets.empty())
+        << "No candidate target row may be manufactured from a virtual-looking access pattern alone.";
+    EXPECT_TRUE(model.virtual_table_metadata.empty())
+        << "Unknown table bytes cannot support an ABI table schema or RTTI conclusion.";
+
+    const auto function_manifest = std::ranges::find(
+        model.functions, dispatcher.function.key, &SemanticFunctionManifest::function);
+    ASSERT_NE(function_manifest, model.functions.end());
+    const auto function_index = static_cast<std::uint32_t>(
+        std::distance(model.functions.begin(), function_manifest));
+    const auto vptr_load = std::ranges::find_if(graph.operations, [&](const GlobalDfgOperation& item) {
+        return item.low_pcode.opcode == PcodeOpcode::load && item.low_pcode.output == loaded_vptr;
+    });
+    const auto table_slot_load = std::ranges::find_if(graph.operations, [&](const GlobalDfgOperation& item) {
+        return item.low_pcode.opcode == PcodeOpcode::load && item.low_pcode.output == loaded_target;
+    });
+    ASSERT_NE(vptr_load, graph.operations.end());
+    ASSERT_NE(table_slot_load, graph.operations.end());
+    const auto vptr_load_occurrence = find_operation_occurrence(model, dispatcher.function.key, vptr_load->id);
+    const auto table_slot_load_occurrence = find_operation_occurrence(model, dispatcher.function.key,
+                                                                       table_slot_load->id);
+    const auto call_occurrence = find_operation_occurrence(model, dispatcher.function.key,
+                                                           graph.call_boundaries.front().operation);
+    ASSERT_TRUE(vptr_load_occurrence);
+    ASSERT_TRUE(table_slot_load_occurrence);
+    ASSERT_TRUE(call_occurrence);
+    EXPECT_TRUE(std::ranges::any_of(model.fields, [&](const SemanticFieldObservation& field) {
+        return field.byte_offset == 0 && field.access_width_bytes == 8U && !field.is_write &&
+               field.operation_occurrence == *vptr_load_occurrence;
+    })) << "The externally constructed object still contributes its exact +0x00 pointer-sized read.";
+    EXPECT_TRUE(std::ranges::any_of(model.fields, [&](const SemanticFieldObservation& field) {
+        return field.byte_offset == 8 && field.access_width_bytes == 8U && !field.is_write &&
+               field.operation_occurrence == *table_slot_load_occurrence;
+    })) << "The table-like value contributes an exact +0x08 method-slot read without proving table identity.";
+    EXPECT_TRUE(std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+        return evidence.kind == SemanticTypeKind::code_pointer &&
+               evidence.strength == SemanticEvidenceStrength::must &&
+               evidence.provenance_occurrence == *call_occurrence;
+    })) << "CALLIND establishes a code-pointer use while leaving the target address and source role unknown.";
+    EXPECT_TRUE(std::ranges::any_of(model.frontiers, [&](const SemanticFrontier& frontier) {
+        return frontier.reason == "call_target_unresolved" &&
+               frontier.occurrence == std::optional<std::uint32_t>{*call_occurrence};
+    })) << "An explicit call-target frontier carries the possible runtime target families forward.";
+
+    const auto loaded_vptr_value = std::ranges::find_if(graph.values, [&](const GlobalDfgValue& value) {
+        return value.storage == std::optional<StorageLocation>{loaded_vptr} &&
+               value.defining_operation == std::optional<GlobalDfgId>{vptr_load->id};
+    });
+    const auto loaded_target_value = std::ranges::find_if(graph.values, [&](const GlobalDfgValue& value) {
+        return value.storage == std::optional<StorageLocation>{loaded_target} &&
+               value.defining_operation == std::optional<GlobalDfgId>{table_slot_load->id};
+    });
+    ASSERT_NE(loaded_vptr_value, graph.values.end());
+    ASSERT_NE(loaded_target_value, graph.values.end());
+
+    const std::vector<SemanticReportFunction> report_functions{
+        {dispatcher, *graph_result,
+         "struct fx_ExternallyConstructed {\n"
+         "    unsigned long long vfptr; // observed +0x00 pointer-sized slot\n"
+         "    unsigned long long state; // not accessed in this fixture\n"
+         "};\n"
+         "void fx_external_virtual_call(fx_ExternallyConstructed *p) {\n"
+         "    unsigned long long vt = read64((unsigned long long)p + 0x00);\n"
+         "    unsigned long long target = read64(vt + 0x08);\n"
+         "    call_indirect_void(target, p);\n"
+         "}"},
+    };
+    const std::vector<GlobalDfgSliceOrigin> traversal_origins{
+        {dispatcher.function.key, loaded_vptr_value->id, false, graph.graph_version},
+        {dispatcher.function.key, loaded_target_value->id, false, graph.graph_version},
+    };
+    verify_semantic_reports(
+        *global_dfg, "S3_13ExternalObjectDispatchShapeRemainsUnknown",
+        "An externally supplied object is read at +0x00, the resulting pointer is dereferenced at +0x08, and that "
+        "second LOAD feeds CALLIND. The program contains no constructor, static table bytes, relocation, or installed "
+        "callee, so the model must preserve the observed dispatch-shaped route while keeping every target family "
+        "unknown.",
+        report_functions, model,
+        {"The raw graph contains the exact +0x00 object LOAD, +0x08 table-slot LOAD, and their dependency path into CALLIND.",
+         "The caller target snapshot has no candidate entry and retains residual unknown.",
+         "The semantic model records the +0x00 and +0x08 read observations and an unresolved CALLIND frontier."},
+        {"The access pattern is compatible with virtual dispatch, but it may also describe another runtime callback table."},
+        {"A constructor, concrete vptr/table constant, virtual-table ABI schema, method entry, target family, or "
+         "absence of virtual typing is inferred without machine evidence."},
+        {}, traversal_origins,
+        {"The backward and forward slices start at both loaded pointer values and follow the raw pointer-table route.",
+         "The semantic +0x08 offset belongs to a runtime dereference through the loaded +0x00 value; it is not a "
+         "static image address or a proven C++ vtable slot."});
 }
 
 } // namespace recode::services::class_recovery::target_overlay_tests

@@ -142,6 +142,11 @@ documentation-only oracles and are never passed to the analyzer.
   stable independent `+0x00` evidence, unchanged graph/target revisions, and persistence of each selected target fact.
   Every stage writes a semantic-model report and a matching raw Global DFG report under the existing report
   categories, making target additions, removals, closure, and reopening directly comparable.
+  `ClassRecoveryStaticDispatchIntegration.ExternalObjectDispatchShapeRemainsUnknown` closes S3.13 with an externally
+  supplied receiver, dependent `LOAD [p+0]` / `LOAD [vfptr+8]` operations, and one unresolved `CALLIND`. It verifies
+  both exact field offsets and code-pointer use while requiring an empty candidate set, residual unknown target
+  state, no invented image/table/constructor facts, and paired reports with backward and forward slices from both
+  loaded values.
   The canonical positive-route test fixes the image layout to the plan's left/right vbptr slots at `+0x08` and `+0x20`,
   uses signed table entries `+0x38` and `+0x20`, and emits the right-hand route first in Low P-code. It requires both
   `SubobjectAt(+0x40)` relations to cite their own table LOADs, one shared field owner, and a separate right-base
