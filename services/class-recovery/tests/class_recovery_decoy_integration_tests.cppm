@@ -1,7 +1,7 @@
 // Module purpose: This module tests the Program Semantic Model's negative type-equality contract when distinct
-// same-shaped machine objects flow through one untyped helper or a PHI-selected helper argument. It uses only Low
-// P-code and the public Global DFG and semantic-model services; source declarations exist solely to explain the
-// machine fixture in paired reports.
+// same-shaped machine objects flow through one untyped helper or a PHI-selected helper argument. It also verifies
+// clone, wrapper, and inline-lowering provenance plus a long COPY/ADD pointer route. The tests use only Low P-code
+// and public analysis services; source declarations exist solely to explain machine fixtures in paired reports.
 module;
 
 #include <gtest/gtest.h>
@@ -20,6 +20,7 @@ import recode.core.instruction;
 import recode.core.pcode;
 import recode.core.pcode_opcode;
 import recode.core.storage_location;
+import recode.runtime.telemetry;
 import recode.service.class_recovery;
 import recode.service.class_recovery.tests;
 import recode.service.class_recovery.fixture_oracle;
@@ -37,6 +38,7 @@ using recode::core::FlowKind;
 using recode::core::FunctionKey;
 using recode::core::PcodeOpcode;
 using recode::core::StorageLocation;
+namespace telemetry = recode::runtime::telemetry;
 using recode::services::class_recovery::tests::SemanticReportFunction;
 using recode::services::class_recovery::tests::verify_semantic_reports;
 using namespace recode::services::class_recovery::tests::fixture_oracle;
@@ -813,6 +815,395 @@ TEST(ClassRecoveryDecoyIntegration, GenericHelperAndPhiKeepAccountCarOriginsSepa
         {"The call-input resolver binds the pair dispatch's first call to RCX and its second call to the exact COPY "
          "of RDX; the helper entry itself is reused rather than cloned.",
          "The PHI fixture retains two distinct incoming CFG edges and a callsite-specific helper traversal."});
+}
+
+/// Verifies identical cloned bodies and a wrapper retain their individual machine provenance while their measured
+/// field shape is shared. The caller also contains the inline-equivalent LOAD directly, with no synthetic call.
+TEST(ClassRecoveryCloneProvenanceIntegration, ClonesWrapperAndInlineLoweringKeepDistinctEvidence) {
+    constexpr std::uint64_t caller_entry = 0xA44000U;
+    constexpr std::uint64_t clone_a_entry = 0xA44100U;
+    constexpr std::uint64_t clone_b_entry = 0xA44200U;
+    constexpr std::uint64_t wrapper_entry = 0xA44300U;
+
+    const auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    const auto& profile = **profile_result;
+
+    const std::string caller_name{"s3_14_dispatch_shapes"};
+    auto caller = function_input(caller_name, "ram", caller_entry, {
+        instruction(caller_name, Address{AddressSpaceId{"ram"}, caller_entry}, {
+            operation(PcodeOpcode::copy, storage("unique", caller_entry + 0x100U, 8U),
+                     {storage("register", 0x08U, 8U)}),
+            operation(PcodeOpcode::copy, storage("unique", caller_entry + 0x108U, 8U),
+                     {storage("register", 0x10U, 8U)}),
+        }),
+        direct_helper_call(caller_name, caller_entry + 1U, clone_a_entry),
+        recode::services::global_dfg::tests::one_operation_instruction(caller_name, "ram", caller_entry + 2U,
+            operation(PcodeOpcode::copy, storage("register", 0x08U, 8U),
+                      {storage("unique", caller_entry + 0x108U, 8U)})),
+        direct_helper_call(caller_name, caller_entry + 3U, clone_b_entry),
+        recode::services::global_dfg::tests::one_operation_instruction(caller_name, "ram", caller_entry + 4U,
+            operation(PcodeOpcode::copy, storage("register", 0x08U, 8U),
+                      {storage("unique", caller_entry + 0x100U, 8U)})),
+        direct_helper_call(caller_name, caller_entry + 5U, wrapper_entry),
+        recode::services::global_dfg::tests::one_operation_instruction(caller_name, "ram", caller_entry + 6U,
+            operation(PcodeOpcode::copy, storage("register", 0x08U, 8U),
+                      {storage("unique", caller_entry + 0x100U, 8U)})),
+        recode::services::global_dfg::tests::one_operation_instruction(caller_name, "ram", caller_entry + 7U,
+            operation(PcodeOpcode::int_add, storage("unique", caller_entry + 0x120U, 8U),
+                      {storage("register", 0x08U, 8U), storage("const", 0x10U, 8U)})),
+        recode::services::global_dfg::tests::one_operation_instruction(caller_name, "ram", caller_entry + 8U,
+            operation(PcodeOpcode::load, storage("unique", caller_entry + 0x128U, 8U),
+                      {storage("const", 1U, 8U), storage("unique", caller_entry + 0x120U, 8U)},
+                      memory_space("ram"))),
+        recode::services::global_dfg::tests::one_operation_instruction(caller_name, "ram", caller_entry + 9U,
+            operation(PcodeOpcode::copy, storage("register", 0x00U, 8U),
+                      {storage("unique", caller_entry + 0x128U, 8U)})),
+        recode::services::global_dfg::tests::one_operation_instruction(caller_name, "ram", caller_entry + 10U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+    caller.calling_convention_profile = profile;
+
+    const std::string wrapper_name{"s3_14_forwarding_wrapper"};
+    auto wrapper = function_input(wrapper_name, "ram", wrapper_entry, {
+        direct_helper_call(wrapper_name, wrapper_entry, clone_a_entry),
+        recode::services::global_dfg::tests::one_operation_instruction(wrapper_name, "ram", wrapper_entry + 1U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+    wrapper.calling_convention_profile = profile;
+
+    std::vector<GlobalDfgFunctionInput> inputs{
+        caller,
+        machine_field_reader("s3_14_clone_a", clone_a_entry, profile),
+        machine_field_reader("s3_14_clone_b", clone_b_entry, profile),
+        wrapper,
+    };
+    const auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    const auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph_batch = global_dfg->build_functions(inputs);
+    ASSERT_TRUE(graph_batch) << graph_batch.error().message;
+    ASSERT_EQ(graph_batch->size(), inputs.size());
+
+    std::vector<std::shared_ptr<const GlobalDfgLocalGraph>> graphs;
+    graphs.reserve(graph_batch->size());
+    for (const auto& graph : *graph_batch) {
+        ASSERT_TRUE(graph);
+        graphs.push_back(graph);
+    }
+    const auto& caller_graph = *graphs[0];
+    const auto& clone_a_graph = *graphs[1];
+    const auto& clone_b_graph = *graphs[2];
+    const auto& wrapper_graph = *graphs[3];
+
+    const auto* caller_inline_load = find_operation(caller_graph, caller_entry + 8U, PcodeOpcode::load);
+    const auto* clone_a_load = find_operation(clone_a_graph, clone_a_entry + 1U, PcodeOpcode::load);
+    const auto* clone_b_load = find_operation(clone_b_graph, clone_b_entry + 1U, PcodeOpcode::load);
+    ASSERT_NE(caller_inline_load, nullptr);
+    ASSERT_NE(clone_a_load, nullptr);
+    ASSERT_NE(clone_b_load, nullptr);
+    EXPECT_NE(clone_a_graph.function, clone_b_graph.function)
+        << "Matching operation sequences belong to separate address-qualified function identities.";
+    EXPECT_EQ(clone_a_graph.operations.size(), clone_b_graph.operations.size());
+    ASSERT_EQ(clone_a_graph.operations.size(), 4U);
+    for (std::size_t index = 0U; index < clone_a_graph.operations.size(); ++index)
+        EXPECT_EQ(clone_a_graph.operations[index].low_pcode.opcode, clone_b_graph.operations[index].low_pcode.opcode)
+            << "The two clone fixtures intentionally have the same opcode shape at row " << index << ".";
+
+    FixtureOracleManifest manifest;
+    manifest.case_id = "S3.14_clone_inline_wrapper_provenance";
+    manifest.abi_profile_id = profile.id;
+    manifest.pointer_width_bits = 64U;
+    manifest.machine_accesses = {
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{inputs[0].function.key, Address{AddressSpaceId{"ram"}, caller_entry + 8U}, 0U},
+            8U, false, 0x10, 0U, true, PcodeOpcode::load, AddressSpaceId{"ram"}},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{inputs[1].function.key, Address{AddressSpaceId{"ram"}, clone_a_entry + 1U}, 0U},
+            8U, false, 0x10, 0U, true, PcodeOpcode::load, AddressSpaceId{"ram"}},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{inputs[2].function.key, Address{AddressSpaceId{"ram"}, clone_b_entry + 1U}, 0U},
+            8U, false, 0x10, 0U, true, PcodeOpcode::load, AddressSpaceId{"ram"}},
+    };
+    manifest.machine_calls = {
+        FixtureExpectedMachineCall{
+            FixtureOperationAnchor{inputs[0].function.key, Address{AddressSpaceId{"ram"}, caller_entry + 1U}, 0U},
+            GlobalDfgCallKind::direct, clone_a_entry},
+        FixtureExpectedMachineCall{
+            FixtureOperationAnchor{inputs[0].function.key, Address{AddressSpaceId{"ram"}, caller_entry + 3U}, 0U},
+            GlobalDfgCallKind::direct, clone_b_entry},
+        FixtureExpectedMachineCall{
+            FixtureOperationAnchor{inputs[0].function.key, Address{AddressSpaceId{"ram"}, caller_entry + 5U}, 0U},
+            GlobalDfgCallKind::direct, wrapper_entry},
+        FixtureExpectedMachineCall{
+            FixtureOperationAnchor{inputs[3].function.key, Address{AddressSpaceId{"ram"}, wrapper_entry}, 0U},
+            GlobalDfgCallKind::direct, clone_a_entry},
+    };
+    manifest.fields = {
+        FixtureExpectedField{
+            FixtureOperationAnchor{inputs[0].function.key, Address{AddressSpaceId{"ram"}, caller_entry + 8U}, 0U},
+            0x10, 8U, std::nullopt, false, SemanticEvidenceStrength::must},
+        FixtureExpectedField{
+            FixtureOperationAnchor{inputs[1].function.key, Address{AddressSpaceId{"ram"}, clone_a_entry + 1U}, 0U},
+            0x10, 8U, std::nullopt, false, SemanticEvidenceStrength::must},
+        FixtureExpectedField{
+            FixtureOperationAnchor{inputs[2].function.key, Address{AddressSpaceId{"ram"}, clone_b_entry + 1U}, 0U},
+            0x10, 8U, std::nullopt, false, SemanticEvidenceStrength::must},
+    };
+    const std::vector<FixtureOracleFunctionGraph> oracle_graphs{
+        {inputs[0].function.key, graphs[0]}, {inputs[1].function.key, graphs[1]},
+        {inputs[2].function.key, graphs[2]}, {inputs[3].function.key, graphs[3]}};
+    ASSERT_TRUE(verify_fixture_machine_manifest(manifest, oracle_graphs));
+
+    const auto model_result = semantic_service->build(*global_dfg, manifest.case_id);
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    verify_fixture_semantic_manifest(manifest, model, oracle_graphs);
+    EXPECT_EQ(model.statistics.functions_scanned, inputs.size());
+
+    /// Resolves one local graph operation to its function-scoped semantic occurrence for provenance assertions.
+    /// @param function Function key that distinguishes equal local operation IDs from separate clones.
+    /// @param operation_id Local Global DFG operation identity selected by an exact machine instruction anchor.
+    /// @return Stable operation occurrence in the model, or no value if indexing omitted the operation.
+    const auto operation_occurrence_for = [&](const FunctionKey& function, GlobalDfgId operation_id)
+        -> std::optional<std::uint32_t> {
+        const auto function_row = std::ranges::find(model.functions, function, &SemanticFunctionManifest::function);
+        if (function_row == model.functions.end())
+            return std::nullopt;
+        const auto function_index = static_cast<std::uint32_t>(function_row - model.functions.begin());
+        const auto occurrence = std::ranges::find_if(model.occurrences, [&](const SemanticOccurrence& row) {
+            return row.kind == SemanticNodeKind::operation && row.function_index == function_index &&
+                   row.local_id == operation_id;
+        });
+        if (occurrence == model.occurrences.end())
+            return std::nullopt;
+        return static_cast<std::uint32_t>(occurrence - model.occurrences.begin());
+    };
+
+    /// Finds the field evidence attached to a specific machine LOAD, not merely any matching +0x10 row.
+    /// @param function Function identity owning the field observation.
+    /// @param load Exact Low P-code LOAD operation whose provenance must survive.
+    /// @return Field observation sourced by this operation, or the model end iterator if absent.
+    const auto field_for_load = [&](const FunctionKey& function, const GlobalDfgOperation& load) {
+        const auto occurrence = operation_occurrence_for(function, load.id);
+        if (!occurrence)
+            return model.fields.end();
+        return std::ranges::find(model.fields, *occurrence, &SemanticFieldObservation::operation_occurrence);
+    };
+    const auto inline_field = field_for_load(caller_graph.function, *caller_inline_load);
+    const auto clone_a_field = field_for_load(clone_a_graph.function, *clone_a_load);
+    const auto clone_b_field = field_for_load(clone_b_graph.function, *clone_b_load);
+    ASSERT_NE(inline_field, model.fields.end());
+    ASSERT_NE(clone_a_field, model.fields.end());
+    ASSERT_NE(clone_b_field, model.fields.end());
+    std::set<std::uint32_t> field_operation_occurrences{
+        inline_field->operation_occurrence, clone_a_field->operation_occurrence, clone_b_field->operation_occurrence};
+    EXPECT_EQ(field_operation_occurrences.size(), 3U)
+        << "Each clone and the inline-expanded instruction must retain a separate machine operation provenance row.";
+    for (const auto* field : {&*inline_field, &*clone_a_field, &*clone_b_field}) {
+        EXPECT_EQ(field->byte_offset, 0x10);
+        EXPECT_EQ(field->access_width_bytes, 8U);
+        EXPECT_FALSE(field->is_write);
+    }
+    EXPECT_NE(clone_a_field->owner_group, clone_b_field->owner_group)
+        << "Cloned code does not merge the receiver's address-qualified object views.";
+    ASSERT_LT(clone_a_field->owner_group, model.object_groups.size());
+    ASSERT_LT(clone_b_field->owner_group, model.object_groups.size());
+    const auto& clone_a_owner = model.object_groups[clone_a_field->owner_group];
+    const auto& clone_b_owner = model.object_groups[clone_b_field->owner_group];
+    ASSERT_TRUE(clone_a_owner.observed_layout_shape);
+    ASSERT_TRUE(clone_b_owner.observed_layout_shape);
+    EXPECT_EQ(clone_a_owner.observed_layout_shape, clone_b_owner.observed_layout_shape)
+        << "The compatible +0x10/8B field layout is shared as a shape candidate, not as a nominal type.";
+    const auto* caller_rcx = find_value(caller_graph, GlobalDfgValueKind::local_entry,
+                                        storage("register", 0x08U, 8U));
+    const auto* caller_rdx = find_value(caller_graph, GlobalDfgValueKind::local_entry,
+                                        storage("register", 0x10U, 8U));
+    ASSERT_NE(caller_rcx, nullptr);
+    ASSERT_NE(caller_rdx, nullptr);
+    /// Finds an entry-value occurrence without relying on input order in the canonically sorted model manifest.
+    /// @param function Function key that owns the graph-local value ID.
+    /// @param value Local SSA value whose semantic occurrence is needed for the equality check.
+    /// @return Stable value occurrence, or no value if the model omitted that input.
+    const auto value_occurrence_for = [&](const FunctionKey& function, GlobalDfgId value)
+        -> std::optional<std::uint32_t> {
+        const auto function_row = std::ranges::find(model.functions, function, &SemanticFunctionManifest::function);
+        if (function_row == model.functions.end())
+            return std::nullopt;
+        const auto function_index = static_cast<std::uint32_t>(function_row - model.functions.begin());
+        const auto occurrence = std::ranges::find_if(model.occurrences, [&](const SemanticOccurrence& row) {
+            return row.kind == SemanticNodeKind::value && row.function_index == function_index &&
+                   row.local_id == value;
+        });
+        if (occurrence == model.occurrences.end())
+            return std::nullopt;
+        return static_cast<std::uint32_t>(occurrence - model.occurrences.begin());
+    };
+    const auto rcx_occurrence = value_occurrence_for(caller_graph.function, caller_rcx->id);
+    const auto rdx_occurrence = value_occurrence_for(caller_graph.function, caller_rdx->id);
+    ASSERT_TRUE(rcx_occurrence);
+    ASSERT_TRUE(rdx_occurrence);
+    EXPECT_FALSE(has_proven_equality(model, SemanticRelationKind::same_type, *rcx_occurrence, *rdx_occurrence));
+    EXPECT_FALSE(has_proven_equality(model, SemanticRelationKind::same_object, *rcx_occurrence, *rdx_occurrence))
+        << "The two independently supplied pointer values share code shapes but not a proven allocation identity.";
+
+    ASSERT_EQ(caller_graph.call_boundaries.size(), 3U);
+    ASSERT_EQ(wrapper_graph.call_boundaries.size(), 1U);
+    EXPECT_TRUE(clone_a_graph.call_boundaries.empty());
+    EXPECT_TRUE(clone_b_graph.call_boundaries.empty());
+    const std::vector<SemanticReportFunction> report_functions{
+        {inputs[0], graphs[0],
+         "struct fx_CommonThing {\n"
+         "    unsigned long long id;\n"
+         "    unsigned int type;\n"
+         "    unsigned int padding;\n"
+         "    unsigned long long state;\n"
+         "};\n"
+         "void fx_dispatch(fx_CommonThing *a, fx_CommonThing *b) {\n"
+         "    fx_clone_a(a);\n"
+         "    fx_clone_b(b);\n"
+         "    fx_wrapper(a);\n"
+         "    observe64(read64((uintptr_t)a + 0x10)); // inlined equivalent; no CALL\n"
+         "}"},
+        {inputs[1], graphs[1],
+         "void fx_clone_a(fx_CommonThing *p) {\n"
+         "    observe64(read64((uintptr_t)p + 0x10));\n"
+         "}"},
+        {inputs[2], graphs[2],
+         "void fx_clone_b(fx_CommonThing *p) {\n"
+         "    observe64(read64((uintptr_t)p + 0x10)); // cloned Low P-code shape, distinct instructions\n"
+         "}"},
+        {inputs[3], graphs[3],
+         "void fx_wrapper(fx_CommonThing *p) {\n"
+         "    fx_clone_a(p);\n"
+         "}"}};
+    const std::vector<GlobalDfgSliceOrigin> traversal_origins{
+        {caller_graph.function, caller_inline_load->output.value(), false, caller_graph.graph_version},
+        {clone_a_graph.function, clone_a_load->output.value(), false, clone_a_graph.graph_version},
+        {clone_b_graph.function, clone_b_load->output.value(), false, clone_b_graph.graph_version},
+    };
+    verify_semantic_reports(
+        *global_dfg, "S3_14CloneInlineWrapperProvenance",
+        "Two address-distinct functions contain cloned Low P-code field readers. A third function wraps one clone, "
+        "and a dispatcher also contains the same field LOAD inline. The semantic model must preserve every machine "
+        "access and call boundary while sharing only the compatible observed layout shape.",
+        report_functions, model,
+        {"The caller's RCX and RDX values reach separate +0x10/8-byte LOAD observations in clone A and clone B.",
+         "The wrapper contains one real direct CALL to clone A; the inline-equivalent LOAD remains in the caller "
+         "without a synthetic call boundary.",
+         "All three exact machine reads retain distinct operation-occurrence provenance and compatible layout shape."},
+        {"The matching clone shapes are a shared observed-layout candidate."},
+        {"Equal Low P-code shape proves equal source methods, nominal types, or runtime object identity.",
+         "Clone A and clone B field observations are collapsed into one machine-provenance row.",
+         "The inline-expanded LOAD creates a synthetic CALL or CALLIND."},
+        {}, traversal_origins,
+        {"Function entry addresses and Low P-code operation anchors differ for the clones even though their opcode "
+         "sequences match.",
+         "The two caller inputs are independent ABI entries. The fixture supplies no allocation identity, source "
+         "method identity, or type declaration to the analyzer.",
+         "The caller's backward LOAD slice remains partial at unknown_memory_effect because no call-effect profile "
+         "claims that the intervening calls preserve memory. Clone-entry backward slices include the known caller "
+         "routes and keep a no_caller_for_implicit_entry frontier for possible callers outside this fixture."});
+}
+
+/// Verifies that a long pointer-valued COPY/ADD chain reaches a real field access without recursion or evidence loss.
+/// The 1,024 generated operations exercise repeated traversal through a single helper-like body while the exact field
+/// remains at +0x10; the route is checked in Global DFG and the resulting index operation count is audited.
+TEST(ClassRecoveryScale, LongCopyAddChainRetainsFieldRoute) {
+    constexpr std::uint64_t entry = 0xA45000U;
+    constexpr std::size_t transfer_operation_count = 1024U;
+    const auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+
+    const std::string name{"s3_14_long_copy_add_chain"};
+    const auto initial_pointer = storage("unique", entry + 0x10000U, 8U);
+    std::vector<recode::core::Instruction> instructions;
+    instructions.reserve(transfer_operation_count + 5U);
+    instructions.push_back(recode::services::global_dfg::tests::one_operation_instruction(
+        name, "ram", entry, operation(PcodeOpcode::copy, initial_pointer,
+                                      {storage("register", 0x08U, 8U)})));
+
+    auto current_pointer = initial_pointer;
+    for (std::size_t index = 0U; index < transfer_operation_count; ++index) {
+        const auto destination = storage("unique", entry + 0x20000U + index * 8U, 8U);
+        const auto instruction_address = entry + 1U + index;
+        if ((index & 1U) == 0U) {
+            // Adding zero preserves the complete address bits but still requires the analyzer to follow a computed
+            // address-expression edge instead of mistaking every arithmetic dependency for a COPY relation.
+            instructions.push_back(recode::services::global_dfg::tests::one_operation_instruction(
+                name, "ram", instruction_address,
+                operation(PcodeOpcode::int_add, destination, {current_pointer, storage("const", 0U, 8U)})));
+        } else {
+            instructions.push_back(recode::services::global_dfg::tests::one_operation_instruction(
+                name, "ram", instruction_address, operation(PcodeOpcode::copy, destination, {current_pointer})));
+        }
+        current_pointer = destination;
+    }
+
+    const auto field_address = storage("unique", entry + 0x30000U, 8U);
+    const auto field_value = storage("unique", entry + 0x30008U, 8U);
+    instructions.push_back(recode::services::global_dfg::tests::one_operation_instruction(
+        name, "ram", entry + transfer_operation_count + 1U,
+        operation(PcodeOpcode::int_add, field_address,
+                  {current_pointer, storage("const", 0x10U, 8U)})));
+    instructions.push_back(recode::services::global_dfg::tests::one_operation_instruction(
+        name, "ram", entry + transfer_operation_count + 2U,
+        operation(PcodeOpcode::load, field_value, {storage("const", 1U, 8U), field_address}, memory_space("ram"))));
+    instructions.push_back(recode::services::global_dfg::tests::one_operation_instruction(
+        name, "ram", entry + transfer_operation_count + 3U,
+        operation(PcodeOpcode::copy, storage("register", 0x00U, 8U), {field_value})));
+    instructions.push_back(recode::services::global_dfg::tests::one_operation_instruction(
+        name, "ram", entry + transfer_operation_count + 4U,
+        operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()));
+    auto input = function_input(name, "ram", entry, std::move(instructions));
+    input.calling_convention_profile = **profile_result;
+
+    const auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    const auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph_result = global_dfg->build_function(input);
+    ASSERT_TRUE(graph_result) << graph_result.error().message;
+    const auto& graph = **graph_result;
+    ASSERT_EQ(graph.operations.size(), transfer_operation_count + 5U);
+    const auto* entry_value = find_value(graph, GlobalDfgValueKind::local_entry, storage("register", 0x08U, 8U));
+    const auto* field_load = find_operation(graph, entry + transfer_operation_count + 2U, PcodeOpcode::load);
+    ASSERT_NE(entry_value, nullptr);
+    ASSERT_NE(field_load, nullptr);
+
+    telemetry::SpanCaptureScope spans;
+    ClassRecoveryBuildPolicy policy;
+    policy.maximum_work_items = 5000000U;
+    policy.maximum_occurrences = 100000U;
+    policy.maximum_pointer_transfer_depth = 4096U;
+    policy.maximum_address_expression_depth = 2048U;
+    policy.query.maximum_visited_states = 100000U;
+    const auto model_result = semantic_service->build(*global_dfg, "S3.14-long-copy-add-chain-v1", policy);
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    EXPECT_EQ(model.statistics.functions_scanned, 1U);
+    EXPECT_EQ(model.statistics.operations_scanned, graph.operations.size());
+    ASSERT_EQ(model.fields.size(), 1U);
+    EXPECT_EQ(model.fields.front().byte_offset, 0x10);
+    EXPECT_EQ(model.fields.front().access_width_bytes, 8U);
+    EXPECT_FALSE(model.fields.front().is_write);
+
+    const auto traversal = global_dfg->forward_slice(
+        GlobalDfgSliceOrigin{graph.function, entry_value->id, false, graph.graph_version}, policy.query);
+    EXPECT_TRUE(std::ranges::any_of(traversal.nodes, [&](const GlobalDfgNodeRef& node) {
+        return node.function == graph.function && node.is_operation && node.id == field_load->id;
+    })) << "The source pointer must cross all generated value definitions and reach the exact field LOAD.";
+    EXPECT_GE(traversal.nodes.size(), transfer_operation_count)
+        << "The traversal must visit the long dependency route rather than jumping over missing definitions.";
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [&](const telemetry::CapturedSpanRecord& span) {
+        if (span.name != "class_recovery.build" || span.outcome != "ok")
+            return false;
+        const auto operation_count = std::ranges::find(span.attributes, "class_recovery.operation_count",
+                                                        &telemetry::Field::key);
+        return operation_count != span.attributes.end() &&
+               std::holds_alternative<std::int64_t>(operation_count->value) &&
+               std::get<std::int64_t>(operation_count->value) ==
+                   static_cast<std::int64_t>(transfer_operation_count + 5U);
+    })) << "The aggregate build span must report the whole helper workload without per-operation telemetry.";
 }
 
 } // namespace recode::services::class_recovery::decoy_integration_tests

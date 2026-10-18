@@ -88,6 +88,13 @@ Markdown golden snapshot comparison.
   dependent +0x08 table-slot read, code-pointer use, and unresolved target-family frontier without inventing a
   concrete vptr or concluding that the object is non-virtual. The paired [raw Global DFG report](global_dfg/control_flow/S3_13ExternalObjectDispatchShapeRemainsUnknown.md)
   shows both LOAD routes into CALLIND and bidirectional traversals from each loaded value.
+- [Clone, inline, and wrapper provenance report](semantic_model/S3_14CloneInlineWrapperProvenance.md) compares two
+  address-distinct cloned readers, a direct wrapper, and an inline-expanded caller access. Three machine LOADs keep
+  their separate operation provenance while compatible +0x10/8-byte observations share one layout-shape candidate;
+  independent inputs do not gain SameType or SameObject claims from matching code shape. Its paired [raw Global DFG
+  report](global_dfg/control_flow/S3_14CloneInlineWrapperProvenance.md) shows all four direct call edges and the
+  backward/forward routes. The caller's backward slice remains partial at the explicit unknown-memory-effect
+  boundary, and clone-entry backward slices retain the open-caller frontier.
 - [Exceptional and no-return transfer report](semantic_model/ExceptionalAndNoReturnTransfersKeepPathsSeparate.md)
   distinguishes a call's normal return edge from its provider-supplied exceptional handler edge, then shows that code
   after a direct call to an installed `no_return` callee is unreachable, even though machine `FlowInfo` allows a

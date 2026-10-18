@@ -147,6 +147,14 @@ documentation-only oracles and are never passed to the analyzer.
   both exact field offsets and code-pointer use while requiring an empty candidate set, residual unknown target
   state, no invented image/table/constructor facts, and paired reports with backward and forward slices from both
   loaded values.
+  `ClassRecoveryCloneProvenanceIntegration.ClonesWrapperAndInlineLoweringKeepDistinctEvidence` closes S3.14's
+  provenance and field-shape case: two address-distinct cloned readers, one direct wrapper, and one inline-expanded
+  LOAD retain three independent field rows while sharing one observed layout shape. It rejects SameType/SameObject
+  conclusions for independent caller inputs and verifies every real call edge. Its paired [semantic-model report](reports/semantic_model/S3_14CloneInlineWrapperProvenance.md)
+  and [raw Global DFG report](reports/global_dfg/control_flow/S3_14CloneInlineWrapperProvenance.md) show the call
+  graph, three field accesses, and backward/forward traversals. `ClassRecoveryScale.LongCopyAddChainRetainsFieldRoute`
+  sends a pointer through 1,024 alternating COPY/ADD operations and requires both class recovery and Global DFG
+  traversal to retain the exact +0x10 LOAD; aggregate operation telemetry is checked without per-operation spans.
   The canonical positive-route test fixes the image layout to the plan's left/right vbptr slots at `+0x08` and `+0x20`,
   uses signed table entries `+0x38` and `+0x20`, and emits the right-hand route first in Low P-code. It requires both
   `SubobjectAt(+0x40)` relations to cite their own table LOADs, one shared field owner, and a separate right-base
