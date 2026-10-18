@@ -108,6 +108,8 @@ documentation-only oracles and are never passed to the analyzer.
 - [class_recovery_dispatch_integration_tests.cppm](class_recovery_dispatch_integration_tests.cppm) verifies a
   covariant pointer return through a secondary-base thunk. The non-null path receives the `+0x10` view adjustment,
   the null path reaches the merge unchanged, and the caller's `+0x08` field read is traced from the thunk result.
+  See [the semantic-model report](reports/semantic_model/CovariantPointerReturnPreservesNullBeforeSecondaryBaseAdjustment.md)
+  and its paired [raw Global DFG report](reports/global_dfg/memory/CovariantPointerReturnPreservesNullBeforeSecondaryBaseAdjustment.md).
   It also installs two independent vbptr relocations and signed i32 vbtable entries whose `+0x38` and `-0x18`
   adjustments resolve to one virtual-base address. Before semantic construction, the raw oracle reads both encoded
   table entries, checks their signed little-endian bytes, and pins each four-byte LOAD to its exact Low P-code ordinal;

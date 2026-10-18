@@ -1062,7 +1062,21 @@ secondary-view row is explicitly a may-strength call-context projection with del
 field declaration on another type. The paired [semantic-model report](../../services/class-recovery/tests/reports/semantic_model/S2_6SecondaryVfptrAdjustsToCompleteObject.md)
 and [raw Global DFG report](../../services/class-recovery/tests/reports/global_dfg/control_flow/S2_6SecondaryVfptrAdjustsToCompleteObject.md)
 show the target routes, adjustment, field evidence, and traversal. Focused REWRITE and full Class Recovery VERIFY
-both passed, including Mermaid parsing. This closes the S2.6 fixture gate; S2.7 and later remain required.
+both passed, including Mermaid parsing. This closes the S2.6 fixture gate.
+
+S2.7 is covered by the already-present
+[PreservesNullOnCovariantSecondaryBaseReturn](../../services/class-recovery/tests/class_recovery_dispatch_integration_tests.cppm)
+fixture. Its Low P-code thunk branches on the implementation's RAX result: the zero branch reaches RETURN without
+changing RAX, while only the nonzero branch adds `+0x10`, copies that value to RAX, and rejoins. The return resolver
+is queried at the exact caller/thunk callsite and must retain two complete guarded alternatives; assertions match
+the unchanged implementation result to `== 0`, the adjusted COPY result to `!= 0`, and the local typed guard on
+the adjustment. The caller then reads the Base field at `+0x08` from the returned RAX value, and a negative check
+rejects rebasing it as complete-object `+0x18`. The computed pointer has a conditional `SubobjectAt(+0x10)` relation
+and no ExactBits identity. The paired [semantic-model report](../../services/class-recovery/tests/reports/semantic_model/CovariantPointerReturnPreservesNullBeforeSecondaryBaseAdjustment.md)
+and [raw Global DFG report](../../services/class-recovery/tests/reports/global_dfg/memory/CovariantPointerReturnPreservesNullBeforeSecondaryBaseAdjustment.md)
+show the guarded branch, matched return route, caller read, and backward/forward traversal. Focused VERIFY and full
+Class Recovery VERIFY pass, including Mermaid parsing. This closes the S2.7 fixture gate; S2.8 and later remain
+required.
 
 ### 17.3 S3: adversarial paths
 
