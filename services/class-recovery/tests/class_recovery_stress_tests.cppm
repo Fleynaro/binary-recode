@@ -802,6 +802,142 @@ TEST(ClassRecoveryFixtureOracle, ReturnsMalformedManifestFailureToTheOwningTest)
     });
 }
 
+/// Creates a guarded array-of-records access using a zero-extended shift as the element stride.
+/// @param entry Function address used to scope the batch pointer, index, and arithmetic temporaries.
+/// @return Low P-code reading element `i` fields at batch-relative +0x18/+0x1c and updating flags.
+/// @pre RCX is a batch pointer and RDX is an unsigned 32-bit element index under Microsoft x64.
+/// @post Both indexed member accesses retain the same 16-byte stride while count and capacity guards stay explicit.
+[[nodiscard]] GlobalDfgFunctionInput particle_batch_reader(std::uint64_t entry) {
+    const std::string name{"particle_batch_reader"};
+    const auto batch = storage("register", 0x08U, 8U);
+    const auto index = storage("register", 0x10U, 4U);
+    const auto count_address = storage("unique", entry + 0x100U, 8U);
+    const auto count = storage("unique", entry + 0x108U, 4U);
+    const auto below_count = storage("unique", entry + 0x110U, 1U);
+    const auto below_capacity = storage("unique", entry + 0x118U, 1U);
+    const auto index_wide = storage("unique", entry + 0x200U, 8U);
+    const auto element_stride = storage("unique", entry + 0x208U, 8U);
+    const auto elements_base = storage("unique", entry + 0x210U, 8U);
+    const auto element = storage("unique", entry + 0x218U, 8U);
+    const auto y_address = storage("unique", entry + 0x220U, 8U);
+    const auto y_value = storage("unique", entry + 0x228U, 4U);
+    const auto flags_address = storage("unique", entry + 0x230U, 8U);
+    const auto flags_before = storage("unique", entry + 0x238U, 4U);
+    const auto flags_after = storage("unique", entry + 0x240U, 4U);
+    return function_input(name, "ram", entry, {
+        instruction(name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::int_add, count_address, {batch, storage("const", 0U, 8U)}),
+            operation(PcodeOpcode::load, count,
+                      {storage("const", 1U, 8U), count_address}, memory_space("ram")),
+            operation(PcodeOpcode::int_less, below_count, {index, count}),
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", entry + 2U, 8U), below_count}),
+        }, conditional_flow("ram", entry + 2U)),
+        one_operation_instruction(name, "ram", entry + 1U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 2U}, {
+            operation(PcodeOpcode::int_less, below_capacity, {index, storage("const", 32U, 4U)}),
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", entry + 4U, 8U), below_capacity}),
+        }, conditional_flow("ram", entry + 4U)),
+        one_operation_instruction(name, "ram", entry + 3U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 4U}, {
+            operation(PcodeOpcode::int_zext, index_wide, {index}),
+            operation(PcodeOpcode::int_left, element_stride, {index_wide, storage("const", 4U, 8U)}),
+            operation(PcodeOpcode::int_add, elements_base, {batch, storage("const", 0x10U, 8U)}),
+            operation(PcodeOpcode::int_add, element, {elements_base, element_stride}),
+            operation(PcodeOpcode::int_add, y_address, {element, storage("const", 8U, 8U)}),
+            operation(PcodeOpcode::load, y_value,
+                      {storage("const", 1U, 8U), y_address}, memory_space("ram")),
+            operation(PcodeOpcode::int_add, flags_address, {element, storage("const", 0x0cU, 8U)}),
+            operation(PcodeOpcode::load, flags_before,
+                      {storage("const", 1U, 8U), flags_address}, memory_space("ram")),
+            operation(PcodeOpcode::int_or, flags_after, {flags_before, storage("const", 1U, 4U)}),
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), flags_address, flags_after}, memory_space("ram")),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+}
+
+/// Creates a bounded byte-array access whose record stride is strength-reduced as `(i * 5) * 4`.
+/// @param entry Function address used to scope the descriptor, index arithmetic, and memory access.
+/// @return Low P-code reading one four-byte member at `batch + 0x10 + i * 20 + 8`.
+/// @pre RCX is a 20-byte-record descriptor and RDX is an unsigned 32-bit index under Microsoft x64.
+/// @post The multiply/add chain is exact after zero-extension and the LOAD remains guarded by the loaded count.
+[[nodiscard]] GlobalDfgFunctionInput strength_reduced_stride_reader(std::uint64_t entry) {
+    const std::string name{"strength_reduced_stride_reader"};
+    const auto batch = storage("register", 0x08U, 8U);
+    const auto index = storage("register", 0x10U, 4U);
+    const auto count_address = storage("unique", entry + 0x100U, 8U);
+    const auto count = storage("unique", entry + 0x108U, 4U);
+    const auto below_count = storage("unique", entry + 0x110U, 1U);
+    const auto index_wide = storage("unique", entry + 0x200U, 8U);
+    const auto index_times_four = storage("unique", entry + 0x208U, 8U);
+    const auto index_times_five = storage("unique", entry + 0x210U, 8U);
+    const auto stride = storage("unique", entry + 0x218U, 8U);
+    const auto elements_base = storage("unique", entry + 0x220U, 8U);
+    const auto element = storage("unique", entry + 0x228U, 8U);
+    const auto field_address = storage("unique", entry + 0x230U, 8U);
+    const auto value = storage("unique", entry + 0x238U, 4U);
+    return function_input(name, "ram", entry, {
+        instruction(name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::int_add, count_address, {batch, storage("const", 0U, 8U)}),
+            operation(PcodeOpcode::load, count,
+                      {storage("const", 1U, 8U), count_address}, memory_space("ram")),
+            operation(PcodeOpcode::int_less, below_count, {index, count}),
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", entry + 2U, 8U), below_count}),
+        }, conditional_flow("ram", entry + 2U)),
+        one_operation_instruction(name, "ram", entry + 1U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 2U}, {
+            operation(PcodeOpcode::int_zext, index_wide, {index}),
+            operation(PcodeOpcode::int_left, index_times_four,
+                      {index_wide, storage("const", 2U, 8U)}),
+            operation(PcodeOpcode::int_add, index_times_five, {index_times_four, index_wide}),
+            operation(PcodeOpcode::int_mult, stride,
+                      {index_times_five, storage("const", 4U, 8U)}),
+            operation(PcodeOpcode::int_add, elements_base, {batch, storage("const", 0x10U, 8U)}),
+            operation(PcodeOpcode::int_add, element, {elements_base, stride}),
+            operation(PcodeOpcode::int_add, field_address, {element, storage("const", 8U, 8U)}),
+            operation(PcodeOpcode::load, value,
+                      {storage("const", 1U, 8U), field_address}, memory_space("ram")),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+}
+
+/// Creates an array-looking address whose 32-bit shift wraps before the result is widened for pointer arithmetic.
+/// @param entry Function address used to scope the wrapped index and later memory access.
+/// @return Low P-code that reads through `zero_extend(i << 4)` without proving a full-domain stride of 16.
+/// @pre RCX is a byte-buffer base and RDX is a 32-bit bit-vector index under Microsoft x64.
+/// @post The memory read remains visible, while its relation to RCX stays an opaque computed pointer view.
+[[nodiscard]] GlobalDfgFunctionInput wrapped_shift_reader(std::uint64_t entry) {
+    const std::string name{"wrapped_shift_reader"};
+    const auto wrapped_index = storage("unique", entry + 0x100U, 4U);
+    const auto widened_index = storage("unique", entry + 0x108U, 8U);
+    const auto elements_base = storage("unique", entry + 0x110U, 8U);
+    const auto element = storage("unique", entry + 0x118U, 8U);
+    const auto field_address = storage("unique", entry + 0x120U, 8U);
+    const auto value = storage("unique", entry + 0x128U, 4U);
+    return function_input(name, "ram", entry, {
+        instruction(name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::int_left, wrapped_index,
+                      {storage("register", 0x10U, 4U), storage("const", 4U, 4U)}),
+            operation(PcodeOpcode::int_zext, widened_index, {wrapped_index}),
+            operation(PcodeOpcode::int_add, elements_base,
+                      {storage("register", 0x08U, 8U), storage("const", 0x10U, 8U)}),
+            operation(PcodeOpcode::int_add, element, {elements_base, widened_index}),
+            operation(PcodeOpcode::int_add, field_address, {element, storage("const", 8U, 8U)}),
+            operation(PcodeOpcode::load, value,
+                      {storage("const", 1U, 8U), field_address}, memory_space("ram")),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+}
+
 /// Creates a guarded two-dimensional grid access whose two indices have independent record strides.
 /// @param entry Function address used to scope the grid pointer, row/column values, and arithmetic temporaries.
 /// @return Low P-code guarded by unsigned row < 4 and column < 8 for `grid[row][column].y` at +4, strides 128/16.
@@ -853,14 +989,17 @@ TEST(ClassRecoveryFixtureOracle, ReturnsMalformedManifestFailureToTheOwningTest)
     });
 }
 
-/// Creates three pointer-backed SOA lanes with the same element stride but distinct pointer-slot owners.
+/// Creates three bounded pointer-backed SOA lanes with equal element strides and distinct pointer-slot owners.
 /// @param entry Function address used to qualify the SOA root and all access temporaries.
-/// @return Low P-code that loads the x/y/z array pointers from +8/+16/+24 and reads each indexed float.
+/// @return Low P-code that checks `i < count`, loads x/y/z pointers from +8/+16/+24, and reads each indexed float.
 [[nodiscard]] GlobalDfgFunctionInput struct_of_arrays_reader(std::uint64_t entry) {
     const std::string name{"struct_of_arrays_reader"};
     const auto scaled_index = storage("unique", entry + 0x100U, 8U);
+    const auto count_address = storage("unique", entry + 0x108U, 8U);
+    const auto count = storage("unique", entry + 0x110U, 4U);
+    const auto index_in_range = storage("unique", entry + 0x118U, 1U);
     std::vector<recode::core::PcodeOp> low_operations;
-    low_operations.reserve(11U);
+    low_operations.reserve(14U);
     low_operations.push_back(operation(PcodeOpcode::int_mult, scaled_index,
                                        {storage("register", 0x10U, 4U), storage("const", 4U, 8U)}));
     for (std::size_t lane = 0U; lane < 3U; ++lane) {
@@ -881,7 +1020,19 @@ TEST(ClassRecoveryFixtureOracle, ReturnsMalformedManifestFailureToTheOwningTest)
     }
     low_operations.push_back(operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}));
     return function_input(name, "ram", entry, {
-        instruction(name, Address{AddressSpaceId{"ram"}, entry}, std::move(low_operations), return_flow()),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::int_add, count_address,
+                      {storage("register", 0x08U, 8U), storage("const", 0U, 8U)}),
+            operation(PcodeOpcode::load, count,
+                      {storage("const", 1U, 8U), count_address}, memory_space("ram")),
+            operation(PcodeOpcode::int_less, index_in_range,
+                      {storage("register", 0x10U, 4U), count}),
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", entry + 2U, 8U), index_in_range}),
+        }, conditional_flow("ram", entry + 2U)),
+        one_operation_instruction(name, "ram", entry + 1U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 2U}, std::move(low_operations), return_flow()),
     });
 }
 
@@ -2543,28 +2694,158 @@ TEST(ClassRecoveryMutationTest, IndependentBodyMutationOrdersRemainCanonical) {
          "The mutation order changes the final canonical model identity."});
 }
 
-/// Verifies nested affine terms retain both dimensions, their unsigned bounds, and independent SOA pointer owners.
-/// Machine comparisons justify the grid's guarded extents, while equal SOA element strides do not merge pointers.
+/// Verifies AoS shift scaling, nested grid affine terms, and independently guarded SOA pointer owners.
+/// Machine comparisons justify each observed route without turning runtime count checks into fixed array extents.
 TEST(ClassRecoveryStress, MultidimensionalGridAndSoaUseIndependentAffinePaths) {
+    constexpr std::uint64_t batch_entry = 0x932F00U;
+    constexpr std::uint64_t wrapped_entry = 0x932F40U;
+    constexpr std::uint64_t strength_entry = 0x932F80U;
     constexpr std::uint64_t grid_entry = 0x933000U;
     constexpr std::uint64_t soa_entry = 0x933100U;
+    auto batch_input = particle_batch_reader(batch_entry);
+    auto wrapped_input = wrapped_shift_reader(wrapped_entry);
+    auto strength_input = strength_reduced_stride_reader(strength_entry);
     auto grid_input = two_dimensional_grid_reader(grid_entry);
     auto soa_input = struct_of_arrays_reader(soa_entry);
     const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
     ASSERT_TRUE(profile_result) << profile_result.error().message;
     ASSERT_TRUE(profile_result->has_value());
+    batch_input.calling_convention_profile = **profile_result;
+    wrapped_input.calling_convention_profile = **profile_result;
+    strength_input.calling_convention_profile = **profile_result;
     grid_input.calling_convention_profile = **profile_result;
     soa_input.calling_convention_profile = **profile_result;
 
     auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
     auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto batch_graph = global_dfg->build_function(batch_input);
+    ASSERT_TRUE(batch_graph) << batch_graph.error().message;
+    const auto wrapped_graph = global_dfg->build_function(wrapped_input);
+    ASSERT_TRUE(wrapped_graph) << wrapped_graph.error().message;
+    const auto strength_graph = global_dfg->build_function(strength_input);
+    ASSERT_TRUE(strength_graph) << strength_graph.error().message;
     const auto grid_graph = global_dfg->build_function(grid_input);
     ASSERT_TRUE(grid_graph) << grid_graph.error().message;
     const auto soa_graph = global_dfg->build_function(soa_input);
     ASSERT_TRUE(soa_graph) << soa_graph.error().message;
-    const auto model_result = semantic_service->build(*global_dfg, "s1-11-grid-and-soa-v1");
+    FixtureOracleManifest machine_oracle;
+    machine_oracle.case_id = "s1-11-aos-grid-and-soa-machine-ranges";
+    machine_oracle.abi_profile_id = (**profile_result).id;
+    machine_oracle.pointer_width_bits = 64U;
+    machine_oracle.machine_accesses = {
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{batch_input.function.key, Address{AddressSpaceId{"ram"}, batch_entry}, 1U},
+            4U, false, 0, 0U, true, PcodeOpcode::load, AddressSpaceId{"ram"}},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{batch_input.function.key,
+                                   Address{AddressSpaceId{"ram"}, batch_entry + 4U}, 5U},
+            4U, false, std::nullopt, std::nullopt, false, PcodeOpcode::load, AddressSpaceId{"ram"}, false},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{batch_input.function.key,
+                                   Address{AddressSpaceId{"ram"}, batch_entry + 4U}, 7U},
+            4U, false, std::nullopt, std::nullopt, false, PcodeOpcode::load, AddressSpaceId{"ram"}, false},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{batch_input.function.key,
+                                   Address{AddressSpaceId{"ram"}, batch_entry + 4U}, 9U},
+            4U, true, std::nullopt, std::nullopt, false, PcodeOpcode::store, AddressSpaceId{"ram"}, false},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{wrapped_input.function.key,
+                                   Address{AddressSpaceId{"ram"}, wrapped_entry}, 5U},
+            4U, false, std::nullopt, std::nullopt, false, PcodeOpcode::load, AddressSpaceId{"ram"}, false},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{strength_input.function.key,
+                                   Address{AddressSpaceId{"ram"}, strength_entry}, 1U},
+            4U, false, 0, 0U, true, PcodeOpcode::load, AddressSpaceId{"ram"}},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{strength_input.function.key,
+                                   Address{AddressSpaceId{"ram"}, strength_entry + 2U}, 7U},
+            4U, false, std::nullopt, std::nullopt, false, PcodeOpcode::load, AddressSpaceId{"ram"}, false},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{grid_input.function.key, Address{AddressSpaceId{"ram"}, grid_entry + 7U}, 5U},
+            4U, false, std::nullopt, std::nullopt, false, PcodeOpcode::load, AddressSpaceId{"ram"}, false},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{soa_input.function.key, Address{AddressSpaceId{"ram"}, soa_entry}, 1U},
+            4U, false, 0, 0U, true, PcodeOpcode::load, AddressSpaceId{"ram"}},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{soa_input.function.key, Address{AddressSpaceId{"ram"}, soa_entry + 2U}, 2U},
+            8U, false, 8, 0U, true, PcodeOpcode::load, AddressSpaceId{"ram"}},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{soa_input.function.key, Address{AddressSpaceId{"ram"}, soa_entry + 2U}, 4U},
+            4U, false, std::nullopt, std::nullopt, false, PcodeOpcode::load, AddressSpaceId{"ram"}, false},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{soa_input.function.key, Address{AddressSpaceId{"ram"}, soa_entry + 2U}, 6U},
+            8U, false, 16, 0U, true, PcodeOpcode::load, AddressSpaceId{"ram"}},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{soa_input.function.key, Address{AddressSpaceId{"ram"}, soa_entry + 2U}, 8U},
+            4U, false, std::nullopt, std::nullopt, false, PcodeOpcode::load, AddressSpaceId{"ram"}, false},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{soa_input.function.key, Address{AddressSpaceId{"ram"}, soa_entry + 2U}, 10U},
+            8U, false, 24, 0U, true, PcodeOpcode::load, AddressSpaceId{"ram"}},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{soa_input.function.key, Address{AddressSpaceId{"ram"}, soa_entry + 2U}, 12U},
+            4U, false, std::nullopt, std::nullopt, false, PcodeOpcode::load, AddressSpaceId{"ram"}, false},
+    };
+    const std::vector<FixtureOracleFunctionGraph> raw_functions{
+        {batch_input.function.key, *batch_graph}, {wrapped_input.function.key, *wrapped_graph},
+        {strength_input.function.key, *strength_graph},
+        {grid_input.function.key, *grid_graph}, {soa_input.function.key, *soa_graph}};
+    machine_oracle.frontiers = {FixtureExpectedFrontier{"opaque_address_root", wrapped_input.function.key}};
+    ASSERT_TRUE(verify_fixture_machine_manifest(machine_oracle, raw_functions));
+
+    const auto model_result = semantic_service->build(*global_dfg, "s1-11-aos-grid-soa-strength-reduced-v3");
     ASSERT_TRUE(model_result) << model_result.error().message;
     const auto& model = **model_result;
+    machine_oracle.fields = {
+        FixtureExpectedField{
+            FixtureOperationAnchor{batch_input.function.key, Address{AddressSpaceId{"ram"}, batch_entry}, 1U},
+            0, 4U, std::nullopt, false, SemanticEvidenceStrength::must},
+        FixtureExpectedField{
+            FixtureOperationAnchor{batch_input.function.key,
+                                   Address{AddressSpaceId{"ram"}, batch_entry + 4U}, 5U},
+            0x18, 4U, std::nullopt, false, SemanticEvidenceStrength::must},
+        FixtureExpectedField{
+            FixtureOperationAnchor{batch_input.function.key,
+                                   Address{AddressSpaceId{"ram"}, batch_entry + 4U}, 7U},
+            0x1c, 4U, std::nullopt, false, SemanticEvidenceStrength::must},
+        FixtureExpectedField{
+            FixtureOperationAnchor{batch_input.function.key,
+                                   Address{AddressSpaceId{"ram"}, batch_entry + 4U}, 9U},
+            0x1c, 4U, std::nullopt, true, SemanticEvidenceStrength::must},
+        FixtureExpectedField{
+            FixtureOperationAnchor{strength_input.function.key,
+                                   Address{AddressSpaceId{"ram"}, strength_entry}, 1U},
+            0, 4U, std::nullopt, false, SemanticEvidenceStrength::must},
+        FixtureExpectedField{
+            FixtureOperationAnchor{strength_input.function.key,
+                                   Address{AddressSpaceId{"ram"}, strength_entry + 2U}, 7U},
+            0x18, 4U, std::nullopt, false, SemanticEvidenceStrength::must},
+        FixtureExpectedField{
+            FixtureOperationAnchor{grid_input.function.key,
+                                   Address{AddressSpaceId{"ram"}, grid_entry + 7U}, 5U},
+            4, 4U, std::nullopt, false, SemanticEvidenceStrength::must},
+        FixtureExpectedField{
+            FixtureOperationAnchor{soa_input.function.key, Address{AddressSpaceId{"ram"}, soa_entry}, 1U},
+            0, 4U, std::nullopt, false, SemanticEvidenceStrength::must},
+        FixtureExpectedField{
+            FixtureOperationAnchor{soa_input.function.key, Address{AddressSpaceId{"ram"}, soa_entry + 2U}, 2U},
+            8, 8U, std::nullopt, false, SemanticEvidenceStrength::must},
+        FixtureExpectedField{
+            FixtureOperationAnchor{soa_input.function.key, Address{AddressSpaceId{"ram"}, soa_entry + 2U}, 4U},
+            0, 4U, std::nullopt, false, SemanticEvidenceStrength::must},
+        FixtureExpectedField{
+            FixtureOperationAnchor{soa_input.function.key, Address{AddressSpaceId{"ram"}, soa_entry + 2U}, 6U},
+            16, 8U, std::nullopt, false, SemanticEvidenceStrength::must},
+        FixtureExpectedField{
+            FixtureOperationAnchor{soa_input.function.key, Address{AddressSpaceId{"ram"}, soa_entry + 2U}, 8U},
+            0, 4U, std::nullopt, false, SemanticEvidenceStrength::must},
+        FixtureExpectedField{
+            FixtureOperationAnchor{soa_input.function.key, Address{AddressSpaceId{"ram"}, soa_entry + 2U}, 10U},
+            24, 8U, std::nullopt, false, SemanticEvidenceStrength::must},
+        FixtureExpectedField{
+            FixtureOperationAnchor{soa_input.function.key, Address{AddressSpaceId{"ram"}, soa_entry + 2U}, 12U},
+            0, 4U, std::nullopt, false, SemanticEvidenceStrength::must},
+    };
+    verify_fixture_semantic_manifest(machine_oracle, model, raw_functions);
 
     const auto function_fields = [&](const recode::core::FunctionKey& function) {
         std::vector<const SemanticFieldObservation*> result;
@@ -2578,7 +2859,216 @@ TEST(ClassRecoveryStress, MultidimensionalGridAndSoaUseIndependentAffinePaths) {
         return result;
     };
 
+    const auto batch_fields = function_fields(batch_input.function.key);
     const auto grid_fields = function_fields(grid_input.function.key);
+    const auto* batch_index = find_value(**batch_graph, GlobalDfgValueKind::local_entry,
+                                         storage("register", 0x10U, 4U));
+    ASSERT_NE(batch_index, nullptr);
+    /// Finds the one field row with the requested physical observation and direction.
+    /// @param fields Candidate observations scoped to one function.
+    /// @param offset Object-relative byte displacement to match.
+    /// @param width Physical access width in bytes.
+    /// @param is_write Whether the machine operation stores the bytes.
+    /// @return Matching row or null when the model omitted or mislocated the observation.
+    const auto find_field = [](const std::vector<const SemanticFieldObservation*>& fields,
+                               std::int64_t offset, std::uint32_t width, bool is_write) {
+        const auto found = std::ranges::find_if(fields, [&](const SemanticFieldObservation* field) {
+            return field->byte_offset == offset && field->access_width_bytes == width &&
+                   field->is_write == is_write;
+        });
+        return found == fields.end() ? nullptr : *found;
+    };
+
+    const auto* batch_count = find_field(batch_fields, 0, 4U, false);
+    const auto* batch_y = find_field(batch_fields, 0x18, 4U, false);
+    const auto* batch_flags_read = find_field(batch_fields, 0x1c, 4U, false);
+    const auto* batch_flags_write = find_field(batch_fields, 0x1c, 4U, true);
+    ASSERT_NE(batch_count, nullptr) << "The batch count is a concrete scalar at +0x00.";
+    ASSERT_NE(batch_y, nullptr) << "The AoS y lane includes the +0x10 array base and +0x08 member offset.";
+    ASSERT_NE(batch_flags_read, nullptr);
+    ASSERT_NE(batch_flags_write, nullptr);
+    EXPECT_TRUE(batch_count->address_terms.empty());
+    EXPECT_EQ(batch_y->array_stride_bytes, std::optional<std::int64_t>{16});
+    EXPECT_EQ(batch_flags_read->array_stride_bytes, std::optional<std::int64_t>{16});
+    EXPECT_EQ(batch_flags_write->array_stride_bytes, std::optional<std::int64_t>{16});
+    ASSERT_EQ(batch_y->address_terms.size(), 1U);
+    ASSERT_EQ(batch_flags_read->address_terms.size(), 1U);
+    ASSERT_EQ(batch_flags_write->address_terms.size(), 1U);
+    EXPECT_EQ(batch_y->address_terms.front().stride_bytes, 16);
+    ASSERT_LT(batch_y->address_terms.front().index_occurrence, model.occurrences.size());
+    EXPECT_EQ(model.occurrences[batch_y->address_terms.front().index_occurrence].local_id, batch_index->id);
+    EXPECT_EQ(batch_y->address_terms.front().index_occurrence,
+              batch_flags_read->address_terms.front().index_occurrence);
+    EXPECT_EQ(batch_y->address_terms.front().index_occurrence,
+              batch_flags_write->address_terms.front().index_occurrence)
+        << "Both members are reached through the same dynamic element index.";
+    EXPECT_EQ(batch_y->owner_group, batch_flags_read->owner_group);
+    EXPECT_EQ(batch_y->owner_group, batch_flags_write->owner_group);
+    EXPECT_EQ(batch_y->owner_group, batch_count->owner_group);
+    EXPECT_FALSE(batch_y->guard.starts_with("unknown"));
+    EXPECT_FALSE(batch_flags_read->guard.starts_with("unknown"));
+    EXPECT_FALSE(batch_flags_write->guard.starts_with("unknown"));
+    EXPECT_FALSE(std::ranges::any_of(batch_fields, [](const SemanticFieldObservation* field) {
+        return field->byte_offset == 0x0c && field->access_width_bytes == 4U;
+    })) << "Particle.flags is element-relative +0x0c, not a fixed ParticleBatch field.";
+
+    const auto* batch_count_value = find_value(**batch_graph, GlobalDfgValueKind::operation_output,
+                                               storage("unique", batch_entry + 0x108U, 4U));
+    const auto* batch_stride = find_value(**batch_graph, GlobalDfgValueKind::operation_output,
+                                          storage("unique", batch_entry + 0x208U, 8U));
+    ASSERT_NE(batch_count_value, nullptr);
+    ASSERT_NE(batch_stride, nullptr);
+    ASSERT_TRUE(batch_stride->defining_operation);
+    const auto batch_stride_operation = std::ranges::find(
+        (*batch_graph)->operations, *batch_stride->defining_operation, &GlobalDfgOperation::id);
+    ASSERT_NE(batch_stride_operation, (*batch_graph)->operations.end());
+    ASSERT_EQ(batch_stride_operation->low_pcode.opcode, PcodeOpcode::int_left);
+    ASSERT_EQ(batch_stride_operation->inputs.size(), 2U);
+    const auto extended_index = std::ranges::find((*batch_graph)->values, batch_stride_operation->inputs[0],
+                                                  &GlobalDfgValue::id);
+    ASSERT_NE(extended_index, (*batch_graph)->values.end());
+    ASSERT_TRUE(extended_index->defining_operation);
+    const auto extension_operation = std::ranges::find(
+        (*batch_graph)->operations, *extended_index->defining_operation, &GlobalDfgOperation::id);
+    ASSERT_NE(extension_operation, (*batch_graph)->operations.end());
+    ASSERT_EQ(extension_operation->low_pcode.opcode, PcodeOpcode::int_zext);
+    ASSERT_EQ(extension_operation->inputs.size(), 1U);
+    EXPECT_EQ(extension_operation->inputs.front(), batch_index->id)
+        << "The stride proof starts from the original 32-bit index, not an unrelated widened value.";
+    const auto shift_amount = std::ranges::find((*batch_graph)->values, batch_stride_operation->inputs[1],
+                                                &GlobalDfgValue::id);
+    ASSERT_NE(shift_amount, (*batch_graph)->values.end());
+    EXPECT_EQ(shift_amount->constant_value, std::optional<std::uint64_t>{4U});
+
+    ASSERT_LT(batch_y->context_id, model.contexts.size());
+    const auto& batch_context = model.contexts[batch_y->context_id];
+    ASSERT_EQ(batch_context.guard_alternatives.size(), 1U);
+    EXPECT_TRUE(batch_context.guard_alternatives.front().complete);
+    ASSERT_EQ(batch_context.guard_alternatives.front().predicates.size(), 2U)
+        << "The batch member accesses must retain both i < count and i < 32 as one conjunction.";
+    ASSERT_EQ(batch_context.typed_predicates.size(), 2U);
+    std::set<std::uint64_t> batch_guard_rights;
+    for (const auto& predicate : batch_context.guard_alternatives.front().predicates) {
+        ASSERT_TRUE(predicate.right_occurrence);
+        EXPECT_EQ(predicate.predicate, GlobalDfgPredicateOperator::unsigned_less);
+        EXPECT_EQ(predicate.left_width_bits, 32U);
+        EXPECT_EQ(predicate.right_width_bits, 32U);
+        ASSERT_LT(predicate.left_occurrence, model.occurrences.size());
+        EXPECT_EQ(model.occurrences[predicate.left_occurrence].local_id, batch_index->id);
+        ASSERT_LT(*predicate.right_occurrence, model.occurrences.size());
+        const auto right_id = model.occurrences[*predicate.right_occurrence].local_id;
+        const auto right_value = std::ranges::find((*batch_graph)->values, right_id, &GlobalDfgValue::id);
+        ASSERT_NE(right_value, (*batch_graph)->values.end());
+        if (right_id == batch_count_value->id) {
+            batch_guard_rights.insert(0U);
+        } else {
+            ASSERT_TRUE(right_value->constant_value);
+            EXPECT_EQ(*right_value->constant_value, 32U);
+            batch_guard_rights.insert(*right_value->constant_value);
+        }
+    }
+    EXPECT_EQ(batch_guard_rights, (std::set<std::uint64_t>{0U, 32U}))
+        << "The path uses the loaded count and the explicit machine capacity check.";
+    EXPECT_EQ(batch_flags_read->context_id, batch_y->context_id);
+    EXPECT_EQ(batch_flags_write->context_id, batch_y->context_id);
+
+    const auto wrapped_fields = function_fields(wrapped_input.function.key);
+    const auto* wrapped_index = find_value(**wrapped_graph, GlobalDfgValueKind::local_entry,
+                                           storage("register", 0x10U, 4U));
+    ASSERT_NE(wrapped_index, nullptr);
+    ASSERT_FALSE(wrapped_fields.empty()) << "The real LOAD stays visible even when its pointer equation is opaque.";
+    EXPECT_FALSE(std::ranges::any_of(wrapped_fields, [](const SemanticFieldObservation* field) {
+        return field->array_stride_bytes == 16 ||
+               std::ranges::any_of(field->address_terms, [](const SemanticAddressIndexTerm& term) {
+                   return term.stride_bytes == 16;
+               });
+    })) << "A wrapping 32-bit left shift must not be normalized as a full-domain 16-byte affine index.";
+    EXPECT_FALSE(std::ranges::any_of(wrapped_fields, [&](const SemanticFieldObservation* field) {
+        return std::ranges::any_of(field->address_terms, [&](const SemanticAddressIndexTerm& term) {
+            return term.index_occurrence < model.occurrences.size() &&
+                   model.occurrences[term.index_occurrence].local_id == wrapped_index->id;
+        });
+    })) << "Lossy address arithmetic remains separate from the original ABI index.";
+    const auto wrapped_function = std::ranges::find_if(model.functions, [&](const auto& function) {
+        return function.function == wrapped_input.function.key;
+    });
+    ASSERT_NE(wrapped_function, model.functions.end());
+    const auto wrapped_function_index = static_cast<std::uint32_t>(wrapped_function - model.functions.begin());
+    EXPECT_TRUE(std::ranges::any_of(model.frontiers, [&](const SemanticFrontier& frontier) {
+        return frontier.reason == "opaque_address_root" && frontier.occurrence &&
+               *frontier.occurrence < model.occurrences.size() &&
+               model.occurrences[*frontier.occurrence].function_index == wrapped_function_index;
+    })) << "The computed wrapped pointer stays queryable with an explicit relationship frontier.";
+
+    const auto strength_fields = function_fields(strength_input.function.key);
+    const auto* strength_count = find_field(strength_fields, 0, 4U, false);
+    const auto* strength_value_field = find_field(strength_fields, 0x18, 4U, false);
+    ASSERT_NE(strength_count, nullptr);
+    ASSERT_NE(strength_value_field, nullptr);
+    EXPECT_EQ(strength_value_field->array_stride_bytes, std::optional<std::int64_t>{20});
+    ASSERT_EQ(strength_value_field->address_terms.size(), 1U);
+    EXPECT_EQ(strength_value_field->address_terms.front().stride_bytes, 20);
+    EXPECT_NE(strength_value_field->owner_group, batch_y->owner_group)
+        << "Equal offsets and integer stride derivations do not identify separate batch objects.";
+    const auto* strength_index = find_value(**strength_graph, GlobalDfgValueKind::local_entry,
+                                            storage("register", 0x10U, 4U));
+    const auto* strength_count_value = find_value(**strength_graph, GlobalDfgValueKind::operation_output,
+                                                  storage("unique", strength_entry + 0x108U, 4U));
+    const auto* strength_value = find_value(**strength_graph, GlobalDfgValueKind::operation_output,
+                                            storage("unique", strength_entry + 0x218U, 8U));
+    ASSERT_NE(strength_index, nullptr);
+    ASSERT_NE(strength_count_value, nullptr);
+    ASSERT_NE(strength_value, nullptr);
+    ASSERT_LT(strength_value_field->address_terms.front().index_occurrence, model.occurrences.size());
+    EXPECT_EQ(model.occurrences[strength_value_field->address_terms.front().index_occurrence].local_id,
+              strength_index->id);
+    ASSERT_TRUE(strength_value->defining_operation);
+    const auto stride_multiply = std::ranges::find(
+        (*strength_graph)->operations, *strength_value->defining_operation, &GlobalDfgOperation::id);
+    ASSERT_NE(stride_multiply, (*strength_graph)->operations.end());
+    ASSERT_EQ(stride_multiply->low_pcode.opcode, PcodeOpcode::int_mult);
+    ASSERT_EQ(stride_multiply->inputs.size(), 2U);
+    const auto five_index_value = std::ranges::find((*strength_graph)->values, stride_multiply->inputs[0],
+                                                    &GlobalDfgValue::id);
+    ASSERT_NE(five_index_value, (*strength_graph)->values.end());
+    ASSERT_TRUE(five_index_value->defining_operation);
+    const auto add_five = std::ranges::find(
+        (*strength_graph)->operations, *five_index_value->defining_operation, &GlobalDfgOperation::id);
+    ASSERT_NE(add_five, (*strength_graph)->operations.end());
+    ASSERT_EQ(add_five->low_pcode.opcode, PcodeOpcode::int_add);
+    ASSERT_EQ(add_five->inputs.size(), 2U);
+    const auto shift_value = std::ranges::find((*strength_graph)->values, add_five->inputs[0],
+                                               &GlobalDfgValue::id);
+    ASSERT_NE(shift_value, (*strength_graph)->values.end());
+    ASSERT_TRUE(shift_value->defining_operation);
+    const auto shift_two = std::ranges::find(
+        (*strength_graph)->operations, *shift_value->defining_operation, &GlobalDfgOperation::id);
+    ASSERT_NE(shift_two, (*strength_graph)->operations.end());
+    ASSERT_EQ(shift_two->low_pcode.opcode, PcodeOpcode::int_left);
+    const auto shift_amount_value = std::ranges::find((*strength_graph)->values, shift_two->inputs[1],
+                                                      &GlobalDfgValue::id);
+    ASSERT_NE(shift_amount_value, (*strength_graph)->values.end());
+    EXPECT_EQ(shift_amount_value->constant_value, std::optional<std::uint64_t>{2U});
+    EXPECT_EQ(add_five->inputs[1], shift_two->inputs[0])
+        << "The strength-reduced sum adds the same widened index that was shifted by two bits.";
+    const auto factor_value = std::ranges::find((*strength_graph)->values, stride_multiply->inputs[1],
+                                                &GlobalDfgValue::id);
+    ASSERT_NE(factor_value, (*strength_graph)->values.end());
+    EXPECT_EQ(factor_value->constant_value, std::optional<std::uint64_t>{4U});
+    ASSERT_LT(strength_value_field->context_id, model.contexts.size());
+    const auto& strength_context = model.contexts[strength_value_field->context_id];
+    ASSERT_EQ(strength_context.guard_alternatives.size(), 1U);
+    EXPECT_TRUE(strength_context.guard_alternatives.front().complete);
+    ASSERT_EQ(strength_context.guard_alternatives.front().predicates.size(), 1U);
+    const auto& strength_guard = strength_context.guard_alternatives.front().predicates.front();
+    ASSERT_TRUE(strength_guard.right_occurrence);
+    EXPECT_EQ(strength_guard.predicate, GlobalDfgPredicateOperator::unsigned_less);
+    ASSERT_LT(strength_guard.left_occurrence, model.occurrences.size());
+    EXPECT_EQ(model.occurrences[strength_guard.left_occurrence].local_id, strength_index->id);
+    ASSERT_LT(*strength_guard.right_occurrence, model.occurrences.size());
+    EXPECT_EQ(model.occurrences[*strength_guard.right_occurrence].local_id, strength_count_value->id)
+        << "The 20-byte array field is guarded by the actual count, with no invented fixed length.";
+
     const auto grid_element = std::ranges::find_if(grid_fields, [](const SemanticFieldObservation* field) {
         return !field->is_write && field->byte_offset == 4 && field->access_width_bytes == 4U;
     });
@@ -2622,9 +3112,12 @@ TEST(ClassRecoveryStress, MultidimensionalGridAndSoaUseIndependentAffinePaths) {
         << "The independent path atoms must retain their actual row and column limits.";
 
     const auto soa_fields = function_fields(soa_input.function.key);
+    const auto* soa_count = find_field(soa_fields, 0, 4U, false);
+    ASSERT_NE(soa_count, nullptr) << "SOA lanes are guarded by the owner's concrete count field.";
     std::set<std::int64_t> pointer_slots;
     std::set<std::uint32_t> array_owner_groups;
     std::size_t indexed_lane_reads{};
+    std::vector<const SemanticFieldObservation*> indexed_lanes;
     for (const auto* field : soa_fields) {
         if (field->is_write)
             continue;
@@ -2635,6 +3128,7 @@ TEST(ClassRecoveryStress, MultidimensionalGridAndSoaUseIndependentAffinePaths) {
             field->array_stride_bytes == 4 && field->address_terms.size() == 1U) {
             ++indexed_lane_reads;
             array_owner_groups.insert(field->owner_group);
+            indexed_lanes.push_back(field);
         }
     }
     EXPECT_EQ(pointer_slots, (std::set<std::int64_t>{8, 16, 24}))
@@ -2643,29 +3137,142 @@ TEST(ClassRecoveryStress, MultidimensionalGridAndSoaUseIndependentAffinePaths) {
         << "Each independently loaded pointer contributes one four-byte indexed lane read.";
     EXPECT_EQ(array_owner_groups.size(), 3U)
         << "Equal element shapes and strides do not prove that the three backing arrays share an owner.";
+    EXPECT_NE(batch_y->owner_group, (*grid_element)->owner_group);
+    EXPECT_NE(batch_y->owner_group, soa_count->owner_group)
+        << "AoS and SOA descriptors remain separate object views despite sharing a scalar count shape.";
+    const auto* soa_index = find_value(**soa_graph, GlobalDfgValueKind::local_entry,
+                                       storage("register", 0x10U, 4U));
+    const auto* soa_count_value = find_value(**soa_graph, GlobalDfgValueKind::operation_output,
+                                             storage("unique", soa_entry + 0x110U, 4U));
+    ASSERT_NE(soa_index, nullptr);
+    ASSERT_NE(soa_count_value, nullptr);
+    ASSERT_EQ(indexed_lanes.size(), 3U);
+    for (const auto* lane : indexed_lanes) {
+        EXPECT_NE(lane->owner_group, batch_y->owner_group);
+        EXPECT_NE(lane->owner_group, (*grid_element)->owner_group);
+        ASSERT_LT(lane->address_terms.front().index_occurrence, model.occurrences.size());
+        EXPECT_EQ(model.occurrences[lane->address_terms.front().index_occurrence].local_id, soa_index->id);
+        ASSERT_LT(lane->context_id, model.contexts.size());
+        const auto& lane_context = model.contexts[lane->context_id];
+        ASSERT_EQ(lane_context.guard_alternatives.size(), 1U);
+        ASSERT_TRUE(lane_context.guard_alternatives.front().complete);
+        ASSERT_EQ(lane_context.guard_alternatives.front().predicates.size(), 1U);
+        ASSERT_EQ(lane_context.typed_predicates.size(), 1U);
+        const auto& predicate = lane_context.guard_alternatives.front().predicates.front();
+        ASSERT_TRUE(predicate.right_occurrence);
+        EXPECT_EQ(predicate.predicate, GlobalDfgPredicateOperator::unsigned_less);
+        EXPECT_EQ(predicate.left_width_bits, 32U);
+        EXPECT_EQ(predicate.right_width_bits, 32U);
+        ASSERT_LT(predicate.left_occurrence, model.occurrences.size());
+        EXPECT_EQ(model.occurrences[predicate.left_occurrence].local_id, soa_index->id);
+        ASSERT_LT(*predicate.right_occurrence, model.occurrences.size());
+        EXPECT_EQ(model.occurrences[*predicate.right_occurrence].local_id, soa_count_value->id)
+            << "The lane's guard must use the actual count loaded from this SOA descriptor.";
+    }
 
     const std::vector<SemanticReportFunction> report_functions{
+        {batch_input, *batch_graph,
+         "struct Particle {\n"
+         "    float x;\n"
+         "    float y;\n"
+         "    float z;\n"
+         "    unsigned int flags;\n"
+         "};\n"
+         "struct ParticleBatch {\n"
+         "    unsigned int count;\n"
+         "    unsigned int reserved_04;\n"
+         "    unsigned char reserved_08[8];\n"
+         "    Particle elements[];\n"
+         "};\n"
+         "void update_particle(ParticleBatch *batch, unsigned int i) {\n"
+         "    if (i < batch->count && i < 32) {\n"
+         "        (void)batch->elements[i].z;\n"
+         "        batch->elements[i].flags |= 1;\n"
+         "    }\n"
+         "}"},
+        {wrapped_input, *wrapped_graph,
+         "void read_after_wrapping_shift(unsigned char *base, unsigned int i) {\n"
+         "    unsigned int wrapped = i << 4;\n"
+         "    (void)*(unsigned int *)(base + 0x10 + (unsigned long long)wrapped + 8);\n"
+         "}"},
+        {strength_input, *strength_graph,
+         "struct StrideTwentyRecord {\n"
+         "    unsigned char prefix[8];\n"
+         "    unsigned int value;\n"
+         "    unsigned char tail[8];\n"
+         "};\n"
+         "struct StrideTwentyBatch {\n"
+         "    unsigned int count;\n"
+         "    unsigned char padding[12];\n"
+         "    StrideTwentyRecord records[];\n"
+         "};\n"
+         "void read_stride_twenty(StrideTwentyBatch *batch, unsigned int i) {\n"
+         "    if (i < batch->count) (void)batch->records[i].value;\n"
+         "}"},
         {grid_input, *grid_graph,
-         "struct Particle { float x; float y; float z; unsigned int flags; };\n"
-         "struct Grid { Particle cells[4][8]; };\n"
+         "struct GridParticle { float x; float y; float z; unsigned int flags; };\n"
+         "struct Grid { GridParticle cells[4][8]; };\n"
          "void read_grid_y(Grid *g, unsigned int row, unsigned int column) { "
          "if (row < 4 && column < 8) (void)g->cells[row][column].y; }"},
         {soa_input, *soa_graph,
-         "struct ParticleSoA { unsigned int count; float *xs; float *ys; float *zs; };\n"
-         "void read_soa_lanes(ParticleSoA *p, unsigned int i) { "
-         "(void)p->xs[i]; (void)p->ys[i]; (void)p->zs[i]; }"}};
+         "struct ParticleSoA {\n"
+         "    unsigned int count;\n"
+         "    unsigned int reserved_04;\n"
+         "    float *xs;\n"
+         "    float *ys;\n"
+         "    float *zs;\n"
+         "};\n"
+         "void read_soa_lanes(ParticleSoA *p, unsigned int i) {\n"
+         "    if (i < p->count) {\n"
+         "        (void)p->xs[i]; (void)p->ys[i]; (void)p->zs[i];\n"
+         "    }\n"
+         "}"}};
+    const auto* grid_address = find_value(**grid_graph, GlobalDfgValueKind::operation_output,
+                                          storage("unique", grid_entry + 0x120U, 8U));
+    const auto* soa_scaled_index = find_value(**soa_graph, GlobalDfgValueKind::operation_output,
+                                              storage("unique", soa_entry + 0x100U, 8U));
+    const auto* strength_stride = find_value(**strength_graph, GlobalDfgValueKind::operation_output,
+                                             storage("unique", strength_entry + 0x218U, 8U));
+    const auto* wrapped_value = find_value(**wrapped_graph, GlobalDfgValueKind::operation_output,
+                                           storage("unique", wrapped_entry + 0x100U, 4U));
+    ASSERT_NE(grid_address, nullptr);
+    ASSERT_NE(soa_scaled_index, nullptr);
+    ASSERT_NE(strength_stride, nullptr);
+    ASSERT_NE(wrapped_value, nullptr);
+    const std::vector<GlobalDfgSliceOrigin> traversal_origins{
+        {batch_input.function.key, batch_stride->id, false, (*batch_graph)->graph_version},
+        {wrapped_input.function.key, wrapped_value->id, false, (*wrapped_graph)->graph_version},
+        {strength_input.function.key, strength_stride->id, false, (*strength_graph)->graph_version},
+        {grid_input.function.key, grid_address->id, false, (*grid_graph)->graph_version},
+        {soa_input.function.key, soa_scaled_index->id, false, (*soa_graph)->graph_version},
+    };
     verify_semantic_reports(
         *global_dfg, "MultidimensionalGridAndSoaUseIndependentAffinePaths",
-        "A two-dimensional array access carries independent row and column strides before a scalar field offset; "
-        "two unsigned comparisons guard the access. Three SOA pointer fields each lead to a separately rooted "
-        "indexed read, and equal element strides are not treated as common object identity.",
+        "A bounded 16-byte AoS record uses an exact zero-extended shift; a wrapping 32-bit shift remains opaque; "
+        "and a separate 20-byte record uses an exact strength-reduced shift/add/multiply chain. A two-dimensional "
+        "grid retains independent row and column strides, while three bounded SOA lanes remain separate owners.",
         report_functions, model,
-        {"The grid field is at byte displacement +4 with independent strides 128 and 16.",
+        {"The ParticleBatch count is at +0x00; z is at +0x18 and flags are read and written at +0x1c with stride 16.",
+         "The AoS index is zero-extended before its four-bit left shift, making the 16-byte stride exact.",
+         "The second record stride normalizes `(i << 2) + i`, then `* 4`, to the original index times 20.",
+         "The second affine member is at descriptor-relative +0x18 and remains guarded by the loaded count.",
+         "The grid field is at byte displacement +4 with independent strides 128 and 16.",
          "The SOA object exposes pointer slots at +8, +16, and +24.",
-         "Three four-byte indexed reads use stride 4 while retaining distinct candidate owner groups."},
-        {"The row and column predicates bound the observed grid access on this machine path."},
-        {"The row or column comparisons are dropped from the guarded field context.",
-         "The three SOA array pointers are asserted to name one allocation because their strides match."});
+         "Three four-byte SOA lane reads use stride 4, one complete i < count route, and distinct candidate owners."},
+        {"ParticleBatch reads and writes retain both i < count and i < 32 on one complete route.",
+         "The wrapped 32-bit shift remains an opaque pointer view and does not acquire an array stride.",
+         "The strength-reduced 20-byte record read retains one complete `i < count` route.",
+         "Grid row and column bounds remain separate conjunctive unsigned predicates.",
+         "Each SOA lane access retains the descriptor's exact loaded count as its unsigned bound.",
+         "The flags read-modify-write keeps its physical four-byte observation beside any projected bit ranges."},
+        {"The dynamic element-relative flags offset is reported as a fixed ParticleBatch +0x0c field.",
+         "The runtime count or explicit capacity guard is treated as proof of a concrete allocation extent.",
+         "The wrapped 32-bit shift is normalized as an exact 16-byte stride after zero-extension.",
+         "The computed flags bit-flow projections are declared to be source-level C bitfields.",
+         "The AoS record, grid object, and three SOA backing arrays are merged because their fields have similar shapes."},
+        {}, traversal_origins,
+        {"Backward and forward traversals compare the exact AoS shift, the opaque wrapped shift, and the normalized "
+         "20-byte chain; the grid-address route keeps both dimension terms; and the SOA scale fans out to three lanes."});
 }
 
 /// Verifies PHI alternatives keep distinct object sources and CFG-edge provenance in the automatic model.

@@ -3040,35 +3040,175 @@ struct StaticDispatchEvaluation final {
     return result;
 }
 
-/// Recognizes a value expression that is one variable index multiplied by a constant byte stride.
-/// @param graph Immutable graph containing the candidate arithmetic value.
-/// @param value_id Candidate SSA value whose definition may be a scaled index.
+/// Recognizes an overflow-safe affine index scaled by a constant byte stride.
+/// @param value_id Candidate SSA value whose definition may contain a widened shift/add/multiply chain.
 /// @param values Indexed local values for this function.
 /// @param operations Indexed local operations for this function.
-/// @return Index value and signed stride when one INT_MULT operand is constant; otherwise no term.
+/// @return Original scalar index source and signed byte stride when every bit-vector step is exact; otherwise no term.
 [[nodiscard]] std::optional<std::pair<GlobalDfgId, std::int64_t>> scaled_index(
-    const GlobalDfgLocalGraph& graph, GlobalDfgId value_id,
-    const std::unordered_map<GlobalDfgId, const GlobalDfgValue*>& values,
+    GlobalDfgId value_id, const std::unordered_map<GlobalDfgId, const GlobalDfgValue*>& values,
     const std::unordered_map<GlobalDfgId, const GlobalDfgOperation*>& operations) {
-    const auto value = values.find(value_id);
-    if (value == values.end() || !value->second->defining_operation)
-        return std::nullopt;
-    const auto operation = operations.find(*value->second->defining_operation);
-    if (operation == operations.end() || operation->second->low_pcode.opcode != PcodeOpcode::int_mult ||
-        operation->second->inputs.size() != 2U)
-        return std::nullopt;
-    const auto left = values.find(operation->second->inputs[0]);
-    const auto right = values.find(operation->second->inputs[1]);
-    if (left == values.end() || right == values.end())
-        return std::nullopt;
-    const auto left_constant = signed_constant(*left->second);
-    const auto right_constant = signed_constant(*right->second);
-    if (left_constant && !right_constant)
-        return std::pair{operation->second->inputs[1], *left_constant};
-    if (right_constant && !left_constant)
-        return std::pair{operation->second->inputs[0], *right_constant};
-    static_cast<void>(graph);
-    return std::nullopt;
+    using AffineTerm = std::pair<GlobalDfgId, std::int64_t>;
+
+    /// Proves the largest unsigned source-index product fits the producing P-code value width.
+    /// @param index_id Original scalar value whose unsigned bit-vector domain is represented.
+    /// @param stride Positive candidate scale applied to that index.
+    /// @param output_width_bits Width of the arithmetic result being normalized.
+    /// @return True only when the full source domain maps injectively into the output bit-vector.
+    const auto product_fits = [&](GlobalDfgId index_id, std::int64_t stride,
+                                  std::uint64_t output_width_bits) {
+        const auto index = values.find(index_id);
+        if (index == values.end() || !index->second->storage || stride <= 0 ||
+            output_width_bits == 0U || output_width_bits > 64U)
+            return false;
+        const auto source_width_bits = static_cast<std::uint64_t>(index->second->storage->size) * 8U;
+        if (source_width_bits == 0U || source_width_bits > output_width_bits || source_width_bits > 64U)
+            return false;
+        const auto max_for_width = [](std::uint64_t width_bits) {
+            return width_bits == 64U ? std::numeric_limits<std::uint64_t>::max()
+                                     : (std::uint64_t{1} << width_bits) - 1U;
+        };
+        const auto largest_index = max_for_width(source_width_bits);
+        const auto largest_output = max_for_width(output_width_bits);
+        return largest_index <= largest_output / static_cast<std::uint64_t>(stride);
+    };
+
+    std::set<GlobalDfgId> active_values;
+    /// Recovers a single-source affine coefficient through reviewed, non-lossy unsigned arithmetic.
+    /// @param self Recursive callable used to inspect nested SSA definitions.
+    /// @param candidate Candidate value to interpret as an index expression.
+    /// @param remaining_depth Bound preventing malformed cyclic definitions from recursing indefinitely.
+    /// @param allow_scalar_leaf Whether an ABI value, loaded scalar, or exact COPY may seed a nested term.
+    /// @return One original scalar index source and positive scale, or no term for mixed or lossy expressions.
+    const auto parse_affine = [&](auto&& self, GlobalDfgId candidate, std::uint32_t remaining_depth,
+                                  bool allow_scalar_leaf) -> std::optional<AffineTerm> {
+        if (remaining_depth == 0U || !active_values.insert(candidate).second)
+            return std::nullopt;
+        const auto finish = [&](std::optional<AffineTerm> result) {
+            active_values.erase(candidate);
+            return result;
+        };
+
+        const auto value = values.find(candidate);
+        if (value == values.end() || !value->second->storage)
+            return finish(std::nullopt);
+        if (!value->second->defining_operation) {
+            // A leaf may be used as the coefficient-one side of an explicit affine expression, but a bare pointer
+            // operand at the outer address addition is never guessed to be a byte index.
+            if (allow_scalar_leaf && value->second->kind == GlobalDfgValueKind::local_entry)
+                return finish(AffineTerm{candidate, 1});
+            return finish(std::nullopt);
+        }
+        const auto operation = operations.find(*value->second->defining_operation);
+        if (operation == operations.end())
+            return finish(std::nullopt);
+        const auto output_width_bits = static_cast<std::uint64_t>(value->second->storage->size) * 8U;
+        const auto& inputs = operation->second->inputs;
+        const auto opcode = operation->second->low_pcode.opcode;
+
+        if (allow_scalar_leaf && opcode == PcodeOpcode::load)
+            // A loaded compressed handle is a valid scalar index source even though it is not an ABI local-entry
+            // value. Its complete bit-vector domain is still checked at the enclosing scale operation.
+            return finish(AffineTerm{candidate, 1});
+        if (allow_scalar_leaf && opcode == PcodeOpcode::copy && inputs.size() == 1U) {
+            const auto source = values.find(inputs.front());
+            // COPY may move the same bits between distinct SSA storage slots; equal widths, not equal locations,
+            // establish that this operation preserves the affine scalar without extension or truncation.
+            if (source != values.end() && source->second->storage &&
+                source->second->storage->size == value->second->storage->size)
+                return finish(self(self, inputs.front(), remaining_depth - 1U, true));
+            return finish(std::nullopt);
+        }
+
+        if (opcode == PcodeOpcode::int_zext && inputs.size() == 1U) {
+            const auto source = values.find(inputs.front());
+            const auto source_term = self(self, inputs.front(), remaining_depth - 1U, true);
+            if (source == values.end() || !source->second->storage || !source_term ||
+                source->second->storage->size >= value->second->storage->size ||
+                !product_fits(source_term->first, source_term->second, output_width_bits))
+                return finish(std::nullopt);
+            return finish(source_term);
+        }
+
+        if (opcode == PcodeOpcode::int_left && inputs.size() == 2U) {
+            const auto shift_value = values.find(inputs[1]);
+            const auto shifted_input = values.find(inputs[0]);
+            if (shift_value == values.end() || shifted_input == values.end() || !shifted_input->second->storage ||
+                shifted_input->second->storage->size != value->second->storage->size)
+                return finish(std::nullopt);
+            const auto shift = signed_constant(*shift_value->second);
+            const auto wide_index = shifted_input->second->defining_operation
+                                        ? operations.find(*shifted_input->second->defining_operation)
+                                        : operations.end();
+            if (!shift || *shift < 0 || *shift >= 63 || static_cast<std::uint64_t>(*shift) >= output_width_bits ||
+                wide_index == operations.end() || wide_index->second->low_pcode.opcode != PcodeOpcode::int_zext ||
+                wide_index->second->inputs.size() != 1U)
+                return finish(std::nullopt);
+            const auto source_index = values.find(wide_index->second->inputs.front());
+            if (source_index == values.end() || !source_index->second->storage)
+                return finish(std::nullopt);
+            const auto source_width_bits = static_cast<std::uint64_t>(source_index->second->storage->size) * 8U;
+            const auto shift_bits = static_cast<std::uint64_t>(*shift);
+            if (source_width_bits == 0U || source_width_bits >= output_width_bits ||
+                shift_bits > output_width_bits - source_width_bits)
+                return finish(std::nullopt);
+
+            // P-code left shift is modular at its output width. Requiring a narrower explicit ZEXT and room for
+            // every source bit proves the affine stride does not silently discard high bits.
+            const auto stride = std::int64_t{1} << static_cast<unsigned>(*shift);
+            if (!product_fits(wide_index->second->inputs.front(), stride, output_width_bits))
+                return finish(std::nullopt);
+            return finish(AffineTerm{wide_index->second->inputs.front(), stride});
+        }
+
+        if ((opcode == PcodeOpcode::int_add || opcode == PcodeOpcode::int_mult) && inputs.size() == 2U) {
+            const auto left = values.find(inputs[0]);
+            const auto right = values.find(inputs[1]);
+            if (left == values.end() || right == values.end() || !left->second->storage ||
+                !right->second->storage)
+                return finish(std::nullopt);
+
+            if (opcode == PcodeOpcode::int_mult) {
+                // P-code multiplication may widen a narrower unsigned index into its result. The coefficient
+                // range check below then proves that this implicit zero-extension and product stay lossless.
+                if (left->second->storage->size > value->second->storage->size ||
+                    right->second->storage->size > value->second->storage->size)
+                    return finish(std::nullopt);
+                const auto left_constant = signed_constant(*left->second);
+                const auto right_constant = signed_constant(*right->second);
+                const bool one_constant = left_constant.has_value() != right_constant.has_value();
+                const auto factor = left_constant ? left_constant : right_constant;
+                if (!one_constant || !factor || *factor <= 0)
+                    return finish(std::nullopt);
+                const auto variable_id = left_constant ? inputs[1] : inputs[0];
+                const auto variable_term = self(self, variable_id, remaining_depth - 1U, true);
+                if (!variable_term || variable_term->second <= 0 ||
+                    variable_term->second > std::numeric_limits<std::int64_t>::max() / *factor)
+                    return finish(std::nullopt);
+                const auto stride = variable_term->second * *factor;
+                if (!product_fits(variable_term->first, stride, output_width_bits))
+                    return finish(std::nullopt);
+                return finish(AffineTerm{variable_term->first, stride});
+            }
+
+            if (left->second->storage->size != value->second->storage->size ||
+                right->second->storage->size != value->second->storage->size)
+                return finish(std::nullopt);
+            const auto left_term = self(self, inputs[0], remaining_depth - 1U, true);
+            const auto right_term = self(self, inputs[1], remaining_depth - 1U, true);
+            if (!left_term || !right_term || left_term->first != right_term->first ||
+                left_term->second <= 0 || right_term->second <= 0 ||
+                left_term->second > std::numeric_limits<std::int64_t>::max() - right_term->second)
+                return finish(std::nullopt);
+            const auto stride = left_term->second + right_term->second;
+            if (!product_fits(left_term->first, stride, output_width_bits))
+                return finish(std::nullopt);
+            return finish(AffineTerm{left_term->first, stride});
+        }
+        return finish(std::nullopt);
+    };
+
+    return parse_affine(parse_affine, value_id, 12U, false);
 }
 
 /// Resolves an address expression into a root value, a signed displacement, and affine index terms.
@@ -3177,7 +3317,7 @@ struct StaticDispatchEvaluation final {
         }
         for (const auto [base_ordinal, index_ordinal] :
              {std::pair<std::size_t, std::size_t>{0U, 1U}, {1U, 0U}}) {
-            const auto term = scaled_index(graph, operation.inputs[index_ordinal], values, operations);
+            const auto term = scaled_index(operation.inputs[index_ordinal], values, operations);
             if (!term)
                 continue;
             auto result = resolve_address_expression(graph, operation.inputs[base_ordinal], values, operations,

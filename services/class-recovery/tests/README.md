@@ -167,9 +167,18 @@ documentation-only oracles and are never passed to the analyzer.
   the same layout hypothesis, removes the target, and reloads the final source snapshot before comparing canonical
   model identities. A separate bounded replay replaces two independent reader bodies in opposite orders and compares
   both results with a cold reconstruction while checking the exact per-function read-support counts. The S1.11 array
-  fixture verifies a two-dimensional grid expression keeps both row/column strides and both unsigned extent guards,
-  and three SOA pointer slots retain distinct indexed child owners even though their lanes share a stride. Mutation stages write paired
-  semantic-model and raw Global DFG reports. Every scenario writes both report views. Its S1.16 fixture uses a typed
+  fixture combines a `ParticleBatch` AoS whose 32-bit index is zero-extended before `i << 4`, a 20-byte record whose
+  `((i << 2) + i) * 4` chain must normalize to stride 20, a negative same-width wrapping shift, a two-dimensional
+  grid with independent row/column strides, and three count-guarded SOA pointer lanes. It verifies the AoS `z` field
+  at `+0x18` and flags at `+0x1c`, preserves both `i < count` and `i < 32`, keeps grid bounds conjunctive, and rejects
+  merging the AoS, grid, and three SOA array owners. The flags read-modify-write retains its physical four-byte row
+  beside any machine-level bit-range projections; those projections do not establish a source-level C bitfield. The
+  wrapping shift stays an opaque pointer view with no inferred stride. Traversals begin at exact and wrapped shift
+  results, the strength-reduced multiply, grid field address, and SOA scale. See the paired
+  [semantic-model report](reports/semantic_model/MultidimensionalGridAndSoaUseIndependentAffinePaths.md) and
+  [raw Global DFG report](reports/global_dfg/control_flow/MultidimensionalGridAndSoaUseIndependentAffinePaths.md).
+  Mutation stages write paired semantic-model and raw Global DFG reports. Every scenario writes both report views.
+  Its S1.16 fixture uses a typed
   independent oracle to check the installed Win64 profile, exact Low P-code memory-operation anchors, recovered
   `+0x20/4` rows, and forbidden `SameType`/`SameObject` conclusions for equal-shaped but separately rooted values.
   The report keeps the source sketch explanatory and shows the shared observed-layout candidate with separate object

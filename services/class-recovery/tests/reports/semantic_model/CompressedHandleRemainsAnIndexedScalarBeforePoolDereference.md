@@ -7,7 +7,7 @@ A four-byte compressed handle is zero-extended, scaled by the fixed pool-entry s
 | Item | Value |
 |---|---|
 | Program identity | `S3.5_compressed_pool_handle` |
-| Model identity | `psm-model-sha256-v15-dd5b810da7dc3d568a3e440892a344b8631ddecf984ff94f914957fa9668210f` |
+| Model identity | `psm-model-sha256-v15-0de93d09cbbe1ede29d2fedcce781db93eb61ec9eaded6c94b456776e17b4729` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
@@ -108,7 +108,7 @@ Content interpretations are machine-use candidates attached to the field's logic
 | Owner | Byte offset | Physical width | Logical bits | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | 8 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
-| G1 | 16 | 4 bytes | whole access | O11 * 16 | read | unknown (no typed use) | `true` | must | machine observation |
+| G1 | 16 | 4 bytes | whole access | O10 * 16 | read | unknown (no typed use) | `true` | must | machine observation |
 
 ## Observed layout-shape candidates
 
