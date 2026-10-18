@@ -1138,7 +1138,19 @@ The test deliberately treats slot-zero functions as destructor candidates only a
 possible lifetime end, not as universal ABI or closed-world proof. Paired [semantic-model report](../../services/class-recovery/tests/reports/semantic_model/VptrTransitionsFollowConstructionAndDestructionPhases.md)
 and [raw Global DFG report](../../services/class-recovery/tests/reports/global_dfg/interprocedural/VptrTransitionsFollowConstructionAndDestructionPhases.md)
 show machine chronology, evidence, unresolved boundaries, and both-direction traversals. The focused lifecycle tests
-and Mermaid validation pass; this closes the S2.9 fixture gate. S2.10 and later remain required.
+and Mermaid validation pass; this closes the S2.9 fixture gate.
+
+S2.10 is covered by
+[`ValidatesOptionalItaniumAndMsvcMetadataWhileKeepingMappedDecoyUnknown`](../../services/class-recovery/tests/class_recovery_virtual_family_integration_tests.cppm).
+The fixture derives each table address point from the exact object-vptr relocation and checks that the selected
+CALLIND slot is a pointer-sized offset from that address point before it probes table[-1]. A structural Itanium
+`type_info` record and MSVC x64 Complete Object Locator chain validate with digest-only byte/relocation provenance;
+a mapped arbitrary slot remains explicitly unresolved, and an unmapped slot supplies no evidence that RTTI is absent.
+The case checks schema-v24 round-trip, v23 migration, explanation-page access, bounded span/log output, and paired
+[semantic-model](../../services/class-recovery/tests/reports/semantic_model/S2_10OptionalVtableMetadataSchemas.md) and
+[raw Global DFG](../../services/class-recovery/tests/reports/global_dfg/control_flow/S2_10OptionalVtableMetadataSchemas.md)
+reports. The focused Class Recovery suite and Mermaid validation pass in both snapshot rewrite and verify modes; this
+closes the S2.10 fixture gate. S2.11 and S3 remain required.
 
 ### 17.3 S3: adversarial paths
 

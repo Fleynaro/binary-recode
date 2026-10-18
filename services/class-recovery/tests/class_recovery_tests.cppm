@@ -1050,6 +1050,183 @@ export [[nodiscard]] std::string render_semantic_model_report(
             output << "```\n\n";
     }
 
+    if (!model.virtual_table_metadata.empty()) {
+        const auto schema_name = [](SemanticVirtualTableMetadataSchema schema) {
+            switch (schema) {
+                case SemanticVirtualTableMetadataSchema::unknown: return "unrecognized";
+                case SemanticVirtualTableMetadataSchema::itanium_type_info: return "Itanium type_info";
+                case SemanticVirtualTableMetadataSchema::msvc_complete_object_locator:
+                    return "MSVC x64 Complete Object Locator";
+            }
+            return "invalid schema";
+        };
+        /// Prevents binary-derived labels from changing Mermaid node or edge syntax.
+        /// @param value Bounded report text derived from a function or encoded type name.
+        /// @return A printable label containing only Mermaid-safe alphanumeric punctuation.
+        const auto diagram_label = [](std::string_view value) {
+            std::string result;
+            result.reserve(value.size());
+            for (const unsigned char character : value) {
+                if ((character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') ||
+                    (character >= '0' && character <= '9') || character == ' ' || character == '_' ||
+                    character == '-' || character == '+' || character == '/' || character == '.' ||
+                    character == ':')
+                    result.push_back(static_cast<char>(character));
+                else
+                    result.push_back('_');
+            }
+            return result;
+        };
+
+        output << "## Virtual-table metadata evidence\n\n"
+                  "The analyzer probes the pointer-sized slot immediately before an inferred address point. A supported "
+                  "record is reported only after its mapped bytes, relocations, schema fields, and bounded encoded "
+                  "name pass validation. A mapped unrecognized slot remains unresolved; no row means the preceding "
+                  "slot was unmapped, so RTTI presence or absence remains unknown. These facts do not prove source "
+                  "class identity, inheritance, or an exhaustive call-target set.\n\n"
+                  "| CALLIND occurrence(s) | Address point | table[-1] slot | Metadata record | ABI schema | Resolution | "
+                  "Encoded type name | Object offset | MSVC hierarchy attributes | Base count | Unresolved reason |\n"
+                  "|---|---|---|---|---|---|---|---:|---:|---:|---|\n";
+        for (const auto& fact : model.virtual_table_metadata) {
+            for (std::size_t call_index = 0U; call_index < fact.call_occurrences.size(); ++call_index) {
+                if (call_index != 0U)
+                    output << ", ";
+                const auto occurrence = fact.call_occurrences[call_index];
+                if (occurrence < model.occurrences.size())
+                    output << "F" << model.occurrences[occurrence].function_index << "/O"
+                           << model.occurrences[occurrence].local_id;
+                else
+                    output << "invalid occurrence " << occurrence;
+            }
+            output << " | ";
+            output << static_cast<char>(96) << recode::core::format_address(fact.table_address_point)
+                   << static_cast<char>(96) << " | " << static_cast<char>(96)
+                   << recode::core::format_address(fact.metadata_slot) << static_cast<char>(96) << " | ";
+            if (fact.metadata_record)
+                output << static_cast<char>(96) << recode::core::format_address(*fact.metadata_record)
+                       << static_cast<char>(96);
+            else
+                output << "unresolved";
+            output << " | " << schema_name(fact.schema) << " | "
+                   << (fact.resolution == SemanticVirtualTableMetadataResolution::schema_validated
+                           ? "schema validated" : "unresolved; RTTI remains unknown") << " | ";
+            if (fact.encoded_type_name) {
+                std::string name = *fact.encoded_type_name;
+                std::ranges::replace(name, '|', '/');
+                std::ranges::replace(name, static_cast<char>(96), '\'');
+                output << static_cast<char>(96) << name << static_cast<char>(96);
+            } else {
+                output << "- (not inferred)";
+            }
+            output << " | " << (fact.object_offset ? std::to_string(*fact.object_offset) : "-") << " | ";
+            if (fact.hierarchy_attributes)
+                output << "0x" << std::format("{:x}", *fact.hierarchy_attributes);
+            else
+                output << "-";
+            output << " | " << (fact.base_class_count ? std::to_string(*fact.base_class_count) : "-")
+                   << " | " << (fact.unresolved_reason.empty() ? "-" : fact.unresolved_reason) << " |\n";
+        }
+
+        output << "\n### Metadata byte and relocation provenance\n\n"
+                  "Each digest identifies a bounded read and its permissions/relocations; raw bytes are not retained "
+                  "in the semantic model.\n\n| Fact | Read address | Width | Mapped | Permissions | Relocation | "
+                  "Resolution | Content digest |\n|---|---|---:|---:|---|---|---|---|\n";
+        for (std::size_t fact_index = 0U; fact_index < model.virtual_table_metadata.size(); ++fact_index) {
+            const auto& fact = model.virtual_table_metadata[fact_index];
+            for (const auto& read : fact.reads) {
+                output << "| metadata " << fact_index << " | " << static_cast<char>(96)
+                       << recode::core::format_address(read.address) << static_cast<char>(96) << " | "
+                       << read.width_bytes << " bytes | " << read.mapped_byte_count << " / "
+                       << read.width_bytes << " bytes | " << (read.read_only ? "read-only" : "not read-only")
+                       << ", " << (read.executable ? "executable" : "non-executable") << " | ";
+                if (read.relocation_kind) {
+                    switch (*read.relocation_kind) {
+                        case GlobalDfgRelocationKind::absolute: output << "absolute"; break;
+                        case GlobalDfgRelocationKind::relative_to_place: output << "relative-to-place"; break;
+                        case GlobalDfgRelocationKind::image_relative: output << "image-relative"; break;
+                        case GlobalDfgRelocationKind::unknown: output << "unknown formula"; break;
+                    }
+                } else {
+                    output << "none";
+                }
+                output << " | ";
+                switch (read.resolution) {
+                    case SemanticMachineDataReadResolution::unresolved:
+                        output << "unresolved";
+                        break;
+                    case SemanticMachineDataReadResolution::read_only_bytes:
+                        output << "exact read-only bytes";
+                        break;
+                    case SemanticMachineDataReadResolution::absolute_relocation:
+                        output << "resolved absolute relocation";
+                        break;
+                    case SemanticMachineDataReadResolution::relative_to_place_relocation:
+                        output << "resolved place-relative relocation";
+                        break;
+                }
+                output << " | ";
+                if (read.image_content_id) {
+                    constexpr std::string_view prefix{"psm-image-read-sha256-v1-"};
+                    output << static_cast<char>(96) << "sha256:"
+                           << read.image_content_id->substr(prefix.size(), 12U) << "..."
+                           << static_cast<char>(96);
+                } else {
+                    output << "- (read unavailable)";
+                }
+                output << " |\n";
+            }
+        }
+
+        output << "\n### Address-point metadata routes\n\n";
+        output << std::string(3U, static_cast<char>(96)) << "mermaid\nflowchart LR\n";
+        for (std::size_t index = 0U; index < model.virtual_table_metadata.size(); ++index) {
+            const auto& fact = model.virtual_table_metadata[index];
+            const auto call_id = "META_CALL_" + std::to_string(index);
+            const auto point_id = "META_POINT_" + std::to_string(index);
+            const auto slot_id = "META_SLOT_" + std::to_string(index);
+            std::string call_label{"CALLIND evidence"};
+            if (!fact.call_occurrences.empty() &&
+                fact.call_occurrences.front() < model.occurrences.size()) {
+                const auto occurrence = fact.call_occurrences.front();
+                const auto function_index = model.occurrences[occurrence].function_index;
+                call_label += " F" + std::to_string(function_index) + "/O" +
+                              std::to_string(model.occurrences[occurrence].local_id);
+                if (function_index < model.functions.size()) {
+                    const auto fixture_function = std::ranges::find_if(
+                        functions, [&](const SemanticReportFunction& candidate) {
+                            return candidate.input.function.key == model.functions[function_index].function;
+                        });
+                    if (fixture_function != functions.end())
+                        call_label += " " + fixture_function->input.function.name;
+                }
+            }
+            output << "  " << call_id << "([\"" << diagram_label(call_label) << "\"])\n"
+                   << "  " << point_id << "([\"address point "
+                   << diagram_label(recode::core::format_address(fact.table_address_point)) << "\"])\n"
+                   << "  " << slot_id << "[\"table[-1] "
+                   << diagram_label(recode::core::format_address(fact.metadata_slot)) << "\"]\n"
+                   << "  " << call_id << " -->|indirect target uses table entry| " << point_id << "\n"
+                   << "  " << point_id << " -->|preceding metadata slot| " << slot_id << "\n";
+            if (fact.metadata_record) {
+                const auto record_id = "META_RECORD_" + std::to_string(index);
+                output << "  " << record_id << "[\"" << schema_name(fact.schema) << " at "
+                       << diagram_label(recode::core::format_address(*fact.metadata_record)) << "\"]\n"
+                       << "  " << slot_id << " -->|exact relocation| " << record_id << "\n";
+                if (fact.encoded_type_name) {
+                    const auto name_id = "META_NAME_" + std::to_string(index);
+                    output << "  " << name_id << "([\"encoded class name: "
+                           << diagram_label(*fact.encoded_type_name) << "\"])\n"
+                           << "  " << record_id << " -->|validated name pointer| " << name_id << "\n";
+                }
+            } else {
+                const auto unknown_id = "META_UNKNOWN_" + std::to_string(index);
+                output << "  " << unknown_id << "([\"RTTI remains unknown\"])\n"
+                       << "  " << slot_id << " -.->|no supported schema| " << unknown_id << "\n";
+            }
+        }
+        output << std::string(3U, static_cast<char>(96)) << "\n\n";
+    }
+
     for (std::size_t function_index = 0; function_index < functions.size(); ++function_index) {
         const auto& function = functions[function_index];
         const auto& graph = *function.graph;
@@ -2619,8 +2796,22 @@ export void verify_semantic_reports(
     return true;
 }
 
-/// Downgrades current image-set provenance to the schema-v22 data-manifest contract.
-/// @param snapshot Deterministic schema-v23 JSON emitted by the current semantic snapshot encoder.
+/// Removes optional table-metadata evidence to reproduce the schema-v23 persistence boundary.
+/// @param snapshot Deterministic schema-v24 JSON emitted by the current semantic snapshot encoder.
+/// @return Schema-v23 bytes with all earlier machine facts retained, or no value when conversion is unsafe.
+export [[nodiscard]] std::optional<std::string> schema_v23_snapshot_from_v24(std::string snapshot) {
+    if (snapshot.find("\"schema\":24") == std::string::npos ||
+        !erase_json_property(snapshot, "virtual_table_metadata"))
+        return std::nullopt;
+    const auto marker = snapshot.find("\"schema\":24");
+    if (marker == std::string::npos)
+        return std::nullopt;
+    snapshot.replace(marker, std::string_view{"\"schema\":24"}.size(), "\"schema\":23");
+    return snapshot;
+}
+
+/// Downgrades image-set provenance to the schema-v22 data-manifest contract.
+/// @param snapshot Deterministic schema-v23 or current schema-v24 JSON from the production encoder.
 /// @return Schema-v22 bytes with the image-set field removed and its data contract marked version one.
 export [[nodiscard]] std::optional<std::string> schema_v22_snapshot_from_v23(std::string snapshot);
 
@@ -2628,7 +2819,8 @@ export [[nodiscard]] std::optional<std::string> schema_v22_snapshot_from_v23(std
 /// @param snapshot Deterministic schema-v23 JSON emitted by the production semantic snapshot encoder.
 /// @return Schema-v20 bytes with durable node/edge/storage identities retained, or no value when stale.
 export [[nodiscard]] std::optional<std::string> schema_v20_snapshot_from_v21(std::string snapshot) {
-    if (snapshot.find("\"schema\":23") != std::string::npos) {
+    if (snapshot.find("\"schema\":24") != std::string::npos ||
+        snapshot.find("\"schema\":23") != std::string::npos) {
         auto schema_v22 = schema_v22_snapshot_from_v23(std::move(snapshot));
         if (!schema_v22)
             return std::nullopt;
@@ -2659,10 +2851,11 @@ export [[nodiscard]] std::optional<std::string> schema_v20_snapshot_from_v21(std
 }
 
 /// Removes schema-v22 source-data provenance to expose the schema-v21 source-body compatibility boundary.
-/// @param snapshot Deterministic schema-v22 or schema-v23 JSON emitted by the production encoder.
+/// @param snapshot Deterministic schema-v22, schema-v23, or schema-v24 JSON emitted by the production encoder.
 /// @return Schema-v21 bytes with all source-body facts retained, or no value when the source shape is stale.
 export [[nodiscard]] std::optional<std::string> schema_v21_snapshot_from_v22(std::string snapshot) {
-    if (snapshot.find("\"schema\":23") != std::string::npos) {
+    if (snapshot.find("\"schema\":24") != std::string::npos ||
+        snapshot.find("\"schema\":23") != std::string::npos) {
         auto schema_v22 = schema_v22_snapshot_from_v23(std::move(snapshot));
         if (!schema_v22)
             return std::nullopt;
@@ -2677,10 +2870,16 @@ export [[nodiscard]] std::optional<std::string> schema_v21_snapshot_from_v22(std
     return snapshot;
 }
 
-/// Downgrades current image-set provenance to the schema-v22 data-manifest contract.
-/// @param snapshot Deterministic schema-v23 JSON from the current semantic snapshot encoder.
+/// Downgrades image-set provenance to the schema-v22 data-manifest contract.
+/// @param snapshot Deterministic schema-v23 or current schema-v24 JSON from the semantic snapshot encoder.
 /// @return Schema-v22 bytes with the image-set field removed and its data contract marked version one.
 export [[nodiscard]] std::optional<std::string> schema_v22_snapshot_from_v23(std::string snapshot) {
+    if (snapshot.find("\"schema\":24") != std::string::npos) {
+        auto schema_v23 = schema_v23_snapshot_from_v24(std::move(snapshot));
+        if (!schema_v23)
+            return std::nullopt;
+        snapshot = std::move(*schema_v23);
+    }
     if (snapshot.find("\"schema\":23") == std::string::npos ||
         !erase_json_property(snapshot, "derived_image_set_content_id"))
         return std::nullopt;
@@ -2697,10 +2896,11 @@ export [[nodiscard]] std::optional<std::string> schema_v22_snapshot_from_v23(std
 
 /// Removes durable node/edge/storage identity directories to reproduce the schema-v19 compatibility boundary.
 /// @param snapshot Deterministic schema-v20 JSON emitted by the production semantic snapshot encoder, or current
-/// schema-v21/schema-v22/schema-v23 bytes whose newer provenance rows are first removed by the downgrade helpers.
+/// schema-v21/schema-v22/schema-v23/schema-v24 bytes whose newer provenance rows are first removed by the downgrade helpers.
 /// @return Schema-v19 bytes with module mappings retained and new identity fields removed, or no value when stale.
 export [[nodiscard]] std::optional<std::string> schema_v19_snapshot_from_v20(std::string snapshot) {
-    if (snapshot.find("\"schema\":23") != std::string::npos ||
+    if (snapshot.find("\"schema\":24") != std::string::npos ||
+        snapshot.find("\"schema\":23") != std::string::npos ||
         snapshot.find("\"schema\":22") != std::string::npos ||
         snapshot.find("\"schema\":21") != std::string::npos) {
         auto schema_v20 = schema_v20_snapshot_from_v21(std::move(snapshot));
@@ -2727,7 +2927,8 @@ export [[nodiscard]] std::optional<std::string> schema_v19_snapshot_from_v20(std
 /// @param snapshot Deterministic schema-v19 JSON emitted by the production semantic snapshot encoder.
 /// @return Schema-v18 bytes with all earlier fields retained, or no value when the source shape is stale.
 export [[nodiscard]] std::optional<std::string> schema_v18_snapshot_from_v19(std::string snapshot) {
-    if (snapshot.find("\"schema\":23") != std::string::npos ||
+    if (snapshot.find("\"schema\":24") != std::string::npos ||
+        snapshot.find("\"schema\":23") != std::string::npos ||
         snapshot.find("\"schema\":22") != std::string::npos ||
         snapshot.find("\"schema\":21") != std::string::npos ||
         snapshot.find("\"schema\":20") != std::string::npos) {
@@ -2752,7 +2953,8 @@ export [[nodiscard]] std::optional<std::string> schema_v18_snapshot_from_v19(std
 /// @param snapshot Deterministic schema-v19 JSON emitted by the production semantic snapshot encoder.
 /// @return Schema-v17 bytes with all pre-v18 fields retained, or no value when the source shape is stale.
 export [[nodiscard]] std::optional<std::string> schema_v17_snapshot_from_v18(std::string snapshot) {
-    if (snapshot.find("\"schema\":23") != std::string::npos ||
+    if (snapshot.find("\"schema\":24") != std::string::npos ||
+        snapshot.find("\"schema\":23") != std::string::npos ||
         snapshot.find("\"schema\":22") != std::string::npos ||
         snapshot.find("\"schema\":21") != std::string::npos ||
         snapshot.find("\"schema\":20") != std::string::npos ||
@@ -2778,7 +2980,8 @@ export [[nodiscard]] std::optional<std::string> schema_v17_snapshot_from_v18(std
 /// @param snapshot Deterministic schema-v19 JSON emitted by the production semantic snapshot encoder.
 /// @return Schema-v16 bytes with all prior fields retained, or no value when the source shape is stale.
 export [[nodiscard]] std::optional<std::string> schema_v16_snapshot_from_v17(std::string snapshot) {
-    if (snapshot.find("\"schema\":23") != std::string::npos ||
+    if (snapshot.find("\"schema\":24") != std::string::npos ||
+        snapshot.find("\"schema\":23") != std::string::npos ||
         snapshot.find("\"schema\":22") != std::string::npos ||
         snapshot.find("\"schema\":21") != std::string::npos ||
         snapshot.find("\"schema\":20") != std::string::npos ||
@@ -3407,7 +3610,7 @@ TEST(ClassRecoveryHypothesisTest, ReplacesAndRemovesSameTypeAndFieldLayoutHypoth
 
     const auto encoded = service->encode_snapshot(**applied);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":23"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":24"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->model_id, (*applied)->model_id);
@@ -3697,7 +3900,7 @@ TEST(ClassRecoveryIdentityTest, ModuleRelativeFunctionAnchorSurvivesLoadBaseRelo
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":23"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":24"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->source_manifest, (*first_model)->source_manifest);
@@ -3846,7 +4049,7 @@ TEST(ClassRecoveryIdentityTest, CapturesMappedSourceBodyBytesAndCoverage) {
 
     const auto encoded = service->encode_snapshot(*first);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":23"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":24"), std::string::npos);
     const auto schema_v21 = schema_v21_snapshot_from_v22(*encoded);
     ASSERT_TRUE(schema_v21) << "Schema-v21 compatibility must retain source-body facts while dropping only data provenance.";
     const auto decoded_v21 = service->decode_snapshot(*schema_v21);
@@ -4031,7 +4234,7 @@ TEST(ClassRecoveryIdentityTest, DerivesRelocationNormalizedModuleDataIdentity) {
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":23"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":24"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->data_manifest, first_data)
@@ -4278,7 +4481,7 @@ TEST(ClassRecoveryIdentityTest, DerivesImageSetIdentityAcrossRelocationFormulaKi
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":23"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":24"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     EXPECT_EQ((*decoded)->data_manifest, first_data);
@@ -4762,7 +4965,7 @@ TEST(ClassRecoverySnapshotTest, PersistsInspectableFunctionMachineProfiles) {
 
     const auto encoded = service->encode_snapshot(**model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":23"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":24"), std::string::npos);
     EXPECT_NE(encoded->find("\"calling_convention_profile\""), std::string::npos);
     EXPECT_NE(encoded->find("\"machine_effect_profile\""), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
@@ -4858,7 +5061,7 @@ TEST(ClassRecoverySnapshotTest, PersistsAndValidatesBuildPolicyManifest) {
 
     const auto encoded = service->encode_snapshot(**first_model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":23"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":24"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     ASSERT_TRUE((*decoded)->build_policy_manifest);
@@ -5202,7 +5405,7 @@ TEST(ClassRecoveryGuardContextIntegration, KeepsTypedDiscriminatorAtomsFunctionS
     EXPECT_EQ(reloaded.guard_alternatives.front().predicates.front().controlling_edge,
               reloaded.typed_predicates.front().controlling_edge);
 
-    EXPECT_NE(encoded->find("\"schema\":23"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":24"), std::string::npos);
     const auto schema_v12 = schema_v12_snapshot_from_v17(*encoded);
     ASSERT_TRUE(schema_v12);
     const auto decoded_v12 = service->decode_snapshot(*schema_v12);
@@ -5452,7 +5655,7 @@ TEST(ClassRecoveryGuardContextIntegration, RetainsMaskedGuardOperandAndConstantM
 
     const auto encoded = service->encode_snapshot(model);
     ASSERT_TRUE(encoded) << encoded.error().message;
-    EXPECT_NE(encoded->find("\"schema\":23"), std::string::npos);
+    EXPECT_NE(encoded->find("\"schema\":24"), std::string::npos);
     const auto decoded = service->decode_snapshot(*encoded);
     ASSERT_TRUE(decoded) << decoded.error().message;
     const auto& restored = (*decoded)->contexts[field->context_id];
@@ -5587,7 +5790,7 @@ TEST(ClassRecoveryAddressExpressionIntegration, ReplacingThunkDeltaRebasesFields
 
     const auto before_snapshot = service->encode_snapshot(*before_model);
     ASSERT_TRUE(before_snapshot) << before_snapshot.error().message;
-    EXPECT_NE(before_snapshot->find("\"schema\":23"), std::string::npos);
+    EXPECT_NE(before_snapshot->find("\"schema\":24"), std::string::npos);
     const auto before_decoded = service->decode_snapshot(*before_snapshot);
     ASSERT_TRUE(before_decoded) << before_decoded.error().message;
     EXPECT_EQ((*before_decoded)->model_id, before_model->model_id)
@@ -5893,7 +6096,7 @@ TEST(ClassRecoveryAddressExpressionIntegration, ComposesAdjustorDeltaAcrossCallA
 
     const auto before_snapshot = service->encode_snapshot(*before_model);
     ASSERT_TRUE(before_snapshot) << before_snapshot.error().message;
-    EXPECT_NE(before_snapshot->find("\"schema\":23"), std::string::npos);
+    EXPECT_NE(before_snapshot->find("\"schema\":24"), std::string::npos);
     const auto before_decoded = service->decode_snapshot(*before_snapshot);
     ASSERT_TRUE(before_decoded) << before_decoded.error().message;
     EXPECT_TRUE(std::ranges::any_of((*before_decoded)->fields, [&](const auto& field) {

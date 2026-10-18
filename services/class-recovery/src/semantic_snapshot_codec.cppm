@@ -423,7 +423,7 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                       ? Json(*module.relocation_normalized_content_id) : Json(nullptr)},
                  {"identity_is_module_relative", module.identity_is_module_relative}});
 
-    Json root{{"schema", 23U},
+    Json root{{"schema", 24U},
               {"model_id", model.model_id},
               {"program_identity", model.program_identity},
               {"source_manifest",
@@ -697,6 +697,37 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                         {"candidate_entries", std::move(entries)},
                                         {"residual_unknown", target.residual_unknown},
                                         {"expression_complete", target.expression_resolution_complete}});
+    }
+
+    auto& virtual_table_metadata = root["virtual_table_metadata"] = Json::array();
+    for (const auto& fact : model.virtual_table_metadata) {
+        Json reads = Json::array();
+        for (const auto& read : fact.reads)
+            reads.push_back(Json{{"space", read.address.space.name()}, {"address", read.address.offset},
+                                 {"width", read.width_bytes}, {"mapped_bytes", read.mapped_byte_count},
+                                 {"read_only", read.read_only}, {"executable", read.executable},
+                                 {"relocation_kind", read.relocation_kind
+                                      ? Json(std::to_underlying(*read.relocation_kind)) : Json(nullptr)},
+                                 {"resolution", std::to_underlying(read.resolution)},
+                                 {"image_content_id", read.image_content_id
+                                      ? Json(*read.image_content_id) : Json(nullptr)}});
+        virtual_table_metadata.push_back(
+            Json{{"call_occurrences", fact.call_occurrences},
+                 {"table_address_point_space", fact.table_address_point.space.name()},
+                 {"table_address_point", fact.table_address_point.offset},
+                 {"metadata_slot_space", fact.metadata_slot.space.name()},
+                 {"metadata_slot", fact.metadata_slot.offset},
+                 {"metadata_record", fact.metadata_record
+                      ? Json{{"space", fact.metadata_record->space.name()}, {"address", fact.metadata_record->offset}}
+                      : Json(nullptr)},
+                 {"schema", std::to_underlying(fact.schema)},
+                 {"resolution", std::to_underlying(fact.resolution)},
+                 {"object_offset", fact.object_offset ? Json(*fact.object_offset) : Json(nullptr)},
+                 {"encoded_type_name", fact.encoded_type_name ? Json(*fact.encoded_type_name) : Json(nullptr)},
+                 {"hierarchy_attributes", fact.hierarchy_attributes
+                      ? Json(*fact.hierarchy_attributes) : Json(nullptr)},
+                 {"base_class_count", fact.base_class_count ? Json(*fact.base_class_count) : Json(nullptr)},
+                 {"unresolved_reason", fact.unresolved_reason}, {"reads", std::move(reads)}});
     }
 
     auto& types = root["type_evidence"] = Json::array();
@@ -1512,6 +1543,81 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                                    "Candidate function is absent from the target address alternatives"));
         }
     }
+    for (const auto& fact : model.virtual_table_metadata) {
+        if (fact.call_occurrences.empty() || fact.table_address_point.space.empty() ||
+            fact.metadata_slot.space != fact.table_address_point.space || fact.table_address_point.offset < 8U ||
+            fact.metadata_slot.offset != fact.table_address_point.offset - 8U || fact.reads.empty() ||
+            fact.reads.size() > 128U || fact.unresolved_reason.size() > 256U ||
+            (fact.encoded_type_name && fact.encoded_type_name->size() > 1024U) ||
+            std::to_underlying(fact.schema) >
+                std::to_underlying(SemanticVirtualTableMetadataSchema::msvc_complete_object_locator) ||
+            std::to_underlying(fact.resolution) >
+                std::to_underlying(SemanticVirtualTableMetadataResolution::schema_validated))
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Virtual-table metadata contains an invalid address or bound"));
+        if (!std::ranges::is_sorted(fact.call_occurrences) ||
+            std::ranges::adjacent_find(fact.call_occurrences) != fact.call_occurrences.end())
+            return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                               "Virtual-table metadata call occurrences are not canonical"));
+        for (const auto call_occurrence : fact.call_occurrences) {
+            if (call_occurrence >= model.occurrences.size() ||
+                model.occurrences[call_occurrence].kind != SemanticNodeKind::operation)
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Virtual-table metadata references a missing CALLIND occurrence"));
+        }
+        if (fact.resolution == SemanticVirtualTableMetadataResolution::schema_validated) {
+            if (fact.schema == SemanticVirtualTableMetadataSchema::unknown || !fact.metadata_record ||
+                !fact.object_offset || !fact.encoded_type_name || !fact.unresolved_reason.empty())
+                return std::unexpected(Error::make(
+                    DiagnosticCode::invalid_argument,
+                    "Schema-validated virtual-table metadata is missing required format evidence"));
+            if (fact.schema == SemanticVirtualTableMetadataSchema::itanium_type_info &&
+                (fact.hierarchy_attributes || fact.base_class_count))
+                return std::unexpected(Error::make(
+                    DiagnosticCode::invalid_argument,
+                    "Itanium type_info metadata contains MSVC-only hierarchy fields"));
+            if (fact.schema == SemanticVirtualTableMetadataSchema::msvc_complete_object_locator &&
+                (!fact.hierarchy_attributes || !fact.base_class_count || *fact.base_class_count == 0U))
+                return std::unexpected(Error::make(
+                    DiagnosticCode::invalid_argument,
+                    "MSVC locator metadata is missing its validated hierarchy summary"));
+        } else if (fact.schema != SemanticVirtualTableMetadataSchema::unknown ||
+                   fact.unresolved_reason.empty() || fact.encoded_type_name || fact.hierarchy_attributes ||
+                   fact.base_class_count) {
+            return std::unexpected(Error::make(
+                DiagnosticCode::invalid_argument,
+                "Unresolved virtual-table metadata must not publish an ABI schema or type name"));
+        }
+        for (const auto& read : fact.reads) {
+            if (read.address.space.empty() || read.width_bytes == 0U || read.width_bytes > 4096U ||
+                read.mapped_byte_count > read.width_bytes ||
+                (read.relocation_kind &&
+                 std::to_underlying(*read.relocation_kind) >
+                     std::to_underlying(GlobalDfgRelocationKind::unknown)) ||
+                std::to_underlying(read.resolution) >
+                    std::to_underlying(SemanticMachineDataReadResolution::relative_to_place_relocation) ||
+                (read.image_content_id && !valid_machine_data_content_id(*read.image_content_id)))
+                return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                                   "Virtual-table metadata read has invalid provenance"));
+            if (read.resolution == SemanticMachineDataReadResolution::read_only_bytes &&
+                (read.mapped_byte_count != read.width_bytes || !read.read_only || read.executable ||
+                 read.relocation_kind))
+                return std::unexpected(Error::make(
+                    DiagnosticCode::invalid_argument,
+                    "Virtual-table raw-byte evidence lacks a complete read-only range"));
+            if (read.resolution == SemanticMachineDataReadResolution::absolute_relocation &&
+                (read.relocation_kind != GlobalDfgRelocationKind::absolute ||
+                 read.mapped_byte_count != read.width_bytes || !read.read_only || read.executable))
+                return std::unexpected(Error::make(
+                    DiagnosticCode::invalid_argument,
+                    "Virtual-table pointer evidence lacks a complete absolute relocation"));
+            if (fact.resolution == SemanticVirtualTableMetadataResolution::schema_validated &&
+                !read.image_content_id)
+                return std::unexpected(Error::make(
+                    DiagnosticCode::invalid_argument,
+                    "Schema-validated metadata read is missing its content digest"));
+        }
+    }
     for (const auto& evidence : model.type_evidence) {
         if (evidence.subject_occurrence >= model.occurrences.size() ||
             evidence.provenance_occurrence >= model.occurrences.size() ||
@@ -1605,7 +1711,8 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                                   root.value("schema", 0U) != 16U && root.value("schema", 0U) != 17U &&
                                   root.value("schema", 0U) != 18U && root.value("schema", 0U) != 19U &&
                                   root.value("schema", 0U) != 20U && root.value("schema", 0U) != 21U &&
-                                  root.value("schema", 0U) != 22U && root.value("schema", 0U) != 23U))
+                                  root.value("schema", 0U) != 22U && root.value("schema", 0U) != 23U &&
+                                  root.value("schema", 0U) != 24U))
         return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
                                            "Semantic snapshot schema is missing or unsupported"));
     try {
@@ -2202,6 +2309,75 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                 target.residual_unknown = row.at("residual_unknown").get<bool>();
                 target.expression_resolution_complete = row.at("expression_complete").get<bool>();
                 model.indirect_call_targets.push_back(std::move(target));
+            }
+        }
+        if (schema >= 24U) {
+            if (!root.contains("virtual_table_metadata") || !root.at("virtual_table_metadata").is_array())
+                return std::unexpected(Error::make(
+                    DiagnosticCode::invalid_argument,
+                    "Schema-v24 semantic snapshots require the virtual-table metadata evidence array"));
+            for (const auto& row : root.at("virtual_table_metadata")) {
+                const auto schema_kind = row.at("schema").get<std::uint8_t>();
+                const auto resolution = row.at("resolution").get<std::uint8_t>();
+                if (schema_kind > std::to_underlying(SemanticVirtualTableMetadataSchema::msvc_complete_object_locator) ||
+                    resolution > std::to_underlying(SemanticVirtualTableMetadataResolution::schema_validated))
+                    return std::unexpected(Error::make(
+                        DiagnosticCode::invalid_argument,
+                        "Virtual-table metadata fact contains an unknown schema or resolution category"));
+                SemanticVirtualTableMetadataFact fact;
+                fact.call_occurrences = row.at("call_occurrences").get<std::vector<std::uint32_t>>();
+                fact.table_address_point = recode::core::Address{
+                    recode::core::AddressSpaceId{row.at("table_address_point_space").get<std::string>()},
+                    row.at("table_address_point").get<std::uint64_t>()};
+                fact.metadata_slot = recode::core::Address{
+                    recode::core::AddressSpaceId{row.at("metadata_slot_space").get<std::string>()},
+                    row.at("metadata_slot").get<std::uint64_t>()};
+                if (!row.at("metadata_record").is_null())
+                    fact.metadata_record = recode::core::Address{
+                        recode::core::AddressSpaceId{row.at("metadata_record").at("space").get<std::string>()},
+                        row.at("metadata_record").at("address").get<std::uint64_t>()};
+                fact.schema = static_cast<SemanticVirtualTableMetadataSchema>(schema_kind);
+                fact.resolution = static_cast<SemanticVirtualTableMetadataResolution>(resolution);
+                if (!row.at("object_offset").is_null())
+                    fact.object_offset = row.at("object_offset").get<std::int64_t>();
+                if (!row.at("encoded_type_name").is_null())
+                    fact.encoded_type_name = row.at("encoded_type_name").get<std::string>();
+                if (!row.at("hierarchy_attributes").is_null())
+                    fact.hierarchy_attributes = row.at("hierarchy_attributes").get<std::uint32_t>();
+                if (!row.at("base_class_count").is_null())
+                    fact.base_class_count = row.at("base_class_count").get<std::uint32_t>();
+                fact.unresolved_reason = row.at("unresolved_reason").get<std::string>();
+                for (const auto& read_row : row.at("reads")) {
+                    const auto read_resolution = read_row.at("resolution").get<std::uint8_t>();
+                    if (read_resolution >
+                        std::to_underlying(SemanticMachineDataReadResolution::relative_to_place_relocation))
+                        return std::unexpected(Error::make(
+                            DiagnosticCode::invalid_argument,
+                            "Virtual-table metadata read contains an unknown resolution category"));
+                    std::optional<GlobalDfgRelocationKind> relocation_kind;
+                    if (!read_row.at("relocation_kind").is_null()) {
+                        const auto raw_kind = read_row.at("relocation_kind").get<std::uint8_t>();
+                        if (raw_kind > std::to_underlying(GlobalDfgRelocationKind::unknown))
+                            return std::unexpected(Error::make(
+                                DiagnosticCode::invalid_argument,
+                                "Virtual-table metadata read contains an unknown relocation formula"));
+                        relocation_kind = static_cast<GlobalDfgRelocationKind>(raw_kind);
+                    }
+                    SemanticVirtualTableMetadataRead read;
+                    read.address = recode::core::Address{
+                        recode::core::AddressSpaceId{read_row.at("space").get<std::string>()},
+                        read_row.at("address").get<std::uint64_t>()};
+                    read.width_bytes = read_row.at("width").get<std::uint32_t>();
+                    read.mapped_byte_count = read_row.at("mapped_bytes").get<std::uint32_t>();
+                    read.read_only = read_row.at("read_only").get<bool>();
+                    read.executable = read_row.at("executable").get<bool>();
+                    read.relocation_kind = relocation_kind;
+                    read.resolution = static_cast<SemanticMachineDataReadResolution>(read_resolution);
+                    if (!read_row.at("image_content_id").is_null())
+                        read.image_content_id = read_row.at("image_content_id").get<std::string>();
+                    fact.reads.push_back(std::move(read));
+                }
+                model.virtual_table_metadata.push_back(std::move(fact));
             }
         }
         for (const auto& row : root.at("type_evidence")) {

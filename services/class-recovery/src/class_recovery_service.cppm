@@ -1144,6 +1144,47 @@ void populate_source_body_manifest(SemanticFunctionManifest& destination,
             identity.integer(std::to_underlying(edge.strength));
         }
     }
+    if (!model.virtual_table_metadata.empty()) {
+        // Optional ABI records affect the model only when exact table[-1] bytes and provenance were observed.
+        identity.component("virtual-table-metadata-evidence.v1");
+        identity.integer(model.virtual_table_metadata.size());
+        for (const auto& fact : model.virtual_table_metadata) {
+            identity.integer(fact.call_occurrences.size());
+            for (const auto occurrence : fact.call_occurrences)
+                identity.integer(occurrence);
+            append_source_address_identity(identity, model.source_manifest, fact.table_address_point);
+            append_source_address_identity(identity, model.source_manifest, fact.metadata_slot);
+            identity.integer(fact.metadata_record.has_value() ? 1U : 0U);
+            if (fact.metadata_record)
+                append_source_address_identity(identity, model.source_manifest, *fact.metadata_record);
+            identity.integer(std::to_underlying(fact.schema));
+            identity.integer(std::to_underlying(fact.resolution));
+            identity.integer(fact.object_offset ? 1U : 0U);
+            if (fact.object_offset)
+                identity.integer(static_cast<std::uint64_t>(*fact.object_offset));
+            identity.integer(fact.encoded_type_name.has_value() ? 1U : 0U);
+            if (fact.encoded_type_name)
+                identity.component(*fact.encoded_type_name);
+            identity.integer(fact.hierarchy_attributes ? static_cast<std::uint64_t>(*fact.hierarchy_attributes) + 1U : 0U);
+            identity.integer(fact.base_class_count ? static_cast<std::uint64_t>(*fact.base_class_count) + 1U : 0U);
+            identity.component(fact.unresolved_reason);
+            identity.integer(fact.reads.size());
+            for (const auto& read : fact.reads) {
+                append_source_address_identity(identity, model.source_manifest, read.address);
+                identity.integer(read.width_bytes);
+                identity.integer(read.mapped_byte_count);
+                identity.integer(read.read_only ? 1U : 0U);
+                identity.integer(read.executable ? 1U : 0U);
+                identity.integer(read.relocation_kind
+                                     ? static_cast<std::uint64_t>(std::to_underlying(*read.relocation_kind)) + 1U
+                                     : 0U);
+                identity.integer(std::to_underlying(read.resolution));
+                identity.integer(read.image_content_id.has_value() ? 1U : 0U);
+                if (read.image_content_id)
+                    identity.component(*read.image_content_id);
+            }
+        }
+    }
     // A supplied effect statement is part of the semantic input even when its target has no installed graph body.
     // Empty policy vectors contribute no bytes so models built before this optional contract existed keep identity.
     if (!model.external_lifetime_effect_contracts.empty()) {
@@ -2471,6 +2512,463 @@ struct StaticDispatchEvaluation final {
     if (distance == negative_limit)
         return std::numeric_limits<std::int64_t>::min();
     return -static_cast<std::int64_t>(distance);
+}
+
+/// Retains one checked metadata-image read and transient bytes for a single ABI parser invocation.
+/// Raw bytes live only in this stack-local helper; published semantic facts retain a digest and access properties.
+struct VirtualTableMetadataReadCapture final {
+    /// Digest-only read record published as provenance for the metadata candidate.
+    SemanticVirtualTableMetadataRead fact;
+    /// Exact contiguous bytes returned by the current read; never copied into ProgramSemanticModel.
+    std::vector<std::uint8_t> bytes;
+    /// Loader relocations overlapping this exact read, used to resolve pointer fields without guessing.
+    std::vector<GlobalDfgMachineDataRelocation> relocations;
+    /// True when every requested byte was mapped exactly once with one consistent byte order.
+    bool complete{};
+    /// Byte order supplied by the image provider when all contributing chunks agree.
+    std::optional<bool> big_endian;
+};
+
+/// Performs one bounded, revision-pinned read used by the optional virtual-table metadata recognizer.
+/// @param global_dfg Authoritative image provider whose read revision is already pinned by the model build.
+/// @param source_manifest Validated module map used to make the read digest stable across load-base changes.
+/// @param image_revision Exact machine-data snapshot version captured with the function inventory.
+/// @param address First byte of the metadata slot or ABI record requested by the parser.
+/// @param width Number of bytes requested; metadata probes are capped at 4096 bytes.
+/// @return Digest-only provenance plus transient bytes and relocations; failed reads return an unresolved record.
+/// @post The returned fact never contains raw image bytes and never treats an unmapped gap as zero-filled.
+[[nodiscard]] VirtualTableMetadataReadCapture capture_virtual_table_metadata_read(
+    IGlobalDataFlowService& global_dfg, const SemanticProgramSourceManifest& source_manifest,
+    std::uint64_t image_revision, const Address& address, std::uint32_t width) {
+    VirtualTableMetadataReadCapture capture;
+    capture.fact.address = address;
+    capture.fact.width_bytes = width;
+    if (width == 0U || width > 4096U)
+        return capture;
+
+    const auto read = global_dfg.read_machine_data(
+        address, width, GlobalDfgMachineDataReadPolicy{width, image_revision});
+    if (!read)
+        return capture;
+
+    capture.fact.mapped_byte_count = read->mapped_byte_count;
+    capture.fact.image_content_id = make_machine_data_read_content_id(*read, source_manifest);
+    capture.relocations = read->relocations;
+    capture.bytes.resize(width);
+    std::vector<bool> byte_seen(width, false);
+    bool all_read_only = !read->chunks.empty();
+    bool any_executable{};
+    bool endian_consistent = true;
+    for (const auto& chunk : read->chunks) {
+        all_read_only = all_read_only && chunk.read_only;
+        any_executable = any_executable || chunk.executable;
+        if (!chunk.memory_big_endian) {
+            endian_consistent = false;
+        } else if (!capture.big_endian) {
+            capture.big_endian = chunk.memory_big_endian;
+        } else {
+            endian_consistent = endian_consistent && *capture.big_endian == *chunk.memory_big_endian;
+        }
+        for (std::size_t byte = 0U; byte < chunk.bytes.size(); ++byte) {
+            const auto destination = static_cast<std::size_t>(chunk.request_offset) + byte;
+            if (destination >= capture.bytes.size() || byte_seen[destination]) {
+                endian_consistent = false;
+                continue;
+            }
+            capture.bytes[destination] = chunk.bytes[byte];
+            byte_seen[destination] = true;
+        }
+    }
+    capture.fact.read_only = all_read_only && read->mapped_byte_count != 0U;
+    capture.fact.executable = any_executable;
+    capture.complete = read->complete && endian_consistent && capture.big_endian.has_value() &&
+                       std::ranges::all_of(byte_seen, [](bool seen) { return seen; });
+
+    // A relocation is interpreted only when it exactly covers the requested scalar pointer. Wider structure reads
+    // still keep the relocation digest but do not claim that their whole byte range is one pointer value.
+    if (capture.fact.read_only && !capture.fact.executable && capture.complete &&
+        capture.relocations.size() == 1U && capture.relocations.front().place == address &&
+        capture.relocations.front().width_bytes == width &&
+        capture.relocations.front().kind == GlobalDfgRelocationKind::absolute &&
+        capture.relocations.front().target) {
+        capture.fact.relocation_kind = GlobalDfgRelocationKind::absolute;
+        capture.fact.resolution = SemanticMachineDataReadResolution::absolute_relocation;
+    } else if (capture.fact.read_only && !capture.fact.executable && capture.complete &&
+               capture.relocations.empty() && capture.big_endian == std::optional<bool>{false}) {
+        capture.fact.resolution = SemanticMachineDataReadResolution::read_only_bytes;
+    } else if (capture.relocations.size() == 1U) {
+        capture.fact.relocation_kind = capture.relocations.front().kind;
+    }
+    return capture;
+}
+
+/// Decodes a bounded little-endian unsigned scalar from transient metadata bytes.
+/// @param read Captured read whose byte range must be complete and little-endian.
+/// @param offset Byte offset inside the captured range.
+/// @param width Scalar width, restricted to one through eight bytes.
+/// @return Decoded value only when the requested bytes are fully covered by the capture.
+[[nodiscard]] std::optional<std::uint64_t> metadata_little_endian_value(
+    const VirtualTableMetadataReadCapture& read, std::size_t offset, std::size_t width) {
+    if (!read.complete || read.big_endian != std::optional<bool>{false} || width == 0U ||
+        width > sizeof(std::uint64_t) || offset > read.bytes.size() || width > read.bytes.size() - offset)
+        return std::nullopt;
+    std::uint64_t value{};
+    for (std::size_t byte = 0U; byte < width; ++byte)
+        value |= static_cast<std::uint64_t>(read.bytes[offset + byte]) << (byte * 8U);
+    return value;
+}
+
+/// Resolves one exact absolute pointer relocation from a read-only metadata slot.
+/// @param read Captured scalar read whose relocation and bytes are being checked.
+/// @param expected_width ABI pointer width required by the selected schema.
+/// @return Address after applying the signed loader addend, or no value for any incomplete/ambiguous record.
+[[nodiscard]] std::optional<Address> metadata_absolute_pointer(
+    const VirtualTableMetadataReadCapture& read, std::uint32_t expected_width) {
+    if (!read.complete || !read.fact.read_only || read.fact.executable ||
+        read.fact.resolution != SemanticMachineDataReadResolution::absolute_relocation ||
+        read.relocations.size() != 1U || read.relocations.front().place != read.fact.address ||
+        read.relocations.front().width_bytes != expected_width || !read.relocations.front().target)
+        return std::nullopt;
+    const auto& relocation = read.relocations.front();
+    const auto adjusted = add_signed_address(relocation.target->offset, relocation.addend);
+    if (!adjusted)
+        return std::nullopt;
+    return Address{relocation.target->space, *adjusted};
+}
+
+/// Checks whether a bounded encoded type name satisfies a deliberately conservative class-name grammar.
+/// @param name Bounded NUL-terminated name bytes without the terminator.
+/// @param schema ABI metadata schema whose mangling rules constrain the name.
+/// @return True only for a printable name with a complete supported class-name encoding.
+[[nodiscard]] bool metadata_type_name_matches_schema(
+    std::string_view name, SemanticVirtualTableMetadataSchema schema) {
+    if (name.size() < 4U || name.size() > 1024U ||
+        std::ranges::any_of(name, [](unsigned char character) {
+            return character < 0x21U || character > 0x7eU;
+        }))
+        return false;
+    if (schema == SemanticVirtualTableMetadataSchema::msvc_complete_object_locator)
+        return (name.starts_with(".?AV") || name.starts_with(".?AU")) &&
+               name.size() > 6U && name.ends_with("@@");
+    if (schema == SemanticVirtualTableMetadataSchema::itanium_type_info) {
+        /// Parses one Itanium source-name component without accepting overflow or trailing unmatched bytes.
+        /// @param cursor Current byte position; advanced past the decimal length and source-name bytes on success.
+        /// @return True when one positive-length component fits exactly within the bounded name.
+        const auto consume_source_name = [&](std::size_t& cursor) {
+            std::size_t encoded_length{};
+            const auto first_digit = cursor;
+            while (cursor < name.size() && name[cursor] >= '0' && name[cursor] <= '9') {
+                const auto digit = static_cast<std::size_t>(name[cursor] - '0');
+                if (encoded_length > (std::numeric_limits<std::size_t>::max() - digit) / 10U)
+                    return false;
+                encoded_length = encoded_length * 10U + digit;
+                ++cursor;
+            }
+            if (cursor == first_digit || encoded_length == 0U || encoded_length > name.size() - cursor)
+                return false;
+            cursor += encoded_length;
+            return true;
+        };
+
+        // The supported subset covers one unqualified source-name and nested namespace/class source-name chains.
+        // Templates and substitutions remain unresolved instead of being loosely matched by their first character.
+        std::size_t cursor{};
+        if (name.front() != 'N')
+            return consume_source_name(cursor) && cursor == name.size();
+        cursor = 1U;
+        std::size_t component_count{};
+        while (cursor < name.size() && name[cursor] != 'E') {
+            if (!consume_source_name(cursor))
+                return false;
+            ++component_count;
+        }
+        return component_count != 0U && cursor + 1U == name.size() && name[cursor] == 'E';
+    }
+    return false;
+}
+
+/// Reads a bounded NUL-terminated type name one byte at a time to avoid requiring unrelated adjacent image bytes.
+/// @param global_dfg Revision-pinned image provider.
+/// @param source_manifest Module mappings used to create content-stable byte provenance.
+/// @param image_revision Exact image revision used by the rest of this model.
+/// @param address First encoded-name byte.
+/// @param schema Schema whose decorated-name prefix will be checked.
+/// @param reads Output list receiving digest-only provenance in read order.
+/// @return The validated encoded name, or no value for a gap, permission mismatch, missing NUL, or bad prefix.
+[[nodiscard]] std::optional<std::string> read_virtual_table_type_name(
+    IGlobalDataFlowService& global_dfg, const SemanticProgramSourceManifest& source_manifest,
+    std::uint64_t image_revision, const Address& address, SemanticVirtualTableMetadataSchema schema,
+    std::vector<SemanticVirtualTableMetadataRead>& reads) {
+    constexpr std::size_t maximum_encoded_name_bytes = 96U;
+    std::string name;
+    name.reserve(maximum_encoded_name_bytes);
+    for (std::size_t index = 0U; index < maximum_encoded_name_bytes; ++index) {
+        if (index > std::numeric_limits<std::uint64_t>::max() - address.offset)
+            return std::nullopt;
+        auto byte = capture_virtual_table_metadata_read(
+            global_dfg, source_manifest, image_revision, Address{address.space, address.offset + index}, 1U);
+        reads.push_back(byte.fact);
+        if (!byte.complete || !byte.fact.read_only || byte.fact.executable ||
+            byte.fact.resolution != SemanticMachineDataReadResolution::read_only_bytes || byte.bytes.size() != 1U)
+            return std::nullopt;
+        if (byte.bytes.front() == 0U)
+                                                return metadata_type_name_matches_schema(name, schema) ?
+                std::optional<std::string>{std::move(name)} : std::nullopt;
+        name.push_back(static_cast<char>(byte.bytes.front()));
+    }
+    return std::nullopt;
+}
+
+/// Validates a table[-1] record against only the two bounded ABI schemas selected for S2.10.
+/// @param global_dfg Revision-pinned image reader for all metadata and name bytes.
+/// @param source_manifest Module map required to interpret MSVC image-relative record fields.
+/// @param image_revision Exact machine-data snapshot version captured at build start.
+/// @param table_address_point First function-pointer slot inferred from a CALLIND image read.
+/// @return A digest-only unresolved candidate for mapped unrecognized bytes, a schema-validated fact, or no fact when
+///         table[-1] is unmapped and therefore supplies no evidence either way.
+[[nodiscard]] std::optional<SemanticVirtualTableMetadataFact> probe_virtual_table_metadata(
+    IGlobalDataFlowService& global_dfg, const SemanticProgramSourceManifest& source_manifest,
+    std::uint64_t image_revision, const Address& table_address_point) {
+    if (table_address_point.space.empty() || table_address_point.offset < 8U)
+        return std::nullopt;
+    SemanticVirtualTableMetadataFact fact;
+    fact.table_address_point = table_address_point;
+    fact.metadata_slot = Address{table_address_point.space, table_address_point.offset - 8U};
+    auto slot = capture_virtual_table_metadata_read(
+        global_dfg, source_manifest, image_revision, fact.metadata_slot, 8U);
+    if (slot.fact.mapped_byte_count == 0U)
+        return std::nullopt;
+    fact.reads.push_back(slot.fact);
+    fact.unresolved_reason = slot.fact.read_only && !slot.fact.executable
+        ? "metadata_slot_did_not_match_a_supported_schema"
+        : "metadata_slot_permissions_or_coverage_are_insufficient";
+
+    const auto metadata_record = metadata_absolute_pointer(slot, 8U);
+    if (!metadata_record || metadata_record->space != table_address_point.space)
+        return fact;
+
+    /// Keeps one attempted schema from leaking partial decoded fields when another schema is considered next.
+    /// @param schema Schema identifier to assign after every structural check succeeds.
+    /// @param reads Exact digest-only image reads accumulated by this schema parser.
+    /// @param offset Signed object-relative offset established by the ABI record.
+    /// @param name ABI-encoded class name read through a separately validated pointer.
+    /// @param attributes Optional MSVC hierarchy attributes; absent for Itanium RTTI.
+    /// @param base_count Optional validated MSVC base-class count; absent for Itanium RTTI.
+    /// @return No value when the bytes do not satisfy this exact schema; otherwise a complete validated fact.
+    const auto validated_fact = [&](SemanticVirtualTableMetadataSchema schema,
+                                    std::vector<SemanticVirtualTableMetadataRead> reads,
+                                    std::int64_t offset, std::string name,
+                                    std::optional<std::uint32_t> attributes,
+                                    std::optional<std::uint32_t> base_count)
+        -> std::optional<SemanticVirtualTableMetadataFact> {
+        SemanticVirtualTableMetadataFact validated;
+        validated.table_address_point = table_address_point;
+        validated.metadata_slot = fact.metadata_slot;
+        validated.metadata_record = *metadata_record;
+        validated.schema = schema;
+        validated.resolution = SemanticVirtualTableMetadataResolution::schema_validated;
+        validated.object_offset = offset;
+        validated.encoded_type_name = std::move(name);
+        validated.hierarchy_attributes = attributes;
+        validated.base_class_count = base_count;
+        validated.reads = std::move(reads);
+        return validated;
+    };
+
+    // MSVC x64 image-relative COL records provide a self-RVA consistency check that distinguishes a structurally
+    // valid locator from unrelated mapped pointer data. The hierarchy is summarized, not promoted to inheritance.
+    {
+        auto reads = fact.reads;
+        const auto locator = capture_virtual_table_metadata_read(
+            global_dfg, source_manifest, image_revision, *metadata_record, 24U);
+        reads.push_back(locator.fact);
+        const auto* module = semantic_module_for_range(source_manifest, *metadata_record, 24U);
+        if (module && locator.complete && locator.fact.read_only && !locator.fact.executable &&
+            locator.fact.resolution == SemanticMachineDataReadResolution::read_only_bytes &&
+            locator.relocations.empty()) {
+            const auto signature = metadata_little_endian_value(locator, 0U, 4U);
+            const auto object_offset_bits = metadata_little_endian_value(locator, 4U, 4U);
+            const auto type_descriptor_rva = metadata_little_endian_value(locator, 12U, 4U);
+            const auto hierarchy_rva = metadata_little_endian_value(locator, 16U, 4U);
+            const auto self_rva = metadata_little_endian_value(locator, 20U, 4U);
+            const auto locator_rva = metadata_record->offset - module->load_base.offset;
+            if (signature == 1U && object_offset_bits && type_descriptor_rva && *type_descriptor_rva != 0U &&
+                hierarchy_rva && *hierarchy_rva != 0U && self_rva == locator_rva) {
+                const auto resolve_rva = [&](std::uint64_t rva, std::uint64_t width) -> std::optional<Address> {
+                    if (rva >= module->image_size || width > module->image_size - rva ||
+                        rva > std::numeric_limits<std::uint64_t>::max() - module->load_base.offset)
+                        return std::nullopt;
+                    return Address{module->load_base.space, module->load_base.offset + rva};
+                };
+                const auto hierarchy_address = resolve_rva(*hierarchy_rva, 16U);
+                const auto type_descriptor_address = resolve_rva(*type_descriptor_rva, 16U);
+                if (hierarchy_address && type_descriptor_address) {
+                    auto hierarchy = capture_virtual_table_metadata_read(
+                        global_dfg, source_manifest, image_revision, *hierarchy_address, 16U);
+                    reads.push_back(hierarchy.fact);
+                    const auto hierarchy_signature = metadata_little_endian_value(hierarchy, 0U, 4U);
+                    const auto attributes = metadata_little_endian_value(hierarchy, 4U, 4U);
+                    const auto base_count = metadata_little_endian_value(hierarchy, 8U, 4U);
+                    const auto base_array_rva = metadata_little_endian_value(hierarchy, 12U, 4U);
+                    if (hierarchy.complete && hierarchy.fact.read_only && !hierarchy.fact.executable &&
+                        hierarchy.fact.resolution == SemanticMachineDataReadResolution::read_only_bytes &&
+                        hierarchy.relocations.empty() && hierarchy_signature == 0U && attributes &&
+                        base_count && *base_count > 0U && *base_count <= 128U &&
+                        base_array_rva && *base_array_rva != 0U) {
+                        const auto base_array_width = *base_count * 4U;
+                        const auto base_array_address = resolve_rva(*base_array_rva, base_array_width);
+                        if (base_array_address) {
+                            auto base_array = capture_virtual_table_metadata_read(
+                                global_dfg, source_manifest, image_revision, *base_array_address,
+                                static_cast<std::uint32_t>(base_array_width));
+                            reads.push_back(base_array.fact);
+                            const bool array_is_valid = base_array.complete && base_array.fact.read_only &&
+                                !base_array.fact.executable &&
+                                base_array.fact.resolution == SemanticMachineDataReadResolution::read_only_bytes &&
+                                base_array.relocations.empty() &&
+                                std::ranges::all_of(std::views::iota(std::uint64_t{0U}, *base_count),
+                                    [&](std::uint64_t index) {
+                                        const auto descriptor_rva =
+                                            metadata_little_endian_value(base_array, index * 4U, 4U);
+                                        return descriptor_rva && *descriptor_rva != 0U &&
+                                               resolve_rva(*descriptor_rva, 28U).has_value();
+                                    });
+                            if (array_is_valid) {
+                                const auto first_descriptor_rva =
+                                    metadata_little_endian_value(base_array, 0U, 4U);
+                                const auto first_descriptor_address =
+                                    first_descriptor_rva ? resolve_rva(*first_descriptor_rva, 28U) : std::nullopt;
+                                if (first_descriptor_address) {
+                                    auto first_descriptor = capture_virtual_table_metadata_read(
+                                        global_dfg, source_manifest, image_revision,
+                                        *first_descriptor_address, 28U);
+                                    reads.push_back(first_descriptor.fact);
+                                    const auto descriptor_type_rva =
+                                        metadata_little_endian_value(first_descriptor, 0U, 4U);
+                                    const auto descriptor_hierarchy_rva =
+                                        metadata_little_endian_value(first_descriptor, 24U, 4U);
+                                    if (first_descriptor.complete && first_descriptor.fact.read_only &&
+                                        !first_descriptor.fact.executable &&
+                                        first_descriptor.fact.resolution ==
+                                            SemanticMachineDataReadResolution::read_only_bytes &&
+                                        first_descriptor.relocations.empty() &&
+                                        descriptor_type_rva == type_descriptor_rva &&
+                                        descriptor_hierarchy_rva == hierarchy_rva) {
+                                        auto type_descriptor = capture_virtual_table_metadata_read(
+                                            global_dfg, source_manifest, image_revision,
+                                            *type_descriptor_address, 16U);
+                                        reads.push_back(type_descriptor.fact);
+                                        const auto type_info_vtable = capture_virtual_table_metadata_read(
+                                            global_dfg, source_manifest, image_revision,
+                                            *type_descriptor_address, 8U);
+                                        reads.push_back(type_info_vtable.fact);
+                                        const auto type_info_vtable_address =
+                                            metadata_absolute_pointer(type_info_vtable, 8U);
+                                        if (type_descriptor.complete && type_descriptor.fact.read_only &&
+                                            !type_descriptor.fact.executable &&
+                                            type_descriptor.relocations.size() == 1U &&
+                                            type_descriptor.relocations.front().place == *type_descriptor_address &&
+                                            type_descriptor.relocations.front().width_bytes == 8U &&
+                                            type_info_vtable_address) {
+                                            auto type_info_vtable_read = capture_virtual_table_metadata_read(
+                                                global_dfg, source_manifest, image_revision,
+                                                *type_info_vtable_address, 1U);
+                                            reads.push_back(type_info_vtable_read.fact);
+                                            if (type_info_vtable_read.complete &&
+                                                type_info_vtable_read.fact.read_only &&
+                                                !type_info_vtable_read.fact.executable) {
+                                                const Address encoded_name_address{
+                                                    type_descriptor_address->space,
+                                                    type_descriptor_address->offset + 16U};
+                                                const auto encoded_name = read_virtual_table_type_name(
+                                                    global_dfg, source_manifest, image_revision,
+                                                    encoded_name_address,
+                                                    SemanticVirtualTableMetadataSchema::
+                                                        msvc_complete_object_locator,
+                                                    reads);
+                                                if (encoded_name) {
+                                                    const auto signed_offset = static_cast<std::int32_t>(
+                                                        static_cast<std::uint32_t>(*object_offset_bits));
+                                                    if (auto validated = validated_fact(
+                                                            SemanticVirtualTableMetadataSchema::
+                                                                msvc_complete_object_locator,
+                                                            std::move(reads), signed_offset, *encoded_name,
+                                                            static_cast<std::uint32_t>(*attributes),
+                                                            static_cast<std::uint32_t>(*base_count)))
+                                                        return validated;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Itanium address points place the type_info pointer at [-1] and a signed offset-to-top at [-2]. Requiring the
+    // type_info object's two exact absolute relocations and a readable data vtable prevents plain strings or scalars
+    // from being reported as RTTI, while still leaving unsupported derived type_info layouts unresolved.
+    {
+        auto reads = fact.reads;
+        if (table_address_point.offset >= 16U) {
+            const auto offset_to_top = capture_virtual_table_metadata_read(
+                global_dfg, source_manifest, image_revision,
+                Address{table_address_point.space, table_address_point.offset - 16U}, 8U);
+            reads.push_back(offset_to_top.fact);
+            const auto object_offset_bits = offset_to_top.fact.read_only && !offset_to_top.fact.executable &&
+                    offset_to_top.fact.resolution == SemanticMachineDataReadResolution::read_only_bytes
+                ? metadata_little_endian_value(offset_to_top, 0U, 8U) : std::nullopt;
+            const auto type_info = capture_virtual_table_metadata_read(
+                global_dfg, source_manifest, image_revision, *metadata_record, 16U);
+            reads.push_back(type_info.fact);
+            const auto type_info_vtable = capture_virtual_table_metadata_read(
+                global_dfg, source_manifest, image_revision, *metadata_record, 8U);
+            reads.push_back(type_info_vtable.fact);
+            const Address name_pointer_slot{metadata_record->space, metadata_record->offset + 8U};
+            const auto type_name_pointer = capture_virtual_table_metadata_read(
+                global_dfg, source_manifest, image_revision, name_pointer_slot, 8U);
+            reads.push_back(type_name_pointer.fact);
+            const auto type_info_vtable_address = metadata_absolute_pointer(type_info_vtable, 8U);
+            const auto type_name_address = metadata_absolute_pointer(type_name_pointer, 8U);
+            const bool type_info_relocations_are_exact = type_info.relocations.size() == 2U &&
+                type_info.relocations[0].place == *metadata_record &&
+                type_info.relocations[0].width_bytes == 8U &&
+                type_info.relocations[0].kind == GlobalDfgRelocationKind::absolute &&
+                type_info.relocations[1].place == name_pointer_slot &&
+                type_info.relocations[1].width_bytes == 8U &&
+                type_info.relocations[1].kind == GlobalDfgRelocationKind::absolute;
+            if (object_offset_bits && type_info.complete && type_info.fact.read_only &&
+                !type_info.fact.executable && type_info_relocations_are_exact &&
+                type_info_vtable_address && type_name_address &&
+                type_name_address->space == table_address_point.space) {
+                auto type_info_vtable_read = capture_virtual_table_metadata_read(
+                    global_dfg, source_manifest, image_revision, *type_info_vtable_address, 1U);
+                reads.push_back(type_info_vtable_read.fact);
+                if (type_info_vtable_read.complete && type_info_vtable_read.fact.read_only &&
+                    !type_info_vtable_read.fact.executable) {
+                    const auto encoded_name = read_virtual_table_type_name(
+                        global_dfg, source_manifest, image_revision, *type_name_address,
+                        SemanticVirtualTableMetadataSchema::itanium_type_info, reads);
+                    if (encoded_name) {
+                        const auto signed_offset = std::bit_cast<std::int64_t>(*object_offset_bits);
+                        if (auto validated = validated_fact(
+                                SemanticVirtualTableMetadataSchema::itanium_type_info, std::move(reads),
+                                signed_offset, *encoded_name, std::nullopt, std::nullopt))
+                            return validated;
+                    }
+                }
+            }
+        }
+    }
+
+    // Keep unresolved output bounded: one slot and a small fixed set of ABI probes are enough to explain why no
+    // schema was accepted. Any partly assembled schema-specific reads above remain in the local attempt only.
+    fact.unresolved_reason = "mapped_metadata_did_not_satisfy_a_supported_abi_schema";
+    return fact;
 }
 
 /// Returns the exact low-bit mask for an SSA scalar storage width no larger than 64 bits.
@@ -7239,6 +7737,161 @@ public:
                 "static_dispatch_inventory_partial", std::nullopt, std::nullopt,
                 "Automatic target feedback was skipped because the model did not include every installed function body."});
         }
+        telemetry::Span metadata_probe_span{"class_recovery.probe_virtual_table_metadata",
+                                              telemetry::current_operation_id(),
+                                              telemetry::SpanKind::internal, "class_recovery"};
+        std::map<Address, const GlobalDfgMachineDataRelocation*> relocations_by_place;
+        for (const auto& relocation : global_data_manifest_result->relocations)
+            relocations_by_place.emplace(relocation.place, &relocation);
+        std::map<std::tuple<Address, SemanticVirtualTableMetadataSchema,
+                            SemanticVirtualTableMetadataResolution>, std::uint32_t> metadata_rows_by_identity;
+        std::uint64_t metadata_candidate_count{};
+        std::uint64_t metadata_schema_validated_count{};
+        std::uint64_t metadata_unresolved_count{};
+        std::uint64_t metadata_address_point_relation_count{};
+
+        /// Recognizes only an installed function entry as a virtual-function slot target.
+        /// @param relocation Exact pointer relocation candidate stored in one vtable slot.
+        /// @return True when target plus addend exactly matches an installed function entry.
+        const auto relocation_targets_installed_function = [&](const GlobalDfgMachineDataRelocation& relocation) {
+            if (relocation.kind != GlobalDfgRelocationKind::absolute || !relocation.target)
+                return false;
+            const auto adjusted = add_signed_address(relocation.target->offset, relocation.addend);
+            return adjusted && function_indexes_by_entry.contains(
+                FunctionEntryKey{relocation.target->space.name(), *adjusted});
+        };
+
+        /// Publishes one deduplicated fact or merges another CALLIND provenance occurrence into its row.
+        /// @param fact One unresolved or schema-validated table[-1] probe.
+        /// @return No value; records conflicts as an explicit model frontier rather than choosing a schema.
+        const auto publish_metadata_fact = [&](SemanticVirtualTableMetadataFact fact) {
+            std::ranges::sort(fact.call_occurrences);
+            fact.call_occurrences.erase(
+                std::unique(fact.call_occurrences.begin(), fact.call_occurrences.end()),
+                fact.call_occurrences.end());
+            const auto key = std::tuple{fact.table_address_point, fact.schema, fact.resolution};
+            const auto [row, inserted] = metadata_rows_by_identity.emplace(
+                key, static_cast<std::uint32_t>(model->virtual_table_metadata.size()));
+            if (inserted) {
+                if (fact.resolution == SemanticVirtualTableMetadataResolution::schema_validated)
+                    ++metadata_schema_validated_count;
+                else
+                    ++metadata_unresolved_count;
+                model->virtual_table_metadata.push_back(std::move(fact));
+                return;
+            }
+            auto& previous = model->virtual_table_metadata[row->second];
+            const bool same_evidence = previous.metadata_record == fact.metadata_record &&
+                previous.object_offset == fact.object_offset &&
+                previous.encoded_type_name == fact.encoded_type_name &&
+                previous.hierarchy_attributes == fact.hierarchy_attributes &&
+                previous.base_class_count == fact.base_class_count &&
+                previous.unresolved_reason == fact.unresolved_reason &&
+                previous.reads == fact.reads;
+            if (!same_evidence) {
+                model->complete = false;
+                model->frontiers.push_back(SemanticFrontier{
+                    "virtual_table_metadata_snapshot_conflict", std::nullopt, std::nullopt,
+                    "One table address point produced conflicting metadata facts under the same pinned image revision."});
+                return;
+            }
+            previous.call_occurrences.insert(previous.call_occurrences.end(),
+                                               fact.call_occurrences.begin(),
+                                               fact.call_occurrences.end());
+            std::ranges::sort(previous.call_occurrences);
+            previous.call_occurrences.erase(
+                std::unique(previous.call_occurrences.begin(), previous.call_occurrences.end()),
+                previous.call_occurrences.end());
+        };
+
+        for (const auto& target_fact : model->indirect_call_targets) {
+            if (policy.is_cancelled && policy.is_cancelled())
+                break;
+            for (const auto call_slot_read_index : target_fact.image_read_indexes) {
+                if (call_slot_read_index >= model->machine_data_reads.size())
+                    continue;
+                const auto& call_slot_read = model->machine_data_reads[call_slot_read_index];
+                if (call_slot_read.width_bytes != 8U ||
+                    call_slot_read.resolution != SemanticMachineDataReadResolution::absolute_relocation)
+                    continue;
+                const auto call_slot_relocation = relocations_by_place.find(call_slot_read.address);
+                if (call_slot_relocation == relocations_by_place.end() ||
+                    call_slot_relocation->second->width_bytes != 8U ||
+                    !relocation_targets_installed_function(*call_slot_relocation->second))
+                    continue;
+                const auto target_offset = add_signed_address(
+                    call_slot_relocation->second->target->offset, call_slot_relocation->second->addend);
+                if (!target_offset)
+                    continue;
+                const Address resolved_target{call_slot_relocation->second->target->space, *target_offset};
+                if (std::ranges::find(target_fact.candidate_entries, resolved_target) ==
+                    target_fact.candidate_entries.end())
+                    continue;
+
+                // The CALLIND target read identifies a method slot, not the table address point. Recover the latter
+                // only from another exact pointer relocation consumed while resolving this same call target, then
+                // require that the selected method slot lies at a small nonnegative pointer-sized table offset.
+                for (const auto address_point_read_index : target_fact.image_read_indexes) {
+                    if (address_point_read_index >= model->machine_data_reads.size() ||
+                        address_point_read_index == call_slot_read_index)
+                        continue;
+                    const auto& address_point_read = model->machine_data_reads[address_point_read_index];
+                    if (address_point_read.width_bytes != 8U ||
+                        address_point_read.resolution != SemanticMachineDataReadResolution::absolute_relocation)
+                        continue;
+                    const auto address_point_relocation = relocations_by_place.find(address_point_read.address);
+                    if (address_point_relocation == relocations_by_place.end() ||
+                        address_point_relocation->second->width_bytes != 8U ||
+                        address_point_relocation->second->kind != GlobalDfgRelocationKind::absolute ||
+                        !address_point_relocation->second->target ||
+                        relocation_targets_installed_function(*address_point_relocation->second))
+                        continue;
+                    const auto address_point_offset = add_signed_address(
+                        address_point_relocation->second->target->offset,
+                        address_point_relocation->second->addend);
+                    if (!address_point_offset ||
+                        address_point_relocation->second->target->space != call_slot_read.address.space ||
+                        call_slot_read.address.offset < *address_point_offset)
+                        continue;
+                    const auto slot_delta = call_slot_read.address.offset - *address_point_offset;
+                    constexpr std::uint64_t maximum_vtable_slot_delta = 0x8000U;
+                    if (slot_delta > maximum_vtable_slot_delta || slot_delta % 8U != 0U)
+                        continue;
+
+                    ++metadata_address_point_relation_count;
+                    ++metadata_candidate_count;
+                    const Address address_point{
+                        address_point_relocation->second->target->space, *address_point_offset};
+                    auto probed = probe_virtual_table_metadata(
+                        global_dfg, canonical_source_manifest,
+                        inventory.machine_data_snapshot_version, address_point);
+                    if (!probed)
+                        continue;
+                    probed->call_occurrences.push_back(target_fact.call_occurrence);
+                    publish_metadata_fact(std::move(*probed));
+                }
+            }
+        }
+        metadata_probe_span.attribute("class_recovery.virtual_table_metadata_candidate_count",
+                                      static_cast<std::int64_t>(metadata_candidate_count));
+        metadata_probe_span.attribute("class_recovery.virtual_table_metadata_schema_validated_count",
+                                      static_cast<std::int64_t>(metadata_schema_validated_count));
+        metadata_probe_span.attribute("class_recovery.virtual_table_metadata_unresolved_count",
+                                      static_cast<std::int64_t>(metadata_unresolved_count));
+        metadata_probe_span.attribute("class_recovery.virtual_table_metadata_address_point_relation_count",
+                                      static_cast<std::int64_t>(metadata_address_point_relation_count));
+        metadata_probe_span.result(metadata_schema_validated_count != 0U ? "schema_candidate_validated" :
+                                   metadata_unresolved_count != 0U ? "metadata_candidate_unresolved" :
+                                                                    "no_mapped_metadata_candidates");
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery", "Optional virtual-table metadata probes completed",
+            std::array{telemetry::Field{"candidate_count", static_cast<std::int64_t>(metadata_candidate_count)},
+                       telemetry::Field{"schema_validated_count",
+                                        static_cast<std::int64_t>(metadata_schema_validated_count)},
+                       telemetry::Field{"unresolved_count", static_cast<std::int64_t>(metadata_unresolved_count)},
+                       telemetry::Field{"address_point_relation_count",
+                                        static_cast<std::int64_t>(metadata_address_point_relation_count)}});
+
         span.attribute("class_recovery.static_dispatch_queries",
                        static_cast<std::int64_t>(static_dispatch_queries));
         span.attribute("class_recovery.static_dispatch_candidate_count",
@@ -9423,6 +10076,18 @@ public:
             machine_data_reads.push_back(model.machine_data_reads[read_index]);
         explanation.machine_data_reads = make_fact_page(std::move(machine_data_reads), page);
         explanation.indirect_call_targets = make_fact_page(std::move(indirect_call_targets), page);
+        std::vector<SemanticVirtualTableMetadataFact> virtual_table_metadata;
+        for (const auto& posting : postings_for_occurrence(
+                 model.query_index.virtual_table_metadata_by_occurrence, indexed->occurrence_index)) {
+            if (posting.row_index >= model.virtual_table_metadata.size()) {
+                const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                               "Node query index references a missing table-metadata fact");
+                span.fail(error, "validate_explain_table_metadata_handle");
+                return std::unexpected(error);
+            }
+            virtual_table_metadata.push_back(model.virtual_table_metadata[posting.row_index]);
+        }
+        explanation.virtual_table_metadata = make_fact_page(std::move(virtual_table_metadata), page);
         span.attribute("class_recovery.explanation_relation_count",
                        static_cast<std::int64_t>(explanation.relations.total_count));
         span.attribute("class_recovery.explanation_field_count",
@@ -9433,6 +10098,8 @@ public:
                        static_cast<std::int64_t>(explanation.machine_data_reads.total_count));
         span.attribute("class_recovery.explanation_indirect_target_count",
                        static_cast<std::int64_t>(explanation.indirect_call_targets.total_count));
+        span.attribute("class_recovery.explanation_virtual_table_metadata_count",
+                       static_cast<std::int64_t>(explanation.virtual_table_metadata.total_count));
         span.result("ok");
         return explanation;
     }

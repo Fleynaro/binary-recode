@@ -18,6 +18,7 @@ import recode.core.instruction;
 import recode.core.pcode;
 import recode.core.pcode_opcode;
 import recode.core.storage_location;
+import recode.runtime.telemetry;
 import recode.service.class_recovery;
 import recode.service.class_recovery.tests;
 import recode.service.class_recovery.fixture_oracle;
@@ -35,6 +36,7 @@ using recode::core::FlowKind;
 using recode::core::FunctionKey;
 using recode::core::PcodeOpcode;
 using recode::core::StorageLocation;
+namespace telemetry = recode::runtime::telemetry;
 using recode::services::class_recovery::tests::SemanticReportFunction;
 using recode::services::class_recovery::tests::verify_semantic_reports;
 using namespace recode::services::class_recovery::tests::fixture_oracle;
@@ -1104,6 +1106,348 @@ TEST(ClassRecoveryVirtualFamilyIntegration, MultipleTablesMayShareOneImplementat
          "The two image-read routes are attached to different CALLIND facts; raw local value flow does not include "
          "the immutable image bytes themselves."},
         std::numeric_limits<std::size_t>::max(), flow_policy);
+}
+
+/// Checks both supported optional table[-1] schemas and a mapped non-RTTI decoy using exact image provenance.
+/// The fixture pins each CALLIND's real table address point through its object-vptr relocation; the call's selected
+/// method slot is a separate address and must never be mistaken for table[-1]. The report-only sketches do not feed
+/// any class name, ABI schema, or inheritance fact to Global DFG or the semantic analyzer.
+TEST(ClassRecoveryVirtualFamilyIntegration,
+     ValidatesOptionalItaniumAndMsvcMetadataWhileKeepingMappedDecoyUnknown) {
+    constexpr std::uint64_t image_base = 0xE00000U;
+    constexpr std::uint64_t image_size = 0x40000U;
+    constexpr std::uint64_t object_itanium = 0xE01000U;
+    constexpr std::uint64_t object_msvc = 0xE01100U;
+    constexpr std::uint64_t object_decoy = 0xE01200U;
+    constexpr std::uint64_t itanium_address_point = 0xE03010U;
+    constexpr std::uint64_t itanium_type_info = 0xE03400U;
+    constexpr std::uint64_t itanium_type_info_vftable = 0xE03500U;
+    constexpr std::uint64_t itanium_name = 0xE03600U;
+    constexpr std::uint64_t msvc_address_point = 0xE04008U;
+    constexpr std::uint64_t msvc_locator = 0xE05000U;
+    constexpr std::uint64_t msvc_hierarchy = 0xE05100U;
+    constexpr std::uint64_t msvc_base_array = 0xE05200U;
+    constexpr std::uint64_t msvc_base_descriptor = 0xE05300U;
+    constexpr std::uint64_t msvc_type_descriptor = 0xE05400U;
+    constexpr std::uint64_t msvc_type_info_vftable = 0xE05500U;
+    constexpr std::uint64_t decoy_address_point = 0xE06008U;
+    constexpr std::uint64_t dispatch_itanium = 0xE10000U;
+    constexpr std::uint64_t dispatch_msvc = 0xE10100U;
+    constexpr std::uint64_t dispatch_decoy = 0xE10200U;
+    constexpr std::uint64_t target_itanium = 0xE20000U;
+    constexpr std::uint64_t target_msvc = 0xE20100U;
+    constexpr std::uint64_t target_decoy = 0xE20200U;
+    constexpr std::uint64_t slot_zero_target = 0xE20300U;
+
+    const auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    const auto profile = **profile_result;
+
+    /// Converts a report-oracle ASCII ABI name into image bytes with its required NUL terminator.
+    /// @param text Exact encoded type-name spelling expected from the selected ABI parser.
+    /// @return Byte vector containing the text and one trailing zero byte.
+    const auto nul_terminated_bytes = [](std::string_view text) {
+        std::vector<std::uint8_t> bytes;
+        bytes.reserve(text.size() + 1U);
+        for (const unsigned char character : text)
+            bytes.push_back(character);
+        bytes.push_back(0U);
+        return bytes;
+    };
+
+    // Itanium tables place offset-to-top at [-2] and the type_info pointer at [-1] relative to the real address point.
+    std::vector<std::uint8_t> itanium_table(0x20U, 0U);
+    std::vector<std::uint8_t> itanium_type_info_bytes(0x10U, 0U);
+    const auto itanium_name_bytes = nul_terminated_bytes("8GameHero");
+
+    // The MSVC x64 fixture uses the image-relative Complete Object Locator and its minimal CHD/base-array chain.
+    std::vector<std::uint8_t> msvc_table(0x18U, 0U);
+    std::vector<std::uint8_t> msvc_locator_bytes(0x18U, 0U);
+    std::vector<std::uint8_t> msvc_hierarchy_bytes(0x10U, 0U);
+    std::vector<std::uint8_t> msvc_base_array_bytes(0x04U, 0U);
+    std::vector<std::uint8_t> msvc_base_descriptor_bytes(0x1cU, 0U);
+    const auto msvc_name_bytes = nul_terminated_bytes(".?AVMachineOnly@@");
+    std::vector<std::uint8_t> msvc_type_descriptor_bytes(0x10U + msvc_name_bytes.size(), 0U);
+
+    ASSERT_TRUE(write_little_endian(itanium_table, 0U, 8U, 0U));
+    ASSERT_TRUE(write_little_endian(msvc_locator_bytes, 0U, 4U, 1U));
+    ASSERT_TRUE(write_little_endian(msvc_locator_bytes, 4U, 4U, 0U));
+    ASSERT_TRUE(write_little_endian(msvc_locator_bytes, 8U, 4U, 0U));
+    ASSERT_TRUE(write_little_endian(msvc_locator_bytes, 12U, 4U, msvc_type_descriptor - image_base));
+    ASSERT_TRUE(write_little_endian(msvc_locator_bytes, 16U, 4U, msvc_hierarchy - image_base));
+    ASSERT_TRUE(write_little_endian(msvc_locator_bytes, 20U, 4U, msvc_locator - image_base));
+    ASSERT_TRUE(write_little_endian(msvc_hierarchy_bytes, 0U, 4U, 0U));
+    ASSERT_TRUE(write_little_endian(msvc_hierarchy_bytes, 4U, 4U, 0x40U));
+    ASSERT_TRUE(write_little_endian(msvc_hierarchy_bytes, 8U, 4U, 1U));
+    ASSERT_TRUE(write_little_endian(msvc_hierarchy_bytes, 12U, 4U, msvc_base_array - image_base));
+    ASSERT_TRUE(write_little_endian(msvc_base_array_bytes, 0U, 4U, msvc_base_descriptor - image_base));
+    ASSERT_TRUE(write_little_endian(msvc_base_descriptor_bytes, 0U, 4U,
+                                    msvc_type_descriptor - image_base));
+    ASSERT_TRUE(write_little_endian(msvc_base_descriptor_bytes, 12U, 4U, 0xffffffffU));
+    ASSERT_TRUE(write_little_endian(msvc_base_descriptor_bytes, 24U, 4U, msvc_hierarchy - image_base));
+    std::ranges::copy(msvc_name_bytes, msvc_type_descriptor_bytes.begin() + 0x10);
+
+    /// Builds one immutable, non-executable image range for the independent ABI fixture.
+    /// @param address Exact address of the first image byte.
+    /// @param bytes Canonical bytes, with loader relocation placeholders left independent.
+    /// @return Read-only little-endian machine-data region.
+    const auto image_region = [](std::uint64_t address, std::vector<std::uint8_t> bytes) {
+        return GlobalDfgMachineDataRegion{
+            Address{AddressSpaceId{"ram"}, address}, std::move(bytes), true, false, false};
+    };
+    std::vector<GlobalDfgMachineDataRegion> regions{
+        image_region(object_itanium, std::vector<std::uint8_t>(8U, 0U)),
+        image_region(object_msvc, std::vector<std::uint8_t>(8U, 0U)),
+        image_region(object_decoy, std::vector<std::uint8_t>(8U, 0U)),
+        image_region(itanium_address_point - 0x10U, std::move(itanium_table)),
+        image_region(itanium_type_info, std::move(itanium_type_info_bytes)),
+        image_region(itanium_type_info_vftable, std::vector<std::uint8_t>(8U, 0U)),
+        image_region(itanium_name, itanium_name_bytes),
+        image_region(msvc_address_point - 8U, std::move(msvc_table)),
+        image_region(msvc_locator, std::move(msvc_locator_bytes)),
+        image_region(msvc_hierarchy, std::move(msvc_hierarchy_bytes)),
+        image_region(msvc_base_array, std::move(msvc_base_array_bytes)),
+        image_region(msvc_base_descriptor, std::move(msvc_base_descriptor_bytes)),
+        image_region(msvc_type_descriptor, std::move(msvc_type_descriptor_bytes)),
+        image_region(msvc_type_info_vftable, std::vector<std::uint8_t>(8U, 0U)),
+        image_region(decoy_address_point - 8U, std::vector<std::uint8_t>(0x18U, 0U)),
+    };
+    ASSERT_TRUE(write_little_endian(regions.back().bytes, 0U, 8U, 0x123456789abcdef0ULL));
+
+    /// Adds one exact eight-byte absolute relocation without inferring its source-language role.
+    /// @param place Address of the encoded pointer slot in the image.
+    /// @param target Address selected by the explicit fixture loader relocation.
+    /// @return No value; appends an absolute relocation with a zero addend.
+    std::vector<GlobalDfgMachineDataRelocation> relocations;
+    const auto add_absolute_relocation = [&](std::uint64_t place, std::uint64_t target) {
+        relocations.push_back(GlobalDfgMachineDataRelocation{
+            Address{AddressSpaceId{"ram"}, place}, 8U,
+            Address{AddressSpaceId{"ram"}, target}, 0, GlobalDfgRelocationKind::absolute});
+    };
+    add_absolute_relocation(object_itanium, itanium_address_point);
+    add_absolute_relocation(object_msvc, msvc_address_point);
+    add_absolute_relocation(object_decoy, decoy_address_point);
+    add_absolute_relocation(itanium_address_point - 8U, itanium_type_info);
+    add_absolute_relocation(itanium_address_point, slot_zero_target);
+    add_absolute_relocation(itanium_address_point + 8U, target_itanium);
+    add_absolute_relocation(itanium_type_info, itanium_type_info_vftable);
+    add_absolute_relocation(itanium_type_info + 8U, itanium_name);
+    add_absolute_relocation(msvc_address_point - 8U, msvc_locator);
+    add_absolute_relocation(msvc_address_point, slot_zero_target);
+    add_absolute_relocation(msvc_address_point + 8U, target_msvc);
+    add_absolute_relocation(msvc_type_descriptor, msvc_type_info_vftable);
+    add_absolute_relocation(decoy_address_point, slot_zero_target);
+    add_absolute_relocation(decoy_address_point + 8U, target_decoy);
+
+    std::vector<GlobalDfgFunctionInput> inputs{
+        make_image_dispatcher("metadata_dispatch_A", dispatch_itanium, object_itanium, profile),
+        make_image_dispatcher("metadata_dispatch_B", dispatch_msvc, object_msvc, profile),
+        make_image_dispatcher("metadata_dispatch_C", dispatch_decoy, object_decoy, profile),
+        make_payload_update("metadata_target_A", target_itanium, 0x20U, 8U, profile),
+        make_payload_update("metadata_target_B", target_msvc, 0x20U, 8U, profile),
+        make_payload_update("metadata_target_C", target_decoy, 0x20U, 8U, profile),
+        function_input("metadata_slot_zero", "ram", slot_zero_target, {
+            one_operation_instruction("metadata_slot_zero", "ram", slot_zero_target,
+                operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+        }),
+    };
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph_batch = global_dfg->build_functions(inputs);
+    ASSERT_TRUE(graph_batch) << graph_batch.error().message;
+    ASSERT_EQ(graph_batch->size(), inputs.size());
+    std::vector<std::shared_ptr<const GlobalDfgLocalGraph>> graphs;
+    graphs.reserve(graph_batch->size());
+    for (const auto& graph : *graph_batch) {
+        ASSERT_TRUE(graph);
+        graphs.push_back(graph);
+    }
+    const auto image_revision = global_dfg->replace_machine_data(regions, relocations);
+    ASSERT_TRUE(image_revision) << image_revision.error().message;
+
+    SemanticProgramSourceManifest source_manifest;
+    source_manifest.target_architecture_identity = "x86_64_optional_rtti_fixture_v1";
+    source_manifest.image_set_content_id = "sha256:optional-rtti-fixture-image-set";
+    source_manifest.modules.push_back(SemanticModuleImageMapping{
+        "optional-rtti-fixture-module", "sha256:optional-rtti-fixture-module",
+        Address{AddressSpaceId{"ram"}, image_base}, image_size});
+
+    telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
+    const auto model_result = semantic_service->build(
+        *global_dfg, "S2.10_optional_vtable_metadata_schemas", {}, source_manifest);
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    EXPECT_EQ(model.machine_data_snapshot_version, *image_revision);
+    ASSERT_EQ(model.indirect_call_targets.size(), 3U);
+    ASSERT_EQ(model.virtual_table_metadata.size(), 3U)
+        << "Two ABI records are schema-validated and the mapped arbitrary slot remains explicitly unresolved.";
+
+    /// Selects one metadata row by the exact table address point encoded in the object vptr.
+    /// @param address_point Canonical address point, distinct from the selected CALLIND method slot.
+    /// @return Matching model fact or the end iterator when the analyzer omitted the candidate.
+    const auto find_metadata = [&](std::uint64_t address_point) {
+        return std::ranges::find_if(model.virtual_table_metadata, [&](const auto& fact) {
+            return fact.table_address_point == Address{AddressSpaceId{"ram"}, address_point};
+        });
+    };
+    const auto itanium_fact = find_metadata(itanium_address_point);
+    const auto msvc_fact = find_metadata(msvc_address_point);
+    const auto decoy_fact = find_metadata(decoy_address_point);
+    ASSERT_NE(itanium_fact, model.virtual_table_metadata.end());
+    ASSERT_NE(msvc_fact, model.virtual_table_metadata.end());
+    ASSERT_NE(decoy_fact, model.virtual_table_metadata.end());
+
+    EXPECT_EQ(itanium_fact->metadata_slot, (Address{AddressSpaceId{"ram"}, itanium_address_point - 8U}));
+    EXPECT_EQ(itanium_fact->metadata_record,
+              (std::optional<Address>{Address{AddressSpaceId{"ram"}, itanium_type_info}}));
+    EXPECT_EQ(itanium_fact->schema, SemanticVirtualTableMetadataSchema::itanium_type_info);
+    EXPECT_EQ(itanium_fact->resolution, SemanticVirtualTableMetadataResolution::schema_validated);
+    EXPECT_EQ(itanium_fact->encoded_type_name, std::optional<std::string>{"8GameHero"});
+    EXPECT_EQ(itanium_fact->object_offset, std::optional<std::int64_t>{0});
+    EXPECT_FALSE(itanium_fact->hierarchy_attributes);
+    EXPECT_FALSE(itanium_fact->base_class_count);
+
+    EXPECT_EQ(msvc_fact->metadata_slot, (Address{AddressSpaceId{"ram"}, msvc_address_point - 8U}));
+    EXPECT_EQ(msvc_fact->metadata_record,
+              (std::optional<Address>{Address{AddressSpaceId{"ram"}, msvc_locator}}));
+    EXPECT_EQ(msvc_fact->schema, SemanticVirtualTableMetadataSchema::msvc_complete_object_locator);
+    EXPECT_EQ(msvc_fact->resolution, SemanticVirtualTableMetadataResolution::schema_validated);
+    EXPECT_EQ(msvc_fact->encoded_type_name, std::optional<std::string>{".?AVMachineOnly@@"});
+    EXPECT_EQ(msvc_fact->object_offset, std::optional<std::int64_t>{0});
+    EXPECT_EQ(msvc_fact->hierarchy_attributes, std::optional<std::uint32_t>{0x40U});
+    EXPECT_EQ(msvc_fact->base_class_count, std::optional<std::uint32_t>{1U});
+
+    EXPECT_EQ(decoy_fact->metadata_slot, (Address{AddressSpaceId{"ram"}, decoy_address_point - 8U}));
+    EXPECT_EQ(decoy_fact->schema, SemanticVirtualTableMetadataSchema::unknown);
+    EXPECT_EQ(decoy_fact->resolution, SemanticVirtualTableMetadataResolution::unresolved);
+    EXPECT_FALSE(decoy_fact->metadata_record);
+    EXPECT_FALSE(decoy_fact->encoded_type_name);
+    EXPECT_EQ(decoy_fact->unresolved_reason,
+              "metadata_slot_did_not_match_a_supported_schema");
+
+    for (const auto* fact : {&*itanium_fact, &*msvc_fact}) {
+        ASSERT_FALSE(fact->reads.empty());
+        EXPECT_LE(fact->reads.size(), 128U);
+        EXPECT_TRUE(std::ranges::all_of(fact->reads, [](const auto& read) {
+            return read.image_content_id &&
+                   read.image_content_id->starts_with("psm-image-read-sha256-v1-") &&
+                   read.mapped_byte_count == read.width_bytes && read.read_only && !read.executable;
+        })) << "Schema validation must be supported by bounded digest-only read provenance.";
+    }
+    ASSERT_EQ(itanium_fact->call_occurrences.size(), 1U);
+    ASSERT_EQ(msvc_fact->call_occurrences.size(), 1U);
+    ASSERT_EQ(decoy_fact->call_occurrences.size(), 1U);
+
+    const auto* itanium_call = find_target_for_function(model, inputs[0].function.key);
+    const auto* msvc_call = find_target_for_function(model, inputs[1].function.key);
+    const auto* decoy_call = find_target_for_function(model, inputs[2].function.key);
+    ASSERT_NE(itanium_call, nullptr);
+    ASSERT_NE(msvc_call, nullptr);
+    ASSERT_NE(decoy_call, nullptr);
+    EXPECT_EQ(itanium_fact->call_occurrences.front(), itanium_call->call_occurrence);
+    EXPECT_EQ(msvc_fact->call_occurrences.front(), msvc_call->call_occurrence);
+    EXPECT_EQ(decoy_fact->call_occurrences.front(), decoy_call->call_occurrence);
+    EXPECT_EQ(itanium_call->candidate_entries,
+              (std::vector<Address>{Address{AddressSpaceId{"ram"}, target_itanium}}));
+    EXPECT_EQ(msvc_call->candidate_entries,
+              (std::vector<Address>{Address{AddressSpaceId{"ram"}, target_msvc}}));
+    EXPECT_EQ(decoy_call->candidate_entries,
+              (std::vector<Address>{Address{AddressSpaceId{"ram"}, target_decoy}}));
+
+    const auto stable_call = stable_node_reference(model, itanium_call->call_occurrence);
+    ASSERT_TRUE(stable_call) << stable_call.error().message;
+    const auto explanation = semantic_service->explain(model, *stable_call, SemanticQueryPage{0U, 8U});
+    ASSERT_TRUE(explanation) << explanation.error().message;
+    ASSERT_EQ(explanation->virtual_table_metadata.total_count, 1U);
+    EXPECT_EQ(explanation->virtual_table_metadata.rows.front(), *itanium_fact);
+
+    const auto encoded_snapshot = semantic_service->encode_snapshot(model);
+    ASSERT_TRUE(encoded_snapshot) << encoded_snapshot.error().message;
+    const auto decoded_snapshot = semantic_service->decode_snapshot(*encoded_snapshot);
+    ASSERT_TRUE(decoded_snapshot) << decoded_snapshot.error().message;
+    EXPECT_EQ((*decoded_snapshot)->virtual_table_metadata, model.virtual_table_metadata)
+        << "Schema-v24 persistence must preserve exact metadata interpretation and read provenance.";
+    const auto legacy_snapshot =
+        recode::services::class_recovery::tests::schema_v23_snapshot_from_v24(*encoded_snapshot);
+    ASSERT_TRUE(legacy_snapshot)
+        << "The compatibility helper must remove only the schema-v24 metadata field.";
+    const auto decoded_legacy_snapshot = semantic_service->decode_snapshot(*legacy_snapshot);
+    ASSERT_TRUE(decoded_legacy_snapshot) << decoded_legacy_snapshot.error().message;
+    EXPECT_TRUE((*decoded_legacy_snapshot)->virtual_table_metadata.empty())
+        << "A schema-v23 snapshot cannot invent metadata facts that did not exist in its format.";
+
+    const auto metadata_span = std::ranges::find(
+        spans.spans(), "class_recovery.probe_virtual_table_metadata", &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(metadata_span, spans.spans().end());
+    const auto metadata_result = std::ranges::find(
+        metadata_span->attributes, "recode.result", &telemetry::Field::key);
+    ASSERT_NE(metadata_result, metadata_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::string>(metadata_result->value));
+    EXPECT_EQ(std::get<std::string>(metadata_result->value), "schema_candidate_validated");
+    const auto schema_count = std::ranges::find(
+        metadata_span->attributes, "class_recovery.virtual_table_metadata_schema_validated_count",
+        &telemetry::Field::key);
+    ASSERT_NE(schema_count, metadata_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(schema_count->value));
+    EXPECT_EQ(std::get<std::int64_t>(schema_count->value), 2);
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const telemetry::CapturedDiagnosticLog& log) {
+        return log.component == "class_recovery" &&
+               log.message == "Optional virtual-table metadata probes completed";
+    })) << "The bounded lifecycle summary remains available even when only optional metadata is unresolved.";
+
+    const std::vector<SemanticReportFunction> report_functions{
+        {inputs[0], graphs[0], "void metadata_dispatch_A(void *object) { call_update(object); }"},
+        {inputs[1], graphs[1], "void metadata_dispatch_B(void *object) { call_update(object); }"},
+        {inputs[2], graphs[2], "void metadata_dispatch_C(void *object) { call_update(object); }"},
+        {inputs[3], graphs[3], "uint64_t metadata_target_A(void *self) { return read64(self + 0x20); }"},
+        {inputs[4], graphs[4], "uint64_t metadata_target_B(void *self) { return read64(self + 0x20); }"},
+        {inputs[5], graphs[5], "uint64_t metadata_target_C(void *self) { return read64(self + 0x20); }"},
+        {inputs[6], graphs[6], "void metadata_slot_zero(void) { return; }"},
+    };
+    std::vector<GlobalDfgSliceOrigin> traversal_origins;
+    for (std::size_t index = 0U; index < 3U; ++index) {
+        const auto* vptr = find_value(*graphs[index], GlobalDfgValueKind::operation_output,
+                                      storage("unique", inputs[index].function.key.entry.offset + 0x100U, 8U));
+        const auto* target = find_value(*graphs[index], GlobalDfgValueKind::operation_output,
+                                        storage("unique", inputs[index].function.key.entry.offset + 0x110U, 8U));
+        ASSERT_NE(vptr, nullptr);
+        ASSERT_NE(target, nullptr);
+        traversal_origins.push_back(
+            GlobalDfgSliceOrigin{graphs[index]->function, vptr->id, false, graphs[index]->graph_version});
+        traversal_origins.push_back(
+            GlobalDfgSliceOrigin{graphs[index]->function, target->id, false, graphs[index]->graph_version});
+    }
+    verify_semantic_reports(
+        *global_dfg, "S2_10OptionalVtableMetadataSchemas",
+        "Three machine-only virtual-dispatch fixtures pin the real address point from an exact object-vptr "
+        "relocation. One table has Itanium type_info, one has a structurally checked MSVC x64 Complete Object "
+        "Locator, and one has mapped arbitrary bytes. The reports must distinguish the call's method slot from "
+        "table[-1], preserve digest-only read provenance, and leave the decoy and all source-level hierarchy claims "
+        "unresolved.",
+        report_functions, model,
+        {"The Itanium address point is exactly 0xE03010; its [-2] offset-to-top is zero and [-1] relocation resolves "
+         "to a two-pointer type_info record with bounded mangled name 8GameHero.",
+         "The MSVC address point is exactly 0xE04008; COL signature/self-RVA, CHD, base array, BCD and type "
+         "descriptor relations validate the bounded name .?AVMachineOnly@@ and one base descriptor.",
+         "Each CALLIND's selected method slot is address point +0x08, while the analyzer independently recovers "
+         "table[-1] from the object's vptr relocation.",
+         "The model and snapshot retain only address-qualified read digests, access properties and relocation facts."},
+        {"Validated ABI metadata is optional evidence and does not by itself prove a complete source class layout or "
+         "inheritance hierarchy.",
+         "A mapped arbitrary table[-1] slot is represented as an unresolved candidate with no schema or name."},
+        {"The method-function pointer at address point +0x00 is reported as table[-1] metadata.",
+         "The mapped decoy is reported as Itanium or MSVC RTTI, or used to infer an ABI name.",
+         "One resolved immutable dispatch candidate proves the runtime target set is exhaustive."},
+        {}, traversal_origins,
+        {"The source sketches are report-only; analyzer inputs contain generic Low P-code, explicit machine-data "
+         "bytes, exact relocations, and one module map.",
+         "The table address point comes from the object's exact vptr relocation and is checked against the "
+         "selected method-slot address before table[-1] is probed.",
+         "The schema parser rejects mapped arbitrary bytes and retains uncertainty rather than treating absence as "
+         "proof that the binary has no RTTI."});
 }
 
 } // namespace recode::services::class_recovery::virtual_family_integration_tests

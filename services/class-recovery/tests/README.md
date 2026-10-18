@@ -18,7 +18,7 @@ documentation-only oracles and are never passed to the analyzer.
   grouping, field observations, function-scoped typed discriminator guards, packed XMM lanes, paged
   group/relation/explanation queries, relocation-backed CALLIND discovery and target retraction, constructor-written
   vptr precedence over a conflicting initial image, durable STORE-to-LOAD dispatch paths, reversible client
-  `SameType` and field-layout hypotheses, schema-v23 digest-only source-data inventories and relocation-stable
+  `SameType` and field-layout hypotheses, schema-v24 digest-only optional virtual-table metadata, schema-v23 source-data inventories and relocation-stable
   whole-image-set identities (with schema-v22 migration), schema-v21 source-body byte coverage and mapped ranges, schema-v20 durable
   node/edge/global-range identity and schema-v19 source image/module mapping, typed function-profile, image-content,
   and policy-manifest snapshot round trips plus schema-v18/v17/v16/v15/v13/v12 compatibility migrations,
@@ -171,6 +171,13 @@ documentation-only oracles and are never passed to the analyzer.
   or permit lifetime termination, verifies the resulting shared versus split field views and boundary frontier,
   round-trips the contract through schema-v23 persistence, checks span attributes, and emits paired semantic/raw
   reports for both interpretations. Duplicate target summaries are rejected before analysis.
+  `ClassRecoveryVirtualFamilyIntegration.ValidatesOptionalItaniumAndMsvcMetadataWhileKeepingMappedDecoyUnknown`
+  starts from each CALLIND's exact object-vptr relocation, distinguishes its table address point from the selected
+  method slot, validates the Itanium `type_info` and MSVC x64 Complete Object Locator shapes, and keeps mapped arbitrary
+  bytes unresolved. It checks digest-only provenance, query explanations, schema-v24 persistence and schema-v23
+  migration, structured spans/logs, and emits paired semantic-model and raw Global DFG reports. See
+  [the metadata report](reports/semantic_model/S2_10OptionalVtableMetadataSchemas.md) and its paired
+  [raw graph report](reports/global_dfg/control_flow/S2_10OptionalVtableMetadataSchemas.md).
   `PersistsAndValidatesBuildPolicyManifest` round-trips deterministic work/query controls, rejects a changed policy
   row whose digest was not updated, and confirms schema-v15 migration leaves unavailable build settings unspecified.
   `VtableDiscoveryUnlocksMoreDiscovery` first resolves an image-relocated CALLIND to a writer callee, then uses the

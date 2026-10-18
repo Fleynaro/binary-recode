@@ -1196,6 +1196,80 @@ struct SemanticIndirectCallTargetFact final {
     bool expression_resolution_complete{};
 };
 
+/// Identifies an optional machine layout used to interpret the metadata slot before a virtual table address point.
+enum class SemanticVirtualTableMetadataSchema : std::uint8_t {
+    /// No supported ABI schema matched the observed bytes and relocation records.
+    unknown,
+    /// Itanium ABI type_info object reached through the address point's preceding RTTI pointer.
+    itanium_type_info,
+    /// MSVC x64 Complete Object Locator reached through the vftable's preceding pointer slot.
+    msvc_complete_object_locator,
+};
+
+/// Reports whether one table[-1] record passed a supported machine-format validation.
+enum class SemanticVirtualTableMetadataResolution : std::uint8_t {
+    /// The available bytes do not establish a supported metadata schema; RTTI presence remains unknown.
+    unresolved,
+    /// Exact mapped bytes, permissions, and relocation/RVA relationships satisfy one optional ABI schema.
+    schema_validated,
+};
+
+/// Retains the digest-only provenance for one bounded read performed by an ABI metadata probe.
+struct SemanticVirtualTableMetadataRead final {
+    /// Address of the requested table slot or metadata record bytes.
+    Address address;
+    /// Maximum requested byte count for this read.
+    std::uint32_t width_bytes{};
+    /// Number of returned bytes that came from an unambiguous mapped image chunk.
+    std::uint32_t mapped_byte_count{};
+    /// Whether all represented bytes are in a read-only mapped region.
+    bool read_only{};
+    /// Whether any represented byte is mapped executable.
+    bool executable{};
+    /// Relocation formula that overlaps the range, if present.
+    std::optional<GlobalDfgRelocationKind> relocation_kind;
+    /// Interpretation of the exact read, independent of its use in a type hypothesis.
+    SemanticMachineDataReadResolution resolution{SemanticMachineDataReadResolution::unresolved};
+    /// Content digest of returned bytes and relocation metadata; raw bytes are never persisted.
+    std::optional<std::string> image_content_id;
+
+    /// Compares exact digest-only provenance when two CALLINDs reach the same inferred address point.
+    friend bool operator==(const SemanticVirtualTableMetadataRead&,
+                           const SemanticVirtualTableMetadataRead&) = default;
+};
+
+/// Stores a conservative table[-1] metadata candidate without promoting it to a proven class or hierarchy.
+struct SemanticVirtualTableMetadataFact final {
+    /// CALLIND operations whose exact image-backed function slot led to this address point.
+    std::vector<std::uint32_t> call_occurrences;
+    /// First function-slot address after the optional ABI metadata prefix.
+    Address table_address_point;
+    /// Exact address of the preceding pointer slot inspected as table[-1].
+    Address metadata_slot;
+    /// Resolved metadata-record address, absent when the pointer or schema is unavailable.
+    std::optional<Address> metadata_record;
+    /// Optional format that passed all checks; unknown never means that RTTI is absent.
+    SemanticVirtualTableMetadataSchema schema{SemanticVirtualTableMetadataSchema::unknown};
+    /// Whether one supported ABI schema was validated from exact machine evidence.
+    SemanticVirtualTableMetadataResolution resolution{SemanticVirtualTableMetadataResolution::unresolved};
+    /// Itanium offset-to-top or MSVC Complete Object Locator subobject offset, when schema-validated.
+    std::optional<std::int64_t> object_offset;
+    /// Bounded ABI-encoded type name extracted from a schema-validated metadata record, when available.
+    std::optional<std::string> encoded_type_name;
+    /// MSVC hierarchy attributes, retained only for the Complete Object Locator schema.
+    std::optional<std::uint32_t> hierarchy_attributes;
+    /// MSVC base-class descriptor count, retained only after validating its bounded RVA array.
+    std::optional<std::uint32_t> base_class_count;
+    /// Stable explanation for an unresolved probe; empty only after successful validation.
+    std::string unresolved_reason;
+    /// Exact metadata reads and their provenance; every row is digest-only and bounded.
+    std::vector<SemanticVirtualTableMetadataRead> reads;
+
+    /// Compares the full optional ABI interpretation and all bounded evidence used to validate it.
+    friend bool operator==(const SemanticVirtualTableMetadataFact&,
+                           const SemanticVirtualTableMetadataFact&) = default;
+};
+
 /// Compact posting from one source occurrence to one row in a semantic fact table.
 struct SemanticOccurrencePosting final {
     /// Dense semantic occurrence owning or touching the fact.
@@ -1224,6 +1298,8 @@ struct SemanticModelQueryIndex final {
     std::vector<SemanticOccurrencePosting> machine_data_reads_by_occurrence;
     /// Indirect target facts grouped by the CALLIND operation occurrence.
     std::vector<SemanticOccurrencePosting> indirect_call_targets_by_occurrence;
+    /// Optional ABI metadata facts grouped by every CALLIND that reached their address point.
+    std::vector<SemanticOccurrencePosting> virtual_table_metadata_by_occurrence;
     /// Node-index rows ordered by durable function/node identity for local-ID-independent rebinding.
     std::vector<std::uint32_t> stable_node_index_rows;
     /// CFG edge-directory rows ordered by durable function/edge identity for local-ID-independent rebinding.
@@ -1360,6 +1436,8 @@ struct ProgramSemanticModel final {
     std::vector<SemanticMachineDataReadFact> machine_data_reads;
     /// Candidate target alternatives with exact call and image-read provenance.
     std::vector<SemanticIndirectCallTargetFact> indirect_call_targets;
+    /// Optional, schema-validated table metadata candidates; these never prove a source class by themselves.
+    std::vector<SemanticVirtualTableMetadataFact> virtual_table_metadata;
     /// Machine-use constraints for scalar, pointer, vector, and aggregate interpretations.
     std::vector<SemanticTypeEvidence> type_evidence;
     /// Interned path and caller-context facts used by field and type observations.
@@ -1469,6 +1547,10 @@ inline void rebuild_semantic_query_index(ProgramSemanticModel& model) {
     for (std::uint32_t target_index = 0; target_index < model.indirect_call_targets.size(); ++target_index)
         index.indirect_call_targets_by_occurrence.push_back(
             SemanticOccurrencePosting{model.indirect_call_targets[target_index].call_occurrence, target_index});
+    for (std::uint32_t metadata_index = 0; metadata_index < model.virtual_table_metadata.size(); ++metadata_index)
+        for (const auto call_occurrence : model.virtual_table_metadata[metadata_index].call_occurrences)
+            index.virtual_table_metadata_by_occurrence.push_back(
+                SemanticOccurrencePosting{call_occurrence, metadata_index});
 
     /// Orders every posting vector so a query can binary-search a compact occurrence interval.
     /// @param postings Rows for one fact category.
@@ -1487,6 +1569,7 @@ inline void rebuild_semantic_query_index(ProgramSemanticModel& model) {
     order_postings(index.object_groups_by_root);
     order_postings(index.machine_data_reads_by_occurrence);
     order_postings(index.indirect_call_targets_by_occurrence);
+    order_postings(index.virtual_table_metadata_by_occurrence);
     model.query_index = std::move(index);
 }
 
@@ -1787,6 +1870,8 @@ struct SemanticExplanation final {
     SemanticFactPage<SemanticMachineDataReadFact> machine_data_reads;
     /// Indirect-call target alternatives directly owned by this CALLIND operation.
     SemanticFactPage<SemanticIndirectCallTargetFact> indirect_call_targets;
+    /// Optional table[-1] metadata evidence associated with this CALLIND, if any address-point probe applied.
+    SemanticFactPage<SemanticVirtualTableMetadataFact> virtual_table_metadata;
     /// Memory observations whose operation or payload is the requested node.
     SemanticFactPage<SemanticFieldObservation> fields;
     /// Current memory-state facts whose access, source STORE, or value references the requested node.

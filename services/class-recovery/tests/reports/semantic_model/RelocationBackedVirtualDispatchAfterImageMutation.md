@@ -7,7 +7,7 @@ The exact vtable-slot relocation now names method B. Rebuilding the semantic mod
 | Item | Value |
 |---|---|
 | Program identity | `relocation-virtual-dispatch-fixture-v1` |
-| Model identity | `psm-model-sha256-v15-3f568e5fa117799b6f3a36d47fdacbd25a7f4406a41a4a644c30d873e7fb546d` |
+| Model identity | `psm-model-sha256-v15-68bfe1f3e028f3a44d2706475c2cd300511a40b221d59aa8d71d5f76d2e3744f` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 6 |
 | Global DFG machine-data epoch | 2 |
@@ -139,6 +139,35 @@ flowchart LR
   STATIC_TARGET_1_0 --> STATIC_CALL_1
   STATIC_UNKNOWN_1(["residual unknown target"])
   STATIC_CALL_1 -.-> STATIC_UNKNOWN_1
+```
+
+## Virtual-table metadata evidence
+
+The analyzer probes the pointer-sized slot immediately before an inferred address point. A supported record is reported only after its mapped bytes, relocations, schema fields, and bounded encoded name pass validation. A mapped unrecognized slot remains unresolved; no row means the preceding slot was unmapped, so RTTI presence or absence remains unknown. These facts do not prove source class identity, inheritance, or an exhaustive call-target set.
+
+| CALLIND occurrence(s) | Address point | table[-1] slot | Metadata record | ABI schema | Resolution | Encoded type name | Object offset | MSVC hierarchy attributes | Base count | Unresolved reason |
+|---|---|---|---|---|---|---|---:|---:|---:|---|
+F2/O4 | `ram:0xa00100` | `ram:0xa000f8` | unresolved | unrecognized | unresolved; RTTI remains unknown | - (not inferred) | - | - | - | metadata_slot_did_not_match_a_supported_schema |
+
+### Metadata byte and relocation provenance
+
+Each digest identifies a bounded read and its permissions/relocations; raw bytes are not retained in the semantic model.
+
+| Fact | Read address | Width | Mapped | Permissions | Relocation | Resolution | Content digest |
+|---|---|---:|---:|---|---|---|---|
+| metadata 0 | `ram:0xa000f8` | 8 bytes | 8 / 8 bytes | read-only, non-executable | none | exact read-only bytes | `sha256:5850315b9524...` |
+
+### Address-point metadata routes
+
+```mermaid
+flowchart LR
+  META_CALL_0(["CALLIND evidence F2/O4 relocation_virtual_dispatch_caller"])
+  META_POINT_0(["address point ram:0xa00100"])
+  META_SLOT_0["table[-1] ram:0xa000f8"]
+  META_CALL_0 -->|indirect target uses table entry| META_POINT_0
+  META_POINT_0 -->|preceding metadata slot| META_SLOT_0
+  META_UNKNOWN_0(["RTTI remains unknown"])
+  META_SLOT_0 -.->|no supported schema| META_UNKNOWN_0
 ```
 
 ## Function relocation_virtual_dispatch_caller

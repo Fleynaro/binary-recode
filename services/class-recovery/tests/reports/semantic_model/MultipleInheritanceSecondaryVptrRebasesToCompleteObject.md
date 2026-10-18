@@ -7,7 +7,7 @@ A fixed machine-image object has a primary vptr at +0x00 and a secondary vptr at
 | Item | Value |
 |---|---|
 | Program identity | `multiple-inheritance-secondary-vptr-v1` |
-| Model identity | `psm-model-sha256-v15-47b277e8396f5283f6ff7a3fe4359a0770bf3a345807464a882dfd6acd7df3ad` |
+| Model identity | `psm-model-sha256-v15-c1984bcc2b1b24542f9059030caff3235d014ce3d9dd4b52d2581c2202cd671d` |
 | Rule set | `program-semantic-model.rules.v15` |
 | Global DFG target epoch | 6 |
 | Global DFG machine-data epoch | 1 |
@@ -132,6 +132,44 @@ flowchart LR
   STATIC_TARGET_1_0 --> STATIC_CALL_1
   STATIC_UNKNOWN_1(["residual unknown target"])
   STATIC_CALL_1 -.-> STATIC_UNKNOWN_1
+```
+
+## Virtual-table metadata evidence
+
+The analyzer probes the pointer-sized slot immediately before an inferred address point. A supported record is reported only after its mapped bytes, relocations, schema fields, and bounded encoded name pass validation. A mapped unrecognized slot remains unresolved; no row means the preceding slot was unmapped, so RTTI presence or absence remains unknown. These facts do not prove source class identity, inheritance, or an exhaustive call-target set.
+
+| CALLIND occurrence(s) | Address point | table[-1] slot | Metadata record | ABI schema | Resolution | Encoded type name | Object offset | MSVC hierarchy attributes | Base count | Unresolved reason |
+|---|---|---|---|---|---|---|---:|---:|---:|---|
+F2/O5 | `ram:0xc00100` | `ram:0xc000f8` | unresolved | unrecognized | unresolved; RTTI remains unknown | - (not inferred) | - | - | - | metadata_slot_did_not_match_a_supported_schema |
+F3/O5 | `ram:0xc00200` | `ram:0xc001f8` | unresolved | unrecognized | unresolved; RTTI remains unknown | - (not inferred) | - | - | - | metadata_slot_did_not_match_a_supported_schema |
+
+### Metadata byte and relocation provenance
+
+Each digest identifies a bounded read and its permissions/relocations; raw bytes are not retained in the semantic model.
+
+| Fact | Read address | Width | Mapped | Permissions | Relocation | Resolution | Content digest |
+|---|---|---:|---:|---|---|---|---|
+| metadata 0 | `ram:0xc000f8` | 8 bytes | 8 / 8 bytes | read-only, non-executable | none | exact read-only bytes | `sha256:c59b16f4974d...` |
+| metadata 1 | `ram:0xc001f8` | 8 bytes | 8 / 8 bytes | read-only, non-executable | none | exact read-only bytes | `sha256:336003704124...` |
+
+### Address-point metadata routes
+
+```mermaid
+flowchart LR
+  META_CALL_0(["CALLIND evidence F2/O5 mi_primary_virtual_call"])
+  META_POINT_0(["address point ram:0xc00100"])
+  META_SLOT_0["table[-1] ram:0xc000f8"]
+  META_CALL_0 -->|indirect target uses table entry| META_POINT_0
+  META_POINT_0 -->|preceding metadata slot| META_SLOT_0
+  META_UNKNOWN_0(["RTTI remains unknown"])
+  META_SLOT_0 -.->|no supported schema| META_UNKNOWN_0
+  META_CALL_1(["CALLIND evidence F3/O5 mi_secondary_virtual_call"])
+  META_POINT_1(["address point ram:0xc00200"])
+  META_SLOT_1["table[-1] ram:0xc001f8"]
+  META_CALL_1 -->|indirect target uses table entry| META_POINT_1
+  META_POINT_1 -->|preceding metadata slot| META_SLOT_1
+  META_UNKNOWN_1(["RTTI remains unknown"])
+  META_SLOT_1 -.->|no supported schema| META_UNKNOWN_1
 ```
 
 ## Function mi_primary_virtual_call

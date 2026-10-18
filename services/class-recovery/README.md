@@ -103,8 +103,8 @@ source-data inventory also records exact and relocation-normalized region digest
 module IDs when every declared byte is represented and all relocation equations have stable module-relative
 endpoints. A derived whole-image-set identity additionally requires known target architecture and stable identities
 for every complete module; unknown formulas, missing targets, and unmapped targets leave it unavailable. Provider-
-supplied image-set IDs remain separate from this derived identity. The semantic snapshot writer emits schema v23 while
-retaining read compatibility with schemas v2-v23. Schema v19 stores an optional
+supplied image-set IDs remain separate from this derived identity. The semantic snapshot writer emits schema v24 while
+retaining read compatibility with schemas v2-v24. Schema v19 stores an optional
 provider-supplied target architecture, image-set content identity, and non-overlapping loaded-module mappings.
 Mapped functions retain module identity and RVA, and their function anchors survive load-base changes; the current
 per-function content digest normalizes known address roles and alpha-renames unique temporaries, while unsupported
@@ -113,6 +113,11 @@ anchors are persisted as a compact lookup directory; node and edge descriptors o
 in the function manifest. Schema v22 persists the pinned digest-only machine-data inventory, exact and relocation-
 normalized range IDs, module-relative relocation coordinates, coverage counts, and derived full-module IDs without
 raw bytes; schema v23 adds the relocation-stable derived image-set identity without replacing the provider ID.
+Schema v24 adds bounded, digest-only table[-1] metadata reads and separate optional Itanium `type_info` and MSVC x64
+Complete Object Locator evidence. The analyzer first obtains the actual table address point from the object-vptr
+relocation and checks it against the selected CALLIND slot; the method slot itself is never treated as table[-1].
+Only structurally validated metadata publishes an ABI schema or encoded type name. Mapped unrecognized bytes remain
+unresolved evidence, and an unmapped slot does not prove that RTTI is absent.
 Function manifests persist
 the exact optional ABI calling-convention, machine-effect, and memory-byte-order facts from each indexed graph;
 schemas before v18 retain those profile facts as unknown. Schema v13 persists address-space-qualified absolute and TLS storage origins plus function-scoped stack-frame
