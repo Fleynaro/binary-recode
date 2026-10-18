@@ -1020,6 +1020,26 @@ that base and derived targets are simultaneously live or that the target set is 
 and [Global DFG report](../../services/class-recovery/tests/reports/global_dfg/interprocedural/VptrTransitionsFollowConstructionAndDestructionPhases.md)
 show this chronology alongside destruction and address reuse. This closes the S2.2 fixture gate.
 
+S2.3 is covered by
+[ReturnedPointersReachTheirMatchedVirtualDispatches](../../services/class-recovery/tests/class_recovery_dispatch_integration_tests.cppm):
+two caller sites pass distinct object pointers through one identity-return bridge, and each returned pointer resolves
+only its matching object's vptr, slot and CALLIND candidate. The test checks exact per-call RAX and RCX bindings,
+reports separate transparent traversal routes, and keeps residual unknown targets visible. Its paired
+[semantic-model report](../../services/class-recovery/tests/reports/semantic_model/ReturnedPointersReachTheirMatchedVirtualDispatches.md)
+and [raw Global DFG report](../../services/class-recovery/tests/reports/global_dfg/memory/ReturnedPointersReachTheirMatchedVirtualDispatches.md)
+show the two callsite-specific return paths. This closes the S2.3 fixture gate.
+
+S2.4 is covered by
+[FunctionPointerTableDispatchDoesNotProveCxxVtable](../../services/class-recovery/tests/class_recovery_virtual_family_integration_tests.cppm).
+The fixture reads an opaque registry's pointer field and a selected function-pointer slot from read-only image data;
+the relocation resolves one installed callback body while the unselected slot is excluded and residual unknown remains.
+The source sketch is report-only, and assertions reject SameType/subobject promotion for the callback target. Raw
+value-flow traversal explicitly stops at the image LOAD boundary, while the separate semantic static-dispatch path
+retains the relocation provenance. The paired
+[semantic-model report](../../services/class-recovery/tests/reports/semantic_model/S2_4FunctionPointerTableDispatchDoesNotProveCxxVtable.md)
+and [raw Global DFG report](../../services/class-recovery/tests/reports/global_dfg/memory/S2_4FunctionPointerTableDispatchDoesNotProveCxxVtable.md)
+show both views and their different memory boundaries. This closes the S2.4 fixture gate; S2.5 and later remain required.
+
 ### 17.3 S3: adversarial paths
 
 | Case | Required positive result | Required negative/uncertainty result |
