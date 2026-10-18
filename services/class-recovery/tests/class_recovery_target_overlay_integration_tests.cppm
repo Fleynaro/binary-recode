@@ -32,7 +32,9 @@ using recode::core::StorageLocation;
 using recode::services::class_recovery::tests::SemanticReportFunction;
 using recode::services::class_recovery::tests::verify_semantic_reports;
 using recode::services::global_dfg::tests::function_input;
+using recode::services::global_dfg::tests::branch_flow;
 using recode::services::global_dfg::tests::conditional_flow;
+using recode::services::global_dfg::tests::instruction;
 using recode::services::global_dfg::tests::memory_space;
 using recode::services::global_dfg::tests::microsoft_x64_test_profile;
 using recode::services::global_dfg::tests::one_operation_instruction;
@@ -380,6 +382,191 @@ TEST(ClassRecoveryTargetOverlayIntegration, TargetMutationEpochsRetractStaleSupp
     const auto final_inventory = global_dfg->get_function_inventory_snapshot();
     EXPECT_EQ(final_inventory.target_snapshot_version, initial_inventory.target_snapshot_version);
     EXPECT_EQ(final_inventory.functions.size(), initial_inventory.functions.size());
+}
+
+/// Verifies that an exact read-only table path remains useful when another reaching vptr STORE names an external
+/// or corrupt table address. The known body must remain a candidate, but one unsupported alternative keeps the
+/// CALLIND target set open and prevents the analyzer from claiming an exhaustive Vehicle target inventory.
+TEST(ClassRecoveryStaticDispatchIntegration, KnownTableAndExternalVptrAlternativeRemainOpen) {
+    recode::runtime::telemetry::SpanCaptureScope spans;
+    const auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    const auto& profile = **profile_result;
+
+    constexpr std::uint64_t dispatcher_entry = 0xe32000U;
+    constexpr std::uint64_t known_method_entry = 0xe32100U;
+    constexpr std::uint64_t known_table = 0x930000U;
+    constexpr std::uint64_t external_table = 0xfedc0000U;
+    constexpr std::uint64_t runtime_vptr_slot = 0x920000U;
+    constexpr std::uint64_t known_slot = known_table + 8U;
+    const std::string dispatcher_name{"fx_known_or_external_vptr_dispatch"};
+    const auto vptr_slot = storage("const", runtime_vptr_slot, 8U);
+    const auto branch_condition = storage("unique", dispatcher_entry + 0x100U, 1U);
+    const auto loaded_vptr = storage("unique", dispatcher_entry + 0x108U, 8U);
+    const auto method_slot_address = storage("unique", dispatcher_entry + 0x110U, 8U);
+    const auto loaded_method = storage("unique", dispatcher_entry + 0x118U, 8U);
+    constexpr auto known_table_path = dispatcher_entry + 4U;
+    constexpr auto join = dispatcher_entry + 6U;
+
+    // Both branches write the same active-object vptr slot. Only the known path has a mapped table image and exact
+    // relocation; the other path deliberately stores an external address whose selected slot cannot be read.
+    auto dispatcher = function_input(dispatcher_name, "ram", dispatcher_entry, {
+        one_operation_instruction(dispatcher_name, "ram", dispatcher_entry,
+            operation(PcodeOpcode::int_equal, branch_condition,
+                      {storage("register", 0x10U, 8U), storage("const", 1U, 8U)})),
+        one_operation_instruction(dispatcher_name, "ram", dispatcher_entry + 1U,
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", known_table_path, 8U), branch_condition}),
+            conditional_flow("ram", known_table_path)),
+        one_operation_instruction(dispatcher_name, "ram", dispatcher_entry + 2U,
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), vptr_slot, storage("const", external_table, 8U)},
+                      memory_space("ram"))),
+        one_operation_instruction(dispatcher_name, "ram", dispatcher_entry + 3U,
+            operation(PcodeOpcode::branch, std::nullopt, {storage("const", join, 8U)}),
+            branch_flow("ram", join)),
+        one_operation_instruction(dispatcher_name, "ram", known_table_path,
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), vptr_slot, storage("const", known_table, 8U)},
+                      memory_space("ram"))),
+        one_operation_instruction(dispatcher_name, "ram", known_table_path + 1U,
+            operation(PcodeOpcode::branch, std::nullopt, {storage("const", join, 8U)}),
+            branch_flow("ram", join)),
+        instruction(dispatcher_name, Address{AddressSpaceId{"ram"}, join}, {
+            operation(PcodeOpcode::load, loaded_vptr,
+                      {storage("const", 1U, 8U), vptr_slot}, memory_space("ram")),
+            operation(PcodeOpcode::int_add, method_slot_address,
+                      {loaded_vptr, storage("const", 8U, 8U)}),
+            operation(PcodeOpcode::load, loaded_method,
+                      {storage("const", 1U, 8U), method_slot_address}, memory_space("ram")),
+        }),
+        one_operation_instruction(dispatcher_name, "ram", join + 1U,
+            operation(PcodeOpcode::call_ind, std::nullopt, {loaded_method})),
+        one_operation_instruction(dispatcher_name, "ram", join + 2U,
+            operation(PcodeOpcode::return_op, std::nullopt,
+                      {storage("const", 0U, 8U)}), return_flow()),
+    });
+    dispatcher.calling_convention_profile = profile;
+    auto known_method = make_target_body("fx_known_vehicle_method", known_method_entry, 0x20U, false, profile);
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto dispatcher_graph = global_dfg->build_function(dispatcher);
+    const auto method_graph = global_dfg->build_function(known_method);
+    ASSERT_TRUE(dispatcher_graph) << dispatcher_graph.error().message;
+    ASSERT_TRUE(method_graph) << method_graph.error().message;
+    ASSERT_EQ((*dispatcher_graph)->call_boundaries.size(), 1U);
+    ASSERT_EQ((*dispatcher_graph)->call_boundaries.front().kind, GlobalDfgCallKind::indirect);
+    ASSERT_TRUE((*dispatcher_graph)->call_boundaries.front().target_value);
+
+    const auto image_revision = global_dfg->replace_machine_data(
+        {GlobalDfgMachineDataRegion{Address{AddressSpaceId{"ram"}, known_table},
+                                    std::vector<std::uint8_t>(16U, 0U), true, false, false}},
+        {{Address{AddressSpaceId{"ram"}, known_slot}, 8U,
+          Address{AddressSpaceId{"ram"}, known_method_entry}, 0, GlobalDfgRelocationKind::absolute}});
+    ASSERT_TRUE(image_revision) << image_revision.error().message;
+    const auto model_result = semantic_service->build(*global_dfg, "s3-11-known-plus-external-vptr-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    ASSERT_EQ(model.indirect_call_targets.size(), 1U);
+    const auto call_occurrence = find_operation_occurrence(
+        model, dispatcher.function.key, (*dispatcher_graph)->call_boundaries.front().operation);
+    ASSERT_TRUE(call_occurrence);
+    const auto& target = model.indirect_call_targets.front();
+    EXPECT_EQ(target.call_occurrence, *call_occurrence);
+    ASSERT_EQ(target.candidate_entries.size(), 1U);
+    EXPECT_EQ(target.candidate_entries.front(), (Address{AddressSpaceId{"ram"}, known_method_entry}));
+    ASSERT_EQ(target.candidate_function_indexes.size(), 1U);
+    ASSERT_LT(target.candidate_function_indexes.front(), model.functions.size());
+    EXPECT_EQ(model.functions[target.candidate_function_indexes.front()].function, known_method.function.key);
+    EXPECT_TRUE(target.residual_unknown)
+        << "The external vptr alternative prevents the known table candidate from becoming an exhaustive set.";
+    EXPECT_FALSE(target.expression_resolution_complete)
+        << "The alternative external table slot has no complete machine-data/relocation proof.";
+    ASSERT_EQ(target.image_read_indexes.size(), 2U)
+        << "Both the exact read-only table slot and failed external slot read must remain in provenance.";
+    bool found_known_relocation = false;
+    bool found_external_unresolved_slot = false;
+    for (const auto read_index : target.image_read_indexes) {
+        ASSERT_LT(read_index, model.machine_data_reads.size());
+        const auto& image_read = model.machine_data_reads[read_index];
+        if (image_read.address == Address{AddressSpaceId{"ram"}, known_slot}) {
+            found_known_relocation =
+                image_read.resolution == SemanticMachineDataReadResolution::absolute_relocation &&
+                image_read.relocation_kind == GlobalDfgRelocationKind::absolute;
+        } else if (image_read.address == Address{AddressSpaceId{"ram"}, external_table + 8U}) {
+            found_external_unresolved_slot =
+                image_read.resolution == SemanticMachineDataReadResolution::unresolved;
+        }
+    }
+    EXPECT_TRUE(found_known_relocation)
+        << "The one known candidate must retain provenance to its exact table relocation.";
+    EXPECT_TRUE(found_external_unresolved_slot)
+        << "The corrupt table's unmapped slot must stay explicit as unresolved image evidence.";
+    EXPECT_TRUE(std::ranges::any_of(model.frontiers, [&](const SemanticFrontier& frontier) {
+        return frontier.reason == "call_target_residual_unknown" &&
+               frontier.occurrence == std::optional<std::uint32_t>{*call_occurrence};
+    })) << "The open dispatch remainder must be visible as an explicit model frontier.";
+    const auto method_manifest = std::ranges::find(
+        model.functions, known_method.function.key, &SemanticFunctionManifest::function);
+    ASSERT_NE(method_manifest, model.functions.end());
+    const auto method_function_index = static_cast<std::uint32_t>(
+        std::distance(model.functions.begin(), method_manifest));
+    EXPECT_TRUE(std::ranges::any_of(model.fields, [&](const SemanticFieldObservation& field) {
+        return field.byte_offset == 0x20 && field.access_width_bytes == 8U && !field.is_write &&
+               field.operation_occurrence < model.occurrences.size() &&
+               model.occurrences[field.operation_occurrence].function_index == method_function_index;
+    })) << "The installed candidate body must retain its own +0x20/8 read even with an open target remainder.";
+
+    const auto telemetry_span = std::ranges::find_if(spans.spans(), [](const auto& span) {
+        return span.name == "class_recovery.build" &&
+               std::ranges::any_of(span.attributes, [](const recode::runtime::telemetry::Field& attribute) {
+                   return attribute.key == "class_recovery.static_dispatch_candidate_count" &&
+                          std::holds_alternative<std::int64_t>(attribute.value) &&
+                          std::get<std::int64_t>(attribute.value) == 1;
+               });
+    });
+    ASSERT_NE(telemetry_span, spans.spans().end())
+        << "The build span should summarize the one known candidate without suppressing its unknown remainder.";
+
+    const std::vector<SemanticReportFunction> report_functions{
+        {dispatcher, *dispatcher_graph,
+         "struct Vehicle { void **vptr; unsigned char reserved[0x18]; unsigned long long payload_0x20; };\n"
+         "extern void **runtime_active_vptr; // The fixture's single mutable vptr slot.\n"
+         "extern void **vehicle_table;\n"
+         "extern void **external_or_corrupt_table;\n"
+         "void dispatch(Vehicle *object, unsigned long long selector) {\n"
+         "    if (selector == 1) runtime_active_vptr = vehicle_table;\n"
+         "    else runtime_active_vptr = external_or_corrupt_table;\n"
+         "    ((void (*)(Vehicle *))runtime_active_vptr[1])(object);\n"
+         "}"},
+        {known_method, *method_graph,
+         "void fx_known_vehicle_method(Vehicle *object) {\n"
+         "    observe64(object->payload_0x20);\n"
+         "}"},
+    };
+    verify_semantic_reports(
+        *global_dfg, "S3_11KnownTableAndExternalVptrAlternativeRemainOpen",
+        "One CALLIND follows an active vptr slot that has two branch-local reaching STOREs. The exact branch points to "
+        "a read-only table whose +0x08 relocation names the installed Vehicle method; the other branch writes an "
+        "external/corrupt table address with no mapped slot bytes. Keep the exact candidate and its receiver-field "
+        "evidence, while retaining an explicit unknown remainder instead of claiming a closed Vehicle target set.",
+        report_functions, model,
+        {"The caller CFG contains both vptr STORE paths and a join before the vptr/table-slot LOADs.",
+         "The known table's exact +0x08 relocation resolves to the sole installed method candidate.",
+         "The external alternative remains unresolved and is represented by `residual_unknown` and a call frontier.",
+         "The known candidate body remains installed and retains its own receiver-relative +0x20/8 read."},
+        {"A known candidate does not prove that all runtime vptr values or call targets are known."},
+        {"The external table address is reported as an installed function target.",
+         "The CALLIND target set is exhaustive or its residual unknown flag is cleared.",
+         "The unresolved branch erases the exact known table relocation or the known method field observation."},
+        {},
+        {{dispatcher.function.key, *(*dispatcher_graph)->call_boundaries.front().target_value,
+          false, (*dispatcher_graph)->graph_version}},
+        {"The raw CFG shows the branch that installs the external table and the branch that installs the known table.",
+         "The call-target occurrence is the shared post-join value, so the two table alternatives cannot be mistaken "
+         "for separate callsites."});
 }
 
 } // namespace recode::services::class_recovery::target_overlay_tests

@@ -107,7 +107,6 @@ flowchart LR
   STATIC_READ_0_0["ram:0xa60008 / 8 byte(s) / absolute relocation"]
   STATIC_READ_0_0 -->|image bytes consumed by LOAD| STATIC_FLOW_0_22
   STATIC_TARGET_0_0(["ram:0xa51000"])
-  STATIC_READ_0_0 --> STATIC_TARGET_0_0
   STATIC_TARGET_0_0 --> STATIC_CALL_0
   STATIC_UNKNOWN_0(["residual unknown target"])
   STATIC_CALL_0 -.-> STATIC_UNKNOWN_0

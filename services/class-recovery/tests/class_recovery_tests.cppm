@@ -1007,7 +1007,6 @@ export [[nodiscard]] std::string render_semantic_model_report(
                 output << "  " << source_id << (exact ? " -->|" : " -.->|") << flow_kind
                        << (exact ? " / must| " : " / may| ") << destination_id << "\n";
             }
-            std::string previous_id;
             for (std::size_t read_ordinal = 0; read_ordinal < target.image_read_indexes.size(); ++read_ordinal) {
                 const auto read_index = target.image_read_indexes[read_ordinal];
                 if (read_index >= model.machine_data_reads.size())
@@ -1019,8 +1018,8 @@ export [[nodiscard]] std::string render_semantic_model_report(
                     std::to_string(read.width_bytes) + " byte(s) / " +
                     std::string{resolution_name(read.resolution)};
                 output << "  " << read_id << "[\"" << read_label << "\"]\n";
-                if (!previous_id.empty())
-                    output << "  " << previous_id << " --> " << read_id << "\n";
+                // Reads in this list represent alternatives encountered while evaluating one expression, not a
+                // temporal chain. Connect each trace only to its LOAD so the report cannot imply read-to-read flow.
                 if (std::ranges::any_of(target.value_flow_edges, [&](const auto& edge) {
                         return edge.source_occurrence == read.load_occurrence ||
                                edge.destination_occurrence == read.load_occurrence;
@@ -1029,7 +1028,6 @@ export [[nodiscard]] std::string render_semantic_model_report(
                                          std::to_string(read.load_occurrence);
                     output << "  " << read_id << " -->|image bytes consumed by LOAD| " << load_id << "\n";
                 }
-                previous_id = read_id;
             }
             for (std::size_t candidate_index = 0;
                  candidate_index < target.candidate_entries.size(); ++candidate_index) {
@@ -1037,14 +1035,10 @@ export [[nodiscard]] std::string render_semantic_model_report(
                                           std::to_string(candidate_index);
                 output << "  " << candidate_id << "([\"" <<
                     recode::core::format_address(target.candidate_entries[candidate_index]) << "\"])\n";
-                if (!previous_id.empty())
-                    output << "  " << previous_id << " --> " << candidate_id << "\n";
                 output << "  " << candidate_id << " --> " << call_id << "\n";
             }
             if (target.residual_unknown) {
                 const auto unknown_id = "STATIC_UNKNOWN_" + std::to_string(call_index);
-                if (target.candidate_entries.empty() && !previous_id.empty())
-                    output << "  " << previous_id << " -->|target expression unresolved| " << call_id << "\n";
                 output << "  " << unknown_id << "([\"residual unknown target\"])\n  " << call_id
                        << " -.-> " << unknown_id << "\n";
             }

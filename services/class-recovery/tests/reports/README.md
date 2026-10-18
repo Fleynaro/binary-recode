@@ -78,6 +78,11 @@ Markdown golden snapshot comparison.
   the global slot. Both target candidates and residual uncertainty remain visible; the current memory table has no
   must discriminator state after dispatch. The raw CFG and target-PHI traversal are under
   [global_dfg/control_flow/](global_dfg/control_flow/).
+- [Known-table/external-vptr report](semantic_model/S3_11KnownTableAndExternalVptrAlternativeRemainOpen.md) branches
+  between a read-only table relocation and an unmapped external table before one CALLIND. It retains the single known
+  method and its +0x20/8 observation, while keeping the external slot read and residual target uncertainty explicit.
+  The paired [raw control-flow report](global_dfg/control_flow/S3_11KnownTableAndExternalVptrAlternativeRemainOpen.md)
+  shows both vptr STORE routes and the shared post-join target expression.
 - [Exceptional and no-return transfer report](semantic_model/ExceptionalAndNoReturnTransfersKeepPathsSeparate.md)
   distinguishes a call's normal return edge from its provider-supplied exceptional handler edge, then shows that code
   after a direct call to an installed `no_return` callee is unreachable, even though machine `FlowInfo` allows a

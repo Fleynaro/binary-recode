@@ -231,6 +231,12 @@ documentation-only oracles and are never passed to the analyzer.
   The fixture proves that the historical tag guard and payload field remain visible, while no complete must-current
   tag fact crosses the open call effect. It emits paired semantic-model/raw-DFG reports and traverses both the tag
   value and indirect-target PHI.
+- `ClassRecoveryStaticDispatchIntegration.KnownTableAndExternalVptrAlternativeRemainOpen` joins two branch-local
+  stores to one active vptr slot before a single CALLIND. A read-only table relocation yields one known installed
+  method while an unmapped external table slot remains unresolved. Assertions require both image-read records, the
+  known method's +0x20/8 field, an explicit residual target frontier, and the bounded build-span candidate count.
+  Its paired reports preserve the CFG split, target-expression flow, exact relocation, unresolved read, and open target
+  remainder.
 - ClassRecoveryControlTransferIntegration.ExceptionalAndNoReturnTransfersKeepPathsSeparate supplies a typed exception
   handler edge beside a normal call return, then calls a callee whose `FunctionSnapshot::no_return` fact is true while
   the machine `FlowInfo` still permits fallthrough. It checks the exception predicate remains unknown, the graph
