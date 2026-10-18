@@ -7,8 +7,8 @@ Automatic discovery indexes an exact copied input and its computed increment as 
 | Item | Value |
 |---|---|
 | Program identity | `automatic-value-fixture-v1` |
-| Model identity | `psm-model-sha256-v19-18441cb1bd664409ebc2f3a20d18b0a021a784c20e40e76493e24843874f9a0a` |
-| Rule set | `program-semantic-model.rules.v18` |
+| Model identity | `psm-model-sha256-v19-f7084fb80884cfb11c9cd3b8dd7561fa5fe3942b20c05db9443bfae18b5ece43` |
+| Rule set | `program-semantic-model.rules.v19` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -16,7 +16,7 @@ Automatic discovery indexes an exact copied input and its computed increment as 
 | Memory accesses / transparent queries | 0 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 5 / 0 / 2 / 0 |
+| Relations / fields / type uses / frontiers | 5 / 0 / 4 / 0 |
 | Source instructions / exact encodings / observed bytes | 1 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -121,6 +121,8 @@ Each row records a machine-supported interpretation use. Pointer rows constrain 
 |---|---|---:|---|---|---|
 | `O4 (counter_update / V2)` | integer | 32 bits | must | - | `O1 (counter_update / op2)` |
 | `O3 (counter_update / V1)` | integer | 32 bits | must | - | `O1 (counter_update / op2)` |
+| `O5 (counter_update / V3)` | integer | 32 bits | must | - | `O2 (counter_update / op3)` |
+| `O6 (counter_update / V4)` | integer | 32 bits | must | - | `O0 (counter_update / op1)` |
 
 ## Typed guard atoms
 

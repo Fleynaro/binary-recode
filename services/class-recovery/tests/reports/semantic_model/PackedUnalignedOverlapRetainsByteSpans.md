@@ -7,8 +7,8 @@ A little-endian packed wire view retains each unaligned byte span even when a wi
 | Item | Value |
 |---|---|
 | Program identity | `S1.12_packed_wire_and_overlap_views_v1` |
-| Model identity | `psm-model-sha256-v19-1289393c2c236412e12708c6587f1bd727cb018e61aad2c7e1b273e3720cf017` |
-| Rule set | `program-semantic-model.rules.v18` |
+| Model identity | `psm-model-sha256-v19-aedd6d8d73768aeed00bb898168681af60b16eb84bf501b7ba43e9d31f011683` |
+| Rule set | `program-semantic-model.rules.v19` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -16,7 +16,7 @@ A little-endian packed wire view retains each unaligned byte span even when a wi
 | Memory accesses / transparent queries | 8 / 1 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 94 / 9 / 62 / 0 |
+| Relations / fields / type uses / frontiers | 94 / 9 / 65 / 0 |
 | Source instructions / exact encodings / observed bytes | 4 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -304,6 +304,9 @@ Each row records a machine-supported interpretation use. Pointer rows constrain 
 | `O70 (fx_union_views / V6)` | integer | 32 bits | must | - | `O57 (fx_union_views / op8)` |
 | `O75 (fx_union_views / V11)` | floating point | 64 bits | must | - | `O62 (fx_union_views / op13)` |
 | `O74 (fx_union_views / V10)` | floating point | 64 bits | must | - | `O62 (fx_union_views / op13)` |
+| `O42 (fx_packed_read / V21)` | integer | 64 bits | must | - | `O20 (fx_packed_read / op21)` |
+| `O72 (fx_union_views / V8)` | integer | 64 bits | must | - | `O58 (fx_union_views / op9)` |
+| `O76 (fx_union_views / V12)` | floating point | 64 bits | must | - | `O63 (fx_union_views / op14)` |
 | `O66 (fx_union_views / V2)` | data pointer | 64 bits | must | C9 / `(true && register:16:8 == const:0:8)` | `O52 (fx_union_views / op3)` |
 | `O66 (fx_union_views / V2)` | data pointer | 64 bits | must | C10 / `((true && register:16:8 != const:0:8)) && ((true && register:16:8 == const:0:8))` | `O52 (fx_union_views / op3)` |
 | `O68 (fx_union_views / V4)` | data pointer | 64 bits | must | C12 / `(true && register:16:8 == const:0:8)` | `O54 (fx_union_views / op5)` |

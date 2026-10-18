@@ -7,8 +7,8 @@ This machine-only program walks nullable World head/last pointers through a boun
 | Item | Value |
 |---|---|
 | Program identity | `s1-10-nullable-recursive-links-v1` |
-| Model identity | `psm-model-sha256-v19-33649aae563e91f7133bed024fbbdfa22965e61d7434c2f53ca3d162840262b4` |
-| Rule set | `program-semantic-model.rules.v18` |
+| Model identity | `psm-model-sha256-v19-a03b08733e4fcdd14ccfd97ef5d5f31cd1e98d8acbf9ba44b4c2aa6597b30a38` |
+| Rule set | `program-semantic-model.rules.v19` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

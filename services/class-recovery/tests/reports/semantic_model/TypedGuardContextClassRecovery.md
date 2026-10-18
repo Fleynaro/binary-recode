@@ -7,8 +7,8 @@ Two functions use the same tag comparison text. The model must retain the actual
 | Item | Value |
 |---|---|
 | Program identity | `typed-guard-context-fixture-v1` |
-| Model identity | `psm-model-sha256-v19-5ef7c18a59040cb45bab19215887f1dca1f35872e1929d46fdaac81fefee0731` |
-| Rule set | `program-semantic-model.rules.v18` |
+| Model identity | `psm-model-sha256-v19-9b4226e19960b353be46cf7289e6eae8ae40786fa496f0a42fc3af2a4b80fda4` |
+| Rule set | `program-semantic-model.rules.v19` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | complete |

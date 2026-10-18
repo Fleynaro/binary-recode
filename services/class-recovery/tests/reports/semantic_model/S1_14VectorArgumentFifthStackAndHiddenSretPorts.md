@@ -7,8 +7,8 @@ A custom, explicit machine profile carries a whole XMM0 vector argument and its 
 | Item | Value |
 |---|---|
 | Program identity | `s1_14_explicit_abi_ports_v1` |
-| Model identity | `psm-model-sha256-v19-51d17551e4be5ac31f9638fdf29863ff50f6f42a0d1595568b0477e0108427b8` |
-| Rule set | `program-semantic-model.rules.v18` |
+| Model identity | `psm-model-sha256-v19-2cd4209105f35df70ae549fa0e4ab96cc66353312e98c69e4900fb808bcb40cf` |
+| Rule set | `program-semantic-model.rules.v19` |
 | Global DFG target epoch | 8 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -16,7 +16,7 @@ A custom, explicit machine profile carries a whole XMM0 vector argument and its 
 | Memory accesses / transparent queries | 6 / 2 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 4 / 1 |
-| Relations / fields / type uses / frontiers | 101 / 6 / 51 / 0 |
+| Relations / fields / type uses / frontiers | 101 / 6 / 55 / 0 |
 | Source instructions / exact encodings / observed bytes | 16 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -539,6 +539,10 @@ Each row records a machine-supported interpretation use. Pointer rows constrain 
 | `O97 (s1_14_fifth_stack_callee / V2)` | data pointer | 64 bits | may | C3 / `true` | `O94 (s1_14_fifth_stack_callee / op4)` |
 | `O62 (s1_14_hidden_sret_and_receiver_caller / V2)` | data pointer | 64 bits | may | C7 / `callsite(psm-function-sha256-v1-c938f7e0eb4cad46d1b8b84fb185674f4dc4402df3166dc0e002625e35bf8a3b,op=6) && (target(s1_14_hidden_sret_callee@ram:10822912) && true)` | `O58 (s1_14_hidden_sret_and_receiver_caller / op6)` |
 | `O18 (s1_14_hidden_sret_callee / V4)` | data pointer | 64 bits | may | C1 / `true` | `O13 (s1_14_hidden_sret_callee / op5)` |
+| `O62 (s1_14_hidden_sret_and_receiver_caller / V2)` | integer | 64 bits | may | C7 / `callsite(psm-function-sha256-v1-c938f7e0eb4cad46d1b8b84fb185674f4dc4402df3166dc0e002625e35bf8a3b,op=6) && (target(s1_14_hidden_sret_callee@ram:10822912) && true)` | `O58 (s1_14_hidden_sret_and_receiver_caller / op6)` |
+| `O30 (s1_14_vector_argument_caller / V2)` | vector value | 128 bits | may | C4 / `callsite(psm-function-sha256-v1-63203c2962642a262d40f2c121f5c9d3d77453e47744c76873f83f662217de49,op=2) && (true)` | `O26 (s1_14_vector_argument_caller / op1)` |
+| `O80 (s1_14_vector_argument_callee / V1)` | vector value | 128 bits | may | C4 / `callsite(psm-function-sha256-v1-63203c2962642a262d40f2c121f5c9d3d77453e47744c76873f83f662217de49,op=2) && (true)` | `O74 (s1_14_vector_argument_callee / op1)` |
+| `O61 (s1_14_hidden_sret_and_receiver_caller / V1)` | integer | 64 bits | may | C7 / `callsite(psm-function-sha256-v1-c938f7e0eb4cad46d1b8b84fb185674f4dc4402df3166dc0e002625e35bf8a3b,op=6) && (target(s1_14_hidden_sret_callee@ram:10822912) && true)` | `O58 (s1_14_hidden_sret_and_receiver_caller / op6)` |
 | `O15 (s1_14_hidden_sret_callee / V1)` | data pointer | 64 bits | may | C6 / `callsite(psm-function-sha256-v1-c938f7e0eb4cad46d1b8b84fb185674f4dc4402df3166dc0e002625e35bf8a3b,op=6) && (true)` | `O9 (s1_14_hidden_sret_callee / op1)` |
 | `O16 (s1_14_hidden_sret_callee / V2)` | data pointer | 64 bits | may | C6 / `callsite(psm-function-sha256-v1-c938f7e0eb4cad46d1b8b84fb185674f4dc4402df3166dc0e002625e35bf8a3b,op=6) && (true)` | `O11 (s1_14_hidden_sret_callee / op3)` |
 | `O98 (s1_14_fifth_stack_callee / V3)` | data pointer | 64 bits | may | C5 / `callsite(psm-function-sha256-v1-99d03bef8df250dbea8f580a33adfe10f2c9d62b8b4bc6f6e8f6d3c56b30df0b,op=4) && (true)` | `O93 (s1_14_fifth_stack_callee / op3)` |

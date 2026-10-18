@@ -7,8 +7,8 @@ Retain a fully mapped image with an unresolved relocation while withholding a re
 | Item | Value |
 |---|---|
 | Program identity | `unknown-relocation-image-set-v1` |
-| Model identity | `psm-model-sha256-v19-6a193c012e51174aaee74421e2ff5d0000ac707ed2a8b4d134ea33d181e9aa8b` |
-| Rule set | `program-semantic-model.rules.v18` |
+| Model identity | `psm-model-sha256-v19-2b26b510517d51beb00157d1f2d14e65c1126503e182ae58ecaa4c4324be98fe` |
+| Rule set | `program-semantic-model.rules.v19` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | complete |
@@ -16,7 +16,7 @@ Retain a fully mapped image with an unresolved relocation while withholding a re
 | Memory accesses / transparent queries | 0 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 5 / 0 / 2 / 0 |
+| Relations / fields / type uses / frontiers | 5 / 0 / 4 / 0 |
 | Source instructions / exact encodings / observed bytes | 1 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -185,6 +185,8 @@ Each row records a machine-supported interpretation use. Pointer rows constrain 
 |---|---|---:|---|---|---|
 | `O4 (counter_update / V2)` | integer | 32 bits | must | - | `O1 (counter_update / op2)` |
 | `O3 (counter_update / V1)` | integer | 32 bits | must | - | `O1 (counter_update / op2)` |
+| `O5 (counter_update / V3)` | integer | 32 bits | must | - | `O2 (counter_update / op3)` |
+| `O6 (counter_update / V4)` | integer | 32 bits | must | - | `O0 (counter_update / op1)` |
 
 ## Typed guard atoms
 

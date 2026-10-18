@@ -1716,7 +1716,7 @@ struct ProgramSemanticModel final {
     /// Global DFG machine-image revision used by image reads and virtual-target hypotheses.
     std::uint64_t machine_data_snapshot_version{};
     /// Versioned analyzer rule vocabulary used to create this model's derived relations.
-    std::string rule_set_version{"program-semantic-model.rules.v18"};
+    std::string rule_set_version{"program-semantic-model.rules.v19"};
     /// Canonically ordered external lifetime summaries that were part of this model's explicit analysis inputs.
     std::vector<SemanticExternalLifetimeEffectContract> external_lifetime_effect_contracts;
     /// Separate build provenance; absent only for legacy snapshots and excluded from the semantic-fact model ID.

@@ -2852,11 +2852,19 @@ export [[nodiscard]] std::optional<std::string> schema_v28_snapshot_from_v29(std
         return snapshot;
     if (!erase_json_property(snapshot, "region_displacement"))
         return std::nullopt;
-    const auto rules_marker = snapshot.find("\"rule_set_version\":\"program-semantic-model.rules.v18\"");
+    constexpr std::string_view current_rules_marker{
+        "\"rule_set_version\":\"program-semantic-model.rules.v19\""};
+    constexpr std::string_view previous_rules_marker{
+        "\"rule_set_version\":\"program-semantic-model.rules.v18\""};
+    auto rules_marker = snapshot.find(current_rules_marker);
+    auto source_rules_marker = current_rules_marker;
+    if (rules_marker == std::string::npos) {
+        rules_marker = snapshot.find(previous_rules_marker);
+        source_rules_marker = previous_rules_marker;
+    }
     if (rules_marker == std::string::npos)
         return std::nullopt;
-    snapshot.replace(rules_marker,
-                     std::string_view{"\"rule_set_version\":\"program-semantic-model.rules.v18\""}.size(),
+    snapshot.replace(rules_marker, source_rules_marker.size(),
                      "\"rule_set_version\":\"program-semantic-model.rules.v17\"");
     const auto marker = snapshot.find(schema_marker);
     snapshot.replace(marker, schema_marker.size(), "\"schema\":28");
@@ -3809,10 +3817,10 @@ TEST(ClassRecoverySnapshotTest, RejectsSnapshotsWithoutRuleSetIdentity) {
 
     auto encoded_without_rule_set = *encoded;
     const auto rule_set_field = encoded_without_rule_set.find(
-        "\"rule_set_version\":\"program-semantic-model.rules.v18\"");
+        "\"rule_set_version\":\"program-semantic-model.rules.v19\"");
     ASSERT_NE(rule_set_field, std::string::npos) << "The current snapshot must serialize its rule vocabulary.";
     encoded_without_rule_set.replace(
-        rule_set_field, std::string_view{"\"rule_set_version\":\"program-semantic-model.rules.v18\""}.size(),
+        rule_set_field, std::string_view{"\"rule_set_version\":\"program-semantic-model.rules.v19\""}.size(),
         "\"rule_set_version\":\"\"");
     EXPECT_FALSE(service->decode_snapshot(encoded_without_rule_set))
         << "A snapshot with no declared rule-set version cannot safely identify its derived facts.";

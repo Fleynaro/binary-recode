@@ -50,6 +50,8 @@ semantic model.
   matched call arguments/returns, and explicit callback bindings. Facts retain invocation context and weakest
   transfer certainty; computed dependencies and partial bit lanes never establish identity. The bounded walk reports
   context mismatches, evidence counts, and depth frontiers through aggregate OpenTelemetry telemetry.
+- The rule set advances to v19 because contextual type-flow facts change the generated model; model identity v17
+  separates these outputs from v18 snapshots while older v18 generations retain their prior identity rules.
 - The service obtains one revision-pinned Global DFG machine-data manifest per build. It stores exact and
   relocation-normalized region digests, maps complete ranges and relocation endpoints to module RVAs when possible,
   records absolute fallbacks, and derives a module image ID only after every byte in the provider-declared image range

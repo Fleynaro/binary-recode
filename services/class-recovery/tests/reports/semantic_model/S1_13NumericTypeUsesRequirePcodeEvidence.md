@@ -7,8 +7,8 @@ Scalar type candidates come from typed Low P-code uses. Signed and unsigned comp
 | Item | Value |
 |---|---|
 | Program identity | `S1.13_scalar_type_uses_v1` |
-| Model identity | `psm-model-sha256-v19-44e31c834cf5e01c7c84d6df653ae20b1f6d4abf57629c44efc3b3102bbc4377` |
-| Rule set | `program-semantic-model.rules.v18` |
+| Model identity | `psm-model-sha256-v19-4adac58adbc33ee9807f7a3c5edecd69b116858329f9d81cc6115fc50a5217ff` |
+| Rule set | `program-semantic-model.rules.v19` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -16,7 +16,7 @@ Scalar type candidates come from typed Low P-code uses. Signed and unsigned comp
 | Memory accesses / transparent queries | 7 / 1 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 1 / 1 |
-| Relations / fields / type uses / frontiers | 110 / 11 / 50 / 0 |
+| Relations / fields / type uses / frontiers | 110 / 11 / 52 / 0 |
 | Source instructions / exact encodings / observed bytes | 5 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -243,7 +243,7 @@ Content interpretations are machine-use candidates attached to the field's logic
 | G0 | 16 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C11: (true && value:v8[unique:slot7:8] != const:0:8))<br/>data pointer (64 bits, must, C1: (true && value:v8[unique:slot7:8] != const:0:8))<br/>data pointer (unspecified width, must, C0: true) | `true` | must | machine observation |
 | G1 | 4 | 4 bytes | whole access |  | read | integer (32 bits, must) | `(true && value:v8[unique:slot7:8] != const:0:8)` | must | machine observation |
 | G2 | 48 | 16 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
-| G3 | 32 | 16 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
+| G3 | 32 | 16 bytes | whole access |  | read | vector value (128 bits, may, C5: callsite(psm-function-sha256-v1-586088f35188d36bb421f368d6b76a09d016fd97817e90fd11085db30bf93a57,op=3) && (target(fx_vector_source@ram:8601600))) | `true` | must | machine observation |
 | G3 | 32 | 16 bytes | [0,32) |  | read | floating point (32 logical bits, must) | `true` | may | machine observation |
 | G3 | 32 | 16 bytes | [0,32) |  | read | floating point (32 logical bits, must) | `true` | must | machine observation |
 | G3 | 32 | 16 bytes | [32,64) |  | read | integer (32 logical bits, must) | `true` | may | machine observation |
@@ -258,7 +258,7 @@ Shapes deduplicate identical machine-observed slot signatures for downstream ana
 | S0 | G0 | 4 | yes | +0x0/4B / R / integer<br>+0x4/4B / R / floating point<br>+0x8/8B / R / floating point<br>+0x10/8B / R / data pointer | F0, F1, F2, F3 |
 | S1 | G1 | 1 | yes | +0x4/4B / R / integer | F4 |
 | S2 | G2 | 1 | yes | +0x30/16B / R | F5 |
-| S3 | G3 | 3 | yes | +0x20/16B / R<br>+0x20/16B bits[0,32) / R / floating point<br>+0x20/16B bits[32,64) / R / integer | F6, F7, F8, F9, F10 |
+| S3 | G3 | 3 | yes | +0x20/16B / R / vector value<br>+0x20/16B bits[0,32) / R / floating point<br>+0x20/16B bits[32,64) / R / integer | F6, F7, F8, F9, F10 |
 
 ## Object origin evidence
 
@@ -337,6 +337,8 @@ Each row records a machine-supported interpretation use. Pointer rows constrain 
 | `O59 (fx_numeric_simd / V2)` | data pointer | 64 bits | may | C2 / `true` | `O50 (fx_numeric_simd / op2)` |
 | `O89 (fx_vector_source / V8)` | data pointer | 64 bits | may | C3 / `true` | `O75 (fx_vector_source / op2)` |
 | `O66 (fx_numeric_simd / V9)` | data pointer | 64 bits | may | C2 / `true` | `O50 (fx_numeric_simd / op2)` |
+| `O83 (fx_vector_source / V2)` | vector value | 128 bits | may | C5 / `callsite(psm-function-sha256-v1-586088f35188d36bb421f368d6b76a09d016fd97817e90fd11085db30bf93a57,op=3) && (target(fx_vector_source@ram:8601600))` | `O80 (fx_vector_source / op7)` |
+| `O61 (fx_numeric_simd / V4)` | vector value | 128 bits | may | C5 / `callsite(psm-function-sha256-v1-586088f35188d36bb421f368d6b76a09d016fd97817e90fd11085db30bf93a57,op=3) && (target(fx_vector_source@ram:8601600))` | `O52 (fx_numeric_simd / op4)` |
 | `O34 (fx_numeric_uses / V15)` | data pointer | 64 bits | must | C11 / `(true && value:v8[unique:slot7:8] != const:0:8)` | `O16 (fx_numeric_uses / op17)` |
 | `O27 (fx_numeric_uses / V8)` | data pointer | 64 bits | must | C11 / `(true && value:v8[unique:slot7:8] != const:0:8)` | `O16 (fx_numeric_uses / op17)` |
 | `O59 (fx_numeric_simd / V2)` | data pointer | 64 bits | may | C4 / `callsite(psm-function-sha256-v1-586088f35188d36bb421f368d6b76a09d016fd97817e90fd11085db30bf93a57,op=3) && (true)` | `O49 (fx_numeric_simd / op1)` |

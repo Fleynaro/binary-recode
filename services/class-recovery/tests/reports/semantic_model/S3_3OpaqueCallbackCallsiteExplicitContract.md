@@ -7,8 +7,8 @@ A provider installs one explicit relation between the first registry call and on
 | Item | Value |
 |---|---|
 | Program identity | `S3.3_opaque_callback_registry` |
-| Model identity | `psm-model-sha256-v19-eadd070ee442e0d02bb78c9913eb2a26a04ce421d3924f7402e251de2d0e405e` |
-| Rule set | `program-semantic-model.rules.v18` |
+| Model identity | `psm-model-sha256-v19-47ce3e210c8cfb31c12c9c523b759b6773e050e4661baf5799cc1eb737e8319c` |
+| Rule set | `program-semantic-model.rules.v19` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ A provider installs one explicit relation between the first registry call and on
 | Memory accesses / transparent queries | 1 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 3 / 0 |
-| Relations / fields / type uses / frontiers | 24 / 1 / 29 / 3 |
+| Relations / fields / type uses / frontiers | 24 / 1 / 32 / 3 |
 | Source instructions / exact encodings / observed bytes | 15 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -263,6 +263,9 @@ Each row records a machine-supported interpretation use. Pointer rows constrain 
 | `O40 (registered_callback_machine / V8)` | data pointer | 64 bits | hypothesis | C0 / `(true && register:16:4 == const:1:4)` | `O11 (opaque_callback_registry_registration_machine / op5)` |
 | `O22 (opaque_callback_registry_registration_machine / V7)` | data pointer | 64 bits | hypothesis | - | `O7 (opaque_callback_registry_registration_machine / op1)` |
 | `O22 (opaque_callback_registry_registration_machine / V7)` | data pointer | 64 bits | hypothesis | C0 / `(true && register:16:4 == const:1:4)` | `O7 (opaque_callback_registry_registration_machine / op1)` |
+| `O4 (opaque_event_dispatch_machine / V2)` | integer | 32 bits | hypothesis | - | `O1 (opaque_event_dispatch_machine / op2)` |
+| `O3 (opaque_event_dispatch_machine / V1)` | integer | 32 bits | hypothesis | - | `O0 (opaque_event_dispatch_machine / op1)` |
+| `O36 (registered_callback_machine / V4)` | integer | 32 bits | hypothesis | - | `O1 (opaque_event_dispatch_machine / op2)` |
 | `O34 (registered_callback_machine / V2)` | data pointer | 64 bits | must | C2 / `(true && register:16:4 == const:1:4)` | `O30 (registered_callback_machine / op4)` |
 | `O34 (registered_callback_machine / V2)` | data pointer | 64 bits | hypothesis | C1 / `(true && register:16:4 == const:1:4)` | `O30 (registered_callback_machine / op4)` |
 | `O40 (registered_callback_machine / V8)` | data pointer | 64 bits | must | C2 / `(true && register:16:4 == const:1:4)` | `O30 (registered_callback_machine / op4)` |

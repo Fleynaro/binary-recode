@@ -7,8 +7,8 @@ A covariant-return thunk converts a derived pointer to a secondary-base view. Th
 | Item | Value |
 |---|---|
 | Program identity | `covariant-null-preserving-return-v1` |
-| Model identity | `psm-model-sha256-v19-47ad6b6a6a0d6b699dc404cd4a5074baf1a6dd4be6389c69e7b7af71933002e1` |
-| Rule set | `program-semantic-model.rules.v18` |
+| Model identity | `psm-model-sha256-v19-5de65e802d654f8477be560dc8becd49e8000621781803150c576d1ef23289df` |
+| Rule set | `program-semantic-model.rules.v19` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -16,7 +16,7 @@ A covariant-return thunk converts a derived pointer to a secondary-base view. Th
 | Memory accesses / transparent queries | 1 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 1 / 2 |
-| Relations / fields / type uses / frontiers | 33 / 1 / 25 / 0 |
+| Relations / fields / type uses / frontiers | 33 / 1 / 32 / 0 |
 | Source instructions / exact encodings / observed bytes | 7 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -259,6 +259,13 @@ Each row records a machine-supported interpretation use. Pointer rows constrain 
 | `O32 (covariant_derived_implementation / V1)` | data pointer | 64 bits | may | C1 / `callsite(psm-function-sha256-v1-6139e52a892ddae15059b175c10b183e457fcc14821ee4ab66b527a9e0c1eea8,op=1) && (target(covariant_derived_implementation@ram:13762560))` | `O0 (covariant_secondary_base_return_thunk / op1)` |
 | `O22 (covariant_secondary_base_return_caller / V1)` | data pointer | 64 bits | may | C0 / `true` | `O19 (covariant_secondary_base_return_caller / op3)` |
 | `O33 (covariant_derived_implementation / V2)` | data pointer | 64 bits | may | C1 / `callsite(psm-function-sha256-v1-6139e52a892ddae15059b175c10b183e457fcc14821ee4ab66b527a9e0c1eea8,op=1) && (target(covariant_derived_implementation@ram:13762560))` | `O30 (covariant_derived_implementation / op1)` |
+| `O32 (covariant_derived_implementation / V1)` | integer | 64 bits | may | C1 / `callsite(psm-function-sha256-v1-6139e52a892ddae15059b175c10b183e457fcc14821ee4ab66b527a9e0c1eea8,op=1) && (target(covariant_derived_implementation@ram:13762560))` | `O0 (covariant_secondary_base_return_thunk / op1)` |
+| `O11 (covariant_secondary_base_return_thunk / V4)` | integer | 64 bits | must | - | `O6 (covariant_secondary_base_return_thunk / op7)` |
+| `O33 (covariant_derived_implementation / V2)` | integer | 64 bits | may | C1 / `callsite(psm-function-sha256-v1-6139e52a892ddae15059b175c10b183e457fcc14821ee4ab66b527a9e0c1eea8,op=1) && (target(covariant_derived_implementation@ram:13762560))` | `O30 (covariant_derived_implementation / op1)` |
+| `O8 (covariant_secondary_base_return_thunk / V1)` | integer | 64 bits | may | C1 / `callsite(psm-function-sha256-v1-6139e52a892ddae15059b175c10b183e457fcc14821ee4ab66b527a9e0c1eea8,op=1) && (target(covariant_derived_implementation@ram:13762560))` | `O0 (covariant_secondary_base_return_thunk / op1)` |
+| `O22 (covariant_secondary_base_return_caller / V1)` | integer | 64 bits | may | C2 / `callsite(psm-function-sha256-v1-bb418738e99a207f4112a7f173bbb83a0d1d30a9cef5fe05652576434e5e48e7,op=1) && ((target(covariant_secondary_base_return_thunk@ram:13766656) && (true && value:v1[register:0:8] != const:0:8)))` | `O17 (covariant_secondary_base_return_caller / op1)` |
+| `O11 (covariant_secondary_base_return_thunk / V4)` | integer | 64 bits | may | C2 / `callsite(psm-function-sha256-v1-bb418738e99a207f4112a7f173bbb83a0d1d30a9cef5fe05652576434e5e48e7,op=1) && ((target(covariant_secondary_base_return_thunk@ram:13766656) && (true && value:v1[register:0:8] != const:0:8)))` | `O17 (covariant_secondary_base_return_caller / op1)` |
+| `O10 (covariant_secondary_base_return_thunk / V3)` | integer | 64 bits | may | C2 / `callsite(psm-function-sha256-v1-bb418738e99a207f4112a7f173bbb83a0d1d30a9cef5fe05652576434e5e48e7,op=1) && ((target(covariant_secondary_base_return_thunk@ram:13766656) && (true && value:v1[register:0:8] != const:0:8)))` | `O6 (covariant_secondary_base_return_thunk / op7)` |
 | `O23 (covariant_secondary_base_return_caller / V2)` | data pointer | 64 bits | may | C2 / `callsite(psm-function-sha256-v1-bb418738e99a207f4112a7f173bbb83a0d1d30a9cef5fe05652576434e5e48e7,op=1) && ((target(covariant_secondary_base_return_thunk@ram:13766656) && (true && value:v1[register:0:8] != const:0:8)))` | `O18 (covariant_secondary_base_return_caller / op2)` |
 | `O23 (covariant_secondary_base_return_caller / V2)` | data pointer | 64 bits | may | C3 / `callsite(psm-function-sha256-v1-bb418738e99a207f4112a7f173bbb83a0d1d30a9cef5fe05652576434e5e48e7,op=1) && ((target(covariant_secondary_base_return_thunk@ram:13766656) && (((true && value:v1[register:0:8] != const:0:8) &#124;&#124; (true && value:v1[register:0:8] == const:0:8)) && value:v1[register:0:8] == const:0:8 && target(covariant_derived_implementation@ram:13762560))))` | `O18 (covariant_secondary_base_return_caller / op2)` |
 | `O8 (covariant_secondary_base_return_thunk / V1)` | data pointer | 64 bits | may | C5 / `(callsite(psm-function-sha256-v1-6139e52a892ddae15059b175c10b183e457fcc14821ee4ab66b527a9e0c1eea8,op=1) && (target(covariant_derived_implementation@ram:13762560))) && ((true && value:v1[register:0:8] != const:0:8))` | `O5 (covariant_secondary_base_return_thunk / op6)` |

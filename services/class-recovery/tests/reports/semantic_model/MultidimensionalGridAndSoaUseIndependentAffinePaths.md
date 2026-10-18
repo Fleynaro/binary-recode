@@ -7,8 +7,8 @@ A bounded 16-byte AoS record uses an exact zero-extended shift; a wrapping 32-bi
 | Item | Value |
 |---|---|
 | Program identity | `s1-11-aos-grid-soa-strength-reduced-v3` |
-| Model identity | `psm-model-sha256-v19-1e436a9955850648908391727e8e712fd3c40144239ec42a1b906380146e0dba` |
-| Rule set | `program-semantic-model.rules.v18` |
+| Model identity | `psm-model-sha256-v19-a1944aec3bddd4b02c4c198f1205e56841164fa5cc4a06262e8e74b764d6f9b9` |
+| Rule set | `program-semantic-model.rules.v19` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |

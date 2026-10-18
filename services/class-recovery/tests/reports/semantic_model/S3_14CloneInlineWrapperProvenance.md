@@ -7,8 +7,8 @@ Two address-distinct functions contain cloned Low P-code field readers. A third 
 | Item | Value |
 |---|---|
 | Program identity | `S3.14_clone_inline_wrapper_provenance` |
-| Model identity | `psm-model-sha256-v19-57d3d69001df56c2f91757ce8ab0ce2c6c72f15d5e23e1893ce5ab35c6682500` |
-| Rule set | `program-semantic-model.rules.v18` |
+| Model identity | `psm-model-sha256-v19-88ef33334202674fe66856de14a3b6d2d69046c77de2aa002d61a42bc6aea906` |
+| Rule set | `program-semantic-model.rules.v19` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

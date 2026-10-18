@@ -7,8 +7,8 @@ The indirect dispatcher reads an instance vptr, follows its table pointer to a c
 | Item | Value |
 |---|---|
 | Program identity | `S3.6_vtable_slot_offset_vs_instance_field` |
-| Model identity | `psm-model-sha256-v19-72d0924fe9cbc9867eba7f003d1d4163ca11f90235c6947ee303130841523c6f` |
-| Rule set | `program-semantic-model.rules.v18` |
+| Model identity | `psm-model-sha256-v19-b8cb36dd10c079b1901296a5d2009139cae69af0415aabc9258f28efe4f25160` |
+| Rule set | `program-semantic-model.rules.v19` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ The indirect dispatcher reads an instance vptr, follows its table pointer to a c
 | Memory accesses / transparent queries | 3 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 1 / 0 |
-| Relations / fields / type uses / frontiers | 27 / 3 / 14 / 1 |
+| Relations / fields / type uses / frontiers | 27 / 3 / 15 / 1 |
 | Source instructions / exact encodings / observed bytes | 11 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -266,6 +266,7 @@ Each row records a machine-supported interpretation use. Pointer rows constrain 
 | `O9 (table_slot_offset_collision_method / V5)` | data pointer | 64 bits | may | C2 / `callsite(psm-function-sha256-v1-4370e57acd06e85510ae32b6b519c27c29d66dea4bca5245f869e45067b1d39a,op=5) && (true)` | `O17 (table_slot_offset_collision_dispatcher / op5)` |
 | `O5 (table_slot_offset_collision_method / V1)` | data pointer | 64 bits | may | C0 / `true` | `O1 (table_slot_offset_collision_method / op2)` |
 | `O9 (table_slot_offset_collision_method / V5)` | data pointer | 64 bits | may | C0 / `true` | `O1 (table_slot_offset_collision_method / op2)` |
+| `O8 (table_slot_offset_collision_method / V4)` | integer | 64 bits | must | - | `O3 (table_slot_offset_collision_method / op4)` |
 | `O5 (table_slot_offset_collision_method / V1)` | data pointer | 64 bits | may | C2 / `callsite(psm-function-sha256-v1-4370e57acd06e85510ae32b6b519c27c29d66dea4bca5245f869e45067b1d39a,op=5) && (true)` | `O0 (table_slot_offset_collision_method / op1)` |
 | `O19 (table_slot_offset_collision_dispatcher / V1)` | data pointer | unspecified | must | C1 / `true` | `O13 (table_slot_offset_collision_dispatcher / op1)` |
 

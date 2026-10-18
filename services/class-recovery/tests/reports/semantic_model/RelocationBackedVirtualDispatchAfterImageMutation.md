@@ -7,8 +7,8 @@ The exact vtable-slot relocation now names method B. Rebuilding the semantic mod
 | Item | Value |
 |---|---|
 | Program identity | `relocation-virtual-dispatch-fixture-v1` |
-| Model identity | `psm-model-sha256-v19-453ee5f79d0796de0c46393f77572773618e93d4747b16b7753986a57275346d` |
-| Rule set | `program-semantic-model.rules.v18` |
+| Model identity | `psm-model-sha256-v19-c3d8273ece2a77c9cf40f33434e6f0483365b8e4af8119b1ac64913a39696902` |
+| Rule set | `program-semantic-model.rules.v19` |
 | Global DFG target epoch | 6 |
 | Global DFG machine-data epoch | 2 |
 | Completeness | partial |

@@ -7,8 +7,8 @@ A calls an RCX-adjusting thunk B with a fifth pointer argument in its outgoing s
 | Item | Value |
 |---|---|
 | Program identity | `s3-7-tail-adjustor-matched-continuation` |
-| Model identity | `psm-model-sha256-v19-8f0efd3297f7645fefd04d709943794863cf640ecc9d56fe192a81ba545102f8` |
-| Rule set | `program-semantic-model.rules.v18` |
+| Model identity | `psm-model-sha256-v19-8a3715262f4aa4657d6ae9ba3d21abbf0184719488163315f7d4c4286c8553cb` |
+| Rule set | `program-semantic-model.rules.v19` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -16,7 +16,7 @@ A calls an RCX-adjusting thunk B with a fifth pointer argument in its outgoing s
 | Memory accesses / transparent queries | 2 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 2 / 1 |
-| Relations / fields / type uses / frontiers | 40 / 3 / 19 / 0 |
+| Relations / fields / type uses / frontiers | 40 / 3 / 24 / 0 |
 | Source instructions / exact encodings / observed bytes | 17 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -271,6 +271,11 @@ Each row records a machine-supported interpretation use. Pointer rows constrain 
 | `O5 (tail_adjustor_thunk / V3)` | data pointer | 64 bits | may | C1 / `callsite(psm-function-sha256-v1-496f39b3c02bbbae53d429ca6539894335746fb0b7c99a021ad34a11a6d9d1ce,op=3) && (true)` | `O2 (tail_adjustor_thunk / op3)` |
 | `O16 (tail_adjustor_method / V1)` | data pointer | 64 bits | may | C0 / `true` | `O9 (tail_adjustor_method / op2)` |
 | `O23 (tail_adjustor_method / V8)` | data pointer | 64 bits | may | C0 / `true` | `O9 (tail_adjustor_method / op2)` |
+| `O22 (tail_adjustor_method / V7)` | integer | 64 bits | must | - | `O14 (tail_adjustor_method / op7)` |
+| `O39 (tail_adjustor_caller / V5)` | integer | 64 bits | must | - | `O33 (tail_adjustor_caller / op5)` |
+| `O22 (tail_adjustor_method / V7)` | integer | 64 bits | may | C2 / `callsite(psm-function-sha256-v1-cafc837b32f7998e2b0f1b40720bf7a81c2ee28d70b822bc1c8b80d9912aae0a,op=3) && ((target(tail_adjustor_thunk@ram:9666816) && target(tail_adjustor_method@ram:9667072)))` | `O31 (tail_adjustor_caller / op3)` |
+| `O35 (tail_adjustor_caller / V1)` | integer | 64 bits | may | C2 / `callsite(psm-function-sha256-v1-cafc837b32f7998e2b0f1b40720bf7a81c2ee28d70b822bc1c8b80d9912aae0a,op=3) && ((target(tail_adjustor_thunk@ram:9666816) && target(tail_adjustor_method@ram:9667072)))` | `O31 (tail_adjustor_caller / op3)` |
+| `O21 (tail_adjustor_method / V6)` | integer | 64 bits | may | C2 / `callsite(psm-function-sha256-v1-cafc837b32f7998e2b0f1b40720bf7a81c2ee28d70b822bc1c8b80d9912aae0a,op=3) && ((target(tail_adjustor_thunk@ram:9666816) && target(tail_adjustor_method@ram:9667072)))` | `O14 (tail_adjustor_method / op7)` |
 | `O16 (tail_adjustor_method / V1)` | data pointer | 64 bits | may | C1 / `callsite(psm-function-sha256-v1-496f39b3c02bbbae53d429ca6539894335746fb0b7c99a021ad34a11a6d9d1ce,op=3) && (true)` | `O8 (tail_adjustor_method / op1)` |
 
 ## Invocation-context field views

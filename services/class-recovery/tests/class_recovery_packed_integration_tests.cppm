@@ -1199,10 +1199,14 @@ TEST(ClassRecoveryPackedIntegration, ScalarPointerAndVectorTypesRequireUseEviden
     EXPECT_TRUE(has_type_use(*integer_lane_occurrence, SemanticTypeKind::integer, 32U,
                              *simd_integer_use_occurrence));
     EXPECT_TRUE(lacks_type_use(*simd_occurrence, SemanticTypeKind::data_pointer));
-    EXPECT_TRUE(lacks_type_use(*simd_occurrence, SemanticTypeKind::floating_point));
-    EXPECT_TRUE(lacks_type_use(*simd_occurrence, SemanticTypeKind::integer));
-    EXPECT_TRUE(lacks_type_use(*simd_occurrence, SemanticTypeKind::vector_value))
-        << "The 16-byte memory width alone is not vector evidence; the ABI return applies to the exact XMM0 value.";
+    EXPECT_TRUE(lacks_type_use(*simd_occurrence, SemanticTypeKind::floating_point))
+        << "The 32-bit floating lane must not reinterpret its full 128-bit LOAD carrier.";
+    EXPECT_TRUE(lacks_type_use(*simd_occurrence, SemanticTypeKind::integer))
+        << "The 32-bit integer lane must not reinterpret its full 128-bit LOAD carrier.";
+    EXPECT_TRUE(std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+        return evidence.subject_occurrence == *simd_occurrence &&
+               evidence.kind == SemanticTypeKind::vector_value && evidence.bit_width == 128U;
+    })) << "The 16-byte load reaches the explicitly typed XMM0 return through a complete 128-bit copy.";
     EXPECT_TRUE(lacks_type_use(*opaque_occurrence, SemanticTypeKind::vector_value))
         << "A standalone 16-byte read with no typed consumer remains an opaque bit container.";
     EXPECT_TRUE(lacks_type_use(*opaque_occurrence, SemanticTypeKind::data_pointer));

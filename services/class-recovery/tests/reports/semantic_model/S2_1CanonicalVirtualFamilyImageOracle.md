@@ -7,8 +7,8 @@ The source-only oracle describes an Entity/Vehicle/Ped virtual family, while the
 | Item | Value |
 |---|---|
 | Program identity | `S2.1_canonical_virtual_family_image_oracle` |
-| Model identity | `psm-model-sha256-v19-e2f23c45084c32d10db127e7b31ea3a6c942ab25d56a9cee5a4f835a5d9ba10f` |
-| Rule set | `program-semantic-model.rules.v18` |
+| Model identity | `psm-model-sha256-v19-dc0149e96346bdf8839b94220a05748d49d3e237f84d867183a59a45c08e86dd` |
+| Rule set | `program-semantic-model.rules.v19` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ The source-only oracle describes an Entity/Vehicle/Ped virtual family, while the
 | Memory accesses / transparent queries | 6 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 2 / 0 |
-| Relations / fields / type uses / frontiers | 53 / 6 / 26 / 2 |
+| Relations / fields / type uses / frontiers | 53 / 6 / 27 / 2 |
 | Source instructions / exact encodings / observed bytes | 21 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -513,6 +513,7 @@ Each row records a machine-supported interpretation use. Pointer rows constrain 
 | `O45 (image_method_A / V1)` | data pointer | 64 bits | may | C3 / `true` | `O42 (image_method_A / op2)` |
 | `O37 (image_method_B / V5)` | data pointer | 64 bits | may | C2 / `true` | `O29 (image_method_B / op2)` |
 | `O48 (image_method_A / V4)` | data pointer | 64 bits | may | C3 / `true` | `O42 (image_method_A / op2)` |
+| `O36 (image_method_B / V4)` | integer | 64 bits | must | - | `O31 (image_method_B / op4)` |
 | `O33 (image_method_B / V1)` | data pointer | 64 bits | may | C5 / `callsite(psm-function-sha256-v1-830bdd17c18ff8dd248725c0e6553f8f23f7c9c995ddb9bbfa0847cf4ec6ac65,op=5) && (true)` | `O28 (image_method_B / op1)` |
 | `O45 (image_method_A / V1)` | data pointer | 64 bits | may | C4 / `callsite(psm-function-sha256-v1-1ad52ddda60cce7f10ca6570b3d16275968469913191d3faae427e2f5d4ef48a,op=5) && (true)` | `O41 (image_method_A / op1)` |
 | `O6 (image_callsite_A / V1)` | data pointer | unspecified | must | C0 / `true` | `O0 (image_callsite_A / op1)` |

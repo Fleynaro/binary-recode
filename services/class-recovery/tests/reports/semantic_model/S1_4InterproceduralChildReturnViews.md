@@ -7,8 +7,8 @@ A pointer field LOAD returns a child object through one function, while another 
 | Item | Value |
 |---|---|
 | Program identity | `stress-s1-4-child-return-v1` |
-| Model identity | `psm-model-sha256-v19-ca47be83c6f7d1fe455b35a77a02327c79e12183875b4f5b79b96590e9defeb7` |
-| Rule set | `program-semantic-model.rules.v18` |
+| Model identity | `psm-model-sha256-v19-c872a43ad1d947be4e476f5ce0193d2d7647bb4183935a66e1091f248dff294a` |
+| Rule set | `program-semantic-model.rules.v19` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ A pointer field LOAD returns a child object through one function, while another 
 | Memory accesses / transparent queries | 4 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 3 / 4 |
-| Relations / fields / type uses / frontiers | 71 / 4 / 59 / 1 |
+| Relations / fields / type uses / frontiers | 71 / 4 / 62 / 1 |
 | Source instructions / exact encodings / observed bytes | 17 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -323,6 +323,9 @@ Each row records a machine-supported interpretation use. Pointer rows constrain 
 | `O37 (s1_4_get_next / V4)` | data pointer | 64 bits | may | C1 / `true` | `O31 (s1_4_get_next / op2)` |
 | `O23 (s1_4_child_return_caller / V13)` | data pointer | 64 bits | may | C5 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=3) && (target(s1_4_get_next@ram:9961728) && true)` | `O0 (s1_4_child_return_caller / op1)` |
 | `O50 (s1_4_choose_next_or_self / V2)` | data pointer | 64 bits | may | C2 / `(true && register:16:4 == const:1:4)` | `O42 (s1_4_choose_next_or_self / op3)` |
+| `O20 (s1_4_child_return_caller / V10)` | integer | 32 bits | may | C6 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && (true)` | `O7 (s1_4_child_return_caller / op8)` |
+| `O13 (s1_4_child_return_caller / V3)` | integer | 32 bits | may | C6 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && (true)` | `O6 (s1_4_child_return_caller / op7)` |
+| `O54 (s1_4_choose_next_or_self / V6)` | integer | 32 bits | may | C6 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && (true)` | `O7 (s1_4_child_return_caller / op8)` |
 | `O17 (s1_4_child_return_caller / V7)` | data pointer | 64 bits | may | C4 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=3) && (target(s1_4_get_next@ram:9961728))` | `O3 (s1_4_child_return_caller / op4)` |
 | `O21 (s1_4_child_return_caller / V11)` | data pointer | 64 bits | may | C7 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && ((target(s1_4_choose_next_or_self@ram:9961984) && (true && register:16:4 == const:1:4)))` | `O8 (s1_4_child_return_caller / op9)` |
 | `O21 (s1_4_child_return_caller / V11)` | data pointer | 64 bits | may | C8 / `callsite(psm-function-sha256-v1-9d569973a9446225416b53f5de40beaa36d7e18bf4f2a11a273c14ba0a6098ff,op=8) && ((target(s1_4_choose_next_or_self@ram:9961984) && (true && register:16:4 != const:1:4)))` | `O8 (s1_4_child_return_caller / op9)` |
@@ -574,4 +577,4 @@ flowchart LR
 
 ## Unresolved frontiers
 
-- **call_return_incomplete** at `s1_4_child_return_caller/V3` / bits [0,32): Callee return binding includes an unresolved target, clobber, or execution path.
+- **call_return_incomplete** at `s1_4_child_return_caller/V3` / context C6 / bits [0,32): Callee return binding includes an unresolved target, clobber, or execution path.

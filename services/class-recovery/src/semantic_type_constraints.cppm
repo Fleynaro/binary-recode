@@ -14,12 +14,14 @@ namespace telemetry = recode::runtime::telemetry;
 
 /// Propagates machine-use interpretations across exact value and matched boundary alternatives.
 /// @param model Mutable staging model whose local type uses and semantic transfer relations are available.
+/// @param value_widths Exact machine bit width for each model value occurrence, or zero when unavailable.
 /// @param maximum_transfer_depth Maximum relation hops allowed before an explicit partial frontier is recorded.
 /// @return No value; appends context-qualified type evidence without asserting source-level type equality.
 /// @sideeffects Adds evidence rows and, when the bound is reached, marks the model partial with a frontier.
 /// @invariants Computed dependencies never propagate a type as identity, and one invocation context never crosses
 /// an edge belonging to another invocation; PHI alternatives without an edge context are weakened to may.
-void propagate_type_use_constraints(ProgramSemanticModel& model, std::uint32_t maximum_transfer_depth) {
+void propagate_type_use_constraints(ProgramSemanticModel& model, std::span<const std::uint32_t> value_widths,
+                                    std::uint32_t maximum_transfer_depth) {
     telemetry::Span span{"class_recovery.value_type_constraints", telemetry::current_operation_id(),
                          telemetry::SpanKind::internal, "class_recovery"};
     span.attribute("class_recovery.maximum_type_transfer_depth",
@@ -44,6 +46,10 @@ void propagate_type_use_constraints(ProgramSemanticModel& model, std::uint32_t m
             relation.source_bits->end_bit != relation.destination_bits->end_bit ||
             relation.source_occurrence >= model.occurrences.size() ||
             relation.destination_occurrence >= model.occurrences.size() ||
+            relation.source_occurrence >= value_widths.size() ||
+            relation.destination_occurrence >= value_widths.size() ||
+            value_widths[relation.source_occurrence] != relation.source_bits->end_bit ||
+            value_widths[relation.destination_occurrence] != relation.destination_bits->end_bit ||
             model.occurrences[relation.source_occurrence].kind != SemanticNodeKind::value ||
             model.occurrences[relation.destination_occurrence].kind != SemanticNodeKind::value)
             continue;
@@ -62,6 +68,8 @@ void propagate_type_use_constraints(ProgramSemanticModel& model, std::uint32_t m
         if (evidence.kind == SemanticTypeKind::unknown_bits || evidence.bit_width == 0U ||
             evidence.strength == SemanticEvidenceStrength::unknown ||
             evidence.subject_occurrence >= model.occurrences.size() ||
+            evidence.subject_occurrence >= value_widths.size() ||
+            evidence.bit_width != value_widths[evidence.subject_occurrence] ||
             model.occurrences[evidence.subject_occurrence].kind != SemanticNodeKind::value)
             continue;
         const TypeState state{evidence.subject_occurrence, evidence.kind, evidence.bit_width,

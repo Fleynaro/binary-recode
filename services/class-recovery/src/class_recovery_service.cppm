@@ -1639,7 +1639,8 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
 /// @return Versioned identity stable across process order and equivalent Global DFG snapshot revisions.
 [[nodiscard]] std::string make_semantic_model_identity(const ProgramSemanticModel& model) {
     StableIdentityAccumulator identity;
-    const bool has_region_displacement_contract =
+    const bool has_type_flow_contract = model.rule_set_version == "program-semantic-model.rules.v19";
+    const bool has_region_displacement_contract = has_type_flow_contract ||
         model.rule_set_version == "program-semantic-model.rules.v18";
     const bool has_abstract_memory_contract = has_region_displacement_contract ||
         model.rule_set_version == "program-semantic-model.rules.v17";
@@ -1652,7 +1653,8 @@ void canonicalize_analysis_call_target_facts(std::vector<GlobalDfgAnalysisCallTa
         model.functions, [](const SemanticFunctionManifest& function) {
             return !function.source_body_manifest_id.empty();
         });
-    identity.component(has_region_displacement_contract ? "recode.program_semantic_model.identity.v16"
+    identity.component(has_type_flow_contract ? "recode.program_semantic_model.identity.v17"
+                       : has_region_displacement_contract ? "recode.program_semantic_model.identity.v16"
                        : has_abstract_memory_contract ? "recode.program_semantic_model.identity.v15"
                        : has_use_observation_contract ? "recode.program_semantic_model.identity.v14"
                        : has_derived_image_set_identity ? "recode.program_semantic_model.identity.v13"
@@ -9771,9 +9773,22 @@ public:
         // Exact parameter and return mappings inherit pointer interpretation without joining unrelated callsites.
         // The derived same-object links stay scoped to each transfer relation's context and boundary.
         propagate_pointer_views(*model, policy.maximum_pointer_transfer_depth);
+        // Type interpretation belongs to a complete machine value. Build the exact width side table once so a
+        // 32-bit SUBPIECE of a 128-bit load cannot paint the entire carrier with the lane's scalar type.
+        std::vector<std::uint32_t> type_value_widths(model->occurrences.size());
+        for (const auto& function_work : work) {
+            for (const auto& value : function_work.graph->values) {
+                const auto occurrence = function_work.value_occurrences.find(value.id);
+                if (occurrence == function_work.value_occurrences.end() ||
+                    occurrence->second >= type_value_widths.size() || !value.storage || value.storage->size == 0U ||
+                    value.storage->size > std::numeric_limits<std::uint32_t>::max() / 8U)
+                    continue;
+                type_value_widths[occurrence->second] = static_cast<std::uint32_t>(value.storage->size * 8U);
+            }
+        }
         // Scalar, floating, code, vector, and aggregate uses follow the same exact boundaries as pointers, while
         // context-qualified alternatives remain separate facts instead of being joined into one callee type.
-        propagate_type_use_constraints(*model, policy.maximum_pointer_transfer_depth);
+        propagate_type_use_constraints(*model, type_value_widths, policy.maximum_pointer_transfer_depth);
         // The general pass can carry a pointer interpretation through PHI alternatives; materialize corresponding
         // object views only after that context-qualified evidence exists.
         propagate_pointer_views(*model, policy.maximum_pointer_transfer_depth);
@@ -10036,7 +10051,7 @@ public:
         propagate_pointer_views(*model, policy.maximum_pointer_transfer_depth);
         // Address-adjustment discovery can add new exact pointer relations, so rerun the bounded type pass to make
         // sure its newly completed transfer paths are reflected before the immutable generation is published.
-        propagate_type_use_constraints(*model, policy.maximum_pointer_transfer_depth);
+        propagate_type_use_constraints(*model, type_value_widths, policy.maximum_pointer_transfer_depth);
         // Keep object-view roots synchronized with pointer types learned in the second relation pass.
         propagate_pointer_views(*model, policy.maximum_pointer_transfer_depth);
 

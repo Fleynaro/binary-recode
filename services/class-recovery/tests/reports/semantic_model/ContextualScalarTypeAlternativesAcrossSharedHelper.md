@@ -7,8 +7,8 @@ Two callers transfer integer and floating-point bit patterns through the same ty
 | Item | Value |
 |---|---|
 | Program identity | `contextual-scalar-type-alternatives-v1` |
-| Model identity | `psm-model-sha256-v19-deb4492831179b9170f5f13d17e40a3656ed076783dd1ebcf9fb1519f0502dd5` |
-| Rule set | `program-semantic-model.rules.v18` |
+| Model identity | `psm-model-sha256-v19-ffad6423682dcbd367aa1dbe0da437c5bd47922348c90fbfcf65784c1e230955` |
+| Rule set | `program-semantic-model.rules.v19` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |

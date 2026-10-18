@@ -7,8 +7,8 @@ Two object views use different immutable tables and different physical update sl
 | Item | Value |
 |---|---|
 | Program identity | `S2.5_distinct_tables_shared_implementation` |
-| Model identity | `psm-model-sha256-v19-4fe5aaff8dce2b4a7bef888c904ad8967aa965e7c6be985c4f4b1a0db753d894` |
-| Rule set | `program-semantic-model.rules.v18` |
+| Model identity | `psm-model-sha256-v19-66ad5fdef602595a1babe8975af6fca7826dc769b3e00d9c21b238b0ddef58a4` |
+| Rule set | `program-semantic-model.rules.v19` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ Two object views use different immutable tables and different physical update sl
 | Memory accesses / transparent queries | 5 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 4 / 0 |
-| Relations / fields / type uses / frontiers | 46 / 5 / 25 / 2 |
+| Relations / fields / type uses / frontiers | 46 / 5 / 26 / 2 |
 | Source instructions / exact encodings / observed bytes | 18 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -367,6 +367,7 @@ Each row records a machine-supported interpretation use. Pointer rows constrain 
 | `O25 (shared_table_update / V6)` | data pointer | 64 bits | may | C4 / `callsite(psm-function-sha256-v1-f031456a17158ffaf287d66d75f1c47d5191b8277cac4683e7df5ec0186dd6a9,op=5) && (true)` | `O34 (dispatch_view_a / op5)` |
 | `O20 (shared_table_update / V1)` | data pointer | 64 bits | may | C1 / `true` | `O15 (shared_table_update / op2)` |
 | `O25 (shared_table_update / V6)` | data pointer | 64 bits | may | C1 / `true` | `O15 (shared_table_update / op2)` |
+| `O24 (shared_table_update / V5)` | integer | 64 bits | must | - | `O18 (shared_table_update / op5)` |
 | `O20 (shared_table_update / V1)` | data pointer | 64 bits | may | C3 / `callsite(psm-function-sha256-v1-0888b201631e3b2a2d80db44cf9681a6f1b130e9397effa188143976ae89a05d,op=5) && (true)` | `O14 (shared_table_update / op1)` |
 | `O20 (shared_table_update / V1)` | data pointer | 64 bits | may | C4 / `callsite(psm-function-sha256-v1-f031456a17158ffaf287d66d75f1c47d5191b8277cac4683e7df5ec0186dd6a9,op=5) && (true)` | `O14 (shared_table_update / op1)` |
 | `O6 (dispatch_view_b / V1)` | data pointer | unspecified | must | C0 / `true` | `O0 (dispatch_view_b / op1)` |

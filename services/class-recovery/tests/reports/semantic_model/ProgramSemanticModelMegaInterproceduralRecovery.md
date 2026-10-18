@@ -7,8 +7,8 @@ Composed whole-program fixture: two discriminator-based object families and two 
 | Item | Value |
 |---|---|
 | Program identity | `program-semantic-model-mega-fixture-v1` |
-| Model identity | `psm-model-sha256-v19-cc05cb21ade243949868590dcf0500b22bd2d8f88e2f38b19ef48f7a156c1881` |
-| Rule set | `program-semantic-model.rules.v18` |
+| Model identity | `psm-model-sha256-v19-b153aa6d904ce609f176a468bc09654a90432ec6c40b81646b0ad89bb3bc8c9a` |
+| Rule set | `program-semantic-model.rules.v19` |
 | Global DFG target epoch | 14 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ Composed whole-program fixture: two discriminator-based object families and two 
 | Memory accesses / transparent queries | 26 / 4 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 12 / 6 |
-| Relations / fields / type uses / frontiers | 346 / 31 / 171 / 11 |
+| Relations / fields / type uses / frontiers | 346 / 31 / 172 / 11 |
 | Source instructions / exact encodings / observed bytes | 24 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -1025,6 +1025,7 @@ Each row records a machine-supported interpretation use. Pointer rows constrain 
 | `O119 (psm_ped_guarded_caller / V8)` | data pointer | 64 bits | may | C6 / `true` | `O103 (psm_ped_guarded_caller / op2)` |
 | `O249 (psm_vehicle_guarded_caller / V8)` | data pointer | 64 bits | may | C13 / `true` | `O233 (psm_vehicle_guarded_caller / op2)` |
 | `O14 (psm_stack_pointer_callee / V2)` | data pointer | 64 bits | may | C0 / `true` | `O10 (psm_stack_pointer_callee / op4)` |
+| `O210 (psm_packed_lane_transform / V7)` | floating point | 32 bits | must | - | `O202 (psm_packed_lane_transform / op8)` |
 | `O15 (psm_stack_pointer_callee / V3)` | data pointer | 64 bits | may | C23 / `callsite(psm-function-sha256-v1-7ac855b7f546f646ccebd3cdf78734155ff1abcaf7b5d523b9cf01ee214966d5,op=4) && (true)` | `O9 (psm_stack_pointer_callee / op3)` |
 | `O31 (psm_recursive_A / V1)` | data pointer | 64 bits | may | C18 / `callsite(psm-function-sha256-v1-3ea5c0bcb0bc067c83a6021bfa076a5dc40bd00f6c14a05ad2a367bd0b30ab9d,op=5) && (value:v2[unique:slot1:4] != const:0:4)` | `O23 (psm_recursive_A / op1)` |
 | `O31 (psm_recursive_A / V1)` | data pointer | 64 bits | may | C19 / `callsite(psm-function-sha256-v1-4f3e21ad86516777a5124c8d08505d8749e2a03da5387e0ed6f13e54eb412597,op=3) && (true)` | `O23 (psm_recursive_A / op1)` |

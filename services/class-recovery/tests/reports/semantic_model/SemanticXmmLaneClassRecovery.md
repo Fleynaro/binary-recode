@@ -7,8 +7,8 @@ A packed field read selects the second 32-bit lane from a full XMM load, compute
 | Item | Value |
 |---|---|
 | Program identity | `xmm-field-fixture-v1` |
-| Model identity | `psm-model-sha256-v19-fa2d27375b42de5ee7041c2348e7f43095e68eb866b3f55b7b42bece2fcddc24` |
-| Rule set | `program-semantic-model.rules.v18` |
+| Model identity | `psm-model-sha256-v19-42e26a53e2a10142cb7e91b4a64a6b106d4a924d5d94dfe4416dd111ca73d9f0` |
+| Rule set | `program-semantic-model.rules.v19` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -16,7 +16,7 @@ A packed field read selects the second 32-bit lane from a full XMM load, compute
 | Memory accesses / transparent queries | 2 / 2 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 31 / 8 / 6 / 0 |
+| Relations / fields / type uses / frontiers | 31 / 8 / 7 / 0 |
 | Source instructions / exact encodings / observed bytes | 1 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -153,6 +153,7 @@ Each row records a machine-supported interpretation use. Pointer rows constrain 
 | `O13 (xmm_lane_round_trip / V6)` | data pointer | 64 bits | must | C0 / `true` | `O6 (xmm_lane_round_trip / op7)` |
 | `O11 (xmm_lane_round_trip / V4)` | floating point | 32 bits | must | - | `O3 (xmm_lane_round_trip / op4)` |
 | `O10 (xmm_lane_round_trip / V3)` | floating point | 32 bits | must | - | `O3 (xmm_lane_round_trip / op4)` |
+| `O14 (xmm_lane_round_trip / V7)` | floating point | 32 bits | must | - | `O7 (xmm_lane_round_trip / op8)` |
 
 ## Typed guard atoms
 

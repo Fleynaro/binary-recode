@@ -7,8 +7,8 @@ The original body had two independent four-byte reads at +0x20. Its replacement 
 | Item | Value |
 |---|---|
 | Program identity | `independent-field-support-v1` |
-| Model identity | `psm-model-sha256-v19-31d48f9080a25fd6b89e9252e214516b892639baa6e0e6baf52d66030ca3a154` |
-| Rule set | `program-semantic-model.rules.v18` |
+| Model identity | `psm-model-sha256-v19-425ddbfe0d3eb476244545781f86f8e663d20408fce39e4972bbfb0f4e1c85cc` |
+| Rule set | `program-semantic-model.rules.v19` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | complete |
@@ -16,7 +16,7 @@ The original body had two independent four-byte reads at +0x20. Its replacement 
 | Memory accesses / transparent queries | 2 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 19 / 2 / 7 / 0 |
+| Relations / fields / type uses / frontiers | 19 / 2 / 8 / 0 |
 | Source instructions / exact encodings / observed bytes | 1 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -143,6 +143,7 @@ Each row records a machine-supported interpretation use. Pointer rows constrain 
 | `O11 (two_field_support_reader / V5)` | integer | 32 bits | must | - | `O4 (two_field_support_reader / op5)` |
 | `O8 (two_field_support_reader / V2)` | integer | 32 bits | must | - | `O4 (two_field_support_reader / op5)` |
 | `O10 (two_field_support_reader / V4)` | integer | 32 bits | must | - | `O4 (two_field_support_reader / op5)` |
+| `O12 (two_field_support_reader / V6)` | integer | 32 bits | must | - | `O5 (two_field_support_reader / op6)` |
 
 ## Typed guard atoms
 

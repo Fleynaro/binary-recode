@@ -7,8 +7,8 @@ A configured pointer-transfer cap preserves local field evidence while explicitl
 | Item | Value |
 |---|---|
 | Program identity | `stress-pointer-depth-limit-v1` |
-| Model identity | `psm-model-sha256-v19-abc6d21b19d8d703b99cc86b45e5b26b05110aa8e364453988b9a6d5c39d46d5` |
-| Rule set | `program-semantic-model.rules.v18` |
+| Model identity | `psm-model-sha256-v19-5953220b05707719717081d5c73794d8ba19f69f1efa4ccda932459c6e51b2c6` |
+| Rule set | `program-semantic-model.rules.v19` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -178,10 +178,10 @@ flowchart LR
   O11 -.->|computed dependency / memory load / unspecified to unspecified / c- / boundary O5| O12
   O13 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O0| O7
   O10 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c0 / boundary O5| O11
-  O10 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c0 / boundary O4| O11
   O7 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O1| O8
   O8 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O2| O9
   O9 -.->|same object / exact identity / 0..64 to 0..64 / c- / boundary O3| O10
+  O10 -->|address expression / delta +8 bytes / address calculation / unspecified to unspecified / c0 / boundary O4| O11
   O10 -->|subobject / delta +8 bytes / address calculation / unspecified to unspecified / c0 / boundary O4| O11
 ```
 
@@ -198,10 +198,10 @@ flowchart LR
 | computed dependency | memory load | O11 | unspecified | O12 | unspecified | - | `true` | may | 5 |
 | same object | exact identity | O13 | [0,64) | O7 | [0,64) | - | `true` | must | 0 |
 | subobject / delta +8 bytes | address calculation | O10 | unspecified | O11 | unspecified | 0 | `true` | must | 5 |
-| address expression / delta +8 bytes | address calculation | O10 | unspecified | O11 | unspecified | 0 | `true` | must | 4 |
 | same object | exact identity | O7 | [0,64) | O8 | [0,64) | - | `true` | must | 1 |
 | same object | exact identity | O8 | [0,64) | O9 | [0,64) | - | `true` | must | 2 |
 | same object | exact identity | O9 | [0,64) | O10 | [0,64) | - | `true` | must | 3 |
+| address expression / delta +8 bytes | address calculation | O10 | unspecified | O11 | unspecified | 0 | `true` | must | 4 |
 | subobject / delta +8 bytes | address calculation | O10 | unspecified | O11 | unspecified | 0 | `true` | must | 4 |
 
 ## Independent machine oracle

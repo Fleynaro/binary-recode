@@ -7,8 +7,8 @@ A runtime pool index selects one 0x20-byte slot. The machine code installs a Veh
 | Item | Value |
 |---|---|
 | Program identity | `pool-slot-vptr-lifetime-epochs-v1` |
-| Model identity | `psm-model-sha256-v19-a874a35eea0733f36ae0db13216ed7d20a5185ea99117497a49ab4bc876b67d4` |
-| Rule set | `program-semantic-model.rules.v18` |
+| Model identity | `psm-model-sha256-v19-87039b433ade146f2b59162da9dcf673e49b3c8b2286b428ffe4aa2f0b4c432c` |
+| Rule set | `program-semantic-model.rules.v19` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ A runtime pool index selects one 0x20-byte slot. The machine code installs a Veh
 | Memory accesses / transparent queries | 10 / 2 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 2 / 0 |
-| Relations / fields / type uses / frontiers | 82 / 10 / 53 / 8 |
+| Relations / fields / type uses / frontiers | 82 / 10 / 54 / 8 |
 | Source instructions / exact encodings / observed bytes | 29 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -444,6 +444,7 @@ Each row records a machine-supported interpretation use. Pointer rows constrain 
 | `O65 (vehicle_pool_slot_reader / V4)` | data pointer | 64 bits | may | C2 / `true` | `O59 (vehicle_pool_slot_reader / op2)` |
 | `O36 (pool_slot_lifetime_dispatcher / V5)` | data pointer | 64 bits | may | C1 / `true` | `O16 (pool_slot_lifetime_dispatcher / op6)` |
 | `O42 (pool_slot_lifetime_dispatcher / V11)` | data pointer | 64 bits | may | C1 / `true` | `O25 (pool_slot_lifetime_dispatcher / op15)` |
+| `O46 (pool_slot_lifetime_dispatcher / V15)` | integer | 32 bits | must | - | `O30 (pool_slot_lifetime_dispatcher / op20)` |
 | `O4 (ped_pool_slot_reader / V1)` | data pointer | 64 bits | may | C4 / `callsite(psm-function-sha256-v1-1f3121772bd9ab01741904a8aa9d4f707d088c32d3ee4bdfa48997729a9d4af5,op=16) && (true)` | `O0 (ped_pool_slot_reader / op1)` |
 | `O37 (pool_slot_lifetime_dispatcher / V6)` | data pointer | 64 bits | may | C3 / `callsite(psm-function-sha256-v1-1f3121772bd9ab01741904a8aa9d4f707d088c32d3ee4bdfa48997729a9d4af5,op=7) && (true)` | `O18 (pool_slot_lifetime_dispatcher / op8)` |
 | `O37 (pool_slot_lifetime_dispatcher / V6)` | data pointer | 64 bits | may | C4 / `callsite(psm-function-sha256-v1-1f3121772bd9ab01741904a8aa9d4f707d088c32d3ee4bdfa48997729a9d4af5,op=16) && (true)` | `O18 (pool_slot_lifetime_dispatcher / op8)` |

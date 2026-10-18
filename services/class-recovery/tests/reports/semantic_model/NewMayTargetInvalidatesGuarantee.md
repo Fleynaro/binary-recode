@@ -7,8 +7,8 @@ One CALLIND executes in a loop. Its writable target slot is initialized from an 
 | Item | Value |
 |---|---|
 | Program identity | `late-may-target-invalidates-guarantee-v1` |
-| Model identity | `psm-model-sha256-v19-853da80888ecea5b8d439f2ab727a164c40113e2020f19885bfc8d89e33a485e` |
-| Rule set | `program-semantic-model.rules.v18` |
+| Model identity | `psm-model-sha256-v19-7d254803b061973906d373d1e3698ba602f02ce279b533e0773819f70e9fecbf` |
+| Rule set | `program-semantic-model.rules.v19` |
 | Global DFG target epoch | 4 |
 | Global DFG machine-data epoch | 1 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ One CALLIND executes in a loop. Its writable target slot is initialized from an 
 | Memory accesses / transparent queries | 8 / 6 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 1 / 1 |
-| Relations / fields / type uses / frontiers | 49 / 8 / 18 / 11 |
+| Relations / fields / type uses / frontiers | 49 / 8 / 19 / 11 |
 | Source instructions / exact encodings / observed bytes | 12 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -365,6 +365,7 @@ Each row records a machine-supported interpretation use. Pointer rows constrain 
 | `O45 (late_may_target_driver / V9)` | boolean | 8 bits | must | - | `O30 (late_may_target_driver / op17)` |
 | `O61 (late_may_target_driver / V25)` | code pointer | unspecified | must | - | `O26 (late_may_target_driver / op13)` |
 | `O42 (late_may_target_driver / V6)` | data pointer | 64 bits | must | C2 / `true` | `O22 (late_may_target_driver / op9)` |
+| `O47 (late_may_target_driver / V11)` | integer | 64 bits | must | - | `O29 (late_may_target_driver / op16)` |
 
 ## Invocation-context field views
 

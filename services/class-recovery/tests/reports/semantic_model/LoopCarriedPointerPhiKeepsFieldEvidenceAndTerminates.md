@@ -7,8 +7,8 @@ A loop carries a record pointer through an exact back-edge PHI, reads a field at
 | Item | Value |
 |---|---|
 | Program identity | `stress-loop-carried-pointer-v1` |
-| Model identity | `psm-model-sha256-v19-883409c073ab3415188101605653ad49702678e871a6b3ec8ace30302096a955` |
-| Rule set | `program-semantic-model.rules.v18` |
+| Model identity | `psm-model-sha256-v19-3046903323835f2df7a01b4dc1e95de9976439ad69377948b1673ca4c884270a` |
+| Rule set | `program-semantic-model.rules.v19` |
 | Global DFG target epoch | 1 |
 | Global DFG machine-data epoch | 0 |
 | Completeness | partial |
@@ -16,7 +16,7 @@ A loop carries a record pointer through an exact back-edge PHI, reads a field at
 | Memory accesses / transparent queries | 1 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 0 / 0 |
-| Relations / fields / type uses / frontiers | 17 / 1 / 8 / 1 |
+| Relations / fields / type uses / frontiers | 17 / 1 / 9 / 1 |
 | Source instructions / exact encodings / observed bytes | 4 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -161,6 +161,7 @@ Each row records a machine-supported interpretation use. Pointer rows constrain 
 | `O13 (loop_carried_object / V4)` | integer | 64 bits | must | - | `O5 (loop_carried_object / op6)` |
 | `O15 (loop_carried_object / V6)` | integer | 64 bits | must | - | `O7 (loop_carried_object / op8)` |
 | `O17 (loop_carried_object / V8)` | integer | 64 bits | must | - | `O7 (loop_carried_object / op8)` |
+| `O14 (loop_carried_object / V5)` | integer | 64 bits | must | - | `O6 (loop_carried_object / op7)` |
 
 ## Typed guard atoms
 
