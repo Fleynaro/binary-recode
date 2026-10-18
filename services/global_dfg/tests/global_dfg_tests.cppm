@@ -5914,6 +5914,232 @@ TEST(GlobalDfgDiscriminator, LocalTagGuardProducesMachineEvidence) {
     EXPECT_EQ(evidence.evidence.front().field_access, (*built)->memory_accesses.back().id);
 }
 
+/// Verifies the discriminator solver rejects a field route whose exact same-LOAD predicates have no common value.
+/// The four paths exercise equality, mixed signed/unsigned ranges, contradictory masks, and a constant outside the
+/// exact mask's value domain; each route is statically present in CFG but impossible for its unchanged SSA value.
+TEST(GlobalDfgDiscriminator, ImpossibleSameEpochPredicateRoutesProduceNoVariantEvidence) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t first_entry = 0x4d80U;
+    constexpr std::uint64_t second_entry = 0x4e00U;
+    constexpr std::uint64_t third_entry = 0x4e40U;
+    constexpr std::uint64_t fourth_entry = 0x4e80U;
+
+    /// Builds a two-branch field reader whose positive branch sequence is contradictory for the selected case.
+    /// @param name Stable local function name used to derive function and instruction identities.
+    /// @param entry Function entry that keeps each case's Low P-code identities disjoint.
+    /// @param first_comparison First comparison opcode evaluated against the discriminator.
+    /// @param first_constant Raw right-hand constant for the first comparison.
+    /// @param second_comparison Second comparison opcode evaluated against the same discriminator expression.
+    /// @param second_constant Raw right-hand constant for the second comparison.
+    /// @param masked True when both comparisons consume the composed `(tag & 0x0f) & 0x0c` expression.
+    /// @return Machine-only function input with the payload read after both taken edges.
+    /// @pre Both branch predicates use four-byte values and the branch target blocks are distinct.
+    /// @post The same loaded discriminator SSA value supplies both predicates, so a proved contradiction is epoch-safe.
+    const auto make_fixture = [&](std::string name, std::uint64_t entry, PcodeOpcode first_comparison,
+                                  std::uint64_t first_constant, PcodeOpcode second_comparison,
+                                  std::uint64_t second_constant, bool masked) {
+        const auto object = storage("register", 0x08U, 8U);
+        const auto tag_address = storage("unique", entry + 0x100U, 8U);
+        const auto tag = storage("unique", entry + 0x108U, 4U);
+        const auto first_mask = storage("unique", entry + 0x10cU, 4U);
+        const auto compared_tag = storage("unique", entry + 0x110U, 4U);
+        const auto first_condition = storage("unique", entry + 0x118U, 1U);
+        const auto second_condition = storage("unique", entry + 0x119U, 1U);
+        const auto field_address = storage("unique", entry + 0x120U, 8U);
+        const auto field_value = storage("unique", entry + 0x128U, 4U);
+        const auto predicate_value = masked ? compared_tag : tag;
+        std::vector<recode::core::PcodeOp> entry_operations{
+            operation(PcodeOpcode::int_add, tag_address, {object, storage("const", 4U, 8U)}),
+            operation(PcodeOpcode::load, tag, {storage("const", 1U, 8U), tag_address}, memory_space("ram"))};
+        if (masked) {
+            entry_operations.push_back(operation(PcodeOpcode::int_and, first_mask,
+                                                {tag, storage("const", 0x0fU, 4U)}));
+            entry_operations.push_back(operation(PcodeOpcode::int_and, compared_tag,
+                                                {first_mask, storage("const", 0x0cU, 4U)}));
+        }
+        entry_operations.push_back(operation(first_comparison, first_condition,
+                                             {predicate_value, storage("const", first_constant, 4U)}));
+        entry_operations.push_back(operation(PcodeOpcode::cbranch, std::nullopt,
+                                             {storage("const", entry + 4U, 8U), first_condition}));
+        const auto second_block = instruction(name, Address{AddressSpaceId{"ram"}, entry + 4U}, {
+            operation(second_comparison, second_condition,
+                      {predicate_value, storage("const", second_constant, 4U)}),
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", entry + 8U, 8U), second_condition}),
+        }, conditional_flow("ram", entry + 8U));
+        return function_input(name, "ram", entry, {
+            instruction(name, Address{AddressSpaceId{"ram"}, entry}, std::move(entry_operations),
+                        conditional_flow("ram", entry + 4U)),
+            one_operation_instruction(name, "ram", entry + 1U,
+                operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+            second_block,
+            one_operation_instruction(name, "ram", entry + 5U,
+                operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+            instruction(name, Address{AddressSpaceId{"ram"}, entry + 8U}, {
+                operation(PcodeOpcode::int_add, field_address, {object, storage("const", 0x30U, 8U)}),
+                operation(PcodeOpcode::load, field_value,
+                          {storage("const", 1U, 8U), field_address}, memory_space("ram")),
+                operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+            }, return_flow()),
+        });
+    };
+
+    const std::array cases{
+        make_fixture("same_epoch_equalities", first_entry, PcodeOpcode::int_equal, 1U,
+                     PcodeOpcode::int_equal, 2U, false),
+        make_fixture("same_epoch_signed_unsigned_ranges", second_entry, PcodeOpcode::int_sless, 0U,
+                     PcodeOpcode::int_less, 5U, false),
+        make_fixture("same_epoch_masked_equalities", third_entry, PcodeOpcode::int_equal, 8U,
+                     PcodeOpcode::int_equal, 4U, true),
+        make_fixture("same_epoch_mask_has_no_matching_value", fourth_entry, PcodeOpcode::int_equal, 1U,
+                     PcodeOpcode::int_equal, 1U, true),
+    };
+    const std::array<std::string_view, 4U> case_names{
+        "same_epoch_equalities", "same_epoch_signed_unsigned_ranges", "same_epoch_masked_equalities",
+        "same_epoch_mask_has_no_matching_value"};
+    for (std::size_t index = 0U; index < cases.size(); ++index) {
+        GlobalDataFlowService service;
+        const auto graph = service.build_function(cases[index]);
+        ASSERT_TRUE(graph) << graph.error().message;
+        const auto payload = std::ranges::find_if((*graph)->memory_accesses, [](const auto& access) {
+            return !access.is_write && access.normalized_offset == 0x30;
+        });
+        ASSERT_NE(payload, (*graph)->memory_accesses.end()) << case_names[index];
+        const auto route = (*graph)->operation_guards.at(payload->operation).typed_alternatives;
+        ASSERT_TRUE(route) << case_names[index];
+        ASSERT_TRUE((*graph)->operation_guards.at(payload->operation).typed_alternatives_complete)
+            << case_names[index];
+        ASSERT_FALSE(route->empty()) << case_names[index];
+        EXPECT_EQ(route->front().atoms.size(), 2U) << case_names[index];
+
+        const auto evidence = service.analyze_discriminator(
+            GlobalDfgObjectFamilyCandidate{cases[index].function.key, storage("register", 0x08U, 8U),
+                                           0x30, 0x34, (*graph)->graph_version});
+        EXPECT_TRUE(evidence.evidence.empty()) << case_names[index]
+            << ": an infeasible CFG route must not emit a discriminator value or variant-field proof.";
+        EXPECT_FALSE(evidence.incomplete) << case_names[index]
+            << ": a complete route proved infeasible is not an unresolved discriminator frontier.";
+    }
+    const auto analysis_span = std::ranges::find(spans.spans(), "global_dfg.query.analyze_discriminator",
+                                                 &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(analysis_span, spans.spans().end());
+    const auto excluded_accesses = std::ranges::find(
+        analysis_span->attributes, "recode.global_dfg.infeasible_discriminator_accesses",
+        &telemetry::Field::key);
+    ASSERT_NE(excluded_accesses, analysis_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(excluded_accesses->value));
+    EXPECT_GE(std::get<std::int64_t>(excluded_accesses->value), 1)
+        << "The aggregate query span records that exact unsatisfiable routes were excluded.";
+}
+
+/// Verifies a not-equal predicate and another object's tag remain contextual facts rather than exact variants.
+/// The first path proves only `kind != 1`; the second guards p's field with q's kind and must not associate q's tag
+/// with p even though both values use the same field displacement.
+TEST(GlobalDfgDiscriminator, InequalityAndUnrelatedObjectGuardDoNotNameCandidateVariant) {
+    constexpr std::uint64_t inequality_entry = 0x4f00U;
+    constexpr std::uint64_t unrelated_entry = 0x4f40U;
+    const auto object = storage("register", 0x08U, 8U);
+    const auto unrelated_object = storage("register", 0x10U, 8U);
+
+    const auto tag_address = storage("unique", 0x100U, 8U);
+    const auto tag = storage("unique", 0x108U, 4U);
+    const auto condition = storage("unique", 0x10cU, 1U);
+    const auto field_address = storage("unique", 0x110U, 8U);
+    const auto field_value = storage("unique", 0x118U, 4U);
+    const std::string inequality_name{"tag_not_equal_reader"};
+    const auto inequality = function_input(inequality_name, "ram", inequality_entry, {
+        instruction(inequality_name, Address{AddressSpaceId{"ram"}, inequality_entry}, {
+            operation(PcodeOpcode::int_add, tag_address, {object, storage("const", 4U, 8U)}),
+            operation(PcodeOpcode::load, tag, {storage("const", 1U, 8U), tag_address}, memory_space("ram")),
+            operation(PcodeOpcode::int_not_equal, condition, {tag, storage("const", 1U, 4U)}),
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", inequality_entry + 3U, 8U), condition}),
+        }, conditional_flow("ram", inequality_entry + 3U)),
+        one_operation_instruction(inequality_name, "ram", inequality_entry + 1U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+        instruction(inequality_name, Address{AddressSpaceId{"ram"}, inequality_entry + 3U}, {
+            operation(PcodeOpcode::int_add, field_address, {object, storage("const", 0x30U, 8U)}),
+            operation(PcodeOpcode::load, field_value,
+                      {storage("const", 1U, 8U), field_address}, memory_space("ram")),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+
+    const auto unrelated_tag_address = storage("unique", 0x200U, 8U);
+    const auto unrelated_tag = storage("unique", 0x208U, 4U);
+    const auto unrelated_condition = storage("unique", 0x20cU, 1U);
+    const auto unrelated_field_address = storage("unique", 0x210U, 8U);
+    const auto unrelated_field_value = storage("unique", 0x218U, 4U);
+    const std::string unrelated_name{"other_object_tag_reader"};
+    const auto unrelated = function_input(unrelated_name, "ram", unrelated_entry, {
+        instruction(unrelated_name, Address{AddressSpaceId{"ram"}, unrelated_entry}, {
+            operation(PcodeOpcode::int_add, unrelated_tag_address,
+                      {unrelated_object, storage("const", 4U, 8U)}),
+            operation(PcodeOpcode::load, unrelated_tag,
+                      {storage("const", 1U, 8U), unrelated_tag_address}, memory_space("ram")),
+            operation(PcodeOpcode::int_equal, unrelated_condition,
+                      {unrelated_tag, storage("const", 1U, 4U)}),
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", unrelated_entry + 3U, 8U), unrelated_condition}),
+        }, conditional_flow("ram", unrelated_entry + 3U)),
+        one_operation_instruction(unrelated_name, "ram", unrelated_entry + 1U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+        instruction(unrelated_name, Address{AddressSpaceId{"ram"}, unrelated_entry + 3U}, {
+            operation(PcodeOpcode::int_add, unrelated_field_address,
+                      {object, storage("const", 0x30U, 8U)}),
+            operation(PcodeOpcode::load, unrelated_field_value,
+                      {storage("const", 1U, 8U), unrelated_field_address}, memory_space("ram")),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+
+    GlobalDataFlowService service;
+    const auto inequality_graph = service.build_function(inequality);
+    ASSERT_TRUE(inequality_graph) << inequality_graph.error().message;
+    const auto unrelated_graph = service.build_function(unrelated);
+    ASSERT_TRUE(unrelated_graph) << unrelated_graph.error().message;
+    const auto inequality_payload = std::ranges::find_if((*inequality_graph)->memory_accesses, [](const auto& access) {
+        return !access.is_write && access.normalized_offset == 0x30;
+    });
+    const auto unrelated_payload = std::ranges::find_if((*unrelated_graph)->memory_accesses, [](const auto& access) {
+        return !access.is_write && access.normalized_offset == 0x30;
+    });
+    ASSERT_NE(inequality_payload, (*inequality_graph)->memory_accesses.end());
+    ASSERT_NE(unrelated_payload, (*unrelated_graph)->memory_accesses.end());
+
+    const auto inequality_guard = (*inequality_graph)->operation_guards.at(inequality_payload->operation);
+    ASSERT_TRUE(inequality_guard.typed_alternatives);
+    ASSERT_EQ(inequality_guard.typed_alternatives->front().atoms.size(), 1U);
+    EXPECT_EQ(inequality_guard.typed_alternatives->front().atoms.front().predicate.predicate,
+              GlobalDfgPredicateOperator::not_equal);
+    const auto inequality_evidence = service.analyze_discriminator(GlobalDfgObjectFamilyCandidate{
+        inequality.function.key, object, 0x30, 0x34, (*inequality_graph)->graph_version});
+    EXPECT_TRUE(inequality_evidence.evidence.empty())
+        << "Not equal to one value leaves many possible tags and cannot name a concrete variant.";
+    EXPECT_TRUE(inequality_evidence.incomplete)
+        << "The non-equality is retained as a useful guard, but exact discriminator enumeration is open.";
+
+    const auto unrelated_guard = (*unrelated_graph)->operation_guards.at(unrelated_payload->operation);
+    ASSERT_TRUE(unrelated_guard.typed_alternatives);
+    ASSERT_EQ(unrelated_guard.typed_alternatives->front().atoms.size(), 1U);
+    const auto& unrelated_predicate = unrelated_guard.typed_alternatives->front().atoms.front().predicate;
+    EXPECT_EQ(unrelated_predicate.predicate, GlobalDfgPredicateOperator::equal);
+    ASSERT_TRUE(unrelated_payload->normalized_base);
+    EXPECT_EQ(*unrelated_payload->normalized_base, object);
+    const auto unrelated_tag_load = std::ranges::find_if((*unrelated_graph)->memory_accesses,
+        [&](const auto& access) { return !access.is_write && access.content_value.has_value(); });
+    ASSERT_NE(unrelated_tag_load, (*unrelated_graph)->memory_accesses.end());
+    ASSERT_TRUE(unrelated_tag_load->content_value);
+    EXPECT_EQ(unrelated_predicate.left_value, *unrelated_tag_load->content_value)
+        << "The p-field context keeps q's exact tag LOAD as its comparison subject.";
+    EXPECT_NE(unrelated_tag_load->normalized_base, unrelated_payload->normalized_base);
+    const auto unrelated_evidence = service.analyze_discriminator(GlobalDfgObjectFamilyCandidate{
+        unrelated.function.key, object, 0x30, 0x34, (*unrelated_graph)->graph_version});
+    EXPECT_TRUE(unrelated_evidence.evidence.empty());
+    EXPECT_FALSE(unrelated_evidence.incomplete)
+        << "A fully modeled guard on q does not imply that p has a discriminator at the same offset.";
+}
+
 /// Verifies an exact same-range STORE replaces a guarded tag LOAD as current-state evidence at a later field access.
 /// The original `kind == 1` predicate remains historical CFG evidence, while the STORE proves current `kind == 2`.
 TEST(GlobalDfgDiscriminator, ExactStoreReplacementEstablishesCurrentTagAtLocalAccess) {

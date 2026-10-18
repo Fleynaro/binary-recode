@@ -939,27 +939,128 @@ void log_slice_frontier(std::string_view direction, std::size_t origin_count,
     return "value:v" + std::to_string(value->id);
 }
 
-/// Stores one equality or inequality against an object-relative field loaded by a local access.
+/// Stores one typed comparison against an object-relative field loaded by a local access.
 struct GuardTagConstraint final {
     /// Signed byte offset of the discriminator load from its normalized object base.
     std::int64_t field_offset{};
-    /// True for equality, false for inequality.
+    /// Effective bit-vector comparison selected by the exact CFG edge.
+    GlobalDfgPredicateOperator predicate{GlobalDfgPredicateOperator::equal};
+    /// Width of the compared bit-vector, used to preserve signed and unsigned ordering semantics.
+    std::uint32_t width_bits{};
+    /// AND mask applied to the field value; the width mask means the comparison observes the whole field.
+    std::uint64_t value_mask{};
+    /// True only when the comparison observes the complete untransformed discriminator value.
+    bool full_value_comparison{};
+    /// True when the comparison accepts exactly the recorded constant.
     bool equality{};
     /// Constant value compared with the loaded tag bits.
     std::uint64_t value{};
     /// Exact SSA value produced by the object-relative discriminator load.
     GlobalDfgId tag_value{};
-    /// Comparison operation identified by the typed CFG predicate.
-    GlobalDfgId comparison_operation{};
+    /// Comparison operation identified by the typed CFG predicate, absent for a direct zero/nonzero test.
+    std::optional<GlobalDfgId> comparison_operation;
     /// Index of the disjunctive CFG route containing this conjunctive fact.
     std::size_t route_index{};
 };
 
-/// Finds exact equality/inequality facts whose typed SSA operand is loaded from one object field.
+/// Carries the root and exact constant transform recovered from one predicate operand.
+/// This small value exists so discriminator reasoning can keep a masked comparison attached to its original LOAD
+/// without treating the masked bits as the full field value.
+struct NormalizedGuardOperand final {
+    /// Root SSA value after supported COPY and constant-mask operations.
+    GlobalDfgId value{};
+    /// Constant value when the supported expression is entirely constant.
+    std::optional<std::uint64_t> constant;
+    /// Composed AND mask when at least one supported INT_AND was traversed.
+    std::optional<std::uint64_t> mask;
+};
+
+/// Resolves a value through only bit-preserving copies and constant AND masks.
+/// @param graph Graph that owns the SSA value and any supported defining operation.
+/// @param value_id SSA value used by one typed predicate operand.
+/// @return Root value, composed constant mask, or constant result; unsupported transforms stop at their output.
+/// @pre The value identity belongs to graph and has already passed graph-version validation.
+[[nodiscard]] NormalizedGuardOperand normalize_guard_operand(const GlobalDfgLocalGraph& graph,
+                                                              GlobalDfgId value_id) {
+    auto current = value_id;
+    std::optional<std::uint64_t> composed_mask;
+    std::set<GlobalDfgId> visited;
+    for (std::size_t depth = 0U; depth < 32U && visited.insert(current).second; ++depth) {
+        const auto value = find_value(graph, current);
+        if (value == graph.values.end())
+            return {current, std::nullopt, composed_mask};
+        if (value->kind == GlobalDfgValueKind::constant && value->constant_value) {
+            const auto bits = value->storage && value->storage->size > 0U && value->storage->size <= 8U
+                                  ? static_cast<std::uint32_t>(value->storage->size * 8U)
+                                  : 64U;
+            const auto width_mask = bits == 64U ? std::numeric_limits<std::uint64_t>::max()
+                                                : (std::uint64_t{1U} << bits) - 1U;
+            const auto constant = *value->constant_value & width_mask;
+            return {current, composed_mask ? std::optional<std::uint64_t>{constant & *composed_mask}
+                                           : std::optional<std::uint64_t>{constant}, composed_mask};
+        }
+        if (!value->defining_operation)
+            return {current, std::nullopt, composed_mask};
+        const auto definition = find_operation(graph, *value->defining_operation);
+        if (definition == graph.operations.end())
+            return {current, std::nullopt, composed_mask};
+        if (definition->low_pcode.opcode == PcodeOpcode::copy && definition->inputs.size() == 1U) {
+            current = definition->inputs.front();
+            continue;
+        }
+        if (definition->low_pcode.opcode != PcodeOpcode::int_and || definition->inputs.size() != 2U)
+            return {current, std::nullopt, composed_mask};
+        const auto left = find_value(graph, definition->inputs[0]);
+        const auto right = find_value(graph, definition->inputs[1]);
+        const auto left_constant = left != graph.values.end() && left->kind == GlobalDfgValueKind::constant
+                                       ? left->constant_value : std::nullopt;
+        const auto right_constant = right != graph.values.end() && right->kind == GlobalDfgValueKind::constant
+                                        ? right->constant_value : std::nullopt;
+        if (left_constant && right_constant) {
+            const auto width = value->storage && value->storage->size > 0U && value->storage->size <= 8U
+                                   ? static_cast<std::uint32_t>(value->storage->size * 8U) : 64U;
+            const auto width_mask = width == 64U ? std::numeric_limits<std::uint64_t>::max()
+                                                  : (std::uint64_t{1U} << width) - 1U;
+            const auto constant = *left_constant & *right_constant & width_mask;
+            return {current, composed_mask ? std::optional<std::uint64_t>{constant & *composed_mask}
+                                           : std::optional<std::uint64_t>{constant}, composed_mask};
+        }
+        if (left_constant.has_value() == right_constant.has_value())
+            return {current, std::nullopt, composed_mask};
+        const auto mask = (left_constant ? *left_constant : *right_constant);
+        const auto width = value->storage && value->storage->size > 0U && value->storage->size <= 8U
+                               ? static_cast<std::uint32_t>(value->storage->size * 8U) : 64U;
+        const auto width_mask = width == 64U ? std::numeric_limits<std::uint64_t>::max()
+                                             : (std::uint64_t{1U} << width) - 1U;
+        composed_mask = composed_mask ? (*composed_mask & mask & width_mask) : (mask & width_mask);
+        current = left_constant ? definition->inputs[1] : definition->inputs[0];
+    }
+    // A cycle or excessive wrapper chain is not simplified into a false field identity.
+    return {current, std::nullopt, composed_mask};
+}
+
+/// Swaps a comparison when the object field is the right operand of the Low P-code operation.
+/// @param predicate Original effective predicate from the CFG edge.
+/// @return Equivalent operator with operands exchanged; equality and inequality are symmetric.
+[[nodiscard]] GlobalDfgPredicateOperator reverse_guard_predicate(GlobalDfgPredicateOperator predicate) {
+    switch (predicate) {
+    case GlobalDfgPredicateOperator::signed_less: return GlobalDfgPredicateOperator::signed_greater;
+    case GlobalDfgPredicateOperator::signed_less_equal: return GlobalDfgPredicateOperator::signed_greater_equal;
+    case GlobalDfgPredicateOperator::signed_greater: return GlobalDfgPredicateOperator::signed_less;
+    case GlobalDfgPredicateOperator::signed_greater_equal: return GlobalDfgPredicateOperator::signed_less_equal;
+    case GlobalDfgPredicateOperator::unsigned_less: return GlobalDfgPredicateOperator::unsigned_greater;
+    case GlobalDfgPredicateOperator::unsigned_less_equal: return GlobalDfgPredicateOperator::unsigned_greater_equal;
+    case GlobalDfgPredicateOperator::unsigned_greater: return GlobalDfgPredicateOperator::unsigned_less;
+    case GlobalDfgPredicateOperator::unsigned_greater_equal: return GlobalDfgPredicateOperator::unsigned_less_equal;
+    default: return predicate;
+    }
+}
+
+/// Finds typed constant predicates whose source is an exact object-relative discriminator LOAD.
 /// @param graph Graph whose SSA values and memory base relations own the path predicates.
 /// @param object_base Machine storage proven to represent the same object in this caller or callee.
 /// @param guard Structured guard paths attached to the selected operation.
-/// @return Same-object constant equality/inequality facts with route and operation provenance; unsupported or
+/// @return Same-object constant comparison facts with route, mask, width, and operation provenance; unsupported or
 ///         incomplete paths remain unclassified.
 [[nodiscard]] std::vector<GuardTagConstraint> guard_tag_constraints(
     const GlobalDfgLocalGraph& graph, const StorageLocation& object_base, const GlobalDfgGuardResult& guard) {
@@ -979,42 +1080,263 @@ struct GuardTagConstraint final {
         // gates any conclusion that every possible route contradicts.
         for (const auto& atom : route.atoms) {
             const auto& predicate = atom.predicate;
-            if (!predicate.right_value || !predicate.comparison_operation ||
-                (predicate.predicate != GlobalDfgPredicateOperator::equal &&
-                 predicate.predicate != GlobalDfgPredicateOperator::not_equal) ||
-                predicate.left_width_bits == 0U || predicate.left_width_bits != predicate.right_width_bits)
+            const bool direct_truth = !predicate.right_value &&
+                (predicate.predicate == GlobalDfgPredicateOperator::zero ||
+                 predicate.predicate == GlobalDfgPredicateOperator::nonzero);
+            const bool supported_comparison = predicate.predicate == GlobalDfgPredicateOperator::equal ||
+                predicate.predicate == GlobalDfgPredicateOperator::not_equal ||
+                predicate.predicate == GlobalDfgPredicateOperator::signed_less ||
+                predicate.predicate == GlobalDfgPredicateOperator::signed_less_equal ||
+                predicate.predicate == GlobalDfgPredicateOperator::signed_greater ||
+                predicate.predicate == GlobalDfgPredicateOperator::signed_greater_equal ||
+                predicate.predicate == GlobalDfgPredicateOperator::unsigned_less ||
+                predicate.predicate == GlobalDfgPredicateOperator::unsigned_less_equal ||
+                predicate.predicate == GlobalDfgPredicateOperator::unsigned_greater ||
+                predicate.predicate == GlobalDfgPredicateOperator::unsigned_greater_equal;
+            if ((!direct_truth && (!predicate.right_value || !predicate.comparison_operation ||
+                                   !supported_comparison)) ||
+                predicate.left_width_bits == 0U ||
+                (!direct_truth && predicate.left_width_bits != predicate.right_width_bits))
                 continue;
-            const auto comparison = find_operation(graph, *predicate.comparison_operation);
-            if (comparison == graph.operations.end())
+            const auto left_operand = normalize_guard_operand(graph, predicate.left_value);
+            const auto right_operand = predicate.right_value
+                ? normalize_guard_operand(graph, *predicate.right_value)
+                : NormalizedGuardOperand{0U, std::uint64_t{0U}, std::nullopt};
+            const auto left_root = find_value(graph, left_operand.value);
+            const auto right_root = find_value(graph, right_operand.value);
+            const bool left_is_object_load = left_root != graph.values.end() && left_root->storage &&
+                                             left_root->kind != GlobalDfgValueKind::constant &&
+                                             bit_width(*left_root) == predicate.left_width_bits;
+            const bool right_is_object_load = !direct_truth && right_root != graph.values.end() &&
+                                              right_root->storage &&
+                                              right_root->kind != GlobalDfgValueKind::constant &&
+                                              bit_width(*right_root) == predicate.right_width_bits;
+            const bool left_is_constant = left_operand.constant.has_value();
+            const bool right_is_constant = right_operand.constant.has_value();
+            const bool use_left = left_is_object_load && right_is_constant;
+            const bool use_right = right_is_object_load && left_is_constant;
+            if (!use_left && !use_right)
                 continue;
-            for (const auto& [tag_value_id, constant_value_id] :
-                 std::array{std::pair{predicate.left_value, *predicate.right_value},
-                            std::pair{*predicate.right_value, predicate.left_value}}) {
-                const auto tag_value = find_value(graph, tag_value_id);
-                const auto constant_value = find_value(graph, constant_value_id);
-                if (tag_value == graph.values.end() || constant_value == graph.values.end() ||
-                    !tag_value->storage || !constant_value->constant_value ||
-                    tag_value->kind == GlobalDfgValueKind::constant ||
-                    constant_value->kind != GlobalDfgValueKind::constant ||
-                    bit_width(*tag_value) != predicate.left_width_bits)
-                    continue;
-                const auto access = std::ranges::find_if(graph.memory_accesses, [&](const auto& row) {
-                    return !row.is_write && row.normalized_base == object_base && row.normalized_offset &&
-                           row.content_value == tag_value_id;
-                });
-                if (access == graph.memory_accesses.end())
-                    continue;
-                constraints.push_back(GuardTagConstraint{
-                    *access->normalized_offset,
-                    predicate.predicate == GlobalDfgPredicateOperator::equal,
-                    *constant_value->constant_value,
-                    tag_value_id,
-                    comparison->id,
-                    route_index});
-            }
+            const auto tag_value_id = use_left ? left_operand.value : right_operand.value;
+            const auto compared_constant = use_left ? *right_operand.constant : *left_operand.constant;
+            const auto compared_width = predicate.left_width_bits;
+            const auto width_mask = compared_width >= 64U ? std::numeric_limits<std::uint64_t>::max()
+                : (std::uint64_t{1U} << compared_width) - 1U;
+            auto effective_predicate = use_left ? predicate.predicate
+                                                : reverse_guard_predicate(predicate.predicate);
+            if (direct_truth && effective_predicate == GlobalDfgPredicateOperator::zero)
+                effective_predicate = GlobalDfgPredicateOperator::equal;
+            else if (direct_truth && effective_predicate == GlobalDfgPredicateOperator::nonzero)
+                effective_predicate = GlobalDfgPredicateOperator::not_equal;
+            const auto tag_mask = use_left ? left_operand.mask.value_or(width_mask)
+                                           : right_operand.mask.value_or(width_mask);
+            const auto access = std::ranges::find_if(graph.memory_accesses, [&](const auto& row) {
+                return !row.is_write && row.normalized_base == object_base && row.normalized_offset &&
+                       row.content_value == tag_value_id;
+            });
+            if (access == graph.memory_accesses.end())
+                continue;
+            const auto comparison = predicate.comparison_operation
+                ? find_operation(graph, *predicate.comparison_operation) : graph.operations.end();
+            if (predicate.comparison_operation && comparison == graph.operations.end())
+                continue;
+            constraints.push_back(GuardTagConstraint{
+                *access->normalized_offset, effective_predicate, compared_width, tag_mask,
+                tag_mask == width_mask, effective_predicate == GlobalDfgPredicateOperator::equal,
+                compared_constant & width_mask, tag_value_id,
+                predicate.comparison_operation ? std::optional<GlobalDfgId>{comparison->id} : std::nullopt,
+                route_index});
         }
     }
     return constraints;
+}
+
+/// Represents a closed raw bit-vector interval while checking whether typed route facts can overlap.
+/// @param lower Inclusive smallest raw value in the interval.
+/// @param upper Inclusive largest raw value in the interval.
+struct GuardValueInterval final {
+    /// Inclusive lower endpoint in the unsigned encoding of the compared bits.
+    std::uint64_t lower{};
+    /// Inclusive upper endpoint in the unsigned encoding of the compared bits.
+    std::uint64_t upper{};
+};
+
+/// Converts one comparison against a constant into its exact set of raw bit-vector intervals.
+/// @param predicate Effective signed, unsigned, equality, or inequality comparison.
+/// @param constant Raw constant bits after comparison-width truncation.
+/// @param width_bits Compared bit-vector width, restricted to the supported scalar range.
+/// @return Disjoint raw intervals that exactly satisfy the comparison; unsupported predicates return no set.
+[[nodiscard]] std::vector<GuardValueInterval> guard_predicate_intervals(
+    GlobalDfgPredicateOperator predicate, std::uint64_t constant, std::uint32_t width_bits) {
+    if (width_bits == 0U || width_bits > 64U)
+        return {};
+    const auto maximum = width_bits == 64U ? std::numeric_limits<std::uint64_t>::max()
+                                           : (std::uint64_t{1U} << width_bits) - 1U;
+    const auto sign_bit = std::uint64_t{1U} << (width_bits - 1U);
+    constant &= maximum;
+    std::vector<GuardValueInterval> intervals;
+    const auto append = [&](std::uint64_t lower, std::uint64_t upper) {
+        if (lower <= upper)
+            intervals.push_back({lower, upper});
+    };
+    switch (predicate) {
+    case GlobalDfgPredicateOperator::equal: append(constant, constant); break;
+    case GlobalDfgPredicateOperator::not_equal:
+        if (constant > 0U)
+            append(0U, constant - 1U);
+        if (constant < maximum)
+            append(constant + 1U, maximum);
+        break;
+    case GlobalDfgPredicateOperator::unsigned_less:
+        if (constant > 0U) append(0U, constant - 1U);
+        break;
+    case GlobalDfgPredicateOperator::unsigned_less_equal: append(0U, constant); break;
+    case GlobalDfgPredicateOperator::unsigned_greater:
+        if (constant < maximum) append(constant + 1U, maximum);
+        break;
+    case GlobalDfgPredicateOperator::unsigned_greater_equal: append(constant, maximum); break;
+    case GlobalDfgPredicateOperator::signed_less:
+        if ((constant & sign_bit) != 0U) {
+            append(sign_bit, constant - 1U);
+        } else {
+            append(sign_bit, maximum);
+            if (constant > 0U) append(0U, constant - 1U);
+        }
+        break;
+    case GlobalDfgPredicateOperator::signed_less_equal:
+        if ((constant & sign_bit) != 0U) {
+            append(sign_bit, constant);
+        } else {
+            append(sign_bit, maximum);
+            append(0U, constant);
+        }
+        break;
+    case GlobalDfgPredicateOperator::signed_greater:
+        if ((constant & sign_bit) != 0U) {
+            if (constant < maximum) append(constant + 1U, maximum);
+            append(0U, sign_bit - 1U);
+        } else if (constant < sign_bit - 1U) {
+            append(constant + 1U, sign_bit - 1U);
+        }
+        break;
+    case GlobalDfgPredicateOperator::signed_greater_equal:
+        if ((constant & sign_bit) != 0U) {
+            append(constant, maximum);
+            append(0U, sign_bit - 1U);
+        } else {
+            append(constant, sign_bit - 1U);
+        }
+        break;
+    default: break;
+    }
+    return intervals;
+}
+
+/// Intersects two disjoint interval sets without widening a contradiction into an overlap.
+/// @param left Current feasible raw values accumulated for one exact subject.
+/// @param right Values accepted by the next predicate atom.
+/// @return Exact intersections; an empty result proves that the conjunction is infeasible.
+[[nodiscard]] std::vector<GuardValueInterval> intersect_guard_intervals(
+    const std::vector<GuardValueInterval>& left, const std::vector<GuardValueInterval>& right) {
+    std::vector<GuardValueInterval> intersections;
+    for (const auto& a : left) {
+        for (const auto& b : right) {
+            const auto lower = std::max(a.lower, b.lower);
+            const auto upper = std::min(a.upper, b.upper);
+            if (lower <= upper)
+                intersections.push_back({lower, upper});
+        }
+    }
+    return intersections;
+}
+
+/// Determines whether an inclusive interval contains any value representable by a composed AND mask.
+/// @param interval Inclusive range accepted by the conjunction accumulated so far.
+/// @param value_mask Bits that may remain set after the exact mask expression.
+/// @param width_bits Width of the compared bit-vector, between one and sixty-four bits.
+/// @return True only when a legal masked value exists inside the interval.
+[[nodiscard]] bool masked_value_exists_in_interval(GuardValueInterval interval, std::uint64_t value_mask,
+                                                   std::uint32_t width_bits) {
+    if (width_bits == 0U || width_bits > 64U)
+        return false;
+    const auto width_mask = width_bits == 64U ? std::numeric_limits<std::uint64_t>::max()
+                                              : (std::uint64_t{1U} << width_bits) - 1U;
+    interval.lower &= width_mask;
+    interval.upper &= width_mask;
+    value_mask &= width_mask;
+    if (interval.lower > interval.upper)
+        return false;
+
+    // Digit-DP checks at most four tightness states per bit, avoiding enumeration of a potentially 64-bit value set.
+    std::array<std::array<std::array<std::int8_t, 2U>, 2U>, 65U> memo{};
+    for (auto& bit_states : memo)
+        for (auto& lower_states : bit_states)
+            lower_states.fill(-1);
+    const auto search = [&](auto&& self, int bit, bool lower_tight, bool upper_tight) -> bool {
+        if (bit < 0)
+            return true;
+        auto& cached = memo[static_cast<std::size_t>(bit + 1)][lower_tight ? 1U : 0U]
+                            [upper_tight ? 1U : 0U];
+        if (cached >= 0)
+            return cached != 0;
+        const auto bit_mask = std::uint64_t{1U} << static_cast<unsigned>(bit);
+        const auto lower_bit = (interval.lower & bit_mask) != 0U ? 1U : 0U;
+        const auto upper_bit = (interval.upper & bit_mask) != 0U ? 1U : 0U;
+        const auto first = lower_tight ? lower_bit : 0U;
+        const auto last = upper_tight ? upper_bit : 1U;
+        for (auto candidate = first; candidate <= last; ++candidate) {
+            if (candidate != 0U && (value_mask & bit_mask) == 0U)
+                continue;
+            const bool next_lower_tight = lower_tight && candidate == lower_bit;
+            const bool next_upper_tight = upper_tight && candidate == upper_bit;
+            if (self(self, bit - 1, next_lower_tight, next_upper_tight)) {
+                cached = 1;
+                return true;
+            }
+        }
+        cached = 0;
+        return false;
+    };
+    return search(search, static_cast<int>(width_bits) - 1, true, true);
+}
+
+/// Detects a contradictory conjunction over the same loaded field value and exact mask in one CFG route.
+/// Cross-route facts are deliberately not combined, and separate LOAD identities remain separate epochs.
+/// @param constraints Typed same-object comparison facts for all branch routes.
+/// @param route_index Disjunctive route whose conjunction is checked.
+/// @return True only when exact same-SSA subject constraints have an empty value-set intersection.
+[[nodiscard]] bool guard_route_is_infeasible(const std::vector<GuardTagConstraint>& constraints,
+                                             std::size_t route_index) {
+    using Subject = std::tuple<std::int64_t, GlobalDfgId, std::uint32_t, std::uint64_t>;
+    std::map<Subject, std::vector<GuardValueInterval>> feasible;
+    for (const auto& constraint : constraints) {
+        if (constraint.route_index != route_index)
+            continue;
+        const Subject subject{constraint.field_offset, constraint.tag_value, constraint.width_bits,
+                              constraint.value_mask};
+        const auto accepted = guard_predicate_intervals(constraint.predicate, constraint.value,
+                                                        constraint.width_bits);
+        // All records reaching this helper are supported scalar predicates, so an empty set means the route itself
+        // requires an impossible comparison (for example, an unsigned value less than zero).
+        if (accepted.empty())
+            return true;
+        const auto found = feasible.find(subject);
+        if (found == feasible.end())
+            feasible.emplace(subject, accepted);
+        else
+            found->second = intersect_guard_intervals(found->second, accepted);
+        if (feasible[subject].empty())
+            return true;
+    }
+    for (const auto& [subject, intervals] : feasible) {
+        const auto value_mask = std::get<3>(subject);
+        const auto width_bits = std::get<2>(subject);
+        if (std::ranges::none_of(intervals, [&](const GuardValueInterval& interval) {
+                return masked_value_exists_in_interval(interval, value_mask, width_bits);
+            }))
+            return true;
+    }
+    return false;
 }
 
 /// Checks whether one exact SSA value participates in any structured path predicate.
@@ -1093,7 +1415,7 @@ struct GuardTagConstraint final {
     for (std::size_t local_route = 0U; local_route < local_guard.typed_alternatives->size(); ++local_route) {
         for (std::size_t caller_route = 0U; caller_route < caller_guard.typed_alternatives->size(); ++caller_route) {
             saw_route_pair = true;
-            bool saw_shared_field = false;
+            bool saw_comparable_field = false;
             bool contradiction = false;
             for (const auto& local : local_constraints) {
                 if (local.route_index != local_route)
@@ -1101,17 +1423,28 @@ struct GuardTagConstraint final {
                 for (const auto& caller : caller_constraints) {
                     if (caller.route_index != caller_route || local.field_offset != caller.field_offset)
                         continue;
-                    saw_shared_field = true;
-                    if ((local.equality && caller.equality && local.value != caller.value) ||
-                        (local.equality && !caller.equality && local.value == caller.value) ||
-                        (!local.equality && caller.equality && local.value == caller.value))
+                    // Caller/callee comparison is deliberately limited to unmasked exact equality facts. The
+                    // call boundary may separate their memory epochs, so ordering and partial-mask facts remain
+                    // visible as contexts but cannot filter an invocation without a current-state proof.
+                    const bool local_exact_tag = local.predicate == GlobalDfgPredicateOperator::equal ||
+                                                 local.predicate == GlobalDfgPredicateOperator::not_equal;
+                    const bool caller_exact_tag = caller.predicate == GlobalDfgPredicateOperator::equal ||
+                                                  caller.predicate == GlobalDfgPredicateOperator::not_equal;
+                    if (!local.full_value_comparison || !caller.full_value_comparison ||
+                        !local_exact_tag || !caller_exact_tag)
+                        continue;
+                    saw_comparable_field = true;
+                    if (local.full_value_comparison && caller.full_value_comparison &&
+                        ((local.equality && caller.equality && local.value != caller.value) ||
+                         (local.equality && !caller.equality && local.value == caller.value) ||
+                         (!local.equality && caller.equality && local.value == caller.value)))
                         contradiction = true;
                 }
             }
             if (contradiction)
                 continue;
             every_route_pair_contradicts = false;
-            if (saw_shared_field) {
+            if (saw_comparable_field) {
                 saw_compatible_route = true;
             }
         }
@@ -4183,6 +4516,7 @@ public:
         }
         const auto& graph = *found->second;
         std::size_t examined = 0U;
+        std::size_t infeasible_guarded_accesses = 0U;
         for (const auto& field_access : graph.memory_accesses) {
             if (examined++ >= policy.maximum_visited_states) {
                 result.incomplete = true;
@@ -4206,6 +4540,19 @@ public:
                                                ? guard_tag_constraints(graph, candidate.base_storage,
                                                                        field_guard->second)
                                                : std::vector<GuardTagConstraint>{};
+            const auto& local_routes = field_guard->second.typed_alternatives;
+            const bool every_local_route_infeasible = exact_local_guard && local_routes && !local_routes->empty() &&
+                std::ranges::all_of(std::views::iota(std::size_t{0U}, local_routes->size()),
+                    [&](std::size_t route_index) {
+                        return (*local_routes)[route_index].complete &&
+                               guard_route_is_infeasible(local_constraints, route_index);
+                    });
+            if (every_local_route_infeasible) {
+                // The instruction remains in the canonical CFG for provenance, but an exact conjunction over the
+                // same loaded discriminator value has no satisfying machine value and cannot prove a variant field.
+                ++infeasible_guarded_accesses;
+                continue;
+            }
             // A tag read mentioned by any typed path must be retained, even when it occurs only in one disjunct.
             // If typed path coverage is incomplete, conservatively keep a frontier when a prior tag read could be
             // relevant instead of inferring that the access is unconditional.
@@ -4221,7 +4568,8 @@ public:
             for (const auto& constraint : local_constraints) {
                 // A positive exact equality identifies a variant. Inequalities and ranges remain useful CFG facts,
                 // but they cannot name one concrete class discriminator value without solving their path context.
-                if (!constraint.equality ||
+                if (!constraint.equality || !constraint.full_value_comparison ||
+                    !constraint.comparison_operation ||
                     !emitted_local_tags.emplace(constraint.field_offset, constraint.value).second)
                     continue;
                 const auto tag_access = std::ranges::find_if(graph.memory_accesses, [&](const auto& access) {
@@ -4235,7 +4583,7 @@ public:
                 const auto tag_load = find_operation(graph, tag_access->operation);
                 if (tag_value == graph.values.end() || !tag_value->storage || tag_load == graph.operations.end())
                     continue;
-                const auto comparison = find_operation(graph, constraint.comparison_operation);
+                const auto comparison = find_operation(graph, *constraint.comparison_operation);
                 if (comparison == graph.operations.end())
                     continue;
                 if (memory_observation_may_be_stale(graph, *tag_access, field_access.operation)) {
@@ -4567,6 +4915,8 @@ public:
         span.attribute("recode.global_dfg.target_snapshot_version",
                        static_cast<std::int64_t>(result.target_snapshot_version));
         span.attribute("recode.global_dfg.visited_states", static_cast<std::int64_t>(examined));
+        span.attribute("recode.global_dfg.infeasible_discriminator_accesses",
+                       static_cast<std::int64_t>(infeasible_guarded_accesses));
         span.attribute("recode.global_dfg.incomplete_reason", result.incomplete_reason);
         span.attribute("recode.global_dfg.evidence_incomplete", result.incomplete);
         span.result(result.incomplete ? "partial" : "ok");

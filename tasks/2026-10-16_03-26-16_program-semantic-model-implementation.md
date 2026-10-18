@@ -3702,3 +3702,37 @@ Continue the active PSM goal from savepoint `2eced168`. Complete the P0 harness 
 - S1.6 now proves cross-block conditional constructor state `{1,2}` across established no-write calls and separately verifies widening after unresolved CALLIND. Reports show distinct payload offsets, exact current-store alternatives, and the correct completeness split.
 - Global DFG no longer labels converging identical reaching-definition states as loop cycles, and exceptional control transfers now retain explicit uncertainty for register and memory state. Full Global DFG (173 tests) and full Class Recovery (87 tests plus Mermaid validation) pass in VERIFY mode.
 - S1.7 inequalities/ranges/masks and all later mandatory scenarios and implementation gates remain. Continue the active implementation goal; this is not a completion checkpoint.
+
+### S1.7 inequalities, ranges, masks and guard-subject identity (2026-10-18)
+
+#### Execution Timeline
+- About 01:21-01:47 UTC (estimated): traced guard normalization, discriminator route feasibility, telemetry boundaries and existing report fixtures; implemented same-epoch predicate handling and added raw plus semantic integration coverage.
+- During the slice: one focused Class Recovery compile failed because the fixture helper lambda lacked an explicit `one_operation_instruction` import. Added the import and reran the check successfully. The failure was a test-module name-resolution issue, not a production behavior failure.
+- Final validation: focused and full Global DFG and Class Recovery VERIFY runs passed; report snapshots remained valid and Mermaid parsing passed.
+
+#### Implementation Details
+- Updated [Global DFG predicate and discriminator analysis](../services/global_dfg/src/global_dfg_service.cppm) to retain the effective comparison operator, width, mask, constant, comparison operation and exact SSA LOAD subject. COPY and constant-mask chains normalize into the predicate, and predicates with the constant on the left reverse ordered comparisons correctly.
+- Added bounded bit-vector interval checks for equality, inequality, signed/unsigned ordering and masked equality. Route feasibility now combines only predicates tied to the same object-relative range, exact SSA LOAD identity and memory epoch; different LOAD versions are not silently merged.
+- Concrete variant evidence requires full-value equality. Inequality, range and partial-mask predicates remain useful constraints without naming a class. Interprocedural caller/callee compatibility stays unknown for non-equality predicates when the available call-boundary facts cannot establish a common memory epoch.
+- Added the bounded span attribute `recode.global_dfg.infeasible_discriminator_accesses`, Global DFG regression coverage for mutually exclusive/effectively impossible predicate routes, and Class Recovery coverage for `kind != 1` plus a guard on a distinct object. Added categorized raw graph and semantic-model reports at [the raw Global DFG report](../services/class-recovery/tests/reports/global_dfg/control_flow/S1_7InequalityAndGuardSubjectIdentity.md) and [the semantic-model report](../services/class-recovery/tests/reports/semantic_model/S1_7InequalityAndGuardSubjectIdentity.md).
+- Updated [the implementation plan](../todo/class-recovery/RECODE_PROGRAM_SEMANTIC_MODEL_DESIGN.md) with the S1.7 evidence and left S1.8 onward open.
+
+#### Problems and Resolutions
+- The first focused Class Recovery build failed because the newly added fixture lambda referred to `one_operation_instruction` without importing it into the module. Added the explicit import, then reran the focused test and full suite successfully. No production fix or baseline rewrite was needed for this failure.
+- Rebuilding Class Recovery after a Global DFG module interface change recompiles dependent module interfaces and dominates the elapsed validation time. Kept verification scoped to the two owning service modes rather than running unrelated project suites.
+
+#### Validation
+- Passed ` .\build.bat global_dfg --test --snapshot-mode=verify --gtest_filter=GlobalDfgDiscriminator.ImpossibleSameEpochPredicateRoutesProduceNoVariantEvidence:GlobalDfgDiscriminator.InequalityAndUnrelatedObjectGuardDoNotNameCandidateVariant`: focused GoogleTests passed; wrapper duration 91.7 seconds including dependent module compilation.
+- Passed ` .\build.bat global_dfg --test --snapshot-mode=verify`: the complete Global DFG suite passed; CTest took 12.52 seconds and the wrapper took 15.1 seconds.
+- Passed ` .\build.bat class_recovery --test --snapshot-mode=verify --gtest_filter=ClassRecoveryGuardContextIntegration.KeepsInequalityAndUnrelatedObjectSubjectsConservative`: focused semantic test and Mermaid validation passed; wrapper duration was about 100 seconds including dependent module compilation.
+- Passed ` .\build.bat class_recovery --test --snapshot-mode=verify`: the complete Class Recovery suite and report Mermaid validation passed; CTest took 24.28 seconds and the wrapper took 105.5 seconds.
+- Unstaged `git diff --check` found no whitespace errors; Git reported only the repository's LF-to-CRLF working-copy conversion notices. The staged check flagged one renderer-preserved trailing blank line in the new raw report; the report passed snapshot VERIFY byte-for-byte, so that generated content was retained. Snapshot mode stayed VERIFY and no unrelated/full-repository suite, formatter or static analyzer was run. The duration of the first failed compile attempt was not captured separately.
+
+#### Performance and Process Reflection
+- Estimated S1.7 wall-clock duration is 26 minutes, using the last S1.6 milestone timestamp and the current review time. Estimated allocation: 7 minutes source/plan investigation, 7 minutes implementation and tests, 10 minutes compile/test waits, and 2 minutes report review. Dependent C++ module recompilation made focused wrapper runs much longer than their CTest execution.
+- Four successful validation wrapper invocations covered both focused cases and both full owning suites, plus one failed focused compile attempt. The complete suites were run once each after the implementation stabilized; no expensive unrelated suite was run. The explicit import omission caused one avoidable compile retry; checking module-visible helper names while composing the fixture would make the loop faster.
+- No parallel agents, worktree conflicts, rebases, blocked files or duplicated work occurred. Snapshot VERIFY and Mermaid parsing were retained for the new reports, and no formatter/static analyzer was run because the repository instructions prohibit them unless explicitly requested.
+
+#### Final Outcome
+- S1.7 is implemented and validated: same-epoch infeasible predicate routes are rejected, exact guard-subject identity is preserved, and non-equality/partial-mask evidence cannot be promoted to a concrete variant. Raw and semantic reports are checked in with validated Mermaid diagrams.
+- The full Program Semantic Model objective remains active. S1.8 and the remaining S1/S2/S3/M/L cases and P0/P2-P11 implementation gates still require work.

@@ -5941,6 +5941,151 @@ TEST(ClassRecoveryGuardContextIntegration, PreservesSignedUnsignedOrderingAndFal
     }));
 }
 
+/// Verifies inequality and guard-subject identity remain visible without naming a class discriminator.
+/// A not-equal test excludes one value but leaves the variant open, while q.kind guarding p.payload must keep q's
+/// LOAD as the predicate subject and must not refine the candidate object p.
+TEST(ClassRecoveryGuardContextIntegration, KeepsInequalityAndUnrelatedObjectSubjectsConservative) {
+    telemetry::SpanCaptureScope spans;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    using recode::services::global_dfg::tests::storage;
+    const auto inequality_input = typed_ordering_guard_fixture(
+        "s1_7_not_equal_guard", 0x823000U, PcodeOpcode::int_not_equal, 1U, true);
+    const auto inequality_graph = global_dfg->build_function(inequality_input);
+    ASSERT_TRUE(inequality_graph) << inequality_graph.error().message;
+
+    /// Builds a p-field reader whose sole branch predicate loads the same displacement from q instead.
+    /// @param entry Stable function entry used by all local instruction and temporary identities.
+    /// @return Low P-code graph where q.kind == 1 controls a read from p+0x30.
+    /// @pre The Microsoft x64 first and second integer argument locations are modeled as independent entry values.
+    /// @post No source-level receiver or type declaration is stored in the function input.
+    const auto make_unrelated_subject_fixture = [](std::uint64_t entry) {
+        using recode::services::global_dfg::tests::conditional_flow;
+        using recode::services::global_dfg::tests::function_input;
+        using recode::services::global_dfg::tests::instruction;
+        using recode::services::global_dfg::tests::memory_space;
+        using recode::services::global_dfg::tests::one_operation_instruction;
+        using recode::services::global_dfg::tests::operation;
+        using recode::services::global_dfg::tests::return_flow;
+        using recode::services::global_dfg::tests::storage;
+        const std::string name{"s1_7_unrelated_guard_subject"};
+        const auto p = storage("register", 0x08U, 8U);
+        const auto q = storage("register", 0x10U, 8U);
+        const auto q_tag_address = storage("unique", entry + 0x100U, 8U);
+        const auto q_tag = storage("unique", entry + 0x108U, 4U);
+        const auto condition = storage("unique", entry + 0x10cU, 1U);
+        const auto p_payload_address = storage("unique", entry + 0x110U, 8U);
+        const auto p_payload = storage("unique", entry + 0x118U, 4U);
+        return function_input(name, "ram", entry, {
+            instruction(name, recode::core::Address{AddressSpaceId{"ram"}, entry}, {
+                operation(PcodeOpcode::int_add, q_tag_address, {q, storage("const", 4U, 8U)}),
+                operation(PcodeOpcode::load, q_tag,
+                          {storage("const", 1U, 8U), q_tag_address}, memory_space("ram")),
+                operation(PcodeOpcode::int_equal, condition, {q_tag, storage("const", 1U, 4U)}),
+                operation(PcodeOpcode::cbranch, std::nullopt,
+                          {storage("const", entry + 3U, 8U), condition}),
+            }, conditional_flow("ram", entry + 3U)),
+            one_operation_instruction(name, "ram", entry + 1U,
+                operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+            instruction(name, recode::core::Address{AddressSpaceId{"ram"}, entry + 3U}, {
+                operation(PcodeOpcode::int_add, p_payload_address,
+                          {p, storage("const", 0x30U, 8U)}),
+                operation(PcodeOpcode::load, p_payload,
+                          {storage("const", 1U, 8U), p_payload_address}, memory_space("ram")),
+                operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+            }, return_flow()),
+        });
+    };
+    const auto unrelated_input = make_unrelated_subject_fixture(0x824000U);
+    const auto unrelated_graph = global_dfg->build_function(unrelated_input);
+    ASSERT_TRUE(unrelated_graph) << unrelated_graph.error().message;
+    const auto model_result = service->build(*global_dfg, "s1-7-guard-subjects-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+
+    /// Finds the semantic context attached to one exact raw field access and its corresponding field observation.
+    /// @param input Function input whose stable key scopes the requested operation identity.
+    /// @param graph Raw graph whose normalized field displacement selects the access.
+    /// @param offset Object-relative byte offset of the payload access.
+    /// @return Pair of field fact and its durable context, or no pair when either side was not indexed.
+    /// @pre The function was included in the model build and contains one read at offset.
+    /// @post The returned references remain valid for the immutable model lifetime.
+    const auto field_and_context = [&](const GlobalDfgFunctionInput& input,
+                                       const std::shared_ptr<const GlobalDfgLocalGraph>& graph,
+                                       std::int64_t offset)
+        -> std::optional<std::pair<const SemanticFieldObservation*, const SemanticContextFact*>> {
+        const auto access = std::ranges::find_if(graph->memory_accesses, [&](const auto& row) {
+            return !row.is_write && row.normalized_offset == offset;
+        });
+        if (access == graph->memory_accesses.end())
+            return std::nullopt;
+        const auto operation_occurrence = find_model_occurrence(
+            model, input.function.key, SemanticNodeKind::operation, access->operation);
+        if (!operation_occurrence)
+            return std::nullopt;
+        const auto field = std::ranges::find(model.fields, *operation_occurrence,
+                                             &SemanticFieldObservation::operation_occurrence);
+        if (field == model.fields.end() || field->context_id >= model.contexts.size())
+            return std::nullopt;
+        return std::pair{&*field, &model.contexts[field->context_id]};
+    };
+    const auto inequality_field = field_and_context(inequality_input, *inequality_graph, 0x10);
+    const auto unrelated_field = field_and_context(unrelated_input, *unrelated_graph, 0x30);
+    ASSERT_TRUE(inequality_field);
+    ASSERT_TRUE(unrelated_field);
+    ASSERT_EQ(inequality_field->second->guard_alternatives.size(), 1U);
+    ASSERT_EQ(inequality_field->second->guard_alternatives.front().predicates.size(), 1U);
+    EXPECT_EQ(inequality_field->second->guard_alternatives.front().predicates.front().predicate,
+              GlobalDfgPredicateOperator::not_equal);
+
+    const auto q_tag_access = std::ranges::find_if((*unrelated_graph)->memory_accesses, [](const auto& access) {
+        return !access.is_write && access.normalized_offset == 4 && access.content_value.has_value();
+    });
+    ASSERT_NE(q_tag_access, (*unrelated_graph)->memory_accesses.end());
+    ASSERT_TRUE(q_tag_access->content_value);
+    const auto q_tag_occurrence = find_model_occurrence(
+        model, unrelated_input.function.key, SemanticNodeKind::value, *q_tag_access->content_value);
+    ASSERT_TRUE(q_tag_occurrence);
+    ASSERT_EQ(unrelated_field->second->guard_alternatives.size(), 1U);
+    ASSERT_EQ(unrelated_field->second->guard_alternatives.front().predicates.size(), 1U);
+    EXPECT_EQ(unrelated_field->second->guard_alternatives.front().predicates.front().left_occurrence,
+              *q_tag_occurrence)
+        << "The path formula must identify q.kind as its subject even though the guarded LOAD belongs to p.";
+
+    const auto unrelated_discriminator = global_dfg->analyze_discriminator(GlobalDfgObjectFamilyCandidate{
+        unrelated_input.function.key, storage("register", 0x08U, 8U), 0x30, 0x34,
+        (*unrelated_graph)->graph_version});
+    EXPECT_TRUE(unrelated_discriminator.evidence.empty());
+    EXPECT_FALSE(unrelated_discriminator.incomplete)
+        << "A complete q guard cannot establish a discriminator or variant for p.";
+
+    verify_semantic_reports(
+        *global_dfg, "S1_7InequalityAndGuardSubjectIdentity",
+        "The report contrasts a same-object `kind != 1` payload guard with a payload read on p that is guarded by "
+        "q.kind == 1. Typed predicate rows preserve the exact LOAD subject so consumers cannot turn exclusion of "
+        "one tag into a concrete variant or transfer q's condition onto p.",
+        {{inequality_input, *inequality_graph,
+          "struct TaggedRecord { unsigned int kind; unsigned int payload; };\n"
+          "unsigned int read_when_not_one(TaggedRecord *p) {\n"
+          "    if (p->kind != 1) return p->payload;\n"
+          "    return 0;\n"
+          "}"},
+         {unrelated_input, *unrelated_graph,
+          "struct P { unsigned int payload_at_0x30; };\n"
+          "struct Q { unsigned int kind; };\n"
+          "unsigned int guarded_by_other_object(P *p, Q *q) {\n"
+          "    if (q->kind == 1) return p->payload_at_0x30;\n"
+          "    return 0;\n"
+          "}"}},
+        model,
+        {"The `not_equal` atom is retained with its exact discriminator LOAD and does not create a concrete tag value.",
+         "The second payload field is guarded by the value occurrence loaded from q+4, while its owner remains p.",
+         "Global DFG discriminator analysis returns no p variant evidence for the q.kind guard."},
+        {"The `kind != 1` path remains useful history but leaves the set of possible discriminator values open."},
+        {"`kind != 1` is reported as `kind == 1` or as any single alternative class.",
+         "q.kind == 1 is used to refine p's field group without a same-object proof."});
+}
+
 /// Verifies absolute and place-relative CALLIND targets are discovered from vptr/table relocations, that read-content
 /// provenance is revision-independent but changes with backing bytes, and that writable tables remain unresolved.
 TEST(ClassRecoveryStaticDispatchIntegration, DiscoversAndRetractsRelocationBackedVirtualTargets) {
