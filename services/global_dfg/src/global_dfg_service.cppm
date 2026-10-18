@@ -1667,6 +1667,54 @@ struct GuardValueInterval final {
     return *first.normalized_offset < second_end && *second.normalized_offset < first_end;
 }
 
+/// Classifies one query/store pair using a PSM region coordinate only when both ranges are exact.
+enum class MemoryRegionRelation : std::uint8_t {
+    /// Exact closed coordinates prove that the ranges do not share bytes.
+    no_alias,
+    /// Exact closed coordinates identify the same byte interval.
+    exact_alias,
+    /// Exact closed coordinates identify a strict partial overlap.
+    partial_overlap,
+    /// At least one range is open, weak, malformed, or lacks a usable byte offset.
+    possible_alias,
+};
+
+/// Returns a checked exclusive endpoint for one signed region-relative byte range.
+/// @param range Semantic address coordinate supplied by a query or memory overlay row.
+/// @return Exclusive endpoint, or no value if the start is absent or end would overflow.
+[[nodiscard]] std::optional<std::int64_t> memory_region_range_end(
+    const GlobalDfgMemoryRegionCoordinate& range) {
+    if (!range.byte_offset || range.size_bytes == 0U ||
+        *range.byte_offset > std::numeric_limits<std::int64_t>::max() -
+                                 static_cast<std::int64_t>(range.size_bytes))
+        return std::nullopt;
+    return *range.byte_offset + static_cast<std::int64_t>(range.size_bytes);
+}
+
+/// Compares two region coordinates without treating incomplete target sets as exact aliases or disjoint ranges.
+/// @param query Requested memory interval from a client analysis.
+/// @param write Candidate STORE interval recovered from the immutable memory overlay.
+/// @return Exact relation when both rows are closed must-targets; otherwise possible_alias.
+[[nodiscard]] MemoryRegionRelation compare_memory_region_ranges(
+    const GlobalDfgMemoryRegionCoordinate& query,
+    const GlobalDfgMemoryRegionCoordinate& write) {
+    const bool exact_query = query.complete_single_target && query.certainty == GlobalDfgProofState::must;
+    const bool exact_write = write.complete_single_target && write.certainty == GlobalDfgProofState::must;
+    if (!exact_query || !exact_write || query.region_identity.empty() || write.region_identity.empty())
+        return MemoryRegionRelation::possible_alias;
+    if (query.region_identity != write.region_identity)
+        return MemoryRegionRelation::no_alias;
+    const auto query_end = memory_region_range_end(query);
+    const auto write_end = memory_region_range_end(write);
+    if (!query_end || !write_end)
+        return MemoryRegionRelation::possible_alias;
+    if (*query_end <= *write.byte_offset || *write_end <= *query.byte_offset)
+        return MemoryRegionRelation::no_alias;
+    if (query.byte_offset == write.byte_offset && query_end == write_end)
+        return MemoryRegionRelation::exact_alias;
+    return MemoryRegionRelation::partial_overlap;
+}
+
 /// Detects writes or opaque calls that may change a tag read before a later call boundary.
 /// @param graph Caller snapshot containing both the tag access and the selected call.
 /// @param tag_access Memory read whose historical comparison guarded the call.
@@ -3420,6 +3468,19 @@ public:
         span.attribute("recode.global_dfg.query.position",
                        point.position == GlobalDfgPointPosition::before ? "before" : "after");
         span.attribute("recode.global_dfg.query.memory_contents", location.memory_contents);
+        span.attribute("recode.global_dfg.query.memory_region_overlay",
+                       policy.memory_region_overlay != nullptr);
+        if (policy.memory_region_overlay)
+            span.attribute("recode.global_dfg.query.memory_region_overlay_epoch",
+                           static_cast<std::int64_t>(policy.memory_region_overlay->epoch));
+        if (!valid_semantic_memory_range(location)) {
+            const auto error = Error::make(
+                DiagnosticCode::invalid_argument,
+                "Semantic memory query range has an invalid region identity, width, or proof state",
+                "Supply a nonempty stable region identity and a width matching the requested memory location.");
+            span.fail(error, "validate_semantic_memory_range");
+            return std::unexpected(error);
+        }
         std::shared_lock lock{mutex_};
         const auto found = functions_.find(function_key(function));
         if (found == functions_.end()) {
@@ -3521,6 +3582,19 @@ public:
         span.attribute("recode.global_dfg.query.memory_contents", callee_location.memory_contents);
         span.attribute("recode.global_dfg.query.storage_space", callee_location.storage.space.name());
         span.attribute("recode.global_dfg.query.storage_size", static_cast<std::int64_t>(callee_location.storage.size));
+        span.attribute("recode.global_dfg.query.memory_region_overlay",
+                       policy.memory_region_overlay != nullptr);
+        if (policy.memory_region_overlay)
+            span.attribute("recode.global_dfg.query.memory_region_overlay_epoch",
+                           static_cast<std::int64_t>(policy.memory_region_overlay->epoch));
+        if (!valid_semantic_memory_range(callee_location)) {
+            const auto error = Error::make(
+                DiagnosticCode::invalid_argument,
+                "Semantic memory query range has an invalid region identity, width, or proof state",
+                "Supply a nonempty stable region identity and a width matching the requested memory location.");
+            span.fail(error, "validate_semantic_memory_range");
+            return std::unexpected(error);
+        }
         std::shared_lock lock{mutex_};
         const auto call = locate_call_locked(call_site);
         if (!call.boundary) {
@@ -3593,6 +3667,19 @@ public:
         span.attribute("recode.global_dfg.query.memory_contents", caller_location.memory_contents);
         span.attribute("recode.global_dfg.query.storage_space", caller_location.storage.space.name());
         span.attribute("recode.global_dfg.query.storage_size", static_cast<std::int64_t>(caller_location.storage.size));
+        span.attribute("recode.global_dfg.query.memory_region_overlay",
+                       policy.memory_region_overlay != nullptr);
+        if (policy.memory_region_overlay)
+            span.attribute("recode.global_dfg.query.memory_region_overlay_epoch",
+                           static_cast<std::int64_t>(policy.memory_region_overlay->epoch));
+        if (!valid_semantic_memory_range(caller_location)) {
+            const auto error = Error::make(
+                DiagnosticCode::invalid_argument,
+                "Semantic memory query range has an invalid region identity, width, or proof state",
+                "Supply a nonempty stable region identity and a width matching the requested memory location.");
+            span.fail(error, "validate_semantic_memory_range");
+            return std::unexpected(error);
+        }
         std::shared_lock lock{mutex_};
         const auto call = locate_call_locked(call_site);
         if (!call.boundary) {
@@ -6203,6 +6290,11 @@ private:
             append(policy.analysis_target_overlay->session_identity);
             append(std::to_string(policy.analysis_target_overlay->epoch));
         }
+        if (policy.memory_region_overlay) {
+            append("memory_region_overlay");
+            append(policy.memory_region_overlay->session_identity);
+            append(std::to_string(policy.memory_region_overlay->epoch));
+        }
 
         while (!pending.empty()) {
             auto function = std::move(pending.front());
@@ -6252,6 +6344,18 @@ private:
         const GlobalDfgLocation& location, const GlobalDfgQueryPolicy& policy,
         std::string_view target_dependencies) {
         const auto memory_space = location.memory_space ? location.memory_space->name() : std::string{};
+        std::string semantic_memory_range;
+        if (location.semantic_memory_range) {
+            const auto& range = *location.semantic_memory_range;
+            semantic_memory_range = std::to_string(range.region_identity.size()) + ":" + range.region_identity + "/" +
+                std::to_string(range.byte_offset.value_or(0)) + "/" + std::to_string(range.size_bytes) + "/" +
+                std::to_string(range.complete_single_target) + "/" +
+                std::to_string(std::to_underlying(range.certainty));
+        }
+        const auto memory_overlay_key = policy.memory_region_overlay
+            ? policy.memory_region_overlay->session_identity + "/" +
+                  std::to_string(policy.memory_region_overlay->epoch)
+            : std::string{};
         return std::to_string(function_key(graph.function).size()) + ":" + function_key(graph.function) + "/" +
                std::to_string(graph.graph_version) + "/" + std::to_string(target_dependencies.size()) + ":" +
                std::string{target_dependencies} + "/" +
@@ -6261,6 +6365,8 @@ private:
                memory_space + "/" + std::to_string(location.memory_base.has_value()) + "/" +
                (location.memory_base ? storage_key(*location.memory_base) : std::string{}) + "/" +
                std::to_string(location.memory_offset.value_or(0)) + "/" +
+               std::to_string(semantic_memory_range.size()) + ":" + semantic_memory_range + "/" +
+               std::to_string(memory_overlay_key.size()) + ":" + memory_overlay_key + "/" +
                std::to_string(policy.maximum_visited_states) + "/" +
                std::to_string(policy.maximum_call_depth) + "/" +
                std::to_string(policy.maximum_alias_candidates) + "/" +
@@ -6372,17 +6478,64 @@ private:
     [[nodiscard]] std::optional<Error> query_overlay_validation_error_locked(
         const GlobalDfgQueryPolicy& policy) const {
         const auto& overlay = policy.analysis_target_overlay;
-        if (!overlay)
-            return std::nullopt;
-        if (overlay->session_identity.empty() || overlay->epoch == 0U)
+        if (overlay && (overlay->session_identity.empty() || overlay->epoch == 0U))
             return Error::make(DiagnosticCode::invalid_argument,
                                "Analysis target overlay has no session identity or positive epoch",
                                "Create an immutable overlay with a stable session identity and a nonzero epoch.");
-        if (overlay->source_target_snapshot_version != target_snapshot_version_)
+        if (overlay && overlay->source_target_snapshot_version != target_snapshot_version_)
             return Error::make(DiagnosticCode::conflict,
                                "Analysis target overlay was built from a stale Global DFG target snapshot",
                                "Refresh the pinned target snapshot and rebuild the overlay before querying.");
+        const auto& memory_overlay = policy.memory_region_overlay;
+        if (memory_overlay &&
+            (memory_overlay->session_identity.empty() || memory_overlay->epoch == 0U))
+            return Error::make(DiagnosticCode::invalid_argument,
+                               "Analysis memory overlay has no session identity or positive epoch",
+                               "Create an immutable memory overlay with a stable session identity and nonzero epoch.");
+        if (memory_overlay && memory_overlay->source_target_snapshot_version != target_snapshot_version_)
+            return Error::make(DiagnosticCode::conflict,
+                               "Analysis memory overlay was built from a stale Global DFG target snapshot",
+                               "Refresh the pinned graph/target snapshot and rebuild the memory overlay before querying.");
         return std::nullopt;
+    }
+
+    /// Looks up one revision-qualified semantic region coordinate for a local memory access.
+    /// @param graph Immutable graph that owns the memory-access row.
+    /// @param access Local LOAD/STORE access whose abstract location is requested.
+    /// @param policy Query policy carrying an optional analysis-local memory view.
+    /// @return Valid coordinate row, or no value when the overlay has no usable exact reference.
+    [[nodiscard]] static std::optional<GlobalDfgMemoryRegionCoordinate>
+    memory_region_coordinate_locked(const GlobalDfgLocalGraph& graph,
+                                    const GlobalDfgMemoryAccess& access,
+                                    const GlobalDfgQueryPolicy& policy) {
+        if (!policy.memory_region_overlay)
+            return std::nullopt;
+        const GlobalDfgMemoryAccessRef reference{graph.function, graph.graph_version, access.id};
+        const auto row = policy.memory_region_overlay->ranges_by_access.find(reference);
+        if (row == policy.memory_region_overlay->ranges_by_access.end())
+            return std::nullopt;
+        const auto& coordinate = row->second;
+        // Malformed bindings are deliberately ignored: the caller's ordinary alias path then yields Unknown or
+        // uses an independent normalized-address proof, never a fabricated region match.
+        if (coordinate.region_identity.empty() || coordinate.size_bytes == 0U ||
+            coordinate.size_bytes != access.size_bytes ||
+            (coordinate.complete_single_target &&
+             (coordinate.certainty != GlobalDfgProofState::must || !coordinate.byte_offset)))
+            return std::nullopt;
+        return coordinate;
+    }
+
+    /// Validates a client-supplied semantic range before it can influence a memory-content query.
+    /// @param location Storage and memory coordinates requested by the public resolver.
+    /// @return True when the region identity, width, certainty, and exact-offset contract are coherent.
+    [[nodiscard]] static bool valid_semantic_memory_range(const GlobalDfgLocation& location) {
+        if (!location.semantic_memory_range)
+            return true;
+        const auto& range = *location.semantic_memory_range;
+        return location.memory_contents && !range.region_identity.empty() && range.size_bytes != 0U &&
+               range.size_bytes == location.storage.size &&
+               (!range.complete_single_target ||
+                (range.certainty == GlobalDfgProofState::must && range.byte_offset.has_value()));
     }
 
     /// Converts a rejected overlay into a stable partial-result category for non-Result traversal APIs.
@@ -7054,15 +7207,25 @@ private:
         MemoryCompositionProbe probe;
         const bool absolute_query = location.memory_contents && !location.memory_base && !location.memory_offset &&
                                     location.storage.space.name() == "const";
-        const bool symbolic_query = location.memory_contents && location.memory_base && location.memory_offset &&
-                                    *location.memory_offset >= 0;
-        if ((!absolute_query && !symbolic_query) || location.storage.size == 0U ||
+        const bool symbolic_query = location.memory_contents && location.memory_base && location.memory_offset;
+        const bool semantic_region_query = location.memory_contents && location.semantic_memory_range &&
+                                           location.semantic_memory_range->byte_offset;
+        if ((!absolute_query && !symbolic_query && !semantic_region_query) || location.storage.size == 0U ||
             location.storage.size > 4096U || position.first == 0U || position.first > graph.blocks.size())
             return probe;
 
-        const auto query_start = absolute_query ? location.storage.offset
-                                                : static_cast<std::uint64_t>(*location.memory_offset);
-        if (query_start > std::numeric_limits<std::uint64_t>::max() - location.storage.size)
+        std::int64_t query_start{};
+        if (absolute_query) {
+            if (location.storage.offset > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+                return probe;
+            query_start = static_cast<std::int64_t>(location.storage.offset);
+        } else if (symbolic_query) {
+            query_start = *location.memory_offset;
+        } else {
+            query_start = *location.semantic_memory_range->byte_offset;
+        }
+        if (query_start > std::numeric_limits<std::int64_t>::max() -
+                              static_cast<std::int64_t>(location.storage.size))
             return probe;
 
         /// Records the latest store fragment assigned to one byte of the query interval.
@@ -7074,7 +7237,7 @@ private:
             /// Store operation preserving write-site provenance for later value-flow reports.
             GlobalDfgId store_operation{};
         };
-        const auto query_end = query_start + location.storage.size;
+        const auto query_end = query_start + static_cast<std::int64_t>(location.storage.size);
         std::vector<std::optional<ByteSource>> byte_sources(location.storage.size);
         const auto& block = graph.blocks[static_cast<std::size_t>(position.first - 1U)];
         auto operation_limit = std::min(position.second + (include_selected_operation ? 1U : 0U),
@@ -7115,13 +7278,14 @@ private:
             const auto write_size = operation.low_pcode.inputs[2].size;
             if (write_size == 0U)
                 break;
-            std::uint64_t write_start{};
+            std::int64_t write_start{};
             if (absolute_query) {
                 const auto& address = operation.low_pcode.inputs[1];
-                if (address.space.name() != "const")
+                if (address.space.name() != "const" ||
+                    address.offset > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
                     break;
-                write_start = address.offset;
-            } else {
+                write_start = static_cast<std::int64_t>(address.offset);
+            } else if (symbolic_query) {
                 // Symbolic composition is sound only when the STORE and requested range share the exact
                 // normalized base expression; a different or opaque pointer remains a possible alias boundary.
                 const auto access_index = operation.memory_access
@@ -7131,12 +7295,31 @@ private:
                     access_index->second >= graph.memory_accesses.size())
                     break;
                 const auto& access = graph.memory_accesses[access_index->second];
-                if (access.normalized_base != location.memory_base || !access.normalized_offset ||
-                    *access.normalized_offset < 0)
+                if (access.normalized_base != location.memory_base || !access.normalized_offset)
                     break;
-                write_start = static_cast<std::uint64_t>(*access.normalized_offset);
+                write_start = *access.normalized_offset;
+            } else {
+                // The PSM coordinate is usable for byte composition only when this STORE has one closed, exact
+                // region target. Different SSA pointer bases then share address order without inventing identity.
+                const auto access_index = operation.memory_access
+                                              ? graph.memory_access_index.find(*operation.memory_access)
+                                              : graph.memory_access_index.end();
+                if (access_index == graph.memory_access_index.end() ||
+                    access_index->second >= graph.memory_accesses.size())
+                    break;
+                const auto& access = graph.memory_accesses[access_index->second];
+                const auto write_range = memory_region_coordinate_locked(graph, access, policy);
+                if (!write_range)
+                    break;
+                const auto relation = compare_memory_region_ranges(*location.semantic_memory_range, *write_range);
+                if (relation == MemoryRegionRelation::no_alias)
+                    continue;
+                if (relation == MemoryRegionRelation::possible_alias)
+                    break;
+                write_start = *write_range->byte_offset;
             }
-            if (write_start > std::numeric_limits<std::uint64_t>::max() - write_size)
+            if (write_start > std::numeric_limits<std::int64_t>::max() -
+                                  static_cast<std::int64_t>(write_size))
                 break;
 
             const auto guard = graph.operation_guards.find(operation_id);
@@ -7144,7 +7327,7 @@ private:
                 guard->second.expression != "true")
                 break;
 
-            const auto write_end = write_start + write_size;
+            const auto write_end = write_start + static_cast<std::int64_t>(write_size);
             const auto overlap_start = std::max(query_start, write_start);
             const auto overlap_end = std::min(query_end, write_end);
             if (overlap_start >= overlap_end)
@@ -7179,7 +7362,9 @@ private:
         composed.memory_reaches_entry = !complete_coverage;
         composed.detail = complete_coverage
                               ? (absolute_query ? "address_ordered_byte_fragments; scalar endianness is not inferred"
-                                                : "symbolic_base_address_ordered_byte_fragments; scalar endianness is not inferred")
+                                : semantic_region_query
+                                    ? "semantic_region_address_ordered_byte_fragments; scalar endianness is not inferred"
+                                    : "symbolic_base_address_ordered_byte_fragments; scalar endianness is not inferred")
                               : "partial_address_ordered_byte_fragments; uncovered bytes reach function entry";
         for (std::size_t start_offset = 0U; start_offset < byte_sources.size();) {
             if (!byte_sources[start_offset]) {
@@ -7716,7 +7901,15 @@ private:
                                                     current_access->normalized_base == location.memory_base &&
                                                     current_access->normalized_offset == location.memory_offset &&
                                                     write_size == location.storage.size;
-                const bool exact_address = exact_absolute_address || exact_stack_address || exact_symbolic_address;
+                const auto write_region_range = current_access
+                    ? memory_region_coordinate_locked(graph, *current_access, policy)
+                    : std::nullopt;
+                const auto semantic_relation = location.semantic_memory_range && write_region_range
+                    ? compare_memory_region_ranges(*location.semantic_memory_range, *write_region_range)
+                    : MemoryRegionRelation::possible_alias;
+                const bool exact_semantic_address = semantic_relation == MemoryRegionRelation::exact_alias;
+                const bool exact_address = exact_absolute_address || exact_stack_address ||
+                                           exact_symbolic_address || exact_semantic_address;
                 const StorageLocation write_interval{address.space, address.offset, write_size};
                 StorageLocation read_interval{address.space, location.storage.offset, location.storage.size};
                 if (symbolic_base_query && *location.memory_offset >= 0 &&
@@ -7759,6 +7952,11 @@ private:
                             may_overlap = *stack_write_offset < *query_end && query_start < *write_end;
                     }
                 }
+                if (location.semantic_memory_range && write_region_range &&
+                    semantic_relation == MemoryRegionRelation::no_alias)
+                    may_overlap = false;
+                else if (location.semantic_memory_range && write_region_range)
+                    may_overlap = true;
                 if (exact_address) {
                     const auto value = find_value(graph, operation.inputs[2]);
                     if (value != graph.values.end()) {
@@ -7787,7 +7985,10 @@ private:
                     path_stopped = true;
                     break;
                 }
-                const auto reason = absolute_query
+                const auto reason = location.semantic_memory_range && write_region_range &&
+                                            semantic_relation == MemoryRegionRelation::partial_overlap
+                                        ? "semantic region store overlaps only part of the requested interval"
+                                    : absolute_query
                                         ? (constant_address
                                                ? "overlapping store writes only part of the requested interval"
                                                : "store address may alias the requested memory region")
@@ -7804,7 +8005,9 @@ private:
                 unknown.provenance.push_back(GlobalDfgNodeRef{graph.function, graph.graph_version,
                                                                operation.id, true});
                 append_alternative(result, std::move(unknown));
-                if ((absolute_query && constant_address) || (stack_relative_query && stack_write_offset)) {
+                if ((absolute_query && constant_address) || (stack_relative_query && stack_write_offset) ||
+                    (location.semantic_memory_range && write_region_range &&
+                     semantic_relation == MemoryRegionRelation::partial_overlap)) {
                     // A known partial overlap changes some requested bytes; byte composition is not represented by
                     // this memory query result, so older whole-value stores cannot be presented as exact values.
                     path_stopped = true;

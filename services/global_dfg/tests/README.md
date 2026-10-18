@@ -22,7 +22,10 @@ instruction-byte provenance, exact contiguous ranges, and explicit missing/parti
   Focused cases cover body-edit target-overlay invalidation, pointer chasing, caller/callee overlap fragments, input
   May/Must transfer, SP-relative stack memory, call-effect barriers, recursive input and preservation-summary
   convergence, nested signed pointer-offset normalization, nested and compound-negation tag compatibility,
-  dominance/control dependence, and malformed persistence rollback. `GlobalDfgLocalGraph.ExceptionalCallSuccessorIsTypedAndPreservesNormalContinuation`
+  dominance/control dependence, and malformed persistence rollback. The semantic-region overlay regression binds two
+  stores with distinct SSA pointer bases to one exact region and proves four-byte fragment composition, closed-region
+  exclusion, open-target may-clobber retention, stale-snapshot rejection, malformed-width rejection, and overlay epoch
+  telemetry. `GlobalDfgLocalGraph.ExceptionalCallSuccessorIsTypedAndPreservesNormalContinuation`
   checks that provider-supplied exceptional routes are separately typed from implicit normal call returns, round-trip
   through schema-v6 snapshots, and default to normal when an older snapshot lacks the new tag. Its companion
   `GlobalDfgLocalGraph.KnownDirectNoReturnTargetRebuildsCallersAndRestoresUnknownContinuation` checks incremental

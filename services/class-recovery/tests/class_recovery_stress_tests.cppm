@@ -4408,6 +4408,37 @@ TEST(ClassRecoveryStress, SeparatesStaticTlsAndStackStorageOrigins) {
     ASSERT_NE(stack_write, nullptr);
     ASSERT_NE(stack_read, nullptr);
     ASSERT_NE(realigned_stack_read, nullptr);
+
+    const auto memory_overlay = semantic_service->create_memory_region_overlay(
+        model, *global_dfg, "static-tls-stack-origin-session");
+    ASSERT_TRUE(memory_overlay) << (memory_overlay ? std::string{} : memory_overlay.error().message);
+    EXPECT_EQ((*memory_overlay)->source_target_snapshot_version, model.target_snapshot_version);
+    ASSERT_EQ((*memory_overlay)->ranges_by_access.size(), 2U)
+        << "Only the two must-strength absolute global accesses have one closed static coordinate.";
+    ASSERT_TRUE(model.object_groups[global_read->owner_group].abstract_region);
+    const auto& global_region = model.abstract_regions[
+        *model.object_groups[global_read->owner_group].abstract_region];
+    const auto global_read_binding = (*memory_overlay)->ranges_by_access.find(GlobalDfgMemoryAccessRef{
+        inputs[0].function.key, (*graph_batch)[0]->graph_version, (*graph_batch)[0]->memory_accesses.front().id});
+    const auto global_write_binding = (*memory_overlay)->ranges_by_access.find(GlobalDfgMemoryAccessRef{
+        inputs[1].function.key, (*graph_batch)[1]->graph_version, (*graph_batch)[1]->memory_accesses.front().id});
+    ASSERT_NE(global_read_binding, (*memory_overlay)->ranges_by_access.end());
+    ASSERT_NE(global_write_binding, (*memory_overlay)->ranges_by_access.end());
+    EXPECT_EQ(global_read_binding->second.region_identity, global_region.stable_identity);
+    EXPECT_EQ(global_write_binding->second.region_identity, global_region.stable_identity);
+    EXPECT_EQ(global_read_binding->second.byte_offset, std::optional<std::int64_t>{0});
+    EXPECT_EQ(global_write_binding->second.byte_offset, std::optional<std::int64_t>{0});
+    EXPECT_TRUE(global_read_binding->second.complete_single_target);
+    EXPECT_TRUE(global_write_binding->second.complete_single_target);
+    EXPECT_EQ(global_read_binding->second.certainty, GlobalDfgProofState::must);
+    EXPECT_EQ(global_write_binding->second.certainty, GlobalDfgProofState::must);
+    EXPECT_EQ(global_read_binding->second.size_bytes, 8U);
+    EXPECT_EQ(global_write_binding->second.size_bytes, 4U);
+    EXPECT_FALSE(std::ranges::any_of((*memory_overlay)->ranges_by_access, [&](const auto& item) {
+        return item.first.function == inputs[2].function.key || item.first.function == inputs[3].function.key ||
+               item.first.function == inputs[4].function.key || item.first.function == inputs[5].function.key;
+    })) << "TLS instances and activation-local stack frames need distinct lifetime/context handling.";
+
     EXPECT_EQ(global_read->byte_offset, 0);
     EXPECT_EQ(global_write->byte_offset, 0);
     EXPECT_EQ(tls_read->byte_offset, 0);

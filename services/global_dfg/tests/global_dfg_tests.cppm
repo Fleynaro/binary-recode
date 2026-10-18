@@ -4504,6 +4504,195 @@ TEST(GlobalDfgMemory, OverlappingFieldStoresComposeAddressOrderedBytes) {
     EXPECT_FALSE(composed.value.memory_components[0].source_value.is_operation);
 }
 
+/// Verifies a versioned PSM memory overlay joins stores through distinct SSA bases by exact region coordinates.
+/// The exact binding composes two byte fragments; closed disjoint regions are skipped, while open bindings retain
+/// an explicit may-alias route and stale overlays are rejected against the current graph/target snapshot.
+TEST(GlobalDfgMemory, SemanticRegionOverlayComposesDistinctPointerBasesConservatively) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t entry = 0x4a14U;
+    const auto address_one = storage("unique", 0x100U, 8U);
+    const auto address_two = storage("unique", 0x108U, 8U);
+    const auto load_address = storage("unique", 0x110U, 8U);
+    const auto loaded_value = storage("unique", 0x118U, 4U);
+    auto input = function_input(
+        "semantic_region_overlay", "ram", entry,
+        {one_operation_instruction("semantic_region_overlay", "ram", entry,
+                                   operation(PcodeOpcode::int_add, address_one,
+                                             {storage("register", 0x08U, 8U), storage("const", 0x10U, 8U)})),
+         one_operation_instruction("semantic_region_overlay", "ram", entry + 1U,
+                                   operation(PcodeOpcode::store, std::nullopt,
+                                             {storage("const", 1U), address_one, storage("const", 0x1122U, 2U)},
+                                             memory_space("ram"))),
+         one_operation_instruction("semantic_region_overlay", "ram", entry + 2U,
+                                   operation(PcodeOpcode::int_add, address_two,
+                                             {storage("register", 0x10U, 8U), storage("const", 0x12U, 8U)})),
+         one_operation_instruction("semantic_region_overlay", "ram", entry + 3U,
+                                   operation(PcodeOpcode::store, std::nullopt,
+                                             {storage("const", 1U), address_two, storage("const", 0x3344U, 2U)},
+                                             memory_space("ram"))),
+         one_operation_instruction("semantic_region_overlay", "ram", entry + 4U,
+                                   operation(PcodeOpcode::int_add, load_address,
+                                             {storage("register", 0x18U, 8U), storage("const", 0x10U, 8U)})),
+         one_operation_instruction("semantic_region_overlay", "ram", entry + 5U,
+                                   operation(PcodeOpcode::load, loaded_value,
+                                             {storage("const", 1U), load_address}, memory_space("ram"))),
+         one_operation_instruction("semantic_region_overlay", "ram", entry + 6U,
+                                   operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U)}),
+                                   return_flow())});
+
+    GlobalDataFlowService service;
+    const auto graph = service.build_function(input);
+    ASSERT_TRUE(graph) << (graph ? std::string{} : graph.error().message);
+    const auto store_accesses = graph ? std::vector<GlobalDfgMemoryAccess>{
+        [&]() {
+            const auto operation = std::ranges::find_if((*graph)->operations, [&](const auto& candidate) {
+                return candidate.low_pcode.opcode == PcodeOpcode::store &&
+                       candidate.low_pcode.inputs.size() >= 3U &&
+                       candidate.low_pcode.inputs[2].size == 2U &&
+                       candidate.low_pcode.inputs[2].offset == 0x1122U;
+            });
+            const auto access = operation == (*graph)->operations.end()
+                ? (*graph)->memory_accesses.end()
+                : std::ranges::find_if((*graph)->memory_accesses, [&](const auto& candidate) {
+                      return candidate.operation == operation->id;
+                  });
+            return access == (*graph)->memory_accesses.end() ? GlobalDfgMemoryAccess{} : *access;
+        }(),
+        [&]() {
+            const auto operation = std::ranges::find_if((*graph)->operations, [&](const auto& candidate) {
+                return candidate.low_pcode.opcode == PcodeOpcode::store &&
+                       candidate.low_pcode.inputs.size() >= 3U &&
+                       candidate.low_pcode.inputs[2].size == 2U &&
+                       candidate.low_pcode.inputs[2].offset == 0x3344U;
+            });
+            const auto access = operation == (*graph)->operations.end()
+                ? (*graph)->memory_accesses.end()
+                : std::ranges::find_if((*graph)->memory_accesses, [&](const auto& candidate) {
+                      return candidate.operation == operation->id;
+                  });
+            return access == (*graph)->memory_accesses.end() ? GlobalDfgMemoryAccess{} : *access;
+        }()} : std::vector<GlobalDfgMemoryAccess>{};
+    ASSERT_EQ(store_accesses.size(), 2U);
+    ASSERT_NE(store_accesses[0].id, 0U);
+    ASSERT_NE(store_accesses[1].id, 0U);
+    const auto load = std::ranges::find_if((*graph)->operations, [](const auto& candidate) {
+        return candidate.low_pcode.opcode == PcodeOpcode::load;
+    });
+    ASSERT_NE(load, (*graph)->operations.end());
+
+    const auto snapshot = service.get_function_inventory_snapshot();
+    auto overlay = std::make_shared<GlobalDfgQueryAnalysisMemoryOverlay>();
+    overlay->session_identity = "semantic-region-overlay-test";
+    overlay->source_target_snapshot_version = snapshot.target_snapshot_version;
+    overlay->epoch = 1U;
+    overlay->ranges_by_access.emplace(
+        GlobalDfgMemoryAccessRef{input.function.key, (*graph)->graph_version, store_accesses[0].id},
+        GlobalDfgMemoryRegionCoordinate{"object:fixture", 0x10, 2U, true, GlobalDfgProofState::must});
+    overlay->ranges_by_access.emplace(
+        GlobalDfgMemoryAccessRef{input.function.key, (*graph)->graph_version, store_accesses[1].id},
+        GlobalDfgMemoryRegionCoordinate{"object:fixture", 0x12, 2U, true, GlobalDfgProofState::must});
+
+    GlobalDfgLocation query{storage("unique", 0x200U, 4U), true, memory_space("ram")};
+    query.semantic_memory_range =
+        GlobalDfgMemoryRegionCoordinate{"object:fixture", 0x10, 4U, true, GlobalDfgProofState::must};
+    GlobalDfgQueryPolicy policy;
+    policy.expected_graph_version = (*graph)->graph_version;
+    policy.expected_target_snapshot_version = snapshot.target_snapshot_version;
+    policy.memory_region_overlay = overlay;
+    const auto composed = service.resolve_value_at(
+        input.function.key, GlobalDfgProgramPoint{load->id, GlobalDfgPointPosition::before,
+                                                  (*graph)->graph_version},
+        query, policy);
+    ASSERT_TRUE(composed) << (composed ? std::string{} : composed.error().message);
+    ASSERT_FALSE(composed->has_unresolved_remainder) << composed->incomplete_reason;
+    ASSERT_EQ(composed->alternatives.size(), 1U);
+    const auto& composed_value = composed->alternatives.front().value;
+    EXPECT_EQ(composed_value.kind, GlobalDfgValueKind::memory_result);
+    ASSERT_EQ(composed_value.memory_components.size(), 2U);
+    EXPECT_EQ(composed_value.memory_components[0].destination_byte_offset, 0U);
+    EXPECT_EQ(composed_value.memory_components[0].size_bytes, 2U);
+    EXPECT_EQ(composed_value.memory_components[0].source_store->id, store_accesses[0].operation);
+    EXPECT_EQ(composed_value.memory_components[1].destination_byte_offset, 2U);
+    EXPECT_EQ(composed_value.memory_components[1].size_bytes, 2U);
+    EXPECT_EQ(composed_value.memory_components[1].source_store->id, store_accesses[1].operation);
+
+    auto disjoint_overlay = std::make_shared<GlobalDfgQueryAnalysisMemoryOverlay>(*overlay);
+    disjoint_overlay->session_identity = "semantic-region-disjoint-test";
+    disjoint_overlay->epoch = 2U;
+    for (auto& [reference, coordinate] : disjoint_overlay->ranges_by_access) {
+        static_cast<void>(reference);
+        coordinate.region_identity = "object:other";
+    }
+    auto disjoint_policy = policy;
+    disjoint_policy.memory_region_overlay = disjoint_overlay;
+    const auto disjoint = service.resolve_value_at(
+        input.function.key, GlobalDfgProgramPoint{load->id, GlobalDfgPointPosition::before,
+                                                  (*graph)->graph_version},
+        query, disjoint_policy);
+    ASSERT_TRUE(disjoint);
+    EXPECT_TRUE(disjoint->has_unresolved_remainder)
+        << "No reaching store is still an open function-entry memory value.";
+    EXPECT_FALSE(std::ranges::any_of(disjoint->alternatives, [&](const auto& alternative) {
+        return std::ranges::any_of(alternative.provenance, [&](const auto& node) {
+            return node.id == store_accesses[0].operation || node.id == store_accesses[1].operation;
+        });
+    })) << "Two closed, distinct regions must not leak their stores into the requested object's value.";
+
+    auto open_overlay = std::make_shared<GlobalDfgQueryAnalysisMemoryOverlay>(*disjoint_overlay);
+    open_overlay->session_identity = "semantic-region-open-test";
+    open_overlay->epoch = 3U;
+    for (auto& [reference, coordinate] : open_overlay->ranges_by_access) {
+        static_cast<void>(reference);
+        coordinate.complete_single_target = false;
+    }
+    auto open_policy = policy;
+    open_policy.memory_region_overlay = open_overlay;
+    const auto possibly_aliased = service.resolve_value_at(
+        input.function.key, GlobalDfgProgramPoint{load->id, GlobalDfgPointPosition::before,
+                                                  (*graph)->graph_version},
+        query, open_policy);
+    ASSERT_TRUE(possibly_aliased);
+    EXPECT_TRUE(possibly_aliased->has_unresolved_remainder);
+    EXPECT_TRUE(std::ranges::any_of(possibly_aliased->alternatives, [&](const auto& alternative) {
+        return alternative.value.kind == GlobalDfgValueKind::unknown &&
+               std::ranges::any_of(alternative.provenance, [&](const auto& node) {
+                   return node.id == store_accesses[0].operation || node.id == store_accesses[1].operation;
+               });
+    })) << "An open points-to set can alias the queried range and must retain its STORE as a may-clobber.";
+
+    auto stale_overlay = std::make_shared<GlobalDfgQueryAnalysisMemoryOverlay>(*overlay);
+    stale_overlay->session_identity = "semantic-region-stale-test";
+    ++stale_overlay->source_target_snapshot_version;
+    auto stale_policy = policy;
+    stale_policy.memory_region_overlay = stale_overlay;
+    const auto stale = service.resolve_value_at(
+        input.function.key, GlobalDfgProgramPoint{load->id, GlobalDfgPointPosition::before,
+                                                  (*graph)->graph_version},
+        query, stale_policy);
+    ASSERT_FALSE(stale);
+    EXPECT_EQ(stale.error().code, DiagnosticCode::conflict);
+
+    auto malformed_query = query;
+    malformed_query.semantic_memory_range->size_bytes = 8U;
+    const auto malformed = service.resolve_value_at(
+        input.function.key, GlobalDfgProgramPoint{load->id, GlobalDfgPointPosition::before,
+                                                  (*graph)->graph_version},
+        malformed_query, policy);
+    ASSERT_FALSE(malformed);
+    EXPECT_EQ(malformed.error().code, DiagnosticCode::invalid_argument);
+
+    const auto overlay_span = std::ranges::find_if(spans.spans(), [](const auto& span) {
+        return span.name == "global_dfg.query.resolve_value_at" && span.outcome == "ok" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& field) {
+                   return field.key == "recode.global_dfg.query.memory_region_overlay_epoch" &&
+                          std::holds_alternative<std::int64_t>(field.value) &&
+                          std::get<std::int64_t>(field.value) == 1;
+               });
+    });
+    EXPECT_NE(overlay_span, spans.spans().end())
+        << "A memory-query span must expose the bounded overlay epoch used for this resolution.";
+}
+
 /// Verifies a callee's partial STORE replaces only its bytes while untouched memory remains from the caller.
 /// The joined result carries source graph revisions across the call boundary and excludes the callee-entry Unknown.
 TEST(GlobalDfgMemory, OverlappingCalleeStoresComposeCallerMemoryBytes) {

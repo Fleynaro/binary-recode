@@ -225,6 +225,15 @@ partial overlaps. Memory resolution follows compact per-access predecessor links
 resolves constant pointer chains, and can represent byte-addressed fragments from overlapping local or known-callee
 writes. Fragment composition is restricted to bounded straight-line stores with exact absolute addresses; dynamic
 aliases, path-dependent writes, endian-ambiguous scalar reconstruction, and unknown calls remain explicit uncertainty.
+For query-local symbolic aliases, `GlobalDfgQueryPolicy::memory_region_overlay` can attach revision-qualified memory
+access coordinates from an upstream analysis. A query may supply the matching `GlobalDfgLocation::semantic_memory_range`;
+the resolver can then compose address-ordered fragments across distinct SSA pointer bases when both ranges identify the
+same closed, exact region. Different closed regions are excluded, partial overlaps invalidate stale whole-value
+definitions, and open or ambiguous target sets remain possible clobbers. The overlay is immutable, keyed by function,
+graph revision, and local access ID, and pinned to the Global DFG target snapshot. It is an analysis-session input and
+does not mutate installed graphs or shared call-target state. The first Class Recovery exporter currently publishes
+only unambiguous must-strength absolute-storage coordinates; stack/TLS, affine-array, dynamic, and context-conflicting
+rows are intentionally omitted until their mapping and update semantics are covered.
 Normal calls account for the configured return-address width when mapping a stack slot; tail transfers do not add
 another return address. Local guards, caller contexts, and discriminator evidence preserve uncertainty instead of
 presenting guesses as exact facts.

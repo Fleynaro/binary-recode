@@ -1487,9 +1487,14 @@ contract item. `query_memory_alias` now compares two field observations using sa
 absolute/TLS coordinates. It distinguishes exact-range alias, proven partial overlap, proven disjointness, possible
 alias, and unresolved addresses; exact overlap returns byte-to-bit mappings in both access containers. Tests cover
 overlapping/disjoint static intervals and ensure different unresolved pointer roots are not treated as disjoint.
-This is an indexed model query, not yet a Global DFG memory-session overlay. G07's versioned symbolic memory hooks,
-byte/bit-aware reaching-def/use traversal, strong/weak updates and call-clobber behavior, and broader P4 coverage
-remain open.
+The first G07 memory-session overlay now connects the model to Global DFG resolution: it keys semantic coordinates by
+function body revision and access identity, and a query can compose exact byte fragments across different SSA pointer
+bases. The exporter currently publishes only unambiguous must-strength absolute-storage observations; exact closed
+regions can prove overlap/disjointness, while open target sets remain may-clobbers. A focused service test covers
+composition, disjointness, open targets, stale snapshots, malformed widths, and overlay telemetry, while the Class
+Recovery stress test proves that global bindings are produced and TLS/stack bindings remain omitted. This is a partial
+G07 hook, not a complete memory-state solver: byte/bit-aware reaching-def/use traversal across CFG branches, strong
+and weak update rules, volatile/atomic semantics, opaque-call clobbers, and broader P4 fixture coverage remain open.
 
 ### P5 — Scalar, pointer and recursive type constraints
 

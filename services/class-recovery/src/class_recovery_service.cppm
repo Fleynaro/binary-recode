@@ -11680,6 +11680,157 @@ public:
         return result;
     }
 
+    /// Builds a bounded Global DFG memory view from unambiguous static-object field observations.
+    /// @param model Immutable semantic generation that supplies stable abstract-region and field coordinates.
+    /// @param global_dfg Current graph service whose exact body revisions will own access references.
+    /// @param session_identity Nonempty caller-provided analysis-session identity for cache isolation.
+    /// @return Immutable overlay containing only must-strength absolute-storage ranges.
+    /// @errors Returns invalid_argument for malformed model/session inputs, conflict for stale graph snapshots or
+    ///         content revisions, and any graph-lease error returned by Global DFG.
+    [[nodiscard]] Result<std::shared_ptr<const GlobalDfgQueryAnalysisMemoryOverlay>>
+    create_memory_region_overlay(const ProgramSemanticModel& model, IGlobalDataFlowService& global_dfg,
+                                 std::string_view session_identity) const override {
+        telemetry::Span span{"class_recovery.create_memory_region_overlay", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "class_recovery"};
+        span.attribute("class_recovery.memory_overlay.session_identity_present", !session_identity.empty());
+        if (session_identity.empty() || !query_index_matches_model(model)) {
+            const auto error = Error::make(
+                DiagnosticCode::invalid_argument,
+                "Memory-region overlay requires a valid model and nonempty session identity",
+                "Use a checked semantic generation and a session-specific identity before resolving memory.");
+            span.fail(error, "validate_memory_overlay_request");
+            return std::unexpected(error);
+        }
+
+        const auto inventory = global_dfg.get_function_inventory_snapshot();
+        if (inventory.target_snapshot_version != model.target_snapshot_version) {
+            const auto error = Error::make(
+                DiagnosticCode::conflict,
+                "Semantic model and Global DFG no longer share the same function/target snapshot",
+                "Rebuild the semantic model before creating a memory-region overlay.");
+            span.fail(error, "validate_memory_overlay_snapshot");
+            return std::unexpected(error);
+        }
+
+        std::vector<std::vector<std::uint32_t>> candidate_fields_by_function(model.functions.size());
+        std::uint64_t considered_field_count{};
+        for (std::uint32_t field_index = 0U; field_index < model.fields.size(); ++field_index) {
+            const auto& field = model.fields[field_index];
+            if (field.owner_group >= model.object_groups.size() ||
+                field.operation_occurrence >= model.occurrences.size() || field.access_width_bytes == 0U ||
+                field.strength != SemanticEvidenceStrength::must || !field.address_terms.empty() ||
+                field.array_stride_bytes || field.projection_source_field || field.projection_call_occurrence)
+                continue;
+            const auto& group = model.object_groups[field.owner_group];
+            if (!group.origin || group.origin->kind != SemanticObjectOriginKind::absolute_storage ||
+                group.origin->strength != SemanticEvidenceStrength::must || !group.origin->address || group.incomplete ||
+                !group.abstract_region || *group.abstract_region >= model.abstract_regions.size())
+                continue;
+            const auto& region = model.abstract_regions[*group.abstract_region];
+            if (region.kind != SemanticAbstractRegionKind::absolute_storage || !region.address ||
+                *region.address != *group.origin->address)
+                continue;
+            const auto& operation = model.occurrences[field.operation_occurrence];
+            if (operation.kind != SemanticNodeKind::operation || operation.function_index >= model.functions.size())
+                continue;
+            candidate_fields_by_function[operation.function_index].push_back(field_index);
+            ++considered_field_count;
+        }
+
+        using MemoryRef = GlobalDfgMemoryAccessRef;
+        std::map<MemoryRef, GlobalDfgMemoryRegionCoordinate, GlobalDfgMemoryAccessRefLess> ranges_by_access;
+        std::set<MemoryRef, GlobalDfgMemoryAccessRefLess> ambiguous_accesses;
+        std::uint64_t leased_function_count{};
+        for (std::uint32_t function_index = 0U; function_index < candidate_fields_by_function.size(); ++function_index) {
+            const auto& field_indexes = candidate_fields_by_function[function_index];
+            if (field_indexes.empty())
+                continue;
+            const auto& function_manifest = model.functions[function_index];
+            auto graph_lease = global_dfg.lease_local_graph(function_manifest.function);
+            if (!graph_lease) {
+                span.fail(graph_lease.error(), "lease_memory_overlay_graph");
+                telemetry::log_diagnostic(telemetry::Severity::warning, "class_recovery",
+                                          "lease_memory_overlay_graph", graph_lease.error());
+                return std::unexpected(graph_lease.error());
+            }
+            ++leased_function_count;
+            const auto& graph = **graph_lease;
+            if (graph.function != function_manifest.function ||
+                make_function_content_id(graph, model.source_manifest) != function_manifest.function_content_id) {
+                const auto error = Error::make(
+                    DiagnosticCode::conflict,
+                    "A field's source graph content changed after the semantic model was built",
+                    "Rebuild the semantic model before materializing its Global DFG memory overlay.");
+                span.fail(error, "validate_memory_overlay_graph_content");
+                return std::unexpected(error);
+            }
+
+            for (const auto field_index : field_indexes) {
+                const auto& field = model.fields[field_index];
+                const auto& operation_ref = model.occurrences[field.operation_occurrence];
+                const auto access = std::ranges::find_if(graph.memory_accesses, [&](const auto& candidate) {
+                    return candidate.operation == operation_ref.local_id && candidate.size_bytes == field.access_width_bytes &&
+                           candidate.is_write == field.is_write;
+                });
+                if (access == graph.memory_accesses.end())
+                    continue;
+                const auto& group = model.object_groups[field.owner_group];
+                const auto& region = model.abstract_regions[*group.abstract_region];
+                const MemoryRef reference{graph.function, graph.graph_version, access->id};
+                const GlobalDfgMemoryRegionCoordinate coordinate{
+                    region.stable_identity, field.byte_offset, field.access_width_bytes, true,
+                    GlobalDfgProofState::must};
+                if (ambiguous_accesses.contains(reference))
+                    continue;
+                const auto [existing, inserted] = ranges_by_access.emplace(reference, coordinate);
+                if (!inserted && existing->second != coordinate) {
+                    // Several contextual object views can name one machine access. A conflict means the public
+                    // unguarded overlay cannot choose one owner, so it omits the binding instead of cross-merging.
+                    ranges_by_access.erase(existing);
+                    ambiguous_accesses.insert(reference);
+                }
+            }
+            // The scoped move-only lease is released before the next function body is acquired.
+        }
+
+        if (global_dfg.get_function_inventory_snapshot().target_snapshot_version !=
+            inventory.target_snapshot_version) {
+            const auto error = Error::make(
+                DiagnosticCode::conflict,
+                "Global DFG changed while memory-region bindings were being materialized",
+                "Retry overlay creation against a stable function/target snapshot.");
+            span.fail(error, "memory_overlay_snapshot_changed");
+            return std::unexpected(error);
+        }
+
+        auto overlay = std::make_shared<GlobalDfgQueryAnalysisMemoryOverlay>();
+        overlay->session_identity = std::string{session_identity};
+        overlay->source_target_snapshot_version = inventory.target_snapshot_version;
+        overlay->epoch = 1U;
+        overlay->ranges_by_access = std::move(ranges_by_access);
+        span.attribute("class_recovery.memory_overlay.candidate_field_count",
+                       static_cast<std::int64_t>(considered_field_count));
+        span.attribute("class_recovery.memory_overlay.graph_count",
+                       static_cast<std::int64_t>(leased_function_count));
+        span.attribute("class_recovery.memory_overlay.binding_count",
+                       static_cast<std::int64_t>(overlay->ranges_by_access.size()));
+        span.attribute("class_recovery.memory_overlay.ambiguous_access_count",
+                       static_cast<std::int64_t>(ambiguous_accesses.size()));
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery",
+            "Materialized an isolated Global DFG memory-region overlay",
+            std::array{telemetry::Field{"session_identity_present", true},
+                       telemetry::Field{"target_snapshot_version",
+                                        static_cast<std::int64_t>(inventory.target_snapshot_version)},
+                       telemetry::Field{"candidate_field_count", static_cast<std::int64_t>(considered_field_count)},
+                       telemetry::Field{"binding_count",
+                                        static_cast<std::int64_t>(overlay->ranges_by_access.size())},
+                       telemetry::Field{"ambiguous_access_count",
+                                        static_cast<std::int64_t>(ambiguous_accesses.size())}});
+        span.result("ok");
+        return std::shared_ptr<const GlobalDfgQueryAnalysisMemoryOverlay>{std::move(overlay)};
+    }
+
     /// Returns possible pointer-target memberships using occurrence postings rather than a full model scan.
     /// @param model Immutable semantic generation whose inclusion facts are queried.
     /// @param occurrence Optional pointer or provenance occurrence restriction.

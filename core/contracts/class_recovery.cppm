@@ -2294,6 +2294,18 @@ public:
         const ProgramSemanticModel& model, std::uint32_t left_field_index,
         std::uint32_t right_field_index) const = 0;
 
+    /// Materializes a session-local Global DFG overlay from exact absolute-storage field observations.
+    /// @param model Immutable semantic generation supplying stable region identities and field coordinates.
+    /// @param global_dfg Current graph service whose matching body revisions will own the returned access handles.
+    /// @param session_identity Nonempty analysis-session identifier used to isolate query caches and telemetry.
+    /// @return Immutable overlay bound to the model's target snapshot; ambiguous, dynamic, or open addresses are
+    ///         omitted so Global DFG keeps their ordinary conservative behavior.
+    /// @errors Returns invalid_argument for a stale/malformed model or empty session identity, conflict when the
+    ///         model and graph service revisions differ, and propagates graph-lease acquisition failures.
+    [[nodiscard]] virtual Result<std::shared_ptr<const GlobalDfgQueryAnalysisMemoryOverlay>>
+    create_memory_region_overlay(const ProgramSemanticModel& model, IGlobalDataFlowService& global_dfg,
+                                 std::string_view session_identity) const = 0;
+
     /// Queries possible pointer targets globally or for a particular pointer occurrence.
     /// @param model Immutable semantic generation whose inclusion facts are queried.
     /// @param occurrence Optional pointer or provenance occurrence restriction.

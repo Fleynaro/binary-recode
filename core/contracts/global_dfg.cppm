@@ -601,6 +601,54 @@ struct GlobalDfgMemoryComponent final {
     friend bool operator==(const GlobalDfgMemoryComponent&, const GlobalDfgMemoryComponent&) = default;
 };
 
+/// Names one proven or possible byte interval inside a program-derived abstract memory region.
+/// The same coordinate can connect accesses whose Low P-code pointer SSA bases differ, while completeness keeps
+/// alias proofs from becoming stronger than the points-to evidence supplied by the analysis session.
+struct GlobalDfgMemoryRegionCoordinate final {
+    /// Stable, nonempty identity of the region; never an address of an in-memory object.
+    std::string region_identity;
+    /// Signed byte displacement from the beginning of the region, absent when only membership is known.
+    std::optional<std::int64_t> byte_offset;
+    /// Physical width of the access represented by this coordinate.
+    std::uint32_t size_bytes{};
+    /// True only when the complete target set denotes this one exact range.
+    bool complete_single_target{};
+    /// Certainty of the region/range evidence, kept separate from target-set completeness.
+    GlobalDfgProofState certainty{GlobalDfgProofState::unknown};
+
+    /// Compares the complete region coordinate and proof conditions.
+    friend bool operator==(const GlobalDfgMemoryRegionCoordinate&,
+                           const GlobalDfgMemoryRegionCoordinate&) = default;
+};
+
+/// Qualifies one memory-access identity across functions and graph revisions.
+struct GlobalDfgMemoryAccessRef final {
+    /// Function graph containing the LOAD or STORE.
+    FunctionKey function;
+    /// Immutable local graph revision that owns `access_id`.
+    std::uint64_t graph_version{};
+    /// Function-local memory-access identity.
+    GlobalDfgId access_id{};
+
+    /// Compares all graph- and access-identity coordinates.
+    friend bool operator==(const GlobalDfgMemoryAccessRef&, const GlobalDfgMemoryAccessRef&) = default;
+};
+
+/// Sorts memory-access references by stable function identity, graph revision, and local access ID.
+struct GlobalDfgMemoryAccessRefLess final {
+    /// Orders two access references for deterministic logarithmic overlay lookup.
+    /// @param left First function/revision/access triple.
+    /// @param right Second function/revision/access triple.
+    /// @return True when `left` precedes `right` in canonical identity order.
+    [[nodiscard]] bool operator()(const GlobalDfgMemoryAccessRef& left,
+                                  const GlobalDfgMemoryAccessRef& right) const {
+        return std::tuple{left.function.entity.value(), left.function.entry.space.name(),
+                          left.function.entry.offset, left.graph_version, left.access_id} <
+               std::tuple{right.function.entity.value(), right.function.entry.space.name(),
+                          right.function.entry.offset, right.graph_version, right.access_id};
+    }
+};
+
 /// Describes one opaque machine-state boundary even when no callee is known.
 struct GlobalDfgCallBoundary final {
     /// Stable call-site identity within this function graph family.
@@ -822,10 +870,16 @@ struct GlobalDfgLocation final {
     std::optional<StorageLocation> memory_base;
     /// Signed byte displacement from memory_base; the query remains conservative when an address is not proven.
     std::optional<std::int64_t> memory_offset;
+    /// Optional PSM-derived region coordinate for this memory-content query. It lets a query relate distinct SSA
+    /// pointer bases while retaining Unknown whenever the supplied target set is open or non-singleton.
+    std::optional<GlobalDfgMemoryRegionCoordinate> semantic_memory_range;
 };
 
 /// Forward declaration for an immutable analysis-local target view stored in query policies.
 struct GlobalDfgQueryAnalysisTargetOverlay;
+
+/// Forward declaration for a versioned semantic memory-coordinate view stored in query policies.
+struct GlobalDfgQueryAnalysisMemoryOverlay;
 
 /// Limits a value, path, or call-context query and makes its approximation explicit.
 struct GlobalDfgQueryPolicy final {
@@ -852,6 +906,9 @@ struct GlobalDfgQueryPolicy final {
     /// this query while manual/external targets and direct call targets remain visible. Every policy-consuming query
     /// validates its session identity, nonzero epoch, and pinned source target revision before using the view.
     std::shared_ptr<const GlobalDfgQueryAnalysisTargetOverlay> analysis_target_overlay;
+    /// Optional immutable PSM-derived region coordinates for symbolic LOAD/STORE matching. The overlay is isolated
+    /// per analysis session and is pinned to the same Global DFG target/graph revision as call-target overlays.
+    std::shared_ptr<const GlobalDfgQueryAnalysisMemoryOverlay> memory_region_overlay;
     /// Execution boundary used to interpret local/effective input-use proof states.
     GlobalDfgExitPolicy exit_policy{GlobalDfgExitPolicy::all_reachable_paths_including_divergence};
     /// Return-value route implementation; this controls only exact relay acceleration and leaves other summaries intact.
@@ -1544,6 +1601,22 @@ struct GlobalDfgQueryAnalysisTargetOverlay final {
     std::uint64_t epoch{};
     /// Sorted rows keyed by stable call-site identity for logarithmic lookup during traversal.
     std::map<std::string, GlobalDfgAnalysisCallTargetFact, std::less<>> facts_by_call_site;
+};
+
+/// Supplies immutable abstract-region coordinates to Global DFG memory queries without changing installed graphs.
+/// Coordinates are keyed by function, graph revision, and access identity so a stale local operation can never reuse
+/// the memory meaning from a replaced body. A producer should publish a coordinate only when its region support is
+/// retained; incomplete or non-singleton targets must keep `complete_single_target` false.
+struct GlobalDfgQueryAnalysisMemoryOverlay final {
+    /// Stable nonempty identity used for query-cache isolation and telemetry correlation.
+    std::string session_identity;
+    /// Global DFG target/graph snapshot on which all access coordinates were computed.
+    std::uint64_t source_target_snapshot_version{};
+    /// Monotone revision local to the immutable memory view; changed rows require a larger epoch.
+    std::uint64_t epoch{};
+    /// Sorted access-to-region rows for logarithmic lookup in local memory resolution.
+    std::map<GlobalDfgMemoryAccessRef, GlobalDfgMemoryRegionCoordinate, GlobalDfgMemoryAccessRefLess>
+        ranges_by_access;
 };
 
 /// Captures one indexed call boundary, its caller revision, target row, and service-wide target revision coherently.
