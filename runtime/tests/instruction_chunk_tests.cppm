@@ -23,7 +23,7 @@ namespace listing = recode::runtime::storage::listing;
 namespace objects = recode::runtime::storage::objects;
 
 /// Builds one stable x64-style chunk identity for isolated serializer scenarios.
-/// @param scope_start Aligned 256 KiB start selected for the test address range.
+/// @param scope_start Aligned 16 KiB start selected for the test address range.
 /// @param candidate Candidate identity used when records omit an alternative label.
 /// @return Header bound to fixed synthetic source and decoder fingerprints.
 [[nodiscard]] listing::InstructionChunkHeader chunk_header(std::uint64_t scope_start = 0x100000000ULL,
@@ -127,11 +127,11 @@ void resign_chunk(std::vector<std::byte>& bytes) {
 /// @param length Complete serialized chunk length stored inside the object pack.
 /// @return Reference in the directory's fixed instruction-chunk namespace and schema.
 [[nodiscard]] objects::ObjectReference scope_object(char digest, std::uint64_t length = 128U) {
-    return objects::ObjectReference{objects::ObjectId{std::string(64U, digest)}, "instruction-chunk", 1U, length};
+    return objects::ObjectReference{objects::ObjectId{std::string(64U, digest)}, "instruction-chunk", 2U, length};
 }
 
-/// Verifies empty, singleton, and 100,001-record scopes round-trip without changing full-width addresses.
-TEST(InstructionChunkTest, SupportsZeroOneAndMoreThanOneHundredThousandRecords) {
+/// Verifies empty, singleton, and maximum-capacity scopes round-trip without changing full-width addresses.
+TEST(InstructionChunkTest, SupportsZeroOneAndMaximumScopeRecordCount) {
     auto empty = listing::InstructionChunk::create(chunk_header(), {}, {});
     ASSERT_TRUE(empty);
     const auto empty_bytes = empty->serialize();
@@ -150,9 +150,9 @@ TEST(InstructionChunkTest, SupportsZeroOneAndMoreThanOneHundredThousandRecords) 
     EXPECT_EQ(one_roundtrip->records().front().address_offset, 0x100000007ULL);
 
     std::vector<listing::InstructionChunkRecord> many_records;
-    many_records.reserve(100'001U);
+    many_records.reserve(listing::instruction_chunk_maximum_record_count);
     constexpr std::uint64_t scope_start{0x200000000ULL};
-    for (std::uint64_t index{}; index < 100'001U; ++index)
+    for (std::uint64_t index{}; index < listing::instruction_chunk_maximum_record_count; ++index)
         many_records.push_back(chunk_record(scope_start + index));
     auto many = listing::InstructionChunk::create(chunk_header(scope_start), {}, std::move(many_records));
     ASSERT_TRUE(many);
@@ -160,8 +160,9 @@ TEST(InstructionChunkTest, SupportsZeroOneAndMoreThanOneHundredThousandRecords) 
     ASSERT_TRUE(many_bytes);
     const auto many_roundtrip = listing::InstructionChunk::deserialize(*many_bytes);
     ASSERT_TRUE(many_roundtrip);
-    ASSERT_EQ(many_roundtrip->records().size(), 100'001U);
-    EXPECT_EQ(many_roundtrip->lookup_exact(scope_start + 100'000U).size(), 1U);
+    ASSERT_EQ(many_roundtrip->records().size(), listing::instruction_chunk_maximum_record_count);
+    EXPECT_EQ(many_roundtrip->lookup_exact(scope_start + listing::instruction_chunk_maximum_record_count - 1U).size(),
+              1U);
 }
 
 /// Checks sparse masks, changed processor context, same-start alternatives, overlap lookups, and scope crossing.

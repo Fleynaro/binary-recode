@@ -1111,12 +1111,15 @@ public:
             std::size_t offset{};
             while (true) {
                 auto page = (*query)->page(offset, core::contracts::maximum_listing_query_page_size,
-                                           core::contracts::ListingQueryDirection::forward);
+                                           core::contracts::ListingQueryDirection::forward, {},
+                                           core::contracts::QueryAccessPattern::sequential_scan);
                 if (!page) {
                     log_listing_query_failure("instructions", page.error());
                     query_succeeded = false;
                     break;
                 }
+                // Refresh rebuilds the complete compatibility vector once, so its traversal must not fill or promote
+                // the interactive listing LRU and displace scope groups needed by visible Listing pages.
                 for (auto& record : page->records) {
                     auto& current = selected[record.instruction.key.address];
                     if (record.publication_sequence >= current.first)

@@ -24,6 +24,7 @@ import recode.core.debugger;
 import recode.core.pcode_opcode;
 import recode.patch;
 import recode.patch.snapshot_test_runtime;
+import recode.runtime.storage.cache_budget;
 import recode.test_report_snapshots;
 import std;
 
@@ -490,6 +491,42 @@ TEST_F(BackendServiceIntegrationTest, ListingQueriesPreserveRowsAndEdges) {
         -32602, "does not identify");
     expect_rpc_error([&] { return service().handle("listing/edges", object({{"imageId", image}})); }, -32602,
                      "require");
+}
+
+/// Verifies dense analyzed binaries retain instruction rows when concurrent work consumes part of the listing cache.
+TEST_F(BackendServiceIntegrationTest, ListingMaterializesDenseInstructionsWithCompetingCacheReservation) {
+    constexpr std::uint64_t competing_reservation_bytes{40ULL * 1024ULL * 1024ULL};
+    // The dense fixture's former 256 KiB group estimated about 97 MiB, so this reservation leaves too little room
+    // under the 128 MiB listing category cap while still allowing the new smaller scopes to be scanned.
+    auto cache_pressure = recode::runtime::storage::shared_runtime_cache_budget()->try_reserve(
+        recode::runtime::storage::CacheCategory::listing_chunks,
+        recode::runtime::storage::CacheFootprint{competing_reservation_bytes, 0U, 0U},
+        recode::runtime::storage::CacheAccessPattern::interactive);
+    ASSERT_TRUE(cache_pressure) << "The fixture must reserve the intended cache pressure before analysis";
+    EXPECT_EQ(cache_pressure->footprint().resident_bytes, competing_reservation_bytes);
+
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+    const auto image = image_id();
+    const auto info = service().handle("listing/info", object({{"imageId", image}}));
+    ASSERT_GT(info.at("entryCount").integer(), 1000)
+        << "dense full-fixture instruction rows were lost from the materialized Listing";
+
+    bool found_instruction = false;
+    const auto entry_count = info.at("entryCount").integer();
+    constexpr std::int64_t page_size{512};
+    // Range responses are bounded to 512 entries, so search one response at a time until an instruction is visible.
+    for (std::int64_t offset{}; offset < entry_count && !found_instruction; offset += page_size) {
+        const auto page = service().handle(
+            "listing/range", object({{"imageId", image}, {"startPosition", offset}, {"count", page_size}}));
+        for (const auto& entry : page.at("entries").array()) {
+            if (entry.at("kind").string() == "instruction") {
+                found_instruction = true;
+                break;
+            }
+        }
+    }
+    EXPECT_TRUE(found_instruction)
+        << "the Listing contains only function headers and symbols despite dense chunk-backed instructions";
 }
 
 /// Verifies that the real listing projects stored instruction p-code into readable, hoverable operands.

@@ -24,12 +24,12 @@ inline constexpr std::uint8_t object_codec_revision{1U};
 inline constexpr std::uint32_t sqlite_projection_schema{9U};
 /// Active reducers whose outputs are represented by current SQLite materializations.
 inline constexpr std::uint32_t sqlite_projection_resolver{9U};
-/// Active immutable instruction-chunk payload schema.
-inline constexpr std::uint32_t instruction_chunk_object_schema{1U};
+/// Active immutable instruction-chunk payload schema; version two uses smaller logical listing scopes.
+inline constexpr std::uint32_t instruction_chunk_object_schema{2U};
 /// Magic bytes identifying the current canonical instruction-chunk payload.
-inline constexpr std::string_view instruction_chunk_magic{"RELIST01"};
+inline constexpr std::string_view instruction_chunk_magic{"RELIST02"};
 /// Major version of the canonical instruction-chunk payload header.
-inline constexpr std::uint16_t instruction_chunk_binary_major{1U};
+inline constexpr std::uint16_t instruction_chunk_binary_major{2U};
 /// Minor version of the canonical instruction-chunk payload header.
 inline constexpr std::uint16_t instruction_chunk_binary_minor{0U};
 /// Active primary-input object schema.

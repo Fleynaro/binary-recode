@@ -24,7 +24,7 @@ struct BenchmarkDataset final {
     std::uint64_t scope_start{};
     /// Canonical instruction boundaries passed to the layout microbenchmarks.
     std::vector<listing::InstructionChunkRecord> records;
-    /// Exact version-one listing bytes used by the object-store codec measurements.
+    /// Exact version-two listing bytes used by the object-store codec measurements.
     std::vector<std::byte> canonical_bytes;
 };
 
@@ -149,7 +149,7 @@ void append_u32(std::vector<std::byte>& output, std::uint32_t value) {
 }
 
 /// Encodes scope-relative starts and lengths as delta/fixed-width AoS/SoA candidates.
-/// @param rows Sorted instruction boundaries with starts relative to one 256 KiB scope.
+/// @param rows Sorted instruction boundaries with starts relative to one 16 KiB scope.
 /// @param name Candidate layout name whose prefix determines record and column organization.
 /// @return Candidate bytes in deterministic little-endian or minimal-varint order.
 [[nodiscard]] std::vector<std::byte> encode_layout(std::span<const LayoutRow> rows, std::string_view name) {
@@ -330,27 +330,27 @@ decode_layout(std::span<const std::byte> bytes, std::size_t row_count, std::stri
     return "recode-pe-map-v1-recode-sleigh-adapter-v1-sla-sha256-" + decoder.specification_fingerprint();
 }
 
-/// Builds a synthetic scope with more than 100,000 non-contiguous starts and sparse non-default facts.
-/// @return Deterministic dataset whose serialized form exercises the chunk's high-count boundary.
+/// Builds a maximum-capacity synthetic scope with sparse non-default facts.
+/// @return Deterministic dataset whose serialized form exercises the active chunk record-count limit.
 [[nodiscard]] std::expected<BenchmarkDataset, std::string> make_synthetic_dataset() {
     constexpr std::uint64_t scope_start{0x300000000ULL};
-    constexpr std::size_t instruction_count{100'001U};
+    constexpr std::size_t instruction_count{listing::instruction_chunk_maximum_record_count};
     std::string input_identity{"synthetic-instruction-chunk-source-v1"};
     const auto input_digest = core::sha256_digest_hex(std::span<const std::uint8_t>{
         reinterpret_cast<const std::uint8_t*>(input_identity.data()), input_identity.size()});
     std::vector<listing::InstructionChunkContextInterval> contexts{
-        {scope_start, scope_start + 99'999U, "primary", core::ProcessorContext{{{"mode", 1U}}}},
-        {scope_start + 100'000U, scope_start + listing::instruction_chunk_scope_size - 1U, "primary",
+        {scope_start, scope_start + instruction_count / 2U - 1U, "primary", core::ProcessorContext{{{"mode", 1U}}}},
+        {scope_start + instruction_count / 2U, scope_start + listing::instruction_chunk_scope_size - 1U, "primary",
          core::ProcessorContext{{{"mode", 2U}}}},
     };
     std::vector<listing::InstructionChunkRecord> records;
     records.reserve(instruction_count);
     for (std::size_t index{}; index < instruction_count; ++index) {
         listing::InstructionChunkRecord record;
-        record.address_offset = scope_start + static_cast<std::uint64_t>(index * 2U);
+        record.address_offset = scope_start + static_cast<std::uint64_t>(index);
         record.length = static_cast<std::uint32_t>(1U + (index % 4U));
         record.provenance = "synthetic:decode";
-        record.context_interval_index = index <= 49'999U ? 0U : 1U;
+        record.context_interval_index = index < instruction_count / 2U ? 0U : 1U;
         if (index % 31U == 0U) {
             record.instruction_mask_override.assign(record.length, 0xffU);
             record.instruction_mask_override.back() = 0x7fU;
@@ -373,7 +373,7 @@ decode_layout(std::span<const std::byte> bytes, std::size_t row_count, std::stri
     const auto bytes = chunk->serialize();
     if (!bytes)
         return std::unexpected("Synthetic instruction chunk serialization failed: " + bytes.error().message);
-    return BenchmarkDataset{"synthetic_100001", scope_start, std::move(records), std::move(*bytes)};
+    return BenchmarkDataset{"synthetic_16384", scope_start, std::move(records), std::move(*bytes)};
 }
 
 /// Loads and decodes an executable slice from this benchmark's own PE image as a real listing workload.
@@ -506,7 +506,7 @@ measure_codec(const BenchmarkDataset& dataset, objects::ObjectCodec codec,
                               dataset.canonical_bytes.size()};
     std::istringstream input{payload, std::ios::in | std::ios::binary};
     const auto write_start = std::chrono::steady_clock::now();
-    const auto written = (*store)->write_stream("instruction-chunk", 1U, input);
+    const auto written = (*store)->write_stream("instruction-chunk", 2U, input);
     const auto write_finish = std::chrono::steady_clock::now();
     if (!written)
         return std::unexpected("Instruction object write failed: " + written.error().message);
@@ -536,7 +536,7 @@ measure_codec(const BenchmarkDataset& dataset, objects::ObjectCodec codec,
         return std::unexpected("Updated scope serialization failed: " + updated_bytes.error().message);
     const std::string updated_payload{reinterpret_cast<const char*>(updated_bytes->data()), updated_bytes->size()};
     std::istringstream updated_input{updated_payload, std::ios::in | std::ios::binary};
-    const auto updated = (*store)->write_stream("instruction-chunk", 1U, updated_input);
+    const auto updated = (*store)->write_stream("instruction-chunk", 2U, updated_input);
     const auto update_finish = std::chrono::steady_clock::now();
     if (!updated || updated->reference.object_id == written->reference.object_id)
         return std::unexpected("Updated scope did not publish as a distinct immutable object");

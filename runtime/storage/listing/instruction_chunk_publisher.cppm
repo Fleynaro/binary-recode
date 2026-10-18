@@ -139,7 +139,7 @@ publish_instruction_chunk(objects::ObjectStore& store, const core::ProjectId& pr
                     "validate_record_count");
     if (instructions.size() > instruction_chunk_maximum_record_count)
         return fail(core::Error::make(core::DiagnosticCode::invalid_argument,
-                                      "Listing chunk publication exceeds the 256 KiB scope record capacity"),
+                                      "Listing chunk publication exceeds the 16 KiB scope record capacity"),
                     "validate_record_count");
     std::vector<InstructionChunkRecord> records;
     records.reserve(instructions.size());
@@ -307,7 +307,7 @@ load_instruction_chunk(objects::ObjectStore& store, const core::events::EventEnv
 }
 
 /// Returns the exact typed listing payload attached to one chunk record.
-/// @param record Validated record from a version-one chunk object.
+/// @param record Validated record from a version-two chunk object.
 /// @return Bounded non-owning payload view, or an event-corruption diagnostic if the required snapshot is absent.
 [[nodiscard]] core::Result<std::string_view> listing_snapshot_payload(const InstructionChunkRecord& record) {
     const auto extension = std::ranges::find(record.extensions, instruction_chunk_listing_snapshot_extension,

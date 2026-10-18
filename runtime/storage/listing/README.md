@@ -3,12 +3,14 @@
 This C++ module directory defines the deterministic object representation for analyzed instruction boundaries and
 the current typed listing facts returned by bounded listing queries. A chunk pins the immutable source digest and
 decoder fingerprint, records instruction boundaries and sparse facts, and retains each instruction's schema-2 typed
-listing snapshot. Logical 256 KiB address scopes can be replaced independently; the object store owns physical packing
-and 64 KiB independently decodable compression segments.
+listing snapshot. Logical 16 KiB address scopes can be replaced independently, keeping dense scopes within bounded
+cache admissions; the object store owns physical packing and 64 KiB independently decodable compression segments.
+The active version-two chunk format does not convert version-one 256 KiB objects. Recreate a project from its primary
+input to publish the current scope layout.
 
 ## Module navigation
 
-- [`instruction_chunk.cppm`](instruction_chunk.cppm) defines the version-one wire format, canonical ordering,
+- [`instruction_chunk.cppm`](instruction_chunk.cppm) defines the version-two wire format, canonical ordering,
   context intervals, sparse masks and typed listing snapshot extensions, checked parsing, deterministic
   serialization, and point, range, overlap, and same-scope replacement queries.
 - [`instruction_chunk_directory.cppm`](instruction_chunk_directory.cppm) defines the immutable aligned
@@ -22,16 +24,16 @@ and 64 KiB independently decodable compression segments.
 - [`../objects/`](../objects/README.md) provides physical immutable object packs, checksums, bounded reads, and
   raw/LZ4/Zstandard codec implementations used by serialized chunks.
 - [`../../tests/instruction_chunk_tests.cppm`](../../tests/instruction_chunk_tests.cppm) covers empty, singleton,
-  100,001-record, 64-bit address, candidate overlap, context, mask, extension, cross-scope, deterministic wire,
+  maximum-capacity, 64-bit address, candidate overlap, context, mask, extension, cross-scope, deterministic wire,
   malformed input, replacement, partial repair, and real-PE decoder-oracle behavior.
 - [`../../../tests/storage_scaling/instruction_chunk_benchmark.cpp`](../../../tests/storage_scaling/instruction_chunk_benchmark.cpp)
   compares delta/fixed-width and AoS/SoA record layouts and complete chunk object packs on synthetic and real PE data.
 
 ## Wire and behavior boundaries
 
-Version one uses canonical little-endian fixed fields, minimal unsigned LEB128 deltas and lengths, a sorted string
+Version two uses canonical little-endian fixed fields, minimal unsigned LEB128 deltas and lengths, a sorted string
 dictionary, candidate-specific context intervals, tagged optional/required extensions, and a SHA-256 trailer. The
-record limit is 262,144 entries, matching the maximum number of one-byte instruction starts in one 256 KiB scope;
+record limit is 16,384 entries, matching the maximum number of one-byte instruction starts in one 16 KiB scope;
 context values are bounded at 100,000 per chunk, dictionary and expanded owned text each have a 16 MiB limit, and
 each instruction length is bounded at 1 MiB. A record belongs to the scope containing its start and may extend past
 that scope's end. Directory overlap selection looks back by the maximum instruction length before selecting scopes.

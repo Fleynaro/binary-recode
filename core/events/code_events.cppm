@@ -586,7 +586,7 @@ struct InstructionOverride final {
 /// @param project Project whose listing scope is being materialized.
 /// @param address_space Address-space identity used by the chunk and its aligned scope.
 /// @param module_id Stable loaded-image or module identity.
-/// @param scope_start Inclusive 256 KiB-aligned scope start.
+/// @param scope_start Inclusive 16 KiB-aligned scope start.
 /// @param scope_end_inclusive Inclusive end of the complete aligned scope.
 /// @param candidate_identity Stable candidate/hypothesis identity represented by this publication.
 /// @param producer_id Stable service identity that owns replacement semantics.
@@ -647,7 +647,7 @@ struct InstructionOverride final {
 /// @param project Project whose current listing view is being invalidated.
 /// @param address_space Address-space identity containing the invalidated scope.
 /// @param module_id Stable loaded-image or module identity.
-/// @param scope_start Inclusive 256 KiB-aligned scope start.
+/// @param scope_start Inclusive 16 KiB-aligned scope start.
 /// @param scope_end_inclusive Inclusive end of the complete aligned scope.
 /// @param candidate_identity Stable candidate identity previously owned in the scope.
 /// @param producer_id Stable producer identity whose former claim is being removed.

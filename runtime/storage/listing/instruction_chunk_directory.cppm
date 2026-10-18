@@ -14,7 +14,7 @@ namespace core = recode::core;
 namespace objects = recode::runtime::storage::objects;
 namespace format_versions = recode::runtime::storage::format_versions;
 
-/// Names one instruction-scope object using its fixed 256 KiB logical address scope.
+/// Names one instruction-scope object using its fixed 16 KiB logical address scope.
 struct InstructionChunkScopeReference final {
     /// Aligned scope start in the directory's address space.
     std::uint64_t scope_start{};

@@ -27,8 +27,8 @@ runner builds bounded batches instead of retaining a full generated workload in 
   size while concurrent checkpoint reads observe only complete revision boundaries. It records sampled working-set,
   apply-time, and checkpoint-latency measurements as build-tree JSON.
 - [`instruction_chunk_benchmark.cpp`](instruction_chunk_benchmark.cpp) compares delta-coded and fixed-width starts in
-  array-of-structures and structure-of-arrays layouts, then measures raw, LZ4, and Zstandard packs for both a
-  100,001-record synthetic scope and instructions decoded from the benchmark executable's real PE image.
+  array-of-structures and structure-of-arrays layouts, then measures raw, LZ4, and Zstandard packs for a
+  maximum-capacity 16,384-record synthetic scope and instructions decoded from the benchmark executable's real PE image.
 - [`listing_chunk_import_benchmark.cpp`](listing_chunk_import_benchmark.cpp) streams synthetic instructions through the
   production object publisher and versioned event factory, reopens the event log, and checks every exact-address chunk
   lookup against a byte-for-byte canonical instruction snapshot oracle. It accepts 1M and 10M records without
@@ -183,10 +183,10 @@ allocator node overhead, while the SQLite measurement is the actual database fil
 
 ### Instruction-chunk layout and codec benchmark
 
-The instruction-chunk runner uses a fixed 256 KiB logical address scope and 64 KiB independently decodable object
-segments. It first compares delta-varint versus bounded 32-bit offsets and AoS versus SoA for record starts and
+The instruction-chunk runner uses the active fixed 16 KiB logical address scope and 64 KiB independently decodable
+object segments. It first compares delta-varint versus bounded 32-bit offsets and AoS versus SoA for record starts and
 lengths; those layout figures intentionally exclude chunk identity, masks, context intervals, and extension metadata.
-It then measures the complete canonical version-one chunk through the production object store with raw, LZ4, and
+It then measures the complete canonical version-two chunk through the production object store with raw, LZ4, and
 Zstandard codecs. Each codec case checks publication, full integrity verification, 64 deterministic random 64-byte
 range reads, one complete sequential reconstruction, and a one-record scope replacement that republishes a new
 immutable object. JSON records encode and scan times, update and write time, random p50/p95, stored and
@@ -199,7 +199,7 @@ allocation totals.
 ..\..\build\tests\storage_scaling\recode_instruction_chunk_benchmark.exe
 ```
 
-The executable synthesizes 100,001 non-contiguous boundaries with context intervals, sparse masks, variable lengths,
+The executable synthesizes 16,384 boundaries with context intervals, sparse masks, variable lengths,
 and tagged flow facts. Its second workload loads its own PE image, decodes one executable slice with the compiled
 x86-64 Sleigh specification, and records the resulting boundaries. Results are emitted under
 `build/test-reports/storage-scaling/instruction-chunks-*/instruction-chunk-benchmark.json`. This is an opt-in
@@ -246,7 +246,8 @@ project-open durations, recovery strategies, memory-model read counts, SQLite pe
 current working set after each pass, and process peak working set. Generated project files are removed; only the report
 under `build/test-reports/storage-scaling/` remains.
 
-One Windows x64 run of the T07 implementation produced the following record-layout sizes. Except for the first
+The following T07 table is a historical baseline from the former 256 KiB, version-one format. It is retained for
+comparison only; the active runner now measures version-two scopes capped at 16,384 records. Except for the first
 scope-relative address, the delta and length fields used one byte each in these workloads; the 32-bit layouts use
 eight bytes per row.
 

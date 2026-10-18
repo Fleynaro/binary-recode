@@ -14,9 +14,9 @@ namespace core = recode::core;
 namespace telemetry = recode::observability::telemetry;
 namespace format_versions = recode::runtime::storage::format_versions;
 
-/// Fixes independently replaceable logical listing scopes to 256 KiB address-aligned ranges.
-inline constexpr std::uint32_t instruction_chunk_scope_size{256U * 1024U};
-/// Bounds one record per byte-addressed start across the complete 256 KiB logical scope.
+/// Keeps independently replaceable listing scopes small enough for bounded cache admission on dense binaries.
+inline constexpr std::uint32_t instruction_chunk_scope_size{16U * 1024U};
+/// Bounds one record per byte-addressed start across the complete 16 KiB logical scope.
 inline constexpr std::uint32_t instruction_chunk_maximum_record_count{instruction_chunk_scope_size};
 /// Bounds the total number of processor context values copied from one untrusted chunk.
 inline constexpr std::uint32_t instruction_chunk_maximum_context_value_count{100'000U};
@@ -101,7 +101,7 @@ struct InstructionChunkRecord final {
     std::vector<std::uint8_t> instruction_mask_override;
     /// Ordered typed extension facts whose payload format is defined by its tag and owning producer.
     std::vector<std::pair<std::uint16_t, std::vector<std::byte>>> extensions;
-    /// Tags whose semantics are mandatory; unknown required tags fail closed during version-one decoding.
+    /// Tags whose semantics are mandatory; unknown required tags fail closed during version-two decoding.
     std::vector<std::uint16_t> required_extension_tags;
 };
 
@@ -115,7 +115,7 @@ public:
     explicit ChunkReader(std::span<const std::byte> bytes) : bytes_(bytes) {}
 
     /// Reads an unsigned integer in canonical little-endian wire order.
-    /// @tparam Integer Unsigned integer type whose width is fixed by version one.
+    /// @tparam Integer Unsigned integer type whose width is fixed by version two.
     /// @param value Destination populated only when the complete value is available.
     /// @return True when the value was read and the cursor advanced.
     template <typename Integer> [[nodiscard]] bool integer(Integer& value) {
@@ -214,7 +214,7 @@ private:
 };
 
 /// Appends a fixed-width unsigned integer in the format's canonical little-endian byte order.
-/// @tparam Integer Unsigned integer type with a stable version-one width.
+/// @tparam Integer Unsigned integer type with a stable version-two width.
 /// @param output Byte vector receiving the encoded value.
 /// @param value Numeric field to encode without relying on host byte order.
 template <typename Integer> void append_integer(std::vector<std::byte>& output, Integer value) {
@@ -265,7 +265,7 @@ void append_varuint(std::vector<std::byte>& output, std::uint64_t value) {
 
 /// Returns true when a content fingerprint contains exactly 64 lowercase hexadecimal characters.
 /// @param digest Candidate source or decoder SHA-256 identity.
-/// @return True for a canonical version-one SHA-256 text form.
+/// @return True for a canonical version-two SHA-256 text form.
 [[nodiscard]] bool valid_sha256(std::string_view digest) noexcept {
     return digest.size() == 64U && std::ranges::all_of(digest, [](char value) {
                return (value >= '0' && value <= '9') || (value >= 'a' && value <= 'f');
@@ -286,7 +286,7 @@ void append_varuint(std::vector<std::byte>& output, std::uint64_t value) {
 /// Adds one owned text field to a cumulative checked-allocation budget.
 /// @param bytes Current expanded text byte count.
 /// @param value Text copied into one header, interval, or record value.
-/// @return True when the addition remains within the version-one owned-text bound.
+/// @return True when the addition remains within the version-two owned-text bound.
 [[nodiscard]] bool add_owned_text_bytes(std::uint64_t& bytes, std::string_view value) noexcept {
     if (value.size() > instruction_chunk_maximum_owned_text_bytes ||
         bytes > instruction_chunk_maximum_owned_text_bytes - value.size())
@@ -306,7 +306,7 @@ void append_varuint(std::vector<std::byte>& output, std::uint64_t value) {
 /// Orders records canonically so equal starts keep alternatives deterministic across producer iteration order.
 /// @param left First candidate record.
 /// @param right Second candidate record.
-/// @return True when `left` precedes `right` in the version-one record order.
+/// @return True when `left` precedes `right` in the version-two record order.
 [[nodiscard]] bool record_less(const InstructionChunkRecord& left, const InstructionChunkRecord& right) {
     return std::tie(left.address_offset, left.candidate_identity, left.ambiguity_group_identity, left.provenance,
                     left.flags, left.context_interval_index, left.instruction_mask_override, left.extensions,
@@ -318,7 +318,7 @@ void append_varuint(std::vector<std::byte>& output, std::uint64_t value) {
 
 /// Checks stable identity, scope arithmetic, and bounded field sizes before serialization or lookup.
 /// @param header Candidate chunk identity supplied by the producer.
-/// @return Success when all format-one header invariants hold.
+/// @return Success when all active-format header invariants hold.
 [[nodiscard]] core::Result<void> validate_header(const InstructionChunkHeader& header) {
     constexpr auto maximum_string_bytes = 4096U;
     const auto expected_end = header.scope_start + static_cast<std::uint64_t>(instruction_chunk_scope_size - 1U);
@@ -387,7 +387,7 @@ void append_varuint(std::vector<std::byte>& output, std::uint64_t value) {
 /// @param header Shared address, producer, source, and decoder identity strings.
 /// @param contexts Candidate-specific processor intervals and register names.
 /// @param records Per-boundary candidate identities, provenance, and ambiguity labels.
-/// @return Success when all owned text remains within the 16 MiB version-one expansion budget.
+/// @return Success when all owned text remains within the 16 MiB version-two expansion budget.
 [[nodiscard]] core::Result<void> validate_owned_text_budget(
     const InstructionChunkHeader& header, const std::vector<InstructionChunkContextInterval>& contexts,
     const std::vector<InstructionChunkRecord>& records) {
@@ -492,9 +492,9 @@ public:
             return std::unexpected(valid.error());
         }
         if (records.size() > instruction_chunk_maximum_record_count) {
-            auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
-                                           "Instruction chunk record count exceeds the 256 KiB scope capacity of "
-                                           "262,144 entries");
+            auto error = core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Instruction chunk record count exceeds the 16 KiB scope capacity of 16,384 entries");
             span.fail(error, "validate_record_count");
             return std::unexpected(std::move(error));
         }
@@ -575,7 +575,7 @@ public:
         return InstructionChunk{std::move(header), std::move(sorted_contexts), std::move(records)};
     }
 
-    /// Serializes the immutable scope as canonical version-one little-endian bytes with a SHA-256 trailer.
+    /// Serializes the immutable scope as canonical version-two little-endian bytes with a SHA-256 trailer.
     /// @return Deterministic bytes independent of input record or context ordering, or a size/allocation diagnostic.
     [[nodiscard]] core::Result<std::vector<std::byte>> serialize() const {
         telemetry::Span span{"storage.instruction_chunk.serialize", telemetry::current_operation_id(),
@@ -756,7 +756,7 @@ public:
         }
     }
 
-    /// Parses a bounded version-one chunk and rejects malformed, non-canonical, or integrity-failed input.
+    /// Parses a bounded version-two chunk and rejects malformed, non-canonical, or integrity-failed input.
     /// @param bytes Complete canonical bytes returned by `serialize`; the view may contain untrusted file content.
     /// @return Validated immutable chunk, or a corruption, unsupported-version, size, or allocation diagnostic.
     [[nodiscard]] static core::Result<InstructionChunk> deserialize(std::span<const std::byte> bytes) {
@@ -810,7 +810,7 @@ public:
             if (scope_size != instruction_chunk_scope_size || record_count > instruction_chunk_maximum_record_count ||
                 context_count > instruction_chunk_scope_size || dictionary_count > 1'000'000U ||
                 body_size > instruction_chunk_maximum_serialized_bytes)
-                return fail("Instruction chunk declares counts or bounds outside its version-one limits");
+                return fail("Instruction chunk declares counts or bounds outside its version-two limits");
             std::string address_space;
             if (!reader.text(address_space, 4096U) || !reader.text(header.module_id, 4096U) ||
                 !reader.text(header.producer_id, 4096U) || !reader.text(header.candidate_identity, 4096U) ||
