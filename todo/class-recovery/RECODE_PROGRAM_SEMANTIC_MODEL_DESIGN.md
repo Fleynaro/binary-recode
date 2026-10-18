@@ -1124,7 +1124,21 @@ backward/forward traversal reports. The paired [semantic-model report](../../ser
 and [raw Global DFG report](../../services/class-recovery/tests/reports/global_dfg/control_flow/VbptrConstructionPhaseTableSelection.md)
 show the chronological stores, both distinct vbtable byte ranges and vtable relocations, target provenance, and the
 separate raw-traversal and semantic-model frontiers. The selected REWRITE and full Class Recovery VERIFY pass,
-including Mermaid validation; this closes the S2.8 fixture gate. S2.9 and later remain required.
+including Mermaid validation; this closes the S2.8 fixture gate. At that checkpoint, S2.9 and later remained required.
+
+S2.9 is covered by
+[`SeparatesVptrPhasesAcrossDestructionAndAddressReuse`](../../services/class-recovery/tests/class_recovery_dispatch_integration_tests.cppm).
+The fixture verifies five ordered indirect dispatches across base construction, derived operation, derived and base
+destructor phases, and a later Ped view at the reused numeric address. Every selected target is tied to its exact
+reaching vptr STORE/LOAD and immutable table-slot relocation; residual unknown targets remain open, and later target
+expressions remain incomplete across earlier unresolved calls. It also sends the object through two direct-call
+wrappers to an unresolved external deallocator, checks the ABI-resolved receiver input, and requires the pre- and
+post-boundary `+0x20` field observations to occupy distinct object groups with an explicit possible-lifetime frontier.
+The test deliberately treats slot-zero functions as destructor candidates only and the external deallocation as a
+possible lifetime end, not as universal ABI or closed-world proof. Paired [semantic-model report](../../services/class-recovery/tests/reports/semantic_model/VptrTransitionsFollowConstructionAndDestructionPhases.md)
+and [raw Global DFG report](../../services/class-recovery/tests/reports/global_dfg/interprocedural/VptrTransitionsFollowConstructionAndDestructionPhases.md)
+show machine chronology, evidence, unresolved boundaries, and both-direction traversals. The focused lifecycle tests
+and Mermaid validation pass; this closes the S2.9 fixture gate. S2.10 and later remain required.
 
 ### 17.3 S3: adversarial paths
 

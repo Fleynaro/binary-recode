@@ -161,6 +161,9 @@ documentation-only oracles and are never passed to the analyzer.
   is computed from reachable CFG predecessors, gives the post-merge access a separate lifetime key, marks it
   incomplete, and records a `lifetime_history_join_is_ambiguous` frontier. Its semantic and raw graph reports include
   forward and backward traversals from both field reads.
+  Together these cases close the S2.9 fixture gate: constructor/destructor chronology and address reuse are checked
+  against exact STORE/LOAD/relocation routes, while unresolved deallocation remains a possible lifetime end and never
+  becomes an unsupported must-destroy or universal destructor claim.
   `MarksLoopCarriedLifetimeHistoryIncomplete` sends an opaque call around a self-loop while the same stable pointer is
   read on both sides of the call. The finite static boundary set converges without unrolling iterations, and the
   shared abstract view remains incomplete with an explicit lifetime-history frontier.
