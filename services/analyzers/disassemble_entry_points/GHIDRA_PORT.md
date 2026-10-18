@@ -12,13 +12,17 @@ Original sources were inspected under `GHIDRA_SOURCE_DIR`:
 - `Ghidra/Features/Base/src/main/java/ghidra/app/plugin/core/disassembler/EntryPointAnalyzer.java`
 - `Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/disassemble/Disassembler.java`
 - `Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/symbol/FlowType.java`
+- `Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/address/GenericAddress.java`
+- `Ghidra/Framework/SoftwareModeling/src/main/java/ghidra/program/model/address/GenericAddressSpace.java`
 - `Ghidra/Features/Base/src/main/java/ghidra/app/cmd/function/CreateFunctionCmd.java`
 
 ## Behavior transferred
 
 - **Complete for the native entry-seed contract:** the analyzer consumes scheduler point seeds and inclusive
-  initialized-memory ranges carried by `memory_added`, sorts and deduplicates work, and ignores addresses outside
-  permitted executable memory. Range scans inspect function entries only; they do not decode every byte in a block.
+  initialized-memory ranges carried by `memory_added`, sorts and deduplicates work, and applies
+  `EntryPointAnalyzer.Respect Execute Flag` to each seed. Range scans inspect function entries only; they do not decode
+  every byte in a block. Program-level Disassembler permission is independent and defaults to allowing initialized
+  mapped non-executable bytes, matching Ghidra's default `RESTRICT_DISASSEMBLY_TO_EXECUTE_MEMORY_PROPERTY`.
 - **Partial for Ghidra's `doDisassembly`:** concrete control-flow targets and fall-through addresses are decoded by
   [`AnalysisContext::disassemble_flow`](../shared/src/analyzer_context.cppm). Concrete call destinations are followed
   in entry-point mode, consistent with `EntryPointAnalyzer.doDisassembly()` calling
@@ -28,11 +32,17 @@ Original sources were inspected under `GHIDRA_SOURCE_DIR`:
   instructions and references; after flow disassembly, decoded PE export entries become functions when no current body
   owns the exact entry address. This matches `EntryPointAnalyzer.doDisassembly()`'s external-entry promotion. Other
   function discovery and body construction remain with downstream analyzers.
-- **Complete for the exercised Ghidra dummy-function lifecycle:** full image analysis carries block ranges, so one-byte
-  PDB and PE-provider functions inside imported executable blocks enter the decode worklist. After the complete seed
-  batch, a placeholder is rebuilt only when its entry has an instruction and its flow expansion completed. The rebuild
-  updates body/CFG ownership and emits `function_changed` so synchronous oracle observers see the mutation. Point-only
-  caller analysis remains bounded to its supplied seeds.
+- **Partial for the exercised Ghidra dummy-function lifecycle:** full image analysis carries block ranges, so functions
+  without a decoded entry instruction enter the decode worklist. As in `EntryPointAnalyzer.findDummyFunctions()` and
+  `fixDummyFunctionBodies()`, only one-byte bodies are boundary-repaired after their flow completes. Non-chained PE
+  runtime rows remain one-byte placeholders until repair so they do not claim bytes that could contain an independent
+  export. The repair phase mirrors Ghidra's incoming-reference test and reference-selected caller refreshes, then orders
+  the `redoFunctionSet` and `recreateFunctionSet` entries by the current Java `HashSet` bucket traversal for PE `ram`
+  addresses. As in Ghidra's `FollowFlow`, only another exact function entry stops traversal; ordinary and chained
+  unwind row interiors do not form flow barriers. Rebuilt bodies are reconciled against current function bodies with
+  the directional overlap carving used by `CreateFunctionCmd.fixupFunctionBody()`, which assigns shared cold blocks
+  to one function whether they lie inside another row, beyond both rows, or before both entries. Point-only caller
+  analysis remains bounded to its supplied seeds.
 - **Native performance addition:** a completed outgoing-flow expansion is cached on its `InstructionRecord`. Since
   the same instruction can be reached from many provider seeds and call paths, reusing this marker prevents repeated
   walks of the same graph while preserving sorted per-seed traversal order. A cancelled or work-limited traversal
@@ -44,8 +54,8 @@ Original sources were inspected under `GHIDRA_SOURCE_DIR`:
 ## Functionality not transferred or intentionally different
 
 - `EntryPointAnalyzer`'s do-now/do-later and suspect-symbol heuristics remain **partial**. Range-backed native repair
-  covers one-byte functions inside bulk memory events, but does not reconstruct every Java symbol-source, reference-
-  based keep/delete, caller redo, or program-database transition rule.
+  covers one-byte functions inside bulk memory events and selected caller refreshes, but does not reconstruct every
+  Java symbol-source, reference-based keep/delete, or program-database transition rule.
 - Ghidra's code-symbol discovery, do-now/do-later partitioning, suspect-symbol checks, and delayed reanalysis
   scheduling are **not transferred**. External-entry promotion is **partial**: native PE export addresses are
   considered inside added executable ranges and through `external_entry_added` point events, but the native model does
@@ -70,7 +80,7 @@ Original sources were inspected under `GHIDRA_SOURCE_DIR`:
 | --- | --- |
 | `EntryPointAnalyzer.added()` receives newly added memory and entry metadata | `AutoAnalysisManager` schedules coalesced `memory_added` point seeds plus bulk initialized-memory ranges; [`DisassembleEntryPointsAnalyzer::analyze`](src/disassemble_entry_points.cppm) finds placeholder entries and PE exports in those ranges |
 | `EntryPointAnalyzer.doDisassembly()` builds an address set and asks the disassembler to follow flow | `std::set<Address>` preserves deterministic ordering; [`AnalysisContext::disassemble_flow`](../shared/src/analyzer_context.cppm) follows decoded flow and records artifacts |
-| `findDummyFunctions()` collects one-byte function bodies and `fixDummyFunctionBodies()` repairs them after disassembly | One-byte function entries inside bulk memory ranges or explicit point seeds are rebuilt only after their flow completes; [`AnalysisContext::rebuild_function_body`](../shared/src/analyzer_context.cppm) publishes the changed body and CFG |
+| `findDummyFunctions()` marks one-byte bodies; `fixDummyFunctionBodies()` builds `redoFunctionSet` and reference-selected `recreateFunctionSet`, then re-creates their bodies | Native repair mirrors incoming-reference/caller selection and the current Java `HashSet` bucket order for PE `ram` addresses; [`AnalysisContext::rebuild_function_body`](../shared/src/analyzer_context.cppm) follows exact entry barriers and directionally carves overlapping bodies |
 | `Disassembler.processInstructionFlows()` queues calls after committing the current instruction block | Native instruction insertion commits references/events, defers direct call targets in a sorted seed set, then visits them only after non-call work drains |
 | `EntryPointAnalyzer.doDisassembly()` creates functions for decoded external entry points with no containing function | Native PE exports are promoted after their entry flows are decoded; non-PE symbol-source filtering remains unsupported |
 | `CreateFunctionCmd` excludes call destinations from the caller's body | [`follow_function_body`](../shared/src/analyzer_context.cppm) applies function-body boundaries separately; entry-point disassembly may still decode the callee |
@@ -85,6 +95,10 @@ does not emit new instructions or references.
 
 - The entry analyzer's seed sequence is deterministic but does not reproduce Ghidra's do-now/do-later classification.
   That difference can affect which metadata seeds are accepted or deferred on ambiguous binaries.
+- Java `HashSet` iteration is not a public ordering contract. The native compatibility helper mirrors current JDK
+  `HashMap` hash spreading, default load factor, power-of-two capacity growth, and list-bin traversal for Ghidra's
+  generic `ram` address space. Treeified collision bins, other address spaces, or a future JDK change may produce a
+  different order; the dedicated PE oracle fixture protects the supported path.
 - The shared flow cache assumes one immutable decoded flow graph per `AnalysisContext`. Any future flow-override path
   that changes instruction destinations must explicitly invalidate cached expansion state.
 - Cancellation is cooperative. This analyzer checks inside large flow walks, but a different analyzer that does not
@@ -92,7 +106,8 @@ does not emit new instructions or references.
 - The newly added progress counters distinguish flow worklist addresses from decoded instruction records. Consumers
   must not interpret the former as unique instructions or a completion percentage.
 - Placeholder repair skips entries whose instruction is absent, whose flow was not completed, or whose analysis was
-  cancelled. It does not yet reproduce Ghidra's redo of every caller selected by its reference/fall-through checks.
+  cancelled. Caller selection uses the native reference and thunk indexes; it cannot see references or fall-through
+  state that an upstream analyzer has not yet published.
 - No separate per-edge flow provenance is stored. The cache answers only whether the static outgoing edges of one
   decoded instruction were expanded, not which analyzer or root first reached it.
 
@@ -104,6 +119,11 @@ does not emit new instructions or references.
   [`../shared/src/analyzer_cancellation_token.cppm`](../shared/src/analyzer_cancellation_token.cppm).
 - Focused tests: [`tests/disassemble_entry_points_tests.cppm`](tests/disassemble_entry_points_tests.cppm), registered
   through [`tests/CMakeLists.txt`](tests/CMakeLists.txt), with fixtures under [`tests/data/`](tests/data/).
+- Repair-order regression: [`MatchesGhidraRepairSetOrderForSharedBackwardBody`](tests/disassemble_entry_points_tests.cppm)
+  uses [`test_body_repair_order.asm`](../shared/tests/data/test_body_repair_order.asm), built by
+  [`build_body_repair_order.bat`](../shared/tests/data/build_body_repair_order.bat). Fifteen provider functions force
+  Java's 16-bucket table to resize; the Ghidra oracle gives a shared backward block to the higher candidate, exposing
+  native address-sorted repair.
 - Module target: [`CMakeLists.txt`](CMakeLists.txt); module wrapper: [`build.bat`](build.bat); repository build entry
   point: [`../../../build.bat`](../../../build.bat).
 - Shared dependencies: [`../shared/`](../shared/), [`../../pe_loader/`](../../pe_loader/),
@@ -121,4 +141,4 @@ and progress check; its report paths and actual outcome are recorded in the task
 
 Follow-up work should compare the remaining entry classification against Ghidra's do-now/do-later sets, cover
 processor-specific flow overrides, and add cancellation checks to any other analyzer shown by a timed run to exceed
-the 15-minute pass budget.
+the current 50-minute correctness-run limit.

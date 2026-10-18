@@ -139,17 +139,15 @@ void SubroutineReferencesAnalyzer::analyze(AnalysisContext& context, std::span<c
                                                         "create_only_thunks_target_is_not_a_thunk");
             continue;
         }
-        // CreateFunctionCmd only succeeds when a code unit already exists at
-        // the target.  Do not guess through an unmapped, data, or merely
-        // executable-but-undecoded address.
-        if (context.instructions().contains(target) && context.executable_region(target)) {
+        // FunctionAnalyzer trusts an existing Listing instruction without checking its block's execute bit; direct
+        // flow may therefore materialize a function in initialized non-executable memory under Ghidra's default
+        // Disassembler policy. An undecoded target still cannot be guessed into a function here.
+        if (context.instructions().contains(target)) {
             functions_created += context.create_function(target) ? 1U : 0U;
         } else {
             ++undecoded_target_exclusions;
             context.report_function_candidate_decision(
-                target, "Subroutine References", "rejected",
-                !context.executable_region(target) ? "call_target_is_not_in_executable_memory"
-                                                   : "call_target_has_no_decoded_instruction");
+                target, "Subroutine References", "rejected", "call_target_has_no_decoded_instruction");
         }
     }
     span.attribute("recode.analyzer.changed_source_count", static_cast<std::int64_t>(changed_source_count));

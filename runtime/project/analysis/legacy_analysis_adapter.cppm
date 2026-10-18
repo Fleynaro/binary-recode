@@ -528,6 +528,7 @@ public:
             std::size_t unsupported_signature_count{};
             std::set<std::string> emitted_signature_type_ids;
             std::vector<std::uint32_t> pdb_signature_type_indices;
+            std::size_t selected_profile_body_rows_preserved{};
             for (const auto& [entry, legacy_function] : legacy_context.functions()) {
                 static_cast<void>(entry);
                 if (legacy_function.signature_committed &&
@@ -683,13 +684,31 @@ public:
                         return block.kind == core::BasicBlockKind::entry;
                     }))
                     function.blocks.front().kind = core::BasicBlockKind::entry;
-                if (hypothesis_body_authority)
+                bool complete_instruction_evidence = !legacy_function.instruction_starts.empty();
+                if (!complete_profile && !hypothesis_body_authority && complete_instruction_evidence) {
+                    for (const auto instruction_start : legacy_function.instruction_starts) {
+                        const auto decoded = legacy_context.instructions().find(instruction_start);
+                        if (decoded == legacy_context.instructions().end() || decoded->second.instruction.length == 0U ||
+                            decoded->second.instruction.bytes.size() != decoded->second.instruction.length) {
+                            complete_instruction_evidence = false;
+                            break;
+                        }
+                    }
+                }
+                if (hypothesis_body_authority || (!complete_profile && !complete_instruction_evidence)) {
+                    if (!hypothesis_body_authority && !complete_profile)
+                        ++selected_profile_body_rows_preserved;
+                    // A selected profile can carry fresh metadata while its rebuilt PE map still contains unrelated
+                    // one-byte provider seeds. Preserve the existing body unless this run decoded the full row.
                     promoted_mutations.push_back(
                         core::events::function_metadata_changed(config.id, function, correlation, "legacy-analyzer"));
-                else if (!function.body.empty())
+                } else if (!function.body.empty()) {
                     promoted_mutations.push_back(
                         core::events::function_state_changed(config.id, function, correlation, "legacy-analyzer"));
+                }
             }
+            span.attribute("recode.analysis.selected_profile_body_rows_preserved",
+                           static_cast<std::int64_t>(selected_profile_body_rows_preserved));
             span.attribute("recode.analysis.pdb_function_signature_count",
                            static_cast<std::int64_t>(imported_signature_count));
             span.attribute("recode.analysis.pdb_function_signature_unsupported_count",
@@ -731,7 +750,10 @@ public:
                 instruction.provenance = "legacy-analyzer";
                 promoted_mutations.push_back(core::events::listing_state_changed(config.id, instruction, correlation));
             }
-            const auto proposals = candidate_proposals(legacy_context);
+            const bool function_body_analysis_selected =
+                complete_profile || has_function_body_analyzer(legacy_context.options());
+            const auto proposals = candidate_proposals(legacy_context, function_body_analysis_selected);
+            span.attribute("recode.analysis.final_map_candidate_projection_enabled", function_body_analysis_selected);
             if (complete_profile) {
                 // A complete profile can retire omitted prior candidates; selected profiles cannot make that claim.
                 const auto read_set_fingerprint = core::contracts::analyzer_read_set_fingerprint(input_read_set);
@@ -2418,16 +2440,35 @@ private:
         return core::encode_function_body_hypothesis_payload(body);
     }
 
-    /// Copies analyzer proposals and adds final-map rows as an explicitly named compatibility producer.
+    /// Identifies profiles whose callbacks can discover or refine executable function bodies.
+    /// @param options Effective analyzer options after applying the caller's selected profile.
+    /// @return True when final-map rows may represent body-analysis output rather than unrelated provider seeds.
+    [[nodiscard]] static bool has_function_body_analyzer(const legacy::AnalysisOptions& options) noexcept {
+        return options.disassemble_entry_points || options.function_start_search || options.subroutine_references ||
+               options.shared_return_calls || options.aggressive_instruction_finder;
+    }
+
+    /// Copies explicit analyzer proposals and adds final-map rows only when the selected profile can analyze bodies.
     /// @param context Legacy analysis context whose pre-carving proposals and selected rows are being combined.
+    /// @param include_final_map_projection Whether the run may make a complete claim about every final function row.
     /// @return Owned proposals that preserve alternatives plus the current legacy projection state.
     [[nodiscard]] static std::vector<legacy::FunctionCandidateProposal>
-    candidate_proposals(const legacy::AnalysisContext& context) {
+    candidate_proposals(const legacy::AnalysisContext& context, bool include_final_map_projection) {
         auto result = context.function_candidate_proposals();
+        if (!include_final_map_projection) {
+            // A selected analyzer run starts from the PE loader's fresh placeholder map; publishing every row would
+            // let an unrelated one-byte seed replace a richer complete-profile body already active in the project.
+            return result;
+        }
         result.reserve(result.size() + context.functions().size());
         for (const auto& [entry, function] : context.functions()) {
             std::vector<legacy::AddressRange> ranges = function.body_ranges;
             std::vector<legacy::Address> starts(function.instruction_starts.begin(), function.instruction_starts.end());
+            if (starts.empty()) {
+                // A one-byte Ghidra overlap placeholder is valid listing state but has no decoded evidence from which
+                // to construct a portable body hypothesis; publishing it would fail schema validation downstream.
+                continue;
+            }
             std::vector<core::FunctionInstructionEvidence> evidence;
             evidence.reserve(starts.size());
             bool complete_instruction_evidence = true;

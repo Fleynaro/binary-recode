@@ -59,10 +59,17 @@ public:
         return std::filesystem::path{".function-generation.json"};
     }
 
-    /// Verifies a prior complete function tree against the current revision and exact canonical function inventory.
+    /// Decides whether a canonical function has enough owned bytes to produce a meaningful source artifact.
+    /// @param function Current canonical function snapshot whose body determines source eligibility.
+    /// @return True when the function body has at least one owned address range.
+    [[nodiscard]] static bool is_source_generatable(const recode::core::FunctionSnapshot& function) noexcept {
+        return !function.body.empty();
+    }
+
+    /// Verifies a prior complete source tree against the current revision and all source-generatable functions.
     /// @param generated_root Absolute `recode/` root containing the manifest and function files.
     /// @param source_version Current canonical/source overlay revision used to generate the files.
-    /// @param functions Exact expected function ordering and stable identities for the open project.
+    /// @param functions Canonical function ordering; empty-body PE placeholders are excluded from source generation.
     /// @return True only when the manifest and every expected source/header path match and exist on disk.
     [[nodiscard]] static bool has_current_function_manifest(const std::filesystem::path& generated_root,
                                                             std::uint64_t source_version,
@@ -82,15 +89,19 @@ public:
                 manifest.at("sourceVersion").integer() != static_cast<std::int64_t>(source_version))
                 return false;
             const auto& recorded_functions = manifest.at("functions").array();
-            if (recorded_functions.size() != functions.size())
+        const auto expected_function_count = static_cast<std::size_t>(
+            std::ranges::count_if(functions, &GeneratedSourceRepository::is_source_generatable));
+        if (recorded_functions.size() != expected_function_count)
                 return false;
             if (!std::filesystem::is_regular_file(generated_root / global_header_relative_path()))
                 return false;
-            for (std::size_t index = 0U; index < functions.size(); ++index) {
-                const auto& function = functions[index];
+            std::size_t manifest_index{};
+            for (const auto& function : functions) {
+                if (!is_source_generatable(function))
+                    continue;
                 const auto source_path = function_source_relative_path(function, ".cpp");
                 const auto header_path = function_source_relative_path(function, ".h");
-                const auto& recorded = recorded_functions[index];
+                const auto& recorded = recorded_functions[manifest_index++];
                 if (recorded.at("functionId").string() != function.key.entity.value() ||
                     recorded.at("sourcePath").string() != source_path.generic_string() ||
                     recorded.at("headerPath").string() != header_path.generic_string() ||
@@ -104,20 +115,24 @@ public:
         }
     }
 
-    /// Persists the complete function inventory only after every generated source and header has been published.
+    /// Persists every source-generatable function after its generated source and header have been published.
     /// @param generated_root Absolute `recode/` root receiving the manifest.
     /// @param source_version Canonical/source overlay revision represented by the completed files.
-    /// @param functions Complete deterministic project function inventory for this revision.
+    /// @param functions Deterministic project function inventory; empty-body placeholders are not serialized.
     /// @throws RpcError when manifest publication fails.
     static void write_function_manifest(const std::filesystem::path& generated_root, std::uint64_t source_version,
                                         std::span<const recode::core::FunctionSnapshot> functions) {
         recode::runtime::rpc::JsonValue::Array entries;
-        entries.reserve(functions.size());
-        for (const auto& function : functions)
+        entries.reserve(static_cast<std::size_t>(
+            std::ranges::count_if(functions, &GeneratedSourceRepository::is_source_generatable)));
+        for (const auto& function : functions) {
+            if (!is_source_generatable(function))
+                continue;
             entries.push_back(recode::runtime::rpc::object(
                 {{"functionId", function.key.entity.value()},
                  {"sourcePath", function_source_relative_path(function, ".cpp").generic_string()},
                  {"headerPath", function_source_relative_path(function, ".h").generic_string()}}));
+        }
         const auto manifest =
             recode::runtime::rpc::object({{"schemaVersion", std::int64_t{1}},
                                           {"sourceVersion", static_cast<std::int64_t>(source_version)},

@@ -474,17 +474,20 @@ public:
     /// Resolves canonical function and declaration types to generated header dependencies.
     /// @param function Function identity or snapshot to process.
     /// @param source Source text to inspect or transform.
+    /// @param signature Current generated prototype, which may include an edit not yet present in the snapshot.
     /// @param context Generation options and project facts used to build source artifacts.
     [[nodiscard]] static std::vector<std::string>
     function_type_header_includes(const core::FunctionSnapshot& function, std::string_view source,
+                                  const std::optional<core::FunctionSignature>& signature,
                                   const GeneratedSourceTextContext& context) {
         if (context.data_type_files.empty())
             return {};
 
         std::set<std::string> referenced_types;
-        if (function.signature) {
-            referenced_types.insert(function.signature->return_type.value());
-            for (const auto& parameter : function.signature->parameters)
+        const auto& effective_signature = signature ? signature : function.signature;
+        if (effective_signature) {
+            referenced_types.insert(effective_signature->return_type.value());
+            for (const auto& parameter : effective_signature->parameters)
                 referenced_types.insert(parameter.type.value());
         }
         for (const auto& variable : function.variables)
@@ -603,23 +606,34 @@ public:
         if (open_brace == std::string_view::npos)
             return {};
         auto line_end = open_brace;
+        std::string declaration;
         while (line_end != 0U) {
             const auto line_start = source.rfind('\n', line_end - 1U);
             const auto content_start = line_start == std::string_view::npos ? 0U : line_start + 1U;
-            auto declaration = std::string(source.substr(content_start, line_end - content_start));
-            while (!declaration.empty() && std::isspace(static_cast<unsigned char>(declaration.front())))
-                declaration.erase(declaration.begin());
-            while (!declaration.empty() && std::isspace(static_cast<unsigned char>(declaration.back())))
-                declaration.pop_back();
-            if (declaration.empty()) {
+            auto line = std::string(source.substr(content_start, line_end - content_start));
+            while (!line.empty() && std::isspace(static_cast<unsigned char>(line.front())))
+                line.erase(line.begin());
+            while (!line.empty() && std::isspace(static_cast<unsigned char>(line.back())))
+                line.pop_back();
+            if (line.empty()) {
+                // A blank line before any declaration text is harmless; after text, it marks an unrelated source block.
+                if (!declaration.empty())
+                    break;
                 if (line_start == std::string_view::npos)
                     break;
                 line_end = line_start;
                 continue;
             }
+            // Decompiler signatures wrap long parameter lists, so collect their contiguous lines back to the opening
+            // parenthesis before deciding whether this source block contains a function declaration.
+            declaration = declaration.empty() ? std::move(line) : std::move(line) + " " + declaration;
             auto open_parenthesis = declaration.find('(');
-            if (open_parenthesis == std::string::npos)
-                return omit_unknown_calling_convention(std::move(declaration));
+            if (open_parenthesis == std::string::npos) {
+                if (line_start == std::string_view::npos)
+                    return omit_unknown_calling_convention(std::move(declaration));
+                line_end = line_start;
+                continue;
+            }
 
             // Locate the native spelling first because the canonical project name may differ from the emitted token.
             std::string native_name;
@@ -759,7 +773,7 @@ public:
                                                             std::string_view source,
                                                             const std::optional<core::FunctionSignature>& signature,
                                                             const GeneratedSourceTextContext& context) {
-        const auto type_includes = function_type_header_includes(function, source, context);
+        const auto type_includes = function_type_header_includes(function, source, signature, context);
         std::string header = "#pragma once\n\n";
         for (const auto& include_path : type_includes)
             header += "#include \"" + include_path + "\"\n";

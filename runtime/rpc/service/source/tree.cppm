@@ -299,6 +299,10 @@ public:
         span.attribute("recode.source_tree.source_version", static_cast<std::int64_t>(context.source_version));
         span.attribute("recode.source_tree.type_file_count", static_cast<std::int64_t>(context.type_files.size()));
         span.attribute("recode.source_tree.function_count", static_cast<std::int64_t>(context.functions.size()));
+        const auto source_generatable_count = std::ranges::count_if(
+            context.functions, &GeneratedSourceRepository::is_source_generatable);
+        span.attribute("recode.source_tree.source_generatable_function_count",
+                       static_cast<std::int64_t>(source_generatable_count));
         span.attribute("recode.source_tree.generation_state", context.function_generation.state);
         span.attribute("recode.source_tree.generation_pending", context.function_materialization_pending);
         span.attribute("recode.source_tree.manifest_current", context.function_files_are_current);
@@ -416,6 +420,8 @@ public:
         std::size_t function_artifacts_pending{};
         std::size_t repaired_artifact_count{};
         for (const auto& function : context.functions) {
+            if (!GeneratedSourceRepository::is_source_generatable(function))
+                continue;
             active_function_paths.insert(
                 GeneratedSourceRepository::function_source_relative_path(function, ".cpp").generic_string());
             active_function_paths.insert(
@@ -431,6 +437,10 @@ public:
                                               true, user_owned_function_directories));
 
         for (const auto& function : context.functions) {
+            // PE unwind metadata may expose a provisional function entry before code analysis supplies any owned body.
+            // Keep that entity queryable while omitting an impossible-to-decompile source artifact from the tree.
+            if (!GeneratedSourceRepository::is_source_generatable(function))
+                continue;
             const auto relative_source = GeneratedSourceRepository::function_source_relative_path(function, ".cpp");
             const auto relative_header = GeneratedSourceRepository::function_source_relative_path(function, ".h");
             const auto source_path = root / relative_source;

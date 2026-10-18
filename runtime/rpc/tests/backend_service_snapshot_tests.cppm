@@ -429,13 +429,25 @@ TEST(PdbSymbolResolver, ResolvesFixtureFunctionsAndGlobalsByPdbName) {
               parsed->types.end());
 }
 
-/// Preserves the RPC-visible unknown eight-byte argument and its PDB-recovered type identity.
+/// Preserves the RPC-visible unknown eight-byte argument and closes the edited project before the next shared-fixture
+/// test.
 TEST_F(BackendServiceIntegrationTest, SnapshotTargetMetadataRetainsUndefinedEightAbiWidth) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto function_id = function_id_for_pdb_name("demangle_fixture::Calculator::add");
     const auto function = service().handle("function/get", object({{"functionId", function_id}}));
     ASSERT_EQ(function.at("name").string(), "add");
-    const auto& parameters = function.at("prototype").at("parameters").array();
+    const auto original_prototype = function.at("prototype");
+    auto unknown_receiver_prototype = original_prototype;
+    auto parameter_rows = unknown_receiver_prototype.at("parameters").array();
+    parameter_rows[0].object()["typeId"] = "type.undefined8";
+    unknown_receiver_prototype.object()["parameters"] = JsonValue{std::move(parameter_rows)};
+    // The adjacent PDB correctly types this hidden receiver; override it to exercise preservation of opaque ABI width.
+    const auto assigned = service().handle("function/prototype/set",
+                                           object({{"functionId", function_id},
+                                                   {"prototype", std::move(unknown_receiver_prototype)}}));
+    ASSERT_EQ(assigned.at("entityId").string(), function_id);
+    const auto updated_function = service().handle("function/get", object({{"functionId", function_id}}));
+    const auto& parameters = updated_function.at("prototype").at("parameters").array();
     ASSERT_EQ(parameters.size(), 3U);
     EXPECT_EQ(parameters[0].at("displayType").string(), "undefined8");
     EXPECT_EQ(parameters[0].at("typeId").string(), "type.undefined8");
@@ -453,6 +465,12 @@ TEST_F(BackendServiceIntegrationTest, SnapshotTargetMetadataRetainsUndefinedEigh
     ASSERT_NE(unknown_type, type_summaries.array().end());
     EXPECT_EQ(unknown_type->at("kind").string(), "unknown");
     EXPECT_EQ(unknown_type->at("size").integer(), 8);
+    const auto restored = service().handle("function/prototype/set",
+                                           object({{"functionId", function_id}, {"prototype", original_prototype}}));
+    EXPECT_EQ(restored.at("entityId").string(), function_id);
+    // The query above can promote a lazily resolved PDB prototype; reload the fixture before snapshots capture it.
+    const auto closed = service().handle("project/close", object({}));
+    EXPECT_EQ(closed.at("state").string(), "closed");
 }
 
 /// Verifies the fifty historically selected native-report functions can each produce a linked snapshot/schema pair.
@@ -460,6 +478,8 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationNativeReportCatalogContain
 #if !defined(RECODE_HAS_TTD_REPLAY)
     GTEST_SKIP() << "Microsoft TTD Replay API is unavailable";
 #else
+    // PDB metadata refines existing identities, so complete native body analysis must finish before the selected PDB pass.
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
     const auto report_directory = std::filesystem::path{RECODE_RUNTIME_RPC_SOURCE_ROOT} /
                                   "tests/integration/reports/native-function-report-generation";
     const auto report_targets = native_report_trace_targets(report_directory, preferred_image_base());
@@ -493,6 +513,12 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationNativeReportCatalogContain
         FAIL() << "Unable to analyze selected native report RVAs: " << error.what();
         return;
     }
+
+    // Resolve the representative PDB-backed target before capture so lazy function queries cannot change its ABI later.
+    const auto add_function_id = function_id_at_entry("0x140001070");
+    const auto add_function = service().handle("function/get", object({{"functionId", add_function_id}}));
+    ASSERT_EQ(add_function.at("name").string(), "add") << add_function.stringify();
+    ASSERT_EQ(add_function.at("callingConvention").string(), "__thiscall") << add_function.stringify();
 
     const auto trace_source = snapshot_ttd_fixture_trace_path();
     ASSERT_TRUE(std::filesystem::is_regular_file(trace_source)) << trace_source.string();
@@ -562,12 +588,14 @@ TEST_F(BackendServiceIntegrationTest, SnapshotCreationNativeReportCatalogContain
 #endif
 }
 
-/// Keeps the mapped-unique local-type RPC regression covered and closes its project to discard the scoped override.
+/// Verifies a PDB-only metadata pass preserves the decoded body before exercising the mapped-unique local-type RPC.
 TEST_F(BackendServiceIntegrationTest, SnapshotLocalTypeAssignmentAcceptsInt8ForPointerLocal) {
     const std::array<std::string_view, 1> target_functions{"snapshot_pointer_retarget"};
     ASSERT_TRUE(ensure_snapshot_functions_analyzed(target_functions)) << analysis_error_;
     const auto function_id = function_id_for_pdb_name("snapshot_pointer_retarget");
     const auto function = service().handle("function/get", object({{"functionId", function_id}}));
+    // The targeted PDB pass must refine names and types without replacing the complete body with a fresh PE seed.
+    ASSERT_EQ(function.at("end").string(), "0x14000187A") << function.stringify();
     const auto function_entry = std::stoull(function.at("entry").string(), nullptr, 0);
     const auto source_name = std::format("FUN_{:X}", function_entry);
     const auto source_path =

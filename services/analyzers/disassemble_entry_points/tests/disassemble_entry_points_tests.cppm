@@ -244,6 +244,299 @@ TEST(AnalyzerPipelineTest, RepairsUnreferencedProviderPlaceholderAfterDisassembl
     EXPECT_EQ(context.functions().at(entry).body_ranges.front(), (AddressRange{entry, entry + 0xFU}));
 }
 
+/// Verifies EntryPointAnalyzer follows an unowned cold block beyond a provider row while retaining the unwind end as
+/// metadata; PE unwind bounds do not cap a function's reachable body.
+TEST(AnalyzerPipelineTest, FollowsUnownedColdBlockBeyondProviderRow) {
+    auto context = load_shared_fixture("body_ranges");
+    const auto exported_root = std::find_if(
+        context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+        [](const pe::ExportedSymbol& symbol) { return symbol.name == "body_root"; });
+    ASSERT_NE(exported_root, context.image().exported_symbols().end());
+    const Address entry = exported_root->address_va;
+    const auto runtime_row = std::find_if(context.image().exception_functions().begin(),
+                                          context.image().exception_functions().end(),
+                                          [entry](const pe::RuntimeFunction& row) { return row.begin_va == entry; });
+    ASSERT_NE(runtime_row, context.image().exception_functions().end());
+    ASSERT_GT(runtime_row->end_va, entry);
+
+    const AddressRange provider_body{entry, runtime_row->end_va - 1U};
+    AutoAnalysisManager manager{context};
+    manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
+    const auto result = manager.analyze();
+
+    ASSERT_TRUE(result.completed);
+    ASSERT_TRUE(result.errors.empty());
+    ASSERT_TRUE(context.instructions().contains(entry));
+    const auto jump = context.instructions().find(entry + 2U);
+    ASSERT_NE(jump, context.instructions().end());
+    ASSERT_TRUE(jump->second.instruction.flow.target.has_value());
+    const Address cold_entry = jump->second.instruction.flow.target->offset;
+    ASSERT_GT(cold_entry, provider_body.end);
+    EXPECT_TRUE(context.instructions().contains(cold_entry));
+
+    const Function* function = context.function_at(entry);
+    ASSERT_NE(function, nullptr);
+    ASSERT_TRUE(function->provider_end.has_value());
+    EXPECT_EQ(*function->provider_end, provider_body.end);
+    EXPECT_EQ(function->body_ranges,
+              (std::vector<AddressRange>{{entry, provider_body.end}, {cold_entry, cold_entry + 3U}}));
+    const auto decoded_provider_starts = static_cast<std::size_t>(std::ranges::count_if(
+        context.instructions(), [provider_body](const auto& item) { return provider_body.contains(item.first); }));
+    EXPECT_EQ(function->instruction_starts.size(), decoded_provider_starts + 2U);
+    EXPECT_TRUE(function->instruction_starts.contains(cold_entry));
+}
+
+/// Verifies PE unwind metadata remains provisional ownership so an independent exported entry inside the row can be
+/// promoted after its instruction is decoded, as Ghidra's one-byte loader functions permit.
+TEST(AnalyzerPipelineTest, PromotesExternalEntryInsideProviderRuntimeRow) {
+    auto context = load_shared_fixture("body_ranges");
+    const auto exported_root = std::find_if(
+        context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+        [](const pe::ExportedSymbol& symbol) { return symbol.name == "body_root"; });
+    ASSERT_NE(exported_root, context.image().exported_symbols().end());
+    const Address root = exported_root->address_va;
+    const auto runtime_row = std::find_if(context.image().exception_functions().begin(),
+                                          context.image().exception_functions().end(),
+                                          [root](const pe::RuntimeFunction& row) { return row.begin_va == root; });
+    ASSERT_NE(runtime_row, context.image().exception_functions().end());
+    ASSERT_GT(runtime_row->end_va, root + 2U);
+
+    // The direct jump is a valid independent entry located inside the root's unwind row; a prefilled provider range
+    // would incorrectly make the root own it before EntryPointAnalyzer applies export discovery.
+    const Address secondary_entry = root + 2U;
+    ASSERT_TRUE(context.add_external_entry(secondary_entry));
+    AutoAnalysisManager manager{context};
+    manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
+    const auto result = manager.analyze();
+
+    ASSERT_TRUE(result.completed);
+    EXPECT_TRUE(result.errors.empty());
+    ASSERT_TRUE(context.instructions().contains(secondary_entry));
+    EXPECT_NE(context.function_at(secondary_entry), nullptr);
+}
+
+/// Verifies a provider-backed source cannot absorb a reached cold block owned by another provider row when that block
+/// is not itself the owner's entry. The owner must retain the cold instructions after entry-point repair.
+TEST(AnalyzerPipelineTest, KeepsColdBlockWithItsProviderOwner) {
+    auto context = load_shared_fixture("body_ranges");
+    const auto find_export = [&context](std::string_view name) {
+        return std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                            [name](const pe::ExportedSymbol& symbol) { return symbol.name == name; });
+    };
+    const auto source_symbol = find_export("provider_overlap_source");
+    const auto owner_symbol = find_export("provider_overlap_owner");
+    ASSERT_NE(source_symbol, context.image().exported_symbols().end());
+    ASSERT_NE(owner_symbol, context.image().exported_symbols().end());
+    const Address source_entry = source_symbol->address_va;
+    const Address owner_entry = owner_symbol->address_va;
+    ASSERT_LT(source_entry, owner_entry);
+
+    const auto source_jump = context.decode(source_entry + 2U);
+    ASSERT_TRUE(source_jump.has_value()) << source_jump.error().message;
+    ASSERT_TRUE(source_jump->flow.target.has_value());
+    const Address cold_entry = source_jump->flow.target->offset;
+    const auto owner_row = std::find_if(context.image().exception_functions().begin(),
+                                        context.image().exception_functions().end(),
+                                        [owner_entry](const pe::RuntimeFunction& row) {
+                                            return row.begin_va == owner_entry;
+                                        });
+    ASSERT_NE(owner_row, context.image().exception_functions().end());
+    ASSERT_GT(owner_row->end_va, cold_entry);
+    EXPECT_NE(cold_entry, owner_entry);
+
+    AutoAnalysisManager manager{context};
+    manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
+    const auto result = manager.analyze();
+
+    ASSERT_TRUE(result.completed);
+    EXPECT_TRUE(result.errors.empty());
+    const Function* source = context.function_at(source_entry);
+    const Function* owner = context.function_at(owner_entry);
+    ASSERT_NE(source, nullptr);
+    ASSERT_NE(owner, nullptr);
+    EXPECT_FALSE(source->instruction_starts.contains(cold_entry));
+    EXPECT_TRUE(owner->instruction_starts.contains(cold_entry));
+}
+
+/// Verifies a flow walk can enter another provider row before final overlap reconciliation assigns a single owner.
+/// The observed intermediate body distinguishes Ghidra's symbol-entry boundary from a PE interval hard stop.
+TEST(AnalyzerPipelineTest, FollowsIntoProviderRowBeforeReconcilingBodyOwnership) {
+    auto context = load_shared_fixture("body_ranges");
+    const auto find_export = [&context](std::string_view name) {
+        return std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                            [name](const pe::ExportedSymbol& symbol) { return symbol.name == name; });
+    };
+    const auto source_symbol = find_export("provider_overlap_source");
+    const auto owner_symbol = find_export("provider_overlap_owner");
+    ASSERT_NE(source_symbol, context.image().exported_symbols().end());
+    ASSERT_NE(owner_symbol, context.image().exported_symbols().end());
+    const Address source_entry = source_symbol->address_va;
+    const Address owner_entry = owner_symbol->address_va;
+    ASSERT_LT(source_entry, owner_entry);
+    const auto source_jump = context.decode(source_entry + 2U);
+    ASSERT_TRUE(source_jump.has_value()) << source_jump.error().message;
+    ASSERT_TRUE(source_jump->flow.target.has_value());
+    const Address cold_entry = source_jump->flow.target->offset;
+    const auto owner_row = std::find_if(context.image().exception_functions().begin(),
+                                        context.image().exception_functions().end(),
+                                        [owner_entry](const pe::RuntimeFunction& row) {
+                                            return row.begin_va == owner_entry;
+                                        });
+    ASSERT_NE(owner_row, context.image().exception_functions().end());
+    ASSERT_GT(owner_row->end_va, cold_entry);
+
+    ASSERT_TRUE(context.create_function_placeholder(source_entry));
+    ASSERT_TRUE(context.create_function_placeholder(owner_entry));
+    std::vector<std::vector<AddressRange>> source_body_snapshots;
+    context.set_event_observer([&](const AnalysisContext& observed, const AnalysisMutation& mutation) {
+        if (mutation.kind != EventKind::function_body_changed || mutation.address != source_entry) {
+            return;
+        }
+        const Function* source = observed.function_at(source_entry);
+        if (source != nullptr) {
+            source_body_snapshots.push_back(source->body_ranges);
+        }
+    });
+    ASSERT_GT(context.disassemble_flow(source_entry), 0U);
+    ASSERT_GT(context.disassemble_flow(owner_entry), 0U);
+    ASSERT_TRUE(context.rebuild_function_body(source_entry));
+    EXPECT_TRUE(std::ranges::any_of(source_body_snapshots, [cold_entry](const auto& ranges) {
+        return std::ranges::any_of(ranges, [cold_entry](const AddressRange& range) { return range.contains(cold_entry); });
+    }));
+    ASSERT_TRUE(context.rebuild_function_body(owner_entry));
+    const Function* source = context.function_at(source_entry);
+    const Function* owner = context.function_at(owner_entry);
+    ASSERT_NE(source, nullptr);
+    ASSERT_NE(owner, nullptr);
+    EXPECT_FALSE(source->instruction_starts.contains(cold_entry));
+    EXPECT_TRUE(owner->instruction_starts.contains(cold_entry));
+}
+
+/// Verifies overlapping body repair transfers a shared cold block beyond both PE unwind rows to the later function.
+/// The fixture is intentionally small so the ownership rule can be checked without a full program analysis.
+TEST(AnalyzerPipelineTest, AssignsSharedColdBlockToLaterProviderFunction) {
+    auto context = load_shared_fixture("body_ranges");
+    const auto find_export = [&context](std::string_view name) {
+        return std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                            [name](const pe::ExportedSymbol& symbol) { return symbol.name == name; });
+    };
+    const auto source_symbol = find_export("provider_shared_source");
+    const auto owner_symbol = find_export("provider_shared_owner");
+    ASSERT_NE(source_symbol, context.image().exported_symbols().end());
+    ASSERT_NE(owner_symbol, context.image().exported_symbols().end());
+    const Address source_entry = source_symbol->address_va;
+    const Address owner_entry = owner_symbol->address_va;
+    ASSERT_LT(source_entry, owner_entry);
+
+    const auto source_jump = context.decode(source_entry + 2U);
+    ASSERT_TRUE(source_jump.has_value()) << source_jump.error().message;
+    ASSERT_TRUE(source_jump->flow.target.has_value());
+    const Address shared_cold_entry = source_jump->flow.target->offset;
+    const auto source_row = std::find_if(context.image().exception_functions().begin(),
+                                         context.image().exception_functions().end(),
+                                         [source_entry](const pe::RuntimeFunction& row) {
+                                             return row.begin_va == source_entry;
+                                         });
+    const auto owner_row = std::find_if(context.image().exception_functions().begin(),
+                                        context.image().exception_functions().end(),
+                                        [owner_entry](const pe::RuntimeFunction& row) {
+                                            return row.begin_va == owner_entry;
+                                        });
+    ASSERT_NE(source_row, context.image().exception_functions().end());
+    ASSERT_NE(owner_row, context.image().exception_functions().end());
+    // Runtime-function end addresses are exclusive, so equality already places the block beyond the provider body.
+    ASSERT_GE(shared_cold_entry, source_row->end_va);
+    ASSERT_GE(shared_cold_entry, owner_row->end_va);
+
+    AutoAnalysisManager manager{context};
+    manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
+    const auto result = manager.analyze();
+
+    ASSERT_TRUE(result.completed);
+    EXPECT_TRUE(result.errors.empty());
+    const Function* source = context.function_at(source_entry);
+    const Function* owner = context.function_at(owner_entry);
+    ASSERT_NE(source, nullptr);
+    ASSERT_NE(owner, nullptr);
+    EXPECT_FALSE(source->instruction_starts.contains(shared_cold_entry));
+    EXPECT_TRUE(owner->instruction_starts.contains(shared_cold_entry));
+    EXPECT_GT(context.rebuilt_body_overlap_owner_edit_count(), 0U);
+}
+
+/// Verifies the shared-block owner is independent of which flowed body is repaired first.
+/// The later entry is repaired first, so the earlier candidate must retain the existing cold-block owner.
+TEST(AnalyzerPipelineTest, PreservesLaterOwnerWhenBodiesAreRepairedInReverseOrder) {
+    auto context = load_shared_fixture("body_ranges");
+    const auto find_export = [&context](std::string_view name) {
+        return std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                            [name](const pe::ExportedSymbol& symbol) { return symbol.name == name; });
+    };
+    const auto source_symbol = find_export("provider_shared_source");
+    const auto owner_symbol = find_export("provider_shared_owner");
+    ASSERT_NE(source_symbol, context.image().exported_symbols().end());
+    ASSERT_NE(owner_symbol, context.image().exported_symbols().end());
+    const Address source_entry = source_symbol->address_va;
+    const Address owner_entry = owner_symbol->address_va;
+    ASSERT_LT(source_entry, owner_entry);
+    const auto source_jump = context.decode(source_entry + 2U);
+    ASSERT_TRUE(source_jump.has_value()) << source_jump.error().message;
+    ASSERT_TRUE(source_jump->flow.target.has_value());
+    const Address shared_cold_entry = source_jump->flow.target->offset;
+    ASSERT_TRUE(context.create_function_placeholder(source_entry));
+    ASSERT_TRUE(context.create_function_placeholder(owner_entry));
+    ASSERT_GT(context.disassemble_flow(source_entry), 0U);
+    ASSERT_GT(context.disassemble_flow(owner_entry), 0U);
+
+    ASSERT_TRUE(context.rebuild_function_body(owner_entry));
+    ASSERT_TRUE(context.rebuild_function_body(source_entry));
+    const Function* source = context.function_at(source_entry);
+    const Function* owner = context.function_at(owner_entry);
+    ASSERT_NE(source, nullptr);
+    ASSERT_NE(owner, nullptr);
+    EXPECT_FALSE(source->instruction_starts.contains(shared_cold_entry));
+    EXPECT_TRUE(owner->instruction_starts.contains(shared_cold_entry));
+}
+
+/// Verifies provider-body repair follows Ghidra's set iteration when two entries compete for a backward-flow block.
+/// The fixture's Java HashSet order repairs the higher entry first; that function must retain the shared low address.
+TEST(AnalyzerPipelineTest, MatchesGhidraRepairSetOrderForSharedBackwardBody) {
+    auto context = load_shared_fixture("body_repair_order");
+    const auto find_export = [&context](std::string_view name) {
+        return std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                            [name](const pe::ExportedSymbol& symbol) { return symbol.name == name; });
+    };
+    const auto low_symbol = find_export("repair_order_low_candidate");
+    const auto high_symbol = find_export("repair_order_high_candidate");
+    ASSERT_NE(low_symbol, context.image().exported_symbols().end());
+    ASSERT_NE(high_symbol, context.image().exported_symbols().end());
+    const Address low_entry = low_symbol->address_va;
+    const Address high_entry = high_symbol->address_va;
+    ASSERT_LT(low_entry, high_entry);
+
+    const auto low_branch = context.decode(low_entry + 2U);
+    const auto high_branch = context.decode(high_entry + 2U);
+    ASSERT_TRUE(low_branch.has_value()) << low_branch.error().message;
+    ASSERT_TRUE(high_branch.has_value()) << high_branch.error().message;
+    ASSERT_TRUE(low_branch->flow.target.has_value());
+    ASSERT_TRUE(high_branch->flow.target.has_value());
+    const Address shared_return = low_branch->flow.target->offset;
+    ASSERT_EQ(high_branch->flow.target->offset, shared_return);
+    ASSERT_LT(shared_return, low_entry);
+
+    AutoAnalysisManager manager{context};
+    manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
+    const auto result = manager.analyze();
+
+    ASSERT_TRUE(result.completed);
+    EXPECT_TRUE(result.errors.empty());
+    const Function* low = context.function_at(low_entry);
+    const Function* high = context.function_at(high_entry);
+    ASSERT_NE(low, nullptr);
+    ASSERT_NE(high, nullptr);
+    EXPECT_FALSE(low->instruction_starts.contains(shared_return));
+    EXPECT_TRUE(high->instruction_starts.contains(shared_return));
+}
+
 /// Verifies a bulk memory-added range lets EntryPointAnalyzer discover an off-seed PDB-style placeholder.
 TEST(AnalyzerPipelineTest, RepairsPdbPlaceholderInsideAddedMemoryRange) {
     const auto fixture_path = std::filesystem::path{ANALYZER_FIXTURE_DIR} / "tests" / "data" /

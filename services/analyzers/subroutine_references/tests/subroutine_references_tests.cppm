@@ -5,6 +5,7 @@ module;
 export module subroutine_references_tests;
 
 import analyzer;
+import analyzer_disassemble_entry_points;
 import analyzer_subroutine_references;
 import analyzer_test_support;
 import std;
@@ -248,6 +249,60 @@ TEST(SubroutineReferencesIntegrationTest, DiscoversTargetsOnlyFromAddedCodeEvent
     EXPECT_NE(context.function_at(target), nullptr)
         << "a code-added event must still discover a materialized direct call target";
     EXPECT_EQ(analyzer.descriptor().triggers, (std::set<EventKind>{EventKind::code_added}));
+}
+
+/// Verifies Ghidra's two independent execute-memory policies: entry seeds obey EntryPointAnalyzer's flag, while
+/// direct flow can still decode and promote an initialized non-executable target unless the program Disassembler
+/// restriction is enabled.
+TEST(SubroutineReferencesIntegrationTest, FollowsDirectCallIntoInitializedNonExecutableMemoryByDefault) {
+    auto context = load_shared_fixture("body_ranges");
+    const auto find_export = [&context](std::string_view name) {
+        return std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                            [name](const pe::ExportedSymbol& symbol) { return symbol.name == name; });
+    };
+    const auto caller_export = find_export("body_nonexec_caller");
+    ASSERT_NE(caller_export, context.image().exported_symbols().end());
+    const Address caller = caller_export->address_va;
+    const auto caller_instruction = context.decode(caller);
+    ASSERT_TRUE(caller_instruction.has_value()) << caller_instruction.error().message;
+    ASSERT_TRUE(caller_instruction->flow.target.has_value());
+    ASSERT_EQ(caller_instruction->flow.target->space, "ram");
+    const Address callee = caller_instruction->flow.target->offset;
+    ASSERT_FALSE(context.image().is_executable(callee));
+    EXPECT_TRUE(context.can_disassemble_entry_seed(caller));
+    EXPECT_FALSE(context.can_disassemble_entry_seed(callee));
+    EXPECT_TRUE(context.can_disassemble(callee))
+        << "the default Ghidra Disassembler accepts initialized non-executable memory";
+
+    context.options().seed_provider_functions = false;
+    context.options().function_start_search = false;
+    context.options().restrict_disassembly_to_execute_memory = false;
+    AutoAnalysisManager manager(context);
+    manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
+    manager.register_analyzer(std::make_unique<SubroutineReferencesAnalyzer>());
+    const std::array<Address, 1> seeds{caller};
+    const auto result = manager.analyze(seeds);
+
+    ASSERT_TRUE(result.completed);
+    ASSERT_TRUE(context.instructions().contains(callee));
+    const auto function = context.function_at(callee);
+    ASSERT_NE(function, nullptr);
+    EXPECT_EQ(function->body_ranges, (std::vector<AddressRange>{{callee, callee}}));
+
+    // The program-level restriction is distinct from EntryPointAnalyzer's seed option and must stop the same edge.
+    auto restricted_context = load_shared_fixture("body_ranges");
+    restricted_context.options().seed_provider_functions = false;
+    restricted_context.options().function_start_search = false;
+    restricted_context.options().restrict_disassembly_to_execute_memory = true;
+    AutoAnalysisManager restricted_manager(restricted_context);
+    restricted_manager.register_analyzer(std::make_unique<DisassembleEntryPointsAnalyzer>());
+    restricted_manager.register_analyzer(std::make_unique<SubroutineReferencesAnalyzer>());
+    const std::array<Address, 1> restricted_seeds{caller};
+    const auto restricted_result = restricted_manager.analyze(restricted_seeds);
+
+    ASSERT_TRUE(restricted_result.completed);
+    EXPECT_FALSE(restricted_context.instructions().contains(callee));
+    EXPECT_EQ(restricted_context.function_at(callee), nullptr);
 }
 
 /// Verifies computed calls with concrete destinations, conditional calls, and

@@ -230,7 +230,8 @@ struct Function {
     std::vector<StackVariable> stack_variables;
     bool external{};
     bool no_return{};
-    /// Inclusive PE unwind-row end, extended through validated AMD64 chained fragments and retained as metadata.
+    /// Maximum inclusive PE unwind-row end, including validated AMD64 chained fragments.
+    /// This metadata never acts as a function-flow barrier.
     std::optional<Address> provider_end;
     bool thunk{};
     std::uint32_t stack_frame_size{};
@@ -241,9 +242,8 @@ struct Function {
     // BasicBlockModel blocks retain calls; SimpleBlockModel blocks split on
     // every flow instruction, including calls.
     std::vector<BasicBlock> simple_blocks;
-    /// Concrete destination used when CreateThunkFunctionCmd semantics identify
-    /// this entry as a thunk.  The optional value keeps the native model's
-    /// thunk relationship observable instead of reducing it to a boolean.
+    /// Resolved local function entry or imported IAT slot used as this thunk's destination.
+    /// Import slots map back to their ExternalSymbol in AnalysisContext, preserving the external linkage identity.
     std::optional<Address> thunk_target;
     std::string calling_convention;
     std::string return_type{"void"};
@@ -490,8 +490,10 @@ struct ConstantFact {
 
 /// Controls optional analyzers and their Ghidra-compatible thresholds.
 struct AnalysisOptions {
-    /// Controls whether disassembly is restricted to executable PE regions.
+    /// Controls EntryPointAnalyzer's executable-memory check for suspect and delayed entry seeds.
     bool respect_execute_flag{true};
+    /// Controls the program-level Disassembler restriction; Ghidra defaults this to false for initialized memory.
+    bool restrict_disassembly_to_execute_memory{};
     bool disassemble_entry_points{true};
     bool function_start_search{true};
     bool function_start_after_code{};

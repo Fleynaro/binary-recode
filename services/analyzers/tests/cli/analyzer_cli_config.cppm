@@ -344,6 +344,7 @@ void assign_uint64_array(const Json& object, std::string_view name, std::vector<
 
 #define RECODE_BOOLEAN_OPTION_FIELDS(X) \
     X(respect_execute_flag) \
+    X(restrict_disassembly_to_execute_memory) \
     X(disassemble_entry_points) \
     X(function_start_search) \
     X(function_start_after_code) \
@@ -457,7 +458,8 @@ void apply_analysis_options(const Json& object, AnalysisOptions& options) {
     options.decompiler_timeout = std::chrono::milliseconds{timeout_ms};
 
     static const std::set<std::string, std::less<>> known{
-        "respect_execute_flag", "disassemble_entry_points", "function_start_search", "function_start_after_code",
+        "respect_execute_flag", "restrict_disassembly_to_execute_memory", "disassemble_entry_points",
+        "function_start_search", "function_start_after_code",
         "function_start_after_data", "subroutine_references", "reference", "data_reference",
         "scalar_operand_references", "stack", "constant_propagation", "non_returning_functions",
         "known_non_returning_functions", "discovered_non_returning_functions", "create_analysis_bookmarks",

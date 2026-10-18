@@ -23,6 +23,48 @@ public:
 namespace recode::analyzer {
 namespace telemetry = recode::observability::telemetry;
 
+namespace {
+
+/// Reorders native PE addresses to match Java's current Ghidra `HashSet<Address>` traversal.
+/// @param insertion_order Unique or repeated RAM addresses in the order they were inserted into the Java set.
+/// @return Addresses in ascending Java HashMap bucket order, preserving insertion order within a bucket.
+/// @remarks PE uses Ghidra's generic `ram` space (`"ram".hashCode() ^ TYPE_RAM == 0x1b81f`). The mirrored hash
+///           and power-of-two table sizing match `GenericAddress`, `HashMap.hash()`, and the default HashSet load
+///           factor; reproducing this order preserves which overlapping provider body wins during repair.
+[[nodiscard]] std::vector<Address> ghidra_address_set_iteration_order(std::vector<Address> insertion_order) {
+    std::unordered_set<Address> seen;
+    seen.reserve(insertion_order.size());
+    std::erase_if(insertion_order, [&seen](Address address) { return !seen.insert(address).second; });
+
+    std::size_t capacity = 16U;
+    while (insertion_order.size() > capacity - capacity / 4U && capacity < (std::size_t{1U} << 30U)) {
+        capacity <<= 1U;
+    }
+    const std::uint32_t bucket_mask = static_cast<std::uint32_t>(capacity - 1U);
+    const auto bucket_for = [bucket_mask](Address address) {
+        const auto low = static_cast<std::uint32_t>(address);
+        const auto high = static_cast<std::uint32_t>(address >> 32U);
+        // GenericAddress computes (spaceHash << 16) ^ (offsetHigh ^ offsetLow), then HashMap spreads that value.
+        const std::uint32_t address_hash = 0xB81F0000U ^ high ^ low;
+        const std::uint32_t spread_hash = address_hash ^ (address_hash >> 16U);
+        return spread_hash & bucket_mask;
+    };
+    std::ranges::stable_sort(insertion_order, [&bucket_for](Address left, Address right) {
+        return bucket_for(left) < bucket_for(right);
+    });
+    return insertion_order;
+}
+
+/// Identifies reference types for which Ghidra's `ReferenceType.isJump()` returns true.
+/// @param kind Native reference kind whose control-flow category should be tested.
+/// @return True for conditional, unconditional, or computed jumps; calls and data references return false.
+[[nodiscard]] bool is_ghidra_jump_reference(ReferenceKind kind) noexcept {
+    return kind == ReferenceKind::conditional_jump || kind == ReferenceKind::unconditional_jump ||
+           kind == ReferenceKind::computed_jump;
+}
+
+} // namespace
+
 /// Returns the EntryPointAnalyzer name and its byte-analysis priority.
 AnalyzerDescriptor DisassembleEntryPointsAnalyzer::descriptor() const {
     return {"Disassemble Entry Points", 200,
@@ -52,6 +94,7 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
     std::size_t requested_seed_addresses{};
     std::size_t duplicate_seed_addresses{};
     std::size_t executable_seeds{};
+    std::size_t non_executable_instructions_added{};
     std::size_t range_external_entry_count{};
     std::size_t external_entry_functions_created{};
     std::size_t non_disassemblable_seeds{};
@@ -63,11 +106,14 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
     std::size_t single_byte_functions_with_incomplete_flow{};
     std::size_t function_body_repair_attempts{};
     std::size_t function_bodies_repaired{};
+    std::size_t function_body_recreate_candidates{};
+    std::size_t function_body_recreate_additional_candidates{};
     std::size_t progress_checkpoint_count{};
     std::size_t seeds_completed{};
     std::uint64_t flow_addresses_examined{};
     std::size_t instructions_before = context.instructions().size();
     std::size_t references_before = context.references().size();
+    const std::uint64_t body_overlap_edits_before = context.rebuilt_body_overlap_owner_edit_count();
     bool cancelled = false;
     if (!context.options().disassemble_entry_points) {
         span.result("disabled");
@@ -75,6 +121,7 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
     }
     std::set<Address> seeds;
     std::set<Address> external_entry_candidates;
+    std::set<Address> placeholder_candidates;
     // AutoAnalysisManager converts PE entry metadata and explicit caller seeds
     // into memory events. Consuming those addresses, rather than rebuilding a
     // global metadata set here, preserves EntryPointAnalyzer's event scope.
@@ -100,7 +147,11 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
         seeds.insert(event.addresses.begin(), event.addresses.end());
         duplicate_seed_addresses += event.addresses.size() - (seeds.size() - old_size);
     }
-    std::set<Address> placeholder_candidates(seeds.begin(), seeds.end());
+    placeholder_candidates.insert(seeds.begin(), seeds.end());
+    const auto has_single_byte_function_body = [](const Function& function) {
+        return function.body_ranges.size() == 1U && function.body_ranges.front().start == function.entry &&
+               function.body_ranges.front().end == function.entry;
+    };
     for (const auto& event : events) {
         if (event.kind != EventKind::memory_added) {
             continue;
@@ -118,14 +169,11 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
             }
             auto function = context.functions().lower_bound(range.start);
             while (function != context.functions().end() && function->first <= range.end) {
-                // Ghidra's block-added address set includes every address in imported memory, so its entry-point
-                // analyzer discovers one-byte PDB/provider functions anywhere inside that block.
+                // Ghidra's findDummyFunctions schedules only one-byte function bodies for later boundary repair.
                 if (context.image().is_executable(function->first) &&
-                    function->second.body_ranges.size() == 1U &&
-                    function->second.body_ranges.front().start == function->first &&
-                    function->second.body_ranges.front().end == function->first &&
+                    has_single_byte_function_body(function->second) &&
                     placeholder_candidates.insert(function->first).second) {
-                    // Add each covered placeholder to the decode worklist before the shared body-repair phase.
+                    // Decode each covered placeholder before the shared body-repair phase.
                     seeds.insert(function->first);
                     ++range_covered_placeholder_count;
                 }
@@ -133,16 +181,13 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
             }
         }
     }
+
+    // Point events can name a placeholder outside a bulk range; Ghidra still places its one-byte body on the redo set.
     std::vector<Address> placeholder_function_entries;
-    placeholder_function_entries.reserve(placeholder_candidates.size());
     for (const Address candidate : placeholder_candidates) {
         const auto function = context.functions().find(candidate);
-        if (function == context.functions().end() || function->second.body_ranges.size() != 1U) {
-            continue;
-        }
-        const auto& body = function->second.body_ranges.front();
-        if (body.start == candidate && body.end == candidate) {
-            // One-byte bodies are repaired after the complete memory-block seed batch.
+        if (function != context.functions().end() && has_single_byte_function_body(function->second)) {
+            // Only the loader's one-byte dummy body is eligible for the later body-repair set.
             placeholder_function_entries.push_back(candidate);
         }
     }
@@ -157,7 +202,7 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
             break;
         }
         bool seed_progress_published{};
-        if (context.can_disassemble(seed)) {
+        if (context.can_disassemble_entry_seed(seed)) {
             ++executable_seeds;
             // Point seeds stay bounded; only placeholders covered by a bulk memory range are added here, matching
             // Ghidra's findDummyFunctions scan without decoding every byte in the memory block.
@@ -204,16 +249,26 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
                 seed_progress_published = true;
             };
             seeds_with_new_instructions +=
-                context.disassemble_flow(seed, &cancellation, report_flow_progress) != 0U ? 1U : 0U;
+                context.disassemble_flow(seed, &cancellation, report_flow_progress,
+                                         [&context, &non_executable_instructions_added](Address address,
+                                                                                        std::uint32_t) {
+                                             // Count the compatibility-sensitive cases at aggregate scope; never log
+                                             // one event per decoded instruction in the hot traversal loop.
+                                             non_executable_instructions_added +=
+                                                 context.image().is_executable(address) ? 0U : 1U;
+                                         }) != 0U
+                    ? 1U
+                    : 0U;
             flow_addresses_examined += current_flow_addresses_examined;
             if (cancellation.is_cancelled()) {
                 cancelled = true;
                 break;
             }
-            // Rebuild only after this seed's walk finishes; a partial work-limited traversal would publish a truncated body.
-            if (seed_flow_completed &&
-                std::binary_search(placeholder_function_entries.begin(), placeholder_function_entries.end(), seed)) {
-                completed_placeholder_flow_entries.push_back(seed);
+            // Publish body metadata only after a complete flow walk; interrupted work must not expose partial results.
+            if (seed_flow_completed) {
+                if (std::binary_search(placeholder_function_entries.begin(), placeholder_function_entries.end(), seed)) {
+                    completed_placeholder_flow_entries.push_back(seed);
+                }
             }
         } else {
             ++non_disassemblable_seeds;
@@ -259,6 +314,8 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
                 ++external_entry_functions_created;
             }
         }
+        std::vector<Address> ready_placeholder_entries;
+        ready_placeholder_entries.reserve(placeholder_function_entries.size());
         for (const Address entry : placeholder_function_entries) {
             const auto instruction = context.instructions().find(entry);
             if (instruction == context.instructions().end()) {
@@ -277,14 +334,93 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
                 continue;
             }
             ++single_byte_function_candidates;
+            ready_placeholder_entries.push_back(entry);
+        }
+
+        // Ghidra's initial redo set iterates by Java HashMap bucket, not by address. Its second phase builds a fresh
+        // set from each candidate's incoming references, then hashes that expanded candidate set again before repair.
+        const auto redo_function_order = ghidra_address_set_iteration_order(ready_placeholder_entries);
+        std::vector<Address> recreate_function_insertion_order;
+        recreate_function_insertion_order.reserve(ready_placeholder_entries.size());
+        std::unordered_set<Address> recreate_function_members;
+        recreate_function_members.reserve(ready_placeholder_entries.size());
+        const auto add_recreate_candidate = [&](Address entry) {
+            if (recreate_function_members.insert(entry).second) {
+                // Preserve first insertion so colliding Java buckets retain the same chain order.
+                recreate_function_insertion_order.push_back(entry);
+            }
+        };
+
+        // Ghidra checks each function's reverse-thunk list only when no non-jump reference already keeps it.
+        std::unordered_set<Address> referenced_thunk_targets;
+        for (const auto& [entry, function] : context.functions()) {
+            static_cast<void>(entry);
+            if (function.thunk && function.thunk_target) {
+                referenced_thunk_targets.insert(*function.thunk_target);
+            }
+        }
+        const auto& references = context.references();
+        for (const Address entry : redo_function_order) {
+            const auto incoming_indices = context.reference_indices_to(entry);
+            bool found_non_jump_reference{};
+            if (incoming_indices != nullptr) {
+                for (const std::size_t reference_index : *incoming_indices) {
+                    if (!is_ghidra_jump_reference(references[reference_index].kind)) {
+                        found_non_jump_reference = true;
+                        break;
+                    }
+                }
+            }
+            if (!found_non_jump_reference && referenced_thunk_targets.contains(entry)) {
+                found_non_jump_reference = true;
+            }
+
+            if (context.external_entries().contains(entry) || found_non_jump_reference) {
+                add_recreate_candidate(entry);
+                continue;
+            }
+
+            // With only jump references, Ghidra refreshes their current callers and the function itself. Fall-through
+            // references are included here as well, matching EntryPointAnalyzer's separate `getFallFrom()` check.
+            if (incoming_indices != nullptr) {
+                for (const std::size_t reference_index : *incoming_indices) {
+                    const auto& reference = references[reference_index];
+                    if (const Function* caller = context.function_containing(reference.source); caller != nullptr) {
+                        add_recreate_candidate(caller->entry);
+                    }
+                }
+            }
+            add_recreate_candidate(entry);
+        }
+
+        const auto recreate_function_order = ghidra_address_set_iteration_order(recreate_function_insertion_order);
+        function_body_recreate_candidates = recreate_function_order.size();
+        for (const Address entry : recreate_function_order) {
+            const auto function = context.functions().find(entry);
+            if (function == context.functions().end() || !context.instructions().contains(entry)) {
+                // Ghidra skips stale entries and functions with no instruction at their entry point.
+                continue;
+            }
+            const bool is_placeholder = std::binary_search(placeholder_function_entries.begin(),
+                                                           placeholder_function_entries.end(), entry);
+            if (is_placeholder &&
+                !std::binary_search(ready_placeholder_entries.begin(), ready_placeholder_entries.end(), entry)) {
+                // The native run preserves its cancellation/work-bound guard for unfinished placeholder flows.
+                continue;
+            }
             ++function_body_repair_attempts;
+            if (!is_placeholder) {
+                ++function_body_recreate_additional_candidates;
+            }
             if (context.rebuild_function_body(entry)) {
                 ++function_bodies_repaired;
                 context.report_function_candidate_decision(entry, "Disassemble Entry Points", "accepted",
-                                                           "provider_placeholder_body_rebuilt");
+                                                           is_placeholder ? "provider_placeholder_body_rebuilt"
+                                                                          : "referenced_function_body_rebuilt");
             } else {
                 context.report_function_candidate_decision(entry, "Disassemble Entry Points", "rejected",
-                                                           "provider_placeholder_body_rebuild_failed");
+                                                           is_placeholder ? "provider_placeholder_body_rebuild_failed"
+                                                                          : "referenced_function_body_rebuild_failed");
             }
         }
     }
@@ -292,14 +428,19 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
                                   static_cast<std::int64_t>(instructions_before);
     const auto reference_delta = static_cast<std::int64_t>(context.references().size()) -
                                 static_cast<std::int64_t>(references_before);
+    const auto body_overlap_owner_edits = context.rebuilt_body_overlap_owner_edit_count() - body_overlap_edits_before;
     span.attribute("recode.analyzer.memory_event_count", static_cast<std::int64_t>(memory_events));
     span.attribute("recode.analyzer.memory_range_count", static_cast<std::int64_t>(memory_range_count));
     span.attribute("recode.analyzer.range_covered_placeholder_count",
                    static_cast<std::int64_t>(range_covered_placeholder_count));
+    span.attribute("recode.analyzer.function_body_overlap_owner_edit_count",
+                   static_cast<std::int64_t>(body_overlap_owner_edits));
     span.attribute("recode.analyzer.requested_seed_count", static_cast<std::int64_t>(requested_seed_addresses));
     span.attribute("recode.analyzer.unique_seed_count", static_cast<std::int64_t>(seeds.size()));
     span.attribute("recode.analyzer.duplicate_seed_count", static_cast<std::int64_t>(duplicate_seed_addresses));
     span.attribute("recode.analyzer.executable_seed_count", static_cast<std::int64_t>(executable_seeds));
+    span.attribute("recode.analyzer.non_executable_instructions_added",
+                   static_cast<std::int64_t>(non_executable_instructions_added));
     span.attribute("recode.analyzer.range_external_entry_count",
                    static_cast<std::int64_t>(range_external_entry_count));
     span.attribute("recode.analyzer.external_entry_function_candidate_count",
@@ -318,6 +459,10 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
                    static_cast<std::int64_t>(single_byte_functions_with_incomplete_flow));
     span.attribute("recode.analyzer.function_body_repair_attempt_count",
                    static_cast<std::int64_t>(function_body_repair_attempts));
+    span.attribute("recode.analyzer.function_body_recreate_candidate_count",
+                   static_cast<std::int64_t>(function_body_recreate_candidates));
+    span.attribute("recode.analyzer.function_body_recreate_additional_candidate_count",
+                   static_cast<std::int64_t>(function_body_recreate_additional_candidates));
     span.attribute("recode.analyzer.function_body_repaired_count",
                    static_cast<std::int64_t>(function_bodies_repaired));
     span.attribute("recode.analyzer.flow_addresses_examined", static_cast<std::int64_t>(flow_addresses_examined));
@@ -339,9 +484,13 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
                               telemetry::Field{"recode.analyzer.unique_seed_count",
                                                static_cast<std::int64_t>(seeds.size())},
                               telemetry::Field{"recode.analyzer.instructions_added", instruction_delta},
+                              telemetry::Field{"recode.analyzer.non_executable_instructions_added",
+                                               static_cast<std::int64_t>(non_executable_instructions_added)},
                               telemetry::Field{"recode.analyzer.references_added", reference_delta},
                               telemetry::Field{"recode.analyzer.range_external_entry_count",
                                                static_cast<std::int64_t>(range_external_entry_count)},
+                               telemetry::Field{"recode.analyzer.function_body_overlap_owner_edit_count",
+                                                static_cast<std::int64_t>(body_overlap_owner_edits)},
                               telemetry::Field{"recode.analyzer.external_entry_function_candidate_count",
                                                static_cast<std::int64_t>(external_entry_candidates.size())},
                               telemetry::Field{"recode.analyzer.external_entry_functions_created",
@@ -352,6 +501,10 @@ void DisassembleEntryPointsAnalyzer::analyze(AnalysisContext& context, std::span
                                                static_cast<std::int64_t>(single_byte_function_candidates)},
                               telemetry::Field{"recode.analyzer.function_body_repair_attempt_count",
                                                static_cast<std::int64_t>(function_body_repair_attempts)},
+                              telemetry::Field{"recode.analyzer.function_body_recreate_candidate_count",
+                                               static_cast<std::int64_t>(function_body_recreate_candidates)},
+                              telemetry::Field{"recode.analyzer.function_body_recreate_additional_candidate_count",
+                                               static_cast<std::int64_t>(function_body_recreate_additional_candidates)},
                               telemetry::Field{"recode.analyzer.function_body_repaired_count",
                                                static_cast<std::int64_t>(function_bodies_repaired)},
                               telemetry::Field{"recode.analyzer.flow_addresses_examined",

@@ -712,8 +712,16 @@ TEST(SharedReturnCallsIntegrationTest, ScansPrecedingSingleRangeBodyForSelectedB
         jump_source, sleigh_runtime::FlowKind::branch, missing_target, false, true)));
     // The intentionally non-executable mapping prevents incidental decoding beyond the prepared body; keep the
     // explicit branch relation so the test still exercises Ghidra's reference-driven jump scan.
-    ASSERT_TRUE(context.add_reference(Reference{jump_source, missing_target, ReferenceKind::unconditional_jump,
-                                                std::nullopt, std::nullopt, FlowOverride::none, false}));
+    const bool jump_was_discovered = std::ranges::any_of(context.references(), [=](const Reference& reference) {
+        return reference.source == jump_source && reference.target == missing_target &&
+               reference.kind == ReferenceKind::unconditional_jump;
+    });
+    if (!jump_was_discovered) {
+        // Decoding now records direct flow automatically; only add a relation here when the fixture instruction did
+        // not provide one, so this setup remains valid for both synthetic and decoded flow paths.
+        ASSERT_TRUE(context.add_reference(Reference{jump_source, missing_target, ReferenceKind::unconditional_jump,
+                                                    std::nullopt, std::nullopt, FlowOverride::none, false}));
+    }
     ASSERT_TRUE(context.define_instruction(
         synthetic_instruction(selected_boundary, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
     ASSERT_TRUE(context.create_function(selected_boundary));
@@ -771,10 +779,23 @@ TEST(SharedReturnCallsIntegrationTest, CreatesContiguousTargetDespiteConditional
         conditional_jump_source, sleigh_runtime::FlowKind::conditional_branch, missing_target, true, false)));
     ASSERT_TRUE(context.define_instruction(
         synthetic_instruction(jump_source, sleigh_runtime::FlowKind::branch, missing_target, false, true)));
-    ASSERT_TRUE(context.add_reference(Reference{conditional_jump_source, missing_target, ReferenceKind::conditional_jump,
-                                               std::nullopt, std::nullopt, FlowOverride::none, false}));
-    ASSERT_TRUE(context.add_reference(Reference{jump_source, missing_target, ReferenceKind::unconditional_jump,
-                                                std::nullopt, std::nullopt, FlowOverride::none, false}));
+    /// Preserves a direct flow relation when instruction insertion has not already indexed it.
+    /// @param source Address of the candidate control-flow instruction.
+    /// @param kind Expected direct flow category emitted by that instruction.
+    /// @param target Destination address represented by the relation.
+    /// @return True when the relation already exists or its explicit fixture insertion succeeds.
+    const auto ensure_jump_reference = [&context](Address source, ReferenceKind kind, Address target) {
+        const bool already_discovered = std::ranges::any_of(context.references(), [=](const Reference& reference) {
+            return reference.source == source && reference.target == target && reference.kind == kind;
+        });
+        return already_discovered || context.add_reference(
+                                         Reference{source, target, kind, std::nullopt, std::nullopt,
+                                                   FlowOverride::none, false});
+    };
+    // Direct branches are normally indexed by define_instruction; retain an explicit insertion fallback for any
+    // synthetic decoder fixture that only supplies flow metadata.
+    ASSERT_TRUE(ensure_jump_reference(conditional_jump_source, ReferenceKind::conditional_jump, missing_target));
+    ASSERT_TRUE(ensure_jump_reference(jump_source, ReferenceKind::unconditional_jump, missing_target));
     ASSERT_TRUE(context.define_instruction(
         synthetic_instruction(selected_boundary, sleigh_runtime::FlowKind::return_op, std::nullopt, false, true)));
     ASSERT_TRUE(context.create_function(selected_boundary));

@@ -78,6 +78,10 @@ artifacts deferred; opening a function requests only its own source. The typed
 `source/tree` `generateAll` flag is reserved for the explicit **ReCode: Generate
 All Function Sources** Command Palette action, which reuses the existing
 low-priority worker and generation-status endpoint.
+Only functions with a non-empty owned body are source-generation candidates.
+PE unwind entries can exist as queryable placeholders before a selected analyzer
+has decoded their instructions; these rows stay available through function RPCs
+but are omitted from generated `.cpp` and `.h` files and from generation totals.
 
 ## Navigation
 

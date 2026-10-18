@@ -5163,7 +5163,11 @@ private:
 
         // Source generation follows accepted analysis; opening a binary alone must leave lifted function files absent.
         const bool function_generation_allowed = project_state_.analyzed;
+        const auto source_generatable_function_count = static_cast<std::size_t>(std::ranges::count_if(
+            query_state_.functions, &source::GeneratedSourceRepository::is_source_generatable));
         span.attribute("recode.source.tree.analysis_complete", function_generation_allowed);
+        span.attribute("recode.source.tree.source_generatable_function_count",
+                       static_cast<std::int64_t>(source_generatable_function_count));
         const auto functions_to_publish = function_generation_allowed
                                                ? std::span<const core::FunctionSnapshot>{query_state_.functions}
                                                : std::span<const core::FunctionSnapshot>{};
@@ -5176,7 +5180,7 @@ private:
         // Ordinary reads never launch a whole-project pass above the limit; the command opts in through generateAll.
         const bool full_function_generation_allowed =
             source::should_generate_all_functions(
-                query_state_.functions.size(), generate_all,
+                source_generatable_function_count, generate_all,
                 function_generation_configuration_.automatic_full_generation_limit);
         const bool background_generation_allowed = background_generation && full_function_generation_allowed;
         span.attribute("recode.source.tree.generate_all_requested", generate_all);
@@ -5199,7 +5203,7 @@ private:
                 source_state_.generation_complete = false;
                 source_state_.generation_source_version = current_source_version;
                 source_state_.generation_completed_functions = 0U;
-                source_state_.generation_total_functions = query_state_.functions.size();
+                source_state_.generation_total_functions = source_generatable_function_count;
                 source_state_.generation_errors.clear();
                 source_state_.generation_repair_attempts = 0U;
             } else {
@@ -5231,12 +5235,14 @@ private:
             source_state_.generation_pending = false;
             source_state_.generation_complete = true;
             source_state_.generation_source_version = current_source_version;
-            source_state_.generation_completed_functions = query_state_.functions.size();
-            source_state_.generation_total_functions = query_state_.functions.size();
+            source_state_.generation_completed_functions = source_generatable_function_count;
+            source_state_.generation_total_functions = source_generatable_function_count;
             source_state_.generation_errors.clear();
             source_state_.generation_repair_attempts = 0U;
-            for (const auto& function : query_state_.functions)
-                source_state_.materialized_function_ids.insert(function.key.entity.value());
+            for (const auto& function : query_state_.functions) {
+                if (source::GeneratedSourceRepository::is_source_generatable(function))
+                    source_state_.materialized_function_ids.insert(function.key.entity.value());
+            }
         }
 
         std::vector<core::FunctionSnapshot> pending_functions;
@@ -5246,6 +5252,9 @@ private:
         pending_functions.reserve(query_state_.functions.size());
         pending_keys.reserve(query_state_.functions.size());
         for (const auto& function : query_state_.functions) {
+            // Provider entries without an owned body remain visible to function queries but cannot be lifted to C++.
+            if (!source::GeneratedSourceRepository::is_source_generatable(function))
+                continue;
             if (function_generation_allowed &&
                 (manifest_current || source_state_.materialized_function_ids.contains(function.key.entity.value()))) {
                 ++materialized_function_file_count;
@@ -5264,8 +5273,8 @@ private:
             !source_state_.generation_complete && pending_keys.empty()) {
             source_state_.generation_complete = true;
             source_state_.generation_source_version = current_source_version;
-            source_state_.generation_completed_functions = query_state_.functions.size();
-            source_state_.generation_total_functions = query_state_.functions.size();
+            source_state_.generation_completed_functions = source_generatable_function_count;
+            source_state_.generation_total_functions = source_generatable_function_count;
         }
         const bool generation_revision_matches =
             source_state_.generation_complete && source_state_.generation_source_version == current_source_version &&
@@ -5283,8 +5292,8 @@ private:
             if (source_state_.generation_source_version != current_source_version)
                 source_state_.generation_repair_attempts = 0U;
             source_state_.generation_source_version = current_source_version;
-            source_state_.generation_completed_functions = query_state_.functions.size() - pending_keys.size();
-            source_state_.generation_total_functions = query_state_.functions.size();
+            source_state_.generation_completed_functions = source_generatable_function_count - pending_keys.size();
+            source_state_.generation_total_functions = source_generatable_function_count;
             source_state_.generation_errors.clear();
             source_state_.generation_worker_running = true;
             try {
@@ -5316,18 +5325,20 @@ private:
         const source::SourceTreeGenerationStatus generation{
             generation_state,
             !function_generation_allowed ? 0U
-            : synchronous_generation     ? query_state_.functions.size()
+            : synchronous_generation     ? source_generatable_function_count
                                           : source_state_.generation_completed_functions,
             !function_generation_allowed ? 0U
-            : synchronous_generation     ? query_state_.functions.size()
+            : synchronous_generation     ? source_generatable_function_count
                                           : source_state_.generation_total_functions,
             source_state_.generation_errors};
         // These bounded counts make cache misses visible without attaching function IDs or source contents to telemetry.
         span.attribute("recode.source.tree.function_count",
                        static_cast<std::int64_t>(query_state_.functions.size()));
+        span.attribute("recode.source.tree.source_generatable_function_count",
+                       static_cast<std::int64_t>(source_generatable_function_count));
         span.attribute("recode.source.tree.pending_function_count", static_cast<std::int64_t>(pending_keys.size()));
         span.attribute("recode.source.tree.reusable_function_count",
-                       static_cast<std::int64_t>(query_state_.functions.size() - pending_keys.size()));
+                       static_cast<std::int64_t>(source_generatable_function_count - pending_keys.size()));
         span.attribute("recode.source.tree.generation_mode",
                        !function_generation_allowed      ? "deferred_until_analysis"
                        : !full_function_generation_allowed ? "deferred_over_function_limit"
@@ -5398,13 +5409,16 @@ private:
                 }};
         const auto tree = source::GeneratedSourceTreeService::publish(context);
         if (function_generation_allowed && manifest_current) {
-            for (const auto& function : query_state_.functions)
-                source_state_.materialized_function_ids.insert(function.key.entity.value());
+            for (const auto& function : query_state_.functions) {
+                if (source::GeneratedSourceRepository::is_source_generatable(function))
+                    source_state_.materialized_function_ids.insert(function.key.entity.value());
+            }
         } else if (function_generation_allowed) {
             // The publisher writes every cached artifact it reports as materialized, including artifacts queried before
             // startup generation; record that fact so later projection refreshes cannot lose file inventory state.
             for (const auto& function : query_state_.functions)
-                if (source_state_.repository.contains_artifact(source_artifact_cache_key(function)))
+                if (source::GeneratedSourceRepository::is_source_generatable(function) &&
+                    source_state_.repository.contains_artifact(source_artifact_cache_key(function)))
                     source_state_.materialized_function_ids.insert(function.key.entity.value());
         }
         if (function_generation_allowed && !defer_function_materialization && !manifest_current &&
@@ -5412,10 +5426,11 @@ private:
             source_state_.generation_pending = false;
             source_state_.generation_complete = true;
             source_state_.generation_source_version = current_source_version;
-            source_state_.generation_completed_functions = query_state_.functions.size();
-            source_state_.generation_total_functions = query_state_.functions.size();
+            source_state_.generation_completed_functions = source_generatable_function_count;
+            source_state_.generation_total_functions = source_generatable_function_count;
             for (const auto& function : query_state_.functions)
-                source_state_.materialized_function_ids.insert(function.key.entity.value());
+                if (source::GeneratedSourceRepository::is_source_generatable(function))
+                    source_state_.materialized_function_ids.insert(function.key.entity.value());
         }
         span.result(generation_state);
         return tree;
@@ -5585,7 +5600,11 @@ private:
                 return;
             }
             std::vector<core::FunctionSnapshot> missing_artifacts;
+            const auto source_generatable_function_count = static_cast<std::size_t>(std::ranges::count_if(
+                query_state_.functions, &source::GeneratedSourceRepository::is_source_generatable));
             for (const auto& function : query_state_.functions) {
+                if (!source::GeneratedSourceRepository::is_source_generatable(function))
+                    continue;
                 const auto& function_id = function.key.entity.value();
                 const bool already_failed =
                     std::ranges::any_of(source_state_.generation_errors,
@@ -5601,8 +5620,8 @@ private:
                 source_state_.generation_complete = false;
                 source_state_.generation_worker_running = false;
                 source_state_.generation_source_version = source_version();
-                source_state_.generation_completed_functions = query_state_.functions.size() - missing_artifacts.size();
-                source_state_.generation_total_functions = query_state_.functions.size();
+                source_state_.generation_completed_functions = source_generatable_function_count - missing_artifacts.size();
+                source_state_.generation_total_functions = source_generatable_function_count;
                 span.attribute("recode.source.generation.repair_function_count",
                                static_cast<std::int64_t>(missing_artifacts.size()));
                 span.result("repairing_missing_artifacts");
@@ -5775,6 +5794,9 @@ private:
     collect_generated_global_symbols(bool cached_only = false) const {
         std::map<std::string, GeneratedGlobalSymbol> symbols;
         for (const auto& function : query_state_.functions) {
+            // PE placeholders remain queryable but cannot contribute references to generated globals until a body exists.
+            if (!source::GeneratedSourceRepository::is_source_generatable(function))
+                continue;
             const GeneratedFunctionArtifact* artifact{};
             if (cached_only) {
                 artifact = source_state_.repository.find_artifact(source_artifact_cache_key(function));

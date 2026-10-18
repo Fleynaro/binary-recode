@@ -199,19 +199,6 @@
       },
       "calleeKey": "callee.4928",
       "mode": "mock"
-    },
-    {
-      "id": "call.40",
-      "instruction": {
-        "module": "test_analyzers_integration.exe",
-        "relativeAddress": 5096
-      },
-      "continuation": {
-        "module": "test_analyzers_integration.exe",
-        "relativeAddress": 5097
-      },
-      "calleeKey": "",
-      "mode": "passthrough"
     }
   ],
   "callees": [
@@ -232,7 +219,7 @@
     },
     {
       "module": "test_analyzers_integration.exe",
-      "relativeAddress": 5096
+      "relativeAddress": 5091
     }
   ]
 }

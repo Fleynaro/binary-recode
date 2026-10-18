@@ -3,7 +3,7 @@
   "version": 1,
   "targetKey": "function-5368714176",
   "schemaId": "target.enter",
-  "schemaFingerprint": "996b7186508c19bd",
+  "schemaFingerprint": "01ddd347e2029feb",
   "abi": {
     "architecture": "x86:LE:64:default",
     "pointerBytes": 8,
@@ -121,5 +121,5 @@
     ]
   },
   "completion": "normal_return",
-  "schemaPath": "schemas/recording-schema-82902f5a784bfef9.schema.json"
+  "schemaPath": "schemas/recording-schema-bea474add7ad08e1.schema.json"
 }

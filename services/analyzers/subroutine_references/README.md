@@ -18,7 +18,9 @@ The analyzer never scans raw PE bytes. It accepts unconditional, conditional,
 and resolved computed call references, rejects calls whose destination is the
 actual fall-through, preserves real existing functions, repairs only precise
 one-address placeholders, and creates targets only after the decoder has
-materialized the call flow.
+materialized the call flow. Ghidra's Function Analyzer does not apply a second execute-permission check to an existing
+instruction: under the default Disassembler setting, this includes direct-call targets decoded from initialized
+non-executable memory.
 
 ## FunctionBodyAnalyzer investigation
 

@@ -121,6 +121,18 @@ private:
         std::vector<Function*> intersecting_owners;
     };
 
+    /// Holds one existing function's body state while a candidate body is reconciled against Ghidra's overlap rules.
+    struct PlannedFunctionBodyEdit final {
+        /// Existing function entry whose body will be replaced after the new candidate survives validation.
+        Address entry{};
+        /// Retained instruction starts used to rebuild the owner's normalized ranges and control-flow graph.
+        std::set<Address> instruction_starts;
+        /// Coarse pages currently indexed for the original owner body.
+        std::vector<Address> old_pages;
+        /// Coarse pages that must index the owner's rebuilt body after the edit commits.
+        std::vector<Address> new_pages;
+    };
+
     /// Bounds the transient iterator cache so a large binary cannot retain one hash node for every decoded target.
     static constexpr std::size_t maximum_shared_return_instruction_cache_entries = 524288U;
     /// Bounds retained page-local overlap evidence for the duration of one analysis context.
@@ -449,28 +461,90 @@ private:
                kind == ReferenceKind::computed_call || kind == ReferenceKind::external;
     }
 
-    /// Returns whether an instruction has a side effect that
-    /// CreateThunkFunctionCmd's p-code analysis rejects for automatic thunk
-    /// recognition.
-    [[nodiscard]] static bool has_thunk_side_effects(const sleigh_runtime::Instruction& instruction) {
+    /// Tracks register dataflow across the short instruction sequence examined for one possible thunk.
+    /// @remarks Ghidra's CreateThunkFunctionCmd keeps definitions and uses across instructions, then rejects any
+    /// unconsumed visible register output before accepting the final transfer.
+    struct ThunkRegisterState final {
+        /// Wide register outputs that may be side effects unless a later p-code operation consumes them.
+        std::vector<sleigh_runtime::Varnode> written_registers;
+        /// Register inputs consumed by p-code operations in the candidate sequence.
+        std::vector<sleigh_runtime::Varnode> used_registers;
+    };
+
+    /// Returns whether one earlier register definition contains the requested alias or subregister.
+    /// @param definitions Register values already established by earlier p-code outputs.
+    /// @param requested Register input whose known-value dependency must be checked.
+    /// @return True when a definition in the same register space fully covers the requested storage range.
+    [[nodiscard]] static bool thunk_register_is_defined(const std::vector<sleigh_runtime::Varnode>& definitions,
+                                                        const sleigh_runtime::Varnode& requested) {
+        return std::ranges::any_of(definitions, [&requested](const sleigh_runtime::Varnode& definition) {
+            return definition.space == requested.space && definition.offset <= requested.offset &&
+                   definition.size >= requested.size &&
+                   requested.offset - definition.offset <= definition.size - requested.size;
+        });
+    }
+
+    /// Applies Ghidra-compatible register-use checks to one instruction's p-code operations.
+    /// @param instruction Decoded instruction whose ordered operations contribute to the candidate thunk.
+    /// @param state Mutable definitions and uses accumulated from earlier instructions in the same candidate.
+    /// @return True when the instruction has no rejected memory/call effects and every wide register input is known.
+    /// @sideeffects Adds register definitions and uses to `state`; byte-sized register outputs remain intentionally
+    /// untracked because Ghidra treats them as ignorable flag-like effects on the PE address spaces handled here.
+    [[nodiscard]] static bool has_thunk_side_effects(const sleigh_runtime::Instruction& instruction,
+                                                     ThunkRegisterState& state) {
         for (const auto& operation : instruction.pcode) {
-            if (operation.opcode == sleigh_runtime::PcodeOpcode::store) {
-                return true;
-            }
-            if (operation.output && operation.output->space != "unique") {
-                // Some native Sleigh outputs encode a direct memory store as COPY into RAM instead of STORE. Only
-                // temporary `unique` outputs are side-effect free; architectural registers and memory must reject a
-                // thunk classification or a state-changing wrapper would lose its tail-jump from the function body.
-                return true;
-            }
-            if (operation.opcode == sleigh_runtime::PcodeOpcode::call ||
+            if (operation.opcode == sleigh_runtime::PcodeOpcode::store ||
+                operation.opcode == sleigh_runtime::PcodeOpcode::call ||
                 operation.opcode == sleigh_runtime::PcodeOpcode::call_ind ||
                 operation.opcode == sleigh_runtime::PcodeOpcode::call_other ||
                 operation.opcode == sleigh_runtime::PcodeOpcode::cbranch) {
                 return true;
             }
+
+            const bool output_is_register = operation.output && operation.output->space == "register";
+            const bool output_is_ignored_byte_register = output_is_register && operation.output->size <= 1U;
+            if (operation.opcode == sleigh_runtime::PcodeOpcode::copy && operation.output &&
+                operation.output->space != "unique" && !output_is_register) {
+                // Ghidra rejects COPY into an address space and STORE to memory, but permits arithmetic p-code that
+                // updates RAM in place; GTA5 thunk wrappers use AND [global], 0 before their tail jump.
+                return true;
+            }
+
+            for (const auto& input : operation.inputs) {
+                if (input.space != "register") {
+                    continue;
+                }
+                // Ghidra permits byte-sized register inputs without a prior definition but requires wider values to
+                // come from the processor context or an earlier p-code output. PE contexts do not retain those
+                // initial register values, so the native approximation accepts only definitions seen in this walk.
+                if (input.size > 1U && !thunk_register_is_defined(state.written_registers, input)) {
+                    return true;
+                }
+                if (!operation.output || operation.output->size >= input.size) {
+                    if (std::ranges::find(state.used_registers, input) == state.used_registers.end()) {
+                        state.used_registers.push_back(input);
+                    }
+                }
+            }
+
+            if (output_is_register && !output_is_ignored_byte_register) {
+                if (std::ranges::find(state.written_registers, *operation.output) == state.written_registers.end()) {
+                    state.written_registers.push_back(*operation.output);
+                }
+                std::erase(state.used_registers, *operation.output);
+            }
         }
         return false;
+    }
+
+    /// Returns whether an earlier wide register output remains a visible side effect after p-code use tracking.
+    /// @param state Register definitions and uses collected for one thunk candidate.
+    /// @return True when any written register has no exactly matching later use; hidden-register exceptions are not
+    /// available from the current Sleigh adapter and therefore remain conservatively rejected.
+    [[nodiscard]] static bool has_unconsumed_thunk_register_writes(const ThunkRegisterState& state) {
+        return std::ranges::any_of(state.written_registers, [&state](const sleigh_runtime::Varnode& written) {
+            return std::ranges::find(state.used_registers, written) == state.used_registers.end();
+        });
     }
 
     /// Returns whether a reference is a flow reference usable by CFG construction.
@@ -548,6 +622,19 @@ private:
         return std::nullopt;
     }
 
+    /// Distinguishes decoded direct destinations from indirect operands that merely identify a register or pointer slot.
+    /// @param instruction Decoded instruction whose p-code control-transfer operation supplies the flow metadata.
+    /// @return True when a target can be followed as a concrete instruction address without emulating indirect state.
+    /// @remarks The Sleigh adapter preserves `BRANCHIND` and `CALLIND` operands as varnodes; those are not resolved
+    /// Ghidra Listing flows unless a separate analysis materializes a reference.
+    [[nodiscard]] static bool has_concrete_decoded_flow_target(const sleigh_runtime::Instruction& instruction) {
+        return instruction.flow.target.has_value() &&
+               std::ranges::none_of(instruction.pcode, [](const sleigh_runtime::PcodeOp& operation) {
+                   return operation.opcode == sleigh_runtime::PcodeOpcode::branch_ind ||
+                          operation.opcode == sleigh_runtime::PcodeOpcode::call_ind;
+               });
+    }
+
     /// Follows flow and fall-through references to construct a function body, reporting costly Shared Return scans.
     /// @param context Mutable analysis context supplying decoded instructions and active analyzer progress callbacks.
     /// @param entry Function entry whose reachable instruction body is collected.
@@ -602,8 +689,7 @@ private:
                 const Address address = instruction->first;
                 if (address != entry && !context.options().allow_shared_function_body &&
                     context.function_entry_index_.contains(address)) {
-                    // Ghidra stops traversal when a queued target is already another function entry; fall-through is
-                    // also guarded before it is queued so an explicit edge cannot bypass that ownership boundary.
+                    // FollowFlow's ownership boundary is an exact function entry; unwind metadata does not stop flow.
                     break;
                 }
                 if (report_shared_return_progress) {
@@ -643,9 +729,8 @@ private:
                     flow_target_cache_hits += cache_hit ? 1U : 0U;
                     flow_target_cold_lookups += cache_hit ? 0U : 1U;
                     if (target != context.instructions_.end()) {
-                        // PE runtime-function rows describe unwind coverage, not a hard function-body boundary.
-                        // Ghidra's CreateFunctionCmd follows explicit jump flow into reachable code beyond a row;
-                        // only a distinct function entry or a call reference stops this walk.
+                        // PE unwind rows describe exceptions, while CreateFunctionCmd reconciles competing bodies
+                        // after flow discovery; a row interior alone is not a traversal boundary.
                         enqueue_once(target);
                     }
                 }
@@ -1821,35 +1906,59 @@ private:
                (*end < carve_start || start > carve_end);
     }
 
-    /// Recognizes the bounded simple thunk flow used by
-    /// CreateThunkFunctionCmd.getThunkedAddr().  The native Sleigh provider
-    /// does not expose Java p-code register side-effect analysis here, so only
-    /// fall-through instructions followed by one resolved unconditional jump
-    /// are accepted; unresolved or conditional flows remain ordinary code.
+    /// Recognizes bounded thunk flows using CreateThunkFunctionCmd.getThunkedAddr() semantics.
+    /// @param entry Function entry whose current decoded flow is checked for a terminal thunk transfer.
+    /// @return A local branch destination or known imported IAT slot when the wrapper is a thunk; otherwise no value.
+    /// @remarks Tracks p-code register definitions and uses across fall-through instructions, follows Ghidra's
+    /// eight-byte local-branch rule only after the initial instruction shortcut, accepts a resolved direct jump only
+    /// when no wide register side effect remains, and maps an indirect jump through a known PE IAT slot to its
+    /// external import. Other indirect RAM operands remain pointer storage and are not concrete targets.
     [[nodiscard]] std::optional<Address> simple_thunk_target(Address entry) const {
         Address cursor = entry;
         std::set<Address> visited;
+        ThunkRegisterState register_state;
+        bool first_thunk_instruction = true;
         for (std::size_t count = 0; count < 8U && visited.insert(cursor).second; ++count) {
             const auto instruction = instructions_.find(cursor);
             if (instruction == instructions_.end()) {
                 return std::nullopt;
             }
-            if (has_thunk_side_effects(instruction->second.instruction)) {
+            if (has_thunk_side_effects(instruction->second.instruction, register_state)) {
                 return std::nullopt;
             }
             const auto& flow = instruction->second.instruction.flow;
-            const auto target = concrete_target(*this, flow.target);
-            if ((flow.kind == sleigh_runtime::FlowKind::branch ||
-                 flow.kind == sleigh_runtime::FlowKind::indirect_branch ||
-                 ((flow.kind == sleigh_runtime::FlowKind::call ||
-                   flow.kind == sleigh_runtime::FlowKind::indirect_call) &&
-                  flow.terminal)) &&
-                target) {
-                return *target;
+            if (flow.kind == sleigh_runtime::FlowKind::indirect_branch && flow.target &&
+                flow.target->space == "ram" && is_external_iat_address(flow.target->offset)) {
+                // PE import metadata resolves this exact pointer slot to an external function; arbitrary RAM slots
+                // remain unresolved so a data pointer cannot accidentally become a local thunk target. Preserve
+                // Ghidra's final register-side-effect gate too: a preceding unused wide output makes this an ordinary
+                // function even when the indirect destination names a valid import.
+                if (has_unconsumed_thunk_register_writes(register_state)) {
+                    return std::nullopt;
+                }
+                return concrete_target(*this, flow.target);
+            }
+            const bool has_direct_terminal_flow =
+                flow.kind == sleigh_runtime::FlowKind::branch ||
+                (flow.kind == sleigh_runtime::FlowKind::call && flow.terminal);
+            const auto target = has_direct_terminal_flow ? concrete_target(*this, flow.target) : std::nullopt;
+            if (target) {
+                if (flow.kind == sleigh_runtime::FlowKind::branch && !first_thunk_instruction) {
+                    // Ghidra treats short unconditional branches as intra-function control flow while inspecting a
+                    // multi-instruction thunk. Following the target can reveal a return or side effect that makes the
+                    // preceding jump an ordinary local branch rather than a thunk transfer.
+                    const Address distance = *target >= cursor ? *target - cursor : cursor - *target;
+                    if (distance <= 8U) {
+                        cursor = *target;
+                        continue;
+                    }
+                }
+                return has_unconsumed_thunk_register_writes(register_state) ? std::nullopt : target;
             }
             if (flow.kind != sleigh_runtime::FlowKind::none || !flow.has_fallthrough) {
                 return std::nullopt;
             }
+            first_thunk_instruction = false;
             const auto next = checked_add(cursor, instruction->second.instruction.length);
             if (!next) {
                 return std::nullopt;
@@ -1944,11 +2053,15 @@ private:
             runtime_by_begin.try_emplace(runtime.begin_rva, std::addressof(runtime));
         }
 
-        // Resolve each chained fragment to its ultimate non-chained row so the parent placeholder can cover cold
-        // blocks without treating those block starts as independent function entries.
-        std::map<Address, Address> chained_end_by_root;
+        // Resolve each chained fragment to its ultimate non-chained row so its maximum unwind end remains metadata
+        // on the parent entry without treating the fragment start as an independent function.
+        std::map<Address, Address> provider_end_by_root;
         for (const auto& runtime : runtime_functions) {
             if (!runtime.chained_function) {
+                if (runtime.end_va > runtime.begin_va) {
+                    auto& provider_end = provider_end_by_root[runtime.begin_va];
+                    provider_end = std::max(provider_end, runtime.end_va - 1U);
+                }
                 continue;
             }
             auto parent_identity = runtime.chained_function;
@@ -1976,15 +2089,13 @@ private:
             if (!root || root == std::addressof(runtime) || runtime.end_va <= runtime.begin_va) {
                 continue;
             }
-            const Address fragment_end = runtime.end_va - 1U;
-            auto [end, inserted] = chained_end_by_root.emplace(root->begin_va, fragment_end);
-            if (!inserted) {
-                end->second = std::max(end->second, fragment_end);
-            }
+            auto& provider_end = provider_end_by_root[root->begin_va];
+            provider_end = std::max(provider_end, runtime.end_va - 1U);
         }
 
-        // Ghidra's PE loader marks only non-chained rows as function entries. Retain the root's combined unwind end
-        // as provider metadata; CreateFunctionCmd follows explicit control flow even when it crosses that end.
+        // Ghidra's PE loader marks only non-chained rows as function entries and initially gives them one-byte bodies.
+        // Preserve the maximum unwind end as metadata, while reachable flow and CreateFunctionCmd-style overlap
+        // carving determine body ownership; PE row interiors are not independent flow barriers.
         for (const auto& runtime : runtime_functions) {
             if (runtime.chained_function) {
                 continue;
@@ -1993,13 +2104,9 @@ private:
                 continue;
             }
             std::optional<Address> provider_end;
-            if (runtime.end_va > runtime.begin_va) {
-                provider_end = runtime.end_va - 1U;
-            }
-            if (const auto chained_end = chained_end_by_root.find(runtime.begin_va);
-                chained_end != chained_end_by_root.end() &&
-                (!provider_end || chained_end->second > *provider_end)) {
-                provider_end = chained_end->second;
+            if (const auto provider = provider_end_by_root.find(runtime.begin_va);
+                provider != provider_end_by_root.end()) {
+                provider_end = provider->second;
             }
             Function function{runtime.begin_va,
                               address_name(runtime.begin_va),
@@ -2044,6 +2151,8 @@ private:
     std::uint64_t flow_visit_generation_{};
     /// Monotonic epoch used by sequential function-body walks to reuse instruction records as allocation-free visit marks.
     std::uint64_t function_body_visit_generation_{};
+    /// Number of pre-existing bodies carved during rebuilt-body overlap reconciliation.
+    std::uint64_t rebuilt_body_overlap_owner_edit_count_{};
     std::map<Address, InstructionRecord> instructions_;
     /// Enables logarithmic range overlap probes while the listing's instruction code units remain non-overlapping.
     /// Direct fixture/provider insertion can retain overlapping starts, so that case uses an exact page index rather
@@ -2137,6 +2246,12 @@ public:
     /// consumed; it does not expose or reorder the manager's pending event batches.
     [[nodiscard]] std::uint64_t latest_mutation_sequence() const noexcept {
         return next_event_sequence_ - 1U;
+    }
+
+    /// Returns the number of existing bodies carved during exact function-body rebuilds.
+    /// @return Monotonic count used by analyzer spans to expose the Ghidra overlap-repair path.
+    [[nodiscard]] std::uint64_t rebuilt_body_overlap_owner_edit_count() const noexcept {
+        return rebuilt_body_overlap_owner_edit_count_;
     }
 
     /// Creates a context from an already validated PE image and compiled SLA.
@@ -2360,22 +2475,29 @@ public:
     }
 
     /// Decodes one instruction through the owned Sleigh provider without allocating a temporary byte vector.
-    /// @param address Preferred VA that must belong to a mapped region permitted by the current execute policy.
+    /// @param address Preferred VA that must belong to a mapped region permitted by the program Disassembler policy.
     /// @return Portable instruction facts from Sleigh or a checked decode/memory error.
     /// @remarks The borrowed input window is capped at the current region boundary and cannot outlive this call.
     [[nodiscard]] std::expected<sleigh_runtime::Instruction, sleigh_runtime::DecodeError>
     decode(Address address) const {
-        const auto bytes = image_.read_memory_window(address, 16U, options_.respect_execute_flag);
+        const auto bytes = image_.read_memory_window(address, 16U, options_.restrict_disassembly_to_execute_memory);
         if (!bytes) {
             return std::unexpected(sleigh_runtime::DecodeError{bytes.error().message});
         }
         return decoder_.decode(address, *bytes, processor_context_);
     }
 
-    /// Reports whether the current options permit decoding at an address using the PE loader's sorted region index.
+    /// Reports whether the program-level Disassembler permits decoding an address using the PE loader's region index.
     /// @param address Preferred VA to test without copying memory-region metadata.
-    /// @return True when the address is mapped and, when requested, executable.
+    /// @return True when the address is mapped and either execution restriction is disabled or the region is executable.
     [[nodiscard]] bool can_disassemble(Address address) const noexcept {
+        return options_.restrict_disassembly_to_execute_memory ? image_.is_executable(address) : image_.is_mapped(address);
+    }
+
+    /// Applies EntryPointAnalyzer's separate Respect Execute Flag rule to a newly supplied entry seed.
+    /// @param address Candidate entry seed supplied by the block-added event.
+    /// @return True when the analyzer option permits the seed; downstream direct flow still follows the Disassembler policy.
+    [[nodiscard]] bool can_disassemble_entry_seed(Address address) const noexcept {
         return options_.respect_execute_flag ? image_.is_executable(address) : image_.is_mapped(address);
     }
 
@@ -2528,15 +2650,17 @@ public:
                 expanded_addresses.push_back(address);
                 instruction->second.flow_expanded = true;
                 const auto& flow = instruction->second.instruction.flow;
-                if (const auto target = concrete_target(*this, flow.target);
-                    target && !is_external_iat_address(*target)) {
-                    const auto outgoing_kind = reference_kind(flow.kind);
-                    if (outgoing_kind && is_call_reference(*outgoing_kind)) {
-                        // Ghidra treats calls as ordered seeds so they cannot preempt caller branch/fall-through work.
-                        deferred_call_targets.insert(*target);
-                    } else {
-                        // The queue visit performs the single permission check needed for an existing record or decode.
-                        work.push_back(*target);
+                if (has_concrete_decoded_flow_target(instruction->second.instruction)) {
+                    const auto target = concrete_target(*this, flow.target);
+                    if (target && !is_external_iat_address(*target)) {
+                        const auto outgoing_kind = reference_kind(flow.kind);
+                        if (outgoing_kind && is_call_reference(*outgoing_kind)) {
+                            // Ghidra treats calls as ordered seeds so they cannot preempt caller branch/fall-through work.
+                            deferred_call_targets.insert(*target);
+                        } else {
+                            // The queue visit performs the single permission check needed for an existing record or decode.
+                            work.push_back(*target);
+                        }
                     }
                 }
                 if (flow.has_fallthrough || flow.kind == sleigh_runtime::FlowKind::none) {
@@ -2655,7 +2779,9 @@ public:
         }
         emit(EventKind::code_added, address);
         if (kind) {
-            const auto target = concrete_target(*this, inserted_instruction->second.instruction.flow.target);
+            const auto target = has_concrete_decoded_flow_target(inserted_instruction->second.instruction)
+                                    ? concrete_target(*this, inserted_instruction->second.instruction.flow.target)
+                                    : std::nullopt;
             if (target && is_external_iat_address(*target)) {
                 // Ghidra resolves import operands through external symbols rather than local memory flow. The
                 // Reference analyzer records imported calls with operand identity; retaining no computed flow here
@@ -2693,7 +2819,7 @@ public:
         }
         // Native PE addresses are already normalized, but invalid executable entries and instruction offcuts must
         // retain CreateFunctionCmd's rejection behavior before an address-set placeholder can claim them.
-        if (!can_disassemble(entry) || is_instruction_offcut(*this, entry)) {
+        if (!image_.is_executable(entry) || is_instruction_offcut(*this, entry)) {
             mutation.finish("overlap_rejected");
             return false;
         }
@@ -2795,10 +2921,30 @@ public:
                                                    "thunk_target_disassembly_failed", *thunk_target);
                 return false;
             }
-            // CreateThunkFunctionCmd.getReferencedFunction rejects a jump destination that is already owned by any
-            // function body, even when it is not an exact function entry. Keeping that ownership check prevents a
-            // thunk-like shared-return target from cutting a valid interior block out of its existing function.
-            if (!functions_.contains(*thunk_target) && function_containing(*thunk_target) == nullptr) {
+            const Function* target_owner = function_containing(*thunk_target);
+            bool candidate_releases_owned_target = target_owner == nullptr;
+            if (target_owner != nullptr) {
+                // New-function creation in Ghidra computes its full body and subtracts overlapping owners before
+                // CreateThunkFunctionCmd resolves this target. Reproduce that order only when the wrapper's body
+                // reaches the target and Ghidra's directional carve interval would remove the target from its owner.
+                const auto candidate_body = follow_function_body(*this, entry, work_item_index, work_item_total);
+                if (!candidate_body.empty() &&
+                    std::ranges::any_of(candidate_body, [thunk_target](FunctionBodyInstructionIterator instruction) {
+                        return instruction->first == *thunk_target;
+                    })) {
+                    const auto last_instruction = candidate_body.back();
+                    const auto candidate_end = instruction_end(last_instruction->first,
+                                                               last_instruction->second.instruction.length);
+                    const std::optional<Address> carve_end = target_owner->entry < entry
+                                                                 ? candidate_end
+                                                                 : target_owner->entry == 0U
+                                                                       ? std::nullopt
+                                                                       : std::optional<Address>{target_owner->entry - 1U};
+                    candidate_releases_owned_target = carve_end && entry <= *thunk_target &&
+                                                       *thunk_target <= *carve_end;
+                }
+            }
+            if (!functions_.contains(*thunk_target) && candidate_releases_owned_target) {
                 // Only the existing-function fix-up path supplies this chain in Ghidra; ordinary function creation
                 // keeps its historical recursive behavior without imposing a new body exclusion.
                 if (!referring_thunk_addresses.empty() &&
@@ -2812,13 +2958,16 @@ public:
                     return false;
                 }
             } else if (!functions_.contains(*thunk_target)) {
-                const Function* owner = function_containing(*thunk_target);
                 report_function_candidate_decision(entry, decision_producer, "deferred",
-                                                   "thunk_target_owned_by_another_function",
-                                                   owner == nullptr ? std::nullopt
-                                                                    : std::optional<Address>{owner->entry});
+                                                   target_owner == nullptr ? "thunk_target_creation_not_attempted"
+                                                                           : "thunk_target_owned_outside_candidate_carve_interval",
+                                                   target_owner == nullptr
+                                                       ? std::nullopt
+                                                       : std::optional<Address>{target_owner->entry});
             }
         }
+        const bool has_resolved_local_thunk_target =
+            thunk_target && *thunk_target != entry && !thunk_target_is_import && functions_.contains(*thunk_target);
 
         // CreateFunctionCmd passes the complete followed body to CreateThunkFunctionCmd. Keep the wrapper's
         // fall-through instructions and terminal jump even when the thunk target is already decoded; the target
@@ -2828,12 +2977,15 @@ public:
         if (discovered.empty()) {
             discovered.push_back(instructions_.find(entry));
         }
-        if (std::ranges::any_of(referring_thunk_addresses, [&discovered](Address referring_entry) {
+        if (!has_resolved_local_thunk_target &&
+            std::ranges::any_of(referring_thunk_addresses, [&discovered](Address referring_entry) {
                 return std::ranges::any_of(discovered, [referring_entry](FunctionBodyInstructionIterator item) {
                     return item->first == referring_entry;
                 });
             })) {
             // CreateFunctionCmd refuses a new target function whose computed body reclaims a wrapper that led here.
+            // A successfully resolved thunk returns through CreateThunkFunctionCmd before this generic function-body
+            // check, so its own referring wrapper address is not grounds to reject the thunk candidate.
             report_function_candidate_decision(entry, decision_producer, "rejected",
                                                "candidate_body_contains_referring_thunk");
             mutation.finish("rejected");
@@ -2997,18 +3149,6 @@ public:
             mutation.finish("duplicate_noop");
             return false;
         }
-
-        /// Holds only the body fields changed by overlap carving until the new function passes validation.
-        struct PlannedFunctionBodyEdit final {
-            /// Existing function entry whose body will be replaced after the candidate is accepted.
-            Address entry{};
-            /// Retained instruction starts used to rebuild the final body and block ranges.
-            std::set<Address> instruction_starts;
-            /// Coarse pages currently indexed for the original body.
-            std::vector<Address> old_pages;
-            /// Coarse pages that will index the rebuilt body after this edit is committed.
-            std::vector<Address> new_pages;
-        };
 
         // Ghidra's subtractBodyFromExisting() is transactional here: compute the new candidate body and every owner's
         // retained starts first, then mutate existing functions only after the candidate itself is accepted. This
@@ -3279,7 +3419,10 @@ public:
                 static_cast<void>(new_starts.insert(new_starts.end(), start));
             }
         }
-        if (new_starts.empty()) {
+        const bool is_one_byte_overlap_placeholder =
+            new_starts.empty() && new_body_ranges.size() == 1U && new_body_ranges.front().start == entry &&
+            new_body_ranges.front().end == entry;
+        if (new_starts.empty() && !is_one_byte_overlap_placeholder) {
             const Function* owner = function_containing(entry);
             report_function_candidate_decision(entry, decision_producer, "rejected",
                                                "overlap_carving_removed_all_instruction_starts",
@@ -3306,9 +3449,19 @@ public:
         }
 
         Function function{entry, proposal_name, {}, {}, {}, false, false};
-        assign_body_from_starts(*this, function, std::move(new_starts));
-        if (thunk_target && *thunk_target != entry && !thunk_target_is_import &&
-            functions_.contains(*thunk_target)) {
+        if (is_one_byte_overlap_placeholder) {
+            // Ghidra can retain a one-byte function entry when an existing function starts inside the candidate's
+            // first decoded instruction. The entry remains a valid body byte even though no complete instruction
+            // survives carving, so preserve that placeholder without claiming the overlapping code unit.
+            function.body_ranges = new_body_ranges;
+            if (materialize_function_body_bytes_) {
+                function.body.insert(entry);
+            }
+        } else {
+            assign_body_from_starts(*this, function, std::move(new_starts));
+        }
+        if (thunk_target && *thunk_target != entry &&
+            (thunk_target_is_import || functions_.contains(*thunk_target))) {
             function.thunk = true;
             function.thunk_target = thunk_target;
         }
@@ -3330,12 +3483,100 @@ public:
         }
         // `discovered` already supplied the flow walk, while `new_starts` survived exact overlap carving. Build only
         // the two CFG views here; following flow again would repeat the expensive scan and could reclaim carved bytes.
-        static_cast<void>(build_function_control_flow_graph_for_new_function(entry));
+        if (!is_one_byte_overlap_placeholder) {
+            static_cast<void>(build_function_control_flow_graph_for_new_function(entry));
+        }
         report_candidate_stage("body commit and CFG build", commit_started,
                                std::format("{} retained instruction starts", functions_.at(entry).instruction_starts.size()));
-        report_function_candidate_decision(entry, decision_producer, "accepted", "function_body_committed");
-        mutation.finish("applied");
+        report_function_candidate_decision(entry, decision_producer, "accepted",
+                                           is_one_byte_overlap_placeholder ? "one_byte_overlap_placeholder_created"
+                                                                          : "function_body_committed");
+        mutation.finish(is_one_byte_overlap_placeholder ? "placeholder_applied" : "applied");
         return true;
+    }
+
+    /// Plans Ghidra-style owner edits for an already selected function's rebuilt flow body.
+    /// @param entry Exact entry whose new flow body is being planned.
+    /// @param candidate_ranges Candidate body ranges that are narrowed in place as existing owners are reconciled.
+    /// @return Existing body edits that can be committed after the rebuilt function retains its own entry.
+    /// @remarks CreateFunctionCmd subtracts overlap from existing owners before assigning a rebuilt body. Provider
+    /// placeholders bypass create_function(), so this shared planning path preserves the same direction-sensitive
+    /// ownership when a cold block is reachable from multiple provider entries.
+    [[nodiscard]] std::vector<PlannedFunctionBodyEdit> plan_rebuilt_function_body_overlap_edits(
+        Address entry, std::vector<AddressRange>& candidate_ranges) {
+        std::vector<PlannedFunctionBodyEdit> planned_edits;
+        if (options_.allow_shared_function_body || candidate_ranges.empty()) {
+            return planned_edits;
+        }
+
+        std::size_t pages_examined{};
+        std::size_t owner_page_records_examined{};
+        std::size_t cached_pages{};
+        std::size_t uncached_pages{};
+        const auto overlap_owners = function_body_page_intersections(candidate_ranges, pages_examined,
+                                                                      owner_page_records_examined, cached_pages,
+                                                                      uncached_pages);
+        for (Function* const existing_owner : overlap_owners) {
+            if (existing_owner == nullptr || existing_owner->entry == entry ||
+                !body_intersects_candidate(*existing_owner, candidate_ranges)) {
+                // Previous lower-entry edits may have removed a later owner from the shrinking candidate body.
+                continue;
+            }
+
+            const Address existing_entry = existing_owner->entry;
+            std::vector<AddressRange> placeholder_ranges;
+            std::vector<AddressRange> legacy_ranges;
+            std::set<Address> placeholder_starts;
+            const std::vector<AddressRange>* owner_body = std::addressof(existing_owner->body_ranges);
+            const std::set<Address>* owner_starts = std::addressof(existing_owner->instruction_starts);
+            if (has_single_byte_body(*existing_owner)) {
+                // Ghidra resolves a placeholder's temporary flow body only after the candidate proves an overlap.
+                const auto placeholder_instructions = follow_function_body(*this, existing_entry);
+                for (const FunctionBodyInstructionIterator instruction : placeholder_instructions) {
+                    placeholder_starts.insert(instruction->first);
+                }
+                if (placeholder_starts.contains(entry)) {
+                    // CreateFunctionCmd preserves a placeholder whose eventual body contains the new entry.
+                    continue;
+                }
+                placeholder_ranges = build_body_ranges(*this, placeholder_starts);
+                owner_body = std::addressof(placeholder_ranges);
+                owner_starts = std::addressof(placeholder_starts);
+            } else if (existing_owner->body_ranges.empty()) {
+                // Legacy range-less records need exact bytes for the same compact interval carving.
+                legacy_ranges = body_ranges_from_bytes(existing_owner->body);
+                owner_body = std::addressof(legacy_ranges);
+            }
+
+            if (owner_body->empty()) {
+                continue;
+            }
+            const Address carve_start = entry;
+            const Address carve_end = existing_entry < entry
+                                          ? candidate_ranges.back().end
+                                          : existing_entry - 1U;
+            // Candidate bytes remain available inside this interval; the previous owner loses only complete
+            // instructions it had in the same interval, matching CreateFunctionCmd.subtractBodyFromExisting().
+            carve_owner_overlap(candidate_ranges, *owner_body, carve_start, carve_end);
+
+            std::set<Address> retained_starts;
+            for (const Address start : *owner_starts) {
+                if (contains_instruction_after_carving(*this, *owner_body, start, carve_start, carve_end)) {
+                    static_cast<void>(retained_starts.insert(retained_starts.end(), start));
+                }
+            }
+            const auto retained_ranges = build_body_ranges(*this, retained_starts);
+            const bool owner_changed = existing_owner->body_ranges != retained_ranges ||
+                                       existing_owner->instruction_starts != retained_starts ||
+                                       (retained_ranges.empty() && !existing_owner->body.empty());
+            if (owner_changed) {
+                planned_edits.push_back(PlannedFunctionBodyEdit{
+                    existing_entry, std::move(retained_starts),
+                    function_body_index_pages(existing_owner->body_ranges, existing_owner->body),
+                    function_body_index_pages(retained_ranges, {})});
+            }
+        }
+        return planned_edits;
     }
 
     /// Recomputes an existing function's exact flow body and CFG using SimpleBlockModel rules.
@@ -3358,9 +3599,10 @@ public:
         const bool old_thunk = function->second.thunk;
         const auto old_thunk_target = function->second.thunk_target;
         remove_function_body_extension_targets(function->second);
-        // EntryPointAnalyzer repairs loader-created one-byte functions after flow decoding. Ghidra's
-        // fixupFunctionBody resolves a newly recognized thunk during that repair, and CreateThunkFunctionCmd
-        // creates a missing local destination function before assigning the wrapper's final body.
+        // Snapshot the body before resolving a newly recognized thunk. Ghidra's fixupFunctionBody follows flow before
+        // resolveThunk can add the referenced function; subsequent overlap carving uses that earlier candidate body
+        // to preserve lower-address shared returns on the wrapper instead of letting the new target claim them first.
+        const auto body = follow_function_body(*this, entry);
         if (function->second.signature_source == SymbolSource::default_source && !function->second.thunk) {
             const auto target = simple_thunk_target(entry);
             if (target && *target != entry && !is_external_iat_address(*target) &&
@@ -3370,18 +3612,49 @@ public:
                 function = functions_.find(entry);
             }
         }
-        const auto body = follow_function_body(*this, entry);
+        std::vector<PlannedFunctionBodyEdit> planned_owner_edits;
         if (!body.empty()) {
             std::set<Address> rebuilt_starts;
             for (const FunctionBodyInstructionIterator instruction : body) {
                 // Body iterators already arrive in ascending map order, so end insertion preserves linear set build.
                 static_cast<void>(rebuilt_starts.insert(rebuilt_starts.end(), instruction->first));
             }
+            auto rebuilt_ranges = build_body_ranges(*this, rebuilt_starts);
+            planned_owner_edits = plan_rebuilt_function_body_overlap_edits(entry, rebuilt_ranges);
+            std::set<Address> ownership_safe_starts;
+            for (const Address start : rebuilt_starts) {
+                // A carved range may cut an instruction, so retain only complete instructions still owned by the
+                // candidate body; build_body_ranges then restores exact code-unit boundaries.
+                if (body_ranges_contain_instruction(*this, rebuilt_ranges, start)) {
+                    static_cast<void>(ownership_safe_starts.insert(ownership_safe_starts.end(), start));
+                }
+            }
+            if (!ownership_safe_starts.contains(entry)) {
+                add_function_body_extension_targets(function->second);
+                mutation.finish("overlap_rejected");
+                return false;
+            }
+            rebuilt_starts = std::move(ownership_safe_starts);
             function->second.instruction_starts = std::move(rebuilt_starts);
         }
         if (function->second.instruction_starts.empty()) {
             add_function_body_extension_targets(function->second);
             return false;
+        }
+        for (auto& edit : planned_owner_edits) {
+            auto& owner = functions_.at(edit.entry);
+            remove_function_body_extension_targets(owner);
+            assign_body_from_starts(*this, owner, std::move(edit.instruction_starts));
+            rebuild_function_control_flow_graph(*this, owner);
+            add_function_body_extension_targets(owner);
+            if (edit.old_pages != edit.new_pages) {
+                remove_function_body_index(edit.entry, edit.old_pages);
+                add_function_body_index(edit.entry, edit.new_pages);
+            } else {
+                // Exact ownership changed inside an unchanged set of broad pages.
+                update_function_body_page_overlap_cache(std::addressof(owner), edit.new_pages, true);
+            }
+            ++rebuilt_body_overlap_owner_edit_count_;
         }
         function->second.body_ranges = build_body_ranges(*this, function->second.instruction_starts);
         function->second.body.clear();
@@ -3398,17 +3671,22 @@ public:
         }
         rebuild_function_control_flow_graph(*this, function->second);
         add_function_body_extension_targets(function->second);
-        // A provider placeholder can be created while only a leading NOP is decoded. Recheck thunk identity after
-        // its later terminal JMP joins the completed body, provided the target already has a local function row.
-        if (const auto target = simple_thunk_target(entry);
-            target && *target != entry && !is_external_iat_address(*target) && functions_.contains(*target)) {
-            function->second.thunk = true;
-            function->second.thunk_target = target;
-            if (!old_thunk) {
-                ++artifact_statistics_.thunk_functions;
+        // A provider placeholder can be created while only a leading NOP is decoded. Recheck default-source
+        // functions after a later terminal JMP joins the completed body; an imported PDB signature is authoritative
+        // and Ghidra does not retroactively reinterpret that ordinary symbol as an automatic thunk.
+        if (function->second.signature_source == SymbolSource::default_source) {
+            if (const auto target = simple_thunk_target(entry);
+                target && *target != entry &&
+                (is_external_iat_address(*target) || functions_.contains(*target))) {
+                function->second.thunk = true;
+                function->second.thunk_target = target;
+                if (!old_thunk) {
+                    ++artifact_statistics_.thunk_functions;
+                }
             }
         }
-        const bool changed = old_body != function->second.body || old_ranges != function->second.body_ranges ||
+        const bool changed = !planned_owner_edits.empty() || old_body != function->second.body ||
+                             old_ranges != function->second.body_ranges ||
                              old_instruction_starts != function->second.instruction_starts ||
                              old_blocks != function->second.blocks ||
                              old_simple_blocks != function->second.simple_blocks || old_thunk != function->second.thunk ||
@@ -3434,6 +3712,11 @@ public:
                 // Ghidra's AutoAnalysisManager routes FUNCTION_BODY_CHANGED to function analyzers separately from
                 // signature and modifier notifications; keep that scheduler scope explicit in the native model.
                 emit(EventKind::function_body_changed, entry);
+            }
+            for (const auto& edit : planned_owner_edits) {
+                // Publish owner changes only after both the carved owners and rebuilt candidate have committed.
+                emit(EventKind::function_changed, edit.entry);
+                emit(EventKind::function_body_changed, edit.entry);
             }
             mutation.finish("applied");
         } else {

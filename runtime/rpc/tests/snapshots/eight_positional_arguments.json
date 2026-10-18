@@ -100,7 +100,7 @@
         "bindings": [
           {
             "id": "callee.7120.arg.0",
-            "typeId": "type.int4",
+            "typeId": "type.uint4",
             "value": {
               "kind": "bytes",
               "hex": "01000000"
@@ -108,7 +108,7 @@
           },
           {
             "id": "callee.7120.arg.1",
-            "typeId": "type.int4",
+            "typeId": "type.uint4",
             "value": {
               "kind": "bytes",
               "hex": "02000000"
@@ -116,7 +116,7 @@
           },
           {
             "id": "callee.7120.arg.2",
-            "typeId": "type.int4",
+            "typeId": "type.uint4",
             "value": {
               "kind": "bytes",
               "hex": "03000000"
@@ -124,7 +124,7 @@
           },
           {
             "id": "callee.7120.arg.3",
-            "typeId": "type.int4",
+            "typeId": "type.uint4",
             "value": {
               "kind": "bytes",
               "hex": "04000000"
@@ -132,7 +132,7 @@
           },
           {
             "id": "callee.7120.arg.4",
-            "typeId": "type.int4",
+            "typeId": "type.uint4",
             "value": {
               "kind": "bytes",
               "hex": "05000000"
@@ -140,7 +140,7 @@
           },
           {
             "id": "callee.7120.arg.5",
-            "typeId": "type.int4",
+            "typeId": "type.uint4",
             "value": {
               "kind": "bytes",
               "hex": "06000000"
@@ -148,7 +148,7 @@
           },
           {
             "id": "callee.7120.arg.6",
-            "typeId": "type.int4",
+            "typeId": "type.uint4",
             "value": {
               "kind": "bytes",
               "hex": "07000000"
@@ -156,7 +156,7 @@
           },
           {
             "id": "callee.7120.arg.7",
-            "typeId": "type.int4",
+            "typeId": "type.uint4",
             "value": {
               "kind": "bytes",
               "hex": "08000000"
@@ -170,7 +170,7 @@
         "bindings": [
           {
             "id": "callee.7120.result",
-            "typeId": "type.int4",
+            "typeId": "type.uint4",
             "value": {
               "kind": "bytes",
               "hex": "24000000"
@@ -206,5 +206,5 @@
     "writeCells": []
   },
   "completion": "normal_return",
-  "schemaPath": "schemas/recording-schema-ddfda9deb401b7ed.schema.json"
+  "schemaPath": "schemas/recording-schema-0fb14b9af95091ea.schema.json"
 }

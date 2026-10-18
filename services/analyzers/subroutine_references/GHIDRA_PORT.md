@@ -21,7 +21,7 @@ the implementation in [`src/subroutine_references.cppm`](src/subroutine_referenc
   cancellation points.
 
 The C++ implementation reuses [`pe_loader`](../../pe_loader/README.md) for
-mapped executable regions and [`sleigh_runtime`](../../sleigh_runtime/README.md)
+mapped PE regions and [`sleigh_runtime`](../../sleigh_runtime/README.md)
 for instruction flow and p-code. It does not parse PE bytes or decode x86
 instructions itself.
 
@@ -36,6 +36,9 @@ instructions itself.
 - Function creation constructs the body synchronously, follows non-call flow,
   terminates on returns and unresolved flow, preserves decoded instruction
   bytes, and derives basic/simple block views.
+- A target with an existing decoded instruction is eligible even when its PE region is not executable. This mirrors
+  `FunctionAnalyzer.added()` and `CreateFunctionCmd`, which rely on the Listing code unit; whether direct flow can
+  decode initialized non-executable memory is controlled by the separate Disassembler option, false by default.
 - Unconditional simple jump thunks create a target function first and record the
   thunk destination in `Function::thunk_target`.
 - Overlapping bodies are carved using the entry-order rule from

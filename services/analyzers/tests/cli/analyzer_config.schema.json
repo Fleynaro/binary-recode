@@ -265,8 +265,14 @@
                                                                                        "title":  "Respect Execute Flag",
                                                                                        "default":  true,
                                                                                        "type":  "boolean",
-                                                                                       "description":  "Boolean AnalysisOptions setting for Respect Execute Flag. true enables this setting; false disables it."
+                                                                                       "description":  "EntryPointAnalyzer option controlling executable-memory validation for suspect and delayed entry seeds."
                                                                                    },
+                                                          "restrict_disassembly_to_execute_memory":  {
+                                                                                                          "title":  "Restrict Disassembly to Execute Memory",
+                                                                                                          "default":  false,
+                                                                                                          "type":  "boolean",
+                                                                                                          "description":  "Program Disassembler option. When true, decoded instruction flow is limited to executable regions; Ghidra defaults this to false."
+                                                                                                      },
                                                           "disassemble_entry_points":  {
                                                                                            "title":  "Disassemble Entry Points",
                                                                                            "default":  true,

@@ -422,20 +422,38 @@ public:
             const auto open_brace = artifact.source.find('{');
             if (!declaration.empty() && open_brace != std::string::npos) {
                 auto line_end = open_brace;
+                std::size_t declaration_start = open_brace;
+                bool found_declaration_text = false;
                 while (line_end != 0U) {
                     const auto line_start = artifact.source.rfind('\n', line_end - 1U);
                     const auto content_start = line_start == std::string::npos ? 0U : line_start + 1U;
                     const auto line = std::string_view{artifact.source}.substr(content_start, line_end - content_start);
                     const auto first = line.find_first_not_of(" \t\r");
-                    if (first != std::string_view::npos) {
-                        const auto last = line.find_last_not_of(" \t\r");
-                        // Keep the body from native decompilation while aligning its declaration with RPC metadata.
-                        artifact.source.replace(content_start + first, last - first + 1U, declaration);
+                    if (first == std::string_view::npos) {
+                        // Blank lines below the signature are layout; the first blank above it ends the declaration.
+                        if (found_declaration_text)
+                            break;
+                        if (line_start == std::string::npos)
+                            break;
+                        line_end = line_start;
+                        continue;
+                    }
+                    const auto first_token = line.substr(first);
+                    if (found_declaration_text &&
+                        (first_token.starts_with("/*") || first_token.starts_with("//") ||
+                         first_token.starts_with("*"))) {
+                        // Keep decompiler warning comments attached to the function instead of deleting them.
                         break;
                     }
+                    found_declaration_text = true;
+                    declaration_start = content_start;
                     if (line_start == std::string::npos)
                         break;
                     line_end = line_start;
+                }
+                if (found_declaration_text) {
+                    // A single rendered declaration replaces every wrapped native signature line but leaves its body.
+                    artifact.source.replace(declaration_start, open_brace - declaration_start, declaration + "\n\n");
                 }
             }
         }

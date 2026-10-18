@@ -34,7 +34,7 @@
         {
           "id": "callee.7120.arg.0",
           "role": "argument",
-          "typeId": "type.int4",
+          "typeId": "type.uint4",
           "width": 4,
           "encoding": "bytes",
           "location": {
@@ -47,7 +47,7 @@
         {
           "id": "callee.7120.arg.1",
           "role": "argument",
-          "typeId": "type.int4",
+          "typeId": "type.uint4",
           "width": 4,
           "encoding": "bytes",
           "location": {
@@ -60,7 +60,7 @@
         {
           "id": "callee.7120.arg.2",
           "role": "argument",
-          "typeId": "type.int4",
+          "typeId": "type.uint4",
           "width": 4,
           "encoding": "bytes",
           "location": {
@@ -73,7 +73,7 @@
         {
           "id": "callee.7120.arg.3",
           "role": "argument",
-          "typeId": "type.int4",
+          "typeId": "type.uint4",
           "width": 4,
           "encoding": "bytes",
           "location": {
@@ -86,7 +86,7 @@
         {
           "id": "callee.7120.arg.4",
           "role": "argument",
-          "typeId": "type.int4",
+          "typeId": "type.uint4",
           "width": 4,
           "encoding": "bytes",
           "location": {
@@ -98,7 +98,7 @@
         {
           "id": "callee.7120.arg.5",
           "role": "argument",
-          "typeId": "type.int4",
+          "typeId": "type.uint4",
           "width": 4,
           "encoding": "bytes",
           "location": {
@@ -110,7 +110,7 @@
         {
           "id": "callee.7120.arg.6",
           "role": "argument",
-          "typeId": "type.int4",
+          "typeId": "type.uint4",
           "width": 4,
           "encoding": "bytes",
           "location": {
@@ -122,7 +122,7 @@
         {
           "id": "callee.7120.arg.7",
           "role": "argument",
-          "typeId": "type.int4",
+          "typeId": "type.uint4",
           "width": 4,
           "encoding": "bytes",
           "location": {
@@ -143,7 +143,7 @@
         {
           "id": "callee.7120.result",
           "role": "result",
-          "typeId": "type.int4",
+          "typeId": "type.uint4",
           "width": 4,
           "encoding": "bytes",
           "location": {

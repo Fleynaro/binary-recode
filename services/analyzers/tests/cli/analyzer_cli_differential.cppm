@@ -574,6 +574,8 @@ export [[nodiscard]] std::size_t write_differential_report(
     index << "\n## Native run parameters\n\n";
     index << "| Setting | Effective value |\n|---|---|\n";
     index << "| `respect_execute_flag` | `" << (options.respect_execute_flag ? "true" : "false") << "` |\n";
+    index << "| `restrict_disassembly_to_execute_memory` | `"
+          << (options.restrict_disassembly_to_execute_memory ? "true" : "false") << "` |\n";
     index << "| `seed_provider_functions` | `" << (options.seed_provider_functions ? "true" : "false") << "` |\n";
     index << "| `create_analysis_bookmarks` | `" << (options.create_analysis_bookmarks ? "true" : "false") << "` |\n";
     index << "| `allow_shared_function_body` | `" << (options.allow_shared_function_body ? "true" : "false") << "` |\n";

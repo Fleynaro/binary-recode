@@ -444,6 +444,282 @@ TEST(AnalysisContextFunctionCreationTest, FollowsCallDiscoveredWrapperTailJump) 
     EXPECT_EQ(function->body_ranges, (std::vector<AddressRange>{{wrapper_entry, wrapper_entry + 10U}}));
 }
 
+/// Verifies an unused 8-bit register write does not prevent Ghidra-compatible thunk recognition on PE code.
+TEST(AnalysisContextFunctionCreationTest, RecognizesThunkWithUnusedByteRegisterWrite) {
+    auto context = load_shared_fixture("body_ranges");
+    const auto find_export = [&context](std::string_view name) {
+        return std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                            [name](const pe::ExportedSymbol& symbol) { return symbol.name == name; });
+    };
+    const auto wrapper_export = find_export("body_byte_register_thunk");
+    const auto target_export = find_export("body_root");
+    ASSERT_NE(wrapper_export, context.image().exported_symbols().end());
+    ASSERT_NE(target_export, context.image().exported_symbols().end());
+    const Address wrapper_entry = wrapper_export->address_va;
+    const Address target_entry = target_export->address_va;
+
+    // This reproduces GTA5 wrappers such as `mov dl, 1; jmp target`: Ghidra tracks byte writes as ignorable flag-like
+    // outputs on x64, while native discovery must still resolve the direct jump and preserve the wrapper as a thunk.
+    const auto byte_move = context.decode(wrapper_entry);
+    ASSERT_TRUE(byte_move.has_value()) << byte_move.error().message;
+    ASSERT_EQ(byte_move->pcode.size(), 1U);
+    ASSERT_TRUE(byte_move->pcode.front().output.has_value());
+    EXPECT_EQ(byte_move->pcode.front().output->space, "register");
+    EXPECT_EQ(byte_move->pcode.front().output->size, 1U);
+
+    ASSERT_TRUE(context.create_function(wrapper_entry, "body_byte_register_thunk"));
+    const Function* wrapper = context.function_at(wrapper_entry);
+    ASSERT_NE(wrapper, nullptr);
+    EXPECT_TRUE(wrapper->thunk);
+    ASSERT_TRUE(wrapper->thunk_target.has_value());
+    EXPECT_EQ(*wrapper->thunk_target, target_entry);
+    EXPECT_EQ(wrapper->body_ranges, (std::vector<AddressRange>{{wrapper_entry, wrapper_entry + 6U}}));
+    const Function* target = context.function_at(target_entry);
+    ASSERT_NE(target, nullptr);
+    EXPECT_FALSE(target->thunk);
+}
+
+/// Verifies Ghidra follows a direct branch within eight bytes as local flow while testing a multi-instruction thunk.
+/// The fixture's JMP lands on a RET, so the byte-register write must not cause the wrapper to be labeled a thunk.
+TEST(AnalysisContextFunctionCreationTest, FollowsShortLocalBranchBeforeClassifyingThunk) {
+    auto context = load_shared_fixture("body_ranges");
+    const auto wrapper_export = std::find_if(
+        context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+        [](const pe::ExportedSymbol& symbol) { return symbol.name == "body_near_local_branch_wrapper"; });
+    ASSERT_NE(wrapper_export, context.image().exported_symbols().end());
+    const Address entry = wrapper_export->address_va;
+
+    // The short jump is only two bytes from its target; Ghidra follows that local branch and sees the RET instead of
+    // treating it as the thunk's final transfer to another function.
+    ASSERT_TRUE(context.create_function(entry, "body_near_local_branch_wrapper"));
+    const Function* wrapper = context.function_at(entry);
+    ASSERT_NE(wrapper, nullptr);
+    EXPECT_FALSE(wrapper->thunk);
+    EXPECT_FALSE(wrapper->thunk_target.has_value());
+    EXPECT_EQ(wrapper->body_ranges, (std::vector<AddressRange>{{entry, entry + 4U}}));
+}
+
+/// Verifies Ghidra's initial single-instruction jump shortcut still identifies a thunk when its destination is nearby.
+/// This protects the direct-JMP path from the local-branch rule used only after a fall-through instruction.
+TEST(AnalysisContextFunctionCreationTest, RecognizesFirstInstructionJumpAsNearThunk) {
+    auto context = load_shared_fixture("body_ranges");
+    context.options().seed_provider_functions = false;
+    const auto caller_export = std::find_if(
+        context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+        [](const pe::ExportedSymbol& symbol) { return symbol.name == "fixture_entry"; });
+    ASSERT_NE(caller_export, context.image().exported_symbols().end());
+    const auto call = context.decode(caller_export->address_va + 15U);
+    ASSERT_TRUE(call.has_value()) << call.error().message;
+    ASSERT_TRUE(call->flow.target.has_value());
+    const Address entry = call->flow.target->offset;
+    const auto jump = context.decode(entry);
+    ASSERT_TRUE(jump.has_value()) << jump.error().message;
+    ASSERT_TRUE(jump->flow.target.has_value());
+    ASSERT_LT(jump->flow.target->offset - entry, 8U);
+
+    ASSERT_TRUE(context.create_function(entry, "provider_owned_wrapper"));
+    const Function* wrapper = context.function_at(entry);
+    ASSERT_NE(wrapper, nullptr);
+    EXPECT_TRUE(wrapper->thunk);
+    EXPECT_EQ(wrapper->thunk_target, std::optional<Address>{jump->flow.target->offset});
+}
+
+/// Verifies overlap carving can preserve a Ghidra-style one-byte function entry when a later owner starts inside the
+/// candidate's first decoded instruction. The placeholder owns the remaining entry byte but claims no partial code unit.
+TEST(AnalysisContextFunctionCreationTest, CreatesOneBytePlaceholderWhenOverlapCutsFirstInstruction) {
+    auto context = load_shared_fixture("body_ranges");
+    context.options().seed_provider_functions = false;
+    const auto owner_export = std::find_if(
+        context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+        [](const pe::ExportedSymbol& symbol) { return symbol.name == "body_overlap_owner"; });
+    ASSERT_NE(owner_export, context.image().exported_symbols().end());
+    const Address owner_entry = owner_export->address_va;
+    ASSERT_GT(owner_entry, 0U);
+    const Address candidate_entry = owner_entry - 1U;
+
+    // Seed the later owner first, mirroring the provider/body state present when Subroutine References sees the GTA5
+    // call target. The candidate begins one byte earlier and decodes across the owner's first instruction.
+    ASSERT_TRUE(context.create_function(owner_entry, "body_overlap_owner"));
+    const auto overlapping_move = context.decode(candidate_entry);
+    ASSERT_TRUE(overlapping_move.has_value()) << overlapping_move.error().message;
+    ASSERT_EQ(overlapping_move->length, 5U);
+    ASSERT_TRUE(context.create_function(candidate_entry, "body_overlap_candidate"));
+
+    const Function* candidate = context.function_at(candidate_entry);
+    ASSERT_NE(candidate, nullptr);
+    EXPECT_EQ(candidate->body_ranges, (std::vector<AddressRange>{{candidate_entry, candidate_entry}}));
+    EXPECT_TRUE(candidate->instruction_starts.empty());
+    EXPECT_FALSE(candidate->thunk);
+    const Function* owner = context.function_at(owner_entry);
+    ASSERT_NE(owner, nullptr);
+    EXPECT_TRUE(owner->instruction_starts.contains(owner_entry));
+    const Function* owner_at_entry = context.function_containing(owner_entry);
+    ASSERT_NE(owner_at_entry, nullptr);
+    EXPECT_EQ(owner_at_entry->entry, owner_entry);
+}
+
+/// Verifies Ghidra permits a RAM arithmetic output before a direct tail jump when the thunk has no forbidden register
+/// side effects; `AND [global], 0` produces this shape in GTA5 and must not be rejected as a STORE operation.
+TEST(AnalysisContextFunctionCreationTest, RecognizesThunkWithInPlaceRamArithmetic) {
+    auto context = load_shared_fixture("body_ranges");
+    const auto find_export = [&context](std::string_view name) {
+        return std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                            [name](const pe::ExportedSymbol& symbol) { return symbol.name == name; });
+    };
+    const auto wrapper_export = find_export("body_memory_arithmetic_thunk");
+    const auto target_export = find_export("body_root");
+    ASSERT_NE(wrapper_export, context.image().exported_symbols().end());
+    ASSERT_NE(target_export, context.image().exported_symbols().end());
+    const Address wrapper_entry = wrapper_export->address_va;
+    const Address target_entry = target_export->address_va;
+
+    const auto memory_and = context.decode(wrapper_entry);
+    ASSERT_TRUE(memory_and.has_value()) << memory_and.error().message;
+    const auto ram_arithmetic = std::ranges::find_if(memory_and->pcode, [](const sleigh_runtime::PcodeOp& operation) {
+        return operation.opcode == sleigh_runtime::PcodeOpcode::int_and && operation.output &&
+               operation.output->space == "ram";
+    });
+    ASSERT_NE(ram_arithmetic, memory_and->pcode.end());
+
+    ASSERT_TRUE(context.create_function(wrapper_entry, "body_memory_arithmetic_thunk"));
+    const Function* wrapper = context.function_at(wrapper_entry);
+    ASSERT_NE(wrapper, nullptr);
+    EXPECT_TRUE(wrapper->thunk);
+    EXPECT_EQ(wrapper->thunk_target, std::optional<Address>{target_entry});
+    const Function* target = context.function_at(target_entry);
+    ASSERT_NE(target, nullptr);
+    EXPECT_FALSE(target->thunk);
+}
+
+/// Verifies an indirect jump becomes a thunk only when the target RAM slot is resolved by parsed PE import metadata.
+/// The adjacent ordinary-data-slot case keeps this exact IAT lookup from turning arbitrary indirect jumps into thunks.
+TEST(AnalysisContextFunctionCreationTest, ResolvesImportedIndirectJumpAsExternalThunk) {
+    auto context = load_shared_fixture("body_ranges");
+    const auto wrapper_export = std::find_if(
+        context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+        [](const pe::ExportedSymbol& symbol) { return symbol.name == "body_import_thunk"; });
+    ASSERT_NE(wrapper_export, context.image().exported_symbols().end());
+    const Address entry = wrapper_export->address_va;
+
+    const auto imported = std::find_if(context.external_symbols().begin(), context.external_symbols().end(),
+                                       [](const ExternalSymbol& symbol) {
+                                           return symbol.name == "GetCurrentProcess";
+                                       });
+    ASSERT_NE(imported, context.external_symbols().end());
+    const auto jump = context.decode(entry);
+    ASSERT_TRUE(jump.has_value()) << jump.error().message;
+    ASSERT_EQ(jump->flow.kind, sleigh_runtime::FlowKind::indirect_branch);
+    ASSERT_TRUE(jump->flow.target.has_value());
+    EXPECT_EQ(jump->flow.target->space, "ram");
+    EXPECT_EQ(jump->flow.target->offset, imported->iat_address);
+
+    ASSERT_TRUE(context.create_function(entry, "body_import_thunk"));
+    const Function* thunk = context.function_at(entry);
+    ASSERT_NE(thunk, nullptr);
+    EXPECT_TRUE(thunk->thunk);
+    EXPECT_EQ(thunk->thunk_target, std::optional<Address>{imported->iat_address});
+    EXPECT_EQ(thunk->body_ranges, (std::vector<AddressRange>{{entry, entry + jump->length - 1U}}));
+    EXPECT_FALSE(context.instructions().contains(imported->iat_address));
+}
+
+/// Verifies a known imported indirect destination does not override Ghidra's final register-side-effect check.
+/// The MOV defines RCX without a later use, so this two-instruction wrapper must remain ordinary despite its IAT JMP.
+TEST(AnalysisContextFunctionCreationTest, RejectsImportedThunkWithUnusedWideRegisterWrite) {
+    auto context = load_shared_fixture("body_ranges");
+    const auto wrapper_export = std::find_if(
+        context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+        [](const pe::ExportedSymbol& symbol) { return symbol.name == "body_import_jump_with_register_side_effect"; });
+    ASSERT_NE(wrapper_export, context.image().exported_symbols().end());
+    const Address entry = wrapper_export->address_va;
+    const auto first = context.decode(entry);
+    ASSERT_TRUE(first.has_value()) << first.error().message;
+    ASSERT_EQ(first->pcode.size(), 1U);
+    ASSERT_TRUE(first->pcode.front().output.has_value());
+    EXPECT_EQ(first->pcode.front().output->space, "register");
+    EXPECT_EQ(first->pcode.front().output->size, 8U);
+
+    const auto jump = context.decode(entry + first->length);
+    ASSERT_TRUE(jump.has_value()) << jump.error().message;
+    ASSERT_EQ(jump->flow.kind, sleigh_runtime::FlowKind::indirect_branch);
+    ASSERT_TRUE(jump->flow.target.has_value());
+    ASSERT_TRUE(std::ranges::any_of(context.external_symbols(), [&jump](const ExternalSymbol& symbol) {
+        return symbol.iat_address == jump->flow.target->offset;
+    }));
+
+    // Ghidra resolves the slot but rejects the thunk because the visible RCX write is never consumed. Keeping the
+    // wrapper ordinary prevents PE import metadata alone from bypassing its p-code side-effect analysis.
+    ASSERT_TRUE(context.create_function(entry, "body_import_jump_with_register_side_effect"));
+    const Function* wrapper = context.function_at(entry);
+    ASSERT_NE(wrapper, nullptr);
+    EXPECT_FALSE(wrapper->thunk);
+    EXPECT_FALSE(wrapper->thunk_target.has_value());
+    EXPECT_FALSE(context.instructions().contains(jump->flow.target->offset));
+}
+
+/// Keeps a RAM operand of an indirect JMP from being mistaken for its code destination during function creation.
+/// The matched Ghidra three-analyzer fixture leaves this wrapper ordinary because its pointer slot is not a resolved
+/// flow destination; rejecting it as an unresolved local thunk target would lose a valid exported function.
+TEST(AnalysisContextFunctionCreationTest, KeepsUnresolvedMemoryIndirectJumpAsOrdinaryFunction) {
+    auto context = load_shared_fixture("body_ranges");
+    const auto wrapper_export = std::find_if(
+        context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+        [](const pe::ExportedSymbol& symbol) { return symbol.name == "body_indirect_data_jump_wrapper"; });
+    ASSERT_NE(wrapper_export, context.image().exported_symbols().end());
+    const Address entry = wrapper_export->address_va;
+
+    // Sleigh exposes the RAM slot as BRANCHIND input. That operand is storage; the selected analyzers did not resolve
+    // it to a flow, so native creation must not recursively create a function at the slot address.
+    const auto decoded = context.decode(entry);
+    ASSERT_TRUE(decoded.has_value()) << decoded.error().message;
+    ASSERT_EQ(decoded->flow.kind, sleigh_runtime::FlowKind::indirect_branch);
+    ASSERT_TRUE(decoded->flow.target.has_value());
+    EXPECT_EQ(decoded->flow.target->space, "ram");
+    const auto slot_region = context.image().find_memory_region(decoded->flow.target->offset);
+    ASSERT_TRUE(slot_region.has_value());
+    EXPECT_FALSE(slot_region->executable);
+
+    ASSERT_TRUE(context.create_function(entry, "body_indirect_data_jump_wrapper"));
+    const Function* wrapper = context.function_at(entry);
+    ASSERT_NE(wrapper, nullptr);
+    EXPECT_FALSE(wrapper->thunk);
+    EXPECT_EQ(wrapper->thunk_target, std::nullopt);
+    EXPECT_EQ(wrapper->body_ranges, (std::vector<AddressRange>{{entry, entry + 5U}}));
+    EXPECT_FALSE(context.instructions().contains(decoded->flow.target->offset));
+}
+
+/// Verifies a byte-sized flags write cannot hide an uninitialized wide-register input in thunk recognition.
+TEST(AnalysisContextFunctionCreationTest, RejectsThunkUsingUninitializedWideRegister) {
+    auto context = load_shared_fixture("body_ranges");
+    const auto find_export = [&context](std::string_view name) {
+        return std::find_if(context.image().exported_symbols().begin(), context.image().exported_symbols().end(),
+                            [name](const pe::ExportedSymbol& symbol) { return symbol.name == name; });
+    };
+    const auto wrapper_export = find_export("body_compare_register_wrapper");
+    const auto target_export = find_export("body_root");
+    ASSERT_NE(wrapper_export, context.image().exported_symbols().end());
+    ASSERT_NE(target_export, context.image().exported_symbols().end());
+    const Address wrapper_entry = wrapper_export->address_va;
+    const Address target_entry = target_export->address_va;
+
+    // CMP writes one-byte flags, but its ECX input has no definition in the wrapper. Ghidra rejects that unknown
+    // dataflow even though byte-sized output registers alone are ignored by its thunk side-effect check.
+    const auto comparison = context.decode(wrapper_entry);
+    ASSERT_TRUE(comparison.has_value()) << comparison.error().message;
+    EXPECT_TRUE(std::ranges::any_of(comparison->pcode, [](const sleigh_runtime::PcodeOp& operation) {
+        return std::ranges::any_of(operation.inputs, [](const sleigh_runtime::Varnode& input) {
+            return input.space == "register" && input.offset == 8U && input.size == 4U;
+        });
+    }));
+
+    ASSERT_TRUE(context.create_function(target_entry, "body_root"));
+    ASSERT_TRUE(context.create_function(wrapper_entry, "body_compare_register_wrapper"));
+    const Function* wrapper = context.function_at(wrapper_entry);
+    ASSERT_NE(wrapper, nullptr);
+    EXPECT_FALSE(wrapper->thunk);
+    EXPECT_FALSE(wrapper->thunk_target.has_value());
+    EXPECT_EQ(wrapper->body_ranges, (std::vector<AddressRange>{{wrapper_entry, wrapper_entry + 7U}}));
+}
+
 /// Verifies a later flow pass extends a committed body when its previously missing fall-through instruction is decoded.
 /// The separate destination function proves the repaired walk still observes FollowFlow's function-entry barrier.
 TEST(AnalysisContextFunctionCreationTest, RefreshesBodyAfterLaterFlowDecodesItsFallthroughSuccessor) {
@@ -625,6 +901,224 @@ TEST(AnalysisContextFunctionCreationTest, RepairsPlaceholderThunkAndCreatesMissi
     EXPECT_EQ(destination->body_ranges, (std::vector<AddressRange>{{target, target}}));
 }
 
+/// Verifies recursive thunk creation does not reject the thunk's own entry as a referring wrapper.
+/// The outer provider placeholder supplies the referral chain; Ghidra resolves the nested thunk before checking a
+/// normal function body for reclaimed referring entries, so both wrappers must remain separate from the final target.
+TEST(AnalysisContextFunctionCreationTest, CreatesNestedThunkFromProviderPlaceholderReferral) {
+    auto context = load_shared_fixture("function_body");
+    context.options().seed_provider_functions = false;
+    const auto executable =
+        std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                     [](const pe::MemoryRegion& region) { return region.executable && region.size >= 0x200U; });
+    ASSERT_NE(executable, context.image().memory_regions().end());
+
+    const Address outer_entry = executable->start + 0x100U;
+    const Address nested_thunk_entry = executable->start + 0x120U;
+    const Address final_target_entry = executable->start + 0x140U;
+    ASSERT_TRUE(context.create_function_placeholder(outer_entry, "outer_provider_placeholder"));
+
+    sleigh_runtime::Instruction outer_jump;
+    outer_jump.address = outer_entry;
+    outer_jump.length = 2U;
+    outer_jump.bytes = {0xEBU, 0x1EU};
+    outer_jump.flow = {sleigh_runtime::FlowKind::branch,
+                       sleigh_runtime::Varnode{"ram", nested_thunk_entry, 8U}, false, true};
+    sleigh_runtime::Instruction nested_jump;
+    nested_jump.address = nested_thunk_entry;
+    nested_jump.length = 2U;
+    nested_jump.bytes = {0xEBU, 0x1EU};
+    nested_jump.flow = {sleigh_runtime::FlowKind::branch,
+                        sleigh_runtime::Varnode{"ram", final_target_entry, 8U}, false, true};
+    sleigh_runtime::Instruction target_return;
+    target_return.address = final_target_entry;
+    target_return.length = 1U;
+    target_return.bytes = {0xC3U};
+    target_return.flow = {sleigh_runtime::FlowKind::return_op, std::nullopt, false, true};
+
+    ASSERT_TRUE(context.define_instruction(std::move(outer_jump)));
+    ASSERT_TRUE(context.define_instruction(std::move(nested_jump)));
+    ASSERT_TRUE(context.define_instruction(std::move(target_return)));
+    ASSERT_TRUE(context.rebuild_function_body(outer_entry));
+
+    const Function* outer = context.function_at(outer_entry);
+    ASSERT_NE(outer, nullptr);
+    EXPECT_TRUE(outer->thunk);
+    EXPECT_EQ(outer->thunk_target, std::optional<Address>{nested_thunk_entry});
+    EXPECT_EQ(outer->body_ranges, (std::vector<AddressRange>{{outer_entry, outer_entry + 1U}}));
+
+    const Function* nested = context.function_at(nested_thunk_entry);
+    ASSERT_NE(nested, nullptr);
+    EXPECT_TRUE(nested->thunk);
+    EXPECT_EQ(nested->thunk_target, std::optional<Address>{final_target_entry});
+    EXPECT_EQ(nested->body_ranges,
+              (std::vector<AddressRange>{{nested_thunk_entry, nested_thunk_entry + 1U}}));
+    EXPECT_NE(context.function_at(final_target_entry), nullptr);
+}
+
+/// Verifies a real PE provider placeholder can promote a two-hop thunk chain discovered from machine code.
+/// The fixture's root has unwind metadata while both destinations have none, reproducing Ghidra's late body-fixup path.
+TEST(AnalysisContextFunctionCreationTest, RepairsPeProviderPlaceholderThroughUnseededThunkChain) {
+    auto context = load_shared_fixture("body_ranges");
+    std::vector<std::array<Address, 3U>> thunk_chain_roots;
+    for (const auto& provider_row : context.image().exception_functions()) {
+        const auto root_instruction = context.decode(provider_row.begin_va);
+        if (!root_instruction || root_instruction->flow.kind != sleigh_runtime::FlowKind::branch ||
+            !root_instruction->flow.target) {
+            continue;
+        }
+        const Address nested_entry = root_instruction->flow.target->offset;
+        const auto nested_instruction = context.decode(nested_entry);
+        if (!nested_instruction || nested_instruction->flow.kind != sleigh_runtime::FlowKind::branch ||
+            !nested_instruction->flow.target) {
+            continue;
+        }
+        const Address final_entry = nested_instruction->flow.target->offset;
+        const auto final_instruction = context.decode(final_entry);
+        if (final_instruction && final_instruction->flow.kind == sleigh_runtime::FlowKind::return_op) {
+            thunk_chain_roots.push_back({provider_row.begin_va, nested_entry, final_entry});
+        }
+    }
+    ASSERT_EQ(thunk_chain_roots.size(), 1U) << "the fixture must contain exactly one provider-backed JMP -> JMP -> RET chain";
+    const auto [root_entry, nested_entry, final_entry] = thunk_chain_roots.front();
+    ASSERT_TRUE(context.create_function_placeholder(root_entry, "provider_thunk_chain_root"));
+
+    ASSERT_GT(context.disassemble_flow(root_entry), 0U);
+    const auto nested_target = context.thunk_target(root_entry);
+    ASSERT_TRUE(nested_target.has_value());
+    const auto final_target = context.thunk_target(*nested_target);
+    ASSERT_TRUE(final_target.has_value());
+    EXPECT_EQ(*nested_target, nested_entry);
+    EXPECT_EQ(*final_target, final_entry);
+    ASSERT_TRUE(context.rebuild_function_body(root_entry));
+
+    const Function* root = context.function_at(root_entry);
+    const Function* nested = context.function_at(*nested_target);
+    const Function* final = context.function_at(*final_target);
+    ASSERT_NE(root, nullptr);
+    ASSERT_NE(nested, nullptr);
+    ASSERT_NE(final, nullptr);
+    EXPECT_TRUE(root->thunk);
+    EXPECT_EQ(root->thunk_target, nested_target);
+    EXPECT_TRUE(nested->thunk);
+    EXPECT_EQ(nested->thunk_target, final_target);
+    EXPECT_EQ(root->body_ranges,
+              (std::vector<AddressRange>{{root_entry, root_entry +
+                                                         context.instructions().at(root_entry).instruction.length - 1U}}));
+    EXPECT_EQ(nested->body_ranges,
+              (std::vector<AddressRange>{{*nested_target, *nested_target +
+                                                            context.instructions().at(*nested_target).instruction.length -
+                                                            1U}}));
+    EXPECT_EQ(final->body_ranges,
+              (std::vector<AddressRange>{{*final_target, *final_target +
+                                                           context.instructions().at(*final_target).instruction.length -
+                                                           1U}}));
+}
+
+/// Verifies provider-placeholder repair snapshots a thunk body's flow before creating its target, preserving a lower
+/// shared return block on the wrapper while the later target body is carved to match Ghidra's creation order.
+TEST(AnalysisContextFunctionCreationTest, PreservesLowerSharedReturnWhenRepairingNestedThunkPlaceholder) {
+    auto context = load_shared_fixture("body_ranges");
+    std::vector<std::array<Address, 4U>> thunk_flow_roots;
+    for (const auto& provider_row : context.image().exception_functions()) {
+        const auto root_instruction = context.decode(provider_row.begin_va);
+        if (!root_instruction || root_instruction->flow.kind != sleigh_runtime::FlowKind::branch ||
+            !root_instruction->flow.target) {
+            continue;
+        }
+        const Address middle_entry = root_instruction->flow.target->offset;
+        const auto middle_instruction = context.decode(middle_entry);
+        if (!middle_instruction || middle_instruction->flow.kind != sleigh_runtime::FlowKind::branch ||
+            !middle_instruction->flow.target) {
+            continue;
+        }
+        const Address target_entry = middle_instruction->flow.target->offset;
+        const auto target_instruction = context.decode(target_entry);
+        if (!target_instruction || target_instruction->length == 0U) {
+            continue;
+        }
+        const auto target_tail = context.decode(target_entry + target_instruction->length);
+        if (!target_tail || target_tail->flow.kind != sleigh_runtime::FlowKind::branch ||
+            !target_tail->flow.target || target_tail->flow.target->offset >= target_entry) {
+            continue;
+        }
+        const Address cold_return_entry = target_tail->flow.target->offset;
+        const auto cold_return = context.decode(cold_return_entry);
+        if (cold_return && cold_return->flow.kind == sleigh_runtime::FlowKind::return_op) {
+            thunk_flow_roots.push_back({provider_row.begin_va, middle_entry, target_entry, cold_return_entry});
+        }
+    }
+    ASSERT_EQ(thunk_flow_roots.size(), 1U)
+        << "the fixture must contain exactly one provider-backed JMP -> thunk -> lower RET ownership chain";
+    const auto [root_entry, middle_entry, target_entry, cold_return_entry] = thunk_flow_roots.front();
+    ASSERT_TRUE(context.create_function_placeholder(root_entry, "provider_thunk_flow_root"));
+
+    ASSERT_GT(context.disassemble_flow(root_entry), 0U);
+    ASSERT_TRUE(context.rebuild_function_body(root_entry));
+
+    const Function* root = context.function_at(root_entry);
+    const Function* middle = context.function_at(middle_entry);
+    const Function* target = context.function_at(target_entry);
+    ASSERT_NE(root, nullptr);
+    ASSERT_NE(middle, nullptr);
+    ASSERT_NE(target, nullptr);
+    EXPECT_TRUE(root->thunk);
+    EXPECT_EQ(root->thunk_target, std::optional<Address>{middle_entry});
+    EXPECT_EQ(root->body_ranges, (std::vector<AddressRange>{{root_entry, cold_return_entry}}));
+    EXPECT_TRUE(middle->thunk);
+    EXPECT_EQ(middle->thunk_target, std::optional<Address>{target_entry});
+    EXPECT_EQ(middle->body_ranges,
+              (std::vector<AddressRange>{{middle_entry, middle_entry +
+                                                           context.instructions().at(middle_entry).instruction.length -
+                                                           1U}}));
+    EXPECT_FALSE(target->thunk);
+    const Address target_tail_entry = target_entry + context.instructions().at(target_entry).instruction.length;
+    const auto target_tail_instruction = context.instructions().find(target_tail_entry);
+    ASSERT_NE(target_tail_instruction, context.instructions().end());
+    EXPECT_EQ(target->body_ranges,
+              (std::vector<AddressRange>{{target_entry, target_tail_entry +
+                                                            target_tail_instruction->second.instruction.length -
+                                                        1U}}));
+}
+
+/// Verifies an ordinary candidate still fails when its followed body contains a referring thunk address.
+/// This keeps the circular-body safeguard active while the resolved-thunk path is corrected separately.
+TEST(AnalysisContextFunctionCreationTest, RejectsOrdinaryBodyThatReclaimsReferringThunk) {
+    auto context = load_shared_fixture("function_body");
+    context.options().seed_provider_functions = false;
+    const auto executable =
+        std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                     [](const pe::MemoryRegion& region) { return region.executable && region.size >= 0x200U; });
+    ASSERT_NE(executable, context.image().memory_regions().end());
+
+    const Address candidate_entry = executable->start + 0x100U;
+    const Address referring_entry = executable->start + 0x120U;
+    const Address fallthrough_return = candidate_entry + 2U;
+    sleigh_runtime::Instruction candidate_branch;
+    candidate_branch.address = candidate_entry;
+    candidate_branch.length = 2U;
+    candidate_branch.bytes = {0x75U, 0x1EU};
+    candidate_branch.flow = {sleigh_runtime::FlowKind::conditional_branch,
+                             sleigh_runtime::Varnode{"ram", referring_entry, 8U}, true, false};
+    sleigh_runtime::Instruction candidate_return;
+    candidate_return.address = fallthrough_return;
+    candidate_return.length = 1U;
+    candidate_return.bytes = {0xC3U};
+    candidate_return.flow = {sleigh_runtime::FlowKind::return_op, std::nullopt, false, true};
+    sleigh_runtime::Instruction referring_return;
+    referring_return.address = referring_entry;
+    referring_return.length = 1U;
+    referring_return.bytes = {0xC3U};
+    referring_return.flow = {sleigh_runtime::FlowKind::return_op, std::nullopt, false, true};
+
+    ASSERT_TRUE(context.define_instruction(std::move(candidate_branch)));
+    ASSERT_TRUE(context.define_instruction(std::move(candidate_return)));
+    ASSERT_TRUE(context.define_instruction(std::move(referring_return)));
+
+    EXPECT_FALSE(context.create_function(candidate_entry, "overlapping_ordinary_candidate", {}, 0U, 0U,
+                                          std::vector<Address>{referring_entry}));
+    EXPECT_EQ(context.function_at(candidate_entry), nullptr);
+}
+
 /// Verifies thunk resolution does not promote an interior address already owned by another function body.
 /// Ghidra's CreateThunkFunctionCmd rejects such a referenced address and leaves the wrapper as ordinary code.
 TEST(AnalysisContextFunctionCreationTest, DoesNotCreateThunkTargetInsideExistingFunctionBody) {
@@ -677,6 +1171,67 @@ TEST(AnalysisContextFunctionCreationTest, DoesNotCreateThunkTargetInsideExisting
     EXPECT_TRUE(owner_after->instruction_starts.contains(target));
 }
 
+/// Verifies a new wrapper can claim a thunk target from a later-starting function body before thunk resolution.
+/// Ghidra subtracts the wrapper candidate interval from later owners before creating the referenced function, so this
+/// case must promote the target while the existing-owner test above continues to protect bytes before the wrapper.
+TEST(AnalysisContextFunctionCreationTest, CreatesThunkTargetReleasedFromLaterFunctionBody) {
+    auto context = load_shared_fixture("function_body");
+    context.options().seed_provider_functions = false;
+    const auto executable =
+        std::find_if(context.image().memory_regions().begin(), context.image().memory_regions().end(),
+                     [](const pe::MemoryRegion& region) { return region.executable && region.size >= 0x200U; });
+    ASSERT_NE(executable, context.image().memory_regions().end());
+
+    const Address wrapper_entry = executable->start + 0x80U;
+    const Address target_entry = executable->start + 0x100U;
+    const Address owner_entry = executable->start + 0x180U;
+    sleigh_runtime::Instruction wrapper_jump;
+    wrapper_jump.address = wrapper_entry;
+    wrapper_jump.length = 2U;
+    wrapper_jump.bytes = {0xEBU, 0x7EU};
+    wrapper_jump.flow = {sleigh_runtime::FlowKind::branch,
+                         sleigh_runtime::Varnode{"ram", target_entry, 8U}, false, true};
+    sleigh_runtime::Instruction target_return;
+    target_return.address = target_entry;
+    target_return.length = 1U;
+    target_return.bytes = {0xC3U};
+    target_return.flow = {sleigh_runtime::FlowKind::return_op, std::nullopt, false, true};
+    sleigh_runtime::Instruction owner_branch;
+    owner_branch.address = owner_entry;
+    owner_branch.length = 2U;
+    owner_branch.bytes = {0x75U, 0x00U};
+    owner_branch.flow = {sleigh_runtime::FlowKind::conditional_branch,
+                         sleigh_runtime::Varnode{"ram", target_entry, 8U}, true, false};
+    sleigh_runtime::Instruction owner_return;
+    owner_return.address = owner_entry + 2U;
+    owner_return.length = 1U;
+    owner_return.bytes = {0xC3U};
+    owner_return.flow = {sleigh_runtime::FlowKind::return_op, std::nullopt, false, true};
+
+    ASSERT_TRUE(context.define_instruction(std::move(wrapper_jump)));
+    ASSERT_TRUE(context.define_instruction(std::move(target_return)));
+    ASSERT_TRUE(context.define_instruction(std::move(owner_branch)));
+    ASSERT_TRUE(context.define_instruction(std::move(owner_return)));
+    ASSERT_TRUE(context.create_function(owner_entry, "later_body_owner"));
+    ASSERT_EQ(context.function_containing(target_entry)->entry, owner_entry);
+
+    // The candidate starts before its target and owner, so Ghidra's overlap interval releases the target before the
+    // referenced function is created by thunk resolution.
+    ASSERT_TRUE(context.create_function(wrapper_entry, "thunk_wrapper"));
+
+    const Function* wrapper = context.function_at(wrapper_entry);
+    ASSERT_NE(wrapper, nullptr);
+    EXPECT_TRUE(wrapper->thunk);
+    EXPECT_EQ(wrapper->thunk_target, std::optional<Address>{target_entry});
+    EXPECT_EQ(wrapper->body_ranges, (std::vector<AddressRange>{{wrapper_entry, wrapper_entry + 1U}}));
+    const Function* target = context.function_at(target_entry);
+    ASSERT_NE(target, nullptr);
+    EXPECT_EQ(target->body_ranges, (std::vector<AddressRange>{{target_entry, target_entry}}));
+    const Function* owner = context.function_at(owner_entry);
+    ASSERT_NE(owner, nullptr);
+    EXPECT_EQ(owner->body_ranges, (std::vector<AddressRange>{{owner_entry, owner_entry + 2U}}));
+}
+
 /// Verifies removing a temporary entry barrier reclaims an already decoded fall-through instruction for its caller.
 /// This covers body extensions whose target instruction finished expansion before the competing entry disappears.
 TEST(AnalysisContextFunctionCreationTest, RefreshesBodyAfterRemovingFallthroughFunctionEntry) {
@@ -723,9 +1278,9 @@ TEST(AnalysisContextFunctionCreationTest, RefreshesBodyAfterRemovingFallthroughF
               (std::vector<AddressRange>{{wrapper_entry, wrapper_entry + 10U}}));
 }
 
-/// Verifies PDB-named one-instruction wrappers around imported APIs survive function creation without inventing a
-/// local target function for an IAT slot that belongs to non-executable data.
-TEST(AnalysisContextFunctionCreationTest, CreatesOrdinaryFunctionsForImportedJumpStubs) {
+/// Verifies one-instruction indirect jumps through known IAT slots are recognized as thunks without decoding the
+/// non-executable import slot as a local function body.
+TEST(AnalysisContextFunctionCreationTest, RecognizesImportedJumpStubsAsThunks) {
     const auto fixture_path = std::filesystem::path{ANALYZER_FIXTURE_DIR} / "tests" / "data" /
                               "test_analyzers_integration.exe";
     auto image = pe::PeLoader::load_file(fixture_path);
@@ -738,8 +1293,8 @@ TEST(AnalysisContextFunctionCreationTest, CreatesOrdinaryFunctionsForImportedJum
         {0x140003CA8ULL, "__acrt_InitializeCriticalSectionEx"},
     }};
     for (const auto& [entry, name] : import_stubs) {
-        // These wrapper instructions jump through named IAT slots, so a target-function requirement would reject a
-        // valid local procedure merely because the imported API has no in-image code body.
+        // The PE import table resolves each slot to an external API, so Ghidra treats the local jump as a thunk while
+        // keeping the external slot out of local function creation.
         ASSERT_TRUE(std::any_of(context.external_symbols().begin(), context.external_symbols().end(),
                                 [&](const ExternalSymbol& symbol) {
                                     return symbol.name == name.substr(std::string_view{"__acrt_"}.size());
@@ -748,7 +1303,9 @@ TEST(AnalysisContextFunctionCreationTest, CreatesOrdinaryFunctionsForImportedJum
         const auto* function = context.function_at(entry);
         ASSERT_NE(function, nullptr) << name;
         EXPECT_EQ(function->name, name);
-        EXPECT_FALSE(function->thunk) << name;
+        EXPECT_TRUE(function->thunk) << name;
+        EXPECT_TRUE(function->thunk_target.has_value()) << name;
+        EXPECT_TRUE(context.is_external_iat_address(*function->thunk_target)) << name;
         EXPECT_EQ(function->instruction_starts.size(), 1U) << name;
         ASSERT_EQ(function->body_ranges.size(), 1U) << name;
         EXPECT_EQ(function->body_ranges.front(), (AddressRange{entry, entry + 6U})) << name;
