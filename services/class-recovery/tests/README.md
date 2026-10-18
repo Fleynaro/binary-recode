@@ -38,6 +38,9 @@ documentation-only oracles and are never passed to the analyzer.
   roles for LOAD, branch target-versus-condition classification, stable node explanations, indexed role queries,
   schema-v27 persistence/schema-v26 migration, and the query span. Use roles are explicit machine facts and do not
   replace the detailed field/range or interprocedural relation tables.
+  `ClassRecoveryValueIntegration.PreservesExactCopyCastChainAndSeparatesComputedResult` verifies that a same-width
+  CAST joins the raw exact-bit component without merging semantic domains, while a subsequent arithmetic result
+  remains a computed dependency.
   The disjunctive-guard and signed-address cases also assert canonical fact rows: repeated staging passes must not
   duplicate exact relations or identical guard atoms, and relation diagrams name their boundary occurrences.
   `DerivesRelocationNormalizedModuleDataIdentity` verifies a complete 64-byte module at two load bases with mutated

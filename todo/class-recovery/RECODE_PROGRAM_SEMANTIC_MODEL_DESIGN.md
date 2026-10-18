@@ -1448,9 +1448,9 @@ The S1.6 work also corrected two Global DFG precision issues exposed by these or
   and session; frontiers currently explain unresolved work but do not schedule a later delta pass.
 
 **Gate:** no nominated candidates; COPY/CAST/PHI/global negative tests and op/value ID collision tests pass. The
-role contract and schema-v27 persistence passed the focused Class Recovery suite and Mermaid report validation. The
-overall gate remains open until the pending-dependency worklist is implemented or the design is deliberately revised
-with equivalent tested behavior.
+role contract, same-width CAST exact-bit relation, and schema-v27 persistence passed focused Class Recovery tests and
+Mermaid report validation. The overall gate remains open until the pending-dependency worklist is implemented or the
+design is deliberately revised with equivalent tested behavior.
 
 2026-10-18 continuation: Added `SemanticUseRole` and durable `SemanticUseObservation` rows for local operands,
 LOAD/STORE address and contents, call targets, control-flow operands, and relation-backed call arguments, returns,
@@ -1460,6 +1460,13 @@ model identity. Schema v27 persists the role table; older snapshots load it as e
 Focused coverage distinguishes the LOAD address from the returned content, CBRANCH target from predicate, direct
 call target from ABI argument, and call argument/return relations. This is a P3 progress savepoint; unresolved-frontier
 diagnostics are still not an actionable pending-dependency worklist.
+
+2026-10-18 continuation: Added a machine-only COPY -> same-width CAST -> INT_ADD case. The semantic index now joins
+the COPY and CAST occurrences into the exact-bit component and records the CAST's full-width exact relation, while
+keeping type interpretations on their individual occurrences and excluding CAST from automatic semantic-domain
+merging. The arithmetic result remains outside that component and has computed-dependency evidence. The focused test
+and Mermaid validator pass. Full VERIFY then passed all 127 Class Recovery GoogleTests across 30 suites and parsed all
+3,825 Mermaid diagrams in the 528 checked-in reports; no report baselines changed for this correction.
 
 ### P4 — Context and symbolic memory
 

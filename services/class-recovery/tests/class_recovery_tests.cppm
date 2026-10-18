@@ -5620,6 +5620,84 @@ TEST(ClassRecoveryUseObservationIntegration, IndexesMemoryAndControlRolesWithPro
     EXPECT_GT(*std::get_if<std::int64_t>(&use_count->value), 0);
 }
 
+/// Verifies a width-preserving CAST remains an exact bit relation after COPY, while arithmetic remains computed.
+/// The fixture deliberately gives the analysis no source types or nominated root; its only exactness proof is the
+/// Low P-code transfer semantics, which is the P3 boundary between a value copy and computed influence.
+TEST(ClassRecoveryValueIntegration, PreservesExactCopyCastChainAndSeparatesComputedResult) {
+    using recode::core::Address;
+    using recode::core::AddressSpaceId;
+    using recode::core::PcodeOpcode;
+    using recode::services::global_dfg::tests::function_input;
+    using recode::services::global_dfg::tests::instruction;
+    using recode::services::global_dfg::tests::operation;
+    using recode::services::global_dfg::tests::return_flow;
+    using recode::services::global_dfg::tests::storage;
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    constexpr std::uint64_t entry = 0x811200U;
+    const auto copied = storage("unique", entry + 0x100U, 8U);
+    const auto casted = storage("unique", entry + 0x108U, 8U);
+    const auto computed = storage("unique", entry + 0x110U, 8U);
+    const auto fixture = function_input("copy_cast_exactness", "ram", entry, {
+        instruction("copy_cast_exactness", Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::copy, copied, {storage("register", 0x10U, 8U)}),
+            operation(PcodeOpcode::cast, casted, {copied}),
+            operation(PcodeOpcode::int_add, computed, {casted, storage("const", 1U, 8U)}),
+            operation(PcodeOpcode::copy, storage("register", 0U, 8U), {computed}),
+        }, return_flow()),
+    });
+    const auto graph_result = global_dfg->build_function(fixture);
+    ASSERT_TRUE(graph_result) << graph_result.error().message;
+    const auto& graph = **graph_result;
+    const auto input_value = find_graph_value(graph, GlobalDfgValueKind::local_entry,
+                                               StorageLocation{"register", 0x10U, 8U});
+    ASSERT_NE(input_value, nullptr);
+    const auto copy_operation = find_graph_operation(graph, PcodeOpcode::copy, copied);
+    const auto cast_operation = find_graph_operation(graph, PcodeOpcode::cast, casted);
+    const auto add_operation = find_graph_operation(graph, PcodeOpcode::int_add, computed);
+    ASSERT_NE(copy_operation, nullptr);
+    ASSERT_NE(cast_operation, nullptr);
+    ASSERT_NE(add_operation, nullptr);
+    ASSERT_TRUE(copy_operation->output);
+    ASSERT_TRUE(cast_operation->output);
+    ASSERT_TRUE(add_operation->output);
+
+    const auto model_result = service->build(*global_dfg, "copy-cast-exactness-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    const auto input_occurrence = find_model_occurrence(
+        model, fixture.function.key, SemanticNodeKind::value, input_value->id);
+    const auto copy_occurrence = find_model_occurrence(
+        model, fixture.function.key, SemanticNodeKind::value, *copy_operation->output);
+    const auto cast_occurrence = find_model_occurrence(
+        model, fixture.function.key, SemanticNodeKind::value, *cast_operation->output);
+    const auto add_occurrence = find_model_occurrence(
+        model, fixture.function.key, SemanticNodeKind::value, *add_operation->output);
+    ASSERT_TRUE(input_occurrence);
+    ASSERT_TRUE(copy_occurrence);
+    ASSERT_TRUE(cast_occurrence);
+    ASSERT_TRUE(add_occurrence);
+
+    EXPECT_EQ(model.occurrences[*input_occurrence].exact_value_group,
+              model.occurrences[*copy_occurrence].exact_value_group);
+    EXPECT_EQ(model.occurrences[*copy_occurrence].exact_value_group,
+              model.occurrences[*cast_occurrence].exact_value_group)
+        << "A same-width CAST preserves the represented machine bits across this exact transfer.";
+    EXPECT_NE(model.occurrences[*cast_occurrence].exact_value_group,
+              model.occurrences[*add_occurrence].exact_value_group)
+        << "The incremented result is computed and must not join the exact identity component.";
+    EXPECT_TRUE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::exact_bits &&
+               relation.source_occurrence == *copy_occurrence &&
+               relation.destination_occurrence == *cast_occurrence;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::computed_dependency &&
+               relation.destination_occurrence == *add_occurrence;
+    }));
+}
+
 /// Verifies tag propagation revisits a scoped node when a later route improves its evidence strength.
 /// The synthetic relation rows place a MAY edge before a MUST edge to the same intermediate occurrence; the
 /// downstream tag must inherit the stronger proof after the worklist reaches its fixed point.

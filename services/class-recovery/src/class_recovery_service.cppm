@@ -6086,19 +6086,27 @@ public:
                 const auto destination = item.value_occurrences.find(*operation.output);
                 if (destination == item.value_occurrences.end())
                     continue;
-                if (operation.low_pcode.opcode == PcodeOpcode::copy && operation.inputs.size() == 1U) {
+                const auto opcode = operation.low_pcode.opcode;
+                if ((opcode == PcodeOpcode::copy || opcode == PcodeOpcode::cast) &&
+                    operation.inputs.size() == 1U) {
                     const auto source_value = values.find(operation.inputs.front());
                     const auto output_value = values.find(*operation.output);
                     const auto source = item.value_occurrences.find(operation.inputs.front());
                     if (source_value != values.end() && output_value != values.end() &&
                         source != item.value_occurrences.end() && source_value->second->storage &&
                         output_value->second->storage &&
+                        source_value->second->storage->size > 0U &&
                         source_value->second->storage->size == output_value->second->storage->size) {
+                        // A same-width CAST changes how clients may interpret a value, but it does not change its
+                        // machine bits. Keep its type evidence on the separate occurrences while sharing only the
+                        // exact-bit component; unlike COPY, the cast does not automatically merge semantic domains.
                         unite(exact_parent, source->second, destination->second);
-                        unite(domain_parent, source->second, destination->second);
-                        const auto representative =
-                            find_root(find_root, domain_parent, destination->second);
-                        domain_rules[representative].insert("copy.same-width.bits.v1");
+                        if (opcode == PcodeOpcode::copy) {
+                            unite(domain_parent, source->second, destination->second);
+                            const auto representative =
+                                find_root(find_root, domain_parent, destination->second);
+                            domain_rules[representative].insert("copy.same-width.bits.v1");
+                        }
                     }
                     continue;
                 }
@@ -7936,7 +7944,9 @@ public:
                 values.emplace(value.id, &value);
             for (const auto& operation : graph.operations) {
                 const auto operation_occurrence = item.operation_occurrences.find(operation.id);
-                if (operation.output && operation.low_pcode.opcode == PcodeOpcode::copy &&
+                if (operation.output &&
+                    (operation.low_pcode.opcode == PcodeOpcode::copy ||
+                     operation.low_pcode.opcode == PcodeOpcode::cast) &&
                     operation.inputs.size() == 1U) {
                     const auto source_occurrence = item.value_occurrences.find(operation.inputs.front());
                     const auto destination_occurrence = item.value_occurrences.find(*operation.output);
@@ -7947,6 +7957,7 @@ public:
                         destination_occurrence != item.value_occurrences.end() && source_value != values.end() &&
                         destination_value != values.end() && source_value->second->storage &&
                         destination_value->second->storage &&
+                        source_value->second->storage->size > 0U &&
                         source_value->second->storage->size == destination_value->second->storage->size) {
                         const auto bits = full_bit_range(source_value->second->storage);
                         model->relations.push_back(SemanticRelationFact{
@@ -7954,8 +7965,10 @@ public:
                             destination_occurrence->second, bits, bits, operation_occurrence->second,
                             std::numeric_limits<std::uint32_t>::max(), {operation_occurrence->second},
                             SemanticEvidenceStrength::must, "true", SemanticTransformationKind::exact_identity});
+                        continue;
                     }
-                    continue;
+                    if (operation.low_pcode.opcode == PcodeOpcode::copy)
+                        continue;
                 }
                 if (operation.output) {
                     const auto destination_occurrence = item.value_occurrences.find(*operation.output);
