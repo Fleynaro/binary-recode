@@ -156,6 +156,589 @@ using recode::services::global_dfg::tests::storage;
         : std::optional<std::uint32_t>{static_cast<std::uint32_t>(occurrence - model.occurrences.begin())};
 }
 
+/// Verifies that a secondary-base receiver is rebased to the complete object before its virtual field implementation runs.
+/// The one driver records both vfptr stores, dispatches through the secondary table, and reaches `health` at complete+0x20.
+TEST(ClassRecoveryDispatchIntegration, RebasesSecondaryReceiverToCompleteObjectBeforeFieldAccess) {
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    const auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    const auto& profile = **profile_result;
+
+    constexpr std::uint64_t driver_entry = 0xD60000U;
+    constexpr std::uint64_t complete_object_address = 0x850000U;
+    constexpr std::uint64_t primary_table_address = 0x851000U;
+    constexpr std::uint64_t secondary_table_address = 0x851100U;
+    constexpr std::uint64_t primary_method_entry = 0xD61000U;
+    constexpr std::uint64_t secondary_thunk_entry = 0xD61100U;
+    constexpr std::uint64_t complete_health_entry = 0xD61200U;
+    constexpr std::uint64_t primary_destroy_entry = 0xD61300U;
+    constexpr std::uint64_t secondary_destroy_entry = 0xD61400U;
+    const std::string driver_name{"complete_object_secondary_dispatch"};
+
+    std::vector<recode::core::Instruction> driver_instructions;
+    std::uint64_t next_driver_instruction = driver_entry;
+
+    /// Appends one ordered Low-P-code instruction while retaining its address for independent oracle checks.
+    /// @param pcode Exact machine operation from the fixture; no source-level type or prototype is added.
+    /// @param flow Explicit provider flow annotation, required for terminal operations and control transfers.
+    /// @return Instruction address that owns the appended operation.
+    /// @invariants Driver instruction addresses increase in the same order as the modeled constructor and dispatch.
+    const auto append_driver_operation = [&](recode::core::PcodeOp pcode,
+                                             recode::core::FlowInfo flow = {}) {
+        const auto address = next_driver_instruction++;
+        driver_instructions.push_back(one_operation_instruction(
+            driver_name, "ram", address, std::move(pcode), std::move(flow)));
+        return address;
+    };
+
+    /// Appends one raw memory access to the independent machine manifest without assuming an ABI formal argument.
+    /// @param function Function identity that owns the access operation.
+    /// @param address Exact instruction address assigned by the raw Low-P-code fixture.
+    /// @param is_write True for STORE; false for LOAD.
+    /// @param opcode Exact memory opcode expected at the anchor.
+    /// @return Machine-manifest row that checks opcode, width, and memory space.
+    /// @invariants Object accesses are rooted in the explicit canonical object address, not an implicit RCX argument.
+    const auto expected_access = [&](const recode::core::FunctionKey& function, std::uint64_t address,
+                                     bool is_write, PcodeOpcode opcode) {
+        return FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{function, Address{AddressSpaceId{"ram"}, address}, 0U},
+            8U, is_write, std::nullopt, std::nullopt, false, opcode, AddressSpaceId{"ram"}, false};
+    };
+
+    const auto secondary_view = storage("unique", driver_entry + 0x100U, 8U);
+    const auto primary_vptr = storage("unique", driver_entry + 0x108U, 8U);
+    const auto primary_slot = storage("unique", driver_entry + 0x110U, 8U);
+    const auto primary_target = storage("unique", driver_entry + 0x118U, 8U);
+    const auto secondary_vptr = storage("unique", driver_entry + 0x120U, 8U);
+    const auto secondary_slot = storage("unique", driver_entry + 0x128U, 8U);
+    const auto secondary_target = storage("unique", driver_entry + 0x130U, 8U);
+    const auto health_address = storage("unique", driver_entry + 0x138U, 8U);
+
+    // Constructor stores make both base-subobject vptr locations explicit before either callsite executes.
+    const auto primary_vptr_store = append_driver_operation(operation(
+        PcodeOpcode::store, std::nullopt,
+        {storage("const", 1U, 8U), storage("const", complete_object_address, 8U),
+         storage("const", primary_table_address, 8U)}, memory_space("ram")));
+    const auto secondary_view_definition_address = append_driver_operation(operation(
+        PcodeOpcode::int_add, secondary_view,
+        {storage("const", complete_object_address, 8U), storage("const", 0x10U, 8U)}));
+    const auto secondary_vptr_store = append_driver_operation(operation(
+        PcodeOpcode::store, std::nullopt,
+        {storage("const", 1U, 8U), secondary_view, storage("const", secondary_table_address, 8U)},
+        memory_space("ram")));
+    append_driver_operation(operation(
+        PcodeOpcode::int_add, health_address,
+        {storage("const", complete_object_address, 8U), storage("const", 0x20U, 8U)}));
+    const auto health_initialization_store = append_driver_operation(operation(
+        PcodeOpcode::store, std::nullopt,
+        {storage("const", 1U, 8U), health_address, storage("const", 200U, 8U)}, memory_space("ram")));
+
+    // The primary call uses the complete-object vfptr and a slot at table offset zero.
+    const auto primary_vptr_load = append_driver_operation(operation(
+        PcodeOpcode::load, primary_vptr,
+        {storage("const", 1U, 8U), storage("const", complete_object_address, 8U)}, memory_space("ram")));
+    append_driver_operation(operation(
+        PcodeOpcode::int_add, primary_slot, {primary_vptr, storage("const", 0U, 8U)}));
+    const auto primary_slot_load = append_driver_operation(operation(
+        PcodeOpcode::load, primary_target,
+        {storage("const", 1U, 8U), primary_slot}, memory_space("ram")));
+    append_driver_operation(operation(
+        PcodeOpcode::copy, storage("register", 0x08U, 8U),
+        {storage("const", complete_object_address, 8U)}));
+    const auto primary_call = append_driver_operation(operation(
+        PcodeOpcode::call_ind, std::nullopt, {primary_target}));
+
+    // The secondary call uses the +0x10 view for both the vfptr LOAD and the indirect-call receiver.
+    const auto secondary_vptr_load = append_driver_operation(operation(
+        PcodeOpcode::load, secondary_vptr,
+        {storage("const", 1U, 8U), secondary_view}, memory_space("ram")));
+    append_driver_operation(operation(
+        PcodeOpcode::int_add, secondary_slot, {secondary_vptr, storage("const", 0U, 8U)}));
+    const auto secondary_slot_load = append_driver_operation(operation(
+        PcodeOpcode::load, secondary_target,
+        {storage("const", 1U, 8U), secondary_slot}, memory_space("ram")));
+    const auto secondary_receiver_copy = append_driver_operation(operation(
+        PcodeOpcode::copy, storage("register", 0x08U, 8U), {secondary_view}));
+    const auto secondary_call = append_driver_operation(operation(
+        PcodeOpcode::call_ind, std::nullopt, {secondary_target}));
+    append_driver_operation(
+        operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow());
+    auto driver = function_input(driver_name, "ram", driver_entry, std::move(driver_instructions));
+    driver.calling_convention_profile = profile;
+
+    /// Builds a generic method whose one eight-byte LOAD exposes the requested canonical object offset.
+    /// @param name Analyzer-visible machine name with no source class or member spelling.
+    /// @param entry Code entry installed in one table relocation.
+    /// @param offset Byte displacement from the method's incoming complete-object pointer.
+    /// @return ABI-profiled Low-P-code getter returning its loaded field through RAX.
+    /// @invariants The memory access remains an ordinary LOAD; its source field meaning exists only in the report oracle.
+    const auto make_field_getter = [&](std::string name, std::uint64_t entry, std::uint64_t offset) {
+        const auto address = storage("unique", entry + 0x100U, 8U);
+        const auto value = storage("unique", entry + 0x108U, 8U);
+        auto input = function_input(name, "ram", entry, {
+            one_operation_instruction(name, "ram", entry,
+                operation(PcodeOpcode::int_add, address,
+                          {storage("register", 0x08U, 8U), storage("const", offset, 8U)})),
+            one_operation_instruction(name, "ram", entry + 1U,
+                operation(PcodeOpcode::load, value,
+                          {storage("const", 1U, 8U), address}, memory_space("ram"))),
+            one_operation_instruction(name, "ram", entry + 2U,
+                operation(PcodeOpcode::copy, storage("register", 0U, 8U), {value})),
+            one_operation_instruction(name, "ram", entry + 3U,
+                operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+        });
+        input.calling_convention_profile = profile;
+        return input;
+    };
+
+    /// Builds the input-adjusting thunk that converts the secondary-base address into its complete-object origin.
+    /// @param entry Thunk address referenced by the secondary table's first slot.
+    /// @param implementation_entry Direct health-method target receiving the rebased complete-object pointer.
+    /// @return Low-P-code function computing `RCX - 0x10`, passing it in RCX, and returning the callee result.
+    /// @pre The complete-object implementation is included in the same Global DFG function batch.
+    /// @post The adjustment is arithmetic/subobject provenance and must not be reported as ExactBits identity.
+    const auto make_secondary_adjusting_thunk = [&](std::uint64_t entry, std::uint64_t implementation_entry) {
+        const std::string name{"secondary_receiver_adjusting_thunk"};
+        const auto complete_this = storage("unique", entry + 0x100U, 8U);
+        auto input = function_input(name, "ram", entry, {
+            one_operation_instruction(name, "ram", entry,
+                operation(PcodeOpcode::int_sub, complete_this,
+                          {storage("register", 0x08U, 8U), storage("const", 0x10U, 8U)})),
+            one_operation_instruction(name, "ram", entry + 1U,
+                operation(PcodeOpcode::copy, storage("register", 0x08U, 8U), {complete_this})),
+            one_operation_instruction(name, "ram", entry + 2U,
+                operation(PcodeOpcode::call, std::nullopt,
+                          {storage("const", implementation_entry, 8U)})),
+            one_operation_instruction(name, "ram", entry + 3U,
+                operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+        });
+        input.calling_convention_profile = profile;
+        return input;
+    };
+
+    auto primary_method = make_field_getter("primary_field_method", primary_method_entry, 0x08U);
+    auto secondary_thunk = make_secondary_adjusting_thunk(secondary_thunk_entry, complete_health_entry);
+    auto health_method = make_field_getter("complete_object_health_method", complete_health_entry, 0x20U);
+    const std::vector<GlobalDfgFunctionInput> inputs{driver, primary_method, secondary_thunk, health_method};
+    EXPECT_TRUE(std::ranges::all_of(inputs, [](const GlobalDfgFunctionInput& input) {
+        return input.function.name.find("fx_") == std::string::npos;
+    })) << "Source-only inheritance names must remain absent from every analyzer function identity.";
+
+    FixtureOracleManifest machine_manifest;
+    machine_manifest.case_id = "S2.6_secondary_vfptr_rebases_this_to_complete_object";
+    machine_manifest.abi_profile_id = profile.id;
+    machine_manifest.pointer_width_bits = 64U;
+    machine_manifest.machine_accesses = {
+        expected_access(driver.function.key, primary_vptr_store, true, PcodeOpcode::store),
+        expected_access(driver.function.key, secondary_vptr_store, true, PcodeOpcode::store),
+        expected_access(driver.function.key, health_initialization_store, true, PcodeOpcode::store),
+        expected_access(driver.function.key, primary_vptr_load, false, PcodeOpcode::load),
+        expected_access(driver.function.key, primary_slot_load, false, PcodeOpcode::load),
+        expected_access(driver.function.key, secondary_vptr_load, false, PcodeOpcode::load),
+        expected_access(driver.function.key, secondary_slot_load, false, PcodeOpcode::load),
+        expected_access(primary_method.function.key, primary_method_entry + 1U, false, PcodeOpcode::load),
+        expected_access(health_method.function.key, complete_health_entry + 1U, false, PcodeOpcode::load),
+    };
+    machine_manifest.machine_calls = {
+        FixtureExpectedMachineCall{
+            FixtureOperationAnchor{driver.function.key, Address{AddressSpaceId{"ram"}, primary_call}, 0U},
+            GlobalDfgCallKind::indirect, std::nullopt},
+        FixtureExpectedMachineCall{
+            FixtureOperationAnchor{driver.function.key, Address{AddressSpaceId{"ram"}, secondary_call}, 0U},
+            GlobalDfgCallKind::indirect, std::nullopt},
+        FixtureExpectedMachineCall{
+            FixtureOperationAnchor{secondary_thunk.function.key,
+                                   Address{AddressSpaceId{"ram"}, secondary_thunk_entry + 2U}, 0U},
+            GlobalDfgCallKind::direct, complete_health_entry},
+    };
+    machine_manifest.fields = {
+        FixtureExpectedField{
+            FixtureOperationAnchor{health_method.function.key,
+                                   Address{AddressSpaceId{"ram"}, complete_health_entry + 1U}, 0U},
+            0x20, 8U, std::nullopt, false, SemanticEvidenceStrength::must},
+    };
+
+    const auto graph_batch = global_dfg->build_functions(inputs);
+    ASSERT_TRUE(graph_batch) << graph_batch.error().message;
+    ASSERT_EQ(graph_batch->size(), 4U);
+    std::vector<std::shared_ptr<const GlobalDfgLocalGraph>> graphs;
+    graphs.reserve(graph_batch->size());
+    for (const auto& graph : *graph_batch) {
+        ASSERT_TRUE(graph);
+        graphs.push_back(graph);
+    }
+    /// Finds exactly one fixture graph by its stable function identity, keeping addresses separate from local IDs.
+    /// @param function Input function identity whose completed local graph is required.
+    /// @return Immutable graph for the function, or null when batch construction omitted it.
+    /// @invariants The caller checks every required function explicitly before querying graph contents.
+    const auto graph_for = [&](const recode::core::FunctionKey& function)
+        -> std::shared_ptr<const GlobalDfgLocalGraph> {
+        const auto found = std::ranges::find_if(graphs, [&](const auto& graph) {
+            return graph->function == function;
+        });
+        return found == graphs.end() ? nullptr : *found;
+    };
+    const auto driver_graph = graph_for(driver.function.key);
+    const auto primary_method_graph = graph_for(primary_method.function.key);
+    const auto thunk_graph = graph_for(secondary_thunk.function.key);
+    const auto health_method_graph = graph_for(health_method.function.key);
+    ASSERT_NE(driver_graph, nullptr);
+    ASSERT_NE(primary_method_graph, nullptr);
+    ASSERT_NE(thunk_graph, nullptr);
+    ASSERT_NE(health_method_graph, nullptr);
+    const std::vector<FixtureOracleFunctionGraph> oracle_graphs{
+        {driver.function.key, driver_graph},
+        {primary_method.function.key, primary_method_graph},
+        {secondary_thunk.function.key, thunk_graph},
+        {health_method.function.key, health_method_graph},
+    };
+    ASSERT_TRUE(verify_fixture_machine_manifest(machine_manifest, oracle_graphs));
+
+    // Keep object bytes writable so call targets must use runtime STORE provenance instead of immutable-image closure.
+    // The two table regions remain read-only because their slot relocations are captured image facts.
+    std::vector<GlobalDfgMachineDataRegion> machine_data_regions{
+        GlobalDfgMachineDataRegion{Address{AddressSpaceId{"ram"}, complete_object_address},
+                                  std::vector<std::uint8_t>(0x28U, 0U), false, false, false},
+        GlobalDfgMachineDataRegion{Address{AddressSpaceId{"ram"}, primary_table_address},
+                                  std::vector<std::uint8_t>(0x10U, 0U), true, false, false},
+        GlobalDfgMachineDataRegion{Address{AddressSpaceId{"ram"}, secondary_table_address},
+                                  std::vector<std::uint8_t>(0x10U, 0U), true, false, false},
+    };
+    const std::vector<GlobalDfgMachineDataRelocation> machine_data_relocations{
+        {Address{AddressSpaceId{"ram"}, complete_object_address}, 8U,
+         Address{AddressSpaceId{"ram"}, primary_table_address}, 0, GlobalDfgRelocationKind::absolute},
+        {Address{AddressSpaceId{"ram"}, complete_object_address + 0x10U}, 8U,
+         Address{AddressSpaceId{"ram"}, secondary_table_address}, 0, GlobalDfgRelocationKind::absolute},
+        {Address{AddressSpaceId{"ram"}, primary_table_address}, 8U,
+         Address{AddressSpaceId{"ram"}, primary_method_entry}, 0, GlobalDfgRelocationKind::absolute},
+        {Address{AddressSpaceId{"ram"}, primary_table_address + 8U}, 8U,
+         Address{AddressSpaceId{"ram"}, primary_destroy_entry}, 0, GlobalDfgRelocationKind::absolute},
+        {Address{AddressSpaceId{"ram"}, secondary_table_address}, 8U,
+         Address{AddressSpaceId{"ram"}, secondary_thunk_entry}, 0, GlobalDfgRelocationKind::absolute},
+        {Address{AddressSpaceId{"ram"}, secondary_table_address + 8U}, 8U,
+         Address{AddressSpaceId{"ram"}, secondary_destroy_entry}, 0, GlobalDfgRelocationKind::absolute},
+    };
+    ASSERT_EQ(machine_data_regions.size(), 3U);
+    ASSERT_EQ(machine_data_relocations.size(), 6U);
+    EXPECT_FALSE(machine_data_regions.front().read_only);
+    EXPECT_FALSE(machine_data_regions.front().executable);
+    EXPECT_TRUE(std::ranges::all_of(machine_data_regions | std::views::drop(1), [](const auto& region) {
+        return region.read_only && !region.executable;
+    })) << "The writable complete-object image is separate from its immutable primary and secondary tables.";
+    const auto image_revision = global_dfg->replace_machine_data(machine_data_regions, machine_data_relocations);
+    ASSERT_TRUE(image_revision) << image_revision.error().message;
+
+    const auto model_result = service->build(*global_dfg, machine_manifest.case_id);
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    verify_fixture_semantic_manifest(machine_manifest, model, oracle_graphs);
+    EXPECT_EQ(model.machine_data_snapshot_version, *image_revision);
+    ASSERT_EQ(model.indirect_call_targets.size(), 2U);
+
+    /// Retrieves one resolved target fact by the exact CALLIND occurrence in the driver graph.
+    /// @param operation_id Driver-local operation identity for one callsite.
+    /// @return Matching target fact or the end iterator if dispatch analysis omitted the site.
+    /// @invariants Local operation IDs are translated to generation-wide occurrences before fact lookup.
+    const auto target_for_call = [&](GlobalDfgId operation_id) {
+        const auto occurrence = dispatch_model_occurrence(
+            model, driver.function.key, SemanticNodeKind::operation, operation_id);
+        // Keep a missing occurrence visible as an absent fact so the callsite-specific assertion diagnoses it.
+        if (!occurrence)
+            return model.indirect_call_targets.end();
+        return std::ranges::find(model.indirect_call_targets, *occurrence,
+                                 &SemanticIndirectCallTargetFact::call_occurrence);
+    };
+    const auto primary_call_operation = std::ranges::find_if(driver_graph->operations, [&](const auto& candidate) {
+        return candidate.instruction_address.offset == primary_call &&
+               candidate.low_pcode.opcode == PcodeOpcode::call_ind;
+    });
+    const auto secondary_call_operation = std::ranges::find_if(driver_graph->operations, [&](const auto& candidate) {
+        return candidate.instruction_address.offset == secondary_call &&
+               candidate.low_pcode.opcode == PcodeOpcode::call_ind;
+    });
+    ASSERT_NE(primary_call_operation, driver_graph->operations.end());
+    ASSERT_NE(secondary_call_operation, driver_graph->operations.end());
+    const auto primary_target_fact = target_for_call(primary_call_operation->id);
+    const auto secondary_target_fact = target_for_call(secondary_call_operation->id);
+    ASSERT_NE(primary_target_fact, model.indirect_call_targets.end());
+    ASSERT_NE(secondary_target_fact, model.indirect_call_targets.end());
+    ASSERT_EQ(primary_target_fact->candidate_entries.size(), 1U);
+    ASSERT_EQ(secondary_target_fact->candidate_entries.size(), 1U);
+    EXPECT_EQ(primary_target_fact->candidate_entries.front(),
+              (Address{AddressSpaceId{"ram"}, primary_method_entry}));
+    EXPECT_EQ(secondary_target_fact->candidate_entries.front(),
+              (Address{AddressSpaceId{"ram"}, secondary_thunk_entry}));
+    EXPECT_TRUE(primary_target_fact->residual_unknown);
+    EXPECT_TRUE(secondary_target_fact->residual_unknown);
+    ASSERT_EQ(primary_target_fact->image_read_indexes.size(), 2U);
+    ASSERT_EQ(secondary_target_fact->image_read_indexes.size(), 2U);
+    ASSERT_LT(primary_target_fact->image_read_indexes.front(), model.machine_data_reads.size());
+    ASSERT_LT(primary_target_fact->image_read_indexes.back(), model.machine_data_reads.size());
+    ASSERT_LT(secondary_target_fact->image_read_indexes.front(), model.machine_data_reads.size());
+    ASSERT_LT(secondary_target_fact->image_read_indexes.back(), model.machine_data_reads.size());
+    const auto primary_reads = std::array{
+        model.machine_data_reads[primary_target_fact->image_read_indexes.front()],
+        model.machine_data_reads[primary_target_fact->image_read_indexes.back()]};
+    const auto secondary_reads = std::array{
+        model.machine_data_reads[secondary_target_fact->image_read_indexes.front()],
+        model.machine_data_reads[secondary_target_fact->image_read_indexes.back()]};
+    EXPECT_EQ((std::set<std::uint64_t>{primary_reads[0].address.offset, primary_reads[1].address.offset}),
+              (std::set<std::uint64_t>{complete_object_address, primary_table_address}));
+    EXPECT_EQ((std::set<std::uint64_t>{secondary_reads[0].address.offset, secondary_reads[1].address.offset}),
+              (std::set<std::uint64_t>{complete_object_address + 0x10U, secondary_table_address}));
+    EXPECT_TRUE(std::ranges::any_of(primary_reads, [&](const auto& read) {
+        return read.address.offset == primary_table_address &&
+               read.resolution == SemanticMachineDataReadResolution::absolute_relocation;
+    })) << "The primary slot must be resolved from its distinct immutable table image.";
+    EXPECT_TRUE(std::ranges::any_of(secondary_reads, [&](const auto& read) {
+        return read.address.offset == secondary_table_address &&
+               read.resolution == SemanticMachineDataReadResolution::absolute_relocation;
+    })) << "The secondary slot must be resolved from its distinct immutable table image.";
+    EXPECT_TRUE(std::ranges::any_of(primary_reads, [&](const auto& read) {
+        return read.address.offset == complete_object_address &&
+               read.resolution == SemanticMachineDataReadResolution::unresolved;
+    })) << "The writable object's vfptr bytes remain mutable-image evidence; reaching STORE facts resolve the call.";
+    EXPECT_TRUE(std::ranges::any_of(secondary_reads, [&](const auto& read) {
+        return read.address.offset == complete_object_address + 0x10U &&
+               read.resolution == SemanticMachineDataReadResolution::unresolved;
+    })) << "The secondary vfptr is resolved from its constructor STORE, not an immutable-image assumption.";
+
+    const auto primary_store_op = std::ranges::find_if(driver_graph->operations, [&](const auto& candidate) {
+        return candidate.instruction_address.offset == primary_vptr_store &&
+               candidate.low_pcode.opcode == PcodeOpcode::store;
+    });
+    const auto secondary_store_op = std::ranges::find_if(driver_graph->operations, [&](const auto& candidate) {
+        return candidate.instruction_address.offset == secondary_vptr_store &&
+               candidate.low_pcode.opcode == PcodeOpcode::store;
+    });
+    const auto primary_load_op = std::ranges::find_if(driver_graph->operations, [&](const auto& candidate) {
+        return candidate.instruction_address.offset == primary_vptr_load &&
+               candidate.low_pcode.opcode == PcodeOpcode::load;
+    });
+    const auto secondary_load_op = std::ranges::find_if(driver_graph->operations, [&](const auto& candidate) {
+        return candidate.instruction_address.offset == secondary_vptr_load &&
+               candidate.low_pcode.opcode == PcodeOpcode::load;
+    });
+    ASSERT_NE(primary_store_op, driver_graph->operations.end());
+    ASSERT_NE(secondary_store_op, driver_graph->operations.end());
+    ASSERT_NE(primary_load_op, driver_graph->operations.end());
+    ASSERT_NE(secondary_load_op, driver_graph->operations.end());
+    const auto primary_store_occurrence = dispatch_model_occurrence(
+        model, driver.function.key, SemanticNodeKind::operation, primary_store_op->id);
+    const auto secondary_store_occurrence = dispatch_model_occurrence(
+        model, driver.function.key, SemanticNodeKind::operation, secondary_store_op->id);
+    const auto primary_load_occurrence = dispatch_model_occurrence(
+        model, driver.function.key, SemanticNodeKind::operation, primary_load_op->id);
+    const auto secondary_load_occurrence = dispatch_model_occurrence(
+        model, driver.function.key, SemanticNodeKind::operation, secondary_load_op->id);
+    ASSERT_TRUE(primary_store_occurrence);
+    ASSERT_TRUE(secondary_store_occurrence);
+    ASSERT_TRUE(primary_load_occurrence);
+    ASSERT_TRUE(secondary_load_occurrence);
+    EXPECT_TRUE(std::ranges::any_of(primary_target_fact->value_flow_edges, [&](const auto& edge) {
+        return edge.kind == SemanticIndirectCallFlowKind::memory_store_to_load &&
+               edge.source_occurrence == *primary_store_occurrence &&
+               edge.destination_occurrence == *primary_load_occurrence;
+    })) << "The primary CALLIND must retain its reaching primary-vfptr STORE.";
+    EXPECT_TRUE(std::ranges::any_of(secondary_target_fact->value_flow_edges, [&](const auto& edge) {
+        return edge.kind == SemanticIndirectCallFlowKind::memory_store_to_load &&
+               edge.source_occurrence == *secondary_store_occurrence &&
+               edge.destination_occurrence == *secondary_load_occurrence;
+    })) << "The secondary CALLIND must retain its separate +0x10 vfptr STORE.";
+
+    const auto thunk_call = std::ranges::find_if(thunk_graph->call_boundaries, [&](const auto& boundary) {
+        return boundary.direct_target == std::optional<std::uint64_t>{complete_health_entry};
+    });
+    ASSERT_NE(thunk_call, thunk_graph->call_boundaries.end());
+    const auto thunk_adjustment = std::ranges::find_if(thunk_graph->operations, [](const auto& candidate) {
+        return candidate.low_pcode.opcode == PcodeOpcode::int_sub && candidate.low_pcode.output.has_value();
+    });
+    const auto thunk_receiver_copy = std::ranges::find_if(thunk_graph->operations, [&](const auto& candidate) {
+        return candidate.instruction_address.offset == secondary_thunk_entry + 1U &&
+               candidate.low_pcode.opcode == PcodeOpcode::copy;
+    });
+    ASSERT_NE(thunk_adjustment, thunk_graph->operations.end());
+    ASSERT_NE(thunk_receiver_copy, thunk_graph->operations.end());
+    ASSERT_TRUE(thunk_receiver_copy->output);
+    const auto adjusted_complete_value = std::ranges::find_if(thunk_graph->values, [&](const auto& value) {
+        return value.defining_operation == thunk_adjustment->id;
+    });
+    const auto secondary_entry_value = std::ranges::find_if(thunk_graph->values, [](const auto& value) {
+        return value.kind == GlobalDfgValueKind::local_entry &&
+               value.storage == std::optional<StorageLocation>{storage("register", 0x08U, 8U)};
+    });
+    ASSERT_NE(adjusted_complete_value, thunk_graph->values.end());
+    ASSERT_NE(secondary_entry_value, thunk_graph->values.end());
+    const auto thunk_implementation_input = global_dfg->resolve_call_input(
+        thunk_call->id, GlobalDfgLocation{storage("register", 0x08U, 8U), false, {}});
+    ASSERT_TRUE(thunk_implementation_input) << thunk_implementation_input.error().message;
+    ASSERT_EQ(thunk_implementation_input->alternatives.size(), 1U);
+    EXPECT_EQ(thunk_implementation_input->alternatives.front().value.function,
+              std::optional<recode::core::FunctionKey>{secondary_thunk.function.key});
+    EXPECT_EQ(thunk_implementation_input->alternatives.front().value.value_id,
+              thunk_receiver_copy->output)
+        << "The call receives the thunk's RCX COPY result; its exact-bits edge must retain the computed pointer.";
+    const auto adjusted_occurrence = dispatch_model_occurrence(
+        model, secondary_thunk.function.key, SemanticNodeKind::value, adjusted_complete_value->id);
+    const auto copied_complete_occurrence = dispatch_model_occurrence(
+        model, secondary_thunk.function.key, SemanticNodeKind::value, *thunk_receiver_copy->output);
+    ASSERT_TRUE(adjusted_occurrence);
+    ASSERT_TRUE(copied_complete_occurrence);
+    EXPECT_TRUE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::exact_bits &&
+               relation.source_occurrence == *adjusted_occurrence &&
+               relation.destination_occurrence == *copied_complete_occurrence &&
+               relation.transformation == SemanticTransformationKind::exact_identity;
+    })) << "COPY preserves the result of `secondary_this - 0x10` exactly before the direct health call.";
+
+    const auto secondary_dispatch_boundary = std::ranges::find(
+        driver_graph->call_boundaries, secondary_call_operation->id, &GlobalDfgCallBoundary::operation);
+    ASSERT_NE(secondary_dispatch_boundary, driver_graph->call_boundaries.end());
+    const auto secondary_dispatch_input = global_dfg->resolve_call_input(
+        secondary_dispatch_boundary->id, GlobalDfgLocation{storage("register", 0x08U, 8U), false, {}});
+    ASSERT_TRUE(secondary_dispatch_input) << secondary_dispatch_input.error().message;
+    ASSERT_EQ(secondary_dispatch_input->alternatives.size(), 1U);
+    const auto secondary_receiver_operation = std::ranges::find_if(driver_graph->operations, [&](const auto& value) {
+        return value.instruction_address.offset == secondary_receiver_copy &&
+               value.low_pcode.opcode == PcodeOpcode::copy;
+    });
+    ASSERT_NE(secondary_receiver_operation, driver_graph->operations.end());
+    ASSERT_TRUE(secondary_receiver_operation->output);
+    EXPECT_EQ(secondary_dispatch_input->alternatives.front().value.function,
+              std::optional<recode::core::FunctionKey>{driver.function.key});
+    EXPECT_EQ(secondary_dispatch_input->alternatives.front().value.value_id,
+              secondary_receiver_operation->output)
+        << "The secondary thunk must receive the computed +0x10 view, not the complete-object pointer.";
+
+    const auto secondary_occurrence = dispatch_model_occurrence(
+        model, secondary_thunk.function.key, SemanticNodeKind::value, secondary_entry_value->id);
+    const auto complete_occurrence = dispatch_model_occurrence(
+        model, secondary_thunk.function.key, SemanticNodeKind::value, adjusted_complete_value->id);
+    ASSERT_TRUE(secondary_occurrence);
+    ASSERT_TRUE(complete_occurrence);
+    EXPECT_TRUE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::subobject &&
+               relation.source_occurrence == *complete_occurrence &&
+               relation.destination_occurrence == *secondary_occurrence &&
+               relation.byte_displacement == 0x10 &&
+               relation.transformation == SemanticTransformationKind::address_calculation;
+    })) << "The semantic view relation names the +0x10 secondary subobject from the complete-object origin.";
+    EXPECT_TRUE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::address_expression &&
+               relation.source_occurrence == *secondary_occurrence &&
+               relation.destination_occurrence == *complete_occurrence &&
+               relation.byte_displacement == -0x10 &&
+               relation.transformation == SemanticTransformationKind::address_calculation;
+    })) << "The arithmetic route retains the signed `secondary_this - 0x10` displacement.";
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::exact_bits &&
+               ((relation.source_occurrence == *secondary_occurrence &&
+                 relation.destination_occurrence == *complete_occurrence) ||
+                (relation.source_occurrence == *complete_occurrence &&
+                 relation.destination_occurrence == *secondary_occurrence));
+    })) << "The secondary and complete-object pointers are related views, not equal pointer bits.";
+
+    const auto health_load = std::ranges::find_if(health_method_graph->memory_accesses, [](const auto& access) {
+        return !access.is_write && access.size_bytes == 8U;
+    });
+    ASSERT_NE(health_load, health_method_graph->memory_accesses.end());
+    const auto health_load_occurrence = dispatch_model_occurrence(
+        model, health_method.function.key, SemanticNodeKind::operation, health_load->operation);
+    ASSERT_TRUE(health_load_occurrence);
+    const auto health_field = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& field) {
+        return field.operation_occurrence == *health_load_occurrence;
+    });
+    ASSERT_NE(health_field, model.fields.end());
+    EXPECT_EQ(health_field->byte_offset, 0x20);
+    EXPECT_EQ(health_field->access_width_bytes, 8U);
+    EXPECT_FALSE(health_field->is_write);
+    EXPECT_NE(health_field->byte_offset, 0x10)
+        << "The implementation's health field is relative to complete_this, not the secondary-base origin.";
+
+    const auto secondary_view_definition = std::ranges::find_if(
+        driver_graph->operations, [&](const auto& candidate) {
+            return candidate.instruction_address.offset == secondary_view_definition_address &&
+                   candidate.low_pcode.opcode == PcodeOpcode::int_add;
+        });
+    ASSERT_NE(secondary_view_definition, driver_graph->operations.end());
+    const auto secondary_value = std::ranges::find_if(driver_graph->values, [&](const auto& value) {
+        return value.defining_operation == secondary_view_definition->id;
+    });
+    ASSERT_NE(secondary_value, driver_graph->values.end());
+    const auto adjusted_value = std::ranges::find_if(thunk_graph->values, [&](const auto& value) {
+        return value.defining_operation == thunk_adjustment->id;
+    });
+    ASSERT_NE(adjusted_value, thunk_graph->values.end());
+    const auto value_flow_origins = std::vector<GlobalDfgValueFlowOrigin>{
+        {secondary_thunk.function.key, adjusted_value->id, thunk_graph->graph_version, {{0U, 64U}}},
+    };
+    const auto health_value = std::ranges::find_if(health_method_graph->values, [&](const auto& value) {
+        return value.defining_operation == health_load->operation;
+    });
+    ASSERT_NE(health_value, health_method_graph->values.end());
+    const std::vector<GlobalDfgSliceOrigin> traversal_origins{
+        {driver.function.key, secondary_value->id, false, driver_graph->graph_version},
+        {secondary_thunk.function.key, adjusted_value->id, false, thunk_graph->graph_version},
+        {health_method.function.key, health_value->id, false, health_method_graph->graph_version},
+    };
+    const std::string driver_source_oracle =
+        "struct fx_PrimaryImage { void **vptr; unsigned long long id; }; // size 0x10\n"
+        "struct fx_SecondaryImage { void **vptr; unsigned int faction; unsigned int pad; }; // size 0x10\n"
+        "struct fx_MIEnemyImage { fx_PrimaryImage primary; fx_SecondaryImage secondary; "
+        "unsigned long long health; }; // health +0x20\n"
+        "struct fx_PrimaryTable { codeptr get_id; codeptr destroy; };\n"
+        "struct fx_SecondaryTable { codeptr get_health_thunk; codeptr destroy_thunk; };\n"
+        "void fx_mi_driver(fx_MIEnemyImage *p) {\n"
+        "    write64((addr)p + 0x00, VT_MI_PRIMARY);\n"
+        "    write64((addr)p + 0x10, VT_MI_SECONDARY);\n"
+        "    write64((addr)p + 0x20, 200);\n"
+        "    call_indirect(read64(read64((addr)p + 0x00) + 0x00), p);\n"
+        "    fx_SecondaryImage *s = (fx_SecondaryImage *)((addr)p + 0x10);\n"
+        "    call_indirect(read64(read64((addr)s + 0x00) + 0x00), s);\n"
+        "}\n";
+    const std::vector<SemanticReportFunction> report_functions{
+        {driver, driver_graph, driver_source_oracle, machine_data_regions, machine_data_relocations},
+        {primary_method, primary_method_graph,
+         "u64 fx_enemy_get_id(fx_MIEnemyImage *complete_this) {\n"
+         "    return read64((addr)complete_this + 0x08);\n"
+         "}"},
+        {secondary_thunk, thunk_graph,
+         "u64 fx_enemy_secondary_get_health_thunk(fx_SecondaryImage *secondary_this) {\n"
+         "    fx_MIEnemyImage *complete_this = (fx_MIEnemyImage *)((addr)secondary_this - 0x10);\n"
+         "    return fx_enemy_get_health(complete_this);\n"
+         "}"},
+        {health_method, health_method_graph,
+         "u64 fx_enemy_get_health(fx_MIEnemyImage *complete_this) {\n"
+         "    return read64((addr)complete_this + 0x20);\n"
+         "}"},
+    };
+    verify_semantic_reports(
+        *global_dfg, "S2_6SecondaryVfptrAdjustsToCompleteObject",
+        "A complete object has primary and secondary vfptr locations at +0x00 and +0x10. The secondary table "
+        "selects an adjusting thunk that subtracts 0x10 from its receiver before the shared implementation reads "
+        "health at complete-object offset +0x20.",
+        report_functions, model,
+        {"Two independent vptr STORE/LOAD routes select the primary method and the secondary adjusting thunk.",
+         "The secondary indirect-call receiver is the complete-object address plus 0x10; the thunk's direct callee "
+         "receives its computed complete-object pointer.",
+         "The health LOAD is recorded at +0x20 from the rebased complete-object origin."},
+        {"Both image-backed table resolutions retain residual unknown targets because the captured relocations do "
+         "not prove the runtime call set exhaustive."},
+        {"The primary and secondary vfptr fields are treated as one pointer field or one table identity.",
+         "The secondary view and the complete object are joined by ExactBits or assigned separate allocation roots "
+         "because the thunk adjusts the pointer.",
+         "The complete-object health LOAD is attributed unconditionally to secondary-relative offset +0x10."},
+        value_flow_origins, traversal_origins,
+        {"The Low P-code driver combines constructor stores and both callsites so each table LOAD has an exact local "
+         "reaching STORE.",
+         "The table images are explicit read-only relocation data; source names and class declarations occur only in "
+         "the report oracle.",
+         "The signed `this - 0x10` operation records a secondary-to-complete address adjustment, not pointer-bit "
+         "identity or a second allocation."});
+}
+
 /// Verifies a covariant return is adjusted only on its non-null path and remains matched to the caller's field read.
 /// The oracle uses two direct calls and a real zero test so an unconditional pointer addition or cross-call return
 /// would violate an explicit machine-backed assertion.

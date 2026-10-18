@@ -47,8 +47,12 @@ documentation-only oracles and are never passed to the analyzer.
   Their paired raw graph reports are under [reports/global_dfg/control_flow/](reports/global_dfg/control_flow/).
   The S2.6 multiple-inheritance fixture gives one object separate primary and secondary vptr relocations, resolves both
   `CALLIND` paths, follows the secondary receiver through a `this - 0x10` thunk, and requires the complete-object
-  `health + 0x20` read. Its model report distinguishes the may-strength `SubobjectAt(+0x10)` route from exact pointer
-  identity, and the paired raw Global DFG report includes the traversal across the secondary call and thunk.
+  `health + 0x20` read. Writable object bytes remain unresolved image evidence while each vptr LOAD keeps its exact
+  reaching STORE and table-slot relocation. The model report distinguishes the may-strength `SubobjectAt(+0x10)` route
+  from exact pointer identity and marks the secondary-relative `+0x10` field as a call-context projection, not an
+  unconditional field of a separate type. See [S2_6SecondaryVfptrAdjustsToCompleteObject](reports/semantic_model/S2_6SecondaryVfptrAdjustsToCompleteObject.md)
+  and its paired [raw Global DFG report](reports/global_dfg/control_flow/S2_6SecondaryVfptrAdjustsToCompleteObject.md),
+  which includes the traversal across the secondary call and thunk.
   The
   hypothesis case keeps raw observations beside client proposals, checks input-order stability and stale-reference
   rejection, and verifies that removing the active set restores machine-only model identity.

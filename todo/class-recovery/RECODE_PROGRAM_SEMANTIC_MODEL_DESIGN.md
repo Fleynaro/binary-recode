@@ -1051,6 +1051,19 @@ and [raw Global DFG report](../../services/class-recovery/tests/reports/global_d
 show the separate callsite routes and their shared image target. Focused snapshot rewrite and full Class Recovery
 verification both passed, including Mermaid parsing. This closes the S2.5 fixture gate; S2.6 and later remain required.
 
+S2.6 is covered by
+[RebasesSecondaryReceiverToCompleteObjectBeforeFieldAccess](../../services/class-recovery/tests/class_recovery_dispatch_integration_tests.cppm).
+The driver stores separate primary and secondary vfptrs at complete-object offsets `+0x00` and `+0x10`; each
+indirect call retains its own reaching STORE, immutable table-slot relocation, and residual unknown target. The
+secondary route passes the `+0x10` view to a thunk that computes `this - 0x10` before calling the health method.
+The model records `SubobjectAt(+0x10)` and the signed inverse address expression without an `ExactBits` relation or a
+separate-allocation claim. The health LOAD remains canonically at complete-object `+0x20`; its caller-relative
+secondary-view row is explicitly a may-strength call-context projection with delta `-0x10`, not an unconditional
+field declaration on another type. The paired [semantic-model report](../../services/class-recovery/tests/reports/semantic_model/S2_6SecondaryVfptrAdjustsToCompleteObject.md)
+and [raw Global DFG report](../../services/class-recovery/tests/reports/global_dfg/control_flow/S2_6SecondaryVfptrAdjustsToCompleteObject.md)
+show the target routes, adjustment, field evidence, and traversal. Focused REWRITE and full Class Recovery VERIFY
+both passed, including Mermaid parsing. This closes the S2.6 fixture gate; S2.7 and later remain required.
+
 ### 17.3 S3: adversarial paths
 
 | Case | Required positive result | Required negative/uncertainty result |
