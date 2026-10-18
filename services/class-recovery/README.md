@@ -22,6 +22,8 @@ intended to support later type and semantic-tag consumers as well.
 - [Tests](tests/README.md) document unit and whole-program fixture coverage. The S1.11 affine-array case combines a
   16-byte shift-scaled record, an exact strength-reduced 20-byte stride, a wrapped-shift negative case, a
   two-dimensional grid, and count-guarded SOA lanes; its paired reports show traversals through each address route.
+  The S1.12 packed-memory case preserves unaligned/overlapping byte spans, transparent bit extraction, and
+  branch-specific float-versus-integer views without choosing a source union layout.
 - [Parent services directory](../README.md) owns CMake service registration and shared build dependencies.
 - [Global DFG](../global_dfg/README.md) owns Low P-code graph construction, CFG/SSA, and interprocedural traversal.
 - [CMake target](CMakeLists.txt) defines ReCode::ClassRecovery; [build.bat](build.bat) selects the focused

@@ -65,7 +65,13 @@ documentation-only oracles and are never passed to the analyzer.
 - [class_recovery_packed_integration_tests.cppm](class_recovery_packed_integration_tests.cppm) verifies an eight-byte
   memory copy alongside two exact four-byte SUBPIECE lanes, computed float/integer uses, and a later four-byte read.
   Its semantic report keeps the physical copy width visible while mapping the logical lane ranges; the companion raw
-  Global DFG report records both transparent traversals.
+  Global DFG report records both transparent traversals. Its S1.12 case adds a little-endian packed-wire reader with
+  an unaligned +1/2B read, adjacent byte/dword reads, an overlapping +0/8B read, and a flags extraction at bits
+  [2,5). A second function reads one +0/8B floating value or two +0/4B and +4/4B integer lanes under complete
+  mutually exclusive guards. The test requires every byte span and use route to remain visible and rejects a
+  source-level union/SameType conclusion; see the paired
+  [semantic report](reports/semantic_model/PackedUnalignedOverlapRetainsByteSpans.md) and
+  [raw graph report](reports/global_dfg/bitfields/PackedUnalignedOverlapRetainsByteSpans.md).
 - [class_recovery_dispatch_integration_tests.cppm](class_recovery_dispatch_integration_tests.cppm) verifies a
   covariant pointer return through a secondary-base thunk. The non-null path receives the `+0x10` view adjustment,
   the null path reaches the merge unchanged, and the caller's `+0x08` field read is traced from the thunk result.
