@@ -2946,6 +2946,436 @@ TEST(ClassRecoveryDispatchIntegration, NewMayTargetInvalidatesGuarantee) {
          "must-current discriminator certificate after dispatch."});
 }
 
+/// Verifies that two identity-call results independently reach their own image-backed vptr and virtual method.
+/// The caller keeps both returned addresses live across both calls, then performs one indirect dispatch through
+/// each result. The exact call resolutions, target facts, and forward value-flow routes jointly detect accidental
+/// cross-return or cross-receiver binding.
+TEST(ClassRecoveryDispatchIntegration, ReturnedPointersReachTheirMatchedVirtualDispatches) {
+    recode::runtime::telemetry::SpanCaptureScope spans;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    const auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    const auto& profile = **profile_result;
+
+    constexpr std::uint64_t bridge_entry = 0xd94000U;
+    constexpr std::uint64_t vehicle_method_entry = 0xd94100U;
+    constexpr std::uint64_t ped_method_entry = 0xd94200U;
+    constexpr std::uint64_t caller_entry = 0xd94300U;
+    constexpr std::uint64_t vehicle_object = 0x8b0000U;
+    constexpr std::uint64_t ped_object = 0x8b0100U;
+    constexpr std::uint64_t vehicle_vtable = 0x8b1000U;
+    constexpr std::uint64_t ped_vtable = 0x8b1100U;
+    const std::string bridge_name{"return_virtual_receiver"};
+    const std::string vehicle_method_name{"vehicle_virtual_update"};
+    const std::string ped_method_name{"ped_virtual_update"};
+    const std::string caller_name{"dispatch_returned_receivers"};
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto rax = storage("register", 0U, 8U);
+
+    // The bridge has one static RAX producer; each call boundary must bind it to a different caller effect.
+    auto bridge = function_input(bridge_name, "ram", bridge_entry, {
+        one_operation_instruction(bridge_name, "ram", bridge_entry,
+            operation(PcodeOpcode::copy, rax, {rcx})),
+        one_operation_instruction(bridge_name, "ram", bridge_entry + 1U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+    bridge.calling_convention_profile = profile;
+
+    /// Builds one candidate method whose field shape proves which receiver context reached its body.
+    /// @param method_name Stable function name retained in the graph and generated reports.
+    /// @param entry Exact function entry selected by one immutable vtable slot relocation.
+    /// @param field_offset Receiver-relative payload offset that distinguishes the selected method.
+    /// @param field_width Physical width of the method's payload read in bytes.
+    /// @return Low-P-code method body that reads its selected field and returns the loaded payload in RAX.
+    /// @pre The Microsoft x64 profile describes RCX as the explicit receiver and RAX as the result register.
+    /// @post The method body contains no source type metadata; its field evidence comes only from the address chain.
+    const auto make_method = [&](std::string method_name, std::uint64_t entry,
+                                 std::uint64_t field_offset, std::uint32_t field_width) {
+        const auto field_address = storage("unique", entry + 0x100U, 8U);
+        const auto field_value = storage("unique", entry + 0x108U, field_width);
+        auto method = function_input(method_name, "ram", entry, {
+            one_operation_instruction(method_name, "ram", entry,
+                operation(PcodeOpcode::int_add, field_address,
+                          {rcx, storage("const", field_offset, 8U)})),
+            one_operation_instruction(method_name, "ram", entry + 1U,
+                operation(PcodeOpcode::load, field_value,
+                          {storage("const", 1U, 8U), field_address}, memory_space("ram"))),
+            one_operation_instruction(method_name, "ram", entry + 2U,
+                operation(PcodeOpcode::copy, rax, {field_value})),
+            one_operation_instruction(method_name, "ram", entry + 3U,
+                operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+        });
+        method.calling_convention_profile = profile;
+        return method;
+    };
+    auto vehicle_method = make_method(vehicle_method_name, vehicle_method_entry, 0x10U, 8U);
+    auto ped_method = make_method(ped_method_name, ped_method_entry, 0x18U, 4U);
+
+    const auto saved_vehicle = storage("register", 0x30U, 8U);
+    const auto saved_ped = storage("register", 0x38U, 8U);
+    const auto vehicle_vptr_address = storage("unique", caller_entry + 0x100U, 8U);
+    const auto vehicle_vptr = storage("unique", caller_entry + 0x108U, 8U);
+    const auto vehicle_slot_address = storage("unique", caller_entry + 0x110U, 8U);
+    const auto vehicle_target = storage("unique", caller_entry + 0x118U, 8U);
+    const auto ped_vptr_address = storage("unique", caller_entry + 0x120U, 8U);
+    const auto ped_vptr = storage("unique", caller_entry + 0x128U, 8U);
+    const auto ped_slot_address = storage("unique", caller_entry + 0x130U, 8U);
+    const auto ped_target = storage("unique", caller_entry + 0x138U, 8U);
+    auto caller = function_input(caller_name, "ram", caller_entry, {
+        one_operation_instruction(caller_name, "ram", caller_entry,
+            operation(PcodeOpcode::copy, rcx, {storage("const", vehicle_object, 8U)})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 1U,
+            operation(PcodeOpcode::call, std::nullopt, {storage("const", bridge_entry, 8U)})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 2U,
+            operation(PcodeOpcode::copy, saved_vehicle, {rax})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 3U,
+            operation(PcodeOpcode::copy, rcx, {storage("const", ped_object, 8U)})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 4U,
+            operation(PcodeOpcode::call, std::nullopt, {storage("const", bridge_entry, 8U)})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 5U,
+            operation(PcodeOpcode::copy, saved_ped, {rax})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 6U,
+            operation(PcodeOpcode::copy, rcx, {saved_vehicle})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 7U,
+            operation(PcodeOpcode::int_add, vehicle_vptr_address, {rcx, storage("const", 0U, 8U)})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 8U,
+            operation(PcodeOpcode::load, vehicle_vptr,
+                      {storage("const", 1U, 8U), vehicle_vptr_address}, memory_space("ram"))),
+        one_operation_instruction(caller_name, "ram", caller_entry + 9U,
+            operation(PcodeOpcode::int_add, vehicle_slot_address,
+                      {vehicle_vptr, storage("const", 0x08U, 8U)})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 10U,
+            operation(PcodeOpcode::load, vehicle_target,
+                      {storage("const", 1U, 8U), vehicle_slot_address}, memory_space("ram"))),
+        one_operation_instruction(caller_name, "ram", caller_entry + 11U,
+            operation(PcodeOpcode::call_ind, std::nullopt, {vehicle_target}),
+            recode::core::FlowInfo{recode::core::FlowKind::indirect_call, std::nullopt,
+                                   vehicle_target, true, false}),
+        one_operation_instruction(caller_name, "ram", caller_entry + 12U,
+            operation(PcodeOpcode::copy, rcx, {saved_ped})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 13U,
+            operation(PcodeOpcode::int_add, ped_vptr_address, {rcx, storage("const", 0U, 8U)})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 14U,
+            operation(PcodeOpcode::load, ped_vptr,
+                      {storage("const", 1U, 8U), ped_vptr_address}, memory_space("ram"))),
+        one_operation_instruction(caller_name, "ram", caller_entry + 15U,
+            operation(PcodeOpcode::int_add, ped_slot_address, {ped_vptr, storage("const", 0x08U, 8U)})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 16U,
+            operation(PcodeOpcode::load, ped_target,
+                      {storage("const", 1U, 8U), ped_slot_address}, memory_space("ram"))),
+        one_operation_instruction(caller_name, "ram", caller_entry + 17U,
+            operation(PcodeOpcode::call_ind, std::nullopt, {ped_target}),
+            recode::core::FlowInfo{recode::core::FlowKind::indirect_call, std::nullopt,
+                                   ped_target, true, false}),
+        one_operation_instruction(caller_name, "ram", caller_entry + 18U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+    caller.calling_convention_profile = profile;
+
+    const auto bridge_graph = global_dfg->build_function(bridge);
+    const auto vehicle_method_graph = global_dfg->build_function(vehicle_method);
+    const auto ped_method_graph = global_dfg->build_function(ped_method);
+    const auto caller_graph = global_dfg->build_function(caller);
+    ASSERT_TRUE(bridge_graph) << bridge_graph.error().message;
+    ASSERT_TRUE(vehicle_method_graph) << vehicle_method_graph.error().message;
+    ASSERT_TRUE(ped_method_graph) << ped_method_graph.error().message;
+    ASSERT_TRUE(caller_graph) << caller_graph.error().message;
+
+    const std::vector<GlobalDfgMachineDataRegion> image_regions{
+        GlobalDfgMachineDataRegion{Address{AddressSpaceId{"ram"}, vehicle_object},
+                                   std::vector<std::uint8_t>(0x20U, 0U), true, false, false},
+        GlobalDfgMachineDataRegion{Address{AddressSpaceId{"ram"}, ped_object},
+                                   std::vector<std::uint8_t>(0x20U, 0U), true, false, false},
+        GlobalDfgMachineDataRegion{Address{AddressSpaceId{"ram"}, vehicle_vtable},
+                                   std::vector<std::uint8_t>(0x10U, 0U), true, false, false},
+        GlobalDfgMachineDataRegion{Address{AddressSpaceId{"ram"}, ped_vtable},
+                                   std::vector<std::uint8_t>(0x10U, 0U), true, false, false}};
+    const std::vector<GlobalDfgMachineDataRelocation> image_relocations{
+        {Address{AddressSpaceId{"ram"}, vehicle_object}, 8U,
+         Address{AddressSpaceId{"ram"}, vehicle_vtable}, 0, GlobalDfgRelocationKind::absolute},
+        {Address{AddressSpaceId{"ram"}, ped_object}, 8U,
+         Address{AddressSpaceId{"ram"}, ped_vtable}, 0, GlobalDfgRelocationKind::absolute},
+        {Address{AddressSpaceId{"ram"}, vehicle_vtable + 0x08U}, 8U,
+         Address{AddressSpaceId{"ram"}, vehicle_method_entry}, 0, GlobalDfgRelocationKind::absolute},
+        {Address{AddressSpaceId{"ram"}, ped_vtable + 0x08U}, 8U,
+         Address{AddressSpaceId{"ram"}, ped_method_entry}, 0, GlobalDfgRelocationKind::absolute}};
+    const auto image_revision = global_dfg->replace_machine_data(image_regions, image_relocations);
+    ASSERT_TRUE(image_revision) << image_revision.error().message;
+
+    const auto model_result = service->build(*global_dfg, "s2-3-returned-pointer-dispatch-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    ASSERT_EQ((*caller_graph)->call_boundaries.size(), 4U);
+    const std::array<const GlobalDfgCallBoundary*, 2U> direct_calls{
+        &(*caller_graph)->call_boundaries[0], &(*caller_graph)->call_boundaries[1]};
+    const std::array<const GlobalDfgCallBoundary*, 2U> indirect_calls{
+        &(*caller_graph)->call_boundaries[2], &(*caller_graph)->call_boundaries[3]};
+    EXPECT_EQ(direct_calls[0]->kind, GlobalDfgCallKind::direct);
+    EXPECT_EQ(direct_calls[1]->kind, GlobalDfgCallKind::direct);
+    EXPECT_EQ(direct_calls[0]->direct_target, std::optional<std::uint64_t>{bridge_entry});
+    EXPECT_EQ(direct_calls[1]->direct_target, std::optional<std::uint64_t>{bridge_entry});
+    EXPECT_EQ(indirect_calls[0]->kind, GlobalDfgCallKind::indirect);
+    EXPECT_EQ(indirect_calls[1]->kind, GlobalDfgCallKind::indirect);
+
+    /// Resolves the exact caller-side CALL effect for one ABI return register and call boundary.
+    /// @param call Direct bridge call whose RAX effect must remain unique to its static callsite.
+    /// @return Iterator to that call's RAX effect value, or caller_graph.values.end() if absent.
+    /// @pre call belongs to the already-built caller graph.
+    const auto return_effect_for = [&](const GlobalDfgCallBoundary& call) {
+        return std::ranges::find_if((*caller_graph)->values, [&](const GlobalDfgValue& value) {
+            return value.kind == GlobalDfgValueKind::call_effect && value.call_site == call.id &&
+                   value.storage == rax;
+        });
+    };
+    const auto vehicle_return_effect = return_effect_for(*direct_calls[0]);
+    const auto ped_return_effect = return_effect_for(*direct_calls[1]);
+    ASSERT_NE(vehicle_return_effect, (*caller_graph)->values.end());
+    ASSERT_NE(ped_return_effect, (*caller_graph)->values.end());
+    EXPECT_NE(vehicle_return_effect->id, ped_return_effect->id)
+        << "The same bridge RAX definition must instantiate as separate caller-side return effects.";
+
+    const auto vehicle_return = global_dfg->resolve_call_output(
+        direct_calls[0]->id, GlobalDfgLocation{rax, false, {}});
+    const auto ped_return = global_dfg->resolve_call_output(
+        direct_calls[1]->id, GlobalDfgLocation{rax, false, {}});
+    ASSERT_TRUE(vehicle_return) << vehicle_return.error().message;
+    ASSERT_TRUE(ped_return) << ped_return.error().message;
+    ASSERT_EQ(vehicle_return->alternatives.size(), 1U);
+    ASSERT_EQ(ped_return->alternatives.size(), 1U);
+    EXPECT_FALSE(vehicle_return->has_unresolved_remainder) << vehicle_return->incomplete_reason;
+    EXPECT_FALSE(ped_return->has_unresolved_remainder) << ped_return->incomplete_reason;
+    EXPECT_EQ(vehicle_return->alternatives.front().value.function,
+              std::optional<recode::core::FunctionKey>{bridge.function.key});
+    EXPECT_EQ(ped_return->alternatives.front().value.function,
+              std::optional<recode::core::FunctionKey>{bridge.function.key});
+    EXPECT_EQ(vehicle_return->alternatives.front().value.value_id,
+              ped_return->alternatives.front().value.value_id)
+        << "Both caller effects must map to the bridge's one static RCX-to-RAX copy.";
+
+    /// Finds one durable indirect-target fact using the exact CALLIND operation occurrence.
+    /// @param call Caller boundary representing one vtable call reached from a returned pointer.
+    /// @return Matching target fact or the model's end iterator if no discovery was recorded.
+    /// @pre call is one of the caller's indirect boundaries and model was built from this graph snapshot.
+    const auto target_fact_for = [&](const GlobalDfgCallBoundary& call) {
+        const auto occurrence = dispatch_model_occurrence(
+            model, caller.function.key, SemanticNodeKind::operation, call.operation);
+        if (!occurrence)
+            return model.indirect_call_targets.end();
+        return std::ranges::find(model.indirect_call_targets, *occurrence,
+                                 &SemanticIndirectCallTargetFact::call_occurrence);
+    };
+    const auto vehicle_target_fact = target_fact_for(*indirect_calls[0]);
+    const auto ped_target_fact = target_fact_for(*indirect_calls[1]);
+    ASSERT_NE(vehicle_target_fact, model.indirect_call_targets.end());
+    ASSERT_NE(ped_target_fact, model.indirect_call_targets.end());
+    ASSERT_EQ(vehicle_target_fact->candidate_entries.size(), 1U);
+    ASSERT_EQ(ped_target_fact->candidate_entries.size(), 1U);
+    EXPECT_EQ(vehicle_target_fact->candidate_entries.front(),
+              (Address{AddressSpaceId{"ram"}, vehicle_method_entry}));
+    EXPECT_EQ(ped_target_fact->candidate_entries.front(), (Address{AddressSpaceId{"ram"}, ped_method_entry}));
+    EXPECT_TRUE(vehicle_target_fact->residual_unknown);
+    EXPECT_TRUE(ped_target_fact->residual_unknown);
+    ASSERT_EQ(vehicle_target_fact->candidate_function_indexes.size(), 1U);
+    ASSERT_EQ(ped_target_fact->candidate_function_indexes.size(), 1U);
+    EXPECT_EQ(model.functions[vehicle_target_fact->candidate_function_indexes.front()].function,
+              vehicle_method.function.key);
+    EXPECT_EQ(model.functions[ped_target_fact->candidate_function_indexes.front()].function, ped_method.function.key);
+
+    // Feed the class-recovery discoveries back into Global DFG as open target sets. This models the intended
+    // iterative pipeline: candidate ABI facts can explain preserved registers, while residual targets remain open.
+    const auto feedback_revision = global_dfg->replace_analysis_call_targets(
+        "s2-3-returned-pointer-dispatch-v1",
+        {{indirect_calls[0]->id, {vehicle_method.function.key}, {}, true},
+         {indirect_calls[1]->id, {ped_method.function.key}, {}, true}});
+    ASSERT_TRUE(feedback_revision);
+    const auto vehicle_feedback = global_dfg->get_call_targets(indirect_calls[0]->id);
+    const auto ped_feedback = global_dfg->get_call_targets(indirect_calls[1]->id);
+    ASSERT_TRUE(vehicle_feedback) << vehicle_feedback.error().message;
+    ASSERT_TRUE(ped_feedback) << ped_feedback.error().message;
+    EXPECT_TRUE(vehicle_feedback->explicit_overlay);
+    EXPECT_TRUE(ped_feedback->explicit_overlay);
+    EXPECT_TRUE(vehicle_feedback->residual_unknown);
+    EXPECT_TRUE(ped_feedback->residual_unknown);
+    EXPECT_EQ(vehicle_feedback->functions, (std::vector<recode::core::FunctionKey>{vehicle_method.function.key}));
+    EXPECT_EQ(ped_feedback->functions, (std::vector<recode::core::FunctionKey>{ped_method.function.key}));
+
+    // Refresh the semantic model after target publication so report queries pin the same coherent revision.
+    const auto feedback_model_result = service->build(*global_dfg, "s2-3-returned-pointer-dispatch-feedback-v1");
+    ASSERT_TRUE(feedback_model_result) << feedback_model_result.error().message;
+    const auto& feedback_model = **feedback_model_result;
+
+    /// Locates the exact canonical CALLIND operation associated with one local call boundary.
+    /// @param call Boundary whose operation identity is already pinned to caller_graph.
+    /// @return Operation iterator, or caller_graph.operations.end() if the graph lost that boundary's operation.
+    /// @pre call was read from caller_graph.call_boundaries.
+    const auto indirect_operation_for = [&](const GlobalDfgCallBoundary& call) {
+        return std::ranges::find((*caller_graph)->operations, call.operation, &GlobalDfgOperation::id);
+    };
+    const auto vehicle_dispatch = indirect_operation_for(*indirect_calls[0]);
+    const auto ped_dispatch = indirect_operation_for(*indirect_calls[1]);
+    ASSERT_NE(vehicle_dispatch, (*caller_graph)->operations.end());
+    ASSERT_NE(ped_dispatch, (*caller_graph)->operations.end());
+    ASSERT_EQ(vehicle_dispatch->inputs.size(), 1U);
+    ASSERT_EQ(ped_dispatch->inputs.size(), 1U);
+    const GlobalDfgNodeRef vehicle_target_value_ref{
+        caller.function.key, (*caller_graph)->graph_version, vehicle_dispatch->inputs.front(), false};
+    const GlobalDfgNodeRef ped_target_value_ref{
+        caller.function.key, (*caller_graph)->graph_version, ped_dispatch->inputs.front(), false};
+
+    // Address dependencies are enabled because the returned receiver selects which object memory a LOAD observes.
+    GlobalDfgValueFlowPolicy returned_receiver_flow_policy;
+    returned_receiver_flow_policy.include_address_dependencies = true;
+    const auto vehicle_flow = global_dfg->forward_value_flow(
+        GlobalDfgValueFlowOrigin{caller.function.key, vehicle_return_effect->id,
+                                 (*caller_graph)->graph_version, {}}, returned_receiver_flow_policy);
+    const auto ped_flow = global_dfg->forward_value_flow(
+        GlobalDfgValueFlowOrigin{caller.function.key, ped_return_effect->id,
+                                 (*caller_graph)->graph_version, {}}, returned_receiver_flow_policy);
+    /// Formats one caller-local range route so a failed destination assertion identifies its last reached value.
+    /// @param flow Traversal result whose endpoint coverage is being diagnosed.
+    /// @return Bounded operation/value labels and the service's first frontier reason.
+    /// @pre Every returned node is expected to belong to the already-built caller graph.
+    const auto flow_summary = [&](const GlobalDfgValueFlowResult& flow) {
+        std::string summary = "states=" + std::to_string(flow.visited_states) +
+                              ", transitions=" + std::to_string(flow.transitions.size()) +
+                              ", incomplete=" + flow.incomplete_reason + ", nodes=";
+        for (const auto& node : flow.nodes) {
+            if (node.is_operation) {
+                const auto operation = std::ranges::find((*caller_graph)->operations, node.id,
+                                                         &GlobalDfgOperation::id);
+                if (operation != (*caller_graph)->operations.end())
+                    summary += " O" + std::to_string(node.id) + ":" +
+                               std::string{recode::core::pcode_opcode_name(operation->low_pcode.opcode)} + ";";
+            } else {
+                const auto reached = std::ranges::find((*caller_graph)->values, node.id, &GlobalDfgValue::id);
+                if (reached != (*caller_graph)->values.end())
+                    summary += " V" + std::to_string(node.id) + ":kind=" +
+                               std::to_string(static_cast<unsigned>(reached->kind)) + ":" +
+                               (reached->storage ? reached->storage->space.name() + ":" +
+                                                       std::to_string(reached->storage->offset)
+                                                 : std::string{"no-storage"}) + ";";
+            }
+        }
+        return summary;
+    };
+    EXPECT_TRUE(std::ranges::find(vehicle_flow.nodes, vehicle_target_value_ref) != vehicle_flow.nodes.end())
+        << "The first call's returned pointer must reach the vehicle vtable slot load used by CALLIND. "
+        << flow_summary(vehicle_flow);
+    EXPECT_FALSE(std::ranges::find(vehicle_flow.nodes, ped_target_value_ref) != vehicle_flow.nodes.end())
+        << "The first call's returned pointer must not reach the second object's dispatch target.";
+    EXPECT_TRUE(std::ranges::find(ped_flow.nodes, ped_target_value_ref) != ped_flow.nodes.end())
+        << "The second call's returned pointer must reach the ped vtable slot load used by CALLIND. "
+        << flow_summary(ped_flow);
+    EXPECT_FALSE(std::ranges::find(ped_flow.nodes, vehicle_target_value_ref) != ped_flow.nodes.end())
+        << "The second call's returned pointer must not reach the first object's dispatch target.";
+    /// Checks that address selection reaches a LOAD result as influence rather than as copied bit identity.
+    /// @param flow Transparent traversal for one returned receiver.
+    /// @return True when at least one LOAD address transition is explicitly computed and conservative.
+    const auto has_computed_load_address = [](const GlobalDfgValueFlowResult& flow) {
+        return std::ranges::any_of(flow.transitions, [](const GlobalDfgValueFlowTransition& transition) {
+            return transition.operation == PcodeOpcode::load &&
+                   transition.role == GlobalDfgValueFlowRole::address &&
+                   transition.semantics == GlobalDfgValueFlowSemantics::computed_dependency &&
+                   transition.precision == GlobalDfgValueFlowPrecision::conservative_support;
+        });
+    };
+    EXPECT_TRUE(has_computed_load_address(vehicle_flow));
+    EXPECT_TRUE(has_computed_load_address(ped_flow));
+
+    const auto bridge_formal = std::ranges::find_if((*bridge_graph)->values, [&](const GlobalDfgValue& value) {
+        return value.kind == GlobalDfgValueKind::local_entry && value.storage == rcx;
+    });
+    ASSERT_NE(bridge_formal, (*bridge_graph)->values.end());
+    const auto vehicle_input = global_dfg->resolve_call_input(
+        direct_calls[0]->id, GlobalDfgLocation{rcx, false, {}});
+    const auto ped_input = global_dfg->resolve_call_input(
+        direct_calls[1]->id, GlobalDfgLocation{rcx, false, {}});
+    ASSERT_TRUE(vehicle_input) << vehicle_input.error().message;
+    ASSERT_TRUE(ped_input) << ped_input.error().message;
+    ASSERT_EQ(vehicle_input->alternatives.size(), 1U);
+    ASSERT_EQ(ped_input->alternatives.size(), 1U);
+    ASSERT_TRUE(vehicle_input->alternatives.front().value.value_id);
+    ASSERT_TRUE(ped_input->alternatives.front().value.value_id);
+    EXPECT_NE(vehicle_input->alternatives.front().value.value_id,
+              ped_input->alternatives.front().value.value_id)
+        << "The bridge's shared RCX formal has distinct actual pointer values at the two callsites.";
+
+    const std::vector<SemanticReportFunction> report_functions{
+        {bridge, *bridge_graph,
+         "template <class T> T *return_virtual_receiver(T *value) {\n"
+         "    return value;\n"
+         "}"},
+        {vehicle_method, *vehicle_method_graph,
+         "struct fx_VehicleImage { void **vptr; unsigned long long marker; unsigned long long vehicle_payload; };\n"
+         "unsigned long long vehicle_virtual_update(fx_VehicleImage *self) {\n"
+         "    return self->vehicle_payload; // field at +0x10\n"
+         "}"},
+        {ped_method, *ped_method_graph,
+         "struct fx_PedImage { void **vptr; unsigned long long marker; "
+         "unsigned long long reserved_0x10; unsigned int ped_payload; };\n"
+         "unsigned int ped_virtual_update(fx_PedImage *self) {\n"
+         "    return self->ped_payload; // field at +0x18\n"
+         "}"},
+        {caller, *caller_graph,
+         "void dispatch_returned_receivers(void) {\n"
+         "    fx_VehicleImage *vehicle = return_virtual_receiver((fx_VehicleImage *)0x8b0000); // call site 1\n"
+         "    fx_PedImage *ped = return_virtual_receiver((fx_PedImage *)0x8b0100); // call site 2\n"
+         "    vehicle->vptr[1](vehicle); // follows only call site's returned vehicle pointer\n"
+         "    ped->vptr[1](ped);         // follows only call site's returned ped pointer\n"
+         "}"}};
+    verify_semantic_reports(
+        *global_dfg, "ReturnedPointersReachTheirMatchedVirtualDispatches",
+        "Two static callsites pass distinct object addresses through one pointer-return bridge. Each exact RAX call "
+        "effect is retained across the other call and then selects its own image-backed vptr, slot, and indirect "
+        "method target. The raw graph report includes both return origins so cross-return contamination is visible.",
+        report_functions, feedback_model,
+        {"Both direct calls resolve RCX from distinct object-image addresses and map their RAX effects to the same "
+         "static bridge copy under separate callsite identities.",
+         "The first returned pointer reaches only the vehicle vptr/slot target and the vehicle method candidate.",
+         "The second returned pointer reaches only the ped vptr/slot target and the ped method candidate."},
+        {"Both indirect target facts retain residual unknown because a concrete relocation candidate is not a proof "
+         "that all runtime targets are known."},
+        {"The first return reaches the second object's target LOAD or CALLIND.",
+         "The second return reaches the first object's target LOAD or CALLIND.",
+         "The shared bridge body implies both runtime calls returned the same object."},
+        {GlobalDfgValueFlowOrigin{caller.function.key, vehicle_return_effect->id,
+                                  (*caller_graph)->graph_version, {}},
+         GlobalDfgValueFlowOrigin{caller.function.key, ped_return_effect->id,
+                                  (*caller_graph)->graph_version, {}}},
+        {GlobalDfgSliceOrigin{caller.function.key, vehicle_return_effect->id, false,
+                              (*caller_graph)->graph_version},
+         GlobalDfgSliceOrigin{caller.function.key, ped_return_effect->id, false,
+                              (*caller_graph)->graph_version}},
+        {"The vptr relocation for 0x8b0000 selects the vehicle table; the relocation for 0x8b0100 selects the ped "
+         "table. Each table's +0x08 slot independently supplies one method address. Open CALLIND candidates are "
+         "published back to Global DFG before the refreshed report model is captured."},
+        std::numeric_limits<std::size_t>::max(), returned_receiver_flow_policy);
+
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const auto& span) {
+        return span.name == "class_recovery.build";
+    })) << "The matched returned-pointer dispatch analysis must remain visible in build telemetry.";
+    const auto build_span = std::ranges::find(spans.spans(), "class_recovery.build",
+        &recode::runtime::telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(build_span, spans.spans().end());
+    const auto return_expansions = std::ranges::find(build_span->attributes,
+        "class_recovery.static_dispatch_interprocedural_return_count",
+        &recode::runtime::telemetry::Field::key);
+    ASSERT_NE(return_expansions, build_span->attributes.end());
+    ASSERT_TRUE(std::holds_alternative<std::int64_t>(return_expansions->value));
+    EXPECT_GT(std::get<std::int64_t>(return_expansions->value), 0)
+        << "Static dispatch evaluation must report how many call-return effects it expanded.";
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const auto& span) {
+        return span.name == "global_dfg.query.forward_value_flow" &&
+               std::ranges::any_of(span.attributes, [](const auto& attribute) {
+                   return attribute.key == "recode.global_dfg.value_flow.preserved_call_effect_count" &&
+                          std::holds_alternative<std::int64_t>(attribute.value) &&
+                          std::get<std::int64_t>(attribute.value) > 0;
+               });
+    })) << "The forward traversal span must count ABI-preserved call-effect routes.";
+}
+
 /// Ensures the dedicated feedback-round budget cannot be disabled or exceed its hard safety ceiling.
 /// The service rejects malformed policy before taking a Global DFG inventory, so the empty service is sufficient to
 /// verify both boundary failures without introducing irrelevant graph facts.

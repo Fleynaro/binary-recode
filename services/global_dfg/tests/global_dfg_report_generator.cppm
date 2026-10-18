@@ -2345,6 +2345,7 @@ export [[nodiscard]] std::string_view report_category_for_name(std::string_view 
 /// @param value_flow_origins Explicit value/range selections rendered as operation-transparent route diagrams.
 /// @param report_roots Optional per-example report roots; defaults to the Global DFG suite's shared roots.
 /// @param query_policy Optional query-local target view applied to call, slice, and value-flow queries.
+/// @param value_flow_policy Optional switches for address, selector, and control dependencies in value-flow diagrams.
 /// @return No value; GoogleTest records write, read, or full-text comparison failures.
 export void verify_function_report(const recode::core::contracts::IGlobalDataFlowService& service,
                                    std::string test_name, std::string description,
@@ -2356,7 +2357,8 @@ export void verify_function_report(const recode::core::contracts::IGlobalDataFlo
                                    bool trim_terminal_blank_line = false,
                                    std::vector<recode::core::contracts::GlobalDfgValueFlowOrigin> value_flow_origins = {},
                                    std::optional<GlobalDfgReportRoots> report_roots = std::nullopt,
-                                   recode::core::contracts::GlobalDfgQueryPolicy query_policy = {}) {
+                                   recode::core::contracts::GlobalDfgQueryPolicy query_policy = {},
+                                   recode::core::contracts::GlobalDfgValueFlowPolicy value_flow_policy = {}) {
     ASSERT_FALSE(test_name.empty());
     ASSERT_FALSE(functions.empty());
     ASSERT_TRUE(std::ranges::all_of(functions, [](const auto& function) {
@@ -2494,7 +2496,6 @@ export void verify_function_report(const recode::core::contracts::IGlobalDataFlo
         observation.label = owner->input.function.name + " / V" + std::to_string(value->id) + " / " +
                             storage_text(*value->storage, owner->register_names) + " / selected bits " +
                             value_flow_ranges_text(origin.ranges);
-        recode::core::contracts::GlobalDfgValueFlowPolicy value_flow_policy;
         value_flow_policy.query = query_policy;
         observation.backward = service.backward_value_flow(origin, value_flow_policy);
         observation.forward = service.forward_value_flow(origin, value_flow_policy);

@@ -2414,6 +2414,8 @@ struct StaticDispatchReadTrace final {
     SemanticMachineDataReadResolution resolution{SemanticMachineDataReadResolution::unresolved};
     /// Digest of returned image evidence, absent when the bounded read failed before returning bytes or relocations.
     std::optional<std::string> image_content_id;
+    /// Function whose exact Low P-code LOAD consumed this image location.
+    FunctionKey function;
 };
 
 /// Contains known scalar alternatives plus explicit incompleteness from unsupported paths.
@@ -2494,13 +2496,17 @@ struct StaticDispatchEvaluation final {
 /// @param maximum_depth Maximum nested SSA definitions followed before the result becomes unresolved.
 /// @param maximum_states Maximum unique values evaluated across this call-target expression.
 /// @param target_overlay Immutable candidate targets consulted by interprocedural memory queries, when available.
+/// @param entry_input_overrides Exact caller-side evaluations substituted for callee local-entry values.
+/// @param interprocedural_return_count Optional aggregate counter for call-effect return expansions.
 /// @return Exact candidate scalar alternatives, image-read provenance, and an explicit resolution status.
 [[nodiscard]] StaticDispatchEvaluation evaluate_static_dispatch_target(
     const GlobalDfgLocalGraph& graph, GlobalDfgId root_value,
     IGlobalDataFlowService& global_dfg, const SemanticProgramSourceManifest& source_manifest,
     std::uint64_t image_revision, std::uint64_t target_revision,
     std::uint32_t maximum_depth, std::uint64_t maximum_states,
-    std::shared_ptr<const GlobalDfgQueryAnalysisTargetOverlay> target_overlay = {}) {
+    std::shared_ptr<const GlobalDfgQueryAnalysisTargetOverlay> target_overlay = {},
+    const std::unordered_map<GlobalDfgId, StaticDispatchEvaluation>* entry_input_overrides = nullptr,
+    std::uint64_t* interprocedural_return_count = nullptr) {
     constexpr std::size_t maximum_alternatives = 64U;
     std::unordered_map<GlobalDfgId, const GlobalDfgValue*> values;
     std::unordered_map<GlobalDfgId, const GlobalDfgOperation*> operations;
@@ -2540,6 +2546,12 @@ struct StaticDispatchEvaluation final {
             result.complete = false;
             result.incomplete_reason = "static_dispatch_scalar_width_unsupported";
             return result;
+        }
+        // A callee's incoming ABI port is evaluated in the exact caller context that entered this recursive query.
+        // This substitutes only formals on the returned value's dependency cone and avoids joining other callers.
+        if (entry_input_overrides && value.kind == GlobalDfgValueKind::local_entry) {
+            if (const auto input = entry_input_overrides->find(value_id); input != entry_input_overrides->end())
+                return input->second;
         }
         if (value.constant_value) {
             result.values.insert(StaticDispatchScalar{*value.constant_value & *output_mask, std::nullopt});
@@ -2588,6 +2600,225 @@ struct StaticDispatchEvaluation final {
                 }
             }
             return finish_phi(std::move(result));
+        }
+        if (value.kind == GlobalDfgValueKind::call_effect) {
+            // CALL effects are opaque in a local graph, but an exact call-output query can expose the callee value
+            // and its matching input context. Follow that route within the depth budget so returned object pointers
+            // can continue into caller-side vptr loads without turning shared formals into unconditional unions.
+            if (interprocedural_return_count)
+                ++*interprocedural_return_count;
+            if (!active.insert(value_id).second) {
+                result.complete = false;
+                result.incomplete_reason = "static_dispatch_call_return_cycle";
+                return result;
+            }
+            /// Releases the in-progress call-effect marker and memoizes only a complete contextual return.
+            /// @param finished Result of the matched call-output and formal-input expansion.
+            /// @return The same evaluation after protecting the local DFS state from cycles.
+            const auto finish_call = [&](StaticDispatchEvaluation finished) {
+                active.erase(value_id);
+                if (finished.complete)
+                    memoized.insert_or_assign(value_id, finished);
+                return finished;
+            };
+            if (!value.call_site || !value.storage || remaining_depth <= 1U) {
+                result.complete = false;
+                result.incomplete_reason = !value.call_site || !value.storage
+                    ? "static_dispatch_call_effect_identity_missing" : "static_dispatch_depth_budget";
+                return finish_call(std::move(result));
+            }
+            const auto call = std::ranges::find(graph.call_boundaries, *value.call_site,
+                                                &GlobalDfgCallBoundary::id);
+            if (call == graph.call_boundaries.end()) {
+                result.complete = false;
+                result.incomplete_reason = "static_dispatch_call_boundary_missing";
+                return finish_call(std::move(result));
+            }
+            GlobalDfgQueryPolicy call_policy;
+            call_policy.maximum_visited_states = static_cast<std::size_t>(maximum_states);
+            call_policy.maximum_call_depth = static_cast<std::size_t>(remaining_depth - 1U);
+            call_policy.maximum_pointer_dereference_depth = remaining_depth - 1U;
+            call_policy.expected_graph_version = graph.graph_version;
+            call_policy.expected_target_snapshot_version = target_revision;
+            call_policy.analysis_target_overlay = target_overlay;
+            const auto returned = global_dfg.resolve_call_output(
+                call->id, GlobalDfgLocation{*value.storage, false, {}}, call_policy);
+            if (!returned) {
+                result.complete = false;
+                result.incomplete_reason = "static_dispatch_call_output_unresolved";
+                return finish_call(std::move(result));
+            }
+            if (returned->has_unresolved_remainder) {
+                result.complete = false;
+                result.incomplete_reason = returned->incomplete_reason.empty()
+                    ? "static_dispatch_call_return_has_remainder" : returned->incomplete_reason;
+            }
+            if (returned->alternatives.empty()) {
+                result.complete = false;
+                if (result.incomplete_reason.empty())
+                    result.incomplete_reason = "static_dispatch_call_return_empty";
+                return finish_call(std::move(result));
+            }
+
+            for (const auto& alternative : returned->alternatives) {
+                if (alternative.certainty != GlobalDfgProofState::must) {
+                    result.complete = false;
+                    if (result.incomplete_reason.empty())
+                        result.incomplete_reason = "static_dispatch_call_return_not_must";
+                }
+                if (alternative.value.constant_value) {
+                    result.values.insert(StaticDispatchScalar{
+                        *alternative.value.constant_value & *output_mask, graph.function.entry.space});
+                    continue;
+                }
+                if (!alternative.value.function || !alternative.value.value_id) {
+                    result.complete = false;
+                    if (result.incomplete_reason.empty())
+                        result.incomplete_reason = "static_dispatch_call_return_not_graph_value";
+                    continue;
+                }
+                const auto callee_result = global_dfg.get_local_graph(
+                    *alternative.value.function, alternative.value.graph_version);
+                if (!callee_result) {
+                    result.complete = false;
+                    if (result.incomplete_reason.empty())
+                        result.incomplete_reason = "static_dispatch_call_return_graph_missing";
+                    continue;
+                }
+                const auto& callee_graph = **callee_result;
+                std::unordered_map<GlobalDfgId, const GlobalDfgValue*> callee_values;
+                std::unordered_map<GlobalDfgId, const GlobalDfgOperation*> callee_operations;
+                callee_values.reserve(callee_graph.values.size());
+                callee_operations.reserve(callee_graph.operations.size());
+                for (const auto& callee_value : callee_graph.values)
+                    callee_values.emplace(callee_value.id, &callee_value);
+                for (const auto& callee_operation : callee_graph.operations)
+                    callee_operations.emplace(callee_operation.id, &callee_operation);
+
+                // Only resolve actual arguments that feed this exact returned value; unrelated formals carry no
+                // evidence about the dispatch expression and must not reduce its completeness.
+                std::set<GlobalDfgId> required_entries;
+                std::set<GlobalDfgId> visited_callee_values;
+                std::vector<GlobalDfgId> pending_values{*alternative.value.value_id};
+                while (!pending_values.empty()) {
+                    const auto pending = pending_values.back();
+                    pending_values.pop_back();
+                    if (!visited_callee_values.insert(pending).second)
+                        continue;
+                    const auto callee_value = callee_values.find(pending);
+                    if (callee_value == callee_values.end()) {
+                        result.complete = false;
+                        if (result.incomplete_reason.empty())
+                            result.incomplete_reason = "static_dispatch_call_return_value_missing";
+                        continue;
+                    }
+                    if (callee_value->second->kind == GlobalDfgValueKind::local_entry) {
+                        required_entries.insert(pending);
+                        continue;
+                    }
+                    for (const auto input : callee_value->second->inputs)
+                        pending_values.push_back(input);
+                    if (callee_value->second->defining_operation) {
+                        const auto definition = callee_operations.find(*callee_value->second->defining_operation);
+                        if (definition == callee_operations.end()) {
+                            result.complete = false;
+                            if (result.incomplete_reason.empty())
+                                result.incomplete_reason = "static_dispatch_call_return_definition_missing";
+                            continue;
+                        }
+                        for (const auto input : definition->second->inputs)
+                            pending_values.push_back(input);
+                    }
+                }
+
+                std::unordered_map<GlobalDfgId, StaticDispatchEvaluation> substituted_entries;
+                substituted_entries.reserve(required_entries.size());
+                for (const auto entry_id : required_entries) {
+                    const auto entry = callee_values.find(entry_id);
+                    if (entry == callee_values.end() || !entry->second->storage) {
+                        result.complete = false;
+                        if (result.incomplete_reason.empty())
+                            result.incomplete_reason = "static_dispatch_call_entry_storage_missing";
+                        continue;
+                    }
+                    const auto actuals = global_dfg.resolve_call_input(
+                        call->id, GlobalDfgLocation{*entry->second->storage, false, {}}, call_policy);
+                    if (!actuals) {
+                        result.complete = false;
+                        if (result.incomplete_reason.empty())
+                            result.incomplete_reason = "static_dispatch_call_input_unresolved";
+                        continue;
+                    }
+                    StaticDispatchEvaluation actual_evaluation;
+                    if (actuals->has_unresolved_remainder) {
+                        actual_evaluation.complete = false;
+                        actual_evaluation.incomplete_reason = actuals->incomplete_reason.empty()
+                            ? "static_dispatch_call_input_has_remainder" : actuals->incomplete_reason;
+                    }
+                    for (const auto& actual : actuals->alternatives) {
+                        if (actual.certainty != GlobalDfgProofState::must) {
+                            actual_evaluation.complete = false;
+                            if (actual_evaluation.incomplete_reason.empty())
+                                actual_evaluation.incomplete_reason = "static_dispatch_call_input_not_must";
+                        }
+                        if (actual.value.constant_value) {
+                            const auto input_mask = scalar_width_mask(actual.value.storage);
+                            if (!input_mask) {
+                                actual_evaluation.complete = false;
+                                if (actual_evaluation.incomplete_reason.empty())
+                                    actual_evaluation.incomplete_reason = "static_dispatch_call_input_width_unsupported";
+                                continue;
+                            }
+                            actual_evaluation.values.insert(
+                                StaticDispatchScalar{*actual.value.constant_value & *input_mask, std::nullopt});
+                            continue;
+                        }
+                        if (actual.value.function != std::optional<FunctionKey>{graph.function} ||
+                            actual.value.graph_version != std::optional<std::uint64_t>{graph.graph_version} ||
+                            !actual.value.value_id) {
+                            actual_evaluation.complete = false;
+                            if (actual_evaluation.incomplete_reason.empty())
+                                actual_evaluation.incomplete_reason = "static_dispatch_call_input_not_local";
+                            continue;
+                        }
+                        const auto actual_value = evaluate(*actual.value.value_id, remaining_depth - 1U);
+                        actual_evaluation.values.insert(actual_value.values.begin(), actual_value.values.end());
+                        actual_evaluation.reads.insert(actual_evaluation.reads.end(),
+                                                       actual_value.reads.begin(), actual_value.reads.end());
+                        actual_evaluation.value_flow_edges.insert(actual_evaluation.value_flow_edges.end(),
+                            actual_value.value_flow_edges.begin(), actual_value.value_flow_edges.end());
+                        actual_evaluation.complete = actual_evaluation.complete && actual_value.complete;
+                        if (actual_evaluation.incomplete_reason.empty() && !actual_value.complete)
+                            actual_evaluation.incomplete_reason = actual_value.incomplete_reason;
+                    }
+                    if (actual_evaluation.values.empty()) {
+                        actual_evaluation.complete = false;
+                        if (actual_evaluation.incomplete_reason.empty())
+                            actual_evaluation.incomplete_reason = "static_dispatch_call_input_empty";
+                    }
+                    substituted_entries.emplace(entry_id, std::move(actual_evaluation));
+                }
+
+                const auto returned_evaluation = evaluate_static_dispatch_target(
+                    callee_graph, *alternative.value.value_id, global_dfg, source_manifest,
+                    image_revision, target_revision, remaining_depth - 1U, maximum_states,
+                    target_overlay, &substituted_entries, interprocedural_return_count);
+                result.values.insert(returned_evaluation.values.begin(), returned_evaluation.values.end());
+                result.reads.insert(result.reads.end(), returned_evaluation.reads.begin(),
+                                    returned_evaluation.reads.end());
+                result.complete = result.complete && returned_evaluation.complete;
+                if (result.incomplete_reason.empty() && !returned_evaluation.complete)
+                    result.incomplete_reason = returned_evaluation.incomplete_reason;
+                // Cross-function operation IDs belong to a different graph namespace. The semantic model keeps
+                // those call/return relations separately, while this fact retains only caller-local flow edges.
+                if (result.values.size() > maximum_alternatives) {
+                    result.values.clear();
+                    result.complete = false;
+                    result.incomplete_reason = "static_dispatch_alternative_budget";
+                    break;
+                }
+            }
+            return finish_call(std::move(result));
         }
         if (!value.defining_operation) {
             result.complete = false;
@@ -2790,7 +3021,8 @@ struct StaticDispatchEvaluation final {
                         result.incomplete_reason = "static_dispatch_address_space_mismatch";
                     result.reads.push_back(StaticDispatchReadTrace{
                         operation.id, Address{*access.memory_space, address_value.bits}, access.size_bytes,
-                        0U, false, false, std::nullopt, SemanticMachineDataReadResolution::unresolved});
+                        0U, false, false, std::nullopt, SemanticMachineDataReadResolution::unresolved,
+                        std::nullopt, graph.function});
                     continue;
                 }
                 const Address read_address{*access.memory_space, address_value.bits};
@@ -2799,7 +3031,8 @@ struct StaticDispatchEvaluation final {
                     GlobalDfgMachineDataReadPolicy{access.size_bytes, image_revision});
                 StaticDispatchReadTrace trace{operation.id, read_address, access.size_bytes, 0U,
                                               false, false, std::nullopt,
-                                              SemanticMachineDataReadResolution::unresolved};
+                                              SemanticMachineDataReadResolution::unresolved,
+                                              std::nullopt, graph.function};
                 if (!read) {
                     result.complete = false;
                     if (result.incomplete_reason.empty())
@@ -3028,13 +3261,15 @@ struct StaticDispatchEvaluation final {
     auto result = evaluate(root_value, maximum_depth);
     std::ranges::sort(result.reads, [](const StaticDispatchReadTrace& left,
                                        const StaticDispatchReadTrace& right) {
-        return std::tie(left.operation, left.address, left.width_bytes) <
-               std::tie(right.operation, right.address, right.width_bytes);
+        return std::tuple{left.function.entity.value(), left.function.entry,
+                          left.operation, left.address, left.width_bytes} <
+               std::tuple{right.function.entity.value(), right.function.entry,
+                          right.operation, right.address, right.width_bytes};
     });
     result.reads.erase(std::unique(result.reads.begin(), result.reads.end(),
                                    [](const StaticDispatchReadTrace& left,
                                       const StaticDispatchReadTrace& right) {
-        return left.operation == right.operation && left.address == right.address &&
+        return left.function == right.function && left.operation == right.operation && left.address == right.address &&
                left.width_bytes == right.width_bytes;
     }), result.reads.end());
     return result;
@@ -5235,11 +5470,17 @@ public:
         std::uint64_t address_adjustment_relation_count{};
         std::set<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::int64_t>>
             emitted_address_adjustments;
-        const auto retain_static_image_reads = [&](const FunctionWork& owner,
-                                                   const StaticDispatchEvaluation& evaluation) {
+        const auto retain_static_image_reads = [&](const StaticDispatchEvaluation& evaluation) {
             for (const auto& read : evaluation.reads) {
-                const auto load_occurrence = owner.operation_occurrences.find(read.operation);
-                if (load_occurrence == owner.operation_occurrences.end())
+                // Returned values can make a callee's image reads part of the caller's target expression. Keep
+                // provenance anchored to the graph that owns the actual LOAD operation.
+                const auto read_owner = std::ranges::find_if(work, [&](const FunctionWork& candidate) {
+                    return candidate.graph->function == read.function;
+                });
+                if (read_owner == work.end())
+                    continue;
+                const auto load_occurrence = read_owner->operation_occurrences.find(read.operation);
+                if (load_occurrence == read_owner->operation_occurrences.end())
                     continue;
                 const auto key = std::tuple{load_occurrence->second, read.address, read.width_bytes};
                 if (read_fact_indexes.contains(key))
@@ -5541,7 +5782,7 @@ public:
                                 policy.maximum_address_expression_depth,
                                 policy.maximum_work_items)).first;
                     }
-                    retain_static_image_reads(item, evaluation->second);
+                    retain_static_image_reads(evaluation->second);
                     runtime_address_evaluation = &evaluation->second;
                     if (runtime_address_evaluation->complete &&
                         runtime_address_evaluation->values.size() == 1U) {
@@ -5754,7 +5995,7 @@ public:
                                         inventory.target_snapshot_version,
                                         policy.maximum_address_expression_depth,
                                         policy.maximum_work_items);
-                                    retain_static_image_reads(item, parent_evaluation);
+                                    retain_static_image_reads(parent_evaluation);
                                     if (!parent_evaluation.complete || parent_evaluation.values.size() != 1U)
                                         return;
                                     const auto& parent_scalar = *parent_evaluation.values.begin();
@@ -6736,6 +6977,7 @@ public:
         // mutating canonical graphs or the service-wide derived-target registry used by independent analyses.
         std::uint64_t static_dispatch_queries{};
         std::uint64_t static_dispatch_candidate_count{};
+        std::uint64_t static_dispatch_interprocedural_return_count{};
         auto analysis_target_overlay = std::make_shared<GlobalDfgQueryAnalysisTargetOverlay>();
         analysis_target_overlay->source_target_snapshot_version = inventory.target_snapshot_version;
         analysis_target_overlay->epoch = 1U;
@@ -6801,7 +7043,8 @@ public:
                         const auto evaluated = evaluate_static_dispatch_target(
                             *caller.graph, *call.target_value, global_dfg, canonical_source_manifest,
                             inventory.machine_data_snapshot_version, inventory.target_snapshot_version,
-                            policy.maximum_pointer_depth, policy.maximum_work_items, analysis_target_overlay);
+                            policy.maximum_pointer_depth, policy.maximum_work_items, analysis_target_overlay,
+                            nullptr, &static_dispatch_interprocedural_return_count);
                         // An expression with no concrete scalar contributes no candidate, but its unresolved state
                         // is revisited in the next productive round after other callsites may add useful effects.
                         if (evaluated.values.empty())
@@ -6874,7 +7117,8 @@ public:
                         *caller.graph, *call.target_value, global_dfg, canonical_source_manifest,
                         inventory.machine_data_snapshot_version, inventory.target_snapshot_version,
                         policy.maximum_pointer_depth,
-                        policy.maximum_work_items, analysis_target_overlay);
+                        policy.maximum_work_items, analysis_target_overlay, nullptr,
+                        &static_dispatch_interprocedural_return_count);
                     const auto call_operation = caller.operation_occurrences.find(call.operation);
                     if (call_operation == caller.operation_occurrences.end()) {
                         model->complete = false;
@@ -6924,8 +7168,17 @@ public:
                                     }),
                         target_fact.value_flow_edges.end());
                     for (const auto& read : evaluated.reads) {
-                        const auto load_occurrence = caller.operation_occurrences.find(read.operation);
-                        if (load_occurrence == caller.operation_occurrences.end()) {
+                        // A call-return expression may consult image data inside a callee. Resolve the read's owner
+                        // before assigning its stable occurrence so provenance is never mislabeled as caller-local.
+                        const auto read_owner = std::ranges::find_if(work, [&](const FunctionWork& candidate) {
+                            return candidate.graph->function == read.function;
+                        });
+                        if (read_owner == work.end()) {
+                            target_fact.expression_resolution_complete = false;
+                            continue;
+                        }
+                        const auto load_occurrence = read_owner->operation_occurrences.find(read.operation);
+                        if (load_occurrence == read_owner->operation_occurrences.end()) {
                             target_fact.expression_resolution_complete = false;
                             continue;
                         }
@@ -6990,6 +7243,8 @@ public:
                        static_cast<std::int64_t>(static_dispatch_queries));
         span.attribute("class_recovery.static_dispatch_candidate_count",
                        static_cast<std::int64_t>(static_dispatch_candidate_count));
+        span.attribute("class_recovery.static_dispatch_interprocedural_return_count",
+                       static_cast<std::int64_t>(static_dispatch_interprocedural_return_count));
         span.attribute("class_recovery.machine_data_read_fact_count",
                        static_cast<std::int64_t>(model->machine_data_reads.size()));
         span.attribute("class_recovery.indirect_call_fact_count",
@@ -8328,7 +8583,7 @@ public:
         telemetry::log_required(
             model->complete ? telemetry::Severity::info : telemetry::Severity::warning, "class_recovery",
             model->complete ? "Program Semantic Model build completed" : "Program Semantic Model build has frontiers",
-            std::array<telemetry::Field, 39>{
+            std::array<telemetry::Field, 40>{
                 telemetry::Field{"function_count", static_cast<std::int64_t>(model->statistics.functions_scanned)},
                 telemetry::Field{"machine_profile_function_count",
                                  static_cast<std::int64_t>(machine_profile_function_count)},
@@ -8384,6 +8639,8 @@ public:
                                  static_cast<std::int64_t>(model->indirect_call_targets.size())},
                 telemetry::Field{"static_dispatch_candidate_count",
                                  static_cast<std::int64_t>(static_dispatch_candidate_count)},
+                telemetry::Field{"static_dispatch_interprocedural_return_count",
+                                 static_cast<std::int64_t>(static_dispatch_interprocedural_return_count)},
                 telemetry::Field{"static_dispatch_feedback_round_count",
                                  static_cast<std::int64_t>(static_dispatch_feedback_round_count)},
                 telemetry::Field{"static_dispatch_feedback_productive_round_count",

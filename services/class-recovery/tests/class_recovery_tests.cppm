@@ -1709,6 +1709,7 @@ export [[nodiscard]] std::string render_semantic_model_report(
 /// @param traversal_origins Explicit raw graph slice roots; empty selects a deterministic fixture root.
 /// @param dfg_observations Bounded raw Global DFG query outcomes to explain in the report.
 /// @param semantic_report_row_limit Maximum detail rows per semantic section; oversized sections are sampled.
+/// @param value_flow_policy Optional dependency switches for the paired transparent traversal diagrams.
 /// @return No value; records report I/O or complete-text snapshot differences in the active GoogleTest case.
 export void verify_semantic_reports(
     const recode::core::contracts::IGlobalDataFlowService& global_dfg, std::string report_name,
@@ -1718,7 +1719,8 @@ export void verify_semantic_reports(
     std::vector<GlobalDfgValueFlowOrigin> value_flow_origins = {},
     std::vector<GlobalDfgSliceOrigin> traversal_origins = {},
     std::vector<std::string> dfg_observations = {},
-    std::size_t semantic_report_row_limit = std::numeric_limits<std::size_t>::max()) {
+    std::size_t semantic_report_row_limit = std::numeric_limits<std::size_t>::max(),
+    GlobalDfgValueFlowPolicy value_flow_policy = {}) {
     std::vector<recode::services::global_dfg::report::GlobalDfgReportFunction> dfg_functions;
     std::vector<recode::services::global_dfg::report::GlobalDfgCallInputReportObservation> call_input_observations;
     dfg_functions.reserve(functions.size());
@@ -1867,7 +1869,7 @@ export void verify_semantic_reports(
     recode::services::global_dfg::report::verify_function_report(
         global_dfg, report_name, description, std::move(dfg_functions), std::move(dfg_observations), false, {},
         std::move(call_input_observations), std::move(traversal_origins), false,
-        std::move(value_flow_origins), dfg_roots, semantic_query_policy);
+        std::move(value_flow_origins), dfg_roots, semantic_query_policy, value_flow_policy);
 
     const auto semantic_report = render_semantic_model_report(report_name, description, functions, model,
                                                                must, may, must_not,

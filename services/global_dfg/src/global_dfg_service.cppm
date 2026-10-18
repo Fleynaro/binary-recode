@@ -750,10 +750,13 @@ void annotate_value_flow_result(telemetry::Span& span, const GlobalDfgValueFlowR
     std::size_t exact_count{};
     std::size_t computed_count{};
     std::size_t unresolved_count{};
+    std::size_t preserved_call_effect_count{};
     for (const auto& transition : result.transitions) {
         exact_count += transition.precision == GlobalDfgValueFlowPrecision::exact_mapping ? 1U : 0U;
         computed_count += transition.semantics == GlobalDfgValueFlowSemantics::computed_dependency ? 1U : 0U;
         unresolved_count += transition.precision == GlobalDfgValueFlowPrecision::unresolved ? 1U : 0U;
+        preserved_call_effect_count += transition.detail ==
+            "ABI-preserved register state crosses this CALL unchanged" ? 1U : 0U;
     }
     span.attribute("recode.global_dfg.value_flow.node_count", static_cast<std::int64_t>(result.nodes.size()));
     span.attribute("recode.global_dfg.value_flow.transition_count",
@@ -764,6 +767,8 @@ void annotate_value_flow_result(telemetry::Span& span, const GlobalDfgValueFlowR
                    static_cast<std::int64_t>(computed_count));
     span.attribute("recode.global_dfg.value_flow.unresolved_transition_count",
                    static_cast<std::int64_t>(unresolved_count));
+    span.attribute("recode.global_dfg.value_flow.preserved_call_effect_count",
+                   static_cast<std::int64_t>(preserved_call_effect_count));
     span.attribute("recode.global_dfg.value_flow.frontier_count",
                    static_cast<std::int64_t>(result.frontiers.size()));
     span.attribute("recode.global_dfg.value_flow.frontiers_truncated", result.frontiers_truncated);
@@ -13021,6 +13026,18 @@ GlobalDfgValueFlowResult GlobalDataFlowService::value_flow_locked(GlobalDfgValue
             (role == GlobalDfgValueFlowRole::control && !policy.include_control_dependencies))
             return mappings;
 
+        if (opcode == PcodeOpcode::load && ordinal == 1U) {
+            for (const auto& range : selected) {
+                mappings.push_back(Mapping{
+                    is_forward ? range : GlobalDfgBitRange{0U, *input_width},
+                    is_forward ? GlobalDfgBitRange{0U, *output_width} : range,
+                    GlobalDfgValueFlowSemantics::computed_dependency,
+                    GlobalDfgValueFlowPrecision::conservative_support,
+                    "LOAD address selects the memory content; address bits are not copied into the loaded value"});
+            }
+            return mappings;
+        }
+
         if (opcode == PcodeOpcode::copy || opcode == PcodeOpcode::cast) {
             return linear_mappings(selected, 0U, 0U, std::min(*input_width, *output_width),
                                    opcode == PcodeOpcode::copy ? GlobalDfgValueFlowSemantics::exact_identity
@@ -13643,6 +13660,16 @@ GlobalDfgValueFlowResult GlobalDataFlowService::value_flow_locked(GlobalDfgValue
         return key;
     };
 
+    // CALL effects are sparse and are not linked from their pre-call values, so build a graph-local index once
+    // instead of rescanning every SSA value for each traversal state. Resolver and target snapshots are also stable
+    // for this locked query; caching them prevents repeated ABI checks from consuming the traversal's state budget.
+    using PreservedTargetResult = std::tuple<std::vector<std::string>, bool, std::uint64_t>;
+    using PreservedInputCache = std::pair<std::optional<GlobalDfgResolutionResult>, bool>;
+    std::unordered_map<std::string, std::unordered_map<std::string, std::vector<GlobalDfgId>>>
+        call_effects_by_graph_and_storage;
+    std::unordered_map<std::string, PreservedTargetResult> preserved_targets_by_call;
+    std::unordered_map<std::string, PreservedInputCache> preserved_inputs_by_call_and_depth;
+
     std::size_t page_work_items{};
     bool paused_for_page{};
     if (checkpoint)
@@ -13743,6 +13770,10 @@ GlobalDfgValueFlowResult GlobalDataFlowService::value_flow_locked(GlobalDfgValue
                     certainty = GlobalDfgProofState::unknown;
             }
             const auto operation_ref = GlobalDfgNodeRef{graph.function, graph.graph_version, operation.id, true};
+            const auto path_certainty = operation.low_pcode.opcode == PcodeOpcode::load &&
+                                                operation_role(operation.low_pcode.opcode, ordinal) ==
+                                                    GlobalDfgValueFlowRole::address
+                                            ? GlobalDfgProofState::may : certainty;
             for (const auto& mapping : mappings) {
                 if (mapping.precision == GlobalDfgValueFlowPrecision::unresolved) {
                     result.incomplete = true;
@@ -13758,7 +13789,7 @@ GlobalDfgValueFlowResult GlobalDataFlowService::value_flow_locked(GlobalDfgValue
                 add_transition(flow_source, destination, mapping, operation_ref,
                                static_cast<std::uint32_t>(ordinal),
                                operation_role(operation.low_pcode.opcode, ordinal),
-                               guard, certainty, current.call_chain, pending_states);
+                               guard, path_certainty, current.call_chain, pending_states);
             }
         };
 
@@ -13875,6 +13906,163 @@ GlobalDfgValueFlowResult GlobalDataFlowService::value_flow_locked(GlobalDfgValue
                     continue;
                 cross_operation(current.value, GlobalDfgNodeRef{graph.function, graph.graph_version, output->id, false},
                                 *operation, use.input_ordinal, current.ranges, true, pending);
+            }
+
+            // Sparse call-effect nodes are post-call values, so ordinary local use lists omit their preserved
+            // pre-call source. Reconstruct only ABI-proven preservation edges whose exact reaching value is this
+            // state; this lets a live nonvolatile pointer keep flowing across an intervening call without treating
+            // every CALL as a transparent COPY.
+            if (value->storage && value->storage->space.name() == "register") {
+                const auto graph_key = function_key(graph.function) + "/" + std::to_string(graph.graph_version);
+                auto [graph_effects, graph_was_indexed] = call_effects_by_graph_and_storage.try_emplace(graph_key);
+                if (graph_was_indexed) {
+                    for (const auto& candidate : graph.values) {
+                        if (candidate.kind == GlobalDfgValueKind::call_effect && candidate.storage &&
+                            candidate.call_site && candidate.defining_operation &&
+                            candidate.storage->space.name() == "register")
+                            graph_effects->second[storage_key(*candidate.storage)].push_back(candidate.id);
+                    }
+                }
+                const auto indexed_effects = graph_effects->second.find(storage_key(*value->storage));
+                if (indexed_effects != graph_effects->second.end()) {
+                    for (const auto effect_id : indexed_effects->second) {
+                    const auto effect_value = find_value(graph, effect_id);
+                    if (effect_value == graph.values.end() || effect_value->id == current.value.id)
+                        continue;
+                    const auto& effect = *effect_value;
+                    const auto call = locate_call_locked(*effect.call_site);
+                    if (!call.boundary || !call.graph ||
+                        function_key(call.graph->function) != function_key(graph.function) ||
+                        call.graph->graph_version != graph.graph_version)
+                        continue;
+
+                    auto [target_cache, target_was_resolved] =
+                        preserved_targets_by_call.try_emplace(*effect.call_site);
+                    if (target_was_resolved)
+                        target_cache->second = target_keys_locked(*effect.call_site, *call.boundary, &policy.query);
+                    const auto& [targets, residual, target_revision] = target_cache->second;
+                    static_cast<void>(target_revision);
+                    if (targets.empty())
+                        continue;
+
+                    // A merged call effect can receive the old state only along target alternatives that preserve
+                    // this exact storage range. Keep each target as a guarded route and leave other effects opaque.
+                    for (const auto& target_key : targets) {
+                        const auto target = functions_.find(target_key);
+                        if (target == functions_.end() || !target->second->calling_convention_profile)
+                            continue;
+                        const auto [is_return_register, is_preserved_register] = convention_register_effect(
+                            *target->second->calling_convention_profile, *effect.storage);
+                        if (is_return_register || !is_preserved_register)
+                            continue;
+
+                        const auto incoming_key = *effect.call_site + "/" + storage_key(*effect.storage) + "/" +
+                                                  std::to_string(current.call_chain.size());
+                        auto [incoming_cache, incoming_was_resolved] =
+                            preserved_inputs_by_call_and_depth.try_emplace(incoming_key);
+                        if (incoming_was_resolved) {
+                            std::set<std::string> active_calls;
+                            const auto incoming = resolve_local_locked(
+                                graph,
+                                GlobalDfgProgramPoint{call.boundary->operation, GlobalDfgPointPosition::before,
+                                                      graph.graph_version},
+                                GlobalDfgLocation{*effect.storage, false, {}}, policy.query, active_calls,
+                                current.call_chain.size());
+                            if (incoming)
+                                incoming_cache->second.first = *incoming;
+                        }
+                        auto& [incoming_result, incoming_states_charged] = incoming_cache->second;
+                        if (!incoming_result)
+                            continue;
+                        if (!incoming_states_charged) {
+                            const auto remaining_states = policy.query.maximum_visited_states -
+                                std::min(result.visited_states, policy.query.maximum_visited_states);
+                            if (incoming_result->visited_states > remaining_states) {
+                                result.incomplete = true;
+                                if (result.incomplete_reason.empty())
+                                    result.incomplete_reason = "value_flow_state_budget";
+                                record_frontier(GlobalDfgNodeRef{graph.function, graph.graph_version,
+                                                                call.boundary->operation, true},
+                                                current.ranges, result.incomplete_reason, current.guard,
+                                                current.call_chain, GlobalDfgProofState::unknown);
+                                continue;
+                            }
+                            result.visited_states += incoming_result->visited_states;
+                            incoming_states_charged = true;
+                        }
+                        const auto& incoming = *incoming_result;
+
+                        for (const auto& alternative : incoming.alternatives) {
+                            if (alternative.value.function != std::optional<recode::core::FunctionKey>{graph.function} ||
+                                alternative.value.graph_version != graph.graph_version ||
+                                alternative.value.value_id != std::optional<GlobalDfgId>{current.value.id})
+                                continue;
+                            const auto effect_width = checked_width(effect.storage);
+                            if (!effect_width || *effect_width != *current_width)
+                                continue;
+
+                            auto guard = join_guard(current.guard, "target(" + target_key + ")");
+                            guard = join_guard(guard, alternative.guard);
+                            auto certainty = current.certainty;
+                            if (alternative.certainty == GlobalDfgProofState::unknown || residual ||
+                                incoming.has_unresolved_remainder ||
+                                targets.size() != 1U)
+                                certainty = GlobalDfgProofState::may;
+                            else if (alternative.certainty == GlobalDfgProofState::may)
+                                certainty = GlobalDfgProofState::may;
+                            const auto call_guard = graph.operation_guards.find(call.boundary->operation);
+                            if (call_guard != graph.operation_guards.end()) {
+                                guard = join_guard(guard, call_guard->second.expression);
+                                if (!call_guard->second.complete)
+                                    certainty = GlobalDfgProofState::unknown;
+                            }
+                            if (incoming.has_unresolved_remainder) {
+                                result.incomplete = true;
+                                if (result.incomplete_reason.empty())
+                                    result.incomplete_reason = incoming.incomplete_reason.empty()
+                                                                   ? "preserved_input_lookup_incomplete"
+                                                                   : incoming.incomplete_reason;
+                                record_frontier(GlobalDfgNodeRef{graph.function, graph.graph_version,
+                                                                call.boundary->operation, true},
+                                                current.ranges, result.incomplete_reason, guard,
+                                                current.call_chain, GlobalDfgProofState::unknown);
+                            }
+
+                            auto route = current.call_chain;
+                            if (std::ranges::find(route, *effect.call_site) == route.end())
+                                route.push_back(*effect.call_site);
+                            const GlobalDfgNodeRef call_witness{
+                                graph.function, graph.graph_version, call.boundary->operation, true};
+                            const GlobalDfgNodeRef destination{
+                                graph.function, graph.graph_version, effect.id, false};
+                            for (const auto& range : current.ranges) {
+                                if (range.end_bit > *effect_width)
+                                    continue;
+                                add_transition(current.value, destination,
+                                               Mapping{range, range,
+                                                       GlobalDfgValueFlowSemantics::exact_identity,
+                                                       GlobalDfgValueFlowPrecision::exact_mapping,
+                                                       "ABI-preserved register state crosses this CALL unchanged"},
+                                               call_witness, {}, GlobalDfgValueFlowRole::payload, guard, certainty,
+                                               route, pending);
+                            }
+                        }
+
+                        // A listed preserving target remains useful evidence when the target set is open, but the
+                        // unresolved alternative must stay visible to clients as a separate traversal frontier.
+                        if (residual) {
+                            result.incomplete = true;
+                            if (result.incomplete_reason.empty())
+                                result.incomplete_reason = "residual_call_target";
+                            record_frontier(GlobalDfgNodeRef{graph.function, graph.graph_version,
+                                                            call.boundary->operation, true},
+                                            current.ranges, "residual_call_target",
+                                            join_guard(current.guard, "target(unknown)"), current.call_chain,
+                                            GlobalDfgProofState::unknown);
+                        }
+                    }
+                    }
+                }
             }
         } else {
             if (value->kind == GlobalDfgValueKind::operation_output && value->defining_operation) {
