@@ -3736,3 +3736,37 @@ Continue the active PSM goal from savepoint `2eced168`. Complete the P0 harness 
 #### Final Outcome
 - S1.7 is implemented and validated: same-epoch infeasible predicate routes are rejected, exact guard-subject identity is preserved, and non-equality/partial-mask evidence cannot be promoted to a concrete variant. Raw and semantic reports are checked in with validated Mermaid diagrams.
 - The full Program Semantic Model objective remains active. S1.8 and the remaining S1/S2/S3/M/L cases and P0/P2-P11 implementation gates still require work.
+
+### S1.8 conditional packet payload overlays (2026-10-18)
+
+#### Execution Timeline
+- About 01:47-02:00 UTC (estimated): inspected the S1.8 fixture requirements and existing field-context/layout-shape contracts, then added a machine-only packet parser and assertions for overlapping guarded reads.
+- 01:53 UTC (approximate): the first focused VERIFY run passed the fixture's initial graph, guard, discriminator, and report checks. Added a public `get_group` query check and clarified in the report that the merged shape is an evidence envelope rather than one simultaneous source layout.
+- 01:54-02:00 UTC (approximate): regenerated the changed Markdown snapshots in REWRITE mode, returned CMake snapshot mode to VERIFY, ran the complete Class Recovery suite, reviewed the generated layouts and CFG, and updated the test documentation and design progress notes.
+
+#### Implementation Details
+- Added [the packet overlay fixture and integration case](../services/class-recovery/tests/class_recovery_tests.cppm). One two-byte opcode LOAD at +0x02 controls a four-byte and an eight-byte LOAD at the same +0x04 payload start. The second payload route keeps both `opcode != 5` and `opcode == 6` predicates.
+- The test verifies exact field offsets, widths, one candidate object view, separate context IDs, and the public `get_group` result. It also asks Global DFG for discriminator evidence and requires value 5 to name the four-byte access and value 6 the eight-byte access.
+- The observed-layout signature retains the three physical spans (+0x02/2, +0x04/4, +0x04/8), but the report calls that merged signature an evidence envelope. It lists packet variants, a tagged union and a network-buffer parser as compatible interpretations, and forbids unsupported inheritance, vptr, allocation-boundary and SameType claims.
+- Added paired categorized snapshots at [raw Global DFG](../services/class-recovery/tests/reports/global_dfg/control_flow/S1_8PacketOverlayLayouts.md) and [semantic model](../services/class-recovery/tests/reports/semantic_model/S1_8PacketOverlayLayouts.md), and documented the fixture in [the test guide](../services/class-recovery/tests/README.md). No production contract or service code changed; the public context-bearing field rows are the machine evidence from which clients distinguish the alternatives.
+- Updated [the implementation plan](../todo/class-recovery/RECODE_PROGRAM_SEMANTIC_MODEL_DESIGN.md). S1.9 and later requirements remain open.
+
+#### Problems and Resolutions
+- The report initially showed the combined observed shape without explicitly calling out that it merges observations from mutually exclusive contexts. Clarified the report explanation to call it an evidence envelope and kept the exact predicate on each source field row. The distinction prevents a consumer from reading the aggregate slot list as proof that both payload widths coexist in one runtime declaration.
+- The report explanation changed after the first focused pass, so the snapshots were deliberately rewritten once and then verified in the default VERIFY mode. Switching snapshot mode caused two broad CMake reconfigurations and dependent test-module recompiles; no source or assertion failure occurred.
+
+#### Validation
+- Passed ` .\build.bat class_recovery --test --snapshot-mode=verify --gtest_filter=ClassRecoveryGuardContextIntegration.KeepsPacketOverlayLayoutsConditionalAndNonHierarchical`: initial focused fixture and Mermaid run passed; wrapper took about 135 seconds (CTest about 15.6 seconds).
+- Passed ` .\build.bat class_recovery --test --snapshot-mode=rewrite --gtest_filter=ClassRecoveryGuardContextIntegration.KeepsPacketOverlayLayoutsConditionalAndNonHierarchical`: regenerated the two intended report baselines; the focused test and Mermaid validator passed (wrapper about 163 seconds, CTest 17.63 seconds).
+- Passed ` .\build.bat class_recovery --test --snapshot-mode=verify`: all 90 GoogleTests passed; CTest took 25.16 seconds and Mermaid validation parsed 2,361 diagrams across 375 Markdown reports (wrapper about 120 seconds).
+- `git diff --cached --check` reported only one renderer-preserved trailing blank line at EOF in the raw Global DFG report; the same generated report passed snapshot VERIFY unchanged. Git also emitted its normal LF-to-CRLF working-copy notices.
+- Snapshot mode is now VERIFY. No Global DFG source changed in this slice, so the full Global DFG suite was not repeated; it passed at the preceding S1.7 savepoint. No unrelated project suite, formatter or static analyzer was run.
+
+#### Performance and Process Reflection
+- Estimated S1.8 wall-clock duration is about 13 minutes, based on the 01:47 and 02:00 UTC checkpoints. Estimated split: 4 minutes inspecting the contracts and fixture rules, 4 minutes editing assertions and documentation, 4.5 minutes in CMake/test/report execution and waits, and 0.5 minute final review.
+- Three build-wrapper invocations completed successfully: an initial focused VERIFY, an intentional focused REWRITE after the report explanation changed, and the final full Class Recovery VERIFY. The mode transitions each rebuilt test module dependencies; keeping snapshot mode fixed and adding explanatory language before the first run would have avoided the duplicate rebuild.
+- The full owner suite was run once after final edits; its scale case took 11.1 seconds and the Markdown parser took 12.6 seconds. No build/test failure, agent parallelism, worktree conflict, rebase, blocked edit or duplicated work occurred.
+
+#### Final Outcome
+- S1.8's machine evidence and negative requirements are covered: context-specific overlapping payload widths remain queryable, exact discriminator values stay bound to their own accesses, and the model does not choose between packet, tagged-union or buffer interpretations or claim a C++ hierarchy.
+- The full PSM/class-recovery objective remains active. S1.9 and subsequent mandatory fixtures, public projection/query work and the remaining P0/P2-P11 gates are not complete.

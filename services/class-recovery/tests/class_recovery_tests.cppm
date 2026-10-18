@@ -2211,6 +2211,69 @@ export void verify_semantic_reports(
     });
 }
 
+/// Builds a packet parser whose two opcode alternatives read overlapping payload bytes at different widths.
+/// @param entry Stable function entry used to scope instruction addresses and unique-space temporaries.
+/// @return Machine-only Low P-code where opcode 5 guards a four-byte read and opcode 6 guards an eight-byte read.
+/// @pre RCX is the only object-base input and the two CBRANCH targets are represented by exact local flow facts.
+/// @post Both payload reads retain the same byte offset but remain separate memory operations and guard routes.
+[[nodiscard]] GlobalDfgFunctionInput packet_overlay_fixture(std::uint64_t entry) {
+    using recode::services::global_dfg::tests::conditional_flow;
+    using recode::services::global_dfg::tests::function_input;
+    using recode::services::global_dfg::tests::instruction;
+    using recode::services::global_dfg::tests::memory_space;
+    using recode::services::global_dfg::tests::one_operation_instruction;
+    using recode::services::global_dfg::tests::operation;
+    using recode::services::global_dfg::tests::return_flow;
+    using recode::services::global_dfg::tests::storage;
+
+    const std::string function_name{"s1_8_packet_overlay"};
+    const auto bytes = storage("register", 0x08U, 8U);
+    const auto opcode_address = storage("unique", entry + 0x100U, 8U);
+    const auto opcode_value = storage("unique", entry + 0x108U, 2U);
+    const auto opcode_is_five = storage("unique", entry + 0x10aU, 1U);
+    const auto opcode_is_six = storage("unique", entry + 0x10bU, 1U);
+    const auto payload32_address = storage("unique", entry + 0x110U, 8U);
+    const auto payload32_value = storage("unique", entry + 0x118U, 4U);
+    const auto payload64_address = storage("unique", entry + 0x120U, 8U);
+    const auto payload64_value = storage("unique", entry + 0x128U, 8U);
+    const auto opcode_five_target = entry + 0x10U;
+    const auto opcode_six_target = entry + 0x20U;
+
+    return function_input(function_name, "ram", entry, {
+        instruction(function_name, recode::core::Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::int_add, opcode_address, {bytes, storage("const", 2U, 8U)}),
+            operation(PcodeOpcode::load, opcode_value,
+                      {storage("const", 1U, 8U), opcode_address}, memory_space("ram")),
+            operation(PcodeOpcode::int_equal, opcode_is_five,
+                      {opcode_value, storage("const", 5U, 2U)}),
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", opcode_five_target, 8U), opcode_is_five}),
+        }, conditional_flow("ram", opcode_five_target)),
+        instruction(function_name, recode::core::Address{AddressSpaceId{"ram"}, entry + 1U}, {
+            operation(PcodeOpcode::int_equal, opcode_is_six,
+                      {opcode_value, storage("const", 6U, 2U)}),
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", opcode_six_target, 8U), opcode_is_six}),
+        }, conditional_flow("ram", opcode_six_target)),
+        one_operation_instruction(function_name, "ram", entry + 2U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+        instruction(function_name, recode::core::Address{AddressSpaceId{"ram"}, opcode_five_target}, {
+            operation(PcodeOpcode::int_add, payload32_address, {bytes, storage("const", 4U, 8U)}),
+            operation(PcodeOpcode::load, payload32_value,
+                      {storage("const", 1U, 8U), payload32_address}, memory_space("ram")),
+            operation(PcodeOpcode::copy, storage("register", 0U, 4U), {payload32_value}),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+        instruction(function_name, recode::core::Address{AddressSpaceId{"ram"}, opcode_six_target}, {
+            operation(PcodeOpcode::int_add, payload64_address, {bytes, storage("const", 4U, 8U)}),
+            operation(PcodeOpcode::load, payload64_value,
+                      {storage("const", 1U, 8U), payload64_address}, memory_space("ram")),
+            operation(PcodeOpcode::copy, storage("register", 0U, 8U), {payload64_value}),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+}
+
 /// Builds a thunk-like receiver adjustment followed by an access through the adjusted pointer.
 /// @param entry Stable function entry used to allocate local unique-space identities.
 /// @param receiver_delta Signed byte displacement added to the incoming object pointer.
@@ -6084,6 +6147,210 @@ TEST(ClassRecoveryGuardContextIntegration, KeepsInequalityAndUnrelatedObjectSubj
         {"The `kind != 1` path remains useful history but leaves the set of possible discriminator values open."},
         {"`kind != 1` is reported as `kind == 1` or as any single alternative class.",
          "q.kind == 1 is used to refine p's field group without a same-object proof."});
+}
+
+/// Verifies overlapping packet payload accesses remain separate context-qualified layout interpretations.
+/// The same bytes are read as four bytes for opcode 5 and eight bytes for opcode 6; machine evidence must preserve
+/// both guarded views while leaving packet, tagged-union, and network-buffer source interpretations unresolved.
+TEST(ClassRecoveryGuardContextIntegration, KeepsPacketOverlayLayoutsConditionalAndNonHierarchical) {
+    telemetry::SpanCaptureScope spans;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    constexpr std::uint64_t entry = 0x825000U;
+    const auto input = packet_overlay_fixture(entry);
+    const auto graph_result = global_dfg->build_function(input);
+    ASSERT_TRUE(graph_result) << graph_result.error().message;
+    const auto& graph = **graph_result;
+    EXPECT_FALSE(graph.cfg_incomplete);
+    EXPECT_FALSE(graph.has_unmodeled_control_flow);
+
+    const auto opcode_access = std::ranges::find_if(graph.memory_accesses, [](const auto& access) {
+        return !access.is_write && access.normalized_offset == 2 && access.size_bytes == 2U;
+    });
+    const auto payload32_access = std::ranges::find_if(graph.memory_accesses, [](const auto& access) {
+        return !access.is_write && access.normalized_offset == 4 && access.size_bytes == 4U;
+    });
+    const auto payload64_access = std::ranges::find_if(graph.memory_accesses, [](const auto& access) {
+        return !access.is_write && access.normalized_offset == 4 && access.size_bytes == 8U;
+    });
+    ASSERT_NE(opcode_access, graph.memory_accesses.end());
+    ASSERT_NE(payload32_access, graph.memory_accesses.end());
+    ASSERT_NE(payload64_access, graph.memory_accesses.end());
+    ASSERT_TRUE(opcode_access->content_value);
+    ASSERT_TRUE(payload32_access->content_value);
+    ASSERT_TRUE(payload64_access->content_value);
+
+    const auto model_result = service->build(*global_dfg, "s1-8-packet-overlay-layouts-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+
+    /// Resolves an exact raw memory operation to the field row that retains its access context.
+    /// @param access Global DFG access record selected by normalized byte offset and physical width.
+    /// @return Semantic field observation indexed from that access, or null when provenance was lost.
+    /// @pre The access belongs to the function graph included in this model build.
+    /// @post The returned pointer remains valid while the immutable model is alive.
+    const auto field_for_access = [&](const auto& access) -> const SemanticFieldObservation* {
+        const auto operation_occurrence = find_model_occurrence(
+            model, input.function.key, SemanticNodeKind::operation, access.operation);
+        if (!operation_occurrence)
+            return nullptr;
+        const auto field = std::ranges::find(model.fields, *operation_occurrence,
+                                             &SemanticFieldObservation::operation_occurrence);
+        return field == model.fields.end() ? nullptr : &*field;
+    };
+    const auto* opcode_field = field_for_access(*opcode_access);
+    const auto* payload32_field = field_for_access(*payload32_access);
+    const auto* payload64_field = field_for_access(*payload64_access);
+    ASSERT_NE(opcode_field, nullptr);
+    ASSERT_NE(payload32_field, nullptr);
+    ASSERT_NE(payload64_field, nullptr);
+    EXPECT_EQ(opcode_field->byte_offset, 2);
+    EXPECT_EQ(payload32_field->byte_offset, 4);
+    EXPECT_EQ(payload64_field->byte_offset, 4);
+    EXPECT_EQ(payload32_field->access_width_bytes, 4U);
+    EXPECT_EQ(payload64_field->access_width_bytes, 8U);
+    EXPECT_EQ(opcode_field->owner_group, payload32_field->owner_group);
+    EXPECT_EQ(payload32_field->owner_group, payload64_field->owner_group)
+        << "Overlapping observations share a candidate packet view but remain separate field facts.";
+    ASSERT_LT(payload32_field->owner_group, model.object_groups.size());
+
+    const auto opcode_occurrence = find_model_occurrence(
+        model, input.function.key, SemanticNodeKind::value, *opcode_access->content_value);
+    const auto payload32_occurrence = find_model_occurrence(
+        model, input.function.key, SemanticNodeKind::value, *payload32_access->content_value);
+    const auto payload64_occurrence = find_model_occurrence(
+        model, input.function.key, SemanticNodeKind::value, *payload64_access->content_value);
+    ASSERT_TRUE(opcode_occurrence);
+    ASSERT_TRUE(payload32_occurrence);
+    ASSERT_TRUE(payload64_occurrence);
+
+    /// Resolves a typed guard atom's constant from the exact function-local SSA value it names.
+    /// @param predicate Guard atom whose right-hand occurrence is expected to be a constant.
+    /// @return Constant bit pattern when the model occurrence maps to a constant graph value.
+    /// @pre The predicate is owned by a field context in this fixture's immutable model.
+    const auto predicate_constant = [&](const SemanticGuardPredicate& predicate)
+        -> std::optional<std::uint64_t> {
+        if (!predicate.right_occurrence || *predicate.right_occurrence >= model.occurrences.size())
+            return std::nullopt;
+        const auto& occurrence = model.occurrences[*predicate.right_occurrence];
+        if (occurrence.function_index >= model.functions.size() ||
+            model.functions[occurrence.function_index].function != input.function.key)
+            return std::nullopt;
+        const auto value = std::ranges::find(graph.values, occurrence.local_id, &GlobalDfgValue::id);
+        return value == graph.values.end() ? std::nullopt : value->constant_value;
+    };
+
+    /// Checks that one field context contains an exact comparison over the shared opcode LOAD.
+    /// @param field Context-qualified access whose route is under review.
+    /// @param predicate_kind Expected effective edge operator after branch polarity is applied.
+    /// @param constant Exact discriminator bit pattern named by the predicate.
+    /// @return True when at least one route retains the complete subject/operator/constant triple.
+    /// @pre field->context_id is a valid model context and opcode_occurrence names the raw +0x02 LOAD result.
+    const auto has_opcode_guard = [&](const SemanticFieldObservation* field,
+                                      GlobalDfgPredicateOperator predicate_kind,
+                                      std::uint64_t constant) {
+        if (field == nullptr || field->context_id >= model.contexts.size())
+            return false;
+        const auto& context = model.contexts[field->context_id];
+        return std::ranges::any_of(context.guard_alternatives, [&](const SemanticGuardAlternative& route) {
+            return route.complete && std::ranges::any_of(route.predicates, [&](const auto& predicate) {
+                return predicate.left_occurrence == *opcode_occurrence &&
+                       predicate.predicate == predicate_kind && predicate_constant(predicate) == constant;
+            });
+        });
+    };
+    EXPECT_TRUE(has_opcode_guard(payload32_field, GlobalDfgPredicateOperator::equal, 5U))
+        << "The four-byte candidate belongs to the opcode == 5 path.";
+    EXPECT_TRUE(has_opcode_guard(payload64_field, GlobalDfgPredicateOperator::equal, 6U))
+        << "The eight-byte candidate belongs to the opcode == 6 path.";
+    EXPECT_TRUE(has_opcode_guard(payload64_field, GlobalDfgPredicateOperator::not_equal, 5U))
+        << "The second candidate also retains the first branch's fallthrough exclusion.";
+    EXPECT_NE(payload32_field->context_id, payload64_field->context_id)
+        << "Mutually exclusive payload widths cannot be flattened into one unconditional field declaration.";
+
+    const auto& owner = model.object_groups[payload32_field->owner_group];
+    ASSERT_TRUE(owner.observed_layout_shape);
+    ASSERT_LT(*owner.observed_layout_shape, model.observed_layout_shapes.size());
+    const auto& observed_shape = model.observed_layout_shapes[*owner.observed_layout_shape];
+    EXPECT_TRUE(std::ranges::any_of(observed_shape.fields, [](const SemanticObservedLayoutField& slot) {
+        return slot.byte_offset == 2 && slot.access_width_bytes == 2U && slot.read_observed;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(observed_shape.fields, [](const SemanticObservedLayoutField& slot) {
+        return slot.byte_offset == 4 && slot.access_width_bytes == 4U && slot.read_observed;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(observed_shape.fields, [](const SemanticObservedLayoutField& slot) {
+        return slot.byte_offset == 4 && slot.access_width_bytes == 8U && slot.read_observed;
+    })) << "The compact shape lists both physical spans; exact branch contexts remain on the source rows.";
+
+    /// Queries the public owner view so a client can construct alternatives from contextual source rows.
+    /// @param group_id Candidate object view whose packet observations are being projected.
+    /// @return A bounded copy of the object's source fields and their contexts.
+    /// @pre The selected owner belongs to this immutable model generation.
+    const auto owner_view_result = service->get_group(model, owner.id, SemanticQueryPage{0U, 16U});
+    ASSERT_TRUE(owner_view_result);
+    const auto& owner_fields = owner_view_result->fields.rows;
+    const auto queried_opcode = std::ranges::find(owner_fields, opcode_field->operation_occurrence,
+                                                   &SemanticFieldObservation::operation_occurrence);
+    const auto queried_payload32 = std::ranges::find(owner_fields, payload32_field->operation_occurrence,
+                                                      &SemanticFieldObservation::operation_occurrence);
+    const auto queried_payload64 = std::ranges::find(owner_fields, payload64_field->operation_occurrence,
+                                                      &SemanticFieldObservation::operation_occurrence);
+    ASSERT_NE(queried_opcode, owner_fields.end());
+    ASSERT_NE(queried_payload32, owner_fields.end());
+    ASSERT_NE(queried_payload64, owner_fields.end());
+    EXPECT_EQ(queried_opcode->context_id, opcode_field->context_id);
+    EXPECT_EQ(queried_payload32->context_id, payload32_field->context_id);
+    EXPECT_EQ(queried_payload64->context_id, payload64_field->context_id);
+    EXPECT_NE(queried_payload32->context_id, queried_payload64->context_id)
+        << "The public query keeps both overlapping candidates individually conditional.";
+
+    GlobalDfgObjectFamilyCandidate packet_family{
+        input.function.key, recode::services::global_dfg::tests::storage("register", 0x08U, 8U),
+        4, 12, graph.graph_version};
+    const auto discriminator = global_dfg->analyze_discriminator(packet_family);
+    EXPECT_FALSE(discriminator.incomplete) << discriminator.incomplete_reason;
+    EXPECT_TRUE(std::ranges::any_of(discriminator.evidence, [&](const auto& evidence) {
+        return evidence.field_access == payload32_access->id && evidence.discriminator_offset == 2 &&
+               evidence.discriminator_value == 5U && !evidence.contextual;
+    })) << "Raw discriminator evidence links opcode 5 to the exact four-byte payload access.";
+    EXPECT_TRUE(std::ranges::any_of(discriminator.evidence, [&](const auto& evidence) {
+        return evidence.field_access == payload64_access->id && evidence.discriminator_offset == 2 &&
+               evidence.discriminator_value == 6U && !evidence.contextual;
+    })) << "Raw discriminator evidence links opcode 6 to the exact eight-byte payload access.";
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::same_type &&
+               ((relation.source_occurrence == *payload32_occurrence &&
+                 relation.destination_occurrence == *payload64_occurrence) ||
+                (relation.source_occurrence == *payload64_occurrence &&
+                 relation.destination_occurrence == *payload32_occurrence));
+    })) << "Different overlapping read widths are not proof that the contents share a source type.";
+    EXPECT_TRUE(model.indirect_call_targets.empty());
+    EXPECT_TRUE(graph.call_boundaries.empty())
+        << "The packet discriminator is not a vptr or evidence of virtual dispatch.";
+
+    verify_semantic_reports(
+        *global_dfg, "S1_8PacketOverlayLayouts",
+        "This parser reads a 16-bit opcode at +0x02, then reads the same payload start at +0x04 as four bytes "
+        "under opcode 5 or eight bytes under opcode 6. The aggregate observed shape is only an evidence envelope "
+        "over those branch-qualified views; it does not say both payload widths coexist in one runtime layout. The "
+        "observations can describe packet variants, a tagged union, or a network-buffer parser equally well; machine "
+        "evidence alone does not select a C++ class hierarchy or prove that the bytes were allocated as an object.",
+        {{input, *graph_result,
+          "uint64_t parse_packet(const unsigned char *bytes) {\n"
+          "    uint16_t opcode = read_u16(bytes + 0x02);\n"
+          "    if (opcode == 5) return read_u32(bytes + 0x04);\n"
+          "    if (opcode == 6) return read_u64(bytes + 0x04);\n"
+          "    return 0;\n"
+          "}"}},
+        model,
+        {"The +0x02/2-byte opcode LOAD is the exact predicate subject for both guarded payload paths.",
+         "The opcode 5 route reads +0x04/4 bytes; the opcode 6 route reads +0x04/8 bytes, and the latter also "
+         "retains the preceding not-equal fallthrough predicate.",
+         "The compact observed shape preserves both overlapping physical spans while source field rows keep "
+         "their separate contexts."},
+        {"A tagged union, discriminated packet family, or network byte-buffer parser remains a viable explanation."},
+        {"Do not infer C++ inheritance, polymorphism, a vptr, a source allocation boundary, or SameType between "
+         "the four-byte and eight-byte contents."});
 }
 
 /// Verifies absolute and place-relative CALLIND targets are discovered from vptr/table relocations, that read-content

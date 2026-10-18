@@ -115,6 +115,12 @@ documentation-only oracles and are never passed to the analyzer.
   the machine `FlowInfo` still permits fallthrough. It checks the exception predicate remains unknown, the graph
   derives a typed no-return edge and stops the normal path, and the post-call read cannot be promoted beyond
   unreachable/unknown evidence. Its paired reports show both routes and the dead block explicitly.
+- `ClassRecoveryGuardContextIntegration.KeepsPacketOverlayLayoutsConditionalAndNonHierarchical` reads a 16-bit
+  opcode followed by overlapping four-byte and eight-byte payload LOADs at the same offset under opcodes 5 and 6.
+  It checks that public object queries retain the separate exact guard contexts, raw discriminator evidence maps each
+  branch to its own access, and the aggregate observed shape is treated as an evidence envelope rather than one
+  simultaneous layout. The paired report preserves the packet, tagged-union, and network-buffer alternatives without
+  inferring inheritance, a vptr, allocation bounds, or SameType.
 - [class_recovery_stress_tests.cppm](class_recovery_stress_tests.cppm) verifies that edge-specific PHI alternatives
   retain two distinct object sources and two distinct contexts when both alternatives reach the same field offset.
   It rejects unsupported same-object and same-type conclusions, checks a loop-carried object pointer with a bounded
