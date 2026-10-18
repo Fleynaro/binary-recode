@@ -45,6 +45,11 @@ semantic model.
   original observation, actual argument occurrence, callsite, context, and weakest certainty. Guarded, computed,
   affine-indexed, cyclic, and ambiguous routes are not projected by this bounded rule and remain visible as local
   callee evidence for later solver stages.
+- [semantic_type_constraints.cppm](semantic_type_constraints.cppm) propagates scalar, floating-point, pointer,
+  code-pointer, vector, and aggregate machine-use interpretations across full-width exact transfers, PHI alternatives,
+  matched call arguments/returns, and explicit callback bindings. Facts retain invocation context and weakest
+  transfer certainty; computed dependencies and partial bit lanes never establish identity. The bounded walk reports
+  context mismatches, evidence counts, and depth frontiers through aggregate OpenTelemetry telemetry.
 - The service obtains one revision-pinned Global DFG machine-data manifest per build. It stores exact and
   relocation-normalized region digests, maps complete ranges and relocation endpoints to module RVAs when possible,
   records absolute fallbacks, and derives a module image ID only after every byte in the provider-declared image range

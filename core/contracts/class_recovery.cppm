@@ -1621,7 +1621,7 @@ struct SemanticBuildPolicyManifest final {
     std::uint32_t maximum_static_dispatch_feedback_rounds{};
     /// Maximum nested pointer-field loads followed from one object path.
     std::uint32_t maximum_pointer_depth{};
-    /// Maximum exact value/call transfers used to propagate pointer interpretations.
+    /// Maximum exact value/call transfers used to propagate pointer and general type-use interpretations.
     std::uint32_t maximum_pointer_transfer_depth{};
     /// Maximum SSA definitions visited while normalizing one address expression.
     std::uint32_t maximum_address_expression_depth{};
@@ -2045,7 +2045,7 @@ struct ClassRecoveryBuildPolicy final {
     std::vector<GlobalDfgAnalysisCallTargetFact> initial_analysis_call_targets;
     /// Maximum number of logical fields followed through nested pointer loads.
     std::uint32_t maximum_pointer_depth{32U};
-    /// Maximum transfer-graph hops for propagating a pointer interpretation across exact value/call relations.
+    /// Maximum transfer-graph hops for propagating pointer and type-use interpretations across exact value/call relations.
     /// This separate bound keeps long call relays from consuming the nested pointer-field depth budget.
     std::uint32_t maximum_pointer_transfer_depth{100000U};
     /// Maximum SSA definition steps used to normalize one address expression, independent of pointer dereferences.

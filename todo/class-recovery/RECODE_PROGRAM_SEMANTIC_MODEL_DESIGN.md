@@ -1507,6 +1507,16 @@ opaque-call clobber coverage, and broader P4 fixture coverage remain open.
 
 **Gate:** scalar/float/code/data pointer, same-shape decoy and nested closure tests pass; no false equality through PHI or generic functions.
 
+2026-10-18 continuation: Added a bounded machine-use propagation pass across complete exact-bit transfers, PHI
+alternatives, matched call arguments/returns, and explicit callback bindings. Type facts keep the transfer's
+invocation context and weakest certainty; conflicting callsite contexts cannot cross into each other, computed
+dependencies and partial lanes do not act as identity, and unqualified PHI alternatives are downgraded to may.
+`KeepsScalarAlternativesContextualAcrossSharedHelper` sends integer and floating-point values through the same
+type-neutral callee and verifies both contextual interpretations without a `SameType` claim. The implementation is
+in a separate module to keep the already large discovery service within MSVC's object-section limit. This is a P5
+increment only: read/write capability solving, regular recursive types, polymorphic field-slot projection, and the
+remaining P5 gate are still open.
+
 ### P6 — Packed/SIMD logical fields
 
 - [ ] Integrate transparent range cursors and multi-consumer demand propagation.

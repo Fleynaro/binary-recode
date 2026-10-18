@@ -8,7 +8,8 @@ They retain range, context, certainty, and source-occurrence provenance so clien
 shapes to identify the role. Scalar use evidence distinguishes comparison operands from Boolean results and keeps
 conversion source and destination interpretations separate. Packed field observations bind exact extracted reads to
 their logical SSA lane, so group queries can return the lane's scalar type evidence without equating it to the wide
-LOAD.
+LOAD. Exact value and call-boundary relations also propagate type-use interpretations while keeping shared-helper
+callsite alternatives context-qualified and declining to infer nominal type equality.
 Clients can apply a complete replacement set of reversible `SameType` and field-layout hypotheses as separately
 marked, hypothesis-strength rows; removing that set restores the machine-only model without changing source graphs.
 Class layouts are one projection of the model; the service is
@@ -55,8 +56,8 @@ The service uses C++23 modules, ReCode::Core, the authoritative ReCode::GlobalDf
 telemetry, and the existing vcpkg-managed dependencies of those targets. It does not depend on the decompiler.
 
 `ClassRecoveryBuildPolicy::maximum_pointer_depth` bounds nested pointer-field following, while the independent
-`maximum_pointer_transfer_depth` bounds exact value/call relation hops used to carry a pointer interpretation across
-the program. `maximum_static_dispatch_feedback_rounds` separately bounds immutable CALLIND overlay epochs, allowing
+`maximum_pointer_transfer_depth` bounds exact value/call relation hops used to carry pointer and general type-use
+interpretations across the program. `maximum_static_dispatch_feedback_rounds` separately bounds immutable CALLIND overlay epochs, allowing
 an already discovered callee's memory effects to reveal further targets without publishing derived targets into the
 shared Global DFG registry. Long call relays therefore do not consume the budget intended for nested object paths.
 Static target evaluation follows both P-code MULTIEQUAL operations and canonical Global DFG PHI values, so a known

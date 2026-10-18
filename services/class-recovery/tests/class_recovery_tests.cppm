@@ -9400,6 +9400,158 @@ TEST(ClassRecoveryInterproceduralIntegration, PropagatesObjectViewsAcrossDistinc
                              "A call transfer alone does not prove source-language inheritance."});
 }
 
+/// Verifies that scalar and floating interpretations remain invocation-specific across one type-neutral helper.
+/// The callers place different machine types in the same RCX ABI slot, while the callee only copies the bits to RAX;
+/// propagation must retain each call route and must not unify the two actual values or their type alternatives.
+TEST(ClassRecoveryTypeConstraintIntegration, KeepsScalarAlternativesContextualAcrossSharedHelper) {
+    telemetry::SpanCaptureScope spans;
+    using recode::services::global_dfg::tests::function_input;
+    using recode::services::global_dfg::tests::instruction;
+    using recode::services::global_dfg::tests::microsoft_x64_test_profile;
+    using recode::services::global_dfg::tests::operation;
+    using recode::services::global_dfg::tests::return_flow;
+    using recode::services::global_dfg::tests::storage;
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    const auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    const auto& profile = **profile_result;
+
+    constexpr std::uint64_t callee_entry = 0x842100U;
+    constexpr std::uint64_t integer_caller_entry = 0x842000U;
+    constexpr std::uint64_t floating_caller_entry = 0x842200U;
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto rax = storage("register", 0x00U, 8U);
+    const auto target = storage("const", callee_entry, 8U);
+
+    // This helper deliberately performs no arithmetic or memory access that could choose a source-level type.
+    auto callee = function_input(
+        "type_neutral_relay", "ram", callee_entry,
+        {instruction("type_neutral_relay", recode::core::Address{recode::core::AddressSpaceId{"ram"}, callee_entry},
+                     {operation(PcodeOpcode::copy, rax, {rcx})}, return_flow())});
+    auto integer_caller = function_input(
+        "integer_type_caller", "ram", integer_caller_entry,
+        {instruction("integer_type_caller",
+                     recode::core::Address{recode::core::AddressSpaceId{"ram"}, integer_caller_entry},
+                     {operation(PcodeOpcode::int_add, storage("unique", integer_caller_entry + 0x100U, 8U),
+                                {storage("register", 0x10U, 8U), storage("const", 1U, 8U)}),
+                      operation(PcodeOpcode::copy, rcx, {storage("unique", integer_caller_entry + 0x100U, 8U)}),
+                      operation(PcodeOpcode::call, std::nullopt, {target})},
+                     return_flow())});
+    auto floating_caller = function_input(
+        "floating_type_caller", "ram", floating_caller_entry,
+        {instruction("floating_type_caller",
+                     recode::core::Address{recode::core::AddressSpaceId{"ram"}, floating_caller_entry},
+                     {operation(PcodeOpcode::float_add, storage("unique", floating_caller_entry + 0x100U, 8U),
+                                {storage("register", 0x100U, 8U), storage("register", 0x100U, 8U)}),
+                      operation(PcodeOpcode::copy, rcx, {storage("unique", floating_caller_entry + 0x100U, 8U)}),
+                      operation(PcodeOpcode::call, std::nullopt, {target})},
+                     return_flow())});
+    for (auto* function : {&callee, &integer_caller, &floating_caller})
+        function->calling_convention_profile = profile;
+
+    const auto callee_graph = global_dfg->build_function(callee);
+    ASSERT_TRUE(callee_graph) << callee_graph.error().message;
+    const auto integer_graph = global_dfg->build_function(integer_caller);
+    ASSERT_TRUE(integer_graph) << integer_graph.error().message;
+    const auto floating_graph = global_dfg->build_function(floating_caller);
+    ASSERT_TRUE(floating_graph) << floating_graph.error().message;
+    const auto model_result = service->build(*global_dfg, "contextual-scalar-type-alternatives-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+
+    const auto* callee_formal = find_graph_value(**callee_graph, GlobalDfgValueKind::local_entry, rcx);
+    ASSERT_NE(callee_formal, nullptr);
+    const auto formal_occurrence = std::ranges::find_if(model.occurrences, [&](const auto& occurrence) {
+        return occurrence.function_index < model.functions.size() &&
+               model.functions[occurrence.function_index].function == callee.function.key &&
+               occurrence.kind == SemanticNodeKind::value &&
+               occurrence.local_id == callee_formal->id;
+    });
+    ASSERT_NE(formal_occurrence, model.occurrences.end());
+    const auto formal_index = static_cast<std::uint32_t>(formal_occurrence - model.occurrences.begin());
+
+    std::optional<std::uint32_t> integer_context;
+    std::optional<std::uint32_t> floating_context;
+    for (const auto& relation : model.relations) {
+        if (relation.kind != SemanticRelationKind::call_argument ||
+            relation.destination_occurrence != formal_index || relation.context_id ==
+                std::numeric_limits<std::uint32_t>::max() || relation.source_occurrence >= model.occurrences.size())
+            continue;
+        const auto& source = model.occurrences[relation.source_occurrence];
+        if (source.function_index >= model.functions.size())
+            continue;
+        const auto& source_function = model.functions[source.function_index].function;
+        if (source_function != integer_caller.function.key && source_function != floating_caller.function.key)
+            continue;
+        if (source_function == integer_caller.function.key)
+            integer_context = relation.context_id;
+        else
+            floating_context = relation.context_id;
+    }
+    ASSERT_TRUE(integer_context);
+    ASSERT_TRUE(floating_context);
+    ASSERT_NE(*integer_context, *floating_context)
+        << "A shared static formal must retain the two separate call contexts.";
+
+    const auto has_type = [&](SemanticTypeKind kind, std::uint32_t context) {
+        return std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+            return evidence.subject_occurrence == formal_index && evidence.kind == kind &&
+                   evidence.context_id == context;
+        });
+    };
+    EXPECT_TRUE(has_type(SemanticTypeKind::integer, *integer_context))
+        << "The integer caller's exact RCX transfer must constrain the shared formal in that call context.";
+    EXPECT_TRUE(has_type(SemanticTypeKind::floating_point, *floating_context))
+        << "The floating caller's exact RCX transfer must constrain the same formal in its own context.";
+    EXPECT_FALSE(has_type(SemanticTypeKind::floating_point, *integer_context))
+        << "The floating interpretation must not leak across the other callsite's matched context.";
+    EXPECT_FALSE(has_type(SemanticTypeKind::integer, *floating_context))
+        << "The integer interpretation must not leak across the other callsite's matched context.";
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::same_type &&
+               ((relation.source_occurrence == formal_index && relation.destination_occurrence != formal_index) ||
+                (relation.destination_occurrence == formal_index && relation.source_occurrence != formal_index));
+    })) << "Machine-use propagation provides contextual constraints, not nominal type equality.";
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const auto& span) {
+        return span.name == "class_recovery.value_type_constraints" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+                   return attribute.key == "class_recovery.type_transfer_evidence_added" &&
+                          std::holds_alternative<std::int64_t>(attribute.value) &&
+                          std::get<std::int64_t>(attribute.value) > 0;
+               });
+    })) << "The type-constraint pass reports bounded propagation without logging values or bytes.";
+
+    const std::vector<SemanticReportFunction> report_functions{
+        {callee, *callee_graph,
+         "uint64_t type_neutral_relay(uint64_t bits) {\n"
+         "    return bits;\n"
+         "}"},
+        {integer_caller, *integer_graph,
+         "uint64_t integer_type_caller(uint64_t x) {\n"
+         "    uint64_t bits = x + 1;\n"
+         "    return type_neutral_relay(bits);\n"
+         "}"},
+        {floating_caller, *floating_graph,
+         "uint64_t floating_type_caller(double x) {\n"
+         "    double bits = x + x;\n"
+         "    return type_neutral_relay(bits);\n"
+         "}"},
+    };
+    verify_semantic_reports(
+        *global_dfg, "ContextualScalarTypeAlternativesAcrossSharedHelper",
+        "Two callers transfer integer and floating-point bit patterns through the same type-neutral callee. The "
+        "semantic model must carry each machine-use interpretation along its own matched call context.",
+        report_functions, model,
+        {"The shared RCX formal receives an integer interpretation from one caller and a floating interpretation "
+         "from the other.",
+         "The two alternatives remain context-qualified and do not establish source-level type equality."},
+        {"Exact COPY, call-argument, and call-return relations provide the transfer route."},
+        {"A type observed on one caller route is not propagated into the sibling invocation context."});
+}
+
 /// Verifies the S1.1 stress-plan relay where one object crosses two transit functions without a synthetic RAX copy.
 /// The leaf reads +0x10, the top relay writes +0x18, and the final caller reads +0x08; matched call/return evidence
 /// must connect context-qualified owner views while preserving all three access sites and their raw provenance.

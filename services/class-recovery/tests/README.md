@@ -411,6 +411,11 @@ documentation-only oracles and are never passed to the analyzer.
 - The S1.2 scalar repeated-call fixture invokes one `x + 1` callee with `0x111` and `0x222`, checks both resolved RCX
   inputs and RAX outputs, and traverses each route to ensure one callsite's input cannot reach the other callsite's
   result effect. It writes paired semantic-model and raw Global DFG reports.
+- `ClassRecoveryTypeConstraintIntegration.KeepsScalarAlternativesContextualAcrossSharedHelper` sends integer and
+  floating-point values through exact COPY and call argument/return relations into one type-neutral helper. It
+  verifies the shared formal retains both interpretations under separate invocation contexts, that neither
+  interpretation leaks into its sibling route, and that propagation does not create a nominal `SameType` claim. Its
+  paired report shows the Low P-code and call graph for all three functions.
 - `ClassRecoveryScale.TenThousandFunctionRelayUsesIterativePointerTransfer` batch-publishes a 10,000-function chain,
   verifies every adjacent RCX argument binding, checks leaf-to-root pointer typing beyond the nested-field limit,
   validates the root call's exact RCX local-entry binding with the resolver, and generates paired semantic-model/raw-

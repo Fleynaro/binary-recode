@@ -1,0 +1,147 @@
+// Module purpose: This module propagates machine-use type interpretations across exact value transfers and matched
+// interprocedural boundaries. It owns the bounded, context-sensitive constraint walk so the whole-program service
+// can keep its discovery and persistence pipeline separate from scalar, pointer, and aggregate type-use reasoning.
+export module recode.service.class_recovery.type_constraints;
+
+import std;
+import recode.core.contracts.class_recovery;
+import recode.runtime.telemetry;
+
+export namespace recode::services::class_recovery::detail {
+
+using namespace recode::core::contracts;
+namespace telemetry = recode::runtime::telemetry;
+
+/// Propagates machine-use interpretations across exact value and matched boundary alternatives.
+/// @param model Mutable staging model whose local type uses and semantic transfer relations are available.
+/// @param maximum_transfer_depth Maximum relation hops allowed before an explicit partial frontier is recorded.
+/// @return No value; appends context-qualified type evidence without asserting source-level type equality.
+/// @sideeffects Adds evidence rows and, when the bound is reached, marks the model partial with a frontier.
+/// @invariants Computed dependencies never propagate a type as identity, and one invocation context never crosses
+/// an edge belonging to another invocation; PHI alternatives without an edge context are weakened to may.
+void propagate_type_use_constraints(ProgramSemanticModel& model, std::uint32_t maximum_transfer_depth) {
+    telemetry::Span span{"class_recovery.value_type_constraints", telemetry::current_operation_id(),
+                         telemetry::SpanKind::internal, "class_recovery"};
+    span.attribute("class_recovery.maximum_type_transfer_depth",
+                   static_cast<std::int64_t>(maximum_transfer_depth));
+    using TypeState = std::tuple<std::uint32_t, SemanticTypeKind, std::uint32_t, std::uint32_t,
+                                 SemanticEvidenceStrength>;
+    const auto no_context = std::numeric_limits<std::uint32_t>::max();
+    std::map<std::uint32_t, std::vector<std::uint32_t>> transfer_adjacency;
+    std::uint64_t transfer_relation_count{};
+    for (std::uint32_t relation_index = 0U; relation_index < model.relations.size(); ++relation_index) {
+        const auto& relation = model.relations[relation_index];
+        const bool carries_interpretation = relation.kind == SemanticRelationKind::exact_bits ||
+                                            relation.kind == SemanticRelationKind::call_argument ||
+                                            relation.kind == SemanticRelationKind::call_return ||
+                                            relation.kind == SemanticRelationKind::phi_alternative ||
+                                            relation.kind == SemanticRelationKind::external_callback_capture ||
+                                            relation.kind == SemanticRelationKind::external_callback_event;
+        if (!carries_interpretation || relation.strength == SemanticEvidenceStrength::unknown ||
+            !relation.source_bits || !relation.destination_bits ||
+            relation.source_bits->begin_bit != 0U || relation.destination_bits->begin_bit != 0U ||
+            relation.source_bits->end_bit == 0U ||
+            relation.source_bits->end_bit != relation.destination_bits->end_bit ||
+            relation.source_occurrence >= model.occurrences.size() ||
+            relation.destination_occurrence >= model.occurrences.size() ||
+            model.occurrences[relation.source_occurrence].kind != SemanticNodeKind::value ||
+            model.occurrences[relation.destination_occurrence].kind != SemanticNodeKind::value)
+            continue;
+
+        // These relations preserve the complete selected bit pattern, so their two endpoints can constrain one
+        // another. Computed dependencies, address calculations, and partial lanes are intentionally not included.
+        transfer_adjacency[relation.source_occurrence].push_back(relation_index);
+        transfer_adjacency[relation.destination_occurrence].push_back(relation_index);
+        ++transfer_relation_count;
+    }
+
+    std::set<TypeState> visited;
+    std::deque<TypeState> pending;
+    std::map<TypeState, std::uint64_t> depths;
+    for (const auto& evidence : model.type_evidence) {
+        if (evidence.kind == SemanticTypeKind::unknown_bits || evidence.bit_width == 0U ||
+            evidence.strength == SemanticEvidenceStrength::unknown ||
+            evidence.subject_occurrence >= model.occurrences.size() ||
+            model.occurrences[evidence.subject_occurrence].kind != SemanticNodeKind::value)
+            continue;
+        const TypeState state{evidence.subject_occurrence, evidence.kind, evidence.bit_width,
+                              evidence.context_id, evidence.strength};
+        if (visited.insert(state).second) {
+            depths.emplace(state, 0U);
+            pending.push_back(state);
+        }
+    }
+
+    std::vector<SemanticTypeEvidence> derived;
+    std::set<std::uint32_t> depth_limited;
+    std::uint64_t context_mismatch_count{};
+    while (!pending.empty()) {
+        const auto state = pending.front();
+        pending.pop_front();
+        const auto [source, kind, width, source_context, source_strength] = state;
+        const auto adjacency = transfer_adjacency.find(source);
+        if (adjacency == transfer_adjacency.end())
+            continue;
+        for (const auto relation_index : adjacency->second) {
+            const auto& relation = model.relations[relation_index];
+            if (relation.source_bits->end_bit != width)
+                continue;
+
+            // A callsite-qualified fact can flow within that call route, but cannot be copied into a sibling
+            // invocation merely because both routes share one static callee formal.
+            if (source_context != no_context && relation.context_id != no_context &&
+                source_context != relation.context_id) {
+                ++context_mismatch_count;
+                continue;
+            }
+            const auto destination = relation.source_occurrence == source ? relation.destination_occurrence
+                                                                           : relation.source_occurrence;
+            const auto context = relation.context_id == no_context ? source_context : relation.context_id;
+            auto strength = static_cast<SemanticEvidenceStrength>(std::max(
+                std::to_underlying(source_strength), std::to_underlying(relation.strength)));
+            if (relation.kind == SemanticRelationKind::phi_alternative && relation.context_id == no_context)
+                strength = static_cast<SemanticEvidenceStrength>(std::max(
+                    std::to_underlying(strength), std::to_underlying(SemanticEvidenceStrength::may)));
+
+            const TypeState destination_state{destination, kind, width, context, strength};
+            if (visited.contains(destination_state))
+                continue;
+            const auto depth = depths.find(state);
+            const auto next_depth = depth == depths.end() ? 1U : depth->second + 1U;
+            if (next_depth > maximum_transfer_depth) {
+                if (depth_limited.insert(destination).second) {
+                    model.complete = false;
+                    model.frontiers.push_back(SemanticFrontier{
+                        "type_transfer_depth", destination, std::nullopt,
+                        "Type-use propagation reached the configured exact-transfer depth limit."});
+                }
+                continue;
+            }
+            visited.insert(destination_state);
+            depths.emplace(destination_state, next_depth);
+            const auto provenance = relation.boundary_occurrence.value_or(
+                relation.support_occurrences.empty() ? destination : relation.support_occurrences.front());
+            derived.push_back(SemanticTypeEvidence{destination, kind, width, provenance, strength, context});
+            pending.push_back(destination_state);
+        }
+    }
+    model.type_evidence.insert(model.type_evidence.end(), derived.begin(), derived.end());
+    span.attribute("class_recovery.type_transfer_relation_count", static_cast<std::int64_t>(transfer_relation_count));
+    span.attribute("class_recovery.type_transfer_seed_count", static_cast<std::int64_t>(depths.size() - derived.size()));
+    span.attribute("class_recovery.type_transfer_evidence_added", static_cast<std::int64_t>(derived.size()));
+    span.attribute("class_recovery.type_transfer_context_mismatch_count",
+                   static_cast<std::int64_t>(context_mismatch_count));
+    span.attribute("class_recovery.type_transfer_depth_frontier_count",
+                   static_cast<std::int64_t>(depth_limited.size()));
+    span.result(depth_limited.empty() ? "ok" : "partial");
+    if (!derived.empty()) {
+        telemetry::log_required(
+            telemetry::Severity::info, "class_recovery",
+            "Propagated machine type uses through exact value and call alternatives",
+            std::array{telemetry::Field{"derived_evidence_count", static_cast<std::int64_t>(derived.size())},
+                       telemetry::Field{"context_mismatch_count", static_cast<std::int64_t>(context_mismatch_count)},
+                       telemetry::Field{"depth_frontier_count", static_cast<std::int64_t>(depth_limited.size())}});
+    }
+}
+
+} // namespace recode::services::class_recovery::detail

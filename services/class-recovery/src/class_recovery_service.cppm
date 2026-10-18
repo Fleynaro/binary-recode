@@ -14,6 +14,7 @@ import recode.core.hypothesis;
 import recode.core.pcode_opcode;
 import recode.core.storage_location;
 import recode.runtime.telemetry;
+import recode.service.class_recovery.type_constraints;
 import recode.service.class_recovery.snapshot_codec;
 
 namespace recode::services::class_recovery::detail {
@@ -9770,6 +9771,12 @@ public:
         // Exact parameter and return mappings inherit pointer interpretation without joining unrelated callsites.
         // The derived same-object links stay scoped to each transfer relation's context and boundary.
         propagate_pointer_views(*model, policy.maximum_pointer_transfer_depth);
+        // Scalar, floating, code, vector, and aggregate uses follow the same exact boundaries as pointers, while
+        // context-qualified alternatives remain separate facts instead of being joined into one callee type.
+        propagate_type_use_constraints(*model, policy.maximum_pointer_transfer_depth);
+        // The general pass can carry a pointer interpretation through PHI alternatives; materialize corresponding
+        // object views only after that context-qualified evidence exists.
+        propagate_pointer_views(*model, policy.maximum_pointer_transfer_depth);
 
         // Return-only pointer arithmetic is not visited by the memory-address scanner above. Recover its exact
         // signed adjustment only after call and field evidence have identified the base as a pointer; this keeps
@@ -10026,6 +10033,11 @@ public:
                     break;
             }
         }
+        propagate_pointer_views(*model, policy.maximum_pointer_transfer_depth);
+        // Address-adjustment discovery can add new exact pointer relations, so rerun the bounded type pass to make
+        // sure its newly completed transfer paths are reflected before the immutable generation is published.
+        propagate_type_use_constraints(*model, policy.maximum_pointer_transfer_depth);
+        // Keep object-view roots synchronized with pointer types learned in the second relation pass.
         propagate_pointer_views(*model, policy.maximum_pointer_transfer_depth);
 
         for (std::size_t parent_group = 0; parent_group < model->object_groups.size(); ++parent_group) {

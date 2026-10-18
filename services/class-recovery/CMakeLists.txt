@@ -8,6 +8,7 @@ target_sources(recode_class_recovery
         BASE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/src
         FILES
             src/class_recovery_service.cppm
+            src/semantic_type_constraints.cppm
             src/semantic_snapshot_codec.cppm
 )
 target_compile_features(recode_class_recovery PUBLIC cxx_std_23)
