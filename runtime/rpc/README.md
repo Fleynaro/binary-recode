@@ -9,7 +9,7 @@ This package is the process boundary between the C++ runtime and the VS Code ext
 - [`http/`](http/README.md) contains the bounded HTTP request-head parser and bearer-token comparison; platform networking and discovery remain in `http_server.cppm`.
 - [`service/`](service/README.md) contains collaborators for analysis, backend state/source adaptation, event history, functions, listing, project lifecycle, search, snapshot target discovery and recording, trace recording, source, and types.
 - [`functions.cppm`](service/functions.cppm) serves function metadata, prototypes, address resolution, CFG, instruction, decompiler, and High P-Code queries.
-- [`search.cppm`](service/search.cppm) owns deterministic global search, direct function dependencies, and generated-source symbol references.
+- [`search.cppm`](service/search.cppm) owns deterministic global search, direct function dependencies, and generated-source symbol references. Current internal function matches are selected and ranked as bounded SQLite pages; marker state and the remaining entity families retain their existing query paths.
 - [`source/`](service/source/README.md) contains source rendering, artifact caching, source-map conversion, and source-tree support.
 - [`API.md`](API.md) documents the native wire contract; shared DTO definitions live in [`../../../re-vscode/contracts/src/index.ts`](../../../re-vscode/contracts/src/index.ts).
 

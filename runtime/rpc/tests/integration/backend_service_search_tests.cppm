@@ -24,11 +24,43 @@ import recode.core.debugger;
 import recode.core.pcode_opcode;
 import recode.patch;
 import recode.patch.snapshot_test_runtime;
+import recode.observability.telemetry;
 import recode.test_report_snapshots;
 import std;
 
 namespace recode::runtime::rpc::tests {
 namespace {
+namespace telemetry = recode::observability::telemetry;
+
+/// Verifies global search pins one SQLite revision and hydrates only its bounded function result page.
+TEST_F(BackendServiceIntegrationTest, GlobalSearchPinsOneProjectionSnapshotForEntityTimestamps) {
+    ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
+
+    telemetry::SpanCaptureScope captured_spans;
+    const auto response = service().handle(
+        "search/global", object({{"query", ""}, {"filter", "functions"}, {"requestId", "rpc-pinned-search"}}));
+
+    ASSERT_FALSE(response.at("results").array().empty());
+    const auto snapshot_count = std::ranges::count_if(captured_spans.spans(), [](const auto& span) {
+        return span.name == "storage.sqlite_projection.query_snapshot";
+    });
+    // SQLite ranks all matching functions by its current-event index, so the RPC hydrates only one bounded page.
+    EXPECT_EQ(snapshot_count, 1U);
+    const auto function_search_count = std::ranges::count_if(captured_spans.spans(), [](const auto& span) {
+        return span.name == "storage.sqlite_entity_query.function_text_search";
+    });
+    EXPECT_EQ(function_search_count, 1U);
+    const auto function_search = std::ranges::find(captured_spans.spans(),
+                                                   "storage.sqlite_entity_query.function_text_search",
+                                                   &telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(function_search, captured_spans.spans().end());
+    const auto internal_page_size = std::ranges::count_if(response.at("results").array(), [](const auto& result) {
+        return result.at("category").string() == "internal";
+    });
+    EXPECT_LE(internal_page_size, 5U);
+    EXPECT_EQ(captured_spans.truncated_span_count(), 0U);
+}
+
 /// Verifies bounded empty-query pages, category totals, keyset continuation, and immutable deletion errors.
 TEST_F(BackendServiceIntegrationTest, GlobalSearchReturnsStableEntityCategories) {
     ASSERT_TRUE(ensure_analyzed()) << analysis_error_;
@@ -41,6 +73,24 @@ TEST_F(BackendServiceIntegrationTest, GlobalSearchReturnsStableEntityCategories)
     ASSERT_FALSE(import_search.at("results").array().empty());
     EXPECT_EQ(import_search.at("results").array().front().at("category").string(), "import");
     EXPECT_EQ(import_search.at("results").array().front().at("navigation").at("kind").string(), "listing");
+
+    // Search a middle fragment from a fixture function so the test proves indexed substring matching.
+    const auto internal_function_id = function_id_for_pdb_name("recursive_score");
+    const auto internal_function =
+        service().handle("function/get", object({{"functionId", internal_function_id}}));
+    const auto internal_function_name = internal_function.at("name").string();
+    ASSERT_FALSE(internal_function_name.empty());
+    const auto internal_query_offset = std::min<std::size_t>(2U, internal_function_name.size());
+    const auto internal_query = internal_function_name.substr(
+        internal_query_offset, std::min<std::size_t>(8U, internal_function_name.size() - internal_query_offset));
+    const auto internal_search = service().handle(
+        "search/global", object({{"query", internal_query}, {"filter", "functions"}, {"limit", std::int64_t{30}},
+                                  {"requestId", "rpc-internal-substring"}}));
+    EXPECT_TRUE(std::ranges::any_of(internal_search.at("results").array(), [&](const auto& result) {
+        return result.at("category").string() == "internal" && result.at("id").string() == internal_function_id;
+    })) << "Expected the current internal function name substring to match in SQLite; id=" << internal_function_id
+         << ", name=" << internal_function_name << ", query=" << internal_query
+         << ", internalCount=" << internal_search.at("categoryCounts").at("internal").integer();
 
     const auto type_search = service().handle(
         "search/global", object({{"query", "Player"}, {"filter", "types"}, {"requestId", "rpc-type"}}));

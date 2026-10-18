@@ -109,6 +109,73 @@ struct ProjectModelNameSearchPage final {
     std::variant<std::vector<FunctionSnapshot>, std::vector<Symbol>> rows{std::vector<FunctionSnapshot>{}};
 };
 
+/// Requests a bounded, case-insensitive substring search over current function names and qualified names.
+struct ProjectModelFunctionTextSearchRequest final {
+    /// Literal text to find inside a function name or its namespace-qualified spelling; empty matches every function.
+    std::string query;
+    /// Last-modified timestamp from the preceding page, absent for the first page.
+    std::optional<std::uint64_t> cursor_last_modified_at;
+    /// Stable entity identity from the preceding page; required when a timestamp cursor is present.
+    std::string cursor_entity_id;
+    /// Maximum number of matching functions to return, capped by the shared page size.
+    std::size_t limit{};
+};
+
+/// Pairs one matching current function with the timestamp used to rank and continue its search page.
+struct ProjectModelFunctionTextSearchRow final {
+    /// Complete current function snapshot selected from the query's pinned project revision.
+    FunctionSnapshot function;
+    /// Latest persisted event timestamp in Unix milliseconds for this function.
+    std::uint64_t last_modified_at{};
+};
+
+/// Holds a bounded page of current function search matches and the stable total before keyset paging.
+struct ProjectModelFunctionTextSearchPage final {
+    /// Number of all current functions matching the literal query, independent of any page cursor.
+    std::size_t total_count{};
+    /// Ordered function rows after the supplied cursor, with at most the requested limit.
+    std::vector<ProjectModelFunctionTextSearchRow> rows;
+};
+
+/// Validates the keyset and row-order contract for a function substring-search page.
+/// @param request Search query, cursor, and row limit issued by the caller.
+/// @param page Provider result whose count, row bounds, and order are checked.
+/// @return Success when the result is bounded, unique, and correctly ordered; otherwise a validation diagnostic.
+[[nodiscard]] inline Result<void> validate_project_model_function_text_search_page(
+    const ProjectModelFunctionTextSearchRequest& request, const ProjectModelFunctionTextSearchPage& page) {
+    if (request.query.size() > 4096U || request.limit == 0U ||
+        request.limit > maximum_project_model_enumeration_page_size ||
+        (request.cursor_last_modified_at.has_value() != !request.cursor_entity_id.empty()))
+        return std::unexpected(Error::make(DiagnosticCode::invalid_argument,
+                                           "Project-model function text search is outside its supported bounds"));
+    if (page.rows.size() > request.limit || page.rows.size() > page.total_count)
+        return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                           "Function text-search page exceeds its stable match count or limit"));
+
+    std::unordered_set<std::string> seen;
+    seen.reserve(page.rows.size());
+    const ProjectModelFunctionTextSearchRow* previous{};
+    for (const auto& row : page.rows) {
+        const auto& id = row.function.key.entity.value();
+        if (id.empty() || !seen.insert(id).second)
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "Function text-search page contains an empty or duplicate identity"));
+        if (request.cursor_last_modified_at &&
+            (row.last_modified_at > *request.cursor_last_modified_at ||
+             (row.last_modified_at == *request.cursor_last_modified_at && id <= request.cursor_entity_id)))
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "Function text-search page did not advance beyond its keyset cursor"));
+        if (previous &&
+            (row.last_modified_at > previous->last_modified_at ||
+             (row.last_modified_at == previous->last_modified_at &&
+              id <= previous->function.key.entity.value())))
+            return std::unexpected(Error::make(DiagnosticCode::event_corrupt,
+                                               "Function text-search page is not in stable newest-first order"));
+        previous = &row;
+    }
+    return {};
+}
+
 /// Validates page identity, typed row family, and exact match coverage.
 /// @param page Provider result whose identity and row count are checked.
 /// @param expected_kind Search family requested by the caller.
@@ -731,6 +798,17 @@ public:
         static_cast<void>(limit);
         return std::unexpected(Error::make(DiagnosticCode::unsupported,
                                            "This project query provider cannot page exact-name searches"));
+    }
+
+    /// Returns a bounded, newest-first page of current functions matching a literal substring.
+    /// @param request Search text, optional last-modified/entity-ID cursor, and maximum page size.
+    /// @return Stable total match count and bounded typed rows, or an unsupported/storage diagnostic.
+    [[nodiscard]] virtual Result<ProjectModelFunctionTextSearchPage>
+    project_model_function_text_search_page(const ProjectModelFunctionTextSearchRequest& request) const {
+        static_cast<void>(request);
+        return std::unexpected(Error::make(
+            DiagnosticCode::unsupported,
+            "This project query provider cannot search current function names with bounded text pages"));
     }
 
     /// Returns the latest persisted event timestamp for an entity, in Unix milliseconds.

@@ -742,6 +742,51 @@ public:
         return page;
     }
 
+    /// Reads a bounded substring-search page from the pinned SQLite function-name projection.
+    /// @param request Literal name query, optional last-modified/entity cursor, and result limit.
+    /// @return Stable total match count and newest-first decoded snapshots, or an index/storage diagnostic.
+    [[nodiscard]] core::Result<core::contracts::ProjectModelFunctionTextSearchPage>
+    project_model_function_text_search_page(
+        const core::contracts::ProjectModelFunctionTextSearchRequest& request) const override {
+        using Page = core::contracts::ProjectModelFunctionTextSearchPage;
+        using core::contracts::validate_project_model_function_text_search_page;
+        if (request.query.size() > 4096U || request.limit == 0U ||
+            request.limit > core::contracts::maximum_project_model_enumeration_page_size ||
+            (request.cursor_last_modified_at.has_value() != !request.cursor_entity_id.empty()))
+            return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                     "Project-model function text search is outside its supported bounds"));
+
+        if (auto entity_query = entity_query_handle(); entity_query) {
+            auto selected = (*entity_query)->function_text_search_page(request);
+            if (!selected) {
+                log_entity_query_failure("function_text_search_page", selected.error());
+                return std::unexpected(selected.error());
+            }
+            Page page{selected->total_count, {}};
+            page.rows.reserve(selected->events.size());
+            for (const auto& event : selected->events) {
+                auto decoded = decode_entity_row<core::FunctionSnapshot>(
+                    event, [](const auto& model) { return model.functions(); });
+                if (!decoded) {
+                    log_entity_query_failure("function_text_search_page_decode", decoded.error());
+                    return std::unexpected(decoded.error());
+                }
+                page.rows.push_back({std::move(*decoded), event.created_at});
+            }
+            if (const auto valid = validate_project_model_function_text_search_page(request, page); !valid) {
+                log_entity_query_failure("function_text_search_page_validate", valid.error());
+                return std::unexpected(valid.error());
+            }
+            return page;
+        }
+        if (pinned_entity_query_)
+            return std::unexpected(core::Error::make(core::DiagnosticCode::resource_unavailable,
+                                                     "Pinned SQLite function search query is unavailable"));
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::unsupported,
+            "Project-model function text search requires an indexed SQLite entity query"));
+    }
+
     /// Returns the most recent durable event timestamp for one aggregate identity.
     /// @param entity_id Stable identity of the project entity to inspect or update.
     [[nodiscard]] std::optional<std::uint64_t> last_modified_at(std::string_view entity_id) const override {

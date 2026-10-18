@@ -250,6 +250,133 @@ public:
         return result;
     }
 
+    /// Searches current function names in SQLite and hydrates only the bounded page selected by its indexes.
+    /// @param request Literal substring, optional stable keyset cursor, and page-size limit.
+    /// @return Total matches and newest-first verified function events, or an argument, index, or storage diagnostic.
+    [[nodiscard]] core::Result<SqliteEntityEventPage>
+    function_text_search_page(const contracts::ProjectModelFunctionTextSearchRequest& request) const {
+        telemetry::Span span{"storage.sqlite_entity_query.function_text_search", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "storage"};
+        span.attribute("recode.project.id", project_.value());
+        span.attribute("recode.projection.revision", static_cast<std::int64_t>(revision_.value));
+        span.attribute("recode.search.query_length", static_cast<std::int64_t>(request.query.size()));
+        span.attribute("recode.storage.sqlite.page.limit", static_cast<std::int64_t>(request.limit));
+        if (!connection_ || !event_store_ || request.query.size() > 4096U || request.limit == 0U ||
+            request.limit > contracts::maximum_project_model_enumeration_page_size ||
+            (request.cursor_last_modified_at.has_value() != !request.cursor_entity_id.empty())) {
+            const auto error = core::Error::make(core::DiagnosticCode::invalid_argument,
+                                                 "Indexed function text search is outside its supported bounds");
+            span.fail(error, "validate_function_text_search");
+            return std::unexpected(error);
+        }
+
+        std::string pattern{"%"};
+        pattern.reserve(request.query.size() + 2U);
+        for (const auto character : request.query) {
+            // LIKE wildcard characters are user text here, so quote them before adding substring wildcards.
+            if (character == '%' || character == '_' || character == '\\')
+                pattern.push_back('\\');
+            pattern.push_back(character);
+        }
+        pattern.push_back('%');
+        // FTS only narrows candidates, so keep wildcard characters active there; the exact SQL predicate below
+        // applies the escaped literal and removes any false-positive candidates.
+        const auto fts_pattern = "%" + request.query + "%";
+        const bool query_all = request.query.empty();
+        const bool use_trigram_index = request.query.size() >= 3U && request.query.find("::") == std::string::npos;
+        // Empty queries can walk the recency index directly; qualified-name searches need one SQL predicate because
+        // the event-history text projection stores namespace and basename as separate fields.
+        const std::string from = query_all
+                                     ? " FROM current_entity_events c "
+                                     : use_trigram_index
+                                           ? " FROM event_history_fts_v2 f JOIN function_current_by_name n ON "
+                                             "n.project_id=f.project_id AND n.event_id=f.event_id JOIN current_entity_events c "
+                                             "ON c.project_id=n.project_id AND c.aggregate_kind='function' AND "
+                                             "c.entity_id=n.entity_id AND c.event_id=n.event_id "
+                                           : " FROM function_current_by_name n JOIN current_entity_events c ON "
+                                             "c.project_id=n.project_id AND c.aggregate_kind='function' AND "
+                                             "c.entity_id=n.entity_id AND c.event_id=n.event_id ";
+        std::string predicate = query_all ? " WHERE c.project_id=? AND c.aggregate_kind='function'"
+                                          : " WHERE n.project_id=?";
+        if (!query_all) {
+            predicate += " AND (CASE WHEN n.name='' THEN n.entity_id ELSE n.name END LIKE ? ESCAPE '\\' "
+                         "OR (CASE WHEN n.namespace='' THEN CASE WHEN n.name='' THEN n.entity_id ELSE n.name END "
+                         "ELSE n.namespace||'::'||CASE WHEN n.name='' THEN n.entity_id ELSE n.name END END) "
+                         "LIKE ? ESCAPE '\\')";
+            if (use_trigram_index)
+                predicate += " AND (f.search_text LIKE ? OR n.name='')";
+        }
+        const auto make_values = [&]() {
+            std::vector<std::string> values{project_.value()};
+            if (!query_all) {
+                values.push_back(pattern);
+                values.push_back(pattern);
+                if (use_trigram_index)
+                    values.push_back(fts_pattern);
+            }
+            return values;
+        };
+        const auto count_sql = "SELECT COUNT(*)" + from + predicate + ";";
+        const auto count_rows = connection_->query_text_rows_without_span(count_sql, make_values());
+        if (!count_rows) {
+            span.fail(count_rows.error(), "count_function_text_matches");
+            return std::unexpected(count_rows.error());
+        }
+        if (count_rows->size() != 1U || count_rows->front().size() != 1U) {
+            const auto error = core::Error::make(core::DiagnosticCode::projection_failure,
+                                                 "SQLite function text-search count returned an unexpected row shape");
+            span.fail(error, "validate_function_text_match_count");
+            return std::unexpected(error);
+        }
+        std::size_t total{};
+        const auto& count_text = count_rows->front().front();
+        const auto [count_end, count_error] =
+            std::from_chars(count_text.data(), count_text.data() + count_text.size(), total);
+        if (count_error != std::errc{} || count_end != count_text.data() + count_text.size()) {
+            const auto error = core::Error::make(core::DiagnosticCode::projection_failure,
+                                                 "SQLite function text-search count is malformed");
+            span.fail(error, "parse_function_text_match_count");
+            return std::unexpected(error);
+        }
+
+        const auto selected_entity_id = query_all ? std::string_view{"c.entity_id"} : std::string_view{"n.entity_id"};
+        auto page_sql = "SELECT c.event_id," + std::string{selected_entity_id} + from + predicate;
+        auto page_values = make_values();
+        const auto ordered_entity_id = query_all ? std::string_view{"c.entity_id"} : std::string_view{"n.entity_id"};
+        if (request.cursor_last_modified_at) {
+            page_sql += " AND (c.created_key<? OR (c.created_key=? AND " + std::string{ordered_entity_id} + ">?))";
+            const auto timestamp = padded_decimal(*request.cursor_last_modified_at);
+            page_values.push_back(timestamp);
+            page_values.push_back(timestamp);
+            page_values.push_back(request.cursor_entity_id);
+        }
+        page_sql += " ORDER BY c.created_key DESC," + std::string{ordered_entity_id} + " ASC LIMIT ?;";
+        page_values.push_back(std::to_string(request.limit));
+        const auto rows = connection_->query_text_rows_without_span(page_sql, page_values);
+        if (!rows) {
+            span.fail(rows.error(), "read_function_text_search_page");
+            return std::unexpected(rows.error());
+        }
+        if (rows->size() > request.limit) {
+            const auto error = core::Error::make(core::DiagnosticCode::event_corrupt,
+                                                 "SQLite function text-search page exceeded its requested limit");
+            span.attribute("recode.storage.sqlite.page.returned_rows", static_cast<std::int64_t>(rows->size()));
+            span.fail(error, "validate_function_text_search_page");
+            return std::unexpected(error);
+        }
+        const auto selected = read_verified_events(*rows, "function", "FunctionStateChanged");
+        if (!selected) {
+            span.fail(selected.error(), "hydrate_function_text_search_page");
+            return std::unexpected(selected.error());
+        }
+        SqliteEntityEventPage result{contracts::ProjectModelEnumerationKind::functions, 0U, total,
+                                     std::move(*selected)};
+        span.attribute("recode.storage.sqlite.page.total_rows", static_cast<std::int64_t>(total));
+        span.attribute("recode.storage.sqlite.page.returned_rows", static_cast<std::int64_t>(result.events.size()));
+        span.result("indexed_function_text_search_loaded");
+        return result;
+    }
+
     /// Returns one current entity event by stable identity for symbol, region, type, or generated type-file facts.
     /// @param kind Collection whose entity identity is selected.
     /// @param entity_id Stable current identity in the selected collection.

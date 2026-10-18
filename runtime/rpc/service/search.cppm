@@ -235,14 +235,19 @@ public:
         };
         std::map<std::string, std::vector<SearchCandidate>> pages;
         std::map<std::string, std::int64_t> category_counts;
-        const auto query_view = context_.query;
+        // Timestamp lookups otherwise open one SQLite read snapshot per matching entity. Pin one revision for the
+        // complete search so ranking and type enumeration share a single transaction and do not serialize thousands
+        // of tiny connection/snapshot setups through the RPC dispatcher.
+        const auto query_view = context_.query ? context_.query->pinned_snapshot() : nullptr;
         const auto entity_last_modified = [&query_view](std::string_view id) {
             return query_view ? query_view->last_modified_at(id).value_or(0) : std::uint64_t{};
         };
-        const auto add_result = [&](JsonValue result, std::string source_path = {}, std::string source_kind = {}) {
+        const auto add_result = [&](JsonValue result, std::string source_path = {}, std::string source_kind = {},
+                                    bool record_category_count = true) {
             const auto& kind = result.at("kind").string();
             const auto bucket = (filter == "functions" || filter == "types") ? result.at("category").string() : kind;
-            ++category_counts[bucket];
+            if (record_category_count)
+                ++category_counts[bucket];
             if ((!page_category.empty() && page_category != bucket) ||
                 (category_filter != "all" && category_filter != bucket))
                 return;
@@ -294,25 +299,67 @@ public:
             }
             return navigation;
         };
-        for (const auto& function : context_.functions) {
-            const auto name = function.name.empty() ? function.key.entity.value() : function.name;
-            const auto qualified_name = function.namespace_name.empty()
-                                            ? name
-                                            : function.namespace_name + "::" + name;
-            // Keep the returned basename canonical while allowing source-level searches to include its PDB namespace.
-            if ((filter == "all" || filter == "functions") &&
-                (query_matches(name) || query_matches(qualified_name)))
-                add_result(object(
-                    {{"id", function.key.entity.value()},
-                     {"kind", "functions"},
-                     {"entityKind", "functions"},
-                     {"category", "internal"},
-                     {"name", name},
-                     {"detail", "native function"},
-                     {"lastModified", static_cast<std::int64_t>(entity_last_modified(function.key.entity.value()))},
-                     {"navigation", object({{"kind", "listing"},
-                                            {"imageId", context_.image_id},
-                                            {"address", context_.address_string(function.key.entry)}})}}));
+        bool function_results_indexed = false;
+        if (query_view && (filter == "all" || filter == "functions")) {
+            core::contracts::ProjectModelFunctionTextSearchRequest request;
+            request.query = query;
+            request.limit = static_cast<std::size_t>(page_size);
+            const auto function_bucket = filter == "functions" ? std::string_view{"internal"}
+                                                                 : std::string_view{"functions"};
+            // The RPC cursor is scoped to one result group; pass it to SQLite only when that group is internal code.
+            if (cursor_timestamp && page_category == function_bucket) {
+                request.cursor_last_modified_at = static_cast<std::uint64_t>(*cursor_timestamp);
+                request.cursor_entity_id = cursor_id;
+            }
+            auto selected = query_view->project_model_function_text_search_page(request);
+            if (selected) {
+                function_results_indexed = true;
+                const auto total = static_cast<std::int64_t>(selected->total_count);
+                category_counts[std::string{function_bucket}] += total;
+                for (const auto& match : selected->rows) {
+                    const auto& function = match.function;
+                    const auto name = function.name.empty() ? function.key.entity.value() : function.name;
+                    // SQL applies the literal name/qualified-name predicate and stable keyset order before hydration.
+                    add_result(object(
+                                   {{"id", function.key.entity.value()},
+                                    {"kind", "functions"},
+                                    {"entityKind", "functions"},
+                                    {"category", "internal"},
+                                    {"name", name},
+                                    {"detail", "native function"},
+                                    {"lastModified", static_cast<std::int64_t>(match.last_modified_at)},
+                                    {"navigation", object({{"kind", "listing"},
+                                                           {"imageId", context_.image_id},
+                                                           {"address", context_.address_string(function.key.entry)}})}}),
+                               {}, {}, false);
+                }
+            } else if (selected.error().code == core::DiagnosticCode::unsupported) {
+                // Detached legacy providers have no SQL index; retain their established in-memory behavior.
+            } else {
+                throw RpcError{-32001, "Global function search failed: " + selected.error().message};
+            }
+        }
+        if (!function_results_indexed) {
+            for (const auto& function : context_.functions) {
+                const auto name = function.name.empty() ? function.key.entity.value() : function.name;
+                const auto qualified_name = function.namespace_name.empty()
+                                                ? name
+                                                : function.namespace_name + "::" + name;
+                // Keep the returned basename canonical while allowing source-level searches to include its PDB namespace.
+                if ((filter == "all" || filter == "functions") &&
+                    (query_matches(name) || query_matches(qualified_name)))
+                    add_result(object(
+                        {{"id", function.key.entity.value()},
+                         {"kind", "functions"},
+                         {"entityKind", "functions"},
+                         {"category", "internal"},
+                         {"name", name},
+                         {"detail", "native function"},
+                         {"lastModified", static_cast<std::int64_t>(entity_last_modified(function.key.entity.value()))},
+                         {"navigation", object({{"kind", "listing"},
+                                                {"imageId", context_.image_id},
+                                                {"address", context_.address_string(function.key.entry)}})}}));
+            }
         }
         if (filter == "all" || filter == "globals") {
             const auto generated_globals = context_.generated_global_symbols();
