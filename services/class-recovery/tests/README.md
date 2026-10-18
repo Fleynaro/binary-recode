@@ -347,7 +347,10 @@ documentation-only oracles and are never passed to the analyzer.
 - `ClassRecoveryStress.KeepsHistoricalAndCurrentDiscriminatorEpochsSeparate` implements S3.12 with an actual
   pre-STORE `kind == 1` LOAD, an exact `kind = 2` STORE, a field read under the historical branch, and a nested field
   read guarded by a distinct post-STORE LOAD equal to 2. It verifies exact SSA value subjects so contradictory tag
-  values are never conflated, and writes paired semantic-model/raw-DFG reports.
+  values are never conflated, queries and round-trips current-state facts, checks telemetry, and writes paired
+  semantic-model/raw-DFG reports. The direct `GlobalDfgDiscriminator.ExactStoreReplacementEstablishesCurrentTagAtLocalAccess`,
+  `UnknownStoreValueKeepsCurrentTagFrontierOpen`, and `ReassignedObjectRegisterDoesNotProveSameObject` tests separately
+  check the exact-store positive case and two conservative negative cases.
 - `ClassRecoveryStress.PartialTagStoreKeepsCurrentDiscriminatorUncertain` and
   `ClassRecoveryStress.OpaqueCallKeepsHistoricalGuardAndLeavesCurrentTagOpen` exercise S3.9/S3.12 invalidation:
   an unaligned one-byte overwrite cannot synthesize a complete four-byte tag, and an unresolved direct call after an
