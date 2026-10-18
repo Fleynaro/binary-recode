@@ -1152,6 +1152,19 @@ The case checks schema-v24 round-trip, v23 migration, explanation-page access, b
 reports. The focused Class Recovery suite and Mermaid validation pass in both snapshot rewrite and verify modes; this
 closes the S2.10 fixture gate. S2.11 and S3 remain required.
 
+S2.11 is covered by
+[`EquivalentFieldEvidenceSurvivesDirectIndirectAndInlineLowering`](../../services/class-recovery/tests/class_recovery_virtual_family_integration_tests.cppm).
+One caller performs a direct call and a real vptr-backed `CALLIND`, then reads the same `+0x10` field through an
+inline-expanded address calculation and `LOAD`. The direct callee, indirect callee, and inline body each retain an
+independent must-strength 8-byte field observation; the two actual calls remain the only call boundaries, and the
+declared but unread `+0x18` field is absent from the model. The report keeps the inline object's view independent and
+does not infer same-type or same-allocation facts from equal offsets. Paired
+[semantic-model](../../services/class-recovery/tests/reports/semantic_model/S2_11DirectIndirectInlineFieldEquivalence.md)
+and [raw Global DFG](../../services/class-recovery/tests/reports/global_dfg/control_flow/S2_11DirectIndirectInlineFieldEquivalence.md)
+reports include all three backward/forward field-value traversals and the exact indirect target route. The focused
+Class Recovery suite and Mermaid report validation pass in REWRITE and VERIFY modes; this closes the S2.11 fixture
+gate. All S3 gates and the later mandatory stress-program and scale/release gates remain required.
+
 ### 17.3 S3: adversarial paths
 
 | Case | Required positive result | Required negative/uncertainty result |

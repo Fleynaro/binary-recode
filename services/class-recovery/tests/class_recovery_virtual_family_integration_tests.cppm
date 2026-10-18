@@ -1450,4 +1450,262 @@ TEST(ClassRecoveryVirtualFamilyIntegration,
          "proof that the binary has no RTTI."});
 }
 
+/// Verifies that one field retains the same machine-derived layout through direct, indirect, and inlined lowering.
+/// The caller contains exactly two real calls followed by the inline LOAD; the report-only source oracle also declares
+/// a dead field so the test can reject layouts that turn declaration knowledge into an invented memory observation.
+TEST(ClassRecoveryVirtualFamilyIntegration, EquivalentFieldEvidenceSurvivesDirectIndirectAndInlineLowering) {
+    constexpr std::uint64_t caller_entry = 0xD50000U;
+    constexpr std::uint64_t direct_reader_entry = 0xD51000U;
+    constexpr std::uint64_t indirect_reader_entry = 0xD52000U;
+    constexpr std::uint64_t object_address = 0xD53000U;
+    constexpr std::uint64_t table_address = 0xD53100U;
+    const std::string caller_name{"lowering_sequence"};
+
+    auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    const auto& profile = **profile_result;
+
+    // Preserve the caller's incoming object for the inline body; pass the explicitly mapped fixture object to each
+    // outlined reader so the indirect path can resolve its actual vptr and method slot from machine image facts.
+    auto caller = function_input(caller_name, "ram", caller_entry, {
+        one_operation_instruction(caller_name, "ram", caller_entry,
+            operation(PcodeOpcode::copy, storage("unique", caller_entry + 0x100U, 8U),
+                      {storage("register", 0x08U, 8U)})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 1U,
+            operation(PcodeOpcode::copy, storage("register", 0x08U, 8U),
+                      {storage("const", object_address, 8U)})),
+        instruction(caller_name, Address{AddressSpaceId{"ram"}, caller_entry + 2U},
+            {operation(PcodeOpcode::call, std::nullopt, {storage("const", direct_reader_entry, 8U)})},
+            FlowInfo{FlowKind::call, Address{AddressSpaceId{"ram"}, direct_reader_entry}, std::nullopt, true, false}),
+        one_operation_instruction(caller_name, "ram", caller_entry + 3U,
+            operation(PcodeOpcode::load, storage("unique", caller_entry + 0x200U, 8U),
+                      {storage("const", 1U, 8U), storage("const", object_address, 8U)}, memory_space("ram"))),
+        one_operation_instruction(caller_name, "ram", caller_entry + 4U,
+            operation(PcodeOpcode::int_add, storage("unique", caller_entry + 0x208U, 8U),
+                      {storage("unique", caller_entry + 0x200U, 8U), storage("const", 0U, 8U)})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 5U,
+            operation(PcodeOpcode::load, storage("unique", caller_entry + 0x210U, 8U),
+                      {storage("const", 1U, 8U), storage("unique", caller_entry + 0x208U, 8U)}, memory_space("ram"))),
+        one_operation_instruction(caller_name, "ram", caller_entry + 6U,
+            operation(PcodeOpcode::copy, storage("register", 0x08U, 8U),
+                      {storage("const", object_address, 8U)})),
+        instruction(caller_name, Address{AddressSpaceId{"ram"}, caller_entry + 7U},
+            {operation(PcodeOpcode::call_ind, std::nullopt,
+                       {storage("unique", caller_entry + 0x210U, 8U)})},
+            FlowInfo{FlowKind::indirect_call, std::nullopt,
+                     storage("unique", caller_entry + 0x210U, 8U), true, false}),
+        one_operation_instruction(caller_name, "ram", caller_entry + 8U,
+            operation(PcodeOpcode::int_add, storage("unique", caller_entry + 0x118U, 8U),
+                      {storage("unique", caller_entry + 0x100U, 8U), storage("const", 0x10U, 8U)})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 9U,
+            operation(PcodeOpcode::load, storage("unique", caller_entry + 0x120U, 8U),
+                      {storage("const", 1U, 8U), storage("unique", caller_entry + 0x118U, 8U)}, memory_space("ram"))),
+        one_operation_instruction(caller_name, "ram", caller_entry + 10U,
+            operation(PcodeOpcode::copy, storage("register", 0x00U, 8U),
+                      {storage("unique", caller_entry + 0x120U, 8U)})),
+        one_operation_instruction(caller_name, "ram", caller_entry + 11U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+    caller.calling_convention_profile = profile;
+
+    // The two callees intentionally contain equivalent +0x10 field accesses, but distinct operation identities.
+    std::vector<GlobalDfgFunctionInput> inputs{
+        std::move(caller),
+        make_payload_update("lowering_direct_body", direct_reader_entry, 0x10U, 8U, profile),
+        make_payload_update("lowering_indirect_body", indirect_reader_entry, 0x10U, 8U, profile),
+    };
+    EXPECT_TRUE(std::ranges::all_of(inputs, [](const GlobalDfgFunctionInput& input) {
+        return input.function.name.find("fx_") == std::string::npos;
+    })) << "The source-only oracle must not leak type names into machine function identities.";
+
+    std::vector<std::uint8_t> object_bytes(0x20U, 0U);
+    std::vector<std::uint8_t> table_bytes(8U, 0U);
+    ASSERT_TRUE(write_little_endian(object_bytes, 0x10U, 8U, 0x1122334455667788ULL));
+    ASSERT_TRUE(write_little_endian(object_bytes, 0x18U, 8U, 0xDEADBEEFCAFEBABEULL));
+    const auto report_object_bytes = object_bytes;
+    const auto report_table_bytes = table_bytes;
+    std::vector<GlobalDfgMachineDataRegion> regions{
+        GlobalDfgMachineDataRegion{Address{AddressSpaceId{"ram"}, object_address},
+                                   std::move(object_bytes), true, false, false},
+        GlobalDfgMachineDataRegion{Address{AddressSpaceId{"ram"}, table_address},
+                                   std::move(table_bytes), true, false, false},
+    };
+    const std::vector<GlobalDfgMachineDataRelocation> relocations{
+        GlobalDfgMachineDataRelocation{Address{AddressSpaceId{"ram"}, object_address}, 8U,
+                                       Address{AddressSpaceId{"ram"}, table_address}, 0,
+                                       GlobalDfgRelocationKind::absolute},
+        GlobalDfgMachineDataRelocation{Address{AddressSpaceId{"ram"}, table_address}, 8U,
+                                       Address{AddressSpaceId{"ram"}, indirect_reader_entry}, 0,
+                                       GlobalDfgRelocationKind::absolute},
+    };
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph_batch = global_dfg->build_functions(inputs);
+    ASSERT_TRUE(graph_batch) << graph_batch.error().message;
+    ASSERT_EQ(graph_batch->size(), inputs.size());
+    std::vector<std::shared_ptr<const GlobalDfgLocalGraph>> graphs;
+    graphs.reserve(graph_batch->size());
+    for (const auto& graph : *graph_batch) {
+        ASSERT_TRUE(graph);
+        graphs.push_back(graph);
+    }
+
+    FixtureOracleManifest machine_manifest;
+    machine_manifest.case_id = "S2.11_direct_indirect_inline_field_equivalence";
+    machine_manifest.abi_profile_id = profile.id;
+    machine_manifest.pointer_width_bits = 64U;
+    machine_manifest.machine_accesses = {
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{inputs[0].function.key, Address{AddressSpaceId{"ram"}, caller_entry + 3U}, 0U},
+            8U, false, std::nullopt, std::nullopt, false, PcodeOpcode::load, AddressSpaceId{"ram"}, false},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{inputs[0].function.key, Address{AddressSpaceId{"ram"}, caller_entry + 5U}, 0U},
+            8U, false, std::nullopt, std::nullopt, false, PcodeOpcode::load, AddressSpaceId{"ram"}, false},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{inputs[0].function.key, Address{AddressSpaceId{"ram"}, caller_entry + 9U}, 0U},
+            8U, false, 0x10, 0U, true, PcodeOpcode::load, AddressSpaceId{"ram"}, true},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{inputs[1].function.key,
+                                   Address{AddressSpaceId{"ram"}, direct_reader_entry + 1U}, 0U},
+            8U, false, 0x10, 0U, true, PcodeOpcode::load, AddressSpaceId{"ram"}, true},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{inputs[2].function.key,
+                                   Address{AddressSpaceId{"ram"}, indirect_reader_entry + 1U}, 0U},
+            8U, false, 0x10, 0U, true, PcodeOpcode::load, AddressSpaceId{"ram"}, true},
+    };
+    machine_manifest.machine_calls = {
+        FixtureExpectedMachineCall{
+            FixtureOperationAnchor{inputs[0].function.key, Address{AddressSpaceId{"ram"}, caller_entry + 2U}, 0U},
+            GlobalDfgCallKind::direct, direct_reader_entry},
+        FixtureExpectedMachineCall{
+            FixtureOperationAnchor{inputs[0].function.key, Address{AddressSpaceId{"ram"}, caller_entry + 7U}, 0U},
+            GlobalDfgCallKind::indirect, std::nullopt},
+    };
+    machine_manifest.fields = {
+        FixtureExpectedField{
+            FixtureOperationAnchor{inputs[0].function.key, Address{AddressSpaceId{"ram"}, caller_entry + 9U}, 0U},
+            0x10, 8U, std::nullopt, false, SemanticEvidenceStrength::must},
+        FixtureExpectedField{
+            FixtureOperationAnchor{inputs[1].function.key,
+                                   Address{AddressSpaceId{"ram"}, direct_reader_entry + 1U}, 0U},
+            0x10, 8U, std::nullopt, false, SemanticEvidenceStrength::must},
+        FixtureExpectedField{
+            FixtureOperationAnchor{inputs[2].function.key,
+                                   Address{AddressSpaceId{"ram"}, indirect_reader_entry + 1U}, 0U},
+            0x10, 8U, std::nullopt, false, SemanticEvidenceStrength::must},
+    };
+    const std::vector<FixtureOracleFunctionGraph> oracle_graphs{
+        {inputs[0].function.key, graphs[0]},
+        {inputs[1].function.key, graphs[1]},
+        {inputs[2].function.key, graphs[2]},
+    };
+    ASSERT_TRUE(verify_fixture_machine_manifest(machine_manifest, oracle_graphs));
+
+    const auto image_revision = global_dfg->replace_machine_data(std::move(regions), relocations);
+    ASSERT_TRUE(image_revision) << image_revision.error().message;
+    const auto model_result = semantic_service->build(*global_dfg, machine_manifest.case_id);
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    verify_fixture_semantic_manifest(machine_manifest, model, oracle_graphs);
+    EXPECT_EQ(model.machine_data_snapshot_version, *image_revision);
+
+    // The object's vptr and selected slot prove one real virtual CALLIND; no boundary belongs to the inline LOAD.
+    ASSERT_EQ(graphs[0]->call_boundaries.size(), 2U);
+    ASSERT_EQ(model.indirect_call_targets.size(), 1U);
+    const auto* indirect_target = find_target_for_function(model, inputs[0].function.key);
+    ASSERT_NE(indirect_target, nullptr);
+    EXPECT_EQ(indirect_target->candidate_entries,
+              (std::vector<Address>{Address{AddressSpaceId{"ram"}, indirect_reader_entry}}));
+    EXPECT_TRUE(indirect_target->residual_unknown)
+        << "An exact image candidate does not make the runtime virtual-call target set exhaustive.";
+    const auto actual_call_count = std::ranges::count_if(graphs[0]->operations, [](const auto& operation_record) {
+        return operation_record.low_pcode.opcode == PcodeOpcode::call ||
+               operation_record.low_pcode.opcode == PcodeOpcode::call_ind;
+    });
+    EXPECT_EQ(actual_call_count, 2U)
+        << "The inline LOAD remains in the caller's operation stream without a synthetic CALL or CALLIND.";
+    const auto live_field_count = std::ranges::count_if(model.fields, [](const auto& field) {
+        return field.byte_offset == 0x10 && field.access_width_bytes == 8U && !field.is_write;
+    });
+    EXPECT_EQ(live_field_count, 3U)
+        << "Each lowering contributes one distinct +0x10 read observation with the same physical layout.";
+    EXPECT_FALSE(std::ranges::any_of(model.fields, [](const auto& field) {
+        return field.byte_offset == 0x18;
+    })) << "The report-only declared dead field is not a machine observation and must not be demanded.";
+
+    const auto* inline_field_value = find_value(
+        *graphs[0], GlobalDfgValueKind::operation_output, storage("unique", caller_entry + 0x120U, 8U));
+    const auto* direct_field_value = find_value(
+        *graphs[1], GlobalDfgValueKind::operation_output, storage("unique", direct_reader_entry + 0x108U, 8U));
+    const auto* indirect_field_value = find_value(
+        *graphs[2], GlobalDfgValueKind::operation_output, storage("unique", indirect_reader_entry + 0x108U, 8U));
+    ASSERT_NE(inline_field_value, nullptr);
+    ASSERT_NE(direct_field_value, nullptr);
+    ASSERT_NE(indirect_field_value, nullptr);
+    const std::vector<SemanticReportFunction> report_functions{
+        SemanticReportFunction{
+            inputs[0], graphs[0],
+            "struct fx_Record {\n"
+            "    void **dispatch;                       // +0x00\n"
+            "    unsigned long long reserved_08;        // +0x08\n"
+            "    unsigned long long live_value;          // +0x10\n"
+            "    unsigned long long dead_value;          // +0x18, declared but never read\n"
+            "};\n"
+            "typedef unsigned long long (*fx_Read)(fx_Record *);\n"
+            "extern fx_Record fx_fixture;\n"
+            "unsigned long long fx_exercise(fx_Record *p) {\n"
+            "    fx_read_direct(&fx_fixture);               // actual direct CALL; return value unused\n"
+            "    fx_Read read_live = (fx_Read)fx_fixture.dispatch[0];\n"
+            "    read_live(&fx_fixture);                     // actual vptr-backed CALLIND; result unused\n"
+            "    return p->live_value;                       // inlined body lowers to INT_ADD + LOAD\n"
+            "}\n",
+            {GlobalDfgMachineDataRegion{Address{AddressSpaceId{"ram"}, object_address},
+                                       report_object_bytes, true, false, false},
+             GlobalDfgMachineDataRegion{Address{AddressSpaceId{"ram"}, table_address},
+                                       report_table_bytes, true, false, false}},
+            relocations},
+        SemanticReportFunction{
+            inputs[1], graphs[1],
+            "unsigned long long fx_read_direct(fx_Record *p) {\n"
+            "    return p->live_value; // receiver-relative 8-byte LOAD at +0x10\n"
+            "}"},
+        SemanticReportFunction{
+            inputs[2], graphs[2],
+            "unsigned long long fx_read_virtual(fx_Record *p) {\n"
+            "    return p->live_value; // same field shape reached by the indirect call\n"
+            "}"},
+    };
+    const std::vector<GlobalDfgSliceOrigin> traversal_origins{
+        {graphs[0]->function, inline_field_value->id, false, graphs[0]->graph_version},
+        {graphs[1]->function, direct_field_value->id, false, graphs[1]->graph_version},
+        {graphs[2]->function, indirect_field_value->id, false, graphs[2]->graph_version},
+    };
+    verify_semantic_reports(
+        *global_dfg, "S2_11DirectIndirectInlineFieldEquivalence",
+        "One Low P-code caller observes the same field layout through a direct helper, a vptr-backed indirect call, "
+        "and an inline-expanded address calculation plus LOAD. The reads retain separate provenance while reporting "
+        "the same +0x10/8-byte field shape; a declared but unused +0x18 member "
+        "is intentionally absent from the recovered evidence.",
+        report_functions, model,
+        {"The direct callee, indirect callee, and inline caller each contain an exact 8-byte LOAD at object +0x10.",
+         "The actual caller graph contains one direct CALL and one image-backed virtual CALLIND, and its target "
+         "fact identifies the selected body while preserving residual unknown.",
+         "Field observations remain independently anchored to their three source LOADs instead of being collapsed "
+         "into a synthetic source-level operation."},
+        {"The vtable relocation supports one indirect candidate but does not prove an exhaustive runtime target "
+         "set."},
+        {"The inline LOAD creates a synthetic call or an extra virtual-target edge.",
+         "The unobserved declared field at +0x18 is included as a recovered field.",
+         "Equal offset and width alone prove that distinct field owners are one runtime object or one nominal type."},
+        {}, traversal_origins,
+        {"The source sketches are report-only; the analyzer receives only three generic Low-P-code functions, one "
+         "read-only object image, one read-only vtable image, and exact absolute relocations.",
+         "The inline lowering appears as an address calculation and memory LOAD in the caller's own graph; there is "
+         "no extra function body or call boundary for the inlined method.",
+         "The +0x18 bytes exist in the supplied object image and oracle declaration but are not read by any machine "
+         "operation, so they do not become field evidence. The inline parameter remains an independent object view."});
+}
+
 } // namespace recode::services::class_recovery::virtual_family_integration_tests

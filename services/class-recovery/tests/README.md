@@ -178,6 +178,12 @@ documentation-only oracles and are never passed to the analyzer.
   migration, structured spans/logs, and emits paired semantic-model and raw Global DFG reports. See
   [the metadata report](reports/semantic_model/S2_10OptionalVtableMetadataSchemas.md) and its paired
   [raw graph report](reports/global_dfg/control_flow/S2_10OptionalVtableMetadataSchemas.md).
+  `ClassRecoveryVirtualFamilyIntegration.EquivalentFieldEvidenceSurvivesDirectIndirectAndInlineLowering` compares
+  three exact +0x10/8-byte LOADs from a direct helper, a real vptr-backed CALLIND target, and an inline-expanded body.
+  It requires exactly the two source call boundaries, preserves the unrelated inline object view, and rejects a
+  declared but unread +0x18 field. Its paired [semantic-model report](reports/semantic_model/S2_11DirectIndirectInlineFieldEquivalence.md)
+  and [raw graph report](reports/global_dfg/control_flow/S2_11DirectIndirectInlineFieldEquivalence.md) render all
+  three field-value traversals and the actual vptr/slot path.
   `PersistsAndValidatesBuildPolicyManifest` round-trips deterministic work/query controls, rejects a changed policy
   row whose digest was not updated, and confirms schema-v15 migration leaves unavailable build settings unspecified.
   `VtableDiscoveryUnlocksMoreDiscovery` first resolves an image-relocated CALLIND to a writer callee, then uses the
