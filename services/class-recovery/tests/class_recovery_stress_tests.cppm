@@ -997,6 +997,157 @@ TEST(ClassRecoveryFixtureOracle, ReturnsMalformedManifestFailureToTheOwningTest)
     });
 }
 
+/// Builds a bounded linked-node walk with nullable head/next/last pointers and one loop-carried node register.
+/// @param entry Stable code entry used to scope the walk's Low P-code and unique-space values.
+/// @return Machine-only World reader with `head`, `last`, `next`, and null-guarded nested `value` observations.
+/// @pre The function uses the Microsoft x64 profile, with the World pointer in RCX.
+/// @post The loop has a real back-edge PHI and exits after 64 visits or a null node; node memory stays pointer-rooted.
+[[nodiscard]] GlobalDfgFunctionInput linked_world_walk_fixture(std::uint64_t entry) {
+    const std::string name{"s1_10_link_world_walk"};
+    const auto world = storage("register", 0x08U, 8U);
+    const auto head_address = storage("unique", entry + 0x100U, 8U);
+    const auto head = storage("unique", entry + 0x108U, 8U);
+    const auto last_address = storage("unique", entry + 0x110U, 8U);
+    const auto last = storage("unique", entry + 0x118U, 8U);
+    const auto null_head = storage("unique", entry + 0x120U, 1U);
+    const auto count = storage("unique", entry + 0x128U, 4U);
+    const auto limit_reached = storage("unique", entry + 0x130U, 1U);
+    const auto value_address = storage("unique", entry + 0x138U, 8U);
+    const auto node_value = storage("unique", entry + 0x140U, 8U);
+    const auto next_address = storage("unique", entry + 0x148U, 8U);
+    const auto next = storage("unique", entry + 0x150U, 8U);
+    const auto next_null = storage("unique", entry + 0x158U, 1U);
+    const auto next_value_address = storage("unique", entry + 0x160U, 8U);
+    const auto next_value = storage("unique", entry + 0x168U, 8U);
+    const auto last_null = storage("unique", entry + 0x170U, 1U);
+    const auto last_value_address = storage("unique", entry + 0x178U, 8U);
+    const auto last_value = storage("unique", entry + 0x180U, 8U);
+    const auto done = entry + 0x18U;
+
+    return function_input(name, "ram", entry, {
+        instruction(name, Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::int_add, head_address, {world, storage("const", 0U, 8U)}),
+            operation(PcodeOpcode::load, head, {storage("const", 1U, 8U), head_address}, memory_space("ram")),
+            operation(PcodeOpcode::int_add, last_address, {world, storage("const", 8U, 8U)}),
+            operation(PcodeOpcode::load, last, {storage("const", 1U, 8U), last_address}, memory_space("ram")),
+            operation(PcodeOpcode::copy, storage("register", 0x40U, 8U), {head}),
+            operation(PcodeOpcode::copy, count, {storage("const", 0U, 4U)}),
+            operation(PcodeOpcode::branch, std::nullopt, {storage("const", entry + 0x10U, 8U)}),
+        }, branch_flow("ram", entry + 0x10U)),
+        // The header rejects a null current pointer before the bound check or any node dereference.
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 0x10U}, {
+            operation(PcodeOpcode::int_equal, null_head,
+                      {storage("register", 0x40U, 8U), storage("const", 0U, 8U)}),
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", entry + 0x15U, 8U), null_head}),
+        }, conditional_flow("ram", entry + 0x15U)),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 0x11U}, {
+            operation(PcodeOpcode::int_equal, limit_reached, {count, storage("const", 64U, 4U)}),
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", entry + 0x15U, 8U), limit_reached}),
+        }, conditional_flow("ram", entry + 0x15U)),
+        // The nested LOAD is isolated on the non-null edge; a null next pointer skips directly to loop advance.
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 0x12U}, {
+            operation(PcodeOpcode::int_add, value_address,
+                      {storage("register", 0x40U, 8U), storage("const", 0x10U, 8U)}),
+            operation(PcodeOpcode::load, node_value,
+                      {storage("const", 1U, 8U), value_address}, memory_space("ram")),
+            operation(PcodeOpcode::int_add, next_address,
+                      {storage("register", 0x40U, 8U), storage("const", 0U, 8U)}),
+            operation(PcodeOpcode::load, next,
+                      {storage("const", 1U, 8U), next_address}, memory_space("ram")),
+            operation(PcodeOpcode::int_equal, next_null, {next, storage("const", 0U, 8U)}),
+            operation(PcodeOpcode::cbranch, std::nullopt,
+                      {storage("const", entry + 0x14U, 8U), next_null}),
+        }, conditional_flow("ram", entry + 0x14U)),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 0x13U}, {
+            operation(PcodeOpcode::int_add, next_value_address,
+                      {next, storage("const", 0x10U, 8U)}),
+            operation(PcodeOpcode::load, next_value,
+                      {storage("const", 1U, 8U), next_value_address}, memory_space("ram")),
+            operation(PcodeOpcode::branch, std::nullopt, {storage("const", entry + 0x14U, 8U)}),
+        }, branch_flow("ram", entry + 0x14U)),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 0x14U}, {
+            operation(PcodeOpcode::copy, storage("register", 0x40U, 8U), {next}),
+            operation(PcodeOpcode::int_add, count, {count, storage("const", 1U, 4U)}),
+            operation(PcodeOpcode::branch, std::nullopt, {storage("const", entry + 0x10U, 8U)}),
+        }, branch_flow("ram", entry + 0x10U)),
+        // World.last is checked independently because its relationship to the list tail is not a machine fact.
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 0x15U}, {
+            operation(PcodeOpcode::int_equal, last_null, {last, storage("const", 0U, 8U)}),
+            operation(PcodeOpcode::cbranch, std::nullopt, {storage("const", done, 8U), last_null}),
+        }, conditional_flow("ram", done)),
+        instruction(name, Address{AddressSpaceId{"ram"}, entry + 0x16U}, {
+            operation(PcodeOpcode::int_add, last_value_address,
+                      {last, storage("const", 0x10U, 8U)}),
+            operation(PcodeOpcode::load, last_value,
+                      {storage("const", 1U, 8U), last_value_address}, memory_space("ram")),
+            operation(PcodeOpcode::branch, std::nullopt, {storage("const", done, 8U)}),
+        }, branch_flow("ram", done)),
+        instruction(name, Address{AddressSpaceId{"ram"}, done}, {
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+}
+
+/// Builds the two pointer-field writes that link one node's successor and another node's predecessor.
+/// @param entry Stable entry used to scope local addresses and operation identities.
+/// @return Low P-code storing RDX into `RCX->next` and RCX into `RDX->previous`.
+/// @pre RCX and RDX are independent pointer parameters; the machine input does not claim them equal or disjoint.
+/// @post Both pointer slots retain their own field-owner and stored-value provenance.
+[[nodiscard]] GlobalDfgFunctionInput linked_node_splice_fixture(std::uint64_t entry) {
+    const std::string name{"s1_10_link_splice"};
+    const auto first = storage("register", 0x08U, 8U);
+    const auto second = storage("register", 0x10U, 8U);
+    const auto next_address = storage("unique", entry + 0x100U, 8U);
+    const auto previous_address = storage("unique", entry + 0x108U, 8U);
+    return function_input(name, "ram", entry, {
+        one_operation_instruction(name, "ram", entry,
+            operation(PcodeOpcode::int_add, next_address, {first, storage("const", 0U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 1U,
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), next_address, second}, memory_space("ram"))),
+        one_operation_instruction(name, "ram", entry + 2U,
+            operation(PcodeOpcode::int_add, previous_address, {second, storage("const", 8U, 8U)})),
+        one_operation_instruction(name, "ram", entry + 3U,
+            operation(PcodeOpcode::store, std::nullopt,
+                      {storage("const", 1U, 8U), previous_address, first}, memory_space("ram"))),
+        one_operation_instruction(name, "ram", entry + 4U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+}
+
+/// Builds a direct-call wrapper that materializes one incoming node into both splice argument registers.
+/// @param entry Stable wrapper entry used for local operation identities.
+/// @param splice_entry Exact callee address encoded by the direct CALL.
+/// @return Low P-code with SSA-visible RCX and RDX copies sourced from the same saved pointer value.
+/// @pre The caller and callee use the Microsoft x64 integer-pointer argument convention.
+/// @post Call resolution can prove that these two actual values are bit-identical for this one invocation.
+[[nodiscard]] GlobalDfgFunctionInput linked_node_self_splice_fixture(std::uint64_t entry,
+                                                                     std::uint64_t splice_entry) {
+    const std::string name{"s1_10_link_self_splice"};
+    const auto rcx = storage("register", 0x08U, 8U);
+    const auto rdx = storage("register", 0x10U, 8U);
+    const auto saved_node = storage("register", 0x18U, 8U);
+    FlowInfo call_flow;
+    call_flow.kind = FlowKind::call;
+    call_flow.target = Address{AddressSpaceId{"ram"}, splice_entry};
+    call_flow.has_fallthrough = true;
+    return function_input(name, "ram", entry, {
+        one_operation_instruction(name, "ram", entry,
+            operation(PcodeOpcode::copy, saved_node, {rcx})),
+        one_operation_instruction(name, "ram", entry + 1U,
+            operation(PcodeOpcode::copy, rcx, {saved_node})),
+        one_operation_instruction(name, "ram", entry + 2U,
+            operation(PcodeOpcode::copy, rdx, {saved_node})),
+        one_operation_instruction(name, "ram", entry + 3U,
+            operation(PcodeOpcode::call, std::nullopt, {storage("const", splice_entry, 8U)}),
+            std::move(call_flow)),
+        one_operation_instruction(name, "ram", entry + 4U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+}
+
 /// Builds a conditional branch whose taken and fallthrough edge occurrences share one destination block.
 /// @param entry Function entry address that scopes instruction identities and unique-space temporaries.
 /// @return A valid function where both parallel CFG edges carry the same copied object pointer into a field read.
@@ -4654,6 +4805,373 @@ TEST(ClassRecoveryStress, LoadedPointerCreatesDistinctPointeeFieldOwner) {
                             {{input.function.key, pointer_value->id, false, graph->graph_version}},
                             {"Forward traversal from the first LOAD result reaches the child-address calculation "
                              "and then the second LOAD's address input."});
+}
+
+/// Verifies nullable linked-list traversal terminates on a real PHI cycle without merging list-node identities.
+/// The same program reads World roots, loops through `next`, writes reciprocal links, and calls the splice helper
+/// once with an exact same-pointer pair. These paths distinguish reusable recursive layout evidence from allocation
+/// identity: a self-link or repeated node may recur without making every node one runtime object.
+TEST(ClassRecoveryStress, LinkedNodeCycleKeepsPointerViewsSeparateAndTerminates) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t walk_entry = 0x9b0000U;
+    constexpr std::uint64_t splice_entry = 0x9b1000U;
+    constexpr std::uint64_t self_splice_entry = 0x9b2000U;
+    auto walk = linked_world_walk_fixture(walk_entry);
+    auto splice = linked_node_splice_fixture(splice_entry);
+    auto self_splice = linked_node_self_splice_fixture(self_splice_entry, splice_entry);
+
+    const auto profile_result = recode::services::global_dfg::tests::microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    const auto profile = **profile_result;
+    walk.calling_convention_profile = profile;
+    splice.calling_convention_profile = profile;
+    self_splice.calling_convention_profile = profile;
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto walk_graph_result = global_dfg->build_function(walk);
+    const auto splice_graph_result = global_dfg->build_function(splice);
+    const auto self_splice_graph_result = global_dfg->build_function(self_splice);
+    ASSERT_TRUE(walk_graph_result) << walk_graph_result.error().message;
+    ASSERT_TRUE(splice_graph_result) << splice_graph_result.error().message;
+    ASSERT_TRUE(self_splice_graph_result) << self_splice_graph_result.error().message;
+    const auto& walk_graph = **walk_graph_result;
+    const auto& splice_graph = **splice_graph_result;
+    const auto& self_splice_graph = **self_splice_graph_result;
+    EXPECT_FALSE(walk_graph.cfg_incomplete);
+    EXPECT_FALSE(splice_graph.cfg_incomplete);
+    EXPECT_FALSE(self_splice_graph.cfg_incomplete);
+
+    /// Finds the access whose source operation belongs to one exact machine instruction and P-code ordinal.
+    /// @param graph Immutable graph that owns the operation and memory table.
+    /// @param instruction_address Machine instruction address recorded by the fixture.
+    /// @param pcode_ordinal Zero-based operation position inside that instruction.
+    /// @return Access row for the anchored LOAD or STORE, or null if the graph omitted the raw operation.
+    /// @pre Each requested instruction/ordinal pair identifies exactly one memory operation in this fixture.
+    const auto access_at = [](const GlobalDfgLocalGraph& graph, std::uint64_t instruction_address,
+                              std::uint32_t pcode_ordinal) -> const GlobalDfgMemoryAccess* {
+        const auto operation = std::ranges::find_if(graph.operations, [&](const GlobalDfgOperation& candidate) {
+            return candidate.instruction_address.offset == instruction_address &&
+                   candidate.pcode_ordinal == pcode_ordinal;
+        });
+        if (operation == graph.operations.end() || !operation->memory_access)
+            return nullptr;
+        const auto access = std::ranges::find(graph.memory_accesses, *operation->memory_access,
+                                              &GlobalDfgMemoryAccess::id);
+        return access == graph.memory_accesses.end() ? nullptr : &*access;
+    };
+    const auto head_slot = access_at(walk_graph, walk_entry, 1U);
+    const auto last_slot = access_at(walk_graph, walk_entry, 3U);
+    const auto loop_value_access = access_at(walk_graph, walk_entry + 0x12U, 1U);
+    const auto loop_next_access = access_at(walk_graph, walk_entry + 0x12U, 3U);
+    const auto next_value_access = access_at(walk_graph, walk_entry + 0x13U, 1U);
+    const auto last_value_access = access_at(walk_graph, walk_entry + 0x16U, 1U);
+    const auto splice_next_access = access_at(splice_graph, splice_entry + 1U, 0U);
+    const auto splice_previous_access = access_at(splice_graph, splice_entry + 3U, 0U);
+    ASSERT_NE(head_slot, nullptr);
+    ASSERT_NE(last_slot, nullptr);
+    ASSERT_NE(loop_value_access, nullptr);
+    ASSERT_NE(loop_next_access, nullptr);
+    ASSERT_NE(next_value_access, nullptr);
+    ASSERT_NE(last_value_access, nullptr);
+    ASSERT_NE(splice_next_access, nullptr);
+    ASSERT_NE(splice_previous_access, nullptr);
+
+    FixtureOracleManifest machine_oracle;
+    machine_oracle.case_id = "s1-10-nullable-recursive-linked-nodes";
+    machine_oracle.abi_profile_id = profile.id;
+    machine_oracle.pointer_width_bits = 64U;
+    machine_oracle.machine_accesses = {
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{walk.function.key, Address{AddressSpaceId{"ram"}, walk_entry}, 1U},
+            8U, false, 0, 0U, true, PcodeOpcode::load, AddressSpaceId{"ram"}},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{walk.function.key, Address{AddressSpaceId{"ram"}, walk_entry}, 3U},
+            8U, false, 8, 0U, true, PcodeOpcode::load, AddressSpaceId{"ram"}},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{walk.function.key, Address{AddressSpaceId{"ram"}, walk_entry + 0x12U}, 1U},
+            8U, false, 0x10, std::nullopt, false, PcodeOpcode::load, AddressSpaceId{"ram"}},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{walk.function.key, Address{AddressSpaceId{"ram"}, walk_entry + 0x12U}, 3U},
+            8U, false, 0, std::nullopt, false, PcodeOpcode::load, AddressSpaceId{"ram"}},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{walk.function.key, Address{AddressSpaceId{"ram"}, walk_entry + 0x13U}, 1U},
+            8U, false, 0x10, std::nullopt, false, PcodeOpcode::load, AddressSpaceId{"ram"}},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{walk.function.key, Address{AddressSpaceId{"ram"}, walk_entry + 0x16U}, 1U},
+            8U, false, 0x10, std::nullopt, false, PcodeOpcode::load, AddressSpaceId{"ram"}},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{splice.function.key, Address{AddressSpaceId{"ram"}, splice_entry + 1U}, 0U},
+            8U, true, 0, 0U, true, PcodeOpcode::store, AddressSpaceId{"ram"}},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{splice.function.key, Address{AddressSpaceId{"ram"}, splice_entry + 3U}, 0U},
+            8U, true, 8, 1U, true, PcodeOpcode::store, AddressSpaceId{"ram"}},
+    };
+    machine_oracle.machine_calls = {
+        FixtureExpectedMachineCall{
+            FixtureOperationAnchor{self_splice.function.key,
+                                   Address{AddressSpaceId{"ram"}, self_splice_entry + 3U}, 0U},
+            GlobalDfgCallKind::direct, splice_entry},
+    };
+    const std::vector<FixtureOracleFunctionGraph> raw_functions{
+        {walk.function.key, *walk_graph_result},
+        {splice.function.key, *splice_graph_result},
+        {self_splice.function.key, *self_splice_graph_result},
+    };
+    ASSERT_TRUE(verify_fixture_machine_manifest(machine_oracle, raw_functions));
+
+    const auto node_phi = find_value(
+        walk_graph, GlobalDfgValueKind::phi, storage("register", 0x40U, 8U));
+    const auto next_pointer = find_value(
+        walk_graph, GlobalDfgValueKind::operation_output, storage("unique", walk_entry + 0x150U, 8U));
+    ASSERT_NE(node_phi, nullptr) << "The loop's current node must be represented by a bounded SSA PHI.";
+    ASSERT_NE(next_pointer, nullptr);
+    ASSERT_EQ(node_phi->inputs.size(), 2U);
+    ASSERT_EQ(node_phi->phi_incoming_edges.size(), 2U);
+    const auto back_edge_slot = std::ranges::find_if(node_phi->phi_incoming_edges, [&](GlobalDfgId edge_id) {
+        return std::ranges::any_of(walk_graph.cfg_edges, [&](const GlobalDfgCfgEdge& edge) {
+            return edge.id == edge_id && edge.is_back_edge;
+        });
+    });
+    ASSERT_NE(back_edge_slot, node_phi->phi_incoming_edges.end());
+    EXPECT_EQ(std::ranges::count_if(node_phi->phi_incoming_edges, [&](GlobalDfgId edge_id) {
+                  return std::ranges::any_of(walk_graph.cfg_edges, [&](const GlobalDfgCfgEdge& edge) {
+                      return edge.id == edge_id && edge.is_back_edge;
+                  });
+              }), 1);
+    EXPECT_EQ(std::ranges::count_if(walk_graph.operations, [](const GlobalDfgOperation& operation) {
+                  return operation.low_pcode.opcode == PcodeOpcode::cbranch;
+              }), 4)
+        << "The head, iteration bound, next pointer, and last pointer each have explicit branch alternatives.";
+    EXPECT_TRUE(walk_graph.dominance_complete)
+        << "A closed, machine-described loop should have complete dominance even though it may cycle.";
+
+    const auto model_result = semantic_service->build(*global_dfg, "s1-10-nullable-recursive-links-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+
+    /// Resolves one local graph node through the shared typed fixture oracle.
+    /// @param function Function key that scopes the graph-local identity.
+    /// @param kind Node namespace that distinguishes operations from SSA values.
+    /// @param local_id Identity assigned by the immutable Global DFG graph.
+    /// @return Dense occurrence handle in this model generation, or no value if indexing omitted the node.
+    const auto occurrence_for = [&](const FunctionKey& function, SemanticNodeKind kind, GlobalDfgId local_id) {
+        return fixture_occurrence(model, FixtureNodeAnchor{function, kind, local_id});
+    };
+
+    /// Maps one raw memory operation to its exact field observation in the generated model.
+    /// @param function Function identity that scopes the local operation ID.
+    /// @param access Machine access whose P-code provenance must survive semantic indexing.
+    /// @return Matching field observation or null if the operation lost its owner/range fact.
+    const auto field_for = [&](const FunctionKey& function, const GlobalDfgMemoryAccess& access)
+        -> const SemanticFieldObservation* {
+        const auto operation_occurrence = occurrence_for(function, SemanticNodeKind::operation, access.operation);
+        if (!operation_occurrence)
+            return nullptr;
+        const auto field = std::ranges::find(model.fields, *operation_occurrence,
+                                             &SemanticFieldObservation::operation_occurrence);
+        return field == model.fields.end() ? nullptr : &*field;
+    };
+    const auto* head_field = field_for(walk.function.key, *head_slot);
+    const auto* last_field = field_for(walk.function.key, *last_slot);
+    const auto* value_field = field_for(walk.function.key, *loop_value_access);
+    const auto* next_field = field_for(walk.function.key, *loop_next_access);
+    const auto* next_value_field = field_for(walk.function.key, *next_value_access);
+    const auto* last_value_field = field_for(walk.function.key, *last_value_access);
+    const auto* splice_next_field = field_for(splice.function.key, *splice_next_access);
+    const auto* splice_previous_field = field_for(splice.function.key, *splice_previous_access);
+    ASSERT_NE(head_field, nullptr);
+    ASSERT_NE(last_field, nullptr);
+    ASSERT_NE(value_field, nullptr);
+    ASSERT_NE(next_field, nullptr);
+    ASSERT_NE(next_value_field, nullptr);
+    ASSERT_NE(last_value_field, nullptr);
+    ASSERT_NE(splice_next_field, nullptr);
+    ASSERT_NE(splice_previous_field, nullptr);
+    EXPECT_EQ(head_field->byte_offset, 0);
+    EXPECT_EQ(last_field->byte_offset, 8);
+    EXPECT_EQ(value_field->byte_offset, 0x10);
+    EXPECT_EQ(next_field->byte_offset, 0);
+    EXPECT_EQ(next_value_field->byte_offset, 0x10);
+    EXPECT_EQ(last_value_field->byte_offset, 0x10);
+    EXPECT_EQ(splice_next_field->byte_offset, 0);
+    EXPECT_EQ(splice_previous_field->byte_offset, 8);
+    EXPECT_EQ(head_field->owner_group, last_field->owner_group)
+        << "Both World slots belong to the World view, not either linked node.";
+    EXPECT_NE(head_field->owner_group, value_field->owner_group);
+    EXPECT_EQ(value_field->owner_group, next_field->owner_group)
+        << "The loop reads value and next from the same current-node pointer view.";
+    EXPECT_NE(next_value_field->owner_group, next_field->owner_group)
+        << "The null-guarded next->value access is owned by the pointee, not the pointer slot.";
+    EXPECT_EQ(splice_next_field->access_width_bytes, 8U);
+    EXPECT_EQ(splice_previous_field->access_width_bytes, 8U);
+    EXPECT_TRUE(value_field->context_id < model.contexts.size())
+        << "The current-node value access remains qualified by the non-null and loop-bound path.";
+    EXPECT_TRUE(next_value_field->context_id < model.contexts.size())
+        << "The nested value access remains qualified by the next != null branch.";
+    EXPECT_TRUE(last_value_field->context_id < model.contexts.size())
+        << "The last-node access remains qualified by the last != null branch.";
+    EXPECT_LT(model.object_groups.size(), 24U)
+        << "The bounded SSA loop must not clone one semantic object view per dynamic list iteration.";
+    EXPECT_LT(model.statistics.pointer_propagation_depth, 32U)
+        << "Recursive next-pointer provenance must converge within the configured finite transfer budget.";
+
+    const auto object_group = head_field->owner_group;
+    EXPECT_FALSE(std::ranges::any_of(model.fields, [&](const SemanticFieldObservation& field) {
+        return field.owner_group == object_group && field.byte_offset >= 0x10;
+    })) << "Pointee value offsets must not be flattened into the World layout.";
+    ASSERT_TRUE(next_field->content_occurrence);
+    const auto next_pointer_occurrence = occurrence_for(
+        walk.function.key, SemanticNodeKind::value, next_pointer->id);
+    const auto phi_occurrence = occurrence_for(
+        walk.function.key, SemanticNodeKind::value, node_phi->id);
+    ASSERT_TRUE(next_pointer_occurrence);
+    ASSERT_TRUE(phi_occurrence);
+    const auto next_pointee_view = std::ranges::find_if(model.object_groups, [&](const SemanticObjectGroup& group) {
+        return std::ranges::find(group.root_occurrences, *next_field->content_occurrence) !=
+               group.root_occurrences.end();
+    });
+    ASSERT_NE(next_pointee_view, model.object_groups.end())
+        << "The stored next pointer value remains a queryable pointee root.";
+    ASSERT_LT(next_field->owner_group, model.object_groups.size());
+    ASSERT_LT(next_pointee_view->id, model.object_groups.size());
+    EXPECT_NE(next_field->owner_group, next_pointee_view->id)
+        << "The next pointer slot's storage owner differs from the object reached by its loaded contents.";
+    EXPECT_TRUE(std::ranges::find(model.object_groups[next_field->owner_group].related_object_groups,
+                                  next_pointee_view->id) !=
+                model.object_groups[next_field->owner_group].related_object_groups.end())
+        << "The recursive link path stays navigable while preserving pointer indirection.";
+    EXPECT_EQ(next_value_field->owner_group, next_pointee_view->id)
+        << "The guarded nested dereference must land on the view rooted at the loaded next pointer.";
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        const bool endpoints_match =
+            (relation.source_occurrence == *phi_occurrence &&
+             relation.destination_occurrence == *next_pointer_occurrence) ||
+            (relation.source_occurrence == *next_pointer_occurrence &&
+             relation.destination_occurrence == *phi_occurrence);
+        return endpoints_match && relation.kind == SemanticRelationKind::same_object &&
+               relation.strength == SemanticEvidenceStrength::must;
+    })) << "A loop back-edge or self-link possibility cannot prove the current and next node are one object.";
+
+    const auto self_call = std::ranges::find_if(self_splice_graph.call_boundaries, [&](const auto& boundary) {
+        return boundary.kind == GlobalDfgCallKind::direct && boundary.direct_target == splice_entry;
+    });
+    ASSERT_NE(self_call, self_splice_graph.call_boundaries.end());
+    const auto first_actual = global_dfg->resolve_call_input(
+        self_call->id, GlobalDfgLocation{storage("register", 0x08U, 8U), false, {}});
+    const auto second_actual = global_dfg->resolve_call_input(
+        self_call->id, GlobalDfgLocation{storage("register", 0x10U, 8U), false, {}});
+    ASSERT_TRUE(first_actual);
+    ASSERT_TRUE(second_actual);
+    ASSERT_FALSE(first_actual->has_unresolved_remainder) << first_actual->incomplete_reason;
+    ASSERT_FALSE(second_actual->has_unresolved_remainder) << second_actual->incomplete_reason;
+    ASSERT_EQ(first_actual->alternatives.size(), 1U);
+    ASSERT_EQ(second_actual->alternatives.size(), 1U);
+    ASSERT_TRUE(first_actual->alternatives.front().value.value_id);
+    ASSERT_TRUE(second_actual->alternatives.front().value.value_id);
+    const auto first_actual_occurrence = occurrence_for(
+        self_splice.function.key, SemanticNodeKind::value,
+        *first_actual->alternatives.front().value.value_id);
+    const auto second_actual_occurrence = occurrence_for(
+        self_splice.function.key, SemanticNodeKind::value,
+        *second_actual->alternatives.front().value.value_id);
+    ASSERT_TRUE(first_actual_occurrence);
+    ASSERT_TRUE(second_actual_occurrence);
+    /// Finds the input node feeding one resolver-selected COPY result at this call boundary.
+    /// @param value_id Resolved caller-side SSA value for an actual argument.
+    /// @return The COPY's sole source value, or no value if resolution did not land on a direct COPY output.
+    /// @pre The fixture deliberately materializes each actual argument with one Low P-code COPY.
+    const auto copied_actual_source = [&](GlobalDfgId value_id) -> std::optional<GlobalDfgId> {
+        const auto value = std::ranges::find(self_splice_graph.values, value_id, &GlobalDfgValue::id);
+        if (value == self_splice_graph.values.end() || !value->defining_operation)
+            return std::nullopt;
+        const auto definition = std::ranges::find(self_splice_graph.operations, *value->defining_operation,
+                                                  &GlobalDfgOperation::id);
+        if (definition == self_splice_graph.operations.end() ||
+            definition->low_pcode.opcode != PcodeOpcode::copy || definition->inputs.size() != 1U)
+            return std::nullopt;
+        return definition->inputs.front();
+    };
+    const auto first_source = copied_actual_source(*first_actual->alternatives.front().value.value_id);
+    const auto second_source = copied_actual_source(*second_actual->alternatives.front().value.value_id);
+    ASSERT_TRUE(first_source);
+    ASSERT_TRUE(second_source);
+    EXPECT_EQ(first_source, second_source)
+        << "The self-splice case intentionally supplies the same SSA pointer source to both ABI positions.";
+    const auto source_occurrence = occurrence_for(self_splice.function.key, SemanticNodeKind::value, *first_source);
+    ASSERT_TRUE(source_occurrence);
+    for (const auto actual_occurrence : {*first_actual_occurrence, *second_actual_occurrence}) {
+        EXPECT_TRUE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+            return relation.kind == SemanticRelationKind::exact_bits &&
+                   relation.source_occurrence == *source_occurrence &&
+                   relation.destination_occurrence == actual_occurrence;
+        })) << "Each resolved argument must preserve exact bits from the shared saved pointer value.";
+    }
+
+    const auto build_span = std::ranges::find_if(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.build";
+    });
+    ASSERT_NE(build_span, spans.spans().end()) << "The recursive fixture must remain observable at build scope.";
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.type_constraints";
+    })) << "Pointer-view propagation must expose its aggregate instrumentation boundary.";
+
+    const auto head_value = find_value(
+        walk_graph, GlobalDfgValueKind::operation_output, storage("unique", walk_entry + 0x108U, 8U));
+    ASSERT_NE(head_value, nullptr);
+    const std::vector<GlobalDfgSliceOrigin> traversal_origins{
+        {walk.function.key, head_value->id, false, walk_graph.graph_version},
+        {walk.function.key, next_pointer->id, false, walk_graph.graph_version},
+    };
+    const std::vector<SemanticReportFunction> report_functions{
+        {walk, *walk_graph_result,
+         "struct FxLink { FxLink *next; FxLink *previous; unsigned long long value; };\n"
+         "struct FxWorld { FxLink *head; FxLink *last; };\n"
+         "void fx_link_walk(FxWorld *world) {\n"
+         "    FxLink *node = world->head;\n"
+         "    for (unsigned int k = 0; node != nullptr && k != 64; ++k) {\n"
+         "        (void)node->value;\n"
+         "        FxLink *next = node->next;\n"
+         "        if (next != nullptr) (void)next->value;\n"
+         "        node = next;\n"
+         "    }\n"
+         "    if (world->last != nullptr) (void)world->last->value;\n"
+         "}"},
+        {splice, *splice_graph_result,
+         "struct FxLink { FxLink *next; FxLink *previous; unsigned long long value; };\n"
+         "void fx_link_splice(FxLink *a, FxLink *b) {\n"
+         "    a->next = b;\n"
+         "    b->previous = a;\n"
+         "}"},
+        {self_splice, *self_splice_graph_result,
+         "void fx_link_self_splice(FxLink *node) {\n"
+         "    fx_link_splice(node, node);\n"
+         "}"},
+    };
+    verify_semantic_reports(
+        *global_dfg, "S1_10LinkedNodeCycleKeepsObjectViewsSeparate",
+        "This machine-only program walks nullable World head/last pointers through a bounded loop, reads a guarded "
+        "nested next->value path and recursive "
+        "Link fields, stores reciprocal next/previous links, and invokes splice once with the same actual pointer in "
+        "both argument positions. The report must keep pointer-slot storage, loaded pointee views, loop recurrence, "
+        "and call-boundary aliasing inspectable without treating every node as one runtime object.",
+        report_functions, model,
+        {"World head and last are pointer slots at +0x00 and +0x08; Link next and value are observed at +0x00 and "
+         "+0x10. The nested next->value read is dominated by next != null, and the loop is bounded at 64 visits.",
+         "The loop's next LOAD is an exact back-edge PHI alternative; a separate null-guarded next->value read "
+         "proves that the loaded pointer reaches a pointee view distinct from the pointer slot's owner.",
+         "The self-splice resolver binds both callee argument positions to bit-identical caller values at its one "
+         "callsite; the generic Link layout remains only a candidate shape."},
+        {"A reusable recursive Link layout candidate is compatible with repeated next-pointer observations."},
+        {"The linked node, its next pointee, and the World containing head/last are one proven runtime object.",
+         "The splice function's two formal pointers are globally equal or disjoint independent of invocation.",
+         "The static loop body is duplicated into one semantic object group per dynamic iteration."},
+        {}, traversal_origins,
+        {"Backward and forward traversal from the loaded head pointer show World.head -> Link.next -> the loop PHI "
+         "and the null-guarded child value read.",
+         "Traversal from the loaded next pointer follows its null check, child LOAD and loop back-edge route; it "
+         "remains finite even when the runtime link can point back to itself."});
 }
 
 /// Verifies S1.4 keeps a returned pointee distinct from its parent and preserves conditional return alternatives.

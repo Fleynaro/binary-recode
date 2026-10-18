@@ -127,6 +127,13 @@ documentation-only oracles and are never passed to the analyzer.
   call-input resolver, reversible address and projection evidence, distinct owner/pointee views, and both directions
   of the DFG traversal. The paired report sketches match the actual Low P-code and do not claim source nesting solely
   from pointer arithmetic.
+- `ClassRecoveryStress.LinkedNodeCycleKeepsPointerViewsSeparateAndTerminates` follows nullable `World.head` and
+  `World.last` roots through a bounded loop-carried `FxLink` PHI. It checks the exact `+0x00`/`+0x08` World slots,
+  recursive `next` at `+0x00`, scalar `value` at `+0x10`, and a separate `next->value` owner reached only on the
+  `next != nullptr` branch. A reciprocal-link helper and same-pointer splice call exercise pointer stores and
+  callsite-specific exact actuals without asserting that the static list nodes are one runtime allocation. Both
+  [semantic-model](reports/semantic_model/S1_10LinkedNodeCycleKeepsObjectViewsSeparate.md) and [raw Global DFG](reports/global_dfg/control_flow/S1_10LinkedNodeCycleKeepsObjectViewsSeparate.md)
+  reports show traversal routes.
 - [class_recovery_stress_tests.cppm](class_recovery_stress_tests.cppm) verifies that edge-specific PHI alternatives
   retain two distinct object sources and two distinct contexts when both alternatives reach the same field offset.
   It rejects unsupported same-object and same-type conclusions, checks a loop-carried object pointer with a bounded
