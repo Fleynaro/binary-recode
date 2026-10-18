@@ -536,7 +536,8 @@ TEST(RuntimeInfrastructureTest, ListingChunkPublicationReplacesScopesIdempotentl
     second_original.flow.has_fallthrough = true;
     const auto original_instructions = std::array{original, second_original};
     const auto flow_query = "SELECT COUNT(*) FROM references_projection WHERE "
-                            "producer_id='listing_flow_projection' AND source_space='ram';";
+                            "producer_id='listing_flow_projection' AND source_space_id=(SELECT space_id "
+                            "FROM reference_address_spaces WHERE name='ram');";
     // Hold scope identity constant across content retries so only the immutable snapshot changes publication identity.
     const auto make_header = [&] {
         return recode::runtime::storage::listing::InstructionChunkHeader{
@@ -1031,8 +1032,10 @@ TEST(RuntimeInfrastructureTest, SparseInstructionOverlaysComposeAndReplayWithout
     ASSERT_TRUE(flow_rows);
     EXPECT_EQ(*flow_rows, 2U);
     const auto cross_space_flow = (*flow_connection)->query_text_rows(
-        "SELECT target_space,target_address_key FROM references_projection WHERE producer_id=? AND source_space=? "
-        "AND source_address_key=?;",
+        "SELECT target_space.name,flow.target_address FROM references_projection AS flow "
+        "JOIN reference_address_spaces AS source_space ON source_space.space_id=flow.source_space_id "
+        "LEFT JOIN reference_address_spaces AS target_space ON target_space.space_id=flow.target_space_id "
+        "WHERE flow.producer_id=? AND source_space.name=? AND flow.source_address=?;",
         std::vector<std::string>{"listing_flow_projection", "ram", std::to_string(instruction_address)});
     ASSERT_TRUE(cross_space_flow);
     ASSERT_EQ(cross_space_flow->size(), 1U);
@@ -1119,13 +1122,14 @@ TEST(RuntimeInfrastructureTest, SparseInstructionOverlaysComposeAndReplayWithout
     EXPECT_EQ(restored_original->processor_context.value("mode"), 1U);
     const auto restored_base_flow_rows = (*flow_connection)->scalar_u64(
         "SELECT COUNT(*) FROM references_projection WHERE producer_id='listing_flow_projection' "
-        "AND source_space='ram' AND source_address_key='" + std::to_string(instruction_address) + "';");
+        "AND source_space_id=(SELECT space_id FROM reference_address_spaces WHERE name='ram') "
+        "AND source_address=" + std::to_string(instruction_address) + ";");
     ASSERT_TRUE(restored_base_flow_rows);
     EXPECT_EQ(*restored_base_flow_rows, 1U);
     const auto restored_base_flow = (*flow_connection)->query_text_rows(
         "SELECT provenance FROM references_projection WHERE producer_id='listing_flow_projection' "
-
-        "AND source_space='ram' AND source_address_key='" + std::to_string(instruction_address) + "';");
+        "AND source_space_id=(SELECT space_id FROM reference_address_spaces WHERE name='ram') "
+        "AND source_address=" + std::to_string(instruction_address) + ";");
     ASSERT_TRUE(restored_base_flow);
     ASSERT_EQ(restored_base_flow->size(), 1U);
     EXPECT_EQ(restored_base_flow->front().front(), producer_id);

@@ -2045,17 +2045,30 @@ private:
                                       "Projection event is missing numeric field " + std::string{name}));
             return number(name);
         };
-        if (event.event_type == core::events::analyzer_reference_set_state_changed_event_type) {
+        if (event.event_type == core::events::analyzer_reference_set_state_changed_event_type ||
+            event.event_type == core::events::analyzer_reference_set_part_event_type ||
+            event.event_type == core::events::analyzer_reference_set_manifest_event_type) {
             if (event.source_service != "legacy_analysis" || event.aggregate_kind != "analyzer_reference_set")
                 return std::unexpected(core::Error::make(
                     core::DiagnosticCode::event_corrupt,
                     "Analyzer reference-set event has an unexpected producer or aggregate family"));
-            const auto replacement = core::events::decode_analyzer_reference_set(
-                event.event_type, event.schema_version, event.payload);
-            if (!replacement)
-                return std::unexpected(replacement.error());
-            // SQLite has already replaced this exact owner in the event transaction; the reducer only advances its
-            // entity revision and deliberately retains no reference payloads or lookup buckets in RAM.
+            if (event.event_type == core::events::analyzer_reference_set_state_changed_event_type) {
+                const auto replacement = core::events::decode_analyzer_reference_set(
+                    event.event_type, event.schema_version, event.payload);
+                if (!replacement)
+                    return std::unexpected(replacement.error());
+            } else if (event.event_type == core::events::analyzer_reference_set_part_event_type) {
+                const auto part = core::events::decode_analyzer_reference_set_part(
+                    event.event_type, event.schema_version, event.payload);
+                if (!part)
+                    return std::unexpected(part.error());
+            } else {
+                const auto manifest = core::events::decode_analyzer_reference_set_manifest(
+                    event.event_type, event.schema_version, event.payload);
+                if (!manifest)
+                    return std::unexpected(manifest.error());
+            }
+            // SQLite owns the active rows; this reducer validates publication envelopes but retains no XREF payloads.
         } else if (event.event_type == "TypeRemoved") {
             auto id = require("id");
             if (!id)

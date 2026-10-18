@@ -193,8 +193,9 @@ export [[nodiscard]] std::expected<SqliteReportData, std::string> read_projectio
     auto symbols = query(
         "SELECT COALESCE(space,''),COALESCE(address,''),name,namespace,priority FROM symbols ORDER BY entity_id;");
     auto analysis_runs = query("SELECT run_id,status,sequence FROM analysis_runs ORDER BY sequence,run_id;");
-    auto references = query(
-        "SELECT source_address,target_address,kind FROM references_projection ORDER BY source_address,target_address;");
+    // Packed keys preserve unsigned numeric address ordering now that display offsets are stored as decimal text.
+    auto references = query("SELECT source_address,target_address,kind FROM references_projection "
+                            "ORDER BY source_address_key,target_address_key,kind;");
     auto data_objects = query("SELECT address,type,value FROM data_objects ORDER BY address;");
     if (!event_types || !event_records || !memory_regions || !functions || !instructions || !listing_candidate_count || !symbols ||
         !analysis_runs || !references || !data_objects)

@@ -3757,6 +3757,14 @@ public:
         return references_;
     }
 
+    /// Transfers the completed reference vector to the durable publication lane without a second full-size copy.
+    /// @return All references in their current order; this context no longer owns or exposes those rows afterward.
+    /// @post The returned vector owns the former context rows and must be consumed only after analyzer callbacks end.
+    [[nodiscard]] std::vector<Reference> take_references() && noexcept {
+        reference_target_indices_.clear();
+        return std::move(references_);
+    }
+
     /// Returns stable relation indices whose destination is one address, building the index on first use.
     /// @param target Reference destination whose incoming relations are requested.
     /// @return A pointer to the indexed relation positions, or null when no reference targets this address.

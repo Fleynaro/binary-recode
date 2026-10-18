@@ -83,9 +83,9 @@ projection instead of adding a mutable manager beside that projection.
 
 - ReCode mutations are committed as project events and reduced into a revisioned projection. There is no independent
   mutable per-program manager; this protects replay, transactional publication, and analyzer read-set currentness.
-- The SQLite `references_projection` table stores analyzer complete-set events and direct flow references derived from
-  `ListingStateChanged` events. Both are rebuildable projections of authoritative events, so no second reference store
-  or in-memory index needs to be reconciled.
+- The SQLite `references_projection` table stores analyzer references staged by bounded part events and activated by a
+  digest-verified scope manifest, alongside direct flow references derived from listing events. Both are rebuildable
+  projections of authoritative events, so no second reference store or in-memory index needs to be reconciled.
 - ReCode uses one `Reference` value instead of Ghidra's specialized Java implementations and address object hierarchy.
   Stack, shifted, offset, register, and external locations are represented by typed location fields and optional address
   or entity targets. ReCode does not yet create a separate register-location index.

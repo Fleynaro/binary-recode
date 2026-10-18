@@ -760,6 +760,10 @@ public:
                                                    static_cast<std::int64_t>(legacy_output.unique_analyzer_count)},
                                   telemetry::Field{"recode.analysis.promoted_mutation_count",
                                                    static_cast<std::int64_t>(legacy_output.promoted_mutations.size())},
+                                  telemetry::Field{"recode.analysis.reference_count",
+                                                   static_cast<std::int64_t>(legacy_output.reference_publication
+                                                                                ? legacy_output.reference_publication->references.size()
+                                                                                : 0U)},
                                   telemetry::Field{"recode.analysis.unique_legacy_analyzer_count",
                                                    static_cast<std::int64_t>(legacy_output.unique_analyzer_count)}});
         report->executed_analyzers.insert(report->executed_analyzers.end(), legacy_output.executed_analyzers.begin(),
@@ -771,8 +775,10 @@ public:
                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - merge_started)
                            .count());
         span.attribute("recode.analysis.combined_command_count",
-                       static_cast<std::int64_t>(report->commands.size() + legacy_output.promoted_mutations.size()));
-        if (!report->commands.empty() || !legacy_output.promoted_mutations.empty()) {
+                       static_cast<std::int64_t>(report->commands.size() + legacy_output.promoted_mutations.size() +
+                                                 (legacy_output.reference_publication ? 1U : 0U)));
+        if (!report->commands.empty() || !legacy_output.promoted_mutations.empty() ||
+            legacy_output.reference_publication.has_value()) {
             report_progress(legacy::AnalysisProgressSnapshot{
                 .phase = legacy::AnalysisProgressPhase::finalizing,
                 .stage = "publishing_analysis_results",
@@ -824,8 +830,59 @@ public:
                         break;
                     }
                 }
+            if (publication_result && legacy_output.reference_publication) {
+                const auto& reference_set = *legacy_output.reference_publication;
+                constexpr std::size_t part_row_limit = core::events::maximum_analyzer_reference_set_part_rows;
+                constexpr std::size_t maximum_reference_parts_per_commit{4U};
+                const auto reference_count = reference_set.references.size();
+                const auto part_count = reference_count == 0U ? 0U : 1U + (reference_count - 1U) / part_row_limit;
+                if (part_count > core::events::maximum_analyzer_reference_set_parts) {
+                    publication_result = std::unexpected(core::Error::make(
+                        core::DiagnosticCode::invalid_argument,
+                        "The complete analyzer reference set exceeds the bounded manifest part count"));
+                } else {
+                    std::vector<std::string> part_digests;
+                    part_digests.reserve(part_count);
+                    for (std::size_t part_index = 0; part_index < part_count; ++part_index) {
+                        auto part = LegacyAnalysisAdapter::make_reference_set_part(
+                            reference_set, part_index, part_count, correlation);
+                        if (!part) {
+                            publication_result = std::unexpected(part.error());
+                            break;
+                        }
+                        part_digests.push_back(core::sha256_digest_hex(part->payload));
+                        auto appended = append_mutation(std::move(*part));
+                        if (!appended) {
+                            publication_result = std::unexpected(appended.error());
+                            break;
+                        }
+                        // A small part batch bounds retained serialized payloads even when each row carries long names.
+                        if ((part_index + 1U) % maximum_reference_parts_per_commit == 0U ||
+                            part_index + 1U == part_count) {
+                            publication_result = commit_mutation_batch();
+                            if (!publication_result)
+                                break;
+                        }
+                    }
+                    if (publication_result) {
+                        auto manifest = LegacyAnalysisAdapter::make_reference_set_manifest(
+                            reference_set, part_digests, correlation);
+                        if (!manifest)
+                            publication_result = std::unexpected(manifest.error());
+                        else
+                            publication_result = append_mutation(std::move(*manifest));
+                    }
+                }
+            }
             if (publication_result)
                 publication_result = commit_mutation_batch();
+            span.attribute("recode.analysis.reference_set.part_count",
+                           static_cast<std::int64_t>(legacy_output.reference_publication
+                                                         ? (legacy_output.reference_publication->references.empty()
+                                                                ? 0U
+                                                                : 1U + (legacy_output.reference_publication->references.size() - 1U) /
+                                                                           core::events::maximum_analyzer_reference_set_part_rows)
+                                                         : 0U));
             span.attribute("recode.analysis.publication_mutation_count",
                            static_cast<std::int64_t>(published_mutation_count));
             span.attribute("recode.analysis.publication_batch_count",

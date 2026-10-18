@@ -10,7 +10,9 @@ import recode.core;
 import recode.core.events.code;
 import recode.core.events.function;
 import recode.runtime.projections.software_model;
+import recode.runtime.storage.reference_projection;
 import recode.runtime.storage.projection;
+import recode.runtime.storage.sqlite_connection;
 import std;
 
 namespace recode::runtime::project::tests {
@@ -442,6 +444,110 @@ TEST(SoftwareModelReferenceProjection, AnalyzerReferenceSetsReplaceReplayAndFing
     const auto revision_before_invalid = projection.current_revision();
     EXPECT_FALSE(projection.apply(invalid_event));
     EXPECT_EQ(projection.current_revision(), revision_before_invalid);
+}
+
+/// Verifies multipart rows stay hidden until a digest-complete manifest atomically activates the owner scope.
+TEST(SoftwareModelReferenceProjection, MultipartReferenceManifestKeepsOldRowsVisibleUntilComplete) {
+    constexpr std::string_view producer{"legacy.data-scalar-reference-profile"};
+    const auto project = core::ProjectId{"analyzer-reference-multipart-project"};
+    const auto correlation = core::CorrelationId{"multipart-reference-run"};
+    const auto ram = core::AddressSpaceId{"ram"};
+    const auto source = core::Address{ram, 0xF000000000000123ULL};
+    const auto old_reference = make_analyzer_reference(
+        "multipart-resource", producer, source, core::Address{ram, 0x3000U}, core::ReferenceKind::data,
+        core::ReferenceAccess::read, 0U);
+    const std::vector<core::Reference> old_set{old_reference};
+    const auto old_draft = core::events::analyzer_reference_set_state_changed(
+        project, "multipart-resource", std::string{producer}, "legacy-reference-profile.v1:old", "readset-old",
+        old_set, core::CorrelationId{"multipart-reference-old"});
+    ASSERT_TRUE(old_draft) << (old_draft ? "" : old_draft.error().message);
+
+    const auto first_reference = make_analyzer_reference(
+        "multipart-resource", producer, source, core::Address{ram, 0x4000U}, core::ReferenceKind::read,
+        core::ReferenceAccess::read, 1U);
+    const auto second_reference = make_analyzer_reference(
+        "multipart-resource", producer, source, core::Address{ram, 0xE000000000000200ULL}, core::ReferenceKind::write,
+        core::ReferenceAccess::write, 2U);
+    const std::vector<core::Reference> first_rows{first_reference};
+    const std::vector<core::Reference> second_rows{second_reference};
+    const auto set_id = core::events::analyzer_reference_set_publication_id(
+        "multipart-resource", producer, "legacy-reference-profile.v1:new", "readset-new", correlation);
+    const auto first_part = core::events::analyzer_reference_set_part(
+        project, set_id, 0U, 2U, "multipart-resource", std::string{producer}, "legacy-reference-profile.v1:new",
+        "readset-new", first_rows, correlation);
+    ASSERT_TRUE(first_part) << (first_part ? "" : first_part.error().message);
+    const auto second_part = core::events::analyzer_reference_set_part(
+        project, set_id, 1U, 2U, "multipart-resource", std::string{producer}, "legacy-reference-profile.v1:new",
+        "readset-new", second_rows, correlation);
+    ASSERT_TRUE(second_part) << (second_part ? "" : second_part.error().message);
+    const std::vector<std::string> part_digests{
+        core::sha256_digest_hex(first_part->payload), core::sha256_digest_hex(second_part->payload)};
+    const auto manifest = core::events::analyzer_reference_set_manifest(
+        project, set_id, "multipart-resource", std::string{producer}, "legacy-reference-profile.v1:new",
+        "readset-new", 2U, part_digests, correlation);
+    ASSERT_TRUE(manifest) << (manifest ? "" : manifest.error().message);
+
+    const auto directory = reference_test_directory("analyzer-reference-multipart");
+    auto projection_store = std::make_shared<storage::SqliteProjectionStore>(directory / "projection.sqlite");
+    ASSERT_TRUE(projection_store->open(project));
+    projections::SoftwareModelProjection projection{project, projection_store};
+    ASSERT_TRUE(persist_and_apply(*projection_store, projection, commit_envelope(std::move(*old_draft), 1U)));
+    ASSERT_TRUE(persist_and_apply(*projection_store, projection, commit_envelope(std::move(*first_part), 2U)));
+    ASSERT_TRUE(persist_and_apply(*projection_store, projection, commit_envelope(std::move(*second_part), 3U)));
+
+    // A canceled or incomplete multipart run leaves both staged parts invisible and the prior complete rows queryable.
+    const auto rows_before_manifest = projection.references_from(source);
+    ASSERT_EQ(rows_before_manifest.size(), 1U);
+    EXPECT_EQ(rows_before_manifest.front().id, old_reference.id);
+
+    // A digest mismatch rejects the activation event and keeps the prior head unchanged.
+    auto invalid_fields = core::events::decode_fields(manifest->payload);
+    invalid_fields["part.0.sha256"] = std::string(64U, '0');
+    auto invalid_manifest = *manifest;
+    invalid_manifest.payload = core::events::encode_fields(invalid_fields);
+    const auto rejected_activation = projection_store->persist(commit_envelope(std::move(invalid_manifest), 4U));
+    ASSERT_FALSE(rejected_activation);
+    EXPECT_EQ(projection.references_from(source).front().id, old_reference.id);
+
+    ASSERT_TRUE(persist_and_apply(*projection_store, projection, commit_envelope(std::move(*manifest), 4U)));
+    const auto active_rows = projection.references_from(source);
+    ASSERT_EQ(active_rows.size(), 2U);
+    EXPECT_EQ(active_rows[0].id, first_reference.id);
+    EXPECT_EQ(active_rows[1].id, second_reference.id);
+    EXPECT_EQ(active_rows[0].origin, core::ReferenceOrigin::analysis);
+    EXPECT_EQ(active_rows[0].source.offset, source.offset);
+    EXPECT_EQ(active_rows[0].operand_index, std::optional<std::uint32_t>{1U});
+    EXPECT_EQ(active_rows[0].provenance, first_reference.provenance);
+    const auto incoming_rows = projection.references_to(*second_reference.target);
+    ASSERT_EQ(incoming_rows.size(), 1U);
+    EXPECT_EQ(incoming_rows.front().id, second_reference.id);
+    EXPECT_EQ(incoming_rows.front().target->offset, second_reference.target->offset);
+}
+
+/// Verifies an address-space ID cached by a failed projection transaction is discarded before the next write.
+TEST(SoftwareModelReferenceProjection, AddressSpaceDictionaryCacheClearsAfterTransactionRollback) {
+    const auto directory = reference_test_directory("address-space-rollback");
+    const auto connection = storage::SqliteConnection::open(directory / "projection.sqlite");
+    ASSERT_TRUE(connection);
+    ASSERT_TRUE(storage::create_analyzer_reference_projection_schema(**connection));
+    ASSERT_TRUE((*connection)->execute("BEGIN IMMEDIATE;"));
+
+    const auto staged_id = storage::ensure_reference_address_space_id(**connection, "rollback-only-space");
+    ASSERT_TRUE(staged_id);
+    ASSERT_EQ((*connection)->cached_reference_address_space_id("rollback-only-space"),
+              std::optional<std::int64_t>{*staged_id});
+    ASSERT_TRUE((*connection)->execute("ROLLBACK;"));
+    EXPECT_FALSE((*connection)->cached_reference_address_space_id("rollback-only-space"));
+
+    const auto committed_id = storage::ensure_reference_address_space_id(**connection, "rollback-only-space");
+    ASSERT_TRUE(committed_id);
+    const std::vector<std::string> values{"rollback-only-space"};
+    const auto persisted = (*connection)->query_text_rows(
+        "SELECT space_id FROM reference_address_spaces WHERE name=?;", values);
+    ASSERT_TRUE(persisted);
+    ASSERT_EQ(persisted->size(), 1U);
+    ASSERT_EQ(persisted->front().size(), 1U);
+    EXPECT_EQ(persisted->front().front(), std::to_string(*committed_id));
 }
 
 } // namespace

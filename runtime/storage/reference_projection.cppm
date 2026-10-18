@@ -17,11 +17,13 @@ namespace core = recode::core;
 /// @return Success after every active table and index exists, or the first SQLite diagnostic.
 [[nodiscard]] core::Result<void> create_analyzer_reference_projection_schema(SqliteConnection& connection) {
     const auto created = connection.execute(
-        "CREATE TABLE IF NOT EXISTS references_projection(entity_id TEXT PRIMARY KEY, producer_id TEXT NOT NULL "
+        "CREATE TABLE IF NOT EXISTS reference_address_spaces(space_id INTEGER PRIMARY KEY,name TEXT NOT NULL UNIQUE);"
+        "CREATE TABLE IF NOT EXISTS references_projection(set_id TEXT NOT NULL DEFAULT '', entity_id TEXT NOT NULL, "
+        "producer_id TEXT NOT NULL "
         "DEFAULT '', resource_scope TEXT NOT NULL DEFAULT '', producer_version TEXT NOT NULL DEFAULT '', "
-        "read_set_fingerprint TEXT NOT NULL DEFAULT '', source_space TEXT NOT NULL DEFAULT 'ram', source_address "
-        "INTEGER NOT NULL, source_address_key TEXT NOT NULL DEFAULT '', target_space TEXT NOT NULL DEFAULT '', target_address "
-        "INTEGER NOT NULL, target_address_key TEXT NOT NULL DEFAULT '', target_entity "
+        "read_set_fingerprint TEXT NOT NULL DEFAULT '', source_space_id INTEGER NOT NULL, source_address "
+        "TEXT NOT NULL, source_address_key BLOB NOT NULL DEFAULT X'', target_space_id INTEGER NOT NULL DEFAULT 0, "
+        "target_address TEXT NOT NULL, target_address_key BLOB NOT NULL DEFAULT X'', target_entity "
         "TEXT NOT NULL DEFAULT '', operand_index TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL, primary_reference "
         "INTEGER NOT NULL DEFAULT 0, source_reference INTEGER NOT NULL DEFAULT 0, flow_override_present INTEGER "
         "NOT NULL DEFAULT 0, flow_override_space TEXT NOT NULL DEFAULT '', flow_override_address TEXT NOT NULL "
@@ -32,61 +34,146 @@ namespace core = recode::core;
         "'', origin TEXT NOT NULL DEFAULT 'analysis', location_kind TEXT NOT NULL DEFAULT 'memory', offset_present "
         "INTEGER NOT NULL DEFAULT 0, reference_offset TEXT NOT NULL DEFAULT '', shift_present INTEGER NOT NULL DEFAULT "
         "0, reference_shift TEXT NOT NULL DEFAULT '', location_name TEXT NOT NULL DEFAULT '', order_sequence INTEGER "
-        "NOT NULL DEFAULT 0, order_index INTEGER NOT NULL DEFAULT 0);");
+        "NOT NULL DEFAULT 0, order_index INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(set_id,entity_id)) WITHOUT ROWID;"
+        "CREATE TABLE IF NOT EXISTS reference_scope_heads(producer_id TEXT NOT NULL,resource_scope TEXT NOT NULL,"
+        "active_set_id TEXT NOT NULL,PRIMARY KEY(producer_id,resource_scope)) WITHOUT ROWID;"
+        "CREATE TABLE IF NOT EXISTS reference_set_parts(set_id TEXT NOT NULL,producer_id TEXT NOT NULL,"
+        "resource_scope TEXT NOT NULL,producer_version TEXT NOT NULL,read_set_fingerprint TEXT NOT NULL,"
+        "part_index INTEGER NOT NULL,part_count INTEGER NOT NULL,row_count INTEGER NOT NULL,payload_sha256 TEXT NOT NULL,"
+        "PRIMARY KEY(set_id,part_index)) WITHOUT ROWID;");
     if (!created)
         return std::unexpected(created.error());
 
     // SQLite is only a cache of the active event history, so this schema is created after any unsupported database
     // version has been discarded instead of translating columns or rows from an earlier project format.
     return connection.execute(
-        "CREATE INDEX IF NOT EXISTS references_projection_owner ON references_projection(producer_id,resource_scope);"
+        "CREATE INDEX IF NOT EXISTS references_projection_owner ON references_projection(producer_id,resource_scope,set_id);"
         "CREATE INDEX IF NOT EXISTS references_projection_source_key ON "
-        "references_projection(source_space,source_address_key,order_sequence,order_index,entity_id);"
+        "references_projection(source_space_id,source_address_key,order_sequence,order_index,entity_id,kind);"
         "CREATE INDEX IF NOT EXISTS references_projection_target_key ON "
-        "references_projection(target_space,target_address_key,order_sequence,order_index,entity_id);");
+        "references_projection(target_space_id,target_address_key,order_sequence,order_index,entity_id,kind);"
+        "CREATE INDEX IF NOT EXISTS reference_set_parts_owner ON "
+        "reference_set_parts(producer_id,resource_scope,set_id,part_index);");
 }
 
-/// Atomically replaces one producer/resource reference materialization from its complete durable event.
-/// @param connection Open SQLite connection inside the caller's event transaction.
-/// @param event Committed analyzer reference-set event whose decoded rows replace the exact scoped owner.
-/// @return Success after deletion and all inserts, or a diagnostic that makes the caller roll back its transaction.
-[[nodiscard]] core::Result<void> persist_analyzer_reference_set(SqliteConnection& connection,
-                                                                 const core::events::EventEnvelope& event) {
-    const auto replacement = core::events::decode_analyzer_reference_set(
-        event.event_type, event.schema_version, event.payload);
-    if (!replacement)
-        return std::unexpected(replacement.error());
-    if (event.source_service != "legacy_analysis" || event.aggregate_kind != "analyzer_reference_set")
-        return std::unexpected(core::Error::make(
-            core::DiagnosticCode::event_corrupt,
-            "SQLite received an analyzer reference set from an unexpected source or aggregate family"));
+/// Packs one unsigned address into a fixed-width big-endian key for compact SQLite equality and ordering indexes.
+/// @param address Exact 64-bit offset whose unsigned order the BLOB must preserve.
+/// @return Eight bytes in network order; empty target addresses use a separate zero-length sentinel.
+[[nodiscard]] std::vector<std::byte> packed_reference_address_key(std::uint64_t address) {
+    std::vector<std::byte> packed(sizeof(address));
+    for (std::size_t index = 0; index < packed.size(); ++index) {
+        const auto shift = static_cast<unsigned>((packed.size() - index - 1U) * 8U);
+        packed[index] = static_cast<std::byte>((address >> shift) & 0xFFU);
+    }
+    return packed;
+}
 
-    const std::vector<std::string> owner_values{replacement->producer_id, replacement->scope};
-    if (const auto removed = connection.execute_cached(
-            "DELETE FROM references_projection WHERE producer_id=? AND resource_scope=?;", owner_values);
-        !removed)
-        return std::unexpected(removed.error());
-    for (std::size_t row_index = 0; row_index < replacement->references.size(); ++row_index) {
-        const auto& reference = replacement->references[row_index];
+/// Looks up a project-local integer address-space identity without mutating a read-only query connection.
+/// @param connection Open SQLite connection for the selected project projection.
+/// @param name Canonical address-space name carried by the reference address.
+/// @return Stable numeric ID when known, no value for a space with no projected references, or a SQL/corruption error.
+[[nodiscard]] core::Result<std::optional<std::int64_t>> lookup_reference_address_space_id(
+    SqliteConnection& connection, std::string_view name) {
+    if (const auto cached = connection.cached_reference_address_space_id(name))
+        return cached;
+    const std::vector<std::string> values{std::string{name}};
+    const auto rows = connection.query_text_rows(
+        "SELECT space_id FROM reference_address_spaces WHERE name=?;", values);
+    if (!rows)
+        return std::unexpected(rows.error());
+    if (rows->empty())
+        return std::optional<std::int64_t>{};
+    if (rows->size() != 1U || rows->front().size() != 1U)
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::event_corrupt, "SQLite address-space dictionary returned an invalid row shape"));
+    std::int64_t id{};
+    const auto& text = rows->front().front();
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), id);
+    if (error != std::errc{} || end != text.data() + text.size() || id <= 0)
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::event_corrupt, "SQLite address-space dictionary contains an invalid integer ID"));
+    connection.cache_reference_address_space_id(std::string{name}, id);
+    return std::optional{id};
+}
+
+/// Creates or reuses one project-local integer ID for a canonical address-space name.
+/// @param connection Open SQLite connection inside the caller's event transaction.
+/// @param name Nonempty address-space name used by event and reference queries.
+/// @return Stable positive dictionary ID, or a diagnostic for an invalid name or failed SQLite operation.
+[[nodiscard]] core::Result<std::int64_t> ensure_reference_address_space_id(
+    SqliteConnection& connection, std::string_view name) {
+    if (name.empty())
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::event_corrupt, "A persisted reference has an empty address-space name"));
+    if (const auto cached = connection.cached_reference_address_space_id(name))
+        return *cached;
+    const std::vector<std::string> values{std::string{name}};
+    if (const auto inserted = connection.execute_cached(
+            "INSERT INTO reference_address_spaces(name) VALUES(?) ON CONFLICT(name) DO NOTHING;", values);
+        !inserted)
+        return std::unexpected(inserted.error());
+    const auto id = lookup_reference_address_space_id(connection, name);
+    if (!id)
+        return std::unexpected(id.error());
+    if (!*id)
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::projection_failure, "SQLite did not retain the reference address-space ID"));
+    return **id;
+}
+
+/// Inserts one validated complete or staged reference slice under its hidden publication identity.
+/// @param connection Open SQLite connection inside the caller's event transaction.
+/// @param event Committed event whose sequence and payload ordering anchor the stored rows.
+/// @param rows Validated producer-owned reference slice with its original scope and metadata.
+/// @param set_id Empty for a single-event replacement or the hidden staging identity for a multipart set.
+/// @return Success after every eligible row is inserted, or a diagnostic that rolls back the event transaction.
+[[nodiscard]] core::Result<void> persist_reference_rows(SqliteConnection& connection,
+                                                        const core::events::EventEnvelope& event,
+                                                        const core::events::AnalyzerReferenceSet& rows,
+                                                        std::string_view set_id) {
+    std::unordered_map<std::string, std::int64_t> address_space_ids;
+    const auto resolve_space_id = [&](std::string_view name) -> core::Result<std::int64_t> {
+        const auto found = address_space_ids.find(std::string{name});
+        if (found != address_space_ids.end())
+            return found->second;
+        const auto created = ensure_reference_address_space_id(connection, name);
+        if (!created)
+            return std::unexpected(created.error());
+        address_space_ids.emplace(std::string{name}, *created);
+        return *created;
+    };
+    for (std::size_t row_index = 0; row_index < rows.references.size(); ++row_index) {
+        const auto& reference = rows.references[row_index];
         // Ordinary fallthrough is implied by adjacent instruction addresses; only an explicit user override is a
         // meaningful materialized reference and therefore survives this projection.
         if (reference.kind == core::ReferenceKind::fallthrough &&
             reference.origin != core::ReferenceOrigin::user_defined)
             continue;
+        const auto source_space_id = resolve_space_id(reference.source.space.name());
+        if (!source_space_id)
+            return std::unexpected(source_space_id.error());
+        std::int64_t target_space_id{};
+        if (reference.target) {
+            const auto resolved_target_space_id = resolve_space_id(reference.target->space.name());
+            if (!resolved_target_space_id)
+                return std::unexpected(resolved_target_space_id.error());
+            target_space_id = *resolved_target_space_id;
+        }
         const bool flow_present = reference.flow_override.has_value();
         const bool flow_target_present = flow_present && reference.flow_override->target.has_value();
         std::vector<SqliteParameter> values{
+            std::string{set_id},
             reference.id.value(),
-            replacement->producer_id,
-            replacement->scope,
-            replacement->producer_version,
-            replacement->read_set_fingerprint,
-            reference.source.space.name(),
-            sqlite_integer_or_text(std::to_string(reference.source.offset)),
+            rows.producer_id,
+            rows.scope,
+            rows.producer_version,
+            rows.read_set_fingerprint,
+            *source_space_id,
             std::to_string(reference.source.offset),
-            reference.target ? reference.target->space.name() : std::string{},
-            sqlite_integer_or_text(reference.target ? std::to_string(reference.target->offset) : std::string{}),
+            packed_reference_address_key(reference.source.offset),
+            target_space_id,
             reference.target ? std::to_string(reference.target->offset) : std::string{},
+            reference.target ? packed_reference_address_key(reference.target->offset) : std::vector<std::byte>{},
             reference.target_entity ? reference.target_entity->value() : std::string{},
             reference.operand_index ? std::to_string(*reference.operand_index) : std::string{},
             std::to_string(std::to_underlying(reference.kind)),
@@ -114,18 +201,208 @@ namespace core = recode::core;
         values.push_back(sqlite_integer_or_text(std::to_string(event.global_sequence)));
         values.push_back(sqlite_integer_or_text(std::to_string(row_index)));
         if (const auto inserted = connection.execute_cached(
-                "INSERT INTO references_projection(entity_id,producer_id,resource_scope,producer_version,"
-                "read_set_fingerprint,source_space,source_address,source_address_key,target_space,target_address,"
-                "target_address_key,target_entity,"
-                "operand_index,kind,origin,location_kind,offset_present,reference_offset,shift_present,reference_shift,"
-                "location_name,primary_reference,source_reference,flow_override_present,flow_override_space,"
-                "flow_override_address,flow_override_kind,flow_override_target_present,flow_override_target_space,"
-                "flow_override_target_address,stack_offset,external,entry_point,access,provenance,order_sequence,"
-                "order_index) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?);",
+                "INSERT INTO references_projection(set_id,entity_id,producer_id,resource_scope,producer_version,"
+                "read_set_fingerprint,source_space_id,source_address,source_address_key,target_space_id,target_address,"
+                "target_address_key,target_entity,operand_index,kind,origin,location_kind,offset_present,"
+                "reference_offset,shift_present,reference_shift,location_name,primary_reference,source_reference,"
+                "flow_override_present,flow_override_space,flow_override_address,flow_override_kind,"
+                "flow_override_target_present,flow_override_target_space,flow_override_target_address,stack_offset,"
+                "external,entry_point,access,provenance,order_sequence,order_index) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?);",
                 values);
             !inserted)
             return std::unexpected(inserted.error());
     }
+    return {};
+}
+
+/// Atomically replaces one producer/resource reference materialization from its complete durable event.
+/// @param connection Open SQLite connection inside the caller's event transaction.
+/// @param event Committed analyzer reference-set event whose decoded rows replace the exact scoped owner.
+/// @return Success after deletion and all inserts, or a diagnostic that makes the caller roll back its transaction.
+[[nodiscard]] core::Result<void> persist_analyzer_reference_set(SqliteConnection& connection,
+                                                                 const core::events::EventEnvelope& event) {
+    const auto replacement = core::events::decode_analyzer_reference_set(
+        event.event_type, event.schema_version, event.payload);
+    if (!replacement)
+        return std::unexpected(replacement.error());
+    if (event.source_service != "legacy_analysis" || event.aggregate_kind != "analyzer_reference_set")
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::event_corrupt,
+            "SQLite received an analyzer reference set from an unexpected source or aggregate family"));
+
+    const std::vector<std::string> owner_values{replacement->producer_id, replacement->scope};
+    if (const auto removed_head = connection.execute_cached(
+            "DELETE FROM reference_scope_heads WHERE producer_id=? AND resource_scope=?;", owner_values);
+        !removed_head)
+        return std::unexpected(removed_head.error());
+    if (const auto removed_parts = connection.execute_cached(
+            "DELETE FROM reference_set_parts WHERE producer_id=? AND resource_scope=?;", owner_values);
+        !removed_parts)
+        return std::unexpected(removed_parts.error());
+    if (const auto removed = connection.execute_cached(
+            "DELETE FROM references_projection WHERE producer_id=? AND resource_scope=?;", owner_values);
+        !removed)
+        return std::unexpected(removed.error());
+    return persist_reference_rows(connection, event, *replacement, {});
+}
+
+/// Stages one reference-set part while leaving the currently active producer scope visible to queries.
+/// @param connection Open SQLite connection inside the caller's event transaction.
+/// @param event Committed part event whose payload digest and ordering are recorded for manifest validation.
+/// @return Success after the hidden rows and part metadata are stored, or a diagnostic that rolls back this event.
+[[nodiscard]] core::Result<void> persist_analyzer_reference_set_part(
+    SqliteConnection& connection, const core::events::EventEnvelope& event) {
+    const auto part = core::events::decode_analyzer_reference_set_part(
+        event.event_type, event.schema_version, event.payload);
+    if (!part)
+        return std::unexpected(part.error());
+    if (event.source_service != "legacy_analysis" || event.aggregate_kind != "analyzer_reference_set")
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::event_corrupt,
+            "SQLite received an analyzer reference-set part from an unexpected source or aggregate family"));
+
+    if (part->part_index == 0U) {
+        // Starting a new run drops abandoned hidden rows for this owner while preserving the active generation.
+        const std::vector<std::string> stale_values{part->rows.producer_id, part->rows.scope,
+                                                    part->rows.producer_id, part->rows.scope};
+        if (const auto removed = connection.execute_cached(
+                "DELETE FROM references_projection WHERE producer_id=? AND resource_scope=? AND set_id<>"
+                "COALESCE((SELECT active_set_id FROM reference_scope_heads WHERE producer_id=? AND resource_scope=?),'');",
+                stale_values);
+            !removed)
+            return std::unexpected(removed.error());
+        if (const auto removed = connection.execute_cached(
+                "DELETE FROM reference_set_parts WHERE producer_id=? AND resource_scope=? AND set_id<>"
+                "COALESCE((SELECT active_set_id FROM reference_scope_heads WHERE producer_id=? AND resource_scope=?),'');",
+                stale_values);
+            !removed)
+            return std::unexpected(removed.error());
+    } else {
+        const std::vector<std::string> first_part_values{part->set_id, part->rows.producer_id, part->rows.scope};
+        const auto first_part = connection.scalar_u64(
+            "SELECT COUNT(*) FROM reference_set_parts WHERE set_id=? AND producer_id=? AND resource_scope=? "
+            "AND part_index=0;",
+            first_part_values);
+        if (!first_part)
+            return std::unexpected(first_part.error());
+        if (*first_part == 0U)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt,
+                "Analyzer reference-set part arrived before its publication's first part"));
+    }
+
+    const std::vector<std::string> part_values{part->set_id, part->rows.producer_id, part->rows.scope};
+    const auto prior_part_count = connection.scalar_u64(
+        "SELECT COUNT(*) FROM reference_set_parts WHERE set_id=? AND producer_id=? AND resource_scope=?;",
+        part_values);
+    if (!prior_part_count)
+        return std::unexpected(prior_part_count.error());
+    if (*prior_part_count != 0U) {
+        const auto metadata = connection.query_text_rows(
+            "SELECT part_count,producer_version,read_set_fingerprint FROM reference_set_parts "
+            "WHERE set_id=? AND producer_id=? AND resource_scope=? LIMIT 1;",
+            part_values);
+        if (!metadata)
+            return std::unexpected(metadata.error());
+        if (metadata->size() != 1U || metadata->front().size() != 3U ||
+            metadata->front()[0] != std::to_string(part->part_count) ||
+            metadata->front()[1] != part->rows.producer_version ||
+            metadata->front()[2] != part->rows.read_set_fingerprint)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt,
+                "Analyzer reference-set parts disagree about their declared publication metadata"));
+    }
+
+    const auto payload_sha256 = core::sha256_digest_hex(event.payload);
+    const std::vector<SqliteParameter> metadata_values{
+        part->set_id,
+        part->rows.producer_id,
+        part->rows.scope,
+        part->rows.producer_version,
+        part->rows.read_set_fingerprint,
+        static_cast<std::int64_t>(part->part_index),
+        static_cast<std::int64_t>(part->part_count),
+        static_cast<std::int64_t>(part->rows.references.size()),
+        payload_sha256};
+    if (const auto inserted = connection.execute_cached(
+            "INSERT INTO reference_set_parts(set_id,producer_id,resource_scope,producer_version,read_set_fingerprint,"
+            "part_index,part_count,row_count,payload_sha256) VALUES(?,?,?,?,?,?,?,?,?);",
+            metadata_values);
+        !inserted)
+        return std::unexpected(inserted.error());
+    return persist_reference_rows(connection, event, part->rows, part->set_id);
+}
+
+/// Verifies a complete set and atomically switches its producer/scope head to the staged generation.
+/// @param connection Open SQLite connection inside the caller's event transaction.
+/// @param event Committed manifest whose ordered part digests must match all staged rows.
+/// @return Success after one active-head update and old-generation removal, or a diagnostic that rolls back the switch.
+[[nodiscard]] core::Result<void> persist_analyzer_reference_set_manifest(
+    SqliteConnection& connection, const core::events::EventEnvelope& event) {
+    const auto manifest = core::events::decode_analyzer_reference_set_manifest(
+        event.event_type, event.schema_version, event.payload);
+    if (!manifest)
+        return std::unexpected(manifest.error());
+    if (event.source_service != "legacy_analysis" || event.aggregate_kind != "analyzer_reference_set")
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::event_corrupt,
+            "SQLite received an analyzer reference-set manifest from an unexpected source or aggregate family"));
+
+    const std::vector<std::string> scope_values{manifest->set_id, manifest->producer_id, manifest->scope};
+    const auto parts = connection.query_text_rows(
+        "SELECT part_index,part_count,row_count,payload_sha256,producer_version,read_set_fingerprint "
+        "FROM reference_set_parts WHERE set_id=? AND producer_id=? AND resource_scope=? ORDER BY part_index;",
+        scope_values);
+    if (!parts)
+        return std::unexpected(parts.error());
+    if (parts->size() != manifest->part_payload_sha256.size())
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::event_corrupt,
+            "Analyzer reference-set manifest does not have every declared part"));
+
+    std::uint64_t row_count{};
+    for (std::size_t index = 0; index < parts->size(); ++index) {
+        const auto& part = (*parts)[index];
+        if (part.size() != 6U || part[0] != std::to_string(index) ||
+            part[1] != std::to_string(parts->size()) || part[3] != manifest->part_payload_sha256[index] ||
+            part[4] != manifest->producer_version || part[5] != manifest->read_set_fingerprint)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt,
+                "Analyzer reference-set manifest part order, digest, or producer metadata is invalid"));
+        std::uint64_t part_rows{};
+        const auto [end, error] = std::from_chars(part[2].data(), part[2].data() + part[2].size(), part_rows);
+        if (error != std::errc{} || end != part[2].data() + part[2].size() ||
+            part_rows > core::events::maximum_analyzer_reference_set_part_rows ||
+            row_count > std::numeric_limits<std::uint64_t>::max() - part_rows)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt,
+                "Analyzer reference-set manifest contains an invalid staged row count"));
+        row_count += part_rows;
+    }
+    if (row_count != manifest->reference_count)
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::event_corrupt,
+            "Analyzer reference-set manifest row count does not match its staged parts"));
+
+    const std::vector<SqliteParameter> head_values{manifest->producer_id, manifest->scope, manifest->set_id};
+    if (const auto activated = connection.execute_cached(
+            "INSERT INTO reference_scope_heads(producer_id,resource_scope,active_set_id) VALUES(?,?,?) "
+            "ON CONFLICT(producer_id,resource_scope) DO UPDATE SET active_set_id=excluded.active_set_id;",
+            head_values);
+        !activated)
+        return std::unexpected(activated.error());
+    // The event transaction hides the head change and old-row deletion from readers as one logical publication.
+    if (const auto removed = connection.execute_cached(
+            "DELETE FROM references_projection WHERE producer_id=? AND resource_scope=? AND set_id<>?;",
+            head_values);
+        !removed)
+        return std::unexpected(removed.error());
+    if (const auto removed = connection.execute_cached(
+            "DELETE FROM reference_set_parts WHERE producer_id=? AND resource_scope=? AND set_id<>?;",
+            head_values);
+        !removed)
+        return std::unexpected(removed.error());
     return {};
 }
 
@@ -160,9 +437,13 @@ namespace core = recode::core;
             core::Error::make(core::DiagnosticCode::event_corrupt, "Listing reference has invalid flow identity"));
 
     const auto address_key = std::to_string(parsed_address);
-    const std::vector<std::string> delete_values{"listing_flow_projection", std::string{source_space}, address_key};
+    const auto source_space_id = ensure_reference_address_space_id(connection, source_space);
+    if (!source_space_id)
+        return std::unexpected(source_space_id.error());
+    const auto packed_source_key = packed_reference_address_key(parsed_address);
+    const std::vector<SqliteParameter> delete_values{"listing_flow_projection", *source_space_id, packed_source_key};
     if (const auto removed = connection.execute_cached(
-            "DELETE FROM references_projection WHERE producer_id=? AND source_space=? AND source_address_key=?;",
+            "DELETE FROM references_projection WHERE producer_id=? AND source_space_id=? AND source_address_key=?;",
             delete_values);
         !removed)
         return std::unexpected(removed.error());
@@ -207,6 +488,10 @@ namespace core = recode::core;
         return {};
 
     const auto target_key = std::to_string(parsed_target);
+    const auto target_space_id = ensure_reference_address_space_id(connection, flow_target_space);
+    if (!target_space_id)
+        return std::unexpected(target_space_id.error());
+    const auto packed_target_key = packed_reference_address_key(parsed_target);
     const auto reference_kind = core::reference_kind_name(*kind);
     std::string normalized_kind{reference_kind};
     std::ranges::replace(normalized_kind, '_', '-');
@@ -222,21 +507,22 @@ namespace core = recode::core;
     append_component(identity, flow_target_space);
     append_component(identity, target_key);
     const std::vector<SqliteParameter> values{
-        identity, "listing_flow_projection", std::string{source_space} + ":" + address_key, "1", "",
-        std::string{source_space}, sqlite_integer_or_text(address_key), address_key, std::string{flow_target_space},
-        sqlite_integer_or_text(target_key), target_key, "", "", std::to_string(std::to_underlying(*kind)), "default",
+        "", identity, "listing_flow_projection", std::string{source_space} + ":" + address_key, "1", "",
+        *source_space_id, address_key, packed_source_key, *target_space_id, target_key, packed_target_key, "", "",
+        std::to_string(std::to_underlying(*kind)), "default",
         "memory", std::int64_t{0}, "", std::int64_t{0}, "", "", std::int64_t{1}, std::int64_t{0},
         std::int64_t{0}, "", "", "", std::int64_t{0}, "", "", "", std::int64_t{0}, std::int64_t{0},
         std::string{std::to_string(std::to_underlying(core::ReferenceAccess::unspecified))}, std::string{provenance},
         sqlite_integer_or_text(std::to_string(sequence)), std::int64_t{0}};
     const auto written = connection.execute_cached(
-        "INSERT INTO references_projection(entity_id,producer_id,resource_scope,producer_version,read_set_fingerprint,"
-        "source_space,source_address,source_address_key,target_space,target_address,target_address_key,target_entity,"
+        "INSERT INTO references_projection(set_id,entity_id,producer_id,resource_scope,producer_version,"
+        "read_set_fingerprint,source_space_id,source_address,source_address_key,target_space_id,target_address,"
+        "target_address_key,target_entity,"
         "operand_index,kind,origin,location_kind,offset_present,reference_offset,shift_present,reference_shift,"
         "location_name,primary_reference,source_reference,flow_override_present,flow_override_space,"
         "flow_override_address,flow_override_kind,flow_override_target_present,flow_override_target_space,"
         "flow_override_target_address,stack_offset,external,entry_point,access,provenance,order_sequence,order_index) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?);",
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?);",
         values);
     if (!written)
         return std::unexpected(written.error());

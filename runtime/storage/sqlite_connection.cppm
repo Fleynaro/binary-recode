@@ -578,6 +578,8 @@ public:
     /// @param sql SQL statement to prepare or execute.
     [[nodiscard]] core::Result<void> execute(std::string_view sql) const {
         const bool invalidates_schema = sqlite_query_telemetry::invalidates_prepared_schema(sql);
+        const bool rolls_back_transaction =
+            sqlite_query_telemetry::equals_keyword(sqlite_query_telemetry::operation_name(sql), "rollback");
         const std::unique_lock cache_lock{statement_mutex_};
         auto span = sqlite_query_telemetry::begin_query_span(sql);
         span.attribute("recode.storage.sqlite.parameter_count", std::int64_t{0});
@@ -586,6 +588,9 @@ public:
         // A multi-statement DDL batch can change part of the schema before a later statement fails.
         if (invalidates_schema)
             invalidate_statements_locked();
+        // A rolled-back address-space insert can invalidate a positive in-memory ID even though SQLite is unchanged.
+        if (result == SQLITE_OK && rolls_back_transaction)
+            reference_address_space_ids_.clear();
         if (result != SQLITE_OK) {
             std::string text = message ? message : "SQLite statement failed";
             sqlite3_free(message);
@@ -602,6 +607,8 @@ public:
     /// @param values Ordered values supplied to the encoder or query.
     [[nodiscard]] core::Result<void> execute(std::string_view sql, std::span<const std::string> values) const {
         const bool invalidates_schema = sqlite_query_telemetry::invalidates_prepared_schema(sql);
+        const bool rolls_back_transaction =
+            sqlite_query_telemetry::equals_keyword(sqlite_query_telemetry::operation_name(sql), "rollback");
         const std::unique_lock cache_lock{statement_mutex_};
         auto span = sqlite_query_telemetry::begin_query_span(sql);
         span.attribute("recode.storage.sqlite.parameter_count", static_cast<std::int64_t>(values.size()));
@@ -626,6 +633,9 @@ public:
         const auto finalized = statement.finish();
         if (invalidates_schema)
             invalidate_statements_locked();
+        // A rolled-back address-space insert can invalidate a positive in-memory ID even though SQLite is unchanged.
+        if (stepped && *stepped == sqlite::StepResult::done && finalized && rolls_back_transaction)
+            reference_address_space_ids_.clear();
         if (!stepped) {
             sqlite_query_telemetry::fail_query_span(span, stepped.error(), "step");
             if (!finalized)
@@ -733,6 +743,15 @@ public:
         return query_text_rows_impl(sql, values, true);
     }
 
+    /// Executes a bounded parameterized query with explicit integer and BLOB input storage classes.
+    /// @param sql SELECT statement with placeholders for project-owned values.
+    /// @param values Ordered text, signed-integer, or BLOB parameters bound without SQL interpolation.
+    /// @return Rows in query order, or the preparation, binding, stepping, or finalization error.
+    [[nodiscard]] core::Result<std::vector<std::vector<std::string>>>
+    query_parameter_rows(std::string_view sql, std::span<const SqliteParameter> values) const {
+        return query_parameter_rows_impl(sql, values);
+    }
+
     /// Executes an internal per-event lookup under its enclosing batch span to avoid one child span per entity.
     /// @param sql SELECT statement with placeholders for project-owned values.
     /// @param values Ordered text parameters bound without SQL interpolation.
@@ -800,6 +819,63 @@ private:
         return rows;
     }
 
+    /// Executes a bounded query while preserving each declared SQLite parameter storage class.
+    /// @param sql SELECT statement with placeholders for project-owned values.
+    /// @param values Ordered text, integer, or BLOB values supplied by the caller.
+    /// @return Rows copied before statement finalization, or the first preparation, binding, stepping, or finalization error.
+    [[nodiscard]] core::Result<std::vector<std::vector<std::string>>> query_parameter_rows_impl(
+        std::string_view sql, std::span<const SqliteParameter> values) const {
+        const bool invalidates_schema = sqlite_query_telemetry::invalidates_prepared_schema(sql);
+        const std::scoped_lock lock{statement_mutex_};
+        if (invalidates_schema)
+            invalidate_statements_locked();
+        auto span = sqlite_query_telemetry::begin_query_span(sql);
+        span.attribute("recode.storage.sqlite.parameter_count", static_cast<std::int64_t>(values.size()));
+        auto prepared = sqlite::SqliteStatement::prepare(handle_, sql);
+        if (!prepared) {
+            sqlite_query_telemetry::fail_query_span(span, prepared.error(), "prepare");
+            return std::unexpected(prepared.error());
+        }
+        auto statement = std::move(*prepared);
+        for (std::size_t index = 0; index < values.size(); ++index) {
+            if (const auto bound = bind_cached_parameter(statement, index + 1U, values[index]); !bound) {
+                sqlite_query_telemetry::fail_query_span(span, bound.error(), "bind");
+                const auto finalized = statement.finish();
+                if (!finalized)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure,
+                        bound.error().message + "; statement finalization also failed: " + finalized.error().message));
+                return std::unexpected(bound.error());
+            }
+        }
+        std::vector<std::vector<std::string>> rows;
+        for (;;) {
+            const auto stepped = statement.step();
+            if (!stepped) {
+                sqlite_query_telemetry::fail_query_span(span, stepped.error(), "step");
+                const auto finalized = statement.finish();
+                if (!finalized)
+                    return std::unexpected(core::Error::make(
+                        core::DiagnosticCode::projection_failure,
+                        stepped.error().message + "; statement finalization also failed: " + finalized.error().message));
+                return std::unexpected(stepped.error());
+            }
+            if (*stepped == sqlite::StepResult::done)
+                break;
+            std::vector<std::string> row;
+            row.reserve(statement.column_count());
+            for (std::size_t column = 0; column < statement.column_count(); ++column)
+                row.push_back(statement.column_text(column));
+            rows.push_back(std::move(row));
+        }
+        if (const auto finalized = statement.finish(); !finalized) {
+            sqlite_query_telemetry::fail_query_span(span, finalized.error(), "finalize");
+            return std::unexpected(finalized.error());
+        }
+        span.attribute("db.response.returned_rows", static_cast<std::int64_t>(rows.size()));
+        return rows;
+    }
+
 public:
     /// Reads effective journal, page, cache, mapping, temp-store, and synchronous PRAGMA values from this connection.
     /// @return Actual live connection settings, or the first PRAGMA query/decoding error.
@@ -850,6 +926,23 @@ public:
     [[nodiscard]] SqliteStatementStatistics statement_statistics() const {
         const std::scoped_lock lock{statement_mutex_};
         return statement_statistics_;
+    }
+
+    /// Returns one address-space dictionary ID already resolved on this connection.
+    /// @param name Canonical address-space name used as the per-connection cache key.
+    /// @return Cached positive SQLite identity, or no value when this connection has not resolved the name.
+    [[nodiscard]] std::optional<std::int64_t> cached_reference_address_space_id(std::string_view name) const {
+        const std::scoped_lock lock{statement_mutex_};
+        const auto found = reference_address_space_ids_.find(std::string{name});
+        return found == reference_address_space_ids_.end() ? std::nullopt : std::optional{found->second};
+    }
+
+    /// Retains one resolved address-space ID for the lifetime of its owning SQLite connection.
+    /// @param name Canonical address-space name whose dictionary mapping has been verified in SQLite.
+    /// @param id Positive SQLite row identity returned by the project dictionary.
+    void cache_reference_address_space_id(std::string name, std::int64_t id) const {
+        const std::scoped_lock lock{statement_mutex_};
+        reference_address_space_ids_.insert_or_assign(std::move(name), id);
     }
 
 private:
@@ -1043,6 +1136,8 @@ private:
     mutable std::mutex statement_mutex_;
     /// Bounded stable-write cache keyed by exact SQL text.
     mutable std::unordered_map<std::string, CachedStatementEntry> statement_cache_;
+    /// Small project dictionary cache that avoids a text-to-integer lookup for every reference row.
+    mutable std::unordered_map<std::string, std::int64_t> reference_address_space_ids_;
     /// Cumulative counters copied into outer batch spans and benchmark reports.
     mutable SqliteStatementStatistics statement_statistics_;
 };

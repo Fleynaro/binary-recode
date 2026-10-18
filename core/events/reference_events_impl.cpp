@@ -259,6 +259,25 @@ namespace recode::core::events {
     return result;
 }
 
+/// Creates a run-specific identity so a canceled publication cannot be confused with a later replacement.
+/// @param scope Stable resource identity whose output set is being replaced.
+/// @param producer_id Stable producer namespace that owns the set.
+/// @param producer_version Semantic version of the reference-producing behavior and effective profile.
+/// @param read_set_fingerprint Fingerprint of the immutable artifact and decoder inputs consumed by the run.
+/// @param correlation Operation identity shared by the run and all of its part events.
+/// @return Lowercase SHA-256 publication key shared by every part and the manifest.
+[[nodiscard]] std::string analyzer_reference_set_publication_id(
+    std::string_view scope, std::string_view producer_id, std::string_view producer_version,
+    std::string_view read_set_fingerprint, const CorrelationId& correlation) {
+    std::string material{"analyzer-reference-set-publication.v1"};
+    analyzer_reference_event_detail::append_component(material, scope);
+    analyzer_reference_event_detail::append_component(material, producer_id);
+    analyzer_reference_event_detail::append_component(material, producer_version);
+    analyzer_reference_event_detail::append_component(material, read_set_fingerprint);
+    analyzer_reference_event_detail::append_component(material, correlation.value());
+    return "reference-set.v1:" + core::sha256_digest_hex(material);
+}
+
 /// Encodes a complete producer-owned reference snapshot as one atomic durable event draft.
 /// @param project Project whose projection receives this producer output.
 /// @param scope Stable resource identity whose output set is being replaced.
@@ -579,6 +598,222 @@ decode_analyzer_reference_set(std::string_view event_type, std::uint32_t schema_
         result.references.push_back(std::move(reference));
     }
     return result;
+}
+
+/// Encodes one bounded reference slice for hidden staging under a complete producer scope replacement.
+/// @param project Project whose projection receives this producer output.
+/// @param set_id Unique publication identity shared with the final manifest.
+/// @param part_index Zero-based position of this part within `part_count`.
+/// @param part_count Complete number of parts expected before the scope can be activated.
+/// @param scope Stable resource identity whose output set is being replaced.
+/// @param producer_id Stable producer namespace used for scoped replacement and idempotency.
+/// @param producer_version Semantic version of the reference-producing behavior and effective profile.
+/// @param read_set_fingerprint Fingerprint of the immutable artifact and decoder inputs consumed by the run.
+/// @param references Canonically ordered slice; it must contain no more than the configured part row bound.
+/// @param correlation Request identity shared by this output and the enclosing analysis operation.
+/// @return A bounded part event or a diagnostic for invalid identities, rows, metadata, or payload size.
+[[nodiscard]] core::Result<EventDraft> analyzer_reference_set_part(
+    const ProjectId& project, std::string set_id, std::size_t part_index, std::size_t part_count,
+    std::string scope, std::string producer_id, std::string producer_version, std::string read_set_fingerprint,
+    std::span<const core::Reference> references, const CorrelationId& correlation) {
+    using namespace analyzer_reference_event_detail;
+    if (set_id.empty() || part_count == 0U || part_count > maximum_analyzer_reference_set_parts ||
+        part_index >= part_count || references.empty() ||
+        references.size() > maximum_analyzer_reference_set_part_rows)
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::invalid_argument,
+            "An analyzer reference part requires a nonempty bounded row slice and valid publication coordinates"));
+
+    auto base = analyzer_reference_set_state_changed(project, scope, producer_id, producer_version,
+                                                     read_set_fingerprint, references, correlation);
+    if (!base)
+        return std::unexpected(base.error());
+    auto fields = decode_fields(base->payload);
+    fields["payload_schema"] = "analyzer-reference-set-part.v1";
+    fields["publication_id"] = set_id;
+    fields["part_index"] = std::to_string(part_index);
+    fields["part_count"] = std::to_string(part_count);
+    auto payload = encode_fields(fields);
+    if (payload.size() > maximum_analyzer_reference_set_part_payload_bytes)
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::invalid_argument,
+            "One analyzer reference-set part exceeds the 4 MiB durable event budget",
+            "Retry with a smaller part row bound before publishing the complete scope."));
+
+    base->event_type = std::string{analyzer_reference_set_part_event_type};
+    base->schema_version = analyzer_reference_part_event_schema_version;
+    base->idempotency_key = "analyzer-reference-set-part-sha256-v1:" + core::sha256_digest_hex(payload);
+    base->payload = std::move(payload);
+    return std::move(*base);
+}
+
+/// Decodes one staged part and validates its row identities and publication coordinates.
+/// @param event_type Event spelling selected by the durable envelope.
+/// @param schema_version Event schema version selected by the durable envelope.
+/// @param payload Canonical escaped-field bytes retained in the event log.
+/// @return Validated staged rows or an event-corruption/unsupported-schema diagnostic.
+[[nodiscard]] core::Result<AnalyzerReferenceSetPart>
+decode_analyzer_reference_set_part(std::string_view event_type, std::uint32_t schema_version,
+                                   std::string_view payload) {
+    using namespace analyzer_reference_event_detail;
+    if (event_type != analyzer_reference_set_part_event_type ||
+        schema_version != analyzer_reference_part_event_schema_version)
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::unsupported, "Analyzer reference-set part schema is not supported",
+            "Recreate the project from its primary inputs with the current runtime."));
+    if (payload.size() > maximum_analyzer_reference_set_part_payload_bytes)
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::event_corrupt, "Analyzer reference-set part exceeds its durable byte budget"));
+
+    auto fields = decode_fields(payload);
+    auto payload_schema = required_text(fields, "payload_schema");
+    auto set_id = required_text(fields, "publication_id");
+    auto part_index = required_unsigned(fields, "part_index");
+    auto part_count = required_unsigned(fields, "part_count");
+    if (!payload_schema || !set_id || !part_index || !part_count ||
+        *payload_schema != "analyzer-reference-set-part.v1" || set_id->empty() || *part_count == 0U ||
+        *part_count > maximum_analyzer_reference_set_parts || *part_index >= *part_count)
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::event_corrupt,
+            "Analyzer reference-set part publication identity or coordinates are invalid"));
+
+    fields.erase("publication_id");
+    fields.erase("part_index");
+    fields.erase("part_count");
+    fields["payload_schema"] = "analyzer-reference-set.v2";
+    const auto base_payload = encode_fields(fields);
+    auto rows = decode_analyzer_reference_set(analyzer_reference_set_state_changed_event_type,
+                                              analyzer_reference_event_schema_version, base_payload);
+    if (!rows)
+        return std::unexpected(rows.error());
+    if (rows->references.empty() || rows->references.size() > maximum_analyzer_reference_set_part_rows ||
+        fields.size() != 6U + rows->references.size() * 32U)
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::event_corrupt,
+            "Analyzer reference-set part has an empty, oversized, or malformed row slice"));
+    return AnalyzerReferenceSetPart{std::move(*set_id), static_cast<std::size_t>(*part_index),
+                                    static_cast<std::size_t>(*part_count), std::move(*rows)};
+}
+
+/// Encodes the final publication marker that activates a complete ordered set of staged reference parts.
+/// @param project Project whose projection receives this producer output.
+/// @param set_id Unique publication identity shared with the staged parts.
+/// @param scope Stable resource identity whose output set is being replaced.
+/// @param producer_id Stable producer namespace used for scoped replacement and idempotency.
+/// @param producer_version Semantic version of the reference-producing behavior and effective profile.
+/// @param read_set_fingerprint Fingerprint of the immutable artifact and decoder inputs consumed by the run.
+/// @param reference_count Total number of rows across every part.
+/// @param part_payload_sha256 SHA-256 digest for each exact part payload, in part order; empty for an empty set.
+/// @param correlation Request identity shared by this output and the enclosing analysis operation.
+/// @return A bounded manifest event or a diagnostic for invalid metadata, digests, or payload size.
+[[nodiscard]] core::Result<EventDraft> analyzer_reference_set_manifest(
+    const ProjectId& project, std::string set_id, std::string scope, std::string producer_id,
+    std::string producer_version, std::string read_set_fingerprint, std::uint64_t reference_count,
+    std::span<const std::string> part_payload_sha256, const CorrelationId& correlation) {
+    using namespace analyzer_reference_event_detail;
+    constexpr std::uint64_t maximum_total_rows =
+        static_cast<std::uint64_t>(maximum_analyzer_reference_set_part_rows) * maximum_analyzer_reference_set_parts;
+    if (set_id.empty() || scope.empty() || producer_id.empty() || producer_version.empty() ||
+        read_set_fingerprint.empty() || reference_count > maximum_total_rows ||
+        part_payload_sha256.size() > maximum_analyzer_reference_set_parts ||
+        ((reference_count == 0U) != part_payload_sha256.empty()) ||
+        (!part_payload_sha256.empty() &&
+         part_payload_sha256.size() > reference_count))
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::invalid_argument,
+            "An analyzer reference-set manifest has incomplete metadata or an invalid row/part count"));
+    for (const auto& digest : part_payload_sha256)
+        if (digest.size() != 64U ||
+            !std::ranges::all_of(digest, [](unsigned char value) { return std::isxdigit(value) != 0; }))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "An analyzer reference-set manifest contains a malformed part digest"));
+
+    std::map<std::string, std::string> fields{
+        {"payload_schema", "analyzer-reference-set-manifest.v1"},
+        {"publication_id", set_id},
+        {"scope", scope},
+        {"producer_id", producer_id},
+        {"producer_version", producer_version},
+        {"read_set_fingerprint", read_set_fingerprint},
+        {"reference_count", std::to_string(reference_count)},
+        {"part_count", std::to_string(part_payload_sha256.size())},
+    };
+    for (std::size_t index = 0; index < part_payload_sha256.size(); ++index)
+        fields.emplace("part." + std::to_string(index) + ".sha256", part_payload_sha256[index]);
+    auto payload = encode_fields(fields);
+    if (payload.size() > maximum_analyzer_reference_set_part_payload_bytes)
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::invalid_argument,
+            "The analyzer reference-set manifest exceeds the 4 MiB durable event budget",
+            "Reduce the number of parts or use a larger bounded part row count."));
+
+    std::string aggregate_material{"analyzer-reference-set-aggregate.v1"};
+    append_component(aggregate_material, scope);
+    append_component(aggregate_material, producer_id);
+    return EventDraft{project,
+                      "analyzer_reference_set",
+                      "analyzer-reference-set.v1:" + core::sha256_digest_hex(aggregate_material),
+                      std::string{analyzer_reference_set_manifest_event_type},
+                      analyzer_reference_manifest_event_schema_version,
+                      correlation,
+                      std::nullopt,
+                      "legacy_analysis",
+                      "analyzer-reference-set-manifest-sha256-v1:" + core::sha256_digest_hex(payload),
+                      std::move(payload)};
+}
+
+/// Decodes the manifest that verifies staged parts before changing the active owner/scope head.
+/// @param event_type Event spelling selected by the durable envelope.
+/// @param schema_version Event schema version selected by the durable envelope.
+/// @param payload Canonical escaped-field bytes retained in the event log.
+/// @return Validated publication metadata or an event-corruption/unsupported-schema diagnostic.
+[[nodiscard]] core::Result<AnalyzerReferenceSetManifest>
+decode_analyzer_reference_set_manifest(std::string_view event_type, std::uint32_t schema_version,
+                                       std::string_view payload) {
+    using namespace analyzer_reference_event_detail;
+    if (event_type != analyzer_reference_set_manifest_event_type ||
+        schema_version != analyzer_reference_manifest_event_schema_version)
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::unsupported, "Analyzer reference-set manifest schema is not supported",
+            "Recreate the project from its primary inputs with the current runtime."));
+    if (payload.size() > maximum_analyzer_reference_set_part_payload_bytes)
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::event_corrupt, "Analyzer reference-set manifest exceeds its durable byte budget"));
+
+    const auto fields = decode_fields(payload);
+    auto payload_schema = required_text(fields, "payload_schema");
+    auto set_id = required_text(fields, "publication_id");
+    auto scope = required_text(fields, "scope");
+    auto producer_id = required_text(fields, "producer_id");
+    auto producer_version = required_text(fields, "producer_version");
+    auto read_set = required_text(fields, "read_set_fingerprint");
+    auto reference_count = required_unsigned(fields, "reference_count");
+    auto part_count = required_unsigned(fields, "part_count");
+    constexpr std::uint64_t maximum_total_rows =
+        static_cast<std::uint64_t>(maximum_analyzer_reference_set_part_rows) * maximum_analyzer_reference_set_parts;
+    if (!payload_schema || !set_id || !scope || !producer_id || !producer_version || !read_set || !reference_count ||
+        !part_count || *payload_schema != "analyzer-reference-set-manifest.v1" || set_id->empty() || scope->empty() ||
+        producer_id->empty() || producer_version->empty() || read_set->empty() ||
+        *reference_count > maximum_total_rows || *part_count > maximum_analyzer_reference_set_parts ||
+        (( *reference_count == 0U) != (*part_count == 0U)) || fields.size() != 8U + *part_count)
+        return std::unexpected(core::Error::make(
+            core::DiagnosticCode::event_corrupt,
+            "Analyzer reference-set manifest header or declared digest count is invalid"));
+
+    AnalyzerReferenceSetManifest manifest{std::move(*set_id), std::move(*scope), std::move(*producer_id),
+                                          std::move(*producer_version), std::move(*read_set), *reference_count, {}};
+    manifest.part_payload_sha256.reserve(static_cast<std::size_t>(*part_count));
+    for (std::size_t index = 0; index < static_cast<std::size_t>(*part_count); ++index) {
+        const auto field = fields.find("part." + std::to_string(index) + ".sha256");
+        if (field == fields.end() || field->second.size() != 64U ||
+            !std::ranges::all_of(field->second, [](unsigned char value) { return std::isxdigit(value) != 0; }))
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt,
+                "Analyzer reference-set manifest has a missing or malformed part digest"));
+        manifest.part_payload_sha256.push_back(field->second);
+    }
+    return manifest;
 }
 
 } // namespace recode::core::events

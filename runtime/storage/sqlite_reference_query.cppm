@@ -7,6 +7,7 @@ import std;
 import recode.core;
 import recode.observability.telemetry;
 import recode.runtime.storage.sqlite_connection;
+import recode.runtime.storage.reference_projection;
 
 namespace recode::runtime::storage::reference_query_detail {
 
@@ -15,7 +16,17 @@ namespace telemetry = recode::observability::telemetry;
 
 /// Names every persisted reference payload column in the order consumed by `decode_reference`.
 [[nodiscard]] constexpr std::string_view reference_columns() noexcept {
-    return "entity_id,source_space,source_address_key,target_space,target_address_key,target_entity,operand_index,kind,"
+    return "r.entity_id,source_space.name AS source_space,r.source_address AS source_address,"
+           "target_space.name AS target_space,r.target_address AS target_address,r.target_entity,r.operand_index,r.kind,"
+           "r.origin,r.location_kind,r.offset_present,r.reference_offset,r.shift_present,r.reference_shift,"
+           "r.location_name,r.primary_reference,r.source_reference,r.flow_override_present,r.flow_override_space,"
+           "r.flow_override_address,r.flow_override_kind,r.flow_override_target_present,r.flow_override_target_space,"
+           "r.flow_override_target_address,r.stack_offset,r.external,r.entry_point,r.access,r.provenance";
+}
+
+/// Names the decoded reference columns projected by a batch CTE after address-space joins are complete.
+[[nodiscard]] constexpr std::string_view reference_row_column_names() noexcept {
+    return "entity_id,source_space,source_address,target_space,target_address,target_entity,operand_index,kind,"
            "origin,location_kind,offset_present,reference_offset,shift_present,reference_shift,location_name,"
            "primary_reference,source_reference,flow_override_present,flow_override_space,flow_override_address,"
            "flow_override_kind,flow_override_target_present,flow_override_target_space,"
@@ -243,8 +254,10 @@ namespace telemetry = recode::observability::telemetry;
 /// @param direction Indexed address column name selected by the typed query method.
 /// @return SQL that uses the corresponding composite address index.
 [[nodiscard]] std::string count_sql(std::string_view direction) {
-    return "SELECT COUNT(*) FROM references_projection WHERE " + std::string{direction} +
-           "_space=? AND " + std::string{direction} +
+    return "SELECT COUNT(*) FROM references_projection AS r WHERE (r.set_id='' OR r.set_id=(SELECT active_set_id "
+           "FROM reference_scope_heads AS h WHERE h.producer_id=r.producer_id AND "
+           "h.resource_scope=r.resource_scope)) AND r." + std::string{direction} +
+           "_space_id=? AND r." + std::string{direction} +
            "_address_key=? AND (kind<>? OR origin='user_defined');";
 }
 
@@ -252,9 +265,14 @@ namespace telemetry = recode::observability::telemetry;
 /// @param direction Indexed address column name selected by the typed query method.
 /// @return SQL selecting complete reference rows in event and payload order.
 [[nodiscard]] std::string page_sql(std::string_view direction) {
-    return "SELECT " + std::string{reference_columns()} + " FROM references_projection WHERE " +
-           std::string{direction} + "_space=? AND " + std::string{direction} +
-           "_address_key=? AND (kind<>? OR origin='user_defined') ORDER BY order_sequence,order_index,entity_id LIMIT ? OFFSET ?;";
+    return "SELECT " + std::string{reference_columns()} + " FROM references_projection AS r "
+           "LEFT JOIN reference_address_spaces AS source_space ON source_space.space_id=r.source_space_id "
+           "LEFT JOIN reference_address_spaces AS target_space ON target_space.space_id=r.target_space_id "
+           "WHERE (r.set_id='' OR r.set_id=(SELECT active_set_id FROM reference_scope_heads AS h WHERE "
+           "h.producer_id=r.producer_id AND h.resource_scope=r.resource_scope)) AND r." + std::string{direction} +
+           "_space_id=? AND r." + std::string{direction} +
+           "_address_key=? AND (r.kind<>? OR r.origin='user_defined') "
+           "ORDER BY r.order_sequence,r.order_index,r.entity_id LIMIT ? OFFSET ?;";
 }
 
 } // namespace recode::runtime::storage::reference_query_detail
@@ -405,28 +423,36 @@ private:
         if (addresses.empty())
             return pages;
 
-        std::string sql{"WITH requested(ordinal,space,address_key) AS (VALUES "};
-        std::vector<std::string> values;
+        std::string sql{"WITH requested(ordinal,space_id,address_key) AS (VALUES "};
+        std::vector<SqliteParameter> values;
         values.reserve(addresses.size() * 2U + 3U);
         for (std::size_t index = 0; index < addresses.size(); ++index) {
             if (index != 0U)
                 sql.push_back(',');
             sql += "(" + std::to_string(index) + ",?,?)";
-            values.push_back(addresses[index].space.name());
-            values.push_back(std::to_string(addresses[index].offset));
+            const auto space_id = lookup_reference_address_space_id(*connection_, addresses[index].space.name());
+            if (!space_id)
+                return std::unexpected(space_id.error());
+            values.push_back(*space_id ? **space_id : std::int64_t{0});
+            values.push_back(packed_reference_address_key(addresses[index].offset));
         }
         sql += "), ranked AS (SELECT requested.ordinal, COUNT(*) OVER (PARTITION BY requested.ordinal) AS total_count, ";
         sql += "ROW_NUMBER() OVER (PARTITION BY requested.ordinal ORDER BY r.order_sequence,r.order_index,r.entity_id) AS row_number, ";
-        sql += "r.";
         sql += reference_query_detail::reference_columns();
-        sql += " FROM references_projection AS r JOIN requested ON r.";
+        sql += " FROM references_projection AS r "
+               "LEFT JOIN reference_address_spaces AS source_space ON source_space.space_id=r.source_space_id "
+               "LEFT JOIN reference_address_spaces AS target_space ON target_space.space_id=r.target_space_id "
+               "JOIN requested ON r.";
         sql += direction;
-        sql += "_space=requested.space AND r.";
+        sql += "_space_id=requested.space_id AND r.";
         sql += direction;
         sql += "_address_key=requested.address_key WHERE r.";
         sql += direction;
-        sql += "_address_key<>'' AND (r.kind<>? OR r.origin='user_defined')) SELECT ordinal,total_count,";
-        sql += reference_query_detail::reference_columns();
+        sql += "_address_key<>X'' AND (r.set_id='' OR r.set_id=(SELECT active_set_id "
+               "FROM reference_scope_heads AS h WHERE h.producer_id=r.producer_id AND "
+               "h.resource_scope=r.resource_scope)) AND (r.kind<>? OR r.origin='user_defined')) "
+               "SELECT ordinal,total_count,";
+        sql += reference_query_detail::reference_row_column_names();
         // query_text_rows binds every argument as TEXT, while a window expression has no column affinity. Convert
         // page boundaries explicitly so SQLite applies numeric ordering to row_number instead of storage-class order.
         sql += " FROM ranked WHERE row_number>CAST(? AS INTEGER) AND row_number<=CAST(? AS INTEGER) "
@@ -435,7 +461,7 @@ private:
         values.push_back(std::to_string(offset));
         values.push_back(std::to_string(offset + limit));
 
-        const auto rows = connection_->query_text_rows(sql, values);
+        const auto rows = connection_->query_parameter_rows(sql, values);
         if (!rows)
             return std::unexpected(rows.error());
         for (const auto& row : *rows) {
@@ -465,9 +491,21 @@ private:
     /// @param address Exact named-space address whose bucket is queried.
     /// @return Active match count or a bounded typed page, or the first SQL/decoding error.
     [[nodiscard]] core::Result<std::size_t> count(std::string_view direction, const core::Address& address) const {
-        const std::vector<std::string> values{address.space.name(), std::to_string(address.offset),
-                                              std::to_string(std::to_underlying(core::ReferenceKind::fallthrough))};
-        const auto total = connection_->scalar_u64(reference_query_detail::count_sql(direction), values);
+        const auto space_id = lookup_reference_address_space_id(*connection_, address.space.name());
+        if (!space_id)
+            return std::unexpected(space_id.error());
+        if (!*space_id)
+            return 0U;
+        const std::vector<SqliteParameter> values{
+            **space_id, packed_reference_address_key(address.offset),
+            std::to_string(std::to_underlying(core::ReferenceKind::fallthrough))};
+        const auto rows = connection_->query_parameter_rows(reference_query_detail::count_sql(direction), values);
+        if (!rows)
+            return std::unexpected(rows.error());
+        if (rows->size() != 1U || rows->front().size() != 1U)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::event_corrupt, "SQLite reference count query returned an invalid row shape"));
+        const auto total = reference_query_detail::parse_unsigned(rows->front().front(), "reference count");
         if (!total)
             return std::unexpected(total.error());
         if (*total > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
@@ -494,11 +532,18 @@ private:
         if (limit > maximum_page_size)
             return std::unexpected(core::Error::make(core::DiagnosticCode::invalid_argument,
                                                      "Reference page exceeds its 8,192-row limit"));
-        const std::vector<std::string> values{address.space.name(), std::to_string(address.offset),
-                                              std::to_string(std::to_underlying(core::ReferenceKind::fallthrough)),
-                                              std::to_string(std::min(limit, *total - offset)),
-                                              std::to_string(offset)};
-        const auto rows = connection_->query_text_rows(reference_query_detail::page_sql(direction), values);
+        const auto space_id = lookup_reference_address_space_id(*connection_, address.space.name());
+        if (!space_id)
+            return std::unexpected(space_id.error());
+        if (!*space_id)
+            return result;
+        const std::vector<SqliteParameter> values{
+            **space_id,
+            packed_reference_address_key(address.offset),
+            std::to_string(std::to_underlying(core::ReferenceKind::fallthrough)),
+            std::to_string(std::min(limit, *total - offset)),
+            std::to_string(offset)};
+        const auto rows = connection_->query_parameter_rows(reference_query_detail::page_sql(direction), values);
         if (!rows)
             return std::unexpected(rows.error());
         result.references.reserve(rows->size());

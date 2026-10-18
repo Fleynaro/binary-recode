@@ -29,6 +29,10 @@ inline constexpr std::uint32_t listing_chunk_published{1U};
 inline constexpr std::uint32_t listing_chunk_unpublished{1U};
 /// Active schema for analyzer-owned reference set replacement events.
 inline constexpr std::uint32_t analyzer_reference_set_changed{2U};
+/// Active schema for one bounded analyzer reference-set staging part.
+inline constexpr std::uint32_t analyzer_reference_set_part{1U};
+/// Active schema for atomic activation of staged analyzer reference parts.
+inline constexpr std::uint32_t analyzer_reference_set_manifest{1U};
 /// Active schema for compact function snapshots and committed variable facts.
 inline constexpr std::uint32_t function_state_changed{3U};
 /// Active schema for complete symbol snapshots.
@@ -65,6 +69,8 @@ inline constexpr std::array active_event_schemas{
     ActiveEventSchema{"ListingChunkPublished", event_schema_versions::listing_chunk_published},
     ActiveEventSchema{"ListingChunkUnpublished", event_schema_versions::listing_chunk_unpublished},
     ActiveEventSchema{"AnalyzerReferenceSetStateChanged", event_schema_versions::analyzer_reference_set_changed},
+    ActiveEventSchema{"AnalyzerReferenceSetPart", event_schema_versions::analyzer_reference_set_part},
+    ActiveEventSchema{"AnalyzerReferenceSetManifest", event_schema_versions::analyzer_reference_set_manifest},
     ActiveEventSchema{"FunctionStateChanged", event_schema_versions::function_state_changed},
     ActiveEventSchema{"SymbolStateChanged", event_schema_versions::symbol_state_changed},
     ActiveEventSchema{"TypeStateChanged", event_schema_versions::type_state_changed},

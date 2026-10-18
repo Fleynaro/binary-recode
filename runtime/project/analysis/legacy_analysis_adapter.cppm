@@ -139,8 +139,27 @@ namespace listing = recode::runtime::storage::listing;
 namespace storage_objects = recode::runtime::storage::objects;
 namespace projections = recode::runtime::projections;
 
-/// Carries the legacy analyzer outcomes and optional canonical event drafts back to the session commit lane.
-/// The vectors own their contents; event publication remains the caller's responsibility.
+/// Carries references and stable publication metadata until the commit lane emits bounded set parts.
+/// Moving legacy reference rows here avoids retaining both the temporary analysis vector and a full event copy.
+struct LegacyReferenceSetPublication final {
+    /// Project whose reference projection receives this complete scope replacement.
+    core::ProjectId project;
+    /// Unique run identity shared by every staged part and the final manifest.
+    std::string set_id;
+    /// Stable resource or artifact identity whose producer-owned rows are being replaced.
+    std::string scope;
+    /// Stable producer namespace that owns the complete reference set.
+    std::string producer_id;
+    /// Semantic version of the completed producer implementation and effective profile.
+    std::string producer_version;
+    /// Fingerprint of the immutable provider and decoder inputs consumed by this publication.
+    std::string read_set_fingerprint;
+    /// Analyzer-owned legacy rows sorted by stable source/call-site facts for deterministic part boundaries.
+    std::vector<legacy::Reference> references;
+};
+
+/// Carries legacy analyzer outcomes and optional canonical mutations back to the session commit lane.
+/// Reference rows stay typed and unencoded until the coordinator emits bounded parts.
 struct LegacyAnalysisOutput final {
     /// Analyzer identifiers that completed during this run.
     std::vector<std::string> executed_analyzers;
@@ -148,6 +167,8 @@ struct LegacyAnalysisOutput final {
     core::contracts::AnalyzerReadSet input_read_set;
     /// Legacy analysis mutations converted into durable events.
     std::vector<core::events::EventDraft> promoted_mutations;
+    /// Complete analyzer-owned reference set waiting for bounded part publication and its final manifest.
+    std::optional<LegacyReferenceSetPublication> reference_publication;
     /// Unique analyzer count recorded for this legacy analysis output.
     std::size_t unique_analyzer_count{};
 };
@@ -473,6 +494,7 @@ public:
             }
         }
         std::vector<core::events::EventDraft> promoted_mutations;
+        std::optional<LegacyReferenceSetPublication> reference_publication;
         if (config.promote_legacy_analysis) {
             // Migration-only runs do not publish durable references, so they need no synthesized read-set identity.
             const auto read_set_fingerprint = core::contracts::analyzer_read_set_fingerprint(input_read_set);
@@ -762,23 +784,30 @@ public:
                                  static_cast<std::int64_t>(published_scopes.size()));
             chunk_span.result("bounded_scopes_prepared");
             if (complete_profile) {
-                auto reference_publication = make_complete_reference_publication(
-                    config, legacy_context.references(), option_identity.digest, analyzer_set_fingerprint,
+                auto references = std::move(legacy_context).take_references();
+                auto prepared_references = prepare_complete_reference_publication(
+                    config, std::move(references), option_identity.digest, analyzer_set_fingerprint,
                     legacy_context.decoder_specification_fingerprint(), *read_set_fingerprint, correlation);
-                if (!reference_publication) {
-                    span.fail("Completed legacy reference output could not be encoded");
-                    return std::unexpected(reference_publication.error());
+                if (!prepared_references) {
+                    span.fail("Completed legacy reference output could not be prepared for bounded publication");
+                    return std::unexpected(prepared_references.error());
                 }
-                promoted_mutations.push_back(std::move(*reference_publication));
-                const auto analyzer_reference_count = static_cast<std::size_t>(std::ranges::count_if(
-                    legacy_context.references(), [](const auto& reference) { return reference.analysis_source; }));
+                reference_publication = std::move(*prepared_references);
+                const auto analyzer_reference_count = reference_publication->references.size();
+                const auto part_count = analyzer_reference_count == 0U
+                                            ? 0U
+                                            : 1U + (analyzer_reference_count - 1U) /
+                                                       core::events::maximum_analyzer_reference_set_part_rows;
                 span.attribute("recode.analysis.analyzer_reference_count",
                                static_cast<std::int64_t>(analyzer_reference_count));
-                span.attribute("recode.analysis.reference_set_event_count", static_cast<std::int64_t>(1));
+                span.attribute("recode.analysis.reference_set_part_count", static_cast<std::int64_t>(part_count));
+                span.attribute("recode.analysis.reference_set_event_count",
+                               static_cast<std::int64_t>(part_count + 1U));
         }
         }
         return LegacyAnalysisOutput{legacy_result.executed_analyzers, std::move(input_read_set),
-                                    std::move(promoted_mutations), unique_legacy_analyzers.size()};
+                                    std::move(promoted_mutations), std::move(reference_publication),
+                                    unique_legacy_analyzers.size()};
     }
 
     /// Converts a committed imported prototype using its exact CodeView child type indexes.
@@ -1688,29 +1717,80 @@ public:
         return result;
     }
 
-    /// Converts a complete successful legacy profile's analyzer-owned references into one durable replacement set.
-    /// @param config Project and stable primary-artifact identity captured before compatibility analysis.
-    /// @param legacy_references Full temporary context rows; only rows explicitly marked analyzer-owned are published.
+    /// Prepares a complete successful profile's analyzer-owned rows for bounded part publication.
+    /// @param config Project and stable primary-artifact identity captured before analysis.
+    /// @param legacy_references Moved context rows; only rows explicitly marked analyzer-owned are retained.
     /// @param option_digest Canonical identity of the effective complete analyzer profile.
     /// @param analyzer_set_fingerprint Stable identity of the exact successfully completed analyzer registry.
     /// @param decoder_identity Identity of the compiled Sleigh bytes used to produce the references.
     /// @param read_set_fingerprint Fingerprint of the immutable primary artifact and decoder input partitions.
     /// @param correlation Operation identity shared with the containing analysis event batch.
-    /// @return One bounded complete-set event, including an empty set when the successful profile found no rows.
-    [[nodiscard]] static core::Result<core::events::EventDraft> make_complete_reference_publication(
-        const ProjectConfig& config, std::span<const legacy::Reference> legacy_references,
+    /// @return Run metadata and one moved, deterministically ordered legacy-reference vector, or invalid row limits.
+    [[nodiscard]] static core::Result<LegacyReferenceSetPublication> prepare_complete_reference_publication(
+        const ProjectConfig& config, std::vector<legacy::Reference> legacy_references,
         std::string_view option_digest, std::string_view analyzer_set_fingerprint,
         std::string_view decoder_identity, std::string_view read_set_fingerprint,
         const core::CorrelationId& correlation) {
         constexpr std::string_view producer_id{"legacy.data-scalar-reference-profile"};
-        const auto scope = artifact_key_for(config);
-        const auto provenance = core::events::analyzer_reference_provenance(scope, producer_id);
-        std::vector<core::Reference> references;
-        references.reserve(legacy_references.size());
-        for (const auto& legacy_reference : legacy_references) {
-            if (!legacy_reference.analysis_source)
-                continue;
+        std::erase_if(legacy_references, [](const auto& reference) { return !reference.analysis_source; });
+        for (const auto& reference : legacy_references)
+            if (reference.operand_index && *reference.operand_index > std::numeric_limits<std::uint32_t>::max())
+                return std::unexpected(core::Error::make(
+                    core::DiagnosticCode::invalid_argument,
+                    "Legacy analyzer reference operand index exceeds the project reference schema"));
 
+        // Sorting the moved legacy rows before chunking makes each part boundary stable without constructing a second
+        // full vector of canonical references solely to sort their hash identities.
+        std::ranges::sort(legacy_references, [](const auto& left, const auto& right) {
+            return std::tie(left.source, left.target, left.kind, left.operand_index, left.stack_offset,
+                            left.flow_override, left.access) <
+                   std::tie(right.source, right.target, right.kind, right.operand_index, right.stack_offset,
+                            right.flow_override, right.access);
+        });
+
+        std::string producer_material{"legacy-reference-profile-semantics.v1"};
+        for (const auto component : {option_digest, analyzer_set_fingerprint, decoder_identity}) {
+            producer_material += std::to_string(component.size());
+            producer_material.push_back(':');
+            producer_material.append(component);
+        }
+        std::string producer_version{"legacy-reference-profile.v1:"};
+        producer_version += core::sha256_digest_hex(producer_material);
+        auto scope = artifact_key_for(config);
+        auto set_id = core::events::analyzer_reference_set_publication_id(
+            scope, producer_id, producer_version, read_set_fingerprint, correlation);
+        return LegacyReferenceSetPublication{config.id, std::move(set_id), std::move(scope),
+                                             std::string{producer_id}, std::move(producer_version),
+                                             std::string{read_set_fingerprint}, std::move(legacy_references)};
+    }
+
+    /// Converts and encodes one ordered slice without duplicating the complete legacy reference vector.
+    /// @param publication Prepared producer scope, inputs, and complete sorted legacy row vector.
+    /// @param part_index Zero-based part position within `part_count`.
+    /// @param part_count Complete part count recorded by every part and the final manifest.
+    /// @param correlation Operation identity shared with the complete analysis run.
+    /// @return One bounded part draft, or a diagnostic when a reference cannot fit the project schema.
+    [[nodiscard]] static core::Result<core::events::EventDraft> make_reference_set_part(
+        const LegacyReferenceSetPublication& publication, std::size_t part_index, std::size_t part_count,
+        const core::CorrelationId& correlation) {
+        constexpr std::size_t part_row_limit = core::events::maximum_analyzer_reference_set_part_rows;
+        const auto expected_part_count = publication.references.empty()
+                                             ? 0U
+                                             : 1U + (publication.references.size() - 1U) / part_row_limit;
+        if (part_count != expected_part_count || part_index >= part_count ||
+            part_index > std::numeric_limits<std::size_t>::max() / part_row_limit)
+            return std::unexpected(core::Error::make(
+                core::DiagnosticCode::invalid_argument,
+                "Reference-set part coordinates do not match the prepared publication"));
+
+        const auto first = part_index * part_row_limit;
+        const auto count = std::min(part_row_limit, publication.references.size() - first);
+        const auto provenance = core::events::analyzer_reference_provenance(
+            publication.scope, publication.producer_id);
+        std::vector<core::Reference> canonical_rows;
+        canonical_rows.reserve(count);
+        for (std::size_t index = first; index < first + count; ++index) {
+            const auto& legacy_reference = publication.references[index];
             core::Reference reference;
             reference.source = core::Address{core::AddressSpaceId{"ram"}, legacy_reference.source};
             reference.target = core::Address{core::AddressSpaceId{"ram"}, legacy_reference.target};
@@ -1720,13 +1800,8 @@ public:
                 reference.location_kind = core::ReferenceLocationKind::stack;
             else if (legacy_reference.kind == legacy::ReferenceKind::external)
                 reference.location_kind = core::ReferenceLocationKind::external;
-            if (legacy_reference.operand_index) {
-                if (*legacy_reference.operand_index > std::numeric_limits<std::uint32_t>::max())
-                    return std::unexpected(core::Error::make(
-                        core::DiagnosticCode::invalid_argument,
-                        "Legacy analyzer reference operand index exceeds the project reference schema"));
+            if (legacy_reference.operand_index)
                 reference.operand_index = static_cast<std::uint32_t>(*legacy_reference.operand_index);
-            }
             // Legacy reference rows do not expose a primary-target choice; avoid inventing ordering precedence.
             reference.primary = false;
             reference.source_reference = legacy_reference.source == legacy_reference.target;
@@ -1738,22 +1813,29 @@ public:
             reference.entry_point = false;
             reference.provenance = provenance;
             reference.access = convert_reference_access(legacy_reference.access);
-            reference.id = core::events::analyzer_reference_row_id(scope, producer_id, reference);
-            references.push_back(std::move(reference));
+            reference.id = core::events::analyzer_reference_row_id(
+                publication.scope, publication.producer_id, reference);
+            canonical_rows.push_back(std::move(reference));
         }
-        std::ranges::sort(references, {}, [](const auto& reference) { return reference.id.value(); });
+        std::ranges::sort(canonical_rows, {}, [](const auto& reference) { return reference.id.value(); });
+        return core::events::analyzer_reference_set_part(
+            publication.project, publication.set_id, part_index, part_count, publication.scope,
+            publication.producer_id, publication.producer_version, publication.read_set_fingerprint,
+            canonical_rows, correlation);
+    }
 
-        std::string producer_material{"legacy-reference-profile-semantics.v1"};
-        for (const auto component : {option_digest, analyzer_set_fingerprint, decoder_identity}) {
-            producer_material += std::to_string(component.size());
-            producer_material.push_back(':');
-            producer_material.append(component);
-        }
-        const auto producer_version =
-            "legacy-reference-profile.v1:" + core::sha256_digest_hex(producer_material);
-        return core::events::analyzer_reference_set_state_changed(
-            config.id, scope, std::string{producer_id}, producer_version, std::string{read_set_fingerprint},
-            references, correlation);
+    /// Encodes the manifest that activates every prepared part as one exact producer scope replacement.
+    /// @param publication Prepared producer scope, inputs, and complete sorted legacy row vector.
+    /// @param part_payload_sha256 Digests of the exact encoded part payloads in publication order.
+    /// @param correlation Operation identity shared with the complete analysis run.
+    /// @return Atomic activation event draft, including an empty manifest when the complete set has no rows.
+    [[nodiscard]] static core::Result<core::events::EventDraft> make_reference_set_manifest(
+        const LegacyReferenceSetPublication& publication, std::span<const std::string> part_payload_sha256,
+        const core::CorrelationId& correlation) {
+        return core::events::analyzer_reference_set_manifest(
+            publication.project, publication.set_id, publication.scope, publication.producer_id,
+            publication.producer_version, publication.read_set_fingerprint, publication.references.size(),
+            part_payload_sha256, correlation);
     }
 
     /// Returns the stable primary-artifact identity used to scope durable analyzer reference replacements.

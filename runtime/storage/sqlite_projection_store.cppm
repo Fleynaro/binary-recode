@@ -104,7 +104,9 @@ public:
             std::string_view{"current_entity_events"}, std::string_view{"function_current_by_entry"},
             std::string_view{"function_current_by_range"}, std::string_view{"function_current_prototypes"},
             std::string_view{"function_current_by_name"}, std::string_view{"current_type_file_members"},
-            std::string_view{"instruction_current_by_address"}, std::string_view{"references_projection"}};
+            std::string_view{"instruction_current_by_address"}, std::string_view{"reference_address_spaces"},
+            std::string_view{"reference_scope_heads"}, std::string_view{"reference_set_parts"},
+            std::string_view{"references_projection"}};
         const bool has_existing_tables = !existing_tables->empty();
         const bool missing_active_table = std::ranges::any_of(active_tables, [&](std::string_view expected) {
             return !std::ranges::any_of(*existing_tables, [&](const auto& row) {
@@ -1055,13 +1057,15 @@ private:
         }
         const auto signed_max = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
         if (scope_end_inclusive <= signed_max) {
-            const std::vector<SqliteParameter> flow_values{owner.address_space, owner.producer_id, owner.address_space,
-                                                           sqlite_integer_or_text(std::to_string(scope_start)),
-                                                           sqlite_integer_or_text(std::to_string(scope_end_inclusive))};
+            const auto source_space_id = ensure_reference_address_space_id(*connection_, owner.address_space);
+            if (!source_space_id)
+                return std::unexpected(source_space_id.error());
+            const std::vector<SqliteParameter> flow_values{
+                owner.producer_id, *source_space_id, packed_reference_address_key(scope_start),
+                packed_reference_address_key(scope_end_inclusive)};
             const auto flows = connection_->execute_cached(
-                "DELETE FROM references_projection WHERE producer_id='listing_flow_projection' AND source_space=? AND "
-                "source_address_key IN (SELECT CAST(address AS TEXT) FROM instructions WHERE source_service=? AND "
-                "space=? AND address BETWEEN ? AND ?);",
+                "DELETE FROM references_projection WHERE producer_id='listing_flow_projection' AND provenance=? AND "
+                "source_space_id=? AND source_address_key BETWEEN ? AND ?;",
                 flow_values);
             if (!flows)
                 return std::unexpected(flows.error());
@@ -1670,6 +1674,10 @@ private:
         core::Result<void> entity_result{};
         if (event.event_type == core::events::analyzer_reference_set_state_changed_event_type) {
             entity_result = persist_analyzer_reference_set(*connection_, event);
+        } else if (event.event_type == core::events::analyzer_reference_set_part_event_type) {
+            entity_result = persist_analyzer_reference_set_part(*connection_, event);
+        } else if (event.event_type == core::events::analyzer_reference_set_manifest_event_type) {
+            entity_result = persist_analyzer_reference_set_manifest(*connection_, event);
         } else if (event.event_type == "MemoryStateChanged") {
             auto start = number("start");
             auto end = number("end");
@@ -2402,11 +2410,12 @@ public:
             span.fail(begun.error(), "begin_reset_transaction");
             return std::unexpected(begun.error());
         }
-        static constexpr std::array<std::string_view, 26> derived_tables{
+        static constexpr std::array<std::string_view, 28> derived_tables{
             "projection_checkpoint", "applied_events", "event_history", "event_history_fts_v2_keys",
             "event_history_fts_v2", "instructions", "listing_chunk_scopes", "listing_scopes", "listing_chunks",
             "listing_active_publications", "listing_instruction_overlays", "functions", "memory_regions", "symbols",
-            "analysis_runs", "data_objects", "data_types", "data_type_files", "references_projection",
+            "analysis_runs", "data_objects", "data_types", "data_type_files", "reference_scope_heads",
+            "reference_set_parts", "references_projection",
             "current_entity_events", "function_current_by_entry", "function_current_by_range",
             "function_current_by_name", "function_current_prototypes",
             "current_type_file_members", "instruction_current_by_address"};
@@ -2625,11 +2634,14 @@ private:
             "ProjectCreated", "ProjectInputsChanged", "MemoryStateChanged", "DataObjectStateChanged",
             "DataObjectRemoved", "ListingStateChanged",
             "InstructionOverrideChanged",
-            "ListingChunkPublished", "ListingChunkUnpublished",
+            "ListingChunkPublished", "ListingChunkUnpublished", "AnalyzerReferenceSetPart",
+            "AnalyzerReferenceSetManifest",
             "FunctionStateChanged", "SymbolStateChanged", "TypeStateChanged",
             "TypeFileStateChanged", "TypeRemoved", "TypeFileRemoved", "AnalysisRunStateChanged",
             "AnalysisRunStateChanged"};
         return event_type == core::events::analyzer_reference_set_state_changed_event_type ||
+               event_type == core::events::analyzer_reference_set_part_event_type ||
+               event_type == core::events::analyzer_reference_set_manifest_event_type ||
                std::ranges::find(event_types, event_type) != event_types.end();
     }
 
@@ -2691,6 +2703,24 @@ private:
                     }
                 }
             }
+            return fields;
+        }
+        if (event_type == core::events::analyzer_reference_set_part_event_type ||
+            event_type == core::events::analyzer_reference_set_manifest_event_type) {
+            const auto decoded = core::events::decode_fields(payload);
+            const auto append = [&](std::string key, std::string_view source_key) {
+                const auto found = decoded.find(std::string{source_key});
+                if (found != decoded.end() && found->second.size() <= 4096U)
+                    fields.push_back(EventHistoryField{std::move(key), found->second});
+            };
+            // Timeline details expose bounded publication facts without expanding every serialized row field.
+            append("producer", "producer_id");
+            append("producer version", "producer_version");
+            append("scope", "scope");
+            append("read-set fingerprint", "read_set_fingerprint");
+            append("reference count", "reference_count");
+            append("part index", "part_index");
+            append("part count", "part_count");
             return fields;
         }
         if (is_field_payload_event(event_type)) {
@@ -2761,6 +2791,8 @@ private:
             {"InstructionOverrideChanged", "Edit instruction candidate"},
             {"ListingChunkPublished", "Publish instruction chunk"},
             {"ListingChunkUnpublished", "Invalidate instruction chunk"},
+            {"AnalyzerReferenceSetPart", "Stage analyzer reference part"},
+            {"AnalyzerReferenceSetManifest", "Publish analyzer references"},
             {"FunctionStateChanged", "Update function"},
             {"SymbolStateChanged", "Update symbol"},
             {"TypeStateChanged", "Update data type"},
@@ -2795,6 +2827,15 @@ private:
             summary = std::string{field("reason")};
         } else if (event.event_type == core::events::analyzer_reference_set_state_changed_event_type) {
             summary = std::string{field("reference count")} + " analyzer references";
+        } else if (event.event_type == core::events::analyzer_reference_set_part_event_type) {
+            const auto index = field("part index");
+            const auto count = field("part count");
+            const auto rows = field("reference count");
+            if (!index.empty() && !count.empty() && !rows.empty())
+                summary = "Part " + std::string{index} + " of " + std::string{count} + " (" +
+                          std::string{rows} + " rows)";
+        } else if (event.event_type == core::events::analyzer_reference_set_manifest_event_type) {
+            summary = std::string{field("reference count")} + " analyzer references published";
         }
         if (summary.size() > 180U)
             summary.resize(180U);
@@ -3236,6 +3277,15 @@ private:
             if (!rows.empty())
                 description += " with " + rows;
             description += ". The event records the exact output scope and input fingerprint for replay.";
+        } else if (event.event_type == core::events::analyzer_reference_set_part_event_type) {
+            description = "Staged one hidden part of an analyzer reference-set replacement. Queries continue to "
+                          "read the prior complete scope until its manifest validates every part.";
+        } else if (event.event_type == core::events::analyzer_reference_set_manifest_event_type) {
+            const auto rows = count_phrase(field("reference count"), "analyzer reference", "analyzer references");
+            description = "Activated a complete analyzer reference set after verifying all staged part digests";
+            if (!rows.empty())
+                description += " with " + rows;
+            description += ". The scope switch and prior-row cleanup share one SQLite event transaction.";
         } else if (event.event_type == "ProjectCreated") {
             description = "Created the project's event history and initialized its persisted project state.";
         } else if (event.event_type == "ProjectInputsChanged") {
