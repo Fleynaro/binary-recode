@@ -1428,16 +1428,22 @@ export [[nodiscard]] std::string render_semantic_model_report(
                << " | ";
         if (field.projection_source_field && field.projection_call_occurrence &&
             field.projection_actual_occurrence && field.projection_byte_displacement) {
-            output << "field #" << *field.projection_source_field << " / source guard context ";
-            if (*field.projection_source_field < model.fields.size()) {
-                const auto& source_field = model.fields[*field.projection_source_field];
-                if (source_field.context_id == std::numeric_limits<std::uint32_t>::max())
+            output << "prior row #" << *field.projection_source_field << " / original machine field ";
+            auto original_source_index = *field.projection_source_field;
+            while (original_source_index < model.fields.size() &&
+                   model.fields[original_source_index].projection_source_field &&
+                   *model.fields[original_source_index].projection_source_field < original_source_index)
+                original_source_index = *model.fields[original_source_index].projection_source_field;
+            if (original_source_index < model.fields.size()) {
+                const auto& original_source = model.fields[original_source_index];
+                output << "#" << original_source_index << " / source guard context ";
+                if (original_source.context_id == std::numeric_limits<std::uint32_t>::max())
                     output << "any";
                 else
-                    output << "C" << source_field.context_id;
-                output << " `" << escape_markdown_table_cell(source_field.guard) << "`";
+                    output << "C" << original_source.context_id;
+                output << " `" << escape_markdown_table_cell(original_source.guard) << "`";
             } else {
-                output << "invalid field provenance";
+                output << "invalid field provenance chain";
             }
             output << " via call O"
                    << model.occurrences[*field.projection_call_occurrence].local_id << " / actual O"
@@ -1627,6 +1633,25 @@ export [[nodiscard]] std::string render_semantic_model_report(
     if (model.type_evidence.empty())
         output << "| - | No typed machine-use evidence | - | - | - | unknown | - | - |\n";
     emit_sampling_note(model.type_evidence.size(), type_evidence_indexes.size());
+    // Index incoming calls once so long projection chains do not rescan the whole relation table for each view.
+    std::map<std::uint32_t, std::vector<std::uint32_t>> incoming_call_relation_indexes;
+    for (std::uint32_t relation_index = 0U; relation_index < model.relations.size(); ++relation_index) {
+        const auto& relation = model.relations[relation_index];
+        if ((relation.kind == SemanticRelationKind::call_argument ||
+             relation.kind == SemanticRelationKind::call_return) &&
+            relation.destination_occurrence < model.occurrences.size() &&
+            relation.context_id < model.contexts.size())
+            incoming_call_relation_indexes[relation.destination_occurrence].push_back(relation_index);
+    }
+    std::map<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t>, std::uint32_t>
+        projected_field_by_parent_call_context;
+    for (std::uint32_t field_index = 0U; field_index < model.fields.size(); ++field_index) {
+        const auto& field = model.fields[field_index];
+        if (field.projection_source_field && field.projection_call_occurrence &&
+            *field.projection_source_field < field_index)
+            projected_field_by_parent_call_context.try_emplace(
+                {*field.projection_source_field, *field.projection_call_occurrence, field.context_id}, field_index);
+    }
     std::vector<std::pair<std::uint32_t, std::uint32_t>> contextual_field_bindings;
     for (std::uint32_t field_index = 0U; field_index < model.fields.size(); ++field_index) {
         const auto& field = model.fields[field_index];
@@ -1634,15 +1659,11 @@ export [[nodiscard]] std::string render_semantic_model_report(
             continue;
         const auto& owner = model.object_groups[field.owner_group];
         for (const auto root_occurrence : owner.root_occurrences) {
-            for (std::uint32_t relation_index = 0U; relation_index < model.relations.size(); ++relation_index) {
-                const auto& relation = model.relations[relation_index];
-                if (relation.destination_occurrence != root_occurrence ||
-                    relation.context_id >= model.contexts.size() ||
-                    (relation.kind != SemanticRelationKind::call_argument &&
-                     relation.kind != SemanticRelationKind::call_return))
-                    continue;
+            const auto incoming = incoming_call_relation_indexes.find(root_occurrence);
+            if (incoming == incoming_call_relation_indexes.end())
+                continue;
+            for (const auto relation_index : incoming->second)
                 contextual_field_bindings.emplace_back(field_index, relation_index);
-            }
         }
     }
     std::ranges::sort(contextual_field_bindings);
@@ -1650,14 +1671,16 @@ export [[nodiscard]] std::string render_semantic_model_report(
         std::unique(contextual_field_bindings.begin(), contextual_field_bindings.end()),
         contextual_field_bindings.end());
     if (!contextual_field_bindings.empty()) {
-        // Keep the machine observation visible beside its optional rebased index view; neither row hides provenance.
+        // Keep each invocation boundary visible beside its optional rebased view; a transitive view names both the
+        // immediate prior row and the original machine operation instead of implying that each hop is a new access.
         output << "\n## Invocation-context field views\n\n"
                   "Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative "
-                  "view of the callee's field. The caller invocation context and the callee field's local guard "
-                  "context are printed separately because their function-local predicates are not one conjunction. "
-                  "Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes "
-                  "remain unprojected.\n\n"
-                  "| Callee field observation and local guard | Caller field view | Call binding | Invocation context |\n"
+                  "view of a callee field. A view may continue through several call boundaries; each row represents "
+                  "one callsite, retains its immediate source row, and ultimately points to the same original machine "
+                  "operation. Caller invocation context and the original field guard are printed separately because "
+                  "their predicates belong to different function scopes. Projected certainty never exceeds either "
+                  "supporting route. Computed or ambiguous receiver routes remain unprojected.\n\n"
+                  "| Source field row and object view | Caller field row and view | Call binding | Invocation context |\n"
                   "|---|---|---|---|\n";
         const auto function_name = [&](std::uint32_t function_index) {
             if (function_index >= model.functions.size())
@@ -1684,33 +1707,55 @@ export [[nodiscard]] std::string render_semantic_model_report(
                 return (offset < 0 ? std::string{"-0x"} : std::string{"+0x"}) +
                        std::format("{:x}", magnitude);
             };
-            const auto projected_field = std::ranges::find_if(model.fields, [&](const auto& candidate) {
-                return candidate.projection_source_field == field_index &&
-                       candidate.projection_call_occurrence == relation.boundary_occurrence &&
-                       candidate.context_id == relation.context_id;
-            });
+            const auto projected_field = relation.boundary_occurrence
+                ? projected_field_by_parent_call_context.find(
+                      {field_index, *relation.boundary_occurrence, relation.context_id})
+                : projected_field_by_parent_call_context.end();
             std::string caller_view{"—"};
-            if (projected_field != model.fields.end() &&
-                projected_field->owner_group < model.object_groups.size()) {
-                const auto& caller_owner = model.object_groups[projected_field->owner_group];
+            if (projected_field != projected_field_by_parent_call_context.end() &&
+                projected_field->second < model.fields.size() &&
+                model.fields[projected_field->second].owner_group < model.object_groups.size()) {
+                const auto& projected = model.fields[projected_field->second];
+                const auto& caller_owner = model.object_groups[projected.owner_group];
                 const auto caller_function = caller_owner.root_occurrences.empty()
                     ? source.function_index
                     : model.occurrences[caller_owner.root_occurrences.front()].function_index;
-                caller_view = function_name(caller_function) + " / G" +
-                              std::to_string(projected_field->owner_group) + " " +
-                              signed_offset_text(projected_field->byte_offset) + " / " +
-                              std::to_string(projected_field->access_width_bytes) + " bytes (delta " +
-                              signed_offset_text(*projected_field->projection_byte_displacement) + ", " +
-                              std::string{strength_name(projected_field->strength)} + ")";
+                const auto displacement = projected.projection_byte_displacement
+                    ? signed_offset_text(*projected.projection_byte_displacement)
+                    : std::string{"unknown"};
+                caller_view = "field #" + std::to_string(projected_field->second) + " / " +
+                              function_name(caller_function) + " / G" +
+                              std::to_string(projected.owner_group) + " " +
+                              signed_offset_text(projected.byte_offset) + " / " +
+                              std::to_string(projected.access_width_bytes) + " bytes (delta " +
+                              displacement + ", " +
+                              std::string{strength_name(projected.strength)} + ")";
             }
-            output << "| " << function_name(operation.function_index) << " O" << operation.local_id << " / G"
-                   << field.owner_group << " " << signed_offset_text(field.byte_offset) << " / "
-                   << field.access_width_bytes << " bytes / source guard C";
-            if (field.context_id == std::numeric_limits<std::uint32_t>::max())
-                output << "any";
+            output << "| field #" << field_index << " / ";
+            if (field.projection_source_field)
+                output << "immediate parent #" << *field.projection_source_field << " / ";
             else
-                output << field.context_id;
-            output << " `" << escape_markdown_table_cell(field.guard) << "` | " << caller_view << " | "
+                output << "local observation / ";
+            output << function_name(destination.function_index) << " / G" << field.owner_group << " "
+                   << signed_offset_text(field.byte_offset) << " / " << field.access_width_bytes
+                   << " bytes / operation " << function_name(operation.function_index) << " O" << operation.local_id
+                   << " / original guard ";
+            auto original_source_index = field_index;
+            while (original_source_index < model.fields.size() &&
+                   model.fields[original_source_index].projection_source_field &&
+                   *model.fields[original_source_index].projection_source_field < original_source_index)
+                original_source_index = *model.fields[original_source_index].projection_source_field;
+            if (original_source_index < model.fields.size()) {
+                const auto& original_source = model.fields[original_source_index];
+                if (original_source.context_id == std::numeric_limits<std::uint32_t>::max())
+                    output << "any";
+                else
+                    output << "C" << original_source.context_id;
+                output << " `" << escape_markdown_table_cell(original_source.guard) << "`";
+            } else {
+                output << "unknown";
+            }
+            output << " | " << caller_view << " | "
                    << function_name(source.function_index) << " O"
                    << source.local_id << " -> " << function_name(destination.function_index) << " O"
                    << destination.local_id << " | C" << context.id << " / "

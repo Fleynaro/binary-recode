@@ -257,7 +257,7 @@ Content interpretations are machine-use candidates attached to the field's logic
 | G1 | 24 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G2 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C2: true)<br/>data pointer (unspecified width, must, C2: true) | `true` | must | machine observation |
 | G2 | 0 | 8 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
-| G2 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #0 / source guard context C0 `true` via call O6 / actual O5 / delta 0 |
+| G2 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #0 / original machine field #0 / source guard context C0 `true` via call O6 / actual O5 / delta 0 |
 | G3 | 8 | 8 bytes | whole access |  | read | code pointer (unspecified width, must) | `true` | must | machine observation |
 
 ## Observed layout-shape candidates
@@ -345,11 +345,11 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of the callee's field. The caller invocation context and the callee field's local guard context are printed separately because their function-local predicates are not one conjunction. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
+Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
 
-| Callee field observation and local guard | Caller field view | Call binding | Invocation context |
+| Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| constructor_dispatch_method O2 / G0 +0x20 / 4 bytes / source guard C0 `true` | constructor_dispatch_caller / G2 +0x20 / 4 bytes (delta +0x0, may) | constructor_dispatch_caller O5 -> constructor_dispatch_method O3 | C3 / constructor_dispatch_caller / `callsite(psm-function-sha256-v1-fc9e2f74a5cad7008c863b76dcb6997e9603f0b362e3c14d2bed326c927aa790,op=6) && (true)` |
+| field #0 / local observation / constructor_dispatch_method / G0 +0x20 / 4 bytes / operation constructor_dispatch_method O2 / original guard C0 `true` | field #5 / constructor_dispatch_caller / G2 +0x20 / 4 bytes (delta +0x0, may) | constructor_dispatch_caller O5 -> constructor_dispatch_method O3 | C3 / constructor_dispatch_caller / `callsite(psm-function-sha256-v1-fc9e2f74a5cad7008c863b76dcb6997e9603f0b362e3c14d2bed326c927aa790,op=6) && (true)` |
 
 ## Typed guard atoms
 

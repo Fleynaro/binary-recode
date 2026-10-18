@@ -275,8 +275,8 @@ Content interpretations are machine-use candidates attached to the field's logic
 | G3 | 16 | 8 bytes | whole access |  | read | unknown (no typed use) | `unknown(cfg_path)` | unknown | machine observation |
 | G4 | 16 | 8 bytes | whole access |  | read | unknown (no typed use) | `unknown(cfg_path)` | unknown | machine observation |
 | G5 | 16 | 8 bytes | whole access |  | read | unknown (no typed use) | `unknown(cfg_path)` | unknown | machine observation |
-| G11 | 0 | 8 bytes | whole access |  | write | data pointer (64 bits, must, C0: true)<br/>data pointer (unspecified width, must, C0: true) | `true` | may | field #0 / source guard context C0 `true` via call O4 / actual O2 / delta 0 |
-| G11 | 8 | 8 bytes | whole access |  | write | data pointer (64 bits, must, C0: true)<br/>data pointer (unspecified width, must, C0: true) | `true` | may | field #1 / source guard context C0 `true` via call O4 / actual O3 / delta 0 |
+| G11 | 0 | 8 bytes | whole access |  | write | data pointer (64 bits, must, C0: true)<br/>data pointer (unspecified width, must, C0: true) | `true` | may | prior row #0 / original machine field #0 / source guard context C0 `true` via call O4 / actual O2 / delta 0 |
+| G11 | 8 | 8 bytes | whole access |  | write | data pointer (64 bits, must, C0: true)<br/>data pointer (unspecified width, must, C0: true) | `true` | may | prior row #1 / original machine field #1 / source guard context C0 `true` via call O4 / actual O3 / delta 0 |
 
 ## Observed layout-shape candidates
 
@@ -406,12 +406,12 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of the callee's field. The caller invocation context and the callee field's local guard context are printed separately because their function-local predicates are not one conjunction. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
+Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
 
-| Callee field observation and local guard | Caller field view | Call binding | Invocation context |
+| Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| s1_10_link_splice O2 / G0 +0x0 / 8 bytes / source guard C0 `true` | s1_10_link_self_splice / G11 +0x0 / 8 bytes (delta +0x0, may) | s1_10_link_self_splice O2 -> s1_10_link_splice O3 | C19 / s1_10_link_self_splice / `callsite(psm-function-sha256-v1-1600d79d0b33ade3d095e57e8719e85e2be3b608f67fbb76d133110ae7c3f371,op=4) && (true)` |
-| s1_10_link_splice O4 / G1 +0x8 / 8 bytes / source guard C0 `true` | s1_10_link_self_splice / G11 +0x8 / 8 bytes (delta +0x0, may) | s1_10_link_self_splice O3 -> s1_10_link_splice O6 | C19 / s1_10_link_self_splice / `callsite(psm-function-sha256-v1-1600d79d0b33ade3d095e57e8719e85e2be3b608f67fbb76d133110ae7c3f371,op=4) && (true)` |
+| field #0 / local observation / s1_10_link_splice / G0 +0x0 / 8 bytes / operation s1_10_link_splice O2 / original guard C0 `true` | field #8 / s1_10_link_self_splice / G11 +0x0 / 8 bytes (delta +0x0, may) | s1_10_link_self_splice O2 -> s1_10_link_splice O3 | C19 / s1_10_link_self_splice / `callsite(psm-function-sha256-v1-1600d79d0b33ade3d095e57e8719e85e2be3b608f67fbb76d133110ae7c3f371,op=4) && (true)` |
+| field #1 / local observation / s1_10_link_splice / G1 +0x8 / 8 bytes / operation s1_10_link_splice O4 / original guard C0 `true` | field #9 / s1_10_link_self_splice / G11 +0x8 / 8 bytes (delta +0x0, may) | s1_10_link_self_splice O3 -> s1_10_link_splice O6 | C19 / s1_10_link_self_splice / `callsite(psm-function-sha256-v1-1600d79d0b33ade3d095e57e8719e85e2be3b608f67fbb76d133110ae7c3f371,op=4) && (true)` |
 
 ## Typed guard atoms
 

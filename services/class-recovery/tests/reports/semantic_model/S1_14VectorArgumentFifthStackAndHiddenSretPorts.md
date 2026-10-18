@@ -7,7 +7,7 @@ A custom, explicit machine profile carries a whole XMM0 vector argument and its 
 | Item | Value |
 |---|---|
 | Program identity | `s1_14_explicit_abi_ports_v1` |
-| Model identity | `psm-model-sha256-v20-e6dcbbeafb32ffae45a396b3872ee1b28c948d588276b03f124fb6d0b96e0bc4` |
+| Model identity | `psm-model-sha256-v20-3896922c669bf73c114d36a4c2ebe53ff631b9f49e09556e7de9e6fdb90caba3` |
 | Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 8 |
 | Global DFG machine-data epoch | 0 |
@@ -437,9 +437,9 @@ Content interpretations are machine-use candidates attached to the field's logic
 | G2 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G3 | 32 | 8 bytes | whole access |  | write | data pointer (64 bits, may, C5: callsite(psm-function-sha256-v1-99d03bef8df250dbea8f580a33adfe10f2c9d62b8b4bc6f6e8f6d3c56b30df0b,op=4) && (true)) | `true` | must | machine observation |
 | G4 | 16 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
-| G11 | 16 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #4 / source guard context C3 `true` via call O4 / actual O1 / delta 0 |
-| G17 | -24 | 4 bytes | whole access |  | write | unknown (no typed use) | `true` | may | field #1 / source guard context C1 `true` via call O6 / actual O6 / delta -32 |
-| G18 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #2 / source guard context C1 `true` via call O6 / actual O5 / delta 0 |
+| G11 | 16 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #4 / original machine field #4 / source guard context C3 `true` via call O4 / actual O1 / delta 0 |
+| G17 | -24 | 4 bytes | whole access |  | write | unknown (no typed use) | `true` | may | prior row #1 / original machine field #1 / source guard context C1 `true` via call O6 / actual O6 / delta -32 |
+| G18 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #2 / original machine field #2 / source guard context C1 `true` via call O6 / actual O5 / delta 0 |
 
 ## Observed layout-shape candidates
 
@@ -447,11 +447,11 @@ Shapes deduplicate identical machine-observed slot signatures for downstream ana
 
 | Shape | Member object views | Slots | All members free of known frontiers | Observed slots | Supporting field rows |
 |---:|---|---:|---|---|---|
-| S0 | G0, G4, G11 | 1 | yes | +0x10/4B / R | F0, F4, F5 |
+| S0 | G0, G4, G11 | 1 | yes | +0x10/4B / R | F0, F4, F7 |
 | S1 | G1 | 1 | yes | +0x8/4B / W | F1 |
-| S2 | G2, G18 | 1 | yes | +0x20/4B / R | F2, F7 |
+| S2 | G2, G18 | 1 | yes | +0x20/4B / R | F2, F6 |
 | S3 | G3 | 1 | yes | +0x20/8B / W / data pointer | F3 |
-| S4 | G17 | 1 | yes | -0x18/4B / W | F6 |
+| S4 | G17 | 1 | yes | -0x18/4B / W | F5 |
 
 ## Object origin evidence
 
@@ -568,13 +568,13 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of the callee's field. The caller invocation context and the callee field's local guard context are printed separately because their function-local predicates are not one conjunction. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
+Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
 
-| Callee field observation and local guard | Caller field view | Call binding | Invocation context |
+| Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| s1_14_hidden_sret_callee O2 / G1 +0x8 / 4 bytes / source guard C1 `true` | s1_14_hidden_sret_and_receiver_caller / G17 -0x18 / 4 bytes (delta -0x20, may) | s1_14_hidden_sret_and_receiver_caller O6 -> s1_14_hidden_sret_callee O5 | C6 / s1_14_hidden_sret_and_receiver_caller / `callsite(psm-function-sha256-v1-c938f7e0eb4cad46d1b8b84fb185674f4dc4402df3166dc0e002625e35bf8a3b,op=6) && (true)` |
-| s1_14_hidden_sret_callee O4 / G2 +0x20 / 4 bytes / source guard C1 `true` | s1_14_hidden_sret_and_receiver_caller / G18 +0x20 / 4 bytes (delta +0x0, may) | s1_14_hidden_sret_and_receiver_caller O5 -> s1_14_hidden_sret_callee O9 | C6 / s1_14_hidden_sret_and_receiver_caller / `callsite(psm-function-sha256-v1-c938f7e0eb4cad46d1b8b84fb185674f4dc4402df3166dc0e002625e35bf8a3b,op=6) && (true)` |
-| s1_14_fifth_stack_callee O4 / G4 +0x10 / 4 bytes / source guard C3 `true` | s1_14_fifth_stack_caller / G11 +0x10 / 4 bytes (delta +0x0, may) | s1_14_fifth_stack_caller O1 -> s1_14_fifth_stack_callee O2 | C5 / s1_14_fifth_stack_caller / `callsite(psm-function-sha256-v1-99d03bef8df250dbea8f580a33adfe10f2c9d62b8b4bc6f6e8f6d3c56b30df0b,op=4) && (true)` |
+| field #1 / local observation / s1_14_hidden_sret_callee / G1 +0x8 / 4 bytes / operation s1_14_hidden_sret_callee O2 / original guard C1 `true` | field #5 / s1_14_hidden_sret_and_receiver_caller / G17 -0x18 / 4 bytes (delta -0x20, may) | s1_14_hidden_sret_and_receiver_caller O6 -> s1_14_hidden_sret_callee O5 | C6 / s1_14_hidden_sret_and_receiver_caller / `callsite(psm-function-sha256-v1-c938f7e0eb4cad46d1b8b84fb185674f4dc4402df3166dc0e002625e35bf8a3b,op=6) && (true)` |
+| field #2 / local observation / s1_14_hidden_sret_callee / G2 +0x20 / 4 bytes / operation s1_14_hidden_sret_callee O4 / original guard C1 `true` | field #6 / s1_14_hidden_sret_and_receiver_caller / G18 +0x20 / 4 bytes (delta +0x0, may) | s1_14_hidden_sret_and_receiver_caller O5 -> s1_14_hidden_sret_callee O9 | C6 / s1_14_hidden_sret_and_receiver_caller / `callsite(psm-function-sha256-v1-c938f7e0eb4cad46d1b8b84fb185674f4dc4402df3166dc0e002625e35bf8a3b,op=6) && (true)` |
+| field #4 / local observation / s1_14_fifth_stack_callee / G4 +0x10 / 4 bytes / operation s1_14_fifth_stack_callee O4 / original guard C3 `true` | field #7 / s1_14_fifth_stack_caller / G11 +0x10 / 4 bytes (delta +0x0, may) | s1_14_fifth_stack_caller O1 -> s1_14_fifth_stack_callee O2 | C5 / s1_14_fifth_stack_caller / `callsite(psm-function-sha256-v1-99d03bef8df250dbea8f580a33adfe10f2c9d62b8b4bc6f6e8f6d3c56b30df0b,op=4) && (true)` |
 
 ## Typed guard atoms
 

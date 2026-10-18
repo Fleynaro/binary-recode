@@ -324,7 +324,7 @@ Content interpretations are machine-use candidates attached to the field's logic
 | G1 | 4 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G2 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C0: true)<br/>data pointer (unspecified width, must, C0: true) | `true` | must | machine observation |
 | G2 | 8 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
-| G2 | 8 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #10 / source guard context C1 `true` via call O26 / actual O24 / delta 0 |
+| G2 | 8 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #10 / original machine field #10 / source guard context C1 `true` via call O26 / actual O24 / delta 0 |
 | G2 | 8 | 4 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
 | G3 | 4 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G4 | 0 | 8 bytes | whole access |  | read | code pointer (unspecified width, must) | `true` | must | machine observation |
@@ -458,11 +458,11 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of the callee's field. The caller invocation context and the callee field's local guard context are printed separately because their function-local predicates are not one conjunction. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
+Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
 
-| Callee field observation and local guard | Caller field view | Call binding | Invocation context |
+| Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| virtual_base_shared_value O2 / G5 +0x8 / 4 bytes / source guard C1 `true` | vbtable_diamond_shared_virtual_base / G2 +0x8 / 4 bytes (delta +0x0, may) | vbtable_diamond_shared_virtual_base O24 -> virtual_base_shared_value O4 | C2 / vbtable_diamond_shared_virtual_base / `callsite(psm-function-sha256-v1-2b6d702ec5e641eb06bee014f4efa5d5300b46b0fbcc376ba61d8bf8c20ad247,op=26) && (true)` |
+| field #10 / local observation / virtual_base_shared_value / G5 +0x8 / 4 bytes / operation virtual_base_shared_value O2 / original guard C1 `true` | field #11 / vbtable_diamond_shared_virtual_base / G2 +0x8 / 4 bytes (delta +0x0, may) | vbtable_diamond_shared_virtual_base O24 -> virtual_base_shared_value O4 | C2 / vbtable_diamond_shared_virtual_base / `callsite(psm-function-sha256-v1-2b6d702ec5e641eb06bee014f4efa5d5300b46b0fbcc376ba61d8bf8c20ad247,op=26) && (true)` |
 
 ## Typed guard atoms
 

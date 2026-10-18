@@ -7,7 +7,7 @@ Two independent caller functions pass unadjusted object pointers to one helper. 
 | Item | Value |
 |---|---|
 | Program identity | `guarded-shared-helper-type-views-v1` |
-| Model identity | `psm-model-sha256-v20-2d054d50e1ab658c037e99816cfed8ee4a30a7ab5af9bb5e7f9a53d0d54a1927` |
+| Model identity | `psm-model-sha256-v20-c93939ab6e658292756e29a6af372c58000765ab7763eefed66dd50376311f2c` |
 | Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 0 |
@@ -205,11 +205,11 @@ Content interpretations are machine-use candidates attached to the field's logic
 
 | Owner | Byte offset | Physical width | Logical bits | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
 |---:|---:|---:|---|---|---|---|---|---|---|
-| G0 | 8 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | may | field #2 / source guard context C2 `true` via call O3 / actual O3 / delta 0 |
-| G0 | 16 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C15: (true && value:v2[unique:slot1:4] == const:1:4))<br/>data pointer (64 bits, must, C3: (true && value:v2[unique:slot1:4] == const:1:4))<br/>data pointer (unspecified width, must, C16: (true && value:v2[unique:slot1:4] == const:1:4)) | `true` | may | field #3 / source guard context C16 `(true && value:v2[unique:slot1:4] == const:1:4)` via call O3 / actual O3 / delta 0 |
+| G0 | 8 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | may | prior row #2 / original machine field #2 / source guard context C2 `true` via call O3 / actual O3 / delta 0 |
+| G0 | 16 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C15: (true && value:v2[unique:slot1:4] == const:1:4))<br/>data pointer (64 bits, must, C3: (true && value:v2[unique:slot1:4] == const:1:4))<br/>data pointer (unspecified width, must, C16: (true && value:v2[unique:slot1:4] == const:1:4)) | `true` | may | prior row #3 / original machine field #3 / source guard context C16 `(true && value:v2[unique:slot1:4] == const:1:4)` via call O3 / actual O3 / delta 0 |
 | G0 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
-| G1 | 8 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | may | field #2 / source guard context C2 `true` via call O3 / actual O3 / delta 0 |
-| G1 | 16 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C15: (true && value:v2[unique:slot1:4] == const:1:4))<br/>data pointer (64 bits, must, C3: (true && value:v2[unique:slot1:4] == const:1:4))<br/>data pointer (unspecified width, must, C16: (true && value:v2[unique:slot1:4] == const:1:4)) | `true` | may | field #3 / source guard context C16 `(true && value:v2[unique:slot1:4] == const:1:4)` via call O3 / actual O3 / delta 0 |
+| G1 | 8 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | may | prior row #2 / original machine field #2 / source guard context C2 `true` via call O3 / actual O3 / delta 0 |
+| G1 | 16 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C15: (true && value:v2[unique:slot1:4] == const:1:4))<br/>data pointer (64 bits, must, C3: (true && value:v2[unique:slot1:4] == const:1:4))<br/>data pointer (unspecified width, must, C16: (true && value:v2[unique:slot1:4] == const:1:4)) | `true` | may | prior row #3 / original machine field #3 / source guard context C16 `(true && value:v2[unique:slot1:4] == const:1:4)` via call O3 / actual O3 / delta 0 |
 | G1 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G2 | 8 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | must | machine observation |
 | G2 | 16 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C15: (true && value:v2[unique:slot1:4] == const:1:4))<br/>data pointer (64 bits, must, C3: (true && value:v2[unique:slot1:4] == const:1:4))<br/>data pointer (unspecified width, must, C16: (true && value:v2[unique:slot1:4] == const:1:4)) | `(true && value:v2[unique:slot1:4] == const:1:4)` | must | machine observation |
@@ -332,14 +332,14 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of the callee's field. The caller invocation context and the callee field's local guard context are printed separately because their function-local predicates are not one conjunction. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
+Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
 
-| Callee field observation and local guard | Caller field view | Call binding | Invocation context |
+| Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| guarded_shared_helper O2 / G2 +0x8 / 4 bytes / source guard C2 `true` | second_guarded_helper_caller / G0 +0x8 / 4 bytes (delta +0x0, may) | second_guarded_helper_caller O3 -> guarded_shared_helper O9 | C4 / second_guarded_helper_caller / `callsite(psm-function-sha256-v1-05969845af3d898dae032085f9aec8980fcf5acce9db0652ba16d00014c46c58,op=3) && (true)` |
-| guarded_shared_helper O2 / G2 +0x8 / 4 bytes / source guard C2 `true` | first_guarded_helper_caller / G1 +0x8 / 4 bytes (delta +0x0, may) | first_guarded_helper_caller O3 -> guarded_shared_helper O9 | C5 / first_guarded_helper_caller / `callsite(psm-function-sha256-v1-25169e34bc95610b8cf6099515407f27e4728474b58ccf27afac9ced44ea20cd,op=3) && (true)` |
-| guarded_shared_helper O7 / G2 +0x10 / 8 bytes / source guard C16 `(true && value:v2[unique:slot1:4] == const:1:4)` | second_guarded_helper_caller / G0 +0x10 / 8 bytes (delta +0x0, may) | second_guarded_helper_caller O3 -> guarded_shared_helper O9 | C4 / second_guarded_helper_caller / `callsite(psm-function-sha256-v1-05969845af3d898dae032085f9aec8980fcf5acce9db0652ba16d00014c46c58,op=3) && (true)` |
-| guarded_shared_helper O7 / G2 +0x10 / 8 bytes / source guard C16 `(true && value:v2[unique:slot1:4] == const:1:4)` | first_guarded_helper_caller / G1 +0x10 / 8 bytes (delta +0x0, may) | first_guarded_helper_caller O3 -> guarded_shared_helper O9 | C5 / first_guarded_helper_caller / `callsite(psm-function-sha256-v1-25169e34bc95610b8cf6099515407f27e4728474b58ccf27afac9ced44ea20cd,op=3) && (true)` |
+| field #2 / local observation / guarded_shared_helper / G2 +0x8 / 4 bytes / operation guarded_shared_helper O2 / original guard C2 `true` | field #5 / second_guarded_helper_caller / G0 +0x8 / 4 bytes (delta +0x0, may) | second_guarded_helper_caller O3 -> guarded_shared_helper O9 | C4 / second_guarded_helper_caller / `callsite(psm-function-sha256-v1-05969845af3d898dae032085f9aec8980fcf5acce9db0652ba16d00014c46c58,op=3) && (true)` |
+| field #2 / local observation / guarded_shared_helper / G2 +0x8 / 4 bytes / operation guarded_shared_helper O2 / original guard C2 `true` | field #6 / first_guarded_helper_caller / G1 +0x8 / 4 bytes (delta +0x0, may) | first_guarded_helper_caller O3 -> guarded_shared_helper O9 | C5 / first_guarded_helper_caller / `callsite(psm-function-sha256-v1-25169e34bc95610b8cf6099515407f27e4728474b58ccf27afac9ced44ea20cd,op=3) && (true)` |
+| field #3 / local observation / guarded_shared_helper / G2 +0x10 / 8 bytes / operation guarded_shared_helper O7 / original guard C16 `(true && value:v2[unique:slot1:4] == const:1:4)` | field #7 / second_guarded_helper_caller / G0 +0x10 / 8 bytes (delta +0x0, may) | second_guarded_helper_caller O3 -> guarded_shared_helper O9 | C4 / second_guarded_helper_caller / `callsite(psm-function-sha256-v1-05969845af3d898dae032085f9aec8980fcf5acce9db0652ba16d00014c46c58,op=3) && (true)` |
+| field #3 / local observation / guarded_shared_helper / G2 +0x10 / 8 bytes / operation guarded_shared_helper O7 / original guard C16 `(true && value:v2[unique:slot1:4] == const:1:4)` | field #8 / first_guarded_helper_caller / G1 +0x10 / 8 bytes (delta +0x0, may) | first_guarded_helper_caller O3 -> guarded_shared_helper O9 | C5 / first_guarded_helper_caller / `callsite(psm-function-sha256-v1-25169e34bc95610b8cf6099515407f27e4728474b58ccf27afac9ced44ea20cd,op=3) && (true)` |
 
 ## Typed guard atoms
 

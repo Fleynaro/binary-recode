@@ -7016,8 +7016,8 @@ TEST(ClassRecoveryScale, TenThousandFunctionRelayUsesIterativePointerTransfer) {
         model.fields, [](const SemanticFieldObservation& field) { return !field.projection_source_field; });
     EXPECT_EQ(local_field_count, 1U)
         << "The relay has one source memory observation; a caller projection is a view of that same operation.";
-    EXPECT_EQ(model.fields.size(), 2U)
-        << "The direct caller receives one exact projected view without fabricating another LOAD.";
+    EXPECT_EQ(model.fields.size(), function_count)
+        << "The single leaf LOAD must retain one contextual view in each of the 9,999 caller object groups.";
     ASSERT_EQ(model.functions.size(), function_count);
 
     const auto root_manifest = std::ranges::find_if(model.functions, [&](const SemanticFunctionManifest& function) {
@@ -7030,6 +7030,30 @@ TEST(ClassRecoveryScale, TenThousandFunctionRelayUsesIterativePointerTransfer) {
     ASSERT_NE(leaf_manifest, model.functions.end());
     const auto root_function_index = static_cast<std::uint32_t>(root_manifest - model.functions.begin());
     const auto leaf_function_index = static_cast<std::uint32_t>(leaf_manifest - model.functions.begin());
+    const auto root_field_view = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& field) {
+        return field.projection_source_field && field.owner_group < model.object_groups.size() &&
+               std::ranges::any_of(model.object_groups[field.owner_group].root_occurrences,
+                   [&](std::uint32_t root) {
+                       return root < model.occurrences.size() &&
+                              model.occurrences[root].function_index == root_function_index;
+                   });
+    });
+    ASSERT_NE(root_field_view, model.fields.end())
+        << "The first relay must receive the leaf observation as a contextual view.";
+    std::uint32_t field_projection_depth{};
+    auto projected_field_index = static_cast<std::uint32_t>(root_field_view - model.fields.begin());
+    while (model.fields[projected_field_index].projection_source_field) {
+        const auto parent = *model.fields[projected_field_index].projection_source_field;
+        ASSERT_LT(parent, projected_field_index)
+            << "The durable field-projection chain must always point to an earlier row.";
+        projected_field_index = parent;
+        ++field_projection_depth;
+    }
+    EXPECT_EQ(field_projection_depth, leaf_index)
+        << "The root field view must retain every one of the 9,999 exact call boundaries.";
+    EXPECT_EQ(model.occurrences[model.fields[projected_field_index].operation_occurrence].function_index,
+              leaf_function_index)
+        << "Following the root view's parent chain must end at the only real leaf LOAD.";
     const auto root_graph = (*graph_batch)[0U];
     const auto leaf_graph = (*graph_batch)[leaf_index];
     const auto root_value = std::ranges::find_if(root_graph->values, [](const GlobalDfgValue& value) {
@@ -7148,9 +7172,10 @@ TEST(ClassRecoveryScale, TenThousandFunctionRelayUsesIterativePointerTransfer) {
         report_functions, model,
         {"All 10,000 graph manifests are scanned in one model generation.",
          "Exactly 9,999 adjacent call-argument relations connect the root to the leaf.",
+         "The leaf's one machine LOAD is represented by 9,999 bounded caller views with an ordered provenance chain.",
          "The root RCX entry is recognized as a 64-bit data pointer from the leaf field use.",
          "Global DFG forward traversal reaches the leaf LOAD and reconstructs the 9,999-call route from compact context IDs.",
-         "The sole field observation belongs to the leaf at +0x10 with a four-byte access width."},
+         "The sole machine field observation belongs to the leaf at +0x10 with a four-byte access width; contextual caller views do not fabricate LOADs."},
         {},
         {"The analyzer clones a local DFG per callsite.",
          "The pointer-transfer closure stops at the nested pointer-field depth of four."},

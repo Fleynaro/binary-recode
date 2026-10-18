@@ -7,7 +7,7 @@ The only external entry was removed. The new generation retracts its value and c
 | Item | Value |
 |---|---|
 | Program identity | `recursive-external-support-v1` |
-| Model identity | `psm-model-sha256-v20-a60c25c9c7306bc46dd88268ab950ad463e753a3ff1af58b2513e039c36a7303` |
+| Model identity | `psm-model-sha256-v20-5c7480c5ef7c62e741fa5e137ab83d1f697a190c8ee50821f82dd12b454bb423` |
 | Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 5 |
 | Global DFG machine-data epoch | 0 |
@@ -16,7 +16,7 @@ The only external entry was removed. The new generation retracts its value and c
 | Memory accesses / transparent queries | 3 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 3 / 0 |
-| Relations / fields / type uses / frontiers | 45 / 6 / 45 / 0 |
+| Relations / fields / type uses / frontiers | 45 / 9 / 45 / 0 |
 | Source instructions / exact encodings / observed bytes | 3 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -175,10 +175,13 @@ Content interpretations are machine-use candidates attached to the field's logic
 | Owner | Byte offset | Physical width | Logical bits | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
-| G0 | 40 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #1 / source guard context C1 `true` via call O3 / actual O3 / delta 0 |
+| G0 | 40 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #1 / original machine field #1 / source guard context C1 `true` via call O3 / actual O3 / delta 0 |
+| G0 | 48 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #5 / original machine field #2 / source guard context C2 `true` via call O3 / actual O3 / delta 0 |
+| G1 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #3 / original machine field #0 / source guard context C0 `true` via call O3 / actual O3 / delta 0 |
 | G1 | 40 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
-| G1 | 48 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #2 / source guard context C2 `true` via call O3 / actual O3 / delta 0 |
-| G2 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #0 / source guard context C0 `true` via call O3 / actual O3 / delta 0 |
+| G1 | 48 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #2 / original machine field #2 / source guard context C2 `true` via call O3 / actual O3 / delta 0 |
+| G2 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #0 / original machine field #0 / source guard context C0 `true` via call O3 / actual O3 / delta 0 |
+| G2 | 40 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #4 / original machine field #1 / source guard context C1 `true` via call O3 / actual O3 / delta 0 |
 | G2 | 48 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 
 ## Observed layout-shape candidates
@@ -187,9 +190,7 @@ Shapes deduplicate identical machine-observed slot signatures for downstream ana
 
 | Shape | Member object views | Slots | All members free of known frontiers | Observed slots | Supporting field rows |
 |---:|---|---:|---|---|---|
-| S0 | G0 | 2 | yes | +0x20/4B / R<br>+0x28/4B / R | F0, F3 |
-| S1 | G1 | 2 | yes | +0x28/4B / R<br>+0x30/4B / R | F1, F4 |
-| S2 | G2 | 2 | yes | +0x20/4B / R<br>+0x30/4B / R | F2, F5 |
+| S0 | G0, G1, G2 | 3 | yes | +0x20/4B / R<br>+0x28/4B / R<br>+0x30/4B / R | F0, F1, F2, F3, F4, F5, F6, F7, F8 |
 
 ## Object origin evidence
 
@@ -266,16 +267,19 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of the callee's field. The caller invocation context and the callee field's local guard context are printed separately because their function-local predicates are not one conjunction. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
+Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
 
-| Callee field observation and local guard | Caller field view | Call binding | Invocation context |
+| Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| recursive_member_A O2 / G0 +0x20 / 4 bytes / source guard C0 `true` | recursive_member_C / G2 +0x20 / 4 bytes (delta +0x0, may) | recursive_member_C O3 -> recursive_member_A O3 | C5 / recursive_member_C / `callsite(psm-function-sha256-v1-fc3321c324bd40fd65cd0817ab0f2441a1855e10bdb229fa20a432cf0ba60d71,op=3) && (true)` |
-| recursive_member_B O2 / G1 +0x28 / 4 bytes / source guard C1 `true` | recursive_member_A / G0 +0x28 / 4 bytes (delta +0x0, may) | recursive_member_A O3 -> recursive_member_B O3 | C3 / recursive_member_A / `callsite(psm-function-sha256-v1-538bef47a17db6a080533b0f5950b80a958dbbe0c839a4392711fa97b48319b4,op=3) && (true)` |
-| recursive_member_C O2 / G2 +0x30 / 4 bytes / source guard C2 `true` | recursive_member_B / G1 +0x30 / 4 bytes (delta +0x0, may) | recursive_member_B O3 -> recursive_member_C O3 | C4 / recursive_member_B / `callsite(psm-function-sha256-v1-d3a84f9d1c49d27d14e534f18e6c3ea1977380925b464aa4618359f2a718c5e3,op=3) && (true)` |
-| recursive_member_B O2 / G0 +0x28 / 4 bytes / source guard C3 `true` | — | recursive_member_C O3 -> recursive_member_A O3 | C5 / recursive_member_C / `callsite(psm-function-sha256-v1-fc3321c324bd40fd65cd0817ab0f2441a1855e10bdb229fa20a432cf0ba60d71,op=3) && (true)` |
-| recursive_member_C O2 / G1 +0x30 / 4 bytes / source guard C4 `true` | — | recursive_member_A O3 -> recursive_member_B O3 | C3 / recursive_member_A / `callsite(psm-function-sha256-v1-538bef47a17db6a080533b0f5950b80a958dbbe0c839a4392711fa97b48319b4,op=3) && (true)` |
-| recursive_member_A O2 / G2 +0x20 / 4 bytes / source guard C5 `true` | — | recursive_member_B O3 -> recursive_member_C O3 | C4 / recursive_member_B / `callsite(psm-function-sha256-v1-d3a84f9d1c49d27d14e534f18e6c3ea1977380925b464aa4618359f2a718c5e3,op=3) && (true)` |
+| field #0 / local observation / recursive_member_A / G0 +0x20 / 4 bytes / operation recursive_member_A O2 / original guard C0 `true` | field #3 / recursive_member_C / G2 +0x20 / 4 bytes (delta +0x0, may) | recursive_member_C O3 -> recursive_member_A O3 | C5 / recursive_member_C / `callsite(psm-function-sha256-v1-fc3321c324bd40fd65cd0817ab0f2441a1855e10bdb229fa20a432cf0ba60d71,op=3) && (true)` |
+| field #1 / local observation / recursive_member_B / G1 +0x28 / 4 bytes / operation recursive_member_B O2 / original guard C1 `true` | field #4 / recursive_member_A / G0 +0x28 / 4 bytes (delta +0x0, may) | recursive_member_A O3 -> recursive_member_B O3 | C3 / recursive_member_A / `callsite(psm-function-sha256-v1-538bef47a17db6a080533b0f5950b80a958dbbe0c839a4392711fa97b48319b4,op=3) && (true)` |
+| field #2 / local observation / recursive_member_C / G2 +0x30 / 4 bytes / operation recursive_member_C O2 / original guard C2 `true` | field #5 / recursive_member_B / G1 +0x30 / 4 bytes (delta +0x0, may) | recursive_member_B O3 -> recursive_member_C O3 | C4 / recursive_member_B / `callsite(psm-function-sha256-v1-d3a84f9d1c49d27d14e534f18e6c3ea1977380925b464aa4618359f2a718c5e3,op=3) && (true)` |
+| field #3 / immediate parent #0 / recursive_member_C / G2 +0x20 / 4 bytes / operation recursive_member_A O2 / original guard C0 `true` | field #6 / recursive_member_B / G1 +0x20 / 4 bytes (delta +0x0, may) | recursive_member_B O3 -> recursive_member_C O3 | C4 / recursive_member_B / `callsite(psm-function-sha256-v1-d3a84f9d1c49d27d14e534f18e6c3ea1977380925b464aa4618359f2a718c5e3,op=3) && (true)` |
+| field #4 / immediate parent #1 / recursive_member_A / G0 +0x28 / 4 bytes / operation recursive_member_B O2 / original guard C1 `true` | field #7 / recursive_member_C / G2 +0x28 / 4 bytes (delta +0x0, may) | recursive_member_C O3 -> recursive_member_A O3 | C5 / recursive_member_C / `callsite(psm-function-sha256-v1-fc3321c324bd40fd65cd0817ab0f2441a1855e10bdb229fa20a432cf0ba60d71,op=3) && (true)` |
+| field #5 / immediate parent #2 / recursive_member_B / G1 +0x30 / 4 bytes / operation recursive_member_C O2 / original guard C2 `true` | field #8 / recursive_member_A / G0 +0x30 / 4 bytes (delta +0x0, may) | recursive_member_A O3 -> recursive_member_B O3 | C3 / recursive_member_A / `callsite(psm-function-sha256-v1-538bef47a17db6a080533b0f5950b80a958dbbe0c839a4392711fa97b48319b4,op=3) && (true)` |
+| field #6 / immediate parent #3 / recursive_member_B / G1 +0x20 / 4 bytes / operation recursive_member_A O2 / original guard C0 `true` | — | recursive_member_A O3 -> recursive_member_B O3 | C3 / recursive_member_A / `callsite(psm-function-sha256-v1-538bef47a17db6a080533b0f5950b80a958dbbe0c839a4392711fa97b48319b4,op=3) && (true)` |
+| field #7 / immediate parent #4 / recursive_member_C / G2 +0x28 / 4 bytes / operation recursive_member_B O2 / original guard C1 `true` | — | recursive_member_B O3 -> recursive_member_C O3 | C4 / recursive_member_B / `callsite(psm-function-sha256-v1-d3a84f9d1c49d27d14e534f18e6c3ea1977380925b464aa4618359f2a718c5e3,op=3) && (true)` |
+| field #8 / immediate parent #5 / recursive_member_A / G0 +0x30 / 4 bytes / operation recursive_member_C O2 / original guard C2 `true` | — | recursive_member_C O3 -> recursive_member_A O3 | C5 / recursive_member_C / `callsite(psm-function-sha256-v1-fc3321c324bd40fd65cd0817ab0f2441a1855e10bdb229fa20a432cf0ba60d71,op=3) && (true)` |
 
 ## Typed guard atoms
 

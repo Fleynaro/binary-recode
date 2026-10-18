@@ -1508,10 +1508,10 @@ void append_identity_integer(std::string& destination, std::uint64_t value) {
                        std::ranges::any_of(source_roots, [&](std::uint32_t root) {
                            return root == relation.destination_occurrence &&
                                   model.occurrences[root].function_index ==
-                                      model.occurrences[source.operation_occurrence].function_index;
+                                      model.occurrences[relation.destination_occurrence].function_index;
                        });
             });
-            if (source.projection_source_field || field.operation_occurrence != source.operation_occurrence ||
+            if (field.operation_occurrence != source.operation_occurrence ||
                 field.access_width_bytes != source.access_width_bytes || field.logical_bits != source.logical_bits ||
                 field.is_write != source.is_write || overflows ||
                 field.byte_offset != source.byte_offset + displacement || matching_binding == model.relations.end() ||

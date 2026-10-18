@@ -939,4 +939,225 @@ TEST(ClassRecoveryRegularTypeGraph, ProjectsGuardedSharedHelperFieldsWithSeparat
     })) << "Aggregate projection telemetry reports guarded helper rows without logging per-field details.";
 }
 
+/// Projects one field through A -> B -> C -> A and verifies both the two-hop caller view and recursive termination.
+/// Each function reads its own marker and forwards the same RCX receiver. The closed call cycle places all functions
+/// in one recursive component; an original row may cross an internal edge, while a projected row must not circulate
+/// for another turn. The paired report shows the original access and each callsite-qualified view.
+TEST(ClassRecoveryRegularTypeGraph, ProjectsFieldsTransitivelyAndStopsInsideRecursiveCallComponent) {
+    telemetry::SpanCaptureScope spans;
+    telemetry::DiagnosticCaptureScope logs;
+    constexpr std::uint64_t function_a_entry = 0x9d4000U;
+    constexpr std::uint64_t function_b_entry = 0x9d5000U;
+    constexpr std::uint64_t function_c_entry = 0x9d6000U;
+    auto function_a = shared_helper_caller_fixture("projection_cycle_A", function_a_entry, function_b_entry);
+    auto function_b = shared_helper_caller_fixture("projection_cycle_B", function_b_entry, function_c_entry);
+    auto function_c = shared_helper_caller_fixture("projection_cycle_C", function_c_entry, function_a_entry);
+    const auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    function_a.calling_convention_profile = **profile_result;
+    function_b.calling_convention_profile = **profile_result;
+    function_c.calling_convention_profile = **profile_result;
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    std::vector<GlobalDfgFunctionInput> cycle_inputs{function_a, function_b, function_c};
+    const auto cycle_graphs = global_dfg->build_functions(cycle_inputs);
+    ASSERT_TRUE(cycle_graphs) << cycle_graphs.error().message;
+    ASSERT_EQ(cycle_graphs->size(), 3U);
+    const auto model_result = semantic_service->build(*global_dfg, "field-projection-recursive-cycle-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+
+    /// Checks whether a field's object view has a root owned by a selected function manifest.
+    /// @param field Projected or local field whose owner view is inspected.
+    /// @param function_key Stable function identity expected among the view roots.
+    /// @return True only when at least one valid root belongs to the requested function.
+    const auto field_view_belongs_to = [&](const SemanticFieldObservation& field, const auto& function_key) {
+        return field.owner_group < model.object_groups.size() &&
+               std::ranges::any_of(model.object_groups[field.owner_group].root_occurrences,
+                   [&](std::uint32_t root) {
+                       return root < model.occurrences.size() &&
+                              model.occurrences[root].function_index < model.functions.size() &&
+                              model.functions[model.occurrences[root].function_index].function == function_key;
+                   });
+    };
+    /// Finds the unique field view projected from one row into a selected caller function.
+    /// @param source_field_index Immediate parent row in the projection chain.
+    /// @param caller_key Stable caller function identity represented by the projected owner group.
+    /// @return Iterator to the unique matching view, or model.fields.end() if it is absent or ambiguous.
+    const auto projected_view = [&](std::uint32_t source_field_index, const auto& caller_key) {
+        auto found = model.fields.end();
+        for (auto candidate = model.fields.begin(); candidate != model.fields.end(); ++candidate) {
+            if (candidate->projection_source_field != std::optional<std::uint32_t>{source_field_index} ||
+                !field_view_belongs_to(*candidate, caller_key))
+                continue;
+            if (found != model.fields.end())
+                return model.fields.end();
+            found = candidate;
+        }
+        return found;
+    };
+    /// Resolves the exact call-argument relation that supports one projected view.
+    /// @param projected Field row retaining the call boundary and relation context.
+    /// @return Matching relation iterator, or model.relations.end() for incomplete provenance.
+    const auto supporting_binding = [&](const SemanticFieldObservation& projected) {
+        return std::ranges::find_if(model.relations, [&](const SemanticRelationFact& relation) {
+            return relation.kind == SemanticRelationKind::call_argument &&
+                   relation.boundary_occurrence == projected.projection_call_occurrence &&
+                   relation.source_occurrence == projected.projection_actual_occurrence &&
+                   projected.projection_source_field &&
+                   *projected.projection_source_field < model.fields.size() &&
+                   std::ranges::find(
+                       model.object_groups[model.fields[*projected.projection_source_field].owner_group].root_occurrences,
+                       relation.destination_occurrence) !=
+                       model.object_groups[model.fields[*projected.projection_source_field].owner_group].root_occurrences.end() &&
+                   relation.context_id == projected.context_id;
+        });
+    };
+    /// Counts provenance links while rejecting a non-decreasing or cyclic field-row chain.
+    /// @param field_index Candidate field row in the immutable model.
+    /// @return Number of valid parent links; an invalid link returns the maximum uint32 sentinel.
+    const auto projection_chain_depth = [&](std::uint32_t field_index) {
+        std::uint32_t depth{};
+        auto current = field_index;
+        while (current < model.fields.size() && model.fields[current].projection_source_field) {
+            const auto parent = *model.fields[current].projection_source_field;
+            if (parent >= current)
+                return std::numeric_limits<std::uint32_t>::max();
+            current = parent;
+            ++depth;
+        }
+        return current < model.fields.size() ? depth : std::numeric_limits<std::uint32_t>::max();
+    };
+
+    const auto leaf_field = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& field) {
+        return !field.projection_source_field && !field.is_write && field.byte_offset == 0x20 &&
+               field.operation_occurrence < model.occurrences.size() &&
+               model.occurrences[field.operation_occurrence].function_index < model.functions.size() &&
+               model.functions[model.occurrences[field.operation_occurrence].function_index].function ==
+                   function_c.function.key;
+    });
+    ASSERT_NE(leaf_field, model.fields.end())
+        << "Function C's machine LOAD is the root source observation for the whole relay chain.";
+    const auto leaf_index = static_cast<std::uint32_t>(leaf_field - model.fields.begin());
+    const auto middle_view = projected_view(leaf_index, function_b.function.key);
+    ASSERT_NE(middle_view, model.fields.end())
+        << "The direct B -> C call must expose C's field in B's receiver view.";
+    const auto middle_index = static_cast<std::uint32_t>(middle_view - model.fields.begin());
+    const auto outer_view = projected_view(middle_index, function_a.function.key);
+    ASSERT_NE(outer_view, model.fields.end())
+        << "The A -> B boundary must propagate the existing B view rather than requiring a second machine LOAD.";
+    const auto outer_index = static_cast<std::uint32_t>(outer_view - model.fields.begin());
+    EXPECT_EQ(outer_view->projection_source_field, std::optional<std::uint32_t>{middle_index});
+    EXPECT_EQ(outer_view->operation_occurrence, leaf_field->operation_occurrence)
+        << "Every contextual row must still identify the original C machine operation.";
+    EXPECT_EQ(leaf_field->byte_offset, 0x20);
+    EXPECT_EQ(middle_view->byte_offset, 0x20);
+    EXPECT_EQ(outer_view->byte_offset, 0x20);
+    EXPECT_EQ(projection_chain_depth(leaf_index), 0U);
+    EXPECT_EQ(projection_chain_depth(middle_index), 1U);
+    EXPECT_EQ(projection_chain_depth(outer_index), 2U);
+
+    const auto middle_binding = supporting_binding(*middle_view);
+    const auto outer_binding = supporting_binding(*outer_view);
+    ASSERT_NE(middle_binding, model.relations.end());
+    ASSERT_NE(outer_binding, model.relations.end());
+    EXPECT_EQ(model.occurrences[*middle_binding->boundary_occurrence].function_index,
+              model.occurrences[middle_binding->source_occurrence].function_index)
+        << "B -> C's call boundary and actual pointer must remain in B's scope.";
+    EXPECT_EQ(model.occurrences[*outer_binding->boundary_occurrence].function_index,
+              model.occurrences[outer_binding->source_occurrence].function_index)
+        << "A -> B's call boundary and actual pointer must remain in A's scope.";
+
+    EXPECT_TRUE(model.complete)
+        << "An explicit recursive call component is a finite projection boundary, not a reason to truncate the model.";
+    std::uint32_t maximum_observed_projection_depth{};
+    for (std::uint32_t field_index = 0U; field_index < model.fields.size(); ++field_index)
+        maximum_observed_projection_depth =
+            std::max(maximum_observed_projection_depth, projection_chain_depth(field_index));
+    EXPECT_LE(maximum_observed_projection_depth, 2U)
+        << "No field may gain a third projection hop by circulating around A -> B -> C -> A.";
+    EXPECT_GT(std::ranges::count_if(model.fields, [](const SemanticFieldObservation& field) {
+                  return field.projection_source_field.has_value();
+              }), 0U);
+
+    const auto encoded = semantic_service->encode_snapshot(model);
+    ASSERT_TRUE(encoded) << encoded.error().message;
+    const auto restored = semantic_service->decode_snapshot(*encoded);
+    ASSERT_TRUE(restored) << restored.error().message;
+    const auto restored_middle = std::ranges::find_if((**restored).fields, [&](const SemanticFieldObservation& field) {
+        return field.projection_source_field == std::optional<std::uint32_t>{leaf_index} &&
+               field_view_belongs_to(field, function_b.function.key) && field.byte_offset == 0x20;
+    });
+    ASSERT_NE(restored_middle, (**restored).fields.end())
+        << "Snapshot reload must preserve C -> B as the immediate source link.";
+    const auto restored_middle_index = static_cast<std::uint32_t>(restored_middle - (**restored).fields.begin());
+    const auto restored_outer = std::ranges::find_if((**restored).fields, [&](const SemanticFieldObservation& field) {
+        return field.projection_source_field == std::optional<std::uint32_t>{restored_middle_index} &&
+               field_view_belongs_to(field, function_a.function.key) && field.byte_offset == 0x20;
+    });
+    ASSERT_NE(restored_outer, (**restored).fields.end())
+        << "Snapshot reload must preserve both call-boundary links of the transitive field view.";
+    EXPECT_EQ(restored_outer->projection_source_field,
+              std::optional<std::uint32_t>{restored_middle_index});
+
+    const auto outer_graph = semantic_service->query_regular_type_graph(
+        model, SemanticRegularTypeGraphQuery{outer_view->owner_group, outer_view->context_id});
+    ASSERT_TRUE(outer_graph) << outer_graph.error().message;
+    const auto outer_route = std::ranges::find_if(outer_graph->edges, [&](const auto& edge) {
+        return edge.field_index == outer_index;
+    });
+    ASSERT_NE(outer_route, outer_graph->edges.end());
+    if (leaf_field->context_id == std::numeric_limits<std::uint32_t>::max()) {
+        EXPECT_FALSE(outer_route->projection_source_context_id)
+            << "A source row without a local guard context must not acquire one through transitive projection.";
+    } else {
+        EXPECT_EQ(outer_route->projection_source_context_id,
+                  std::optional<std::uint32_t>{leaf_field->context_id})
+            << "The graph must follow the chain to C's original context instead of stopping at B's intermediate view.";
+    }
+    EXPECT_EQ(model.fields[outer_route->field_index].operation_occurrence, leaf_field->operation_occurrence)
+        << "The outer graph route resolves to the original C operation through its projection chain.";
+
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const auto& span) {
+        if (span.name != "class_recovery.field_projection")
+            return false;
+        const auto max_hops = std::ranges::find(span.attributes, "class_recovery.maximum_projection_hops",
+                                                &telemetry::Field::key);
+        const auto recursive_cuts = std::ranges::find(span.attributes, "class_recovery.recursive_projection_route_count",
+                                                       &telemetry::Field::key);
+        const auto recursive_functions = std::ranges::find(
+            span.attributes, "class_recovery.recursive_call_component_function_count", &telemetry::Field::key);
+        return max_hops != span.attributes.end() && recursive_cuts != span.attributes.end() &&
+               recursive_functions != span.attributes.end() &&
+               std::holds_alternative<std::int64_t>(max_hops->value) &&
+               std::get<std::int64_t>(max_hops->value) == 2 &&
+               std::holds_alternative<std::int64_t>(recursive_cuts->value) &&
+               std::get<std::int64_t>(recursive_cuts->value) > 0 &&
+               std::holds_alternative<std::int64_t>(recursive_functions->value) &&
+               std::get<std::int64_t>(recursive_functions->value) == 3;
+    })) << "Aggregate telemetry must expose the maximum transitive depth and the recursive routes cut for safety.";
+
+    std::vector<SemanticReportFunction> report_functions{
+        {function_a, (*cycle_graphs)[0], "void projection_cycle_A(Node *p) { read p->marker; projection_cycle_B(p); }"},
+        {function_b, (*cycle_graphs)[1], "void projection_cycle_B(Node *p) { read p->marker; projection_cycle_C(p); }"},
+        {function_c, (*cycle_graphs)[2], "void projection_cycle_C(Node *p) { read p->marker; projection_cycle_A(p); }"},
+    };
+    verify_semantic_reports(
+        *global_dfg, "RegularTypeGraphTransitiveCycleSafeFieldProjection",
+        "Three functions form the recursive call cycle A -> B -> C -> A. Each reads a local marker and forwards "
+        "the same receiver. A field observed in C must be visible in B and then A through two distinct callsite "
+        "views, while the recursive SCC boundary prevents a third lap. The report keeps each view connected to "
+        "the original machine LOAD and labels its immediate call provenance.",
+        report_functions, model,
+        {"Function C's original marker LOAD is projected through B into A with one provenance link per callsite.",
+         "All caller views retain the original C operation, object-relative offset, and weakest route certainty.",
+         "Snapshot serialization preserves the complete ordered chain and reload validates every call boundary.",
+         "The regular type graph resolves the outer view to the root machine operation and preserves its original context when present."},
+        {"Projected field rows are contextual views; they do not fabricate additional machine LOAD operations."},
+        {"Do not conjoin independent function-local guard predicates or circulate contextual rows around a call SCC."},
+        {}, {}, {}, std::numeric_limits<std::size_t>::max(), {}, true);
+}
+
 } // namespace recode::services::class_recovery::regular_type_graph_tests

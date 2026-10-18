@@ -384,11 +384,11 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of the callee's field. The caller invocation context and the callee field's local guard context are printed separately because their function-local predicates are not one conjunction. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
+Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
 
-| Callee field observation and local guard | Caller field view | Call binding | Invocation context |
+| Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| late_may_target_mutator_B O2 / G0 +0x0 / 4 bytes / source guard C0 `true` | — | late_may_target_driver O8 -> late_may_target_mutator_B O2 | C10 / late_may_target_driver / `callsite(psm-function-sha256-v1-8d8c10fdb7ced5cb839957e44b3260040252fdb8945d811c21fbae57eb0a6324,op=13) && (unknown(widened:(true && value:v3[unique:slot1:4] == const:1:4)))` |
+| field #0 / local observation / late_may_target_mutator_B / G0 +0x0 / 4 bytes / operation late_may_target_mutator_B O2 / original guard C0 `true` | — | late_may_target_driver O8 -> late_may_target_mutator_B O2 | C10 / late_may_target_driver / `callsite(psm-function-sha256-v1-8d8c10fdb7ced5cb839957e44b3260040252fdb8945d811c21fbae57eb0a6324,op=13) && (unknown(widened:(true && value:v3[unique:slot1:4] == const:1:4)))` |
 
 ## Typed guard atoms
 

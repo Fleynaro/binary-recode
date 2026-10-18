@@ -186,8 +186,8 @@ Content interpretations are machine-use candidates attached to the field's logic
 | G0 | 8 | 4 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
 | G1 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G2 | -16 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | may | machine observation |
-| G2 | -16 | 4 bytes | whole access |  | write | unknown (no typed use) | `true` | may | field #0 / source guard context C0 `true` via call O5 / actual O5 / delta -24 |
-| G12 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #1 / source guard context C0 `true` via call O5 / actual O4 / delta 0 |
+| G2 | -16 | 4 bytes | whole access |  | write | unknown (no typed use) | `true` | may | prior row #0 / original machine field #0 / source guard context C0 `true` via call O5 / actual O5 / delta -24 |
+| G12 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #1 / original machine field #1 / source guard context C0 `true` via call O5 / actual O4 / delta 0 |
 
 ## Observed layout-shape candidates
 
@@ -309,12 +309,12 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of the callee's field. The caller invocation context and the callee field's local guard context are printed separately because their function-local predicates are not one conjunction. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
+Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
 
-| Callee field observation and local guard | Caller field view | Call binding | Invocation context |
+| Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| hidden_sret_receiver_callee O2 / G0 +0x8 / 4 bytes / source guard C0 `true` | hidden_sret_receiver_caller / G2 -0x10 / 4 bytes (delta -0x18, may) | hidden_sret_receiver_caller O5 -> hidden_sret_receiver_callee O5 | C2 / hidden_sret_receiver_caller / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` |
-| hidden_sret_receiver_callee O4 / G1 +0x20 / 4 bytes / source guard C0 `true` | hidden_sret_receiver_caller / G12 +0x20 / 4 bytes (delta +0x0, may) | hidden_sret_receiver_caller O4 -> hidden_sret_receiver_callee O9 | C2 / hidden_sret_receiver_caller / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` |
+| field #0 / local observation / hidden_sret_receiver_callee / G0 +0x8 / 4 bytes / operation hidden_sret_receiver_callee O2 / original guard C0 `true` | field #3 / hidden_sret_receiver_caller / G2 -0x10 / 4 bytes (delta -0x18, may) | hidden_sret_receiver_caller O5 -> hidden_sret_receiver_callee O5 | C2 / hidden_sret_receiver_caller / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` |
+| field #1 / local observation / hidden_sret_receiver_callee / G1 +0x20 / 4 bytes / operation hidden_sret_receiver_callee O4 / original guard C0 `true` | field #4 / hidden_sret_receiver_caller / G12 +0x20 / 4 bytes (delta +0x0, may) | hidden_sret_receiver_caller O4 -> hidden_sret_receiver_callee O9 | C2 / hidden_sret_receiver_caller / `callsite(psm-function-sha256-v1-5ae66da149b332ab4bab47f2ebfe7e96bc709c24f8857a476eed937e1d9589ff,op=5) && (true)` |
 
 ## Typed guard atoms
 

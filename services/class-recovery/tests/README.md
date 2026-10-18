@@ -159,7 +159,12 @@ documentation-only oracles and are never passed to the analyzer.
   and helper contexts remain separate while the graph attaches the helper's exact local pointee-use route. A synthetic
   sibling-edge case confirms that identical guard display text cannot bypass typed CFG-edge matching; see the paired
   [semantic-model report](reports/semantic_model/RegularTypeGraphGuardedSharedHelperProjection.md) and
-  [raw Global DFG report](reports/global_dfg/control_flow/RegularTypeGraphGuardedSharedHelperProjection.md).
+  [raw Global DFG report](reports/global_dfg/control_flow/RegularTypeGraphGuardedSharedHelperProjection.md). A
+  three-function A -> B -> C -> A fixture then verifies that a field view crosses two callsites, keeps one ordered
+  provenance link per hop, survives snapshot reload, and stops when a projected row re-enters its recursive call SCC;
+  its paired reports are
+  [semantic](reports/semantic_model/RegularTypeGraphTransitiveCycleSafeFieldProjection.md) and
+  [raw Global DFG](reports/global_dfg/interprocedural/RegularTypeGraphTransitiveCycleSafeFieldProjection.md).
 - [class_recovery_dispatch_integration_tests.cppm](class_recovery_dispatch_integration_tests.cppm) verifies a
   covariant pointer return through a secondary-base thunk. The non-null path receives the `+0x10` view adjustment,
   the null path reaches the merge unchanged, and the caller's `+0x08` field read is traced from the thunk result.

@@ -152,8 +152,8 @@ Content interpretations are machine-use candidates attached to the field's logic
 | Owner | Byte offset | Physical width | Logical bits | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | 16 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
-| G2 | 16 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #0 / source guard context C0 `true` via call O5 / actual O6 / delta 0 |
-| G8 | 16 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #0 / source guard context C0 `true` via call O2 / actual O4 / delta 0 |
+| G2 | 16 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #0 / original machine field #0 / source guard context C0 `true` via call O5 / actual O6 / delta 0 |
+| G8 | 16 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #0 / original machine field #0 / source guard context C0 `true` via call O2 / actual O4 / delta 0 |
 
 ## Observed layout-shape candidates
 
@@ -219,12 +219,12 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of the callee's field. The caller invocation context and the callee field's local guard context are printed separately because their function-local predicates are not one conjunction. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
+Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
 
-| Callee field observation and local guard | Caller field view | Call binding | Invocation context |
+| Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| pointer_touching_callee O2 / G0 +0x10 / 4 bytes / source guard C0 `true` | repeated_callsite_caller / G8 +0x10 / 4 bytes (delta +0x0, may) | repeated_callsite_caller O4 -> pointer_touching_callee O4 | C1 / repeated_callsite_caller / `callsite(psm-function-sha256-v1-6349acd3fe736d0e87c902f8222be601b84048c436ad0a51bc83c811192cf12e,op=2) && (true)` |
-| pointer_touching_callee O2 / G0 +0x10 / 4 bytes / source guard C0 `true` | repeated_callsite_caller / G2 +0x10 / 4 bytes (delta +0x0, may) | repeated_callsite_caller O6 -> pointer_touching_callee O4 | C3 / repeated_callsite_caller / `callsite(psm-function-sha256-v1-6349acd3fe736d0e87c902f8222be601b84048c436ad0a51bc83c811192cf12e,op=5) && (true)` |
+| field #0 / local observation / pointer_touching_callee / G0 +0x10 / 4 bytes / operation pointer_touching_callee O2 / original guard C0 `true` | field #1 / repeated_callsite_caller / G8 +0x10 / 4 bytes (delta +0x0, may) | repeated_callsite_caller O4 -> pointer_touching_callee O4 | C1 / repeated_callsite_caller / `callsite(psm-function-sha256-v1-6349acd3fe736d0e87c902f8222be601b84048c436ad0a51bc83c811192cf12e,op=2) && (true)` |
+| field #0 / local observation / pointer_touching_callee / G0 +0x10 / 4 bytes / operation pointer_touching_callee O2 / original guard C0 `true` | field #2 / repeated_callsite_caller / G2 +0x10 / 4 bytes (delta +0x0, may) | repeated_callsite_caller O6 -> pointer_touching_callee O4 | C3 / repeated_callsite_caller / `callsite(psm-function-sha256-v1-6349acd3fe736d0e87c902f8222be601b84048c436ad0a51bc83c811192cf12e,op=5) && (true)` |
 
 ## Typed guard atoms
 

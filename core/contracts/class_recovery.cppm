@@ -1137,14 +1137,16 @@ struct SemanticFieldObservation final {
     bool is_write{};
     /// Stable client hypothesis identity; empty means this row is grounded only in machine observations.
     std::string user_hypothesis_id;
-    /// Original local field row when this observation is a callsite-qualified projection into a caller object view.
+    /// Immediate prior field row in the call-projection provenance chain. The first row points to an original local
+    /// observation; a projected source may itself be projected, so consumers can reconstruct every call boundary.
     std::optional<std::uint32_t> projection_source_field;
     /// Call operation that supplies the receiver view for this projected field observation.
     std::optional<std::uint32_t> projection_call_occurrence;
     /// Exact actual argument occurrence paired with the projected callee formal at this callsite.
     std::optional<std::uint32_t> projection_actual_occurrence;
-    /// Signed caller-side pointer displacement composed with the original field offset; zero is valid for an
-    /// unadjusted receiver and still records an exact callsite projection.
+    /// Signed caller-side pointer displacement composed with the immediate source row's offset; zero is valid for an
+    /// unadjusted receiver and still records an exact callsite projection. The full offset is accumulated by following
+    /// the prior-row chain to the original machine observation.
     std::optional<std::int64_t> projection_byte_displacement;
 };
 
@@ -2252,8 +2254,8 @@ struct SemanticRegularTypeGraphEdge final {
     std::optional<std::uint32_t> target_region_id;
     /// Context qualifying this field/target route, or UINT32_MAX when no context was recovered.
     std::uint32_t context_id{std::numeric_limits<std::uint32_t>::max()};
-    /// Local context of the original callee field when this edge represents a caller-side projection. It stays
-    /// separate from context_id because the two guards belong to different functions and are not one conjunction.
+    /// Local context of the original machine field reached through the projection chain. It stays separate from
+    /// context_id because caller and source guards belong to different functions and are not one conjunction.
     std::optional<std::uint32_t> projection_source_context_id;
     /// Conservative route certainty after combining field and points-to evidence.
     SemanticEvidenceStrength strength{SemanticEvidenceStrength::unknown};

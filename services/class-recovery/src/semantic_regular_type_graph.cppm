@@ -353,9 +353,19 @@ export [[nodiscard]] Result<SemanticRegularTypeGraph> build_regular_type_graph(
                 // function-local predicate identities.
                 if (field.projection_source_field && *field.projection_source_field < posting->row_index &&
                     *field.projection_source_field < model.fields.size()) {
-                    const auto source_context = model.fields[*field.projection_source_field].context_id;
-                    if (source_context != no_context)
-                        edge.projection_source_context_id = source_context;
+                    // A projected row can itself be projected. Source-side type-use facts remain attached to the
+                    // original machine observation, so follow the strictly decreasing provenance indexes to that
+                    // row instead of treating an intermediate caller context as the field's local guard.
+                    auto source_field_index = *field.projection_source_field;
+                    while (source_field_index < model.fields.size() &&
+                           model.fields[source_field_index].projection_source_field &&
+                           *model.fields[source_field_index].projection_source_field < source_field_index)
+                        source_field_index = *model.fields[source_field_index].projection_source_field;
+                    if (source_field_index < model.fields.size()) {
+                        const auto source_context = model.fields[source_field_index].context_id;
+                        if (source_context != no_context)
+                            edge.projection_source_context_id = source_context;
+                    }
                 }
                 edge.strength = strength;
                 edge.target_set_open = open;

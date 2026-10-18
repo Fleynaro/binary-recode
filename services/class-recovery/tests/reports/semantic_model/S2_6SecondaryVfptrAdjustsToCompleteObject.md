@@ -7,7 +7,7 @@ A complete object has primary and secondary vfptr locations at +0x00 and +0x10. 
 | Item | Value |
 |---|---|
 | Program identity | `S2.6_secondary_vfptr_rebases_this_to_complete_object` |
-| Model identity | `psm-model-sha256-v20-e4c7a27bc1b63bd342f105d97ea3d9214635db277b0e6998ea2b9a5611023e2c` |
+| Model identity | `psm-model-sha256-v20-b15267e65e7c5b8d92f22d81362a80a05445abab701c87b33a7ca9fe74ffe671` |
 | Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
@@ -16,7 +16,7 @@ A complete object has primary and secondary vfptr locations at +0x00 and +0x10. 
 | Memory accesses / transparent queries | 9 / 6 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 3 / 0 |
-| Relations / fields / type uses / frontiers | 59 / 11 / 63 / 11 |
+| Relations / fields / type uses / frontiers | 59 / 12 / 63 / 11 |
 | Source instructions / exact encodings / observed bytes | 28 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -402,13 +402,14 @@ Content interpretations are machine-use candidates attached to the field's logic
 | G1 | 32 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G2 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C2: true)<br/>data pointer (unspecified width, must, C2: true) | `true` | must | machine observation |
 | G2 | 0 | 8 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
-| G2 | 8 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #0 / source guard context C0 `true` via call O10 / actual O6 / delta 0 |
+| G2 | 8 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #0 / original machine field #0 / source guard context C0 `true` via call O10 / actual O6 / delta 0 |
 | G3 | 0 | 8 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
 | G4 | 0 | 8 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
 | G5 | 0 | 8 bytes | whole access |  | read | code pointer (unspecified width, must) | `true` | must | machine observation |
 | G6 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C2: true)<br/>data pointer (unspecified width, must, C2: true) | `true` | must | machine observation |
+| G6 | 16 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #10 / original machine field #1 / source guard context C1 `true` via call O15 / actual O10 / delta 0 |
 | G7 | 0 | 8 bytes | whole access |  | read | code pointer (unspecified width, must) | `true` | must | machine observation |
-| G11 | 16 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #1 / source guard context C1 `true` via call O3 / actual O2 / delta -16 |
+| G11 | 16 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #1 / original machine field #1 / source guard context C1 `true` via call O3 / actual O2 / delta -16 |
 
 ## Observed layout-shape candidates
 
@@ -418,11 +419,11 @@ Shapes deduplicate identical machine-observed slot signatures for downstream ana
 |---:|---|---:|---|---|---|
 | S0 | G0 | 1 | yes | +0x8/8B / R | F0 |
 | S1 | G1 | 1 | yes | +0x20/8B / R | F1 |
-| S2 | G2 | 2 | yes | +0x0/8B / RW / data pointer<br>+0x8/8B / R | F2, F5, F10 |
+| S2 | G2 | 2 | yes | +0x0/8B / RW / data pointer<br>+0x8/8B / R | F2, F5, F9 |
 | S3 | G3, G4 | 1 | no | +0x0/8B / W | F3, F4 |
 | S4 | G5, G7 | 1 | yes | +0x0/8B / R / code pointer | F6, F8 |
-| S5 | G6 | 1 | no | +0x0/8B / R / data pointer | F7 |
-| S6 | G11 | 1 | yes | +0x10/8B / R | F9 |
+| S5 | G6 | 2 | no | +0x0/8B / R / data pointer<br>+0x10/8B / R | F7, F11 |
+| S6 | G11 | 1 | yes | +0x10/8B / R | F10 |
 
 ## Object origin evidence
 
@@ -528,13 +529,13 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of the callee's field. The caller invocation context and the callee field's local guard context are printed separately because their function-local predicates are not one conjunction. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
+Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
 
-| Callee field observation and local guard | Caller field view | Call binding | Invocation context |
+| Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| primary_field_method O2 / G0 +0x8 / 8 bytes / source guard C0 `true` | complete_object_secondary_dispatch / G2 +0x8 / 8 bytes (delta +0x0, may) | complete_object_secondary_dispatch O6 -> primary_field_method O4 | C4 / complete_object_secondary_dispatch / `callsite(psm-function-sha256-v1-ef3fe26099a67a58305d5ebeb73bb89562f03de26b68cb28722cace4e99f49ce,op=10) && (true)` |
-| complete_object_health_method O2 / G1 +0x20 / 8 bytes / source guard C1 `true` | secondary_receiver_adjusting_thunk / G11 +0x10 / 8 bytes (delta -0x10, may) | secondary_receiver_adjusting_thunk O2 -> complete_object_health_method O4 | C3 / secondary_receiver_adjusting_thunk / `callsite(psm-function-sha256-v1-88659dc24c18a1b3f11e7e44faebdddfb7ab946ab0a0ed128289185ac0f24668,op=3) && (true)` |
-| complete_object_health_method O2 / G11 +0x10 / 8 bytes / source guard C3 `true` | — | complete_object_secondary_dispatch O10 -> secondary_receiver_adjusting_thunk O3 | C5 / complete_object_secondary_dispatch / `callsite(psm-function-sha256-v1-ef3fe26099a67a58305d5ebeb73bb89562f03de26b68cb28722cace4e99f49ce,op=15) && (true)` |
+| field #0 / local observation / primary_field_method / G0 +0x8 / 8 bytes / operation primary_field_method O2 / original guard C0 `true` | field #9 / complete_object_secondary_dispatch / G2 +0x8 / 8 bytes (delta +0x0, may) | complete_object_secondary_dispatch O6 -> primary_field_method O4 | C4 / complete_object_secondary_dispatch / `callsite(psm-function-sha256-v1-ef3fe26099a67a58305d5ebeb73bb89562f03de26b68cb28722cace4e99f49ce,op=10) && (true)` |
+| field #1 / local observation / complete_object_health_method / G1 +0x20 / 8 bytes / operation complete_object_health_method O2 / original guard C1 `true` | field #10 / secondary_receiver_adjusting_thunk / G11 +0x10 / 8 bytes (delta -0x10, may) | secondary_receiver_adjusting_thunk O2 -> complete_object_health_method O4 | C3 / secondary_receiver_adjusting_thunk / `callsite(psm-function-sha256-v1-88659dc24c18a1b3f11e7e44faebdddfb7ab946ab0a0ed128289185ac0f24668,op=3) && (true)` |
+| field #10 / immediate parent #1 / secondary_receiver_adjusting_thunk / G11 +0x10 / 8 bytes / operation complete_object_health_method O2 / original guard C1 `true` | field #11 / complete_object_secondary_dispatch / G6 +0x10 / 8 bytes (delta +0x0, may) | complete_object_secondary_dispatch O10 -> secondary_receiver_adjusting_thunk O3 | C5 / complete_object_secondary_dispatch / `callsite(psm-function-sha256-v1-ef3fe26099a67a58305d5ebeb73bb89562f03de26b68cb28722cace4e99f49ce,op=15) && (true)` |
 
 ## Typed guard atoms
 

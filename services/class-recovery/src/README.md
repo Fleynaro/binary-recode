@@ -40,11 +40,14 @@ semantic model.
   context/range coordinates when available. Before semantic quantity grouping, direct-call formals that are used as
   memory addresses seed a bounded call-input prepass so receiver arithmetic stays in the address domain; pointer views
   propagate across exact signed address steps without becoming same-object or exact-bit relations.
-  After local discriminator analysis, a unique full-width call binding can project an unguarded callee field through
-  exact copies and signed constant receiver adjustments into a caller-owned field row. The projection preserves the
-  original observation, actual argument occurrence, callsite, context, and weakest certainty. Guarded, computed,
-  affine-indexed, cyclic, and ambiguous routes are not projected by this bounded rule and remain visible as local
-  callee evidence for later solver stages.
+  After local discriminator analysis, a unique full-width call binding can project a callee field through exact copies
+  and signed constant receiver adjustments into a caller-owned field row. A bounded queue carries those contextual
+  views across multiple call boundaries while every row retains its immediate parent, callsite, actual argument,
+  invocation context, and weakest certainty; following the provenance chain reaches the original machine access and
+  its function-local guard. Iterative call-graph SCC analysis allows local evidence to cross one recursive-component
+  edge and prevents projected rows from circulating within that component. Computed, affine-indexed, cyclic-address,
+  and ambiguous receiver routes remain unprojected and visible as local evidence. Projection work and row counts are
+  bounded and reported through aggregate span attributes and explicit frontiers.
 - [semantic_type_constraints.cppm](semantic_type_constraints.cppm) propagates scalar, floating-point, pointer,
   code-pointer, vector, and aggregate machine-use interpretations across full-width exact transfers, PHI alternatives,
   matched call arguments/returns, and explicit callback bindings. Produced lower alternatives flow with the directed

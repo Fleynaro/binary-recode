@@ -288,10 +288,10 @@ Content interpretations are machine-use candidates attached to the field's logic
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | 8 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G1 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C1: true)<br/>data pointer (unspecified width, must, C1: true) | `true` | must | machine observation |
-| G1 | 8 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #0 / source guard context C0 `true` via call O6 / actual O1 / delta 0 |
+| G1 | 8 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #0 / original machine field #0 / source guard context C0 `true` via call O6 / actual O1 / delta 0 |
 | G2 | 8 | 8 bytes | whole access |  | read | code pointer (unspecified width, must) | `true` | must | machine observation |
 | G3 | 0 | 8 bytes | whole access |  | read | code pointer (unspecified width, must) | `true` | must | machine observation |
-| G3 | 8 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #0 / source guard context C0 `true` via call O4 / actual O1 / delta 0 |
+| G3 | 8 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #0 / original machine field #0 / source guard context C0 `true` via call O4 / actual O1 / delta 0 |
 
 ## Observed layout-shape candidates
 
@@ -376,12 +376,12 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of the callee's field. The caller invocation context and the callee field's local guard context are printed separately because their function-local predicates are not one conjunction. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
+Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
 
-| Callee field observation and local guard | Caller field view | Call binding | Invocation context |
+| Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| shared_handler_machine O2 / G0 +0x8 / 8 bytes / source guard C0 `true` | virtual_slot_dispatch_machine / G1 +0x8 / 8 bytes (delta +0x0, may) | virtual_slot_dispatch_machine O1 -> shared_handler_machine O3 | C3 / virtual_slot_dispatch_machine / `callsite(psm-function-sha256-v1-8af04566eb6637457723a95036a2b46be008e56104c61acfbd0670166ca3e8c8,op=6) && (true)` |
-| shared_handler_machine O2 / G0 +0x8 / 8 bytes / source guard C0 `true` | ordinary_callback_dispatch_machine / G3 +0x8 / 8 bytes (delta +0x0, may) | ordinary_callback_dispatch_machine O1 -> shared_handler_machine O3 | C4 / ordinary_callback_dispatch_machine / `callsite(psm-function-sha256-v1-d430f3d40675d9c8fd1fbe66ac1e91d5864caea2b4ac0ab0a152c4e71376248c,op=4) && (true)` |
+| field #0 / local observation / shared_handler_machine / G0 +0x8 / 8 bytes / operation shared_handler_machine O2 / original guard C0 `true` | field #4 / virtual_slot_dispatch_machine / G1 +0x8 / 8 bytes (delta +0x0, may) | virtual_slot_dispatch_machine O1 -> shared_handler_machine O3 | C3 / virtual_slot_dispatch_machine / `callsite(psm-function-sha256-v1-8af04566eb6637457723a95036a2b46be008e56104c61acfbd0670166ca3e8c8,op=6) && (true)` |
+| field #0 / local observation / shared_handler_machine / G0 +0x8 / 8 bytes / operation shared_handler_machine O2 / original guard C0 `true` | field #5 / ordinary_callback_dispatch_machine / G3 +0x8 / 8 bytes (delta +0x0, may) | ordinary_callback_dispatch_machine O1 -> shared_handler_machine O3 | C4 / ordinary_callback_dispatch_machine / `callsite(psm-function-sha256-v1-d430f3d40675d9c8fd1fbe66ac1e91d5864caea2b4ac0ab0a152c4e71376248c,op=4) && (true)` |
 
 ## Typed guard atoms
 

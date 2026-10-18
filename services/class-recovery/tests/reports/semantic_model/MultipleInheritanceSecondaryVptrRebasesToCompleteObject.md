@@ -7,7 +7,7 @@ A fixed machine-image object has a primary vptr at +0x00 and a secondary vptr at
 | Item | Value |
 |---|---|
 | Program identity | `multiple-inheritance-secondary-vptr-v1` |
-| Model identity | `psm-model-sha256-v20-b8c3db2c5f6c84a8bff37bb92db6cfc14e52da9eddd706b27ec01d331e54acfa` |
+| Model identity | `psm-model-sha256-v20-c21910b3b8de42239cd7af40b2d4520771299eace3f1e4c8510e76a0dcdf0694` |
 | Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 6 |
 | Global DFG machine-data epoch | 1 |
@@ -16,7 +16,7 @@ A fixed machine-image object has a primary vptr at +0x00 and a secondary vptr at
 | Memory accesses / transparent queries | 6 / 0 |
 | Current memory-state facts | 0 |
 | Call input / return queries | 3 / 0 |
-| Relations / fields / type uses / frontiers | 55 / 8 / 45 / 2 |
+| Relations / fields / type uses / frontiers | 55 / 9 / 45 / 2 |
 | Source instructions / exact encodings / observed bytes | 20 / 0 / 0 B |
 | Source-body ranges / complete function encodings | 0 / 0 |
 
@@ -418,12 +418,13 @@ Content interpretations are machine-use candidates attached to the field's logic
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | 8 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G1 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C1: true)<br/>data pointer (unspecified width, must, C1: true) | `true` | must | machine observation |
-| G1 | 8 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #0 / source guard context C0 `true` via call O5 / actual O1 / delta 0 |
+| G1 | 8 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #0 / original machine field #0 / source guard context C0 `true` via call O5 / actual O1 / delta 0 |
 | G2 | 0 | 8 bytes | whole access |  | read | code pointer (unspecified width, must) | `true` | must | machine observation |
 | G3 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C2: true)<br/>data pointer (unspecified width, must, C2: true) | `true` | must | machine observation |
+| G3 | 16 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #7 / original machine field #5 / source guard context C3 `true` via call O5 / actual O1 / delta 0 |
 | G4 | 0 | 8 bytes | whole access |  | read | code pointer (unspecified width, must) | `true` | must | machine observation |
 | G5 | 32 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
-| G8 | 16 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #5 / source guard context C3 `true` via call O3 / actual O2 / delta -16 |
+| G8 | 16 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #5 / original machine field #5 / source guard context C3 `true` via call O3 / actual O2 / delta -16 |
 
 ## Observed layout-shape candidates
 
@@ -432,11 +433,11 @@ Shapes deduplicate identical machine-observed slot signatures for downstream ana
 | Shape | Member object views | Slots | All members free of known frontiers | Observed slots | Supporting field rows |
 |---:|---|---:|---|---|---|
 | S0 | G0 | 1 | yes | +0x8/8B / R | F0 |
-| S1 | G1 | 2 | yes | +0x0/8B / R / data pointer<br>+0x8/8B / R | F1, F7 |
+| S1 | G1 | 2 | yes | +0x0/8B / R / data pointer<br>+0x8/8B / R | F1, F6 |
 | S2 | G2, G4 | 1 | yes | +0x0/8B / R / code pointer | F2, F4 |
-| S3 | G3 | 1 | yes | +0x0/8B / R / data pointer | F3 |
+| S3 | G3 | 2 | yes | +0x0/8B / R / data pointer<br>+0x10/8B / R | F3, F8 |
 | S4 | G5 | 1 | yes | +0x20/8B / R | F5 |
-| S5 | G8 | 1 | yes | +0x10/8B / R | F6 |
+| S5 | G8 | 1 | yes | +0x10/8B / R | F7 |
 
 ## Object origin evidence
 
@@ -522,13 +523,13 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of the callee's field. The caller invocation context and the callee field's local guard context are printed separately because their function-local predicates are not one conjunction. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
+Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
 
-| Callee field observation and local guard | Caller field view | Call binding | Invocation context |
+| Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| mi_get_id O2 / G0 +0x8 / 8 bytes / source guard C0 `true` | mi_primary_virtual_call / G1 +0x8 / 8 bytes (delta +0x0, may) | mi_primary_virtual_call O1 -> mi_get_id O4 | C5 / mi_primary_virtual_call / `callsite(psm-function-sha256-v1-6b6caf06e8af9af6cba9f625ae10bc632ff7c8c5cb70e1f8b78a9d9df56489ee,op=5) && (true)` |
-| mi_get_health O2 / G5 +0x20 / 8 bytes / source guard C3 `true` | mi_secondary_get_health_thunk / G8 +0x10 / 8 bytes (delta -0x10, may) | mi_secondary_get_health_thunk O2 -> mi_get_health O4 | C4 / mi_secondary_get_health_thunk / `callsite(psm-function-sha256-v1-21fc6299587fd2e2d39ee71cf9ee7f3d42994888d62f74b48be0de8932d3b1bd,op=3) && (true)` |
-| mi_get_health O2 / G8 +0x10 / 8 bytes / source guard C4 `true` | — | mi_secondary_virtual_call O1 -> mi_secondary_get_health_thunk O3 | C6 / mi_secondary_virtual_call / `callsite(psm-function-sha256-v1-ef75886bb44ed6293b846147ecc2392b602264e4f1dff8ac3798eaf05da321f8,op=5) && (true)` |
+| field #0 / local observation / mi_get_id / G0 +0x8 / 8 bytes / operation mi_get_id O2 / original guard C0 `true` | field #6 / mi_primary_virtual_call / G1 +0x8 / 8 bytes (delta +0x0, may) | mi_primary_virtual_call O1 -> mi_get_id O4 | C5 / mi_primary_virtual_call / `callsite(psm-function-sha256-v1-6b6caf06e8af9af6cba9f625ae10bc632ff7c8c5cb70e1f8b78a9d9df56489ee,op=5) && (true)` |
+| field #5 / local observation / mi_get_health / G5 +0x20 / 8 bytes / operation mi_get_health O2 / original guard C3 `true` | field #7 / mi_secondary_get_health_thunk / G8 +0x10 / 8 bytes (delta -0x10, may) | mi_secondary_get_health_thunk O2 -> mi_get_health O4 | C4 / mi_secondary_get_health_thunk / `callsite(psm-function-sha256-v1-21fc6299587fd2e2d39ee71cf9ee7f3d42994888d62f74b48be0de8932d3b1bd,op=3) && (true)` |
+| field #7 / immediate parent #5 / mi_secondary_get_health_thunk / G8 +0x10 / 8 bytes / operation mi_get_health O2 / original guard C3 `true` | field #8 / mi_secondary_virtual_call / G3 +0x10 / 8 bytes (delta +0x0, may) | mi_secondary_virtual_call O1 -> mi_secondary_get_health_thunk O3 | C6 / mi_secondary_virtual_call / `callsite(psm-function-sha256-v1-ef75886bb44ed6293b846147ecc2392b602264e4f1dff8ac3798eaf05da321f8,op=5) && (true)` |
 
 ## Typed guard atoms
 

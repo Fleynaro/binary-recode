@@ -10355,16 +10355,29 @@ public:
             }
         }
 
-        // Materialize exact constant-adjustor field views after local discriminator analysis. The caller invocation
-        // and callee guard remain separate provenance scopes through projection_source_field; combining their
-        // contexts would mix function-local branch identities and could turn alternatives into conjunctions.
-        // Keeping this projection late also prevents cross-function rows from contaminating caller-local address work.
+        // Materialize exact constant-adjustor field views after local discriminator analysis. A bounded worklist lets
+        // a view cross several call boundaries while keeping the original machine observation and every immediate
+        // callsite in a durable provenance chain. Caller invocation and source guard contexts remain separate because
+        // they belong to different function-local predicate scopes.
         telemetry::Span projection_span{"class_recovery.field_projection", telemetry::current_operation_id(),
                                          telemetry::SpanKind::internal, "class_recovery"};
         const auto local_field_count = model->fields.size();
         std::set<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::int64_t>>
             projected_field_keys;
         std::map<std::uint32_t, std::vector<std::uint32_t>> eligible_fields_by_formal;
+        std::map<std::uint32_t, std::vector<std::uint32_t>> projection_bindings_by_formal;
+        struct FieldProjectionWorkItem final {
+            /// Relation-table row that binds a caller actual to the current callee view.
+            std::uint32_t binding_relation_index{};
+            /// Existing field row whose current owner view is the binding's callee.
+            std::uint32_t source_field_index{};
+        };
+        std::vector<FieldProjectionWorkItem> projection_worklist;
+        std::set<std::pair<std::uint32_t, std::uint32_t>> scheduled_projection_work;
+        std::vector<std::uint32_t> projection_hops_by_field(local_field_count, 0U);
+        std::vector<std::uint32_t> projection_scc_hops_by_field(local_field_count, 0U);
+        std::vector<std::uint32_t> original_field_by_projection(local_field_count);
+        std::iota(original_field_by_projection.begin(), original_field_by_projection.end(), 0U);
         std::uint64_t projection_binding_count{};
         std::uint64_t projection_walk_state_count{};
         std::uint64_t projection_candidate_field_count{};
@@ -10374,6 +10387,94 @@ public:
         std::uint64_t eligible_guarded_callee_field_count{};
         std::uint64_t projected_guarded_field_count{};
         std::uint64_t projected_zero_adjustor_field_count{};
+        std::uint64_t projected_transitive_field_count{};
+        std::uint64_t recursive_projection_route_count{};
+        std::uint32_t maximum_projection_hops{};
+
+        // Calls among recursive functions form one SCC. A local observation may cross one edge inside that SCC, then
+        // its projected view may leave the SCC, but projected rows cannot circulate inside it indefinitely. The
+        // condensation graph is acyclic, so this local rule bounds recursive routes without copying full call paths.
+        const auto function_count = model->functions.size();
+        std::vector<std::vector<std::uint32_t>> call_adjacency(function_count);
+        std::vector<std::vector<std::uint32_t>> reverse_call_adjacency(function_count);
+        std::vector<bool> recursive_self_edge(function_count, false);
+        for (const auto& relation : model->relations) {
+            if (relation.kind != SemanticRelationKind::call_argument || !relation.boundary_occurrence ||
+                relation.boundary_occurrence.value() >= model->occurrences.size() ||
+                relation.destination_occurrence >= model->occurrences.size())
+                continue;
+            const auto caller = model->occurrences[*relation.boundary_occurrence].function_index;
+            const auto callee = model->occurrences[relation.destination_occurrence].function_index;
+            if (caller >= function_count || callee >= function_count)
+                continue;
+            call_adjacency[caller].push_back(callee);
+            reverse_call_adjacency[callee].push_back(caller);
+            recursive_self_edge[caller] = recursive_self_edge[caller] || caller == callee;
+        }
+        for (auto& neighbors : call_adjacency) {
+            std::ranges::sort(neighbors);
+            neighbors.erase(std::unique(neighbors.begin(), neighbors.end()), neighbors.end());
+        }
+        for (auto& neighbors : reverse_call_adjacency) {
+            std::ranges::sort(neighbors);
+            neighbors.erase(std::unique(neighbors.begin(), neighbors.end()), neighbors.end());
+        }
+        std::vector<bool> visited_call_functions(function_count, false);
+        std::vector<std::uint32_t> call_finish_order;
+        call_finish_order.reserve(function_count);
+        for (std::uint32_t start = 0U; start < function_count; ++start) {
+            if (visited_call_functions[start])
+                continue;
+            visited_call_functions[start] = true;
+            std::vector<std::pair<std::uint32_t, std::size_t>> pending_call_nodes{{start, 0U}};
+            while (!pending_call_nodes.empty()) {
+                auto& [current, next_neighbor] = pending_call_nodes.back();
+                if (next_neighbor < call_adjacency[current].size()) {
+                    const auto next = call_adjacency[current][next_neighbor++];
+                    if (!visited_call_functions[next]) {
+                        visited_call_functions[next] = true;
+                        pending_call_nodes.emplace_back(next, 0U);
+                    }
+                    continue;
+                }
+                call_finish_order.push_back(current);
+                pending_call_nodes.pop_back();
+            }
+        }
+        constexpr auto no_call_component = std::numeric_limits<std::uint32_t>::max();
+        std::vector<std::uint32_t> call_component_by_function(function_count, no_call_component);
+        std::vector<std::uint32_t> call_component_sizes;
+        for (auto finish = call_finish_order.rbegin(); finish != call_finish_order.rend(); ++finish) {
+            if (call_component_by_function[*finish] != no_call_component)
+                continue;
+            const auto component = static_cast<std::uint32_t>(call_component_sizes.size());
+            call_component_sizes.push_back(0U);
+            std::vector<std::uint32_t> pending_reverse_calls{*finish};
+            call_component_by_function[*finish] = component;
+            while (!pending_reverse_calls.empty()) {
+                const auto current = pending_reverse_calls.back();
+                pending_reverse_calls.pop_back();
+                ++call_component_sizes[component];
+                for (const auto previous : reverse_call_adjacency[current]) {
+                    if (call_component_by_function[previous] != no_call_component)
+                        continue;
+                    call_component_by_function[previous] = component;
+                    pending_reverse_calls.push_back(previous);
+                }
+            }
+        }
+        std::uint64_t recursive_call_component_count{};
+        for (std::uint32_t function = 0U; function < function_count; ++function) {
+            const auto component = call_component_by_function[function];
+            if (component != no_call_component &&
+                (call_component_sizes[component] > 1U || recursive_self_edge[function]))
+                ++recursive_call_component_count;
+        }
+        projection_span.attribute("class_recovery.call_component_count",
+                                  static_cast<std::int64_t>(call_component_sizes.size()));
+        projection_span.attribute("class_recovery.recursive_call_component_function_count",
+                                  static_cast<std::int64_t>(recursive_call_component_count));
+
         for (std::uint32_t field_index = 0U; field_index < local_field_count; ++field_index) {
             const auto& field = model->fields[field_index];
             if (field.owner_group >= model->object_groups.size() || !field.address_terms.empty())
@@ -10406,12 +10507,17 @@ public:
                 address_incoming[edge.destination_occurrence].push_back(&edge);
             }
         }
-        for (const auto& binding : model->relations) {
-            if (projection_budget_exhausted)
-                break;
+        std::map<std::uint32_t, std::uint32_t> pointer_width_by_formal;
+        for (const auto& evidence : model->type_evidence)
+            if (evidence.subject_occurrence < model->occurrences.size() &&
+                evidence.kind == SemanticTypeKind::data_pointer && evidence.bit_width != 0U)
+                pointer_width_by_formal.try_emplace(evidence.subject_occurrence, evidence.bit_width);
+        for (std::uint32_t relation_index = 0U; relation_index < model->relations.size(); ++relation_index) {
+            const auto& binding = model->relations[relation_index];
             if (binding.kind != SemanticRelationKind::call_argument ||
                 (binding.strength != SemanticEvidenceStrength::must &&
                  binding.strength != SemanticEvidenceStrength::may) || !binding.boundary_occurrence ||
+                *binding.boundary_occurrence >= model->occurrences.size() ||
                 binding.context_id >= model->contexts.size() ||
                 binding.source_occurrence >= model->occurrences.size() ||
                 binding.destination_occurrence >= model->occurrences.size() ||
@@ -10420,16 +10526,62 @@ public:
                 binding.source_bits->end_bit == 0U ||
                 binding.source_bits->end_bit != binding.destination_bits->end_bit)
                 continue;
-            const auto candidate_fields = eligible_fields_by_formal.find(binding.destination_occurrence);
-            if (candidate_fields == eligible_fields_by_formal.end())
+            const auto pointer_width = pointer_width_by_formal.find(binding.destination_occurrence);
+            if (pointer_width == pointer_width_by_formal.end() ||
+                binding.destination_bits->end_bit != pointer_width->second)
                 continue;
-            const auto pointer_evidence = std::ranges::find_if(model->type_evidence, [&](const auto& evidence) {
-                return evidence.subject_occurrence == binding.destination_occurrence &&
-                       evidence.kind == SemanticTypeKind::data_pointer && evidence.bit_width != 0U;
-            });
-            if (pointer_evidence == model->type_evidence.end() ||
-                binding.destination_bits->end_bit != pointer_evidence->bit_width)
+            projection_bindings_by_formal[binding.destination_occurrence].push_back(relation_index);
+        }
+        /// Schedules a distinct field-row/call-binding pair without allowing the pending frontier to exceed policy.
+        /// @param binding_index Relation-table row that may rebase one receiver view.
+        /// @param source_field_index Field row currently owned by the binding's destination formal.
+        /// @return True when the pair was already queued or was added within the work bound.
+        /// @sideeffects Marks the model partial and records one frontier if queue growth reaches the work budget.
+        const auto schedule_projection = [&](std::uint32_t binding_index, std::uint32_t source_field_index) {
+            const auto key = std::pair{binding_index, source_field_index};
+            if (scheduled_projection_work.contains(key))
+                return true;
+            if (scheduled_projection_work.size() >= policy.maximum_work_items) {
+                if (!projection_budget_exhausted) {
+                    const auto boundary = binding_index < model->relations.size()
+                                              ? model->relations[binding_index].boundary_occurrence
+                                              : std::nullopt;
+                    model->complete = false;
+                    model->frontiers.push_back(SemanticFrontier{
+                        "interprocedural_field_projection_budget", boundary, std::nullopt,
+                        "The bounded field-projection queue reached its work-item limit before every call route was scheduled."});
+                }
+                projection_budget_exhausted = true;
+                return false;
+            }
+            scheduled_projection_work.insert(key);
+            projection_worklist.push_back({binding_index, source_field_index});
+            return true;
+        };
+        for (const auto& [formal, fields] : eligible_fields_by_formal) {
+            const auto bindings = projection_bindings_by_formal.find(formal);
+            if (bindings == projection_bindings_by_formal.end())
                 continue;
+            for (const auto field_index : fields)
+                for (const auto binding_index : bindings->second)
+                    if (!schedule_projection(binding_index, field_index))
+                        break;
+            if (projection_budget_exhausted)
+                break;
+        }
+
+        for (std::size_t work_index = 0U; work_index < projection_worklist.size(); ++work_index) {
+            if (projection_budget_exhausted)
+                break;
+            const auto item = projection_worklist[work_index];
+            if (item.binding_relation_index >= model->relations.size() ||
+                item.source_field_index >= model->fields.size())
+                continue;
+            const auto& binding = model->relations[item.binding_relation_index];
+            const auto field_index = item.source_field_index;
+            // Copy this row before appending: model.fields can reallocate as the transitive queue grows.
+            const auto field = model->fields[field_index];
+            ++projection_candidate_field_count;
             if (++field_projection_work_items > policy.maximum_work_items) {
                 projection_budget_exhausted = true;
                 model->complete = false;
@@ -10443,6 +10595,29 @@ public:
             const auto callee_function = model->occurrences[binding.destination_occurrence].function_index;
             if (caller_function == callee_function)
                 continue;
+            if (field.owner_group >= model->object_groups.size() ||
+                std::ranges::find(model->object_groups[field.owner_group].root_occurrences,
+                                  binding.destination_occurrence) ==
+                    model->object_groups[field.owner_group].root_occurrences.end())
+                continue;
+            // A recursive component can contain several useful call boundaries. Preserve every simple component path
+            // up to |SCC|-1 edges, which is enough to reach any member from a local observation, then cut another lap.
+            // The condensed call graph is acyclic, so component-hop state only needs to reset when a route leaves one.
+            const auto caller_component = caller_function < call_component_by_function.size()
+                                              ? call_component_by_function[caller_function]
+                                              : no_call_component;
+            const auto callee_component = callee_function < call_component_by_function.size()
+                                              ? call_component_by_function[callee_function]
+                                              : no_call_component;
+            const bool remains_in_recursive_component = caller_component != no_call_component &&
+                caller_component == callee_component && call_component_sizes[caller_component] > 1U;
+            if (remains_in_recursive_component) {
+                const auto simple_path_edge_limit = call_component_sizes[caller_component] - 1U;
+                if (projection_scc_hops_by_field[field_index] >= simple_path_edge_limit) {
+                    ++recursive_projection_route_count;
+                    continue;
+                }
+            }
 
             // Walk only exact local copies and the address steps attached to this call alternative. Different roots or
             // deltas mean the invocation is ambiguous, so no caller-relative field is published for that route.
@@ -10496,8 +10671,8 @@ public:
                     for (const auto* edge : found->second) {
                         if (model->occurrences[edge->source_occurrence].function_index == caller_function &&
                             edge->source_bits->begin_bit == 0U && edge->destination_bits->begin_bit == 0U &&
-                            edge->source_bits->end_bit == pointer_evidence->bit_width &&
-                            edge->destination_bits->end_bit == pointer_evidence->bit_width)
+                            edge->source_bits->end_bit == pointer_width_by_formal.at(binding.destination_occurrence) &&
+                            edge->destination_bits->end_bit == pointer_width_by_formal.at(binding.destination_occurrence))
                             enqueue_parent(*edge, state.displacement);
                     }
                 }
@@ -10554,53 +10729,72 @@ public:
             if (!caller_group_id)
                 continue;
 
-            for (const auto field_index : candidate_fields->second) {
-                const auto& field = model->fields[field_index];
-                ++projection_candidate_field_count;
-                const auto& callee_owner = model->object_groups[field.owner_group];
-                if (field.projection_source_field ||
-                    std::ranges::find(callee_owner.root_occurrences, binding.destination_occurrence) ==
-                        callee_owner.root_occurrences.end() ||
-                    model->occurrences[field.operation_occurrence].function_index != callee_function)
+            const auto rebased_offset = checked_add(caller_displacement, field.byte_offset);
+            if (!rebased_offset)
+                continue;
+            const auto key = std::tuple{field_index, *caller_group_id, *binding.boundary_occurrence,
+                                        binding.context_id, binding.source_occurrence, caller_displacement};
+            if (!projected_field_keys.insert(key).second)
+                continue;
+            if (model->fields.size() >= policy.maximum_field_observations ||
+                model->fields.size() >= std::numeric_limits<std::uint32_t>::max()) {
+                projection_budget_exhausted = true;
+                model->complete = false;
+                model->frontiers.push_back(SemanticFrontier{
+                    "interprocedural_field_projection_budget", *binding.boundary_occurrence, *caller_group_id,
+                    "The field-observation budget ended before every exact adjustor view could be projected."});
+                break;
+            }
+            auto projected = field;
+            projected.owner_group = *caller_group_id;
+            projected.byte_offset = *rebased_offset;
+            projected.context_id = binding.context_id;
+            projected.guard = binding.guard;
+            // The strength enum is ordered strongest-to-weakest, so max prevents a projection from exceeding
+            // either the source row's certainty or the current callsite's receiver-binding evidence.
+            projected.strength = static_cast<SemanticEvidenceStrength>(std::max(
+                std::to_underlying(field.strength), std::to_underlying(binding.strength)));
+            projected.projection_source_field = field_index;
+            projected.projection_call_occurrence = *binding.boundary_occurrence;
+            projected.projection_actual_occurrence = binding.source_occurrence;
+            projected.projection_byte_displacement = caller_displacement;
+            const bool source_field_is_guarded =
+                original_field_by_projection[field_index] < model->fields.size() &&
+                model->fields[original_field_by_projection[field_index]].guard != "true";
+            const auto projected_index = static_cast<std::uint32_t>(model->fields.size());
+            const auto projection_hops = projection_hops_by_field[field_index] + 1U;
+            const auto projection_scc_hops = remains_in_recursive_component
+                ? projection_scc_hops_by_field[field_index] + 1U
+                : 0U;
+            const auto original_field = original_field_by_projection[field_index];
+            model->fields.push_back(std::move(projected));
+            projection_hops_by_field.push_back(projection_hops);
+            projection_scc_hops_by_field.push_back(projection_scc_hops);
+            original_field_by_projection.push_back(original_field);
+            model->object_groups[*caller_group_id].field_indexes.push_back(projected_index);
+            ++interprocedural_field_projection_count;
+            maximum_projection_hops = std::max(maximum_projection_hops, projection_hops);
+            if (projection_hops > 1U)
+                ++projected_transitive_field_count;
+            if (source_field_is_guarded)
+                ++projected_guarded_field_count;
+            if (caller_displacement == 0)
+                ++projected_zero_adjustor_field_count;
+
+            // Reuse the newly materialized caller view as a source for outer calls. This preserves a separate row
+            // per invocation route while the scheduled-key set prevents duplicate work for the same pair.
+            for (const auto root : model->object_groups[*caller_group_id].root_occurrences) {
+                if (root >= model->occurrences.size() ||
+                    model->occurrences[root].function_index != caller_function)
                     continue;
-                const auto rebased_offset = checked_add(caller_displacement, field.byte_offset);
-                if (!rebased_offset)
+                const auto next_bindings = projection_bindings_by_formal.find(root);
+                if (next_bindings == projection_bindings_by_formal.end())
                     continue;
-                const auto key = std::tuple{field_index, *caller_group_id, *binding.boundary_occurrence,
-                                            binding.context_id, binding.source_occurrence, caller_displacement};
-                if (!projected_field_keys.insert(key).second)
-                    continue;
-                if (model->fields.size() >= policy.maximum_field_observations) {
-                    projection_budget_exhausted = true;
-                    model->complete = false;
-                    model->frontiers.push_back(SemanticFrontier{
-                        "interprocedural_field_projection_budget", *binding.boundary_occurrence, *caller_group_id,
-                        "The field-observation budget ended before every exact adjustor view could be projected."});
-                    projection_budget_exhausted = true;
+                for (const auto next_binding : next_bindings->second)
+                    if (!schedule_projection(next_binding, projected_index))
+                        break;
+                if (projection_budget_exhausted)
                     break;
-                }
-                auto projected = field;
-                projected.owner_group = *caller_group_id;
-                projected.byte_offset = *rebased_offset;
-                projected.context_id = binding.context_id;
-                projected.guard = binding.guard;
-                // The strength enum is ordered strongest-to-weakest, so max prevents a projection from exceeding
-                // either the local memory observation or the callsite's receiver-binding evidence.
-                projected.strength = static_cast<SemanticEvidenceStrength>(std::max(
-                    std::to_underlying(field.strength), std::to_underlying(binding.strength)));
-                projected.projection_source_field = field_index;
-                projected.projection_call_occurrence = *binding.boundary_occurrence;
-                projected.projection_actual_occurrence = binding.source_occurrence;
-                projected.projection_byte_displacement = caller_displacement;
-                const bool source_field_is_guarded = field.guard != "true";
-                const auto projected_index = static_cast<std::uint32_t>(model->fields.size());
-                model->fields.push_back(std::move(projected));
-                model->object_groups[*caller_group_id].field_indexes.push_back(projected_index);
-                ++interprocedural_field_projection_count;
-                if (source_field_is_guarded)
-                    ++projected_guarded_field_count;
-                if (caller_displacement == 0)
-                    ++projected_zero_adjustor_field_count;
             }
         }
         projection_span.attribute("class_recovery.call_binding_count",
@@ -10615,6 +10809,12 @@ public:
                                  static_cast<std::int64_t>(projected_guarded_field_count));
         projection_span.attribute("class_recovery.projected_zero_adjustor_field_count",
                                  static_cast<std::int64_t>(projected_zero_adjustor_field_count));
+        projection_span.attribute("class_recovery.projected_transitive_field_count",
+                                  static_cast<std::int64_t>(projected_transitive_field_count));
+        projection_span.attribute("class_recovery.maximum_projection_hops",
+                                  static_cast<std::int64_t>(maximum_projection_hops));
+        projection_span.attribute("class_recovery.recursive_projection_route_count",
+                                  static_cast<std::int64_t>(recursive_projection_route_count));
         projection_span.result(projection_budget_exhausted ? "partial" : "complete");
 
         if (policy.is_cancelled && policy.is_cancelled()) {

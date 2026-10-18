@@ -7,7 +7,7 @@ The source-only oracle describes an Entity/Vehicle/Ped virtual family, while the
 | Item | Value |
 |---|---|
 | Program identity | `S2.1_canonical_virtual_family_image_oracle` |
-| Model identity | `psm-model-sha256-v20-0d1db8cea355a8a25656c6d86b2f1ebdd6674da336aa8fc0918403ae9970973c` |
+| Model identity | `psm-model-sha256-v20-174b2fe6b5a1d225c6ebd70fa48b6a19497cf290a13e6e2e71ea87f9f840d3e7` |
 | Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
@@ -441,10 +441,10 @@ Content interpretations are machine-use candidates attached to the field's logic
 | Owner | Byte offset | Physical width | Logical bits | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C0: true)<br/>data pointer (unspecified width, must, C0: true) | `true` | must | machine observation |
-| G0 | 32 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #5 / source guard context C3 `true` via call O5 / actual O4 / delta 0 |
+| G0 | 32 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #5 / original machine field #5 / source guard context C3 `true` via call O5 / actual O4 / delta 0 |
 | G1 | 8 | 8 bytes | whole access |  | read | code pointer (unspecified width, must) | `true` | must | machine observation |
 | G2 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C1: true)<br/>data pointer (unspecified width, must, C1: true) | `true` | must | machine observation |
-| G2 | 32 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | may | field #4 / source guard context C2 `true` via call O5 / actual O4 / delta 0 |
+| G2 | 32 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | may | prior row #4 / original machine field #4 / source guard context C2 `true` via call O5 / actual O4 / delta 0 |
 | G3 | 8 | 8 bytes | whole access |  | read | code pointer (unspecified width, must) | `true` | must | machine observation |
 | G4 | 32 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | must | machine observation |
 | G5 | 32 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
@@ -455,9 +455,9 @@ Shapes deduplicate identical machine-observed slot signatures for downstream ana
 
 | Shape | Member object views | Slots | All members free of known frontiers | Observed slots | Supporting field rows |
 |---:|---|---:|---|---|---|
-| S0 | G0 | 2 | yes | +0x0/8B / R / data pointer<br>+0x20/8B / R | F0, F6 |
+| S0 | G0 | 2 | yes | +0x0/8B / R / data pointer<br>+0x20/8B / R | F0, F7 |
 | S1 | G1, G3 | 1 | yes | +0x8/8B / R / code pointer | F1, F3 |
-| S2 | G2 | 2 | yes | +0x0/8B / R / data pointer<br>+0x20/4B / R / integer | F2, F7 |
+| S2 | G2 | 2 | yes | +0x0/8B / R / data pointer<br>+0x20/4B / R / integer | F2, F6 |
 | S3 | G4 | 1 | yes | +0x20/4B / R / integer | F4 |
 | S4 | G5 | 1 | yes | +0x20/8B / R | F5 |
 
@@ -538,12 +538,12 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of the callee's field. The caller invocation context and the callee field's local guard context are printed separately because their function-local predicates are not one conjunction. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
+Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
 
-| Callee field observation and local guard | Caller field view | Call binding | Invocation context |
+| Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| image_method_B O2 / G4 +0x20 / 4 bytes / source guard C2 `true` | image_callsite_B / G2 +0x20 / 4 bytes (delta +0x0, may) | image_callsite_B O4 -> image_method_B O5 | C5 / image_callsite_B / `callsite(psm-function-sha256-v1-830bdd17c18ff8dd248725c0e6553f8f23f7c9c995ddb9bbfa0847cf4ec6ac65,op=5) && (true)` |
-| image_method_A O2 / G5 +0x20 / 8 bytes / source guard C3 `true` | image_callsite_A / G0 +0x20 / 8 bytes (delta +0x0, may) | image_callsite_A O4 -> image_method_A O4 | C4 / image_callsite_A / `callsite(psm-function-sha256-v1-1ad52ddda60cce7f10ca6570b3d16275968469913191d3faae427e2f5d4ef48a,op=5) && (true)` |
+| field #4 / local observation / image_method_B / G4 +0x20 / 4 bytes / operation image_method_B O2 / original guard C2 `true` | field #6 / image_callsite_B / G2 +0x20 / 4 bytes (delta +0x0, may) | image_callsite_B O4 -> image_method_B O5 | C5 / image_callsite_B / `callsite(psm-function-sha256-v1-830bdd17c18ff8dd248725c0e6553f8f23f7c9c995ddb9bbfa0847cf4ec6ac65,op=5) && (true)` |
+| field #5 / local observation / image_method_A / G5 +0x20 / 8 bytes / operation image_method_A O2 / original guard C3 `true` | field #7 / image_callsite_A / G0 +0x20 / 8 bytes (delta +0x0, may) | image_callsite_A O4 -> image_method_A O4 | C4 / image_callsite_A / `callsite(psm-function-sha256-v1-1ad52ddda60cce7f10ca6570b3d16275968469913191d3faae427e2f5d4ef48a,op=5) && (true)` |
 
 ## Typed guard atoms
 

@@ -269,8 +269,8 @@ Content interpretations are machine-use candidates attached to the field's logic
 | G1 | 16 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G2 | 8 | 4 bytes | whole access |  | read | integer (32 bits, must) | `true` | must | machine observation |
 | G2 | 8 | 4 bytes | whole access |  | write | unknown (no typed use) | `true` | must | machine observation |
-| G2 | 16 | 8 bytes | whole access |  | read | unknown (no typed use) | `value:v4[unique:14881056:4] == const:3:4` | may | field #0 / source guard context C0 `true` via call O8 / actual O8 / delta 0 |
-| G2 | 24 | 8 bytes | whole access |  | read | unknown (no typed use) | `value:v4[unique:14881056:4] == const:3:4` | may | field #6 / source guard context C4 `true` via call O8 / actual O8 / delta 0 |
+| G2 | 16 | 8 bytes | whole access |  | read | unknown (no typed use) | `value:v4[unique:14881056:4] == const:3:4` | may | prior row #0 / original machine field #0 / source guard context C0 `true` via call O8 / actual O8 / delta 0 |
+| G2 | 24 | 8 bytes | whole access |  | read | unknown (no typed use) | `value:v4[unique:14881056:4] == const:3:4` | may | prior row #6 / original machine field #6 / source guard context C4 `true` via call O8 / actual O8 / delta 0 |
 | G3 | 0 | 8 bytes | whole access |  | read | unknown (no typed use) | `(true && value:v4[unique:slot1:4] == const:3:4)` | must | machine observation |
 | G4 | 24 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 
@@ -411,14 +411,14 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of the callee's field. The caller invocation context and the callee field's local guard context are printed separately because their function-local predicates are not one conjunction. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
+Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
 
-| Callee field observation and local guard | Caller field view | Call binding | Invocation context |
+| Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| fx_action_A O2 / G0 +0x10 / 8 bytes / source guard C0 `true` | fx_dynamic_action_dispatch / G2 +0x10 / 8 bytes (delta +0x0, may) | fx_dynamic_action_dispatch O8 -> fx_action_A O3 | C5 / fx_dynamic_action_dispatch / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (value:v4[unique:slot1:4] == const:3:4)` |
-| fx_dynamic_action_dispatch O10 / G3 +0x0 / 8 bytes / source guard C3 `(true && value:v4[unique:slot1:4] == const:3:4)` | — | fx_dynamic_action_dispatch O2 -> fx_dynamic_action_dispatch O1 | C6 / fx_dynamic_action_dispatch / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (target(fx_action_A@ram:14881024) && value:v4[unique:slot1:4] == const:3:4)` |
-| fx_dynamic_action_dispatch O10 / G3 +0x0 / 8 bytes / source guard C3 `(true && value:v4[unique:slot1:4] == const:3:4)` | — | fx_dynamic_action_dispatch O2 -> fx_dynamic_action_dispatch O1 | C7 / fx_dynamic_action_dispatch / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (target(fx_action_B@ram:14881280) && value:v4[unique:slot1:4] == const:3:4)` |
-| fx_action_B O2 / G4 +0x18 / 8 bytes / source guard C4 `true` | fx_dynamic_action_dispatch / G2 +0x18 / 8 bytes (delta +0x0, may) | fx_dynamic_action_dispatch O8 -> fx_action_B O3 | C5 / fx_dynamic_action_dispatch / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (value:v4[unique:slot1:4] == const:3:4)` |
+| field #0 / local observation / fx_action_A / G0 +0x10 / 8 bytes / operation fx_action_A O2 / original guard C0 `true` | field #7 / fx_dynamic_action_dispatch / G2 +0x10 / 8 bytes (delta +0x0, may) | fx_dynamic_action_dispatch O8 -> fx_action_A O3 | C5 / fx_dynamic_action_dispatch / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (value:v4[unique:slot1:4] == const:3:4)` |
+| field #5 / local observation / fx_dynamic_action_dispatch / G3 +0x0 / 8 bytes / operation fx_dynamic_action_dispatch O10 / original guard C3 `(true && value:v4[unique:slot1:4] == const:3:4)` | — | fx_dynamic_action_dispatch O2 -> fx_dynamic_action_dispatch O1 | C6 / fx_dynamic_action_dispatch / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (target(fx_action_A@ram:14881024) && value:v4[unique:slot1:4] == const:3:4)` |
+| field #5 / local observation / fx_dynamic_action_dispatch / G3 +0x0 / 8 bytes / operation fx_dynamic_action_dispatch O10 / original guard C3 `(true && value:v4[unique:slot1:4] == const:3:4)` | — | fx_dynamic_action_dispatch O2 -> fx_dynamic_action_dispatch O1 | C7 / fx_dynamic_action_dispatch / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (target(fx_action_B@ram:14881280) && value:v4[unique:slot1:4] == const:3:4)` |
+| field #6 / local observation / fx_action_B / G4 +0x18 / 8 bytes / operation fx_action_B O2 / original guard C4 `true` | field #8 / fx_dynamic_action_dispatch / G2 +0x18 / 8 bytes (delta +0x0, may) | fx_dynamic_action_dispatch O8 -> fx_action_B O3 | C5 / fx_dynamic_action_dispatch / `callsite(psm-function-sha256-v1-560c94ed6dcf56465c81941560073df79213a6b61cfdf90a2c5a19b4e6b49ae2,op=8) && (value:v4[unique:slot1:4] == const:3:4)` |
 
 ## Typed guard atoms
 

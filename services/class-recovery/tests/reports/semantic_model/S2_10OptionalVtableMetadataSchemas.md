@@ -7,7 +7,7 @@ Three machine-only virtual-dispatch fixtures pin the real address point from an 
 | Item | Value |
 |---|---|
 | Program identity | `S2.10_optional_vtable_metadata_schemas` |
-| Model identity | `psm-model-sha256-v20-897b0567c7bbd5501bce6d72361abdc92fa0f133c7143f59d3f7a57bf62531f8` |
+| Model identity | `psm-model-sha256-v20-b77c3c61bee52102fa426d992e54e8adc5cea5c90290b8b56ca406fc63c03485` |
 | Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 2 |
 | Global DFG machine-data epoch | 1 |
@@ -615,15 +615,15 @@ Content interpretations are machine-use candidates attached to the field's logic
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | 32 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G1 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C1: true)<br/>data pointer (unspecified width, must, C1: true) | `true` | must | machine observation |
-| G1 | 32 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #0 / source guard context C0 `true` via call O5 / actual O4 / delta 0 |
+| G1 | 32 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #0 / original machine field #0 / source guard context C0 `true` via call O5 / actual O4 / delta 0 |
 | G2 | 8 | 8 bytes | whole access |  | read | code pointer (unspecified width, must) | `true` | must | machine observation |
 | G3 | 32 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G4 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C3: true)<br/>data pointer (unspecified width, must, C3: true) | `true` | must | machine observation |
-| G4 | 32 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #6 / source guard context C4 `true` via call O5 / actual O4 / delta 0 |
+| G4 | 32 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #6 / original machine field #6 / source guard context C4 `true` via call O5 / actual O4 / delta 0 |
 | G5 | 8 | 8 bytes | whole access |  | read | code pointer (unspecified width, must) | `true` | must | machine observation |
 | G6 | 32 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
 | G7 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C5: true)<br/>data pointer (unspecified width, must, C5: true) | `true` | must | machine observation |
-| G7 | 32 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #3 / source guard context C2 `true` via call O5 / actual O4 / delta 0 |
+| G7 | 32 | 8 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #3 / original machine field #3 / source guard context C2 `true` via call O5 / actual O4 / delta 0 |
 | G8 | 8 | 8 bytes | whole access |  | read | code pointer (unspecified width, must) | `true` | must | machine observation |
 
 ## Observed layout-shape candidates
@@ -735,13 +735,13 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of the callee's field. The caller invocation context and the callee field's local guard context are printed separately because their function-local predicates are not one conjunction. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
+Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
 
-| Callee field observation and local guard | Caller field view | Call binding | Invocation context |
+| Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| metadata_target_B O2 / G0 +0x20 / 8 bytes / source guard C0 `true` | metadata_dispatch_B / G1 +0x20 / 8 bytes (delta +0x0, may) | metadata_dispatch_B O4 -> metadata_target_B O4 | C6 / metadata_dispatch_B / `callsite(psm-function-sha256-v2-1ac3b660f4bfa366f0d92a8be37f0a76f7d45b3fc8fc9b0c6a144d7c64c353da,op=5) && (true)` |
-| metadata_target_A O2 / G3 +0x20 / 8 bytes / source guard C2 `true` | metadata_dispatch_A / G7 +0x20 / 8 bytes (delta +0x0, may) | metadata_dispatch_A O4 -> metadata_target_A O4 | C8 / metadata_dispatch_A / `callsite(psm-function-sha256-v2-fdc8d111155558b6f4e287494b0a68bb85c64a3badd8d33042b79dc3214d1827,op=5) && (true)` |
-| metadata_target_C O2 / G6 +0x20 / 8 bytes / source guard C4 `true` | metadata_dispatch_C / G4 +0x20 / 8 bytes (delta +0x0, may) | metadata_dispatch_C O4 -> metadata_target_C O4 | C7 / metadata_dispatch_C / `callsite(psm-function-sha256-v2-f2bed94a910fec652d5de0e39340f672654ef22c5dc942881da1e5e084448c81,op=5) && (true)` |
+| field #0 / local observation / metadata_target_B / G0 +0x20 / 8 bytes / operation metadata_target_B O2 / original guard C0 `true` | field #9 / metadata_dispatch_B / G1 +0x20 / 8 bytes (delta +0x0, may) | metadata_dispatch_B O4 -> metadata_target_B O4 | C6 / metadata_dispatch_B / `callsite(psm-function-sha256-v2-1ac3b660f4bfa366f0d92a8be37f0a76f7d45b3fc8fc9b0c6a144d7c64c353da,op=5) && (true)` |
+| field #3 / local observation / metadata_target_A / G3 +0x20 / 8 bytes / operation metadata_target_A O2 / original guard C2 `true` | field #10 / metadata_dispatch_A / G7 +0x20 / 8 bytes (delta +0x0, may) | metadata_dispatch_A O4 -> metadata_target_A O4 | C8 / metadata_dispatch_A / `callsite(psm-function-sha256-v2-fdc8d111155558b6f4e287494b0a68bb85c64a3badd8d33042b79dc3214d1827,op=5) && (true)` |
+| field #6 / local observation / metadata_target_C / G6 +0x20 / 8 bytes / operation metadata_target_C O2 / original guard C4 `true` | field #11 / metadata_dispatch_C / G4 +0x20 / 8 bytes (delta +0x0, may) | metadata_dispatch_C O4 -> metadata_target_C O4 | C7 / metadata_dispatch_C / `callsite(psm-function-sha256-v2-f2bed94a910fec652d5de0e39340f672654ef22c5dc942881da1e5e084448c81,op=5) && (true)` |
 
 ## Typed guard atoms
 

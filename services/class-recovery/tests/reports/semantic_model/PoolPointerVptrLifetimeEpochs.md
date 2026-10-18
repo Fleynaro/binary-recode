@@ -7,7 +7,7 @@ A runtime pool index selects one 0x20-byte slot. The machine code installs a Veh
 | Item | Value |
 |---|---|
 | Program identity | `pool-slot-vptr-lifetime-epochs-v1` |
-| Model identity | `psm-model-sha256-v20-e10f24b206cec4789b6ac0cdf167f0ea29c9bd98cf29f75ce4d8952b6de6701d` |
+| Model identity | `psm-model-sha256-v20-da89b1b1ff970f2a178dba9d8b01d73dbfaaa908602f772d4ad092de11cecb16` |
 | Rule set | `program-semantic-model.rules.v21` |
 | Global DFG target epoch | 3 |
 | Global DFG machine-data epoch | 1 |
@@ -347,8 +347,8 @@ Content interpretations are machine-use candidates attached to the field's logic
 | G5 | 8 | 8 bytes | whole access |  | read | code pointer (unspecified width, must) | `true` | must | machine observation |
 | G6 | 28 | 4 bytes | whole access | O48 * 32 | read | integer (32 bits, must) | `true` | must | machine observation |
 | G7 | 24 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
-| G9 | 24 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #9 / source guard context C2 `true` via call O7 / actual O5 / delta 0 |
-| G9 | 28 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #0 / source guard context C0 `true` via call O16 / actual O11 / delta 0 |
+| G9 | 24 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #9 / original machine field #9 / source guard context C2 `true` via call O7 / actual O5 / delta 0 |
+| G9 | 28 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #0 / original machine field #0 / source guard context C0 `true` via call O16 / actual O11 / delta 0 |
 
 ## Observed layout-shape candidates
 
@@ -494,12 +494,12 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of the callee's field. The caller invocation context and the callee field's local guard context are printed separately because their function-local predicates are not one conjunction. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
+Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
 
-| Callee field observation and local guard | Caller field view | Call binding | Invocation context |
+| Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| ped_pool_slot_reader O2 / G0 +0x1c / 4 bytes / source guard C0 `true` | pool_slot_lifetime_dispatcher / G9 +0x1c / 4 bytes (delta +0x0, may) | pool_slot_lifetime_dispatcher O11 -> ped_pool_slot_reader O4 | C4 / pool_slot_lifetime_dispatcher / `callsite(psm-function-sha256-v1-1f3121772bd9ab01741904a8aa9d4f707d088c32d3ee4bdfa48997729a9d4af5,op=16) && (true)` |
-| vehicle_pool_slot_reader O2 / G7 +0x18 / 4 bytes / source guard C2 `true` | pool_slot_lifetime_dispatcher / G9 +0x18 / 4 bytes (delta +0x0, may) | pool_slot_lifetime_dispatcher O5 -> vehicle_pool_slot_reader O4 | C3 / pool_slot_lifetime_dispatcher / `callsite(psm-function-sha256-v1-1f3121772bd9ab01741904a8aa9d4f707d088c32d3ee4bdfa48997729a9d4af5,op=7) && (true)` |
+| field #0 / local observation / ped_pool_slot_reader / G0 +0x1c / 4 bytes / operation ped_pool_slot_reader O2 / original guard C0 `true` | field #10 / pool_slot_lifetime_dispatcher / G9 +0x1c / 4 bytes (delta +0x0, may) | pool_slot_lifetime_dispatcher O11 -> ped_pool_slot_reader O4 | C4 / pool_slot_lifetime_dispatcher / `callsite(psm-function-sha256-v1-1f3121772bd9ab01741904a8aa9d4f707d088c32d3ee4bdfa48997729a9d4af5,op=16) && (true)` |
+| field #9 / local observation / vehicle_pool_slot_reader / G7 +0x18 / 4 bytes / operation vehicle_pool_slot_reader O2 / original guard C2 `true` | field #11 / pool_slot_lifetime_dispatcher / G9 +0x18 / 4 bytes (delta +0x0, may) | pool_slot_lifetime_dispatcher O5 -> vehicle_pool_slot_reader O4 | C3 / pool_slot_lifetime_dispatcher / `callsite(psm-function-sha256-v1-1f3121772bd9ab01741904a8aa9d4f707d088c32d3ee4bdfa48997729a9d4af5,op=7) && (true)` |
 
 ## Typed guard atoms
 

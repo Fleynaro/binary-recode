@@ -300,11 +300,11 @@ Content interpretations are machine-use candidates attached to the field's logic
 | Owner | Byte offset | Physical width | Logical bits | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C0: true)<br/>data pointer (unspecified width, must, C0: true) | `true` | must | machine observation |
-| G0 | 8 | 8 bytes | whole access |  | read | integer (64 bits, must) | `true` | may | field #2 / source guard context C1 `true` via call O5 / actual O4 / delta 0 |
+| G0 | 8 | 8 bytes | whole access |  | read | integer (64 bits, must) | `true` | may | prior row #2 / original machine field #2 / source guard context C1 `true` via call O5 / actual O4 / delta 0 |
 | G1 | 8 | 8 bytes | whole access |  | read | code pointer (unspecified width, must) | `true` | must | machine observation |
 | G2 | 8 | 8 bytes | whole access |  | read | integer (64 bits, must) | `true` | must | machine observation |
 | G3 | 0 | 8 bytes | whole access |  | read | data pointer (64 bits, must, C2: true)<br/>data pointer (unspecified width, must, C2: true) | `true` | must | machine observation |
-| G3 | 8 | 8 bytes | whole access |  | read | integer (64 bits, must) | `true` | may | field #2 / source guard context C1 `true` via call O5 / actual O4 / delta 0 |
+| G3 | 8 | 8 bytes | whole access |  | read | integer (64 bits, must) | `true` | may | prior row #2 / original machine field #2 / source guard context C1 `true` via call O5 / actual O4 / delta 0 |
 | G4 | 8 | 8 bytes | whole access |  | read | code pointer (unspecified width, must) | `true` | must | machine observation |
 
 ## Observed layout-shape candidates
@@ -389,12 +389,12 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of the callee's field. The caller invocation context and the callee field's local guard context are printed separately because their function-local predicates are not one conjunction. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
+Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
 
-| Callee field observation and local guard | Caller field view | Call binding | Invocation context |
+| Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| shared_table_update O2 / G2 +0x8 / 8 bytes / source guard C1 `true` | dispatch_view_b / G0 +0x8 / 8 bytes (delta +0x0, may) | dispatch_view_b O4 -> shared_table_update O6 | C3 / dispatch_view_b / `callsite(psm-function-sha256-v1-0888b201631e3b2a2d80db44cf9681a6f1b130e9397effa188143976ae89a05d,op=5) && (true)` |
-| shared_table_update O2 / G2 +0x8 / 8 bytes / source guard C1 `true` | dispatch_view_a / G3 +0x8 / 8 bytes (delta +0x0, may) | dispatch_view_a O4 -> shared_table_update O6 | C4 / dispatch_view_a / `callsite(psm-function-sha256-v1-f031456a17158ffaf287d66d75f1c47d5191b8277cac4683e7df5ec0186dd6a9,op=5) && (true)` |
+| field #2 / local observation / shared_table_update / G2 +0x8 / 8 bytes / operation shared_table_update O2 / original guard C1 `true` | field #5 / dispatch_view_b / G0 +0x8 / 8 bytes (delta +0x0, may) | dispatch_view_b O4 -> shared_table_update O6 | C3 / dispatch_view_b / `callsite(psm-function-sha256-v1-0888b201631e3b2a2d80db44cf9681a6f1b130e9397effa188143976ae89a05d,op=5) && (true)` |
+| field #2 / local observation / shared_table_update / G2 +0x8 / 8 bytes / operation shared_table_update O2 / original guard C1 `true` | field #6 / dispatch_view_a / G3 +0x8 / 8 bytes (delta +0x0, may) | dispatch_view_a O4 -> shared_table_update O6 | C4 / dispatch_view_a / `callsite(psm-function-sha256-v1-f031456a17158ffaf287d66d75f1c47d5191b8277cac4683e7df5ec0186dd6a9,op=5) && (true)` |
 
 ## Typed guard atoms
 

@@ -141,7 +141,7 @@ Content interpretations are machine-use candidates attached to the field's logic
 | Owner | Byte offset | Physical width | Logical bits | Index terms | Access | Content type use(s) | Guard | Strength | Projection provenance |
 |---:|---:|---:|---|---|---|---|---|---|---|
 | G0 | 32 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | must | machine observation |
-| G4 | 16 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | field #0 / source guard context C0 `true` via call O3 / actual O2 / delta -16 |
+| G4 | 16 | 4 bytes | whole access |  | read | unknown (no typed use) | `true` | may | prior row #0 / original machine field #0 / source guard context C0 `true` via call O3 / actual O2 / delta -16 |
 
 ## Observed layout-shape candidates
 
@@ -194,11 +194,11 @@ Each row records a machine-supported interpretation constraint. Lower alternativ
 
 ## Invocation-context field views
 
-Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of the callee's field. The caller invocation context and the callee field's local guard context are printed separately because their function-local predicates are not one conjunction. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
+Each exact constant-address receiver route, including zero adjustment, can expose a caller-relative view of a callee field. A view may continue through several call boundaries; each row represents one callsite, retains its immediate source row, and ultimately points to the same original machine operation. Caller invocation context and the original field guard are printed separately because their predicates belong to different function scopes. Projected certainty never exceeds either supporting route. Computed or ambiguous receiver routes remain unprojected.
 
-| Callee field observation and local guard | Caller field view | Call binding | Invocation context |
+| Source field row and object view | Caller field row and view | Call binding | Invocation context |
 |---|---|---|---|
-| m14_adjusted_base_method O2 / G0 +0x20 / 4 bytes / source guard C0 `true` | m14_adjustor_thunk / G4 +0x10 / 4 bytes (delta -0x10, may) | m14_adjustor_thunk O2 -> m14_adjusted_base_method O3 | C1 / m14_adjustor_thunk / `callsite(psm-function-sha256-v1-b03dad009f07204b862661d7143b2d8ec108a55a91407e5bf34ec6f8327638d1,op=3) && (true)` |
+| field #0 / local observation / m14_adjusted_base_method / G0 +0x20 / 4 bytes / operation m14_adjusted_base_method O2 / original guard C0 `true` | field #1 / m14_adjustor_thunk / G4 +0x10 / 4 bytes (delta -0x10, may) | m14_adjustor_thunk O2 -> m14_adjusted_base_method O3 | C1 / m14_adjustor_thunk / `callsite(psm-function-sha256-v1-b03dad009f07204b862661d7143b2d8ec108a55a91407e5bf34ec6f8327638d1,op=3) && (true)` |
 
 ## Typed guard atoms
 
