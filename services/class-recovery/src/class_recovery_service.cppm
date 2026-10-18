@@ -11450,6 +11450,236 @@ public:
         return result;
     }
 
+    /// Compares two observed memory ranges using only coordinates proven by their object views.
+    /// @param model Immutable semantic generation that owns the field and region handles.
+    /// @param left_field_index First physical memory access in the field table.
+    /// @param right_field_index Second physical memory access in the field table.
+    /// @return Conservative overlap class and exact address-ordered bit mapping when available.
+    /// @errors Returns invalid_argument for a stale query index, invalid field, or invalid owner handle.
+    [[nodiscard]] Result<SemanticMemoryAliasResult> query_memory_alias(
+        const ProgramSemanticModel& model, std::uint32_t left_field_index,
+        std::uint32_t right_field_index) const override {
+        telemetry::Span span{"class_recovery.query_memory_alias", telemetry::current_operation_id(),
+                             telemetry::SpanKind::internal, "class_recovery"};
+        if (!query_index_matches_model(model) || left_field_index >= model.fields.size() ||
+            right_field_index >= model.fields.size() ||
+            model.fields[left_field_index].owner_group >= model.object_groups.size() ||
+            model.fields[right_field_index].owner_group >= model.object_groups.size()) {
+            const auto error = Error::make(DiagnosticCode::invalid_argument,
+                                           "Memory-alias query has a stale model or field handle");
+            span.fail(error, "validate_memory_alias_query");
+            return std::unexpected(error);
+        }
+
+        SemanticMemoryAliasResult result;
+        result.left_field_index = left_field_index;
+        result.right_field_index = right_field_index;
+        const auto& left = model.fields[left_field_index];
+        const auto& right = model.fields[right_field_index];
+        const auto& left_group = model.object_groups[left.owner_group];
+        const auto& right_group = model.object_groups[right.owner_group];
+        // Equality of affine terms is required before base-relative offsets can be compared as one address.
+        const auto has_same_index_expression = [&]() {
+            return left.array_stride_bytes == right.array_stride_bytes &&
+                   std::ranges::equal(left.address_terms, right.address_terms,
+                       [](const SemanticAddressIndexTerm& left_term,
+                          const SemanticAddressIndexTerm& right_term) {
+                           return left_term.index_occurrence == right_term.index_occurrence &&
+                                  left_term.stride_bytes == right_term.stride_bytes;
+                       });
+        };
+        if (left.access_width_bytes == 0U || right.access_width_bytes == 0U) {
+            result.kind = SemanticMemoryAliasKind::unknown;
+            result.reason = "zero_width_memory_access";
+            span.attribute("class_recovery.memory_alias_kind", static_cast<std::int64_t>(std::to_underlying(result.kind)));
+            span.result("partial");
+            return result;
+        }
+
+        // Converts a byte intersection to exact bit ranges relative to each physical access container.
+        const auto set_bit_mapping = [&](std::uint64_t left_byte_delta, std::uint64_t right_byte_delta,
+                                         std::uint64_t overlap_bytes) {
+            const auto left_begin_bit = left_byte_delta * 8U;
+            const auto right_begin_bit = right_byte_delta * 8U;
+            const auto overlap_bits = overlap_bytes * 8U;
+            result.overlap_bits = SemanticMemoryBitMapping{
+                left_begin_bit, left_begin_bit + overlap_bits,
+                right_begin_bit, right_begin_bit + overlap_bits};
+        };
+
+        // Compares two signed object-relative byte intervals without wrapping negative field offsets.
+        const auto compare_signed_ranges = [&](std::int64_t left_start, std::int64_t right_start,
+                                               std::string_view exact_reason,
+                                               std::string_view overlap_reason,
+                                               std::string_view disjoint_reason) {
+            const auto left_end = checked_add(left_start, static_cast<std::int64_t>(left.access_width_bytes));
+            const auto right_end = checked_add(right_start, static_cast<std::int64_t>(right.access_width_bytes));
+            if (!left_end || !right_end) {
+                result.kind = SemanticMemoryAliasKind::unknown;
+                result.reason = "memory_range_coordinate_overflow";
+                return;
+            }
+            if (*left_end <= right_start || *right_end <= left_start) {
+                result.kind = SemanticMemoryAliasKind::no_alias;
+                result.reason = disjoint_reason;
+                return;
+            }
+            const auto overlap_start = std::max(left_start, right_start);
+            const auto overlap_end = std::min(*left_end, *right_end);
+            const auto overlap_bytes = static_cast<std::uint64_t>(overlap_end - overlap_start);
+            const auto left_delta = static_cast<std::uint64_t>(overlap_start - left_start);
+            const auto right_delta = static_cast<std::uint64_t>(overlap_start - right_start);
+            set_bit_mapping(left_delta, right_delta, overlap_bytes);
+            if (left_start == right_start && *left_end == *right_end) {
+                result.kind = SemanticMemoryAliasKind::must_alias;
+                result.reason = exact_reason;
+            } else {
+                result.kind = SemanticMemoryAliasKind::must_overlap;
+                result.reason = overlap_reason;
+            }
+        };
+
+        // Compares absolute byte intervals after checking base-plus-offset and half-open-end arithmetic.
+        const auto compare_absolute_ranges = [&](std::uint64_t left_start, std::uint64_t right_start,
+                                                 std::string_view exact_reason,
+                                                 std::string_view overlap_reason,
+                                                 std::string_view disjoint_reason) {
+            if (left_start > std::numeric_limits<std::uint64_t>::max() - left.access_width_bytes ||
+                right_start > std::numeric_limits<std::uint64_t>::max() - right.access_width_bytes) {
+                result.kind = SemanticMemoryAliasKind::unknown;
+                result.reason = "memory_range_coordinate_overflow";
+                return;
+            }
+            const auto left_end = left_start + left.access_width_bytes;
+            const auto right_end = right_start + right.access_width_bytes;
+            if (left_end <= right_start || right_end <= left_start) {
+                result.kind = SemanticMemoryAliasKind::no_alias;
+                result.reason = disjoint_reason;
+                return;
+            }
+            const auto overlap_start = std::max(left_start, right_start);
+            const auto overlap_end = std::min(left_end, right_end);
+            set_bit_mapping(overlap_start - left_start, overlap_start - right_start,
+                            overlap_end - overlap_start);
+            if (left_start == right_start && left_end == right_end) {
+                result.kind = SemanticMemoryAliasKind::must_alias;
+                result.reason = exact_reason;
+            } else {
+                result.kind = SemanticMemoryAliasKind::must_overlap;
+                result.reason = overlap_reason;
+            }
+        };
+
+        const auto field_strength = static_cast<SemanticEvidenceStrength>(std::max(
+            std::to_underlying(left.strength), std::to_underlying(right.strength)));
+        bool exact_coordinates{};
+        bool symbolic_address{};
+        if (left.owner_group == right.owner_group) {
+            if (!has_same_index_expression()) {
+                result.kind = SemanticMemoryAliasKind::may_alias;
+                result.reason = "same_owner_symbolic_indices_may_overlap";
+                symbolic_address = true;
+            } else {
+                compare_signed_ranges(left.byte_offset, right.byte_offset,
+                                     "same_owner_exact_range", "same_owner_partial_overlap",
+                                     "same_owner_disjoint_ranges");
+                exact_coordinates = result.kind != SemanticMemoryAliasKind::unknown;
+            }
+        } else if (left_group.origin && right_group.origin) {
+            const auto left_kind = left_group.origin->kind;
+            const auto right_kind = right_group.origin->kind;
+            const auto left_addressed = left_kind == SemanticObjectOriginKind::absolute_storage ||
+                                        left_kind == SemanticObjectOriginKind::thread_local_storage;
+            const auto right_addressed = right_kind == SemanticObjectOriginKind::absolute_storage ||
+                                         right_kind == SemanticObjectOriginKind::thread_local_storage;
+            if (left_addressed && right_addressed && left_group.origin->address && right_group.origin->address) {
+                const auto& left_address = *left_group.origin->address;
+                const auto& right_address = *right_group.origin->address;
+                if (left_address.space != right_address.space) {
+                    result.kind = SemanticMemoryAliasKind::no_alias;
+                    result.reason = "distinct_address_spaces";
+                    exact_coordinates = true;
+                } else if (!has_same_index_expression()) {
+                    result.kind = SemanticMemoryAliasKind::may_alias;
+                    result.reason = "static_symbolic_indices_may_overlap";
+                    symbolic_address = true;
+                } else {
+                    // Applies signed field offsets without wrapping addresses near either end of the space.
+                    const auto add_signed_offset = [](std::uint64_t base,
+                                                      std::int64_t displacement) -> std::optional<std::uint64_t> {
+                        if (displacement >= 0) {
+                            const auto delta = static_cast<std::uint64_t>(displacement);
+                            if (base > std::numeric_limits<std::uint64_t>::max() - delta)
+                                return std::nullopt;
+                            return base + delta;
+                        }
+                        const auto magnitude = static_cast<std::uint64_t>(-(displacement + 1)) + 1U;
+                        if (base < magnitude)
+                            return std::nullopt;
+                        return base - magnitude;
+                    };
+                    const auto left_start = add_signed_offset(left_address.offset, left.byte_offset);
+                    const auto right_start = add_signed_offset(right_address.offset, right.byte_offset);
+                    if (left_start && right_start) {
+                        compare_absolute_ranges(*left_start, *right_start,
+                                                "absolute_exact_range", "absolute_partial_overlap",
+                                                "absolute_disjoint_ranges");
+                        exact_coordinates = result.kind != SemanticMemoryAliasKind::unknown;
+                    } else {
+                        result.kind = SemanticMemoryAliasKind::unknown;
+                        result.reason = "static_address_underflow_or_overflow";
+                    }
+                }
+            } else if (left_kind == SemanticObjectOriginKind::stack_frame &&
+                       right_kind == SemanticObjectOriginKind::stack_frame &&
+                       left_group.origin->function_scope == right_group.origin->function_scope &&
+                       left_group.lifetime_epoch == right_group.lifetime_epoch &&
+                       std::ranges::any_of(left_group.root_occurrences, [&](std::uint32_t root) {
+                           return std::ranges::find(right_group.root_occurrences, root) !=
+                                  right_group.root_occurrences.end();
+                       })) {
+                if (!has_same_index_expression()) {
+                    result.kind = SemanticMemoryAliasKind::may_alias;
+                    result.reason = "shared_stack_root_symbolic_indices_may_overlap";
+                    symbolic_address = true;
+                } else {
+                    compare_signed_ranges(left.byte_offset, right.byte_offset,
+                                         "shared_stack_root_exact_range", "shared_stack_root_partial_overlap",
+                                         "shared_stack_root_disjoint_ranges");
+                    exact_coordinates = result.kind != SemanticMemoryAliasKind::unknown;
+                }
+            } else {
+                result.kind = SemanticMemoryAliasKind::unknown;
+                result.reason = "independent_or_unresolved_memory_origins";
+            }
+        } else {
+            result.kind = SemanticMemoryAliasKind::unknown;
+            result.reason = "memory_origin_unavailable";
+        }
+
+        // A MAY owner route cannot turn its candidate-relative disjointness into a universal NoAlias proof.
+        if (field_strength == SemanticEvidenceStrength::unknown) {
+            result.kind = SemanticMemoryAliasKind::unknown;
+            result.overlap_bits.reset();
+            result.reason = "field_owner_evidence_unknown";
+        } else if (field_strength != SemanticEvidenceStrength::must && exact_coordinates) {
+            if (result.kind == SemanticMemoryAliasKind::no_alias ||
+                result.kind == SemanticMemoryAliasKind::must_alias ||
+                result.kind == SemanticMemoryAliasKind::must_overlap) {
+                result.kind = SemanticMemoryAliasKind::may_alias;
+                result.overlap_bits.reset();
+            }
+            result.reason = "field_owner_route_is_not_must";
+        }
+        result.complete = exact_coordinates && !symbolic_address && !left_group.incomplete &&
+                          !right_group.incomplete && field_strength == SemanticEvidenceStrength::must;
+        span.attribute("class_recovery.memory_alias_kind", static_cast<std::int64_t>(std::to_underlying(result.kind)));
+        span.attribute("class_recovery.memory_alias_complete", result.complete);
+        span.attribute("class_recovery.memory_alias_same_owner", left.owner_group == right.owner_group);
+        span.result(result.complete ? "complete" : "partial");
+        return result;
+    }
+
     /// Returns possible pointer-target memberships using occurrence postings rather than a full model scan.
     /// @param model Immutable semantic generation whose inclusion facts are queried.
     /// @param occurrence Optional pointer or provenance occurrence restriction.

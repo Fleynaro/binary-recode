@@ -1116,6 +1116,54 @@ struct SemanticFieldObservation final {
     std::optional<std::int64_t> projection_byte_displacement;
 };
 
+/// Classifies the address overlap between two machine-observed memory ranges.
+enum class SemanticMemoryAliasKind : std::uint8_t {
+    /// Complete address evidence proves that the two byte ranges are disjoint.
+    no_alias,
+    /// Both accesses name the same exact byte range under a closed address interpretation.
+    must_alias,
+    /// Exact coordinates prove overlap, while access widths or starting positions differ.
+    must_overlap,
+    /// Available points-to or symbolic-index alternatives allow overlap but do not prove it.
+    may_alias,
+    /// The available model cannot decide whether the ranges overlap.
+    unknown,
+};
+
+/// Maps one proven shared memory fragment into each access's byte/bit coordinate system.
+struct SemanticMemoryBitMapping final {
+    /// Inclusive first bit in the left access value's address-ordered physical byte container.
+    std::uint64_t left_begin_bit{};
+    /// Exclusive end bit in the left access value's address-ordered physical byte container.
+    std::uint64_t left_end_bit{};
+    /// Inclusive first bit in the right access value's address-ordered physical byte container.
+    std::uint64_t right_begin_bit{};
+    /// Exclusive end bit in the right access value's address-ordered physical byte container.
+    std::uint64_t right_end_bit{};
+
+    /// Compares both side mappings for one common memory fragment.
+    friend bool operator==(const SemanticMemoryBitMapping&, const SemanticMemoryBitMapping&) = default;
+};
+
+/// Returns the evidence-backed overlap classification for two field-access rows.
+struct SemanticMemoryAliasResult final {
+    /// Field observation index on the left side of the query.
+    std::uint32_t left_field_index{};
+    /// Field observation index on the right side of the query.
+    std::uint32_t right_field_index{};
+    /// Conservative relation between the represented physical memory ranges.
+    SemanticMemoryAliasKind kind{SemanticMemoryAliasKind::unknown};
+    /// Exact shared fragment mapping when both physical coordinates are known.
+    std::optional<SemanticMemoryBitMapping> overlap_bits;
+    /// True when no unresolved target, address expression, or owner route can change the classification.
+    bool complete{};
+    /// Stable reason code explaining exact, possible, or unresolved alias reasoning.
+    std::string reason;
+
+    /// Compares the queried field pair, overlap mapping, completeness, and explanation category.
+    friend bool operator==(const SemanticMemoryAliasResult&, const SemanticMemoryAliasResult&) = default;
+};
+
 /// Retains one concrete reaching STORE alternative for a value known at a later access point.
 struct SemanticMemoryStateAlternative final {
     /// STORE operation that introduced this memory version on the represented path.
@@ -2235,6 +2283,16 @@ public:
         const ProgramSemanticModel& model, std::optional<std::uint32_t> group_id = std::nullopt,
         std::optional<std::uint32_t> occurrence = std::nullopt,
         SemanticQueryPage page = {}) const = 0;
+
+    /// Classifies overlap between two field observations without inferring source-language type compatibility.
+    /// @param model Immutable semantic generation that owns the field and abstract-region handles.
+    /// @param left_field_index First physical memory access in the generation's field table.
+    /// @param right_field_index Second physical memory access in the generation's field table.
+    /// @return Exact, partial, possible, disjoint, or unresolved byte-range alias evidence with bit mappings.
+    /// @errors Returns invalid_argument for a stale model index or either field handle.
+    [[nodiscard]] virtual Result<SemanticMemoryAliasResult> query_memory_alias(
+        const ProgramSemanticModel& model, std::uint32_t left_field_index,
+        std::uint32_t right_field_index) const = 0;
 
     /// Queries possible pointer targets globally or for a particular pointer occurrence.
     /// @param model Immutable semantic generation whose inclusion facts are queried.

@@ -38,6 +38,10 @@ documentation-only oracles and are never passed to the analyzer.
   roles for LOAD, branch target-versus-condition classification, stable node explanations, indexed role queries,
   schema-v29 persistence/schema-v26 migration, and the query span. Use roles are explicit machine facts and do not
   replace the detailed field/range or interprocedural relation tables.
+  `ClassRecoveryMemoryAliasTest.ClassifiesAbsoluteRangesAndMapsOverlappingBits` checks exact, partial, and disjoint
+  absolute ranges across separate object groups, verifies address-ordered overlap bit mappings, and confirms two
+  unrelated incoming pointer roots remain unresolved instead of being declared disjoint. The query emits a bounded
+  classification span and rejects stale field handles.
   `ClassRecoveryValueIntegration.PreservesExactCopyCastChainAndSeparatesComputedResult` verifies that a same-width
   CAST joins the raw exact-bit component without merging semantic domains, while a subsequent arithmetic result
   remains a computed dependency.

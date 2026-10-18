@@ -1483,7 +1483,13 @@ frontier, while unknown external targets keep a shared open region and no invent
 published local pointer targets the publisher activation at entry-RSP-0x20, that the global pointer slot is a distinct
 absolute region, and that escape/snapshot round-trips preserve the target coordinate. Schema 29 persists region
 coordinates; schema 28 migrates them as explicitly unknown. This closes only the explicit region/points-to/escape
-contract item. G07 symbolic alias, strong/weak update and clobber behavior and broader P4 coverage remain open.
+contract item. `query_memory_alias` now compares two field observations using same-view, shared-stack-root, or exact
+absolute/TLS coordinates. It distinguishes exact-range alias, proven partial overlap, proven disjointness, possible
+alias, and unresolved addresses; exact overlap returns byte-to-bit mappings in both access containers. Tests cover
+overlapping/disjoint static intervals and ensure different unresolved pointer roots are not treated as disjoint.
+This is an indexed model query, not yet a Global DFG memory-session overlay. G07's versioned symbolic memory hooks,
+byte/bit-aware reaching-def/use traversal, strong/weak updates and call-clobber behavior, and broader P4 coverage
+remain open.
 
 ### P5 — Scalar, pointer and recursive type constraints
 

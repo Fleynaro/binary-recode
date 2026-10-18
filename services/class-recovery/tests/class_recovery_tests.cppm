@@ -2257,6 +2257,38 @@ export void verify_semantic_reports(
     });
 }
 
+/// Builds three absolute memory reads whose physical spans are equal, partially overlapping, and disjoint.
+/// @param entry Unique function address that scopes Low-P-code operation and temporary identities.
+/// @return Machine-only body reading four bytes at 0xA100, four overlapping bytes at 0xA102, and four disjoint
+///         bytes at 0xA108 in the same address space.
+/// @post The model can compare independent static-root groups by their exact address-space-qualified coordinates.
+[[nodiscard]] GlobalDfgFunctionInput absolute_memory_alias_fixture(std::uint64_t entry) {
+    using recode::services::global_dfg::tests::function_input;
+    using recode::services::global_dfg::tests::instruction;
+    using recode::services::global_dfg::tests::memory_space;
+    using recode::services::global_dfg::tests::operation;
+    using recode::services::global_dfg::tests::return_flow;
+    using recode::services::global_dfg::tests::storage;
+    const std::string name{"absolute_memory_alias_fixture"};
+    const auto first = storage("unique", entry + 0x100U, 4U);
+    const auto second = storage("unique", entry + 0x104U, 4U);
+    const auto third = storage("unique", entry + 0x108U, 4U);
+    const auto sum = storage("unique", entry + 0x10cU, 4U);
+    return function_input(name, "ram", entry, {
+        instruction(name, recode::core::Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::load, first,
+                      {storage("const", 1U, 8U), storage("const", 0xa100U, 8U)}, memory_space("ram")),
+            operation(PcodeOpcode::load, second,
+                      {storage("const", 1U, 8U), storage("const", 0xa102U, 8U)}, memory_space("ram")),
+            operation(PcodeOpcode::load, third,
+                      {storage("const", 1U, 8U), storage("const", 0xa108U, 8U)}, memory_space("ram")),
+            operation(PcodeOpcode::int_add, sum, {first, second}),
+            operation(PcodeOpcode::int_add, storage("register", 0U, 4U), {sum, third}),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("register", 0U, 4U)}),
+        }, return_flow()),
+    });
+}
+
 /// Builds a guarded object-field reader from raw P-code so two equal-looking predicates can be scoped by function.
 /// @param function_name Stable source identity for the fixture function.
 /// @param entry Distinct function address used to prevent cross-function context identity collisions.
@@ -3650,6 +3682,110 @@ TEST(ClassRecoveryServiceTest, BuildsAndRoundTripsAnEmptyProgram) {
     const auto migrated = service->decode_snapshot(legacy_schema);
     ASSERT_TRUE(migrated);
     EXPECT_EQ((*migrated)->statistics.pointer_propagation_depth, 0U);
+}
+
+/// Checks exact, partial, and disjoint memory-range answers across independently rooted global accesses.
+/// Direct Low P-code constants provide address evidence, while separate root groups ensure the query compares
+/// address coordinates instead of assuming different object-view IDs cannot alias.
+TEST(ClassRecoveryMemoryAliasTest, ClassifiesAbsoluteRangesAndMapsOverlappingBits) {
+    telemetry::SpanCaptureScope spans;
+    constexpr std::uint64_t entry = 0x7b800U;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph = global_dfg->build_function(absolute_memory_alias_fixture(entry));
+    ASSERT_TRUE(graph) << graph.error().message;
+    const auto unknown_left_graph = global_dfg->build_function(
+        user_hypothesis_reader("alias_unknown_left", entry + 0x100U, 0x10U));
+    ASSERT_TRUE(unknown_left_graph) << unknown_left_graph.error().message;
+    const auto unknown_right_graph = global_dfg->build_function(
+        user_hypothesis_reader("alias_unknown_right", entry + 0x200U, 0x20U));
+    ASSERT_TRUE(unknown_right_graph) << unknown_right_graph.error().message;
+    const auto model = service->build(*global_dfg, "absolute-memory-alias-query-v1");
+    ASSERT_TRUE(model) << model.error().message;
+
+    /// Finds the access group grounded at one exact RAM address and returns its unique field row.
+    /// @param address Exact absolute address used by the fixture's LOAD.
+    /// @return Field index for the matching access, or no value if the builder did not preserve that root.
+    const auto field_at = [&](std::uint64_t address) -> std::optional<std::uint32_t> {
+        for (std::uint32_t index = 0U; index < (*model)->fields.size(); ++index) {
+            const auto& field = (*model)->fields[index];
+            if (field.owner_group >= (*model)->object_groups.size())
+                continue;
+            const auto& group = (*model)->object_groups[field.owner_group];
+            if (group.origin && group.origin->address && group.origin->address->space == AddressSpaceId{"ram"} &&
+                group.origin->address->offset == address)
+                return index;
+        }
+        return std::nullopt;
+    };
+    /// Finds one function-local access whose owner base is an unresolved incoming pointer.
+    /// @param function_entry Function address that scopes the reader's local field row.
+    /// @return Matching field index, or no value if the fixture unexpectedly acquired a concrete origin.
+    const auto unknown_field_at = [&](std::uint64_t function_entry) -> std::optional<std::uint32_t> {
+        for (std::uint32_t index = 0U; index < (*model)->fields.size(); ++index) {
+            const auto& field = (*model)->fields[index];
+            if (field.owner_group >= (*model)->object_groups.size())
+                continue;
+            const auto& group = (*model)->object_groups[field.owner_group];
+            if ((!group.origin || group.origin->kind == SemanticObjectOriginKind::unknown) &&
+                field.operation_occurrence < (*model)->occurrences.size()) {
+                const auto function_index = (*model)->occurrences[field.operation_occurrence].function_index;
+                if (function_index < (*model)->functions.size() &&
+                    (*model)->functions[function_index].function.entry.offset == function_entry)
+                    return index;
+            }
+        }
+        return std::nullopt;
+    };
+    const auto first = field_at(0xa100U);
+    const auto second = field_at(0xa102U);
+    const auto disjoint = field_at(0xa108U);
+    const auto unknown_left = unknown_field_at(entry + 0x100U);
+    const auto unknown_right = unknown_field_at(entry + 0x200U);
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(second);
+    ASSERT_TRUE(disjoint);
+    ASSERT_TRUE(unknown_left);
+    ASSERT_TRUE(unknown_right);
+
+    const auto exact = service->query_memory_alias(**model, *first, *first);
+    ASSERT_TRUE(exact) << exact.error().message;
+    EXPECT_EQ(exact->kind, SemanticMemoryAliasKind::must_alias);
+    EXPECT_EQ(exact->overlap_bits,
+              (SemanticMemoryBitMapping{0U, 32U, 0U, 32U}));
+    EXPECT_TRUE(exact->complete);
+
+    const auto partial = service->query_memory_alias(**model, *first, *second);
+    ASSERT_TRUE(partial) << partial.error().message;
+    EXPECT_EQ(partial->kind, SemanticMemoryAliasKind::must_overlap);
+    EXPECT_EQ(partial->overlap_bits,
+              (SemanticMemoryBitMapping{16U, 32U, 0U, 16U}));
+    EXPECT_TRUE(partial->complete);
+
+    const auto no_alias = service->query_memory_alias(**model, *first, *disjoint);
+    ASSERT_TRUE(no_alias) << no_alias.error().message;
+    EXPECT_EQ(no_alias->kind, SemanticMemoryAliasKind::no_alias);
+    EXPECT_FALSE(no_alias->overlap_bits);
+    EXPECT_TRUE(no_alias->complete);
+
+    const auto unresolved = service->query_memory_alias(**model, *unknown_left, *unknown_right);
+    ASSERT_TRUE(unresolved) << unresolved.error().message;
+    EXPECT_EQ(unresolved->kind, SemanticMemoryAliasKind::unknown)
+        << "Different incoming register values do not prove that their pointed-to memory is disjoint.";
+    EXPECT_FALSE(unresolved->complete);
+    EXPECT_FALSE(unresolved->overlap_bits);
+
+    const auto invalid = service->query_memory_alias(**model, *first,
+                                                      std::numeric_limits<std::uint32_t>::max());
+    EXPECT_FALSE(invalid);
+    EXPECT_EQ(invalid.error().code, recode::core::DiagnosticCode::invalid_argument);
+    EXPECT_TRUE(std::ranges::any_of(spans.spans(), [](const telemetry::CapturedSpanRecord& span) {
+        return span.name == "class_recovery.query_memory_alias" && span.outcome == "ok" &&
+               std::ranges::any_of(span.attributes, [](const telemetry::Field& attribute) {
+                   return attribute.key == "class_recovery.memory_alias_complete" &&
+                          std::holds_alternative<bool>(attribute.value) && std::get<bool>(attribute.value);
+               });
+    })) << "Alias queries expose their bounded classification and exactness through spans.";
 }
 
 /// Verifies both snapshot boundaries reject a missing rule-set identity instead of persisting an unreadable model.

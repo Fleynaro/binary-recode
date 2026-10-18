@@ -87,10 +87,11 @@ report graphs include each relation's boundary occurrence in the edge label so t
 values remain visually distinguishable.
 
 The immutable result exposes `find_node_views`, `get_group`, `query_fields`, `query_relations`,
-`query_use_observations`, `query_points_to_facts`, `query_escape_facts`, and `explain` for bounded client access to
-contexts, storage origins, candidate fields, explicit machine-use roles, possible target regions and byte coordinates,
-lifetime escape routes, type evidence, provenance relations, and unresolved frontiers. Object-group queries return the
-persisted address-space or activation-scoped origin directly.
+`query_use_observations`, `query_memory_alias`, `query_points_to_facts`, `query_escape_facts`, and `explain` for bounded
+client access to contexts, storage origins, candidate fields, explicit machine-use roles, possible target regions and
+byte coordinates, lifetime escape routes, pairwise field-range overlap and exact bit mappings, type evidence,
+provenance relations, and unresolved frontiers. Unknown or unrelated pointer roots remain unresolved rather than
+being treated as disjoint. Object-group queries return the persisted address-space or activation-scoped origin directly.
 `apply_user_hypotheses` returns a new generation from the source model and full active hypothesis set, preserving
 machine observations alongside hypotheses and marking each client contribution with its stable ID.
 Every model also pins the Global DFG machine-data image epoch alongside its graph and call-target revisions so future
@@ -110,7 +111,7 @@ Stable function content IDs include the effective ABI calling-convention and mac
 operations, CFG, memory-access layout, and the Global DFG source-body manifest. Function fingerprints use the v5 format;
 direct branch targets are owner-relative only when they resolve to an instruction in the same local graph; without
 module mappings, calls and absolute memory targets retain exact address bits.
-new model identities use v15 while legacy snapshots retain their earlier model-identity format.
+new model identities use v19 while legacy snapshots retain their earlier model-identity format.
 The model ID folds canonical model facts through a bounded-memory SHA-256 chain and excludes process-local revision
 counters; equivalent final facts therefore keep the same identity across graph installation order and unrelated image
 revision changes, while a body, ABI/effect profile, field, context, resolved-target, active hypothesis, or observed
@@ -120,8 +121,8 @@ source-data inventory also records exact and relocation-normalized region digest
 module IDs when every declared byte is represented and all relocation equations have stable module-relative
 endpoints. A derived whole-image-set identity additionally requires known target architecture and stable identities
 for every complete module; unknown formulas, missing targets, and unmapped targets leave it unavailable. Provider-
-supplied image-set IDs remain separate from this derived identity. The semantic snapshot writer emits schema v25 while
-retaining read compatibility with schemas v2-v25. Schema v19 stores an optional
+supplied image-set IDs remain separate from this derived identity. The semantic snapshot writer emits schema v29 while
+retaining read compatibility with schemas v2-v29. Schema v19 stores an optional
 provider-supplied target architecture, image-set content identity, and non-overlapping loaded-module mappings.
 Mapped functions retain module identity and RVA, and their function anchors survive load-base changes; the current
 per-function content digest normalizes known address roles and alpha-renames unique temporaries, while unsupported
@@ -137,7 +138,9 @@ v26 retain their module and profile data but migrate without an unproven exhaust
 Schema v24 adds bounded, digest-only table[-1] metadata reads and separate optional Itanium `type_info` and MSVC x64
 Complete Object Locator evidence. Schema v25 adds provider contract IDs to asynchronous callback capture/event
 relations and preserves the new relation kinds while older snapshots remain readable without fabricated callback
-facts. The analyzer first obtains the actual table address point from the object-vptr
+facts. Schema v27 adds explicit machine-use observations; schema v28 adds abstract memory regions and PointsTo/Escape
+rows; schema v29 persists signed region-relative byte coordinates while older v28 rows migrate with their offsets
+unknown. The analyzer first obtains the actual table address point from the object-vptr
 relocation and checks it against the selected CALLIND slot; the method slot itself is never treated as table[-1].
 Only structurally validated metadata publishes an ABI schema or encoded type name. Mapped unrecognized bytes remain
 unresolved evidence, and an unmapped slot does not prove that RTTI is absent.
