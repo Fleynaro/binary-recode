@@ -220,6 +220,12 @@ documentation-only oracles and are never passed to the analyzer.
   call-input resolver, reversible address and projection evidence, distinct owner/pointee views, and both directions
   of the DFG traversal. The paired report sketches match the actual Low P-code and do not claim source nesting solely
   from pointer arithmetic.
+- [class_recovery_shared_handler_integration_tests.cppm](class_recovery_shared_handler_integration_tests.cppm)
+  implements S3.2 with one shared handler reached through an ordinary callback field and a virtual table slot. The
+  paired reports keep the Task callback read, VirtualEntity vfptr read, table-slot read, and both callsite receiver
+  bindings separate; assertions reject callback-as-vfptr classification and SameType/SameObject conclusions from
+  shared code identity. See the [semantic-model report](reports/semantic_model/S3_2SharedHandlerCallbackAndVirtualReceivers.md)
+  and its paired [raw Global DFG report](reports/global_dfg/interprocedural/S3_2SharedHandlerCallbackAndVirtualReceivers.md).
 - `ClassRecoveryStress.LinkedNodeCycleKeepsPointerViewsSeparateAndTerminates` follows nullable `World.head` and
   `World.last` roots through a bounded loop-carried `FxLink` PHI. It checks the exact `+0x00`/`+0x08` World slots,
   recursive `next` at `+0x00`, scalar `value` at `+0x10`, and a separate `next->value` owner reached only on the

@@ -166,7 +166,8 @@ instruction-byte provenance, exact contiguous ranges, and explicit missing/parti
   [simple_class_recovery/reports/](simple_class_recovery/reports/) and generated copies under
   `build/test-reports/simple_class_recovery/`. Report category selection is centralized in
   `report_category_for_name` in the generator module; relative pointers, compressed handles, and other pointer or
-  memory-observation fixtures are grouped under `memory/`.
+  memory-observation fixtures are grouped under `memory/`, while shared callback/virtual dispatch fixtures are
+  grouped under `interprocedural/`.
 - [../../../tests/report_snapshots.cppm](../../../tests/report_snapshots.cppm) supplies the shared VERIFY/REWRITE policy
   used by ordinary DFG and applied-example reports. The owning test target links `ReCode::TestReportSnapshots`.
 - Parent build and module registration are in [../CMakeLists.txt](../CMakeLists.txt). Tests use the existing

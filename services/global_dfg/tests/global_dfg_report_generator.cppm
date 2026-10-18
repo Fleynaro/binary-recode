@@ -2895,7 +2895,7 @@ export namespace recode::services::global_dfg::report {
     // These graph-only tag-context fixtures belong to the ordinary interprocedural report set.
     if (contains("Discriminator") || contains("GuardedVehicle") || contains("NestedTagContexts"))
         return "interprocedural";
-    if (contains("CallReturn") || contains("AcrossCall"))
+    if (contains("CallReturn") || contains("AcrossCall") || contains("SharedHandler"))
         return "interprocedural";
     if (contains("Xmm") || contains("SIMD") || contains("Simd"))
         return "simd";
