@@ -138,7 +138,13 @@ documentation-only oracles and are never passed to the analyzer.
   and [raw Global DFG report](reports/global_dfg/control_flow/DiamondDispatchKeepsThreeReceiverViewsDistinct.md)
   show the call routes and traversals. Raw backward traversal from the virtual-base receiver remains explicitly
   partial at the image-backed LOAD boundary; the semantic model records the supported `+0x40` view, and the report
-  keeps the two levels distinct. Constructor-phase vbptr writes remain pending before S2.8 closes. The same phase
+  keeps the two levels distinct. `TracksVbptrTableSelectionAcrossConstructionPhases` closes the remaining S2.8
+  construction-phase vbptr case: two exact vbptr STORE/LOAD routes select separate vbtable and vtable candidates,
+  and the first route proves `SubobjectAt(+0x40)` from its signed table LOAD. After the first `CALLIND`, the second
+  candidate is retained but no second MUST layout relation is claimed because the call leaves memory effects open.
+  Its paired [semantic-model report](reports/semantic_model/VbptrConstructionPhaseTableSelection.md) and
+  [raw Global DFG report](reports/global_dfg/control_flow/VbptrConstructionPhaseTableSelection.md) show both phases,
+  traversals, and the unresolved boundary. The same phase
   fixture now dispatches through the Entity table before the derived Vehicle vptr store and through the
   Vehicle table after it, pinning base-to-derived chronology without carrying both candidates into one call. This
   covers S2.2 while retaining a residual unknown alternative at every dispatch. The

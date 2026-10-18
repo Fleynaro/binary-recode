@@ -2525,6 +2525,565 @@ TEST(ClassRecoveryDispatchIntegration, CallsThroughEachDiamondViewKeepDistinctRe
     }));
 }
 
+/// Verifies constructor-phase vbptr STOREs select each phase's own vbtable and shared-base dispatch target.
+/// The same vbptr slot is overwritten after the base-phase call; exact STORE-to-LOAD provenance must select the
+/// derived-phase table without erasing the shared virtual-base address or claiming a closed indirect target set.
+TEST(ClassRecoveryDispatchIntegration, TracksVbptrTableSelectionAcrossConstructionPhases) {
+    recode::runtime::telemetry::SpanCaptureScope spans;
+    recode::runtime::telemetry::DiagnosticCaptureScope logs;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    const auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    const auto profile = **profile_result;
+    constexpr std::uint64_t entry = 0xd6a000U;
+    constexpr std::uint64_t object_address = 0x8e0000U;
+    constexpr std::uint64_t base_vbtable = 0x8f0000U;
+    constexpr std::uint64_t derived_vbtable = 0x8f0100U;
+    constexpr std::uint64_t base_vtable = 0x8f0200U;
+    constexpr std::uint64_t derived_vtable = 0x8f0300U;
+    constexpr std::uint64_t base_phase_method_entry = 0xd6b000U;
+    constexpr std::uint64_t derived_phase_method_entry = 0xd6c000U;
+    const std::string driver_name{"vbptr_construction_phase_dispatch"};
+    const std::string base_method_name{"vbase_base_constructor_query"};
+    const std::string derived_method_name{"vbase_derived_constructor_query"};
+
+    std::vector<recode::core::Instruction> driver_instructions;
+    std::uint64_t next_instruction = entry;
+
+    /// Appends one ordered Low P-code operation so store and load chronology remains explicit in the fixture.
+    /// @param pcode Exact machine operation that supplies the next phase event.
+    /// @param flow Provider flow information; terminal operations pass their return marker here.
+    /// @return Instruction address used by the raw oracle and provenance assertions.
+    /// @invariants Instruction addresses increase in source execution order and every helper call adds one operation.
+    const auto append_driver_operation = [&](recode::core::PcodeOp pcode,
+                                             recode::core::FlowInfo flow = {}) {
+        const auto instruction_address = next_instruction++;
+        driver_instructions.push_back(one_operation_instruction(
+            driver_name, "ram", instruction_address, std::move(pcode), std::move(flow)));
+        return instruction_address;
+    };
+
+    /// Stores one table pointer through the exact Low P-code lvalue used by the later vbptr LOAD.
+    /// @param address Low P-code storage operand naming the writable object slot.
+    /// @param table Address of the immutable phase-specific vbtable or vtable.
+    /// @return Instruction address of the Low P-code STORE.
+    /// @invariants The table pointer is a raw constant value; no host-side alias or source type is introduced.
+    const auto append_pointer_store = [&](StorageLocation address, std::uint64_t table) {
+        return append_driver_operation(operation(
+            PcodeOpcode::store, std::nullopt,
+            {storage("const", 1U, 8U), std::move(address), storage("const", table, 8U)},
+            memory_space("ram")));
+    };
+
+    /// Retains instruction anchors from one construction phase for source-to-target proof checks.
+    struct PhaseSites final {
+        /// STORE that installs this phase's vbtable pointer at the shared VRight vbptr slot.
+        std::uint64_t vbptr_store{};
+        /// STORE that installs this phase's virtual-base vtable pointer.
+        std::uint64_t vptr_store{};
+        /// LOAD that reads the current vbtable pointer from the mutable object slot.
+        std::uint64_t vbptr_load{};
+        /// LOAD that reads the signed i32 virtual-base displacement from the current vbtable.
+        std::uint64_t vbtable_entry_load{};
+        /// INT_ADD instruction that computes the current virtual-base receiver.
+        std::uint64_t virtual_base_pointer_definition{};
+        /// LOAD that reads the current virtual-base vfptr.
+        std::uint64_t virtual_base_vptr_load{};
+        /// LOAD that reads the function pointer from the phase-selected vtable.
+        std::uint64_t target_load{};
+        /// COPY that binds the virtual-base receiver to the ABI's RCX register.
+        std::uint64_t receiver_copy{};
+        /// CALLIND instruction whose target and receiver belong to this phase.
+        std::uint64_t call{};
+    };
+
+    const auto complete_pointer = storage("unique", entry + 0x100U, 8U);
+    const auto right_base = storage("unique", entry + 0x108U, 8U);
+    const auto vbptr_slot = storage("unique", entry + 0x110U, 8U);
+    append_driver_operation(operation(
+        PcodeOpcode::copy, complete_pointer, {storage("const", object_address, 8U)}));
+    append_driver_operation(operation(
+        PcodeOpcode::copy, right_base, {complete_pointer}));
+    append_driver_operation(operation(
+        PcodeOpcode::copy, vbptr_slot, {right_base}));
+
+    /// Emits one vbptr/vptr constructor phase, resolves its virtual-base call, and records exact source anchors.
+    /// @param phase Zero for the base constructor, one for the derived constructor; selects disjoint SSA temporaries.
+    /// @param vbtable Immutable table whose signed entry describes this phase's virtual-base displacement.
+    /// @param vtable Immutable virtual-function table installed for the same phase.
+    /// @return STORE, LOAD, address-calculation, receiver-copy, and CALLIND instruction addresses for this phase.
+    /// @invariants The same object vbptr/vptr slots are overwritten before each phase route is evaluated.
+    const auto append_construction_phase = [&](std::uint32_t phase, std::uint64_t vbtable,
+                                               std::uint64_t vtable) {
+        const auto temporary_base = entry + 0x400U + static_cast<std::uint64_t>(phase) * 0x80U;
+        const auto phase_vbptr = storage("unique", temporary_base + 0x00U, 8U);
+        const auto phase_entry_address = storage("unique", temporary_base + 0x08U, 8U);
+        const auto phase_delta32 = storage("unique", temporary_base + 0x10U, 4U);
+        const auto phase_delta64 = storage("unique", temporary_base + 0x18U, 8U);
+        const auto phase_virtual_base = storage("unique", temporary_base + 0x20U, 8U);
+        const auto phase_vptr = storage("unique", temporary_base + 0x28U, 8U);
+        const auto phase_slot = storage("unique", temporary_base + 0x30U, 8U);
+        const auto phase_target = storage("unique", temporary_base + 0x38U, 8U);
+        const auto vbptr_store = append_pointer_store(storage("const", object_address, 8U), vbtable);
+        const auto vbptr_load = append_driver_operation(operation(
+            PcodeOpcode::load, phase_vbptr,
+            {storage("const", 1U, 8U), storage("const", object_address, 8U)}, memory_space("ram")));
+        append_driver_operation(operation(
+            PcodeOpcode::int_add, phase_entry_address,
+            {phase_vbptr, storage("const", 4U, 8U)}));
+        const auto vbtable_entry_load = append_driver_operation(operation(
+            PcodeOpcode::load, phase_delta32,
+            {storage("const", 1U, 8U), phase_entry_address}, memory_space("ram")));
+        append_driver_operation(operation(PcodeOpcode::int_sext, phase_delta64, {phase_delta32}));
+        const auto virtual_base_pointer_definition = append_driver_operation(operation(
+            PcodeOpcode::int_add, phase_virtual_base, {vbptr_slot, phase_delta64}));
+        // The constructor installs the phase's virtual-function table only after its vbtable selected the base view.
+        const auto vptr_store = append_pointer_store(
+            storage("const", object_address + 0x40U, 8U), vtable);
+        const auto virtual_base_vptr_load = append_driver_operation(operation(
+            PcodeOpcode::load, phase_vptr,
+            {storage("const", 1U, 8U), phase_virtual_base}, memory_space("ram")));
+        append_driver_operation(operation(
+            PcodeOpcode::int_add, phase_slot, {phase_vptr, storage("const", 0U, 8U)}));
+        const auto target_load = append_driver_operation(operation(
+            PcodeOpcode::load, phase_target,
+            {storage("const", 1U, 8U), phase_slot}, memory_space("ram")));
+        const auto receiver_copy = append_driver_operation(operation(
+            PcodeOpcode::copy, storage("register", 0x08U, 8U), {phase_virtual_base}));
+        const auto call = append_driver_operation(operation(PcodeOpcode::call_ind, std::nullopt, {phase_target}));
+        return PhaseSites{vbptr_store, vptr_store, vbptr_load, vbtable_entry_load,
+                          virtual_base_pointer_definition, virtual_base_vptr_load, target_load,
+                          receiver_copy, call};
+    };
+
+    const auto base_phase = append_construction_phase(0U, base_vbtable, base_vtable);
+    const auto derived_phase = append_construction_phase(1U, derived_vbtable, derived_vtable);
+    append_driver_operation(
+        operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow());
+    auto driver_input = function_input(driver_name, "ram", entry, std::move(driver_instructions));
+    driver_input.calling_convention_profile = profile;
+
+    /// Builds one ABI-profiled method that reads the same virtual-base field in either construction phase.
+    /// @param name Stable function name used by the selected vtable relocation.
+    /// @param function_entry Address of this method's function body.
+    /// @return Method graph input with an RCX-relative four-byte field read and terminal return.
+    /// @invariants The source type name is only used in report prose; the analyzer sees only Low P-code and ABI data.
+    const auto make_phase_method = [&](std::string name, std::uint64_t function_entry) {
+        const auto field_address = storage("unique", function_entry + 0x100U, 8U);
+        const auto field_value = storage("unique", function_entry + 0x108U, 4U);
+        auto body = function_input(name, "ram", function_entry, {
+            one_operation_instruction(name, "ram", function_entry,
+                operation(PcodeOpcode::int_add, field_address,
+                          {storage("register", 0x08U, 8U), storage("const", 0x08U, 8U)})),
+            one_operation_instruction(name, "ram", function_entry + 1U,
+                operation(PcodeOpcode::load, field_value,
+                          {storage("const", 1U, 8U), field_address}, memory_space("ram"))),
+            one_operation_instruction(name, "ram", function_entry + 2U,
+                operation(PcodeOpcode::return_op, std::nullopt,
+                          {storage("const", 0U, 8U)}), return_flow()),
+        });
+        body.calling_convention_profile = profile;
+        return body;
+    };
+
+    auto base_method_input = make_phase_method(base_method_name, base_phase_method_entry);
+    auto derived_method_input = make_phase_method(derived_method_name, derived_phase_method_entry);
+    const auto driver_graph = global_dfg->build_function(driver_input);
+    ASSERT_TRUE(driver_graph) << driver_graph.error().message;
+    const auto base_method_graph = global_dfg->build_function(base_method_input);
+    ASSERT_TRUE(base_method_graph) << base_method_graph.error().message;
+    const auto derived_method_graph = global_dfg->build_function(derived_method_input);
+    ASSERT_TRUE(derived_method_graph) << derived_method_graph.error().message;
+
+    // The mutable object region starts without trusted pointers; phase-specific Low P-code STOREs supply both.
+    std::vector<std::uint8_t> object_bytes(0x50U, 0U);
+    std::vector<std::uint8_t> base_vbtable_bytes(8U, 0U);
+    std::vector<std::uint8_t> derived_vbtable_bytes(8U, 0U);
+    base_vbtable_bytes[4U] = 0x40U;
+    derived_vbtable_bytes[4U] = 0x40U;
+    const std::vector<GlobalDfgMachineDataRegion> machine_data_regions{
+        {Address{AddressSpaceId{"ram"}, object_address}, object_bytes, false, false, false},
+        {Address{AddressSpaceId{"ram"}, base_vbtable}, base_vbtable_bytes, true, false, false},
+        {Address{AddressSpaceId{"ram"}, derived_vbtable}, derived_vbtable_bytes, true, false, false},
+        {Address{AddressSpaceId{"ram"}, base_vtable}, std::vector<std::uint8_t>(8U, 0U), true, false, false},
+        {Address{AddressSpaceId{"ram"}, derived_vtable}, std::vector<std::uint8_t>(8U, 0U), true, false, false}};
+    const std::vector<GlobalDfgMachineDataRelocation> machine_data_relocations{
+        {Address{AddressSpaceId{"ram"}, base_vtable}, 8U,
+         Address{AddressSpaceId{"ram"}, base_phase_method_entry}, 0, GlobalDfgRelocationKind::absolute},
+        {Address{AddressSpaceId{"ram"}, derived_vtable}, 8U,
+         Address{AddressSpaceId{"ram"}, derived_phase_method_entry}, 0, GlobalDfgRelocationKind::absolute}};
+    const auto image_revision = global_dfg->replace_machine_data(machine_data_regions, machine_data_relocations);
+    ASSERT_TRUE(image_revision) << image_revision.error().message;
+
+    /// Creates an expected machine-access row for an exact single-operation instruction anchor.
+    /// @param function Function identity that owns the operation.
+    /// @param address Instruction address assigned by the ordered P-code fixture.
+    /// @param width Access width in bytes.
+    /// @param is_write True for STORE and false for LOAD.
+    /// @param opcode Exact Low P-code memory opcode expected at the anchor.
+    /// @return Manifest expectation for operation, width, direction, and address space.
+    /// @invariants The independent machine oracle does not infer a C++ field name or source declaration.
+    const auto expected_access = [&](const recode::core::FunctionKey& function, std::uint64_t address,
+                                     std::uint32_t width, bool is_write, PcodeOpcode opcode) {
+        return FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{function, Address{AddressSpaceId{"ram"}, address}, 0U},
+            width, is_write, std::nullopt, std::nullopt, false, opcode, AddressSpaceId{"ram"}, false};
+    };
+    FixtureOracleManifest machine_manifest;
+    machine_manifest.case_id = "vbptr-construction-phase-table-selection";
+    machine_manifest.abi_profile_id = profile.id;
+    machine_manifest.pointer_width_bits = 64U;
+    for (const auto& phase : {base_phase, derived_phase}) {
+        machine_manifest.machine_accesses.push_back(expected_access(
+            driver_input.function.key, phase.vbptr_store, 8U, true, PcodeOpcode::store));
+        machine_manifest.machine_accesses.push_back(expected_access(
+            driver_input.function.key, phase.vptr_store, 8U, true, PcodeOpcode::store));
+        machine_manifest.machine_accesses.push_back(expected_access(
+            driver_input.function.key, phase.vbptr_load, 8U, false, PcodeOpcode::load));
+        machine_manifest.machine_accesses.push_back(expected_access(
+            driver_input.function.key, phase.vbtable_entry_load, 4U, false, PcodeOpcode::load));
+        machine_manifest.machine_accesses.push_back(expected_access(
+            driver_input.function.key, phase.virtual_base_vptr_load, 8U, false, PcodeOpcode::load));
+        machine_manifest.machine_accesses.push_back(expected_access(
+            driver_input.function.key, phase.target_load, 8U, false, PcodeOpcode::load));
+        machine_manifest.machine_calls.push_back({
+            FixtureOperationAnchor{driver_input.function.key, Address{AddressSpaceId{"ram"}, phase.call}, 0U},
+            GlobalDfgCallKind::indirect, std::nullopt});
+    }
+    machine_manifest.machine_accesses.push_back(expected_access(
+        base_method_input.function.key, base_phase_method_entry + 1U, 4U, false, PcodeOpcode::load));
+    machine_manifest.machine_accesses.push_back(expected_access(
+        derived_method_input.function.key, derived_phase_method_entry + 1U, 4U, false, PcodeOpcode::load));
+    const std::vector<FixtureOracleFunctionGraph> raw_functions{
+        {driver_input.function.key, *driver_graph},
+        {base_method_input.function.key, *base_method_graph},
+        {derived_method_input.function.key, *derived_method_graph}};
+    ASSERT_TRUE(verify_fixture_machine_manifest(machine_manifest, raw_functions));
+
+    // Confirm that each immutable vbtable and vtable contains only the fixture's stated phase evidence.
+    for (const auto& [table, expected_method] : {
+             std::pair{base_vtable, base_phase_method_entry},
+             std::pair{derived_vtable, derived_phase_method_entry}}) {
+        const auto slot = global_dfg->read_machine_data(
+            Address{AddressSpaceId{"ram"}, table}, 8U,
+            GlobalDfgMachineDataReadPolicy{4096U, *image_revision});
+        ASSERT_TRUE(slot) << slot.error().message;
+        ASSERT_EQ(slot->relocations.size(), 1U);
+        ASSERT_TRUE(slot->relocations.front().target.has_value());
+        EXPECT_EQ(*slot->relocations.front().target, (Address{AddressSpaceId{"ram"}, expected_method}));
+    }
+    for (const auto table : {base_vbtable, derived_vbtable}) {
+        const auto entry_bytes = global_dfg->read_machine_data(
+            Address{AddressSpaceId{"ram"}, table + 4U}, 4U,
+            GlobalDfgMachineDataReadPolicy{4096U, *image_revision});
+        ASSERT_TRUE(entry_bytes) << entry_bytes.error().message;
+        ASSERT_TRUE(entry_bytes->complete);
+        EXPECT_EQ(entry_bytes->chunks.front().bytes, (std::vector<std::uint8_t>{0x40U, 0U, 0U, 0U}));
+    }
+
+    const auto model_result = service->build(*global_dfg, "vbptr-construction-phases-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    EXPECT_EQ(model.machine_data_snapshot_version, *image_revision);
+
+    /// Finds the unique driver operation assigned to one single-operation instruction.
+    /// @param address Instruction address retained by the phase builder.
+    /// @return Operation row, or null when the expected phase event is absent.
+    /// @pre The driver graph was built from the same ordered instruction vector.
+    const auto operation_at = [&](std::uint64_t address) -> const GlobalDfgOperation* {
+        const auto found = std::ranges::find_if((*driver_graph)->operations, [&](const GlobalDfgOperation& op) {
+            return op.instruction_address == Address{AddressSpaceId{"ram"}, address} &&
+                   op.pcode_ordinal == 0U;
+        });
+        return found == (*driver_graph)->operations.end() ? nullptr : &*found;
+    };
+    /// Resolves one driver's defining operation to its immutable SSA output row.
+    /// @param address Instruction address of the output definition.
+    /// @return The defined value, or null when the operation has no output or no matching graph value.
+    /// @pre address is an instruction emitted by append_driver_operation.
+    const auto output_at = [&](std::uint64_t address) -> const GlobalDfgValue* {
+        const auto* op = operation_at(address);
+        if (!op || !op->output)
+            return nullptr;
+        const auto found = std::ranges::find((*driver_graph)->values, *op->output, &GlobalDfgValue::id);
+        return found == (*driver_graph)->values.end() ? nullptr : &*found;
+    };
+    const auto* complete_pointer_value = output_at(entry);
+    ASSERT_NE(complete_pointer_value, nullptr);
+    const auto complete_object_occurrence = dispatch_model_occurrence(
+        model, driver_input.function.key, SemanticNodeKind::value, complete_pointer_value->id);
+    ASSERT_TRUE(complete_object_occurrence);
+    const auto complete_address_root = std::ranges::find_if((*driver_graph)->values, [&](const GlobalDfgValue& value) {
+        return value.kind == GlobalDfgValueKind::constant && value.constant_value == object_address;
+    });
+    ASSERT_NE(complete_address_root, (*driver_graph)->values.end());
+    const auto complete_address_root_occurrence = dispatch_model_occurrence(
+        model, driver_input.function.key, SemanticNodeKind::value, complete_address_root->id);
+    ASSERT_TRUE(complete_address_root_occurrence);
+    EXPECT_TRUE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+        return relation.kind == SemanticRelationKind::exact_bits &&
+               relation.source_occurrence == *complete_address_root_occurrence &&
+               relation.destination_occurrence == *complete_object_occurrence &&
+               relation.strength == SemanticEvidenceStrength::must;
+    })) << "The complete-object pointer seed remains an exact COPY of the explicit object address.";
+    const std::array phase_routes{
+        std::pair{base_phase, base_method_input.function.key},
+        std::pair{derived_phase, derived_method_input.function.key}};
+    const std::array expected_methods{base_phase_method_entry, derived_phase_method_entry};
+    std::vector<GlobalDfgSliceOrigin> traversal_origins;
+
+    for (std::size_t index = 0U; index < phase_routes.size(); ++index) {
+        const auto& [phase, method_function] = phase_routes[index];
+        const auto* call_operation = operation_at(phase.call);
+        const auto* vbptr_store_operation = operation_at(phase.vbptr_store);
+        const auto* vptr_store_operation = operation_at(phase.vptr_store);
+        const auto* vbptr_load_operation = operation_at(phase.vbptr_load);
+        const auto* table_entry_load_operation = operation_at(phase.vbtable_entry_load);
+        const auto* vptr_load_operation = operation_at(phase.virtual_base_vptr_load);
+        const auto* virtual_base_value = output_at(phase.virtual_base_pointer_definition);
+        const auto* receiver_value = output_at(phase.receiver_copy);
+        ASSERT_NE(call_operation, nullptr);
+        ASSERT_NE(vbptr_store_operation, nullptr);
+        ASSERT_NE(vptr_store_operation, nullptr);
+        ASSERT_NE(vbptr_load_operation, nullptr);
+        ASSERT_NE(table_entry_load_operation, nullptr);
+        ASSERT_NE(vptr_load_operation, nullptr);
+        ASSERT_NE(virtual_base_value, nullptr);
+        ASSERT_NE(receiver_value, nullptr);
+        const auto call_occurrence = dispatch_model_occurrence(
+            model, driver_input.function.key, SemanticNodeKind::operation, call_operation->id);
+        const auto vbptr_store_occurrence = dispatch_model_occurrence(
+            model, driver_input.function.key, SemanticNodeKind::operation, vbptr_store_operation->id);
+        const auto vptr_store_occurrence = dispatch_model_occurrence(
+            model, driver_input.function.key, SemanticNodeKind::operation, vptr_store_operation->id);
+        const auto vbptr_load_occurrence = dispatch_model_occurrence(
+            model, driver_input.function.key, SemanticNodeKind::operation, vbptr_load_operation->id);
+        const auto table_entry_load_occurrence = dispatch_model_occurrence(
+            model, driver_input.function.key, SemanticNodeKind::operation, table_entry_load_operation->id);
+        const auto vptr_load_occurrence = dispatch_model_occurrence(
+            model, driver_input.function.key, SemanticNodeKind::operation, vptr_load_operation->id);
+        const auto virtual_base_occurrence = dispatch_model_occurrence(
+            model, driver_input.function.key, SemanticNodeKind::value, virtual_base_value->id);
+        const auto receiver_occurrence = dispatch_model_occurrence(
+            model, driver_input.function.key, SemanticNodeKind::value, receiver_value->id);
+        ASSERT_TRUE(call_occurrence);
+        ASSERT_TRUE(vbptr_store_occurrence);
+        ASSERT_TRUE(vptr_store_occurrence);
+        ASSERT_TRUE(vbptr_load_occurrence);
+        ASSERT_TRUE(table_entry_load_occurrence);
+        ASSERT_TRUE(vptr_load_occurrence);
+        ASSERT_TRUE(virtual_base_occurrence);
+        ASSERT_TRUE(receiver_occurrence);
+        const auto target_fact = std::ranges::find(
+            model.indirect_call_targets, *call_occurrence, &SemanticIndirectCallTargetFact::call_occurrence);
+        ASSERT_NE(target_fact, model.indirect_call_targets.end());
+        ASSERT_EQ(target_fact->candidate_entries.size(), 1U);
+        EXPECT_EQ(target_fact->candidate_entries.front(),
+                  (Address{AddressSpaceId{"ram"}, expected_methods[index]}))
+            << "The current constructor phase must select the method installed in its current vtable.";
+        EXPECT_TRUE(target_fact->residual_unknown)
+            << "A resolved table candidate does not prove the runtime indirect-target set exhaustive.";
+        if (index == 0U)
+            EXPECT_TRUE(target_fact->expression_resolution_complete)
+                << "The base-constructor route starts before any unresolved call effect.";
+        else
+            EXPECT_FALSE(target_fact->expression_resolution_complete)
+                << "The derived route retains prior CALLIND uncertainty even after its explicit stores.";
+        EXPECT_TRUE(std::ranges::any_of(target_fact->value_flow_edges, [&](const auto& edge) {
+            return edge.kind == SemanticIndirectCallFlowKind::memory_store_to_load &&
+                   edge.source_occurrence == *vbptr_store_occurrence &&
+                   edge.destination_occurrence == *vbptr_load_occurrence;
+        })) << "The current vbptr value must come from this constructor phase's STORE.";
+        EXPECT_TRUE(std::ranges::any_of(target_fact->value_flow_edges, [&](const auto& edge) {
+            return edge.kind == SemanticIndirectCallFlowKind::memory_store_to_load &&
+                   edge.source_occurrence == *vptr_store_occurrence &&
+                   edge.destination_occurrence == *vptr_load_occurrence;
+        })) << "The phase-selected vptr LOAD must come from the corresponding constructor STORE.";
+
+        /// Checks that this CALLIND used the expected image read without confusing it with another phase's table.
+        /// @param address Expected read start in the selected phase table.
+        /// @param width Expected byte width requested by the LOAD.
+        /// @param resolution Required image-resolution category for the table bytes.
+        /// @return True only when this call's provenance indexes contain the matching read fact.
+        /// @pre Target read indexes belong to model.machine_data_reads.
+        const auto has_phase_image_read = [&](std::uint64_t address, std::uint32_t width,
+                                              SemanticMachineDataReadResolution resolution) {
+            return std::ranges::any_of(target_fact->image_read_indexes, [&](std::uint32_t read_index) {
+                return read_index < model.machine_data_reads.size() &&
+                       model.machine_data_reads[read_index].address ==
+                           Address{AddressSpaceId{"ram"}, address} &&
+                       model.machine_data_reads[read_index].width_bytes == width &&
+                       model.machine_data_reads[read_index].resolution == resolution;
+            });
+        };
+        EXPECT_TRUE(has_phase_image_read(index == 0U ? base_vbtable + 4U : derived_vbtable + 4U,
+                                         4U, SemanticMachineDataReadResolution::read_only_bytes))
+            << "The signed virtual-base offset must come from the vbtable chosen by this phase's vbptr STORE.";
+        EXPECT_TRUE(has_phase_image_read(index == 0U ? base_vtable : derived_vtable,
+                                         8U, SemanticMachineDataReadResolution::absolute_relocation))
+            << "The indirect candidate must come from the vtable installed by this phase.";
+
+        const auto method_graph = index == 0U ? *base_method_graph : *derived_method_graph;
+        const auto method_values = method_graph->values;
+        const auto method_receiver = std::ranges::find_if(method_values, [](const GlobalDfgValue& value) {
+            return value.kind == GlobalDfgValueKind::local_entry &&
+                   value.storage == StorageLocation{"register", 0x08U, 8U};
+        });
+        ASSERT_NE(method_receiver, method_values.end());
+        const auto method_receiver_occurrence = dispatch_model_occurrence(
+            model, method_function, SemanticNodeKind::value, method_receiver->id);
+        ASSERT_TRUE(method_receiver_occurrence);
+        EXPECT_TRUE(std::ranges::any_of(model.relations, [&](const SemanticRelationFact& relation) {
+            return relation.kind == SemanticRelationKind::exact_bits &&
+                   relation.source_occurrence == *virtual_base_occurrence &&
+                   relation.destination_occurrence == *receiver_occurrence &&
+                   relation.strength == SemanticEvidenceStrength::must;
+        })) << "The RCX COPY must preserve this phase's computed shared-base pointer exactly.";
+        const auto call_argument = std::ranges::find_if(model.relations, [&](const SemanticRelationFact& relation) {
+            return relation.kind == SemanticRelationKind::call_argument &&
+                   relation.source_occurrence == *receiver_occurrence &&
+                   relation.destination_occurrence == *method_receiver_occurrence &&
+                   relation.boundary_occurrence == call_occurrence;
+        });
+        ASSERT_NE(call_argument, model.relations.end());
+        EXPECT_EQ(call_argument->strength, SemanticEvidenceStrength::may)
+            << "The residual target alternative keeps this candidate receiver transfer conditional.";
+
+        const auto virtual_base_relation = std::ranges::find_if(
+            model.relations, [&](const SemanticRelationFact& relation) {
+                return relation.kind == SemanticRelationKind::subobject &&
+                       relation.source_occurrence == *complete_address_root_occurrence &&
+                       relation.destination_occurrence == *virtual_base_occurrence &&
+                       relation.byte_displacement == std::optional<std::int64_t>{0x40} &&
+                       relation.strength == SemanticEvidenceStrength::must;
+            });
+        if (index == 0U) {
+            ASSERT_NE(virtual_base_relation, model.relations.end());
+            EXPECT_NE(std::ranges::find(virtual_base_relation->support_occurrences, *table_entry_load_occurrence),
+                      virtual_base_relation->support_occurrences.end())
+                << "The initial +0x40 view must retain its signed vbtable-entry LOAD as provenance.";
+        } else {
+            // The preceding CALLIND leaves an unknown memory-effect alternative. Preserve the exact target and
+            // current vbptr STORE/LOAD facts, but do not elevate the later virtual-base arithmetic to MUST layout.
+            EXPECT_EQ(virtual_base_relation, model.relations.end())
+                << "A later phase with unresolved call effects must not inherit a stale exact subobject proof.";
+            EXPECT_TRUE(std::ranges::any_of(model.frontiers, [](const SemanticFrontier& frontier) {
+                return frontier.reason == "static_dispatch_runtime_memory_incomplete";
+            })) << "The report must retain why the later phase's memory-derived pointer is only partial.";
+        }
+        traversal_origins.push_back(
+            {driver_input.function.key, virtual_base_value->id, false, (*driver_graph)->graph_version});
+    }
+
+    /// Maps one exact method LOAD to the corresponding semantic field row.
+    /// @param function Function key owning the method body.
+    /// @param graph Immutable graph built from that method's raw Low P-code.
+    /// @param address Instruction address of its four-byte field LOAD.
+    /// @return Matching field observation, or null when the analyzer omitted the access.
+    /// @pre The graph and model were built from the same Global DFG revision.
+    const auto field_for_load = [&](const recode::core::FunctionKey& function,
+                                    const std::shared_ptr<const GlobalDfgLocalGraph>& graph,
+                                    std::uint64_t address) -> const SemanticFieldObservation* {
+        const auto load = std::ranges::find_if(graph->operations, [&](const GlobalDfgOperation& operation) {
+            return operation.instruction_address == Address{AddressSpaceId{"ram"}, address} &&
+                   operation.low_pcode.opcode == PcodeOpcode::load;
+        });
+        if (load == graph->operations.end())
+            return nullptr;
+        const auto occurrence = dispatch_model_occurrence(
+            model, function, SemanticNodeKind::operation, load->id);
+        if (!occurrence)
+            return nullptr;
+        const auto field = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& candidate) {
+            return candidate.operation_occurrence == *occurrence;
+        });
+        return field == model.fields.end() ? nullptr : &*field;
+    };
+    const auto* base_phase_field = field_for_load(
+        base_method_input.function.key, *base_method_graph, base_phase_method_entry + 1U);
+    const auto* derived_phase_field = field_for_load(
+        derived_method_input.function.key, *derived_method_graph, derived_phase_method_entry + 1U);
+    ASSERT_NE(base_phase_field, nullptr);
+    ASSERT_NE(derived_phase_field, nullptr);
+    EXPECT_EQ(base_phase_field->byte_offset, 0x08);
+    EXPECT_EQ(derived_phase_field->byte_offset, 0x08);
+    EXPECT_EQ(base_phase_field->access_width_bytes, 4U);
+    EXPECT_EQ(derived_phase_field->access_width_bytes, 4U);
+    EXPECT_FALSE(base_phase_field->is_write);
+    EXPECT_FALSE(derived_phase_field->is_write);
+
+    const std::vector<SemanticReportFunction> report_functions{
+        {driver_input, *driver_graph,
+         "struct fx_VBaseImage {\n"
+         "    void **vfptr;                    // +0x00\n"
+         "    unsigned int payload;             // +0x08\n"
+         "};\n"
+         "struct fx_VRightImage {\n"
+         "    int *vbptr;                       // complete +0x00\n"
+         "};\n"
+         "struct fx_VConstructionObject {\n"
+         "    fx_VRightImage right;             // +0x00\n"
+         "    unsigned char reserved_08[0x38];\n"
+         "    fx_VBaseImage shared;              // +0x40\n"
+         "};\n"
+         "extern int fx_BaseConstructionVBTable[];\n"
+         "extern int fx_DerivedConstructionVBTable[];\n"
+         "extern void *fx_BaseConstructionVTable[];\n"
+         "extern void *fx_DerivedConstructionVTable[];\n"
+         "void construct_and_query(fx_VConstructionObject *p) {\n"
+         "    p->right.vbptr = fx_BaseConstructionVBTable;\n"
+         "    fx_VBaseImage *base_phase = (fx_VBaseImage *)((char *)p + p->right.vbptr[1]);\n"
+         "    base_phase->vfptr = fx_BaseConstructionVTable;\n"
+         "    base_phase->vfptr[0](base_phase);\n"
+         "    p->right.vbptr = fx_DerivedConstructionVBTable;\n"
+         "    fx_VBaseImage *derived_phase = (fx_VBaseImage *)((char *)p + p->right.vbptr[1]);\n"
+         "    derived_phase->vfptr = fx_DerivedConstructionVTable;\n"
+         "    derived_phase->vfptr[0](derived_phase);\n"
+         "}\n"},
+        {base_method_input, *base_method_graph,
+         "unsigned int fx_base_constructor_query(fx_VBaseImage *self) {\n"
+         "    return self->payload;\n"
+         "}\n"},
+        {derived_method_input, *derived_method_graph,
+         "unsigned int fx_derived_constructor_query(fx_VBaseImage *self) {\n"
+         "    return self->payload;\n"
+         "}\n"},
+    };
+    verify_semantic_reports(
+        *global_dfg, "VbptrConstructionPhaseTableSelection",
+        "The same mutable VRight vbptr slot is written first with a base-constructor vbtable and then with a "
+        "derived-constructor vbtable. Both signed entries encode +0x40 from the object origin to the shared VBase "
+        "at +0x40, and each vptr store selects its phase's method candidate. The first route proves an exact "
+        "SubobjectAt relation; after its CALLIND leaves an unknown memory effect, the second route keeps the exact "
+        "candidate but does not claim a second MUST layout relation.",
+        report_functions, model,
+        {"The base-phase vbptr LOAD is supplied by the base constructor STORE and its table-entry LOAD supports "
+         "SubobjectAt(+0x40).",
+         "The later derived-phase STORE and LOAD still select the derived vbtable and method candidate, but the "
+         "preceding CALLIND leaves memory-effect uncertainty; the model therefore does not claim a second MUST "
+         "SubobjectAt relation from that route.",
+         "Both method bodies observe the four-byte payload at virtual-base-relative offset +0x08; the later receiver "
+         "relation remains conditional and its unresolved frontier is shown explicitly."},
+        {"Both CALLINDs retain a residual unknown target alternative, and the later target expression retains the "
+         "prior call's effect uncertainty despite its exact phase-specific method candidate."},
+        {"The derived-phase call uses the base-constructor table or method after the later vbptr/vptr STOREs.",
+         "A later phase inherits the first phase's unconditional layout certainty despite an unresolved call effect."},
+        {}, traversal_origins,
+        {"The raw report shows both writable object-slot STORE/LOAD routes, both little-endian vbtable entries, and "
+         "both vtable relocations. Backward traversal through table data and forward traversal across the conditional "
+         "CALLIND inputs remain explicitly partial at the existing memory/interprocedural relation boundaries; only "
+         "the first phase has a MUST subobject relation because the next phase crosses an unresolved call effect."});
+
+    const auto build_span = std::ranges::find(
+        spans.spans(), "class_recovery.build", &recode::runtime::telemetry::CapturedSpanRecord::name);
+    ASSERT_NE(build_span, spans.spans().end());
+    EXPECT_TRUE(std::ranges::any_of(logs.logs(), [](const auto& record) {
+        return record.component == "class_recovery";
+    }));
+}
+
 /// Exercises base-phase and derived-phase virtual dispatch across ordered vptr stores, destruction, and address reuse.
 /// Reaching-store routes must select each phase's current table target, while an unresolved deallocator wrapper chain
 /// prevents later field observations from being merged into the earlier object view.

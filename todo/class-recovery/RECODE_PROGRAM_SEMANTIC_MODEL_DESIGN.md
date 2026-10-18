@@ -1112,8 +1112,19 @@ materialize external image bytes as an input node; the semantic model separately
 relation. Raw forward traversals also retain a frontier after exposing each conditional call-input edge. These
 limits are shown in the report rather than presented as complete walks.
 
-S2.8 remains open only for construction-phase vbptr writes and their temporal selection/retraction behavior. Keep the
-matrix open until that phase case has a paired report and passes the full focused suite.
+`TracksVbptrTableSelectionAcrossConstructionPhases` closes the construction-phase vbptr-write variant. The Low
+P-code overwrites one object's vbptr slot with the base-constructor table, resolves its signed `+0x40` entry, installs
+the corresponding shared-base vptr, and dispatches through its relocated method. It then overwrites the same vbptr
+slot with a distinct derived-constructor table and verifies the second entry, vptr, and candidate method independently.
+The first route has an exact `SubobjectAt(+0x40)` relation supported by its table-entry LOAD. The second route follows
+an earlier `CALLIND`; its target remains a known candidate with a residual unknown alternative, while the unresolved
+memory-effect frontier prevents the model from claiming a second MUST layout relation. The test also verifies the
+RCX-to-method-formal transfer, the four-byte `+0x08` payload observation in both methods, telemetry capture, and
+backward/forward traversal reports. The paired [semantic-model report](../../services/class-recovery/tests/reports/semantic_model/VbptrConstructionPhaseTableSelection.md)
+and [raw Global DFG report](../../services/class-recovery/tests/reports/global_dfg/control_flow/VbptrConstructionPhaseTableSelection.md)
+show the chronological stores, both distinct vbtable byte ranges and vtable relocations, target provenance, and the
+separate raw-traversal and semantic-model frontiers. The selected REWRITE and full Class Recovery VERIFY pass,
+including Mermaid validation; this closes the S2.8 fixture gate. S2.9 and later remain required.
 
 ### 17.3 S3: adversarial paths
 
