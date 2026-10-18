@@ -2274,6 +2274,120 @@ export void verify_semantic_reports(
     });
 }
 
+/// Builds direct embedded and pointer-referenced float reads from one transform-owner argument.
+/// @param entry Stable function entry used to scope instruction and temporary identities.
+/// @return Low P-code body with embedded `owner+0x1c`, pointer-slot `owner+0x28`, and pointee `child+0x14` reads.
+/// @pre RCX is modeled as the owner pointer; the +0x28 LOAD result is the only base of the pointee path.
+/// @post The embedded and pointee accesses retain distinct address roots despite matching the same field width.
+[[nodiscard]] GlobalDfgFunctionInput embedded_pointer_reader_fixture(std::uint64_t entry) {
+    using recode::services::global_dfg::tests::function_input;
+    using recode::services::global_dfg::tests::instruction;
+    using recode::services::global_dfg::tests::memory_space;
+    using recode::services::global_dfg::tests::operation;
+    using recode::services::global_dfg::tests::return_flow;
+    using recode::services::global_dfg::tests::storage;
+
+    const std::string function_name{"s1_9_embedded_pointer_reader"};
+    const auto owner = storage("register", 0x08U, 8U);
+    const auto inline_base = storage("unique", entry + 0x100U, 8U);
+    const auto inline_word = storage("unique", entry + 0x108U, 8U);
+    const auto inline_address = storage("unique", entry + 0x110U, 8U);
+    const auto inline_value = storage("unique", entry + 0x118U, 4U);
+    const auto pointer_slot_address = storage("unique", entry + 0x120U, 8U);
+    const auto child_pointer = storage("unique", entry + 0x128U, 8U);
+    const auto child_word = storage("unique", entry + 0x130U, 8U);
+    const auto child_address = storage("unique", entry + 0x138U, 8U);
+    const auto child_value = storage("unique", entry + 0x140U, 4U);
+    const auto combined = storage("unique", entry + 0x148U, 4U);
+
+    return function_input(function_name, "ram", entry, {
+        instruction(function_name, recode::core::Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::int_add, inline_base, {owner, storage("const", 0x08U, 8U)}),
+            operation(PcodeOpcode::int_add, inline_word, {inline_base, storage("const", 0x10U, 8U)}),
+            operation(PcodeOpcode::int_add, inline_address, {inline_word, storage("const", 0x04U, 8U)}),
+            operation(PcodeOpcode::load, inline_value,
+                      {storage("const", 1U, 8U), inline_address}, memory_space("ram")),
+            operation(PcodeOpcode::int_add, pointer_slot_address,
+                      {owner, storage("const", 0x28U, 8U)}),
+            operation(PcodeOpcode::load, child_pointer,
+                      {storage("const", 1U, 8U), pointer_slot_address}, memory_space("ram")),
+            operation(PcodeOpcode::int_add, child_word,
+                      {child_pointer, storage("const", 0x10U, 8U)}),
+            operation(PcodeOpcode::int_add, child_address, {child_word, storage("const", 0x04U, 8U)}),
+            operation(PcodeOpcode::load, child_value,
+                      {storage("const", 1U, 8U), child_address}, memory_space("ram")),
+            operation(PcodeOpcode::float_add, combined, {inline_value, child_value}),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+}
+
+/// Builds a wrapper that passes the embedded Transform view as a direct call's first ABI argument.
+/// @param entry Stable wrapper entry used to scope its Low-P-code identities.
+/// @param callee_entry Exact transform-reader entry encoded in the direct CALL.
+/// @return Machine-only wrapper whose actual receiver is computed as the original argument plus eight bytes.
+/// @pre The caller and target use the Microsoft x64 test calling convention.
+/// @post The call argument remains the adjusted pointer value, not an exact copy of the original owner pointer.
+[[nodiscard]] GlobalDfgFunctionInput embedded_call_wrapper_fixture(std::uint64_t entry,
+                                                                   std::uint64_t callee_entry) {
+    using recode::core::FlowInfo;
+    using recode::core::FlowKind;
+    using recode::services::global_dfg::tests::function_input;
+    using recode::services::global_dfg::tests::one_operation_instruction;
+    using recode::services::global_dfg::tests::operation;
+    using recode::services::global_dfg::tests::return_flow;
+    using recode::services::global_dfg::tests::storage;
+
+    const std::string function_name{"s1_9_call_embedded_transform"};
+    const auto owner = storage("register", 0x08U, 8U);
+    const auto adjusted = storage("unique", entry + 0x100U, 8U);
+    FlowInfo call_flow;
+    call_flow.kind = FlowKind::call;
+    call_flow.target = recode::core::Address{AddressSpaceId{"ram"}, callee_entry};
+    call_flow.has_fallthrough = true;
+
+    return function_input(function_name, "ram", entry, {
+        one_operation_instruction(function_name, "ram", entry,
+            operation(PcodeOpcode::int_add, adjusted, {owner, storage("const", 0x08U, 8U)})),
+        one_operation_instruction(function_name, "ram", entry + 1U,
+            operation(PcodeOpcode::copy, storage("register", 0x08U, 8U), {adjusted})),
+        one_operation_instruction(function_name, "ram", entry + 2U,
+            operation(PcodeOpcode::call, std::nullopt, {storage("const", callee_entry, 8U)}),
+            std::move(call_flow)),
+        one_operation_instruction(function_name, "ram", entry + 3U,
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}), return_flow()),
+    });
+}
+
+/// Builds a callee that dereferences one float field from its RCX Transform view.
+/// @param entry Stable callee entry used to scope formal and temporary identities.
+/// @return Low-P-code body with a distinct formal pointer root and a four-byte read at offset +0x10.
+/// @pre A caller may bind RCX to any pointer view; the callee does not know its enclosing allocation.
+/// @post The local field offset remains relative to the callee's own entry pointer for later callsite projection.
+[[nodiscard]] GlobalDfgFunctionInput transform_reader_fixture(std::uint64_t entry) {
+    using recode::services::global_dfg::tests::function_input;
+    using recode::services::global_dfg::tests::instruction;
+    using recode::services::global_dfg::tests::memory_space;
+    using recode::services::global_dfg::tests::operation;
+    using recode::services::global_dfg::tests::return_flow;
+    using recode::services::global_dfg::tests::storage;
+
+    const std::string function_name{"s1_9_transform_reader"};
+    const auto transform = storage("register", 0x08U, 8U);
+    const auto field_address = storage("unique", entry + 0x100U, 8U);
+    const auto field_value = storage("unique", entry + 0x108U, 4U);
+    const auto consumed = storage("unique", entry + 0x110U, 4U);
+    return function_input(function_name, "ram", entry, {
+        instruction(function_name, recode::core::Address{AddressSpaceId{"ram"}, entry}, {
+            operation(PcodeOpcode::int_add, field_address, {transform, storage("const", 0x10U, 8U)}),
+            operation(PcodeOpcode::load, field_value,
+                      {storage("const", 1U, 8U), field_address}, memory_space("ram")),
+            operation(PcodeOpcode::float_add, consumed, {field_value, field_value}),
+            operation(PcodeOpcode::return_op, std::nullopt, {storage("const", 0U, 8U)}),
+        }, return_flow()),
+    });
+}
+
 /// Builds a thunk-like receiver adjustment followed by an access through the adjusted pointer.
 /// @param entry Stable function entry used to allocate local unique-space identities.
 /// @param receiver_delta Signed byte displacement added to the incoming object pointer.
@@ -6351,6 +6465,280 @@ TEST(ClassRecoveryGuardContextIntegration, KeepsPacketOverlayLayoutsConditionalA
         {"A tagged union, discriminated packet family, or network byte-buffer parser remains a viable explanation."},
         {"Do not infer C++ inheritance, polymorphism, a vptr, a source allocation boundary, or SameType between "
          "the four-byte and eight-byte contents."});
+}
+
+/// Verifies embedded storage arithmetic, pointer dereferencing, and callsite-adjusted receiver views stay distinct.
+/// The inline path resolves to owner+0x1c, the loaded child uses child+0x14, and passing owner+0x08 to a callee that
+/// reads +0x10 projects a separate caller observation at owner+0x18.
+TEST(ClassRecoveryPointerViewIntegration, SeparatesEmbeddedSubobjectFromPointerDereferenceAndCallAdjustment) {
+    telemetry::SpanCaptureScope spans;
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto service = recode::services::class_recovery::make_class_recovery_service();
+    using recode::services::global_dfg::tests::microsoft_x64_test_profile;
+    using recode::services::global_dfg::tests::storage;
+    constexpr std::uint64_t owner_entry = 0x826000U;
+    constexpr std::uint64_t wrapper_entry = 0x826100U;
+    constexpr std::uint64_t callee_entry = 0x826200U;
+
+    const auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    const auto profile = **profile_result;
+    auto owner_input = embedded_pointer_reader_fixture(owner_entry);
+    auto wrapper_input = embedded_call_wrapper_fixture(wrapper_entry, callee_entry);
+    auto callee_input = transform_reader_fixture(callee_entry);
+    owner_input.calling_convention_profile = profile;
+    wrapper_input.calling_convention_profile = profile;
+    callee_input.calling_convention_profile = profile;
+
+    const auto owner_graph_result = global_dfg->build_function(owner_input);
+    const auto wrapper_graph_result = global_dfg->build_function(wrapper_input);
+    const auto callee_graph_result = global_dfg->build_function(callee_input);
+    ASSERT_TRUE(owner_graph_result) << owner_graph_result.error().message;
+    ASSERT_TRUE(wrapper_graph_result) << wrapper_graph_result.error().message;
+    ASSERT_TRUE(callee_graph_result) << callee_graph_result.error().message;
+    const auto& owner_graph = **owner_graph_result;
+    const auto& wrapper_graph = **wrapper_graph_result;
+    const auto& callee_graph = **callee_graph_result;
+    EXPECT_FALSE(owner_graph.cfg_incomplete);
+    EXPECT_FALSE(wrapper_graph.cfg_incomplete);
+    EXPECT_FALSE(callee_graph.cfg_incomplete);
+
+    /// Selects one exact raw memory access from a function graph by its normalized owner-relative range.
+    /// @param graph Immutable graph whose Low P-code anchors are under review.
+    /// @param offset Normalized byte displacement from the address expression's base.
+    /// @param width Physical access size in bytes.
+    /// @return Matching read access, or graph.memory_accesses.end() when the machine prerequisite is missing.
+    /// @pre The fixture emits no duplicate reads at the selected offset and width within one function.
+    const auto find_read = [](const GlobalDfgLocalGraph& graph, std::int64_t offset, std::uint32_t width) {
+        return std::ranges::find_if(graph.memory_accesses, [&](const auto& access) {
+            return !access.is_write && access.normalized_offset == offset && access.size_bytes == width;
+        });
+    };
+    const auto inline_access = find_read(owner_graph, 0x1c, 4U);
+    const auto pointer_slot_access = find_read(owner_graph, 0x28, 8U);
+    const auto pointee_access = find_read(owner_graph, 0x14, 4U);
+    const auto callee_access = find_read(callee_graph, 0x10, 4U);
+    ASSERT_NE(inline_access, owner_graph.memory_accesses.end())
+        << "The raw address chain (owner+8)+0x10+4 must normalize to owner+0x1c.";
+    ASSERT_NE(pointer_slot_access, owner_graph.memory_accesses.end());
+    ASSERT_NE(pointee_access, owner_graph.memory_accesses.end())
+        << "The second +0x14 access is relative to the loaded child pointer, not owner+0x28.";
+    ASSERT_NE(callee_access, callee_graph.memory_accesses.end());
+    ASSERT_TRUE(inline_access->content_value);
+    ASSERT_TRUE(pointer_slot_access->content_value);
+    ASSERT_TRUE(pointee_access->content_value);
+
+    const auto wrapper_call = std::ranges::find_if(wrapper_graph.call_boundaries, [&](const auto& call) {
+        return call.kind == GlobalDfgCallKind::direct && call.direct_target == callee_entry;
+    });
+    ASSERT_NE(wrapper_call, wrapper_graph.call_boundaries.end())
+        << "The wrapper must transfer its adjusted receiver across an exact direct-call boundary.";
+    const auto* wrapper_adjustment = find_graph_operation(
+        wrapper_graph, PcodeOpcode::int_add, storage("unique", wrapper_entry + 0x100U, 8U));
+    ASSERT_NE(wrapper_adjustment, nullptr);
+    const auto wrapper_adjusted_value = find_operation_output(wrapper_graph, wrapper_adjustment->id);
+    ASSERT_TRUE(wrapper_adjusted_value);
+    const auto* child_pointer_load = find_graph_operation(
+        owner_graph, PcodeOpcode::load, storage("unique", owner_entry + 0x128U, 8U));
+    ASSERT_NE(child_pointer_load, nullptr);
+    const auto child_pointer_value = find_operation_output(owner_graph, child_pointer_load->id);
+    ASSERT_TRUE(child_pointer_value);
+    ASSERT_TRUE(pointee_access->normalized_base)
+        << "The pointee dereference must retain a symbolic loaded-pointer base.";
+
+    const auto model_result = service->build(*global_dfg, "s1-9-embedded-versus-pointer-v1");
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+
+    /// Maps one raw memory access to its field row without assuming equal operation and value ID namespaces.
+    /// @param function Function key that scopes the access's local operation identity.
+    /// @param access Raw Global DFG memory-access occurrence selected by exact offset and width.
+    /// @return The field observation that retains the access operation, or null when indexing omitted its provenance.
+    /// @pre The function graph was installed before this model generation was built.
+    const auto field_for_access = [&](const FunctionKey& function, const auto& access)
+        -> const SemanticFieldObservation* {
+        const auto operation_occurrence = find_model_occurrence(
+            model, function, SemanticNodeKind::operation, access.operation);
+        if (!operation_occurrence)
+            return nullptr;
+        const auto field = std::ranges::find(model.fields, *operation_occurrence,
+                                             &SemanticFieldObservation::operation_occurrence);
+        return field == model.fields.end() ? nullptr : &*field;
+    };
+    const auto* inline_field = field_for_access(owner_input.function.key, *inline_access);
+    const auto* pointer_slot_field = field_for_access(owner_input.function.key, *pointer_slot_access);
+    const auto* pointee_field = field_for_access(owner_input.function.key, *pointee_access);
+    const auto* callee_field = field_for_access(callee_input.function.key, *callee_access);
+    ASSERT_NE(inline_field, nullptr);
+    ASSERT_NE(pointer_slot_field, nullptr);
+    ASSERT_NE(pointee_field, nullptr);
+    ASSERT_NE(callee_field, nullptr);
+    EXPECT_EQ(inline_field->byte_offset, 0x1c);
+    EXPECT_EQ(pointer_slot_field->byte_offset, 0x28);
+    EXPECT_EQ(pointee_field->byte_offset, 0x14);
+    EXPECT_EQ(callee_field->byte_offset, 0x10);
+    EXPECT_EQ(inline_field->owner_group, pointer_slot_field->owner_group);
+    EXPECT_NE(inline_field->owner_group, pointee_field->owner_group)
+        << "An embedded field stays in the owner view; dereferencing the pointer slot starts another view.";
+    ASSERT_LT(inline_field->owner_group, model.object_groups.size());
+    ASSERT_LT(pointee_field->owner_group, model.object_groups.size());
+    EXPECT_FALSE(std::ranges::any_of(model.fields, [&](const SemanticFieldObservation& field) {
+        return field.owner_group == inline_field->owner_group && field.byte_offset == 0x3c;
+    })) << "The pointer child field +0x14 must not be flattened to owner+0x28+0x14.";
+    EXPECT_TRUE(std::ranges::find(model.object_groups[inline_field->owner_group].related_object_groups,
+                                  pointee_field->owner_group) !=
+                model.object_groups[inline_field->owner_group].related_object_groups.end())
+        << "The owner and pointee remain navigably related without sharing one object identity.";
+
+    const auto owner_formal = find_graph_value(
+        owner_graph, GlobalDfgValueKind::local_entry, storage("register", 0x08U, 8U));
+    const auto wrapper_formal = find_graph_value(
+        wrapper_graph, GlobalDfgValueKind::local_entry, storage("register", 0x08U, 8U));
+    const auto callee_formal = find_graph_value(
+        callee_graph, GlobalDfgValueKind::local_entry, storage("register", 0x08U, 8U));
+    ASSERT_NE(owner_formal, nullptr);
+    ASSERT_NE(wrapper_formal, nullptr);
+    ASSERT_NE(callee_formal, nullptr);
+    const auto owner_formal_occurrence = find_model_occurrence(
+        model, owner_input.function.key, SemanticNodeKind::value, owner_formal->id);
+    const auto wrapper_formal_occurrence = find_model_occurrence(
+        model, wrapper_input.function.key, SemanticNodeKind::value, wrapper_formal->id);
+    const auto adjusted_occurrence = find_model_occurrence(
+        model, wrapper_input.function.key, SemanticNodeKind::value, *wrapper_adjusted_value);
+    const auto callee_formal_occurrence = find_model_occurrence(
+        model, callee_input.function.key, SemanticNodeKind::value, callee_formal->id);
+    const auto call_occurrence = find_model_occurrence(
+        model, wrapper_input.function.key, SemanticNodeKind::operation, wrapper_call->operation);
+    ASSERT_TRUE(owner_formal_occurrence);
+    ASSERT_TRUE(wrapper_formal_occurrence);
+    ASSERT_TRUE(adjusted_occurrence);
+    ASSERT_TRUE(callee_formal_occurrence);
+    ASSERT_TRUE(call_occurrence);
+
+    const auto adjustment_relation = std::ranges::find_if(model.relations, [&](const auto& relation) {
+        return relation.kind == SemanticRelationKind::address_expression &&
+               relation.source_occurrence == *wrapper_formal_occurrence &&
+               relation.destination_occurrence == *adjusted_occurrence &&
+               relation.boundary_occurrence == *call_occurrence && relation.byte_displacement == 0x08;
+    });
+    ASSERT_NE(adjustment_relation, model.relations.end())
+        << "The receiver delta is retained at the same exact call boundary that uses it.";
+    const auto call_argument = std::ranges::find_if(model.relations, [&](const auto& relation) {
+        return relation.kind == SemanticRelationKind::call_argument &&
+               relation.destination_occurrence == *callee_formal_occurrence &&
+               relation.boundary_occurrence == *call_occurrence;
+    });
+    ASSERT_NE(call_argument, model.relations.end());
+    EXPECT_EQ(adjustment_relation->context_id, call_argument->context_id);
+    EXPECT_TRUE(std::ranges::any_of(model.relations, [&](const auto& relation) {
+        return relation.kind == SemanticRelationKind::exact_bits &&
+               relation.source_occurrence == *adjusted_occurrence &&
+               relation.destination_occurrence == call_argument->source_occurrence;
+    })) << "The exact COPY into RCX connects the adjusted pointer to the call's resolved actual.";
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [&](const auto& relation) {
+        return relation.kind == SemanticRelationKind::exact_bits &&
+               relation.source_occurrence == *wrapper_formal_occurrence &&
+               relation.destination_occurrence == *callee_formal_occurrence;
+    })) << "The owner base is not bit-identical to the callee's adjusted Transform pointer.";
+    EXPECT_FALSE(std::ranges::any_of(model.relations, [&](const auto& relation) {
+        return relation.kind == SemanticRelationKind::same_object &&
+               relation.source_occurrence == *wrapper_formal_occurrence &&
+               relation.destination_occurrence == *callee_formal_occurrence;
+    })) << "The +0x08 transform must not become an unconditional same-address claim.";
+
+    /// Resolves RCX at the call to confirm the Global DFG boundary sees the computed embedded-view actual.
+    /// @param boundary Exact direct call-site record owned by the wrapper graph.
+    /// @return Resolved caller-side RCX value whose identity can be compared to the adjustment output.
+    /// @pre The wrapper and callee ABI profiles use the same established Microsoft x64 argument mapping.
+    const auto resolved_rcx = global_dfg->resolve_call_input(
+        wrapper_call->id, GlobalDfgLocation{storage("register", 0x08U, 8U), false, {}});
+    ASSERT_TRUE(resolved_rcx);
+    EXPECT_FALSE(resolved_rcx->has_unresolved_remainder) << resolved_rcx->incomplete_reason;
+    ASSERT_EQ(resolved_rcx->alternatives.size(), 1U);
+    ASSERT_EQ(resolved_rcx->alternatives.front().value.function,
+              std::optional<FunctionKey>{wrapper_input.function.key});
+    ASSERT_EQ(resolved_rcx->alternatives.front().value.graph_version, wrapper_graph.graph_version);
+    ASSERT_TRUE(resolved_rcx->alternatives.front().value.value_id);
+    const auto resolved_rcx_occurrence = find_model_occurrence(
+        model, wrapper_input.function.key, SemanticNodeKind::value,
+        *resolved_rcx->alternatives.front().value.value_id);
+    ASSERT_TRUE(resolved_rcx_occurrence);
+    EXPECT_EQ(*resolved_rcx_occurrence, call_argument->source_occurrence)
+        << "The resolver returns the exact post-COPY RCX value recorded as the call's actual endpoint.";
+    EXPECT_TRUE(std::ranges::any_of(model.relations, [&](const auto& relation) {
+        return relation.kind == SemanticRelationKind::exact_bits &&
+               relation.source_occurrence == *adjusted_occurrence &&
+               relation.destination_occurrence == *resolved_rcx_occurrence;
+    })) << "The call's RCX SSA value is a bit-exact copy of the owner+0x08 adjusted pointer.";
+
+    const auto projected_field = std::ranges::find_if(model.fields, [&](const auto& field) {
+        return field.projection_source_field ==
+                   std::optional<std::uint32_t>{static_cast<std::uint32_t>(callee_field - model.fields.data())} &&
+               field.projection_call_occurrence == *call_occurrence;
+    });
+    ASSERT_NE(projected_field, model.fields.end())
+        << "The callee's +0x10 observation should be projected through owner+0x08 for this invocation.";
+    const auto wrapper_owner_group = std::ranges::find_if(model.object_groups, [&](const auto& group) {
+        return std::ranges::find(group.root_occurrences, *wrapper_formal_occurrence) !=
+               group.root_occurrences.end();
+    });
+    ASSERT_NE(wrapper_owner_group, model.object_groups.end());
+    EXPECT_EQ(projected_field->owner_group, wrapper_owner_group->id)
+        << "The rebased field belongs to the wrapper's original owner view.";
+    EXPECT_EQ(projected_field->byte_offset, 0x18);
+    EXPECT_EQ(projected_field->projection_byte_displacement, 0x08);
+    EXPECT_NE(projected_field->owner_group, pointee_field->owner_group);
+
+    const auto owner_group = inline_field->owner_group;
+    EXPECT_LT(owner_group, model.object_groups.size());
+    const auto child_pointer_value_occurrence = find_model_occurrence(
+        model, owner_input.function.key, SemanticNodeKind::value, *child_pointer_value);
+    ASSERT_TRUE(child_pointer_value_occurrence);
+    const std::vector<GlobalDfgSliceOrigin> traversal_origins{
+        {owner_input.function.key, *child_pointer_value, false, owner_graph.graph_version},
+        {wrapper_input.function.key, *wrapper_adjusted_value, false, wrapper_graph.graph_version}};
+    verify_semantic_reports(
+        *global_dfg, "S1_9EmbeddedSubobjectVersusPointerDereference",
+        "The fixture reads an inline Transform field through (owner+0x08)+0x10+0x04, reads a pointer slot at "
+        "owner+0x28 and then dereferences child+0x14, and passes owner+0x08 to a separate callee that reads "
+        "+0x10. The report must preserve reversible address steps, separate owner/pointee views, and the exact "
+        "callsite adjustment rather than treating every offset as one flat object layout.",
+        {{owner_input, *owner_graph_result,
+          "struct fx_Vec3 { float x, y, z, pad; };\n"
+          "struct fx_Transform { fx_Vec3 position, rotation; };\n"
+          "struct fx_TransformOwner { unsigned long long id; fx_Transform inline_tx; "
+          "fx_Transform *heap_tx; };\n"
+          "void read_both(fx_TransformOwner *owner) {\n"
+          "    float inline_value = *(float *)((unsigned char *)owner + 0x1c);\n"
+          "    float pointer_value = *(float *)((unsigned char *)*(void **)((unsigned char *)owner + 0x28) + 0x14);\n"
+          "    (void)(inline_value + pointer_value);\n"
+          "}"},
+         {wrapper_input, *wrapper_graph_result,
+          "void call_on_embedded(fx_TransformOwner *owner) {\n"
+          "    fx_use_transform((fx_Transform *)((unsigned char *)owner + 0x08));\n"
+          "}"},
+         {callee_input, *callee_graph_result,
+          "void fx_use_transform(fx_Transform *transform) {\n"
+          "    float field_value = *(float *)((unsigned char *)transform + 0x10);\n"
+          "    (void)(field_value + field_value);\n"
+          "}"}},
+        model,
+        {"The embedded access is +0x1c on the owner view and the pointer field is +0x28/8; its child access is "
+         "+0x14 relative to the value loaded from that slot.",
+         "The exact call resolver binds RCX to owner+0x08; the callee retains +0x10 locally and a contextual "
+         "caller projection is +0x18.",
+         "Address-expression, call-argument, and field projection rows share the invocation context while the "
+         "pointer child remains a separate owner group."},
+        {"The embedded call's adjusted receiver is a useful subobject-view hypothesis with exact displacement and "
+         "provenance; the source nesting itself is not proven by pointer addition alone."},
+        {"Do not equate the original owner pointer with owner+0x08 or the callee formal.",
+         "Do not flatten child+0x14 into owner+0x3c or merge the inline Transform and pointer-referenced Transform "
+         "as one runtime object."},
+        {}, traversal_origins,
+        {"The owner reader's +0x28 pointer-slot LOAD feeds a distinct child+0x14 address calculation and LOAD.",
+         "The wrapper's owner+0x08 adjustment feeds RCX at the direct call; the callee's +0x10 field projects to "
+         "owner+0x18 only in that call context."});
 }
 
 /// Verifies absolute and place-relative CALLIND targets are discovered from vptr/table relocations, that read-content

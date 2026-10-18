@@ -121,6 +121,12 @@ documentation-only oracles and are never passed to the analyzer.
   branch to its own access, and the aggregate observed shape is treated as an evidence envelope rather than one
   simultaneous layout. The paired report preserves the packet, tagged-union, and network-buffer alternatives without
   inferring inheritance, a vptr, allocation bounds, or SameType.
+- `ClassRecoveryPointerViewIntegration.SeparatesEmbeddedSubobjectFromPointerDereferenceAndCallAdjustment` distinguishes
+  an inline access at owner `+0x1c`, a pointer slot at `+0x28` whose child is read at child `+0x14`, and a direct-call
+  receiver adjustment of `+0x08` that projects the callee's local `+0x10` read to owner `+0x18`. It checks the public
+  call-input resolver, reversible address and projection evidence, distinct owner/pointee views, and both directions
+  of the DFG traversal. The paired report sketches match the actual Low P-code and do not claim source nesting solely
+  from pointer arithmetic.
 - [class_recovery_stress_tests.cppm](class_recovery_stress_tests.cppm) verifies that edge-specific PHI alternatives
   retain two distinct object sources and two distinct contexts when both alternatives reach the same field offset.
   It rejects unsupported same-object and same-type conclusions, checks a loop-carried object pointer with a bounded

@@ -3770,3 +3770,37 @@ Continue the active PSM goal from savepoint `2eced168`. Complete the P0 harness 
 #### Final Outcome
 - S1.8's machine evidence and negative requirements are covered: context-specific overlapping payload widths remain queryable, exact discriminator values stay bound to their own accesses, and the model does not choose between packet, tagged-union or buffer interpretations or claim a C++ hierarchy.
 - The full PSM/class-recovery objective remains active. S1.9 and subsequent mandatory fixtures, public projection/query work and the remaining P0/P2-P11 gates are not complete.
+
+### S1.9 embedded subobjects, pointer dereferences and adjusted call views (2026-10-18)
+
+#### Execution Timeline
+- About 02:00-02:12 UTC (estimated): inspected the S1.9 contract, added three machine-only functions, exact range and relation assertions, and paired reports with two traversal origins.
+- During validation, fixed a missing explicit Global DFG helper import, then corrected an assertion to compare the call resolver's post-COPY RCX value with the call-argument source endpoint rather than the preceding arithmetic SSA value.
+- After reviewing the generated snapshots, corrected two explanatory C sketches whose return/observer descriptions did not match the fixture's actual Low P-code. Regenerated snapshots and reran the complete suite in VERIFY mode.
+
+#### Implementation Details
+- Added [the S1.9 fixtures and assertions](../services/class-recovery/tests/class_recovery_tests.cppm). The first function reads an inline value at owner `+0x1c` and a pointer slot at owner `+0x28`, then reads child `+0x14`. The wrapper computes owner `+0x08`, copies it into RCX and calls a reader that uses its local `+0x10` field.
+- Assertions bind each field row to the exact raw memory access and prove that the pointer child has a separate owner group, remains related to its slot owner, and is not flattened to `+0x3c`. They also call the public Global DFG resolver, require the adjusted actual at the call boundary, preserve its address-view relation and invocation context, and verify the callee field projects to owner `+0x18` only for that call.
+- Added backward and forward traversal origins for the loaded child pointer and adjusted receiver. The machine sketches now match the source operations in the fixture and remain explanation-only inputs.
+- Generated [the raw Global DFG report](../services/class-recovery/tests/reports/global_dfg/memory/S1_9EmbeddedSubobjectVersusPointerDereference.md) and [the semantic-model report](../services/class-recovery/tests/reports/semantic_model/S1_9EmbeddedSubobjectVersusPointerDereference.md), and documented the case in [the test guide](../services/class-recovery/tests/README.md). Updated [the implementation plan](../todo/class-recovery/RECODE_PROGRAM_SEMANTIC_MODEL_DESIGN.md).
+
+#### Problems and Resolutions
+- The first focused build failed because the wrapper fixture used `FlowInfo` and `FlowKind` without importing their owning Core module declarations. Added the explicit imports; the next run compiled.
+- The first runtime assertion expected `resolve_call_input` to return the arithmetic's unique-space output. The resolver correctly returned the post-COPY RCX SSA output consumed by the call. Updated the assertion to validate that exact value and its exact-bits predecessor relation.
+- Report review found that the original C sketches showed a returned sum and an observer call that the authored P-code did not contain. Changed them to describe the computed-but-discarded float expressions actually present, then refreshed both snapshots.
+- One report-inspection `rg` command failed because its regular expression left `+` unescaped; repeated the check with fixed-string matching. This was a query typo and did not affect source or validation.
+
+#### Validation
+- Focused S1.9 GoogleTest and Mermaid validation passed after the resolver assertion was corrected; the subsequent report-only sketch edit was followed by a focused REWRITE run, which passed and refreshed the two report snapshots.
+- Passed ` .\build.bat class_recovery --test --snapshot-mode=verify`: the full suite ran 91 GoogleTests successfully; the two CTest entries passed in 18.61 seconds, with the wrapper completing in about 71 seconds after the snapshot-mode reconfiguration and dependent module rebuild. Mermaid validation parsed 2,391 diagrams across 379 reports.
+- `git diff --cached --check` reports one renderer-preserved blank line at EOF in the raw Global DFG snapshot. VERIFY passed on that exact generated content, so the report was kept byte-for-byte. Git also emitted LF-to-CRLF working-copy notices.
+- Snapshot mode is VERIFY. No Global DFG implementation changed, so its suite was not rerun. No unrelated suite, formatter, or static analyzer was run.
+
+#### Performance and Process Reflection
+- Estimated S1.9 wall-clock duration was about 12 minutes, including roughly 4 minutes of fixture/report review, 3 minutes of edits, and 5 minutes of build/test waits and report inspection. The final full VERIFY took about 71 seconds; its CTest portion took 18.61 seconds. Focused attempts included one compile failure and one incorrect test expectation before the passing run; their durations are estimates from the command sessions (about 87 and 78 seconds). The later REWRITE took about 97 seconds, including a dependency rebuild and Mermaid parsing.
+- Three focused test invocations were used: initial compile/debug iterations and final report REWRITE; then one full Class Recovery VERIFY checked the final fixture and both snapshots. Keeping the documented source sketch aligned before the first report generation would have avoided the additional REWRITE and configuration switch.
+- No parallel work, worktree conflict, rebase, or blocked-file delay occurred. The wrapper's snapshot-mode switch triggered substantial dependent module recompilation; the final full suite was not repeated after documentation-only edits.
+
+#### Final Outcome
+- S1.9 is covered by exact raw-range checks, public call-input resolution, contextual field projection, distinct embedded/pointee identity, prohibited flattening/equality claims, and paired validated traversal reports.
+- The full Program Semantic Model objective remains active. S1.10 and later mandatory scenarios, public projection/query work, and the remaining P0/P2-P11 gates still require implementation.
