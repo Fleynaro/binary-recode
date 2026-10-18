@@ -113,11 +113,13 @@ using recode::services::global_dfg::tests::storage;
 /// @param entry Function entry address used to qualify P-code instruction and temporary locations.
 /// @param object_address Absolute canonical object-image address whose first word is the vptr relocation.
 /// @param profile Explicit Microsoft x64 ABI profile used for the indirect method receiver.
-/// @return Low-P-code function that loads vptr, resolves update slot at +0x08, and executes CALLIND.
+/// @param table_slot_offset_bytes Byte displacement of the selected code pointer within the loaded table.
+/// @return Low-P-code function that loads the vptr, resolves the selected table slot, and executes CALLIND.
 /// @post No C++ type, inheritance, vtable slot name, or source prototype is added to this function input.
 [[nodiscard]] GlobalDfgFunctionInput make_image_dispatcher(
     std::string name, std::uint64_t entry, std::uint64_t object_address,
-    const recode::core::AbiCallingConventionProfile& profile) {
+    const recode::core::AbiCallingConventionProfile& profile,
+    std::uint64_t table_slot_offset_bytes = 8U) {
     const auto vptr = storage("unique", entry + 0x100U, 8U);
     const auto slot_address = storage("unique", entry + 0x108U, 8U);
     const auto target = storage("unique", entry + 0x110U, 8U);
@@ -126,7 +128,8 @@ using recode::services::global_dfg::tests::storage;
             operation(PcodeOpcode::load, vptr,
                       {storage("const", 1U, 8U), storage("const", object_address, 8U)}, memory_space("ram"))),
         one_operation_instruction(name, "ram", entry + 1U,
-            operation(PcodeOpcode::int_add, slot_address, {vptr, storage("const", 8U, 8U)})),
+            operation(PcodeOpcode::int_add, slot_address,
+                      {vptr, storage("const", table_slot_offset_bytes, 8U)})),
         one_operation_instruction(name, "ram", entry + 2U,
             operation(PcodeOpcode::load, target,
                       {storage("const", 1U, 8U), slot_address}, memory_space("ram"))),
@@ -573,6 +576,275 @@ TEST(ClassRecoveryVirtualFamilyIntegration, CanonicalObjectAndVtableImagesRemain
         {}, traversal_origins,
         {"Each forward traversal follows the local vptr LOAD, the update-slot address calculation and LOAD, then CALLIND.",
          "Semantic target facts link each callsite to its own object's vptr read and table+0x08 relocation."});
+}
+
+/// Verifies table and object offsets remain scoped to their respective address roots when their numbers collide.
+/// The dispatcher selects a code pointer at table+0x20 while the target method reads instance+0x20; the model must
+/// preserve a data-table pointer, a code-slot value, and the receiver's instance view as distinct semantic roles.
+TEST(ClassRecoveryVirtualFamilyIntegration, KeepsVtableSlotOffsetOutOfInstanceFieldOwner) {
+    constexpr std::uint64_t dispatcher_entry = 0xD50000U;
+    constexpr std::uint64_t method_entry = 0xD50100U;
+    constexpr std::uint64_t instance_address = 0xD52000U;
+    constexpr std::uint64_t table_address = 0xD52100U;
+    constexpr std::uint64_t selected_slot_offset = 0x20U;
+    const std::string dispatcher_name{"table_slot_offset_collision_dispatcher"};
+    const std::string method_name{"table_slot_offset_collision_method"};
+
+    const auto profile_result = microsoft_x64_test_profile();
+    ASSERT_TRUE(profile_result) << profile_result.error().message;
+    ASSERT_TRUE(profile_result->has_value());
+    const auto& profile = **profile_result;
+    auto dispatcher = make_image_dispatcher(
+        dispatcher_name, dispatcher_entry, instance_address, profile, selected_slot_offset);
+    auto method = make_payload_update(method_name, method_entry, selected_slot_offset, 4U, profile);
+    const std::vector<GlobalDfgFunctionInput> inputs{dispatcher, method};
+
+    std::vector<std::uint8_t> instance_bytes(0x28U, 0U);
+    ASSERT_TRUE(write_little_endian(instance_bytes, selected_slot_offset, 4U, 0x4a31U));
+    const std::vector<GlobalDfgMachineDataRegion> regions{
+        GlobalDfgMachineDataRegion{Address{AddressSpaceId{"ram"}, instance_address},
+                                  std::move(instance_bytes), true, false, false},
+        GlobalDfgMachineDataRegion{Address{AddressSpaceId{"ram"}, table_address},
+                                  std::vector<std::uint8_t>(0x28U, 0U), true, false, false},
+    };
+    const std::vector<GlobalDfgMachineDataRelocation> relocations{
+        {Address{AddressSpaceId{"ram"}, instance_address}, 8U,
+         Address{AddressSpaceId{"ram"}, table_address}, 0, GlobalDfgRelocationKind::absolute},
+        {Address{AddressSpaceId{"ram"}, table_address + selected_slot_offset}, 8U,
+         Address{AddressSpaceId{"ram"}, method_entry}, 0, GlobalDfgRelocationKind::absolute},
+    };
+
+    auto global_dfg = recode::services::global_dfg::make_global_dfg_service();
+    auto semantic_service = recode::services::class_recovery::make_class_recovery_service();
+    const auto graph_batch = global_dfg->build_functions(inputs);
+    ASSERT_TRUE(graph_batch) << graph_batch.error().message;
+    ASSERT_EQ(graph_batch->size(), inputs.size());
+    const auto dispatcher_graph = (*graph_batch)[0];
+    const auto method_graph = (*graph_batch)[1];
+    ASSERT_TRUE(dispatcher_graph);
+    ASSERT_TRUE(method_graph);
+
+    FixtureOracleManifest machine_manifest;
+    machine_manifest.case_id = "S3.6_vtable_slot_offset_vs_instance_field";
+    machine_manifest.abi_profile_id = profile.id;
+    machine_manifest.pointer_width_bits = 64U;
+    machine_manifest.machine_accesses = {
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{dispatcher.function.key,
+                                   Address{AddressSpaceId{"ram"}, dispatcher_entry}, 0U},
+            8U, false, std::nullopt, std::nullopt, false, PcodeOpcode::load, AddressSpaceId{"ram"}, false},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{dispatcher.function.key,
+                                   Address{AddressSpaceId{"ram"}, dispatcher_entry + 2U}, 0U},
+            8U, false, std::nullopt, std::nullopt, false, PcodeOpcode::load, AddressSpaceId{"ram"}, false},
+        FixtureExpectedMachineAccess{
+            FixtureOperationAnchor{method.function.key,
+                                   Address{AddressSpaceId{"ram"}, method_entry + 1U}, 0U},
+            4U, false, selected_slot_offset, 0U, true, PcodeOpcode::load, AddressSpaceId{"ram"}},
+    };
+    machine_manifest.machine_calls = {
+        FixtureExpectedMachineCall{
+            FixtureOperationAnchor{dispatcher.function.key,
+                                   Address{AddressSpaceId{"ram"}, dispatcher_entry + 4U}, 0U},
+            GlobalDfgCallKind::indirect, std::nullopt},
+    };
+    machine_manifest.fields = {
+        FixtureExpectedField{
+            FixtureOperationAnchor{method.function.key,
+                                   Address{AddressSpaceId{"ram"}, method_entry + 1U}, 0U},
+            static_cast<std::int64_t>(selected_slot_offset), 4U, std::nullopt, false,
+            SemanticEvidenceStrength::must},
+    };
+    const std::vector<FixtureOracleFunctionGraph> oracle_graphs{
+        {dispatcher.function.key, dispatcher_graph},
+        {method.function.key, method_graph},
+    };
+    ASSERT_TRUE(verify_fixture_machine_manifest(machine_manifest, oracle_graphs));
+
+    const auto image_revision = global_dfg->replace_machine_data(regions, relocations);
+    ASSERT_TRUE(image_revision) << image_revision.error().message;
+    const auto model_result = semantic_service->build(*global_dfg, machine_manifest.case_id);
+    ASSERT_TRUE(model_result) << model_result.error().message;
+    const auto& model = **model_result;
+    verify_fixture_semantic_manifest(machine_manifest, model, oracle_graphs);
+    EXPECT_EQ(model.machine_data_snapshot_version, *image_revision);
+    ASSERT_EQ(model.indirect_call_targets.size(), 1U);
+    ASSERT_EQ(model.machine_data_reads.size(), 2U);
+
+    /// Maps a graph-local value or operation ID into this model's kind-qualified dense occurrence table.
+    /// @param function Stable function identity that owns the local graph namespace.
+    /// @param kind Semantic node kind distinguishing operation IDs from value IDs.
+    /// @param local_id Graph-local identity returned by the immutable Global DFG graph.
+    /// @return Durable model occurrence, or no value when the source node was not retained.
+    /// @pre The model was built from the exact function graphs passed to the fixture oracle.
+    const auto model_occurrence_for = [&](const FunctionKey& function, SemanticNodeKind kind,
+                                          GlobalDfgId local_id) -> std::optional<std::uint32_t> {
+        const auto function_manifest = std::ranges::find(model.functions, function,
+                                                          &SemanticFunctionManifest::function);
+        if (function_manifest == model.functions.end())
+            return std::nullopt;
+        const auto function_index = static_cast<std::uint32_t>(
+            std::distance(model.functions.begin(), function_manifest));
+        const auto occurrence = std::ranges::find_if(model.occurrences, [&](const SemanticOccurrence& candidate) {
+            return candidate.function_index == function_index && candidate.kind == kind &&
+                   candidate.local_id == local_id;
+        });
+        if (occurrence == model.occurrences.end())
+            return std::nullopt;
+        return static_cast<std::uint32_t>(std::distance(model.occurrences.begin(), occurrence));
+    };
+
+    const auto* target_fact = find_target_for_function(model, dispatcher.function.key);
+    ASSERT_NE(target_fact, nullptr);
+    ASSERT_EQ(target_fact->candidate_entries.size(), 1U);
+    EXPECT_EQ(target_fact->candidate_entries.front(), (Address{AddressSpaceId{"ram"}, method_entry}));
+    ASSERT_EQ(target_fact->image_read_indexes.size(), 2U);
+    std::set<std::uint64_t> selected_image_reads;
+    for (const auto read_index : target_fact->image_read_indexes) {
+        ASSERT_LT(read_index, model.machine_data_reads.size());
+        const auto& read = model.machine_data_reads[read_index];
+        selected_image_reads.insert(read.address.offset);
+        EXPECT_EQ(read.width_bytes, 8U);
+        EXPECT_TRUE(read.read_only);
+        EXPECT_FALSE(read.executable);
+        EXPECT_EQ(read.relocation_kind, GlobalDfgRelocationKind::absolute);
+        EXPECT_EQ(read.resolution, SemanticMachineDataReadResolution::absolute_relocation);
+    }
+    EXPECT_EQ(selected_image_reads,
+              (std::set<std::uint64_t>{instance_address, table_address + selected_slot_offset}));
+    EXPECT_TRUE(target_fact->residual_unknown)
+        << "One exact image-backed code candidate does not prove a closed runtime target set.";
+
+    const auto* vptr_load = find_operation(*dispatcher_graph, dispatcher_entry, PcodeOpcode::load);
+    const auto* table_slot_load = find_operation(*dispatcher_graph, dispatcher_entry + 2U, PcodeOpcode::load);
+    const auto* instance_field_load = find_operation(*method_graph, method_entry + 1U, PcodeOpcode::load);
+    ASSERT_NE(vptr_load, nullptr);
+    ASSERT_NE(table_slot_load, nullptr);
+    ASSERT_NE(instance_field_load, nullptr);
+    const auto vptr_read_occurrence = model_occurrence_for(
+        dispatcher.function.key, SemanticNodeKind::operation, vptr_load->id);
+    const auto table_slot_read_occurrence = model_occurrence_for(
+        dispatcher.function.key, SemanticNodeKind::operation, table_slot_load->id);
+    const auto instance_field_read_occurrence = model_occurrence_for(
+        method.function.key, SemanticNodeKind::operation, instance_field_load->id);
+    ASSERT_TRUE(vptr_read_occurrence);
+    ASSERT_TRUE(table_slot_read_occurrence);
+    ASSERT_TRUE(instance_field_read_occurrence);
+
+    /// Finds a source machine field observation by its exact Low-P-code access occurrence.
+    /// @param operation_occurrence Durable operation occurrence owning the LOAD.
+    /// @return Non-projected field observation, or null if the access has no direct field row.
+    /// @pre operation_occurrence belongs to the current immutable semantic-model generation.
+    const auto field_for_access = [&](std::uint32_t operation_occurrence) -> const SemanticFieldObservation* {
+        const auto found = std::ranges::find_if(model.fields, [&](const SemanticFieldObservation& field) {
+            return field.operation_occurrence == operation_occurrence && !field.projection_source_field;
+        });
+        return found == model.fields.end() ? nullptr : &*found;
+    };
+    const auto* vptr_field = field_for_access(*vptr_read_occurrence);
+    const auto* table_slot_field = field_for_access(*table_slot_read_occurrence);
+    const auto* instance_payload_field = field_for_access(*instance_field_read_occurrence);
+    ASSERT_NE(vptr_field, nullptr);
+    ASSERT_NE(table_slot_field, nullptr);
+    ASSERT_NE(instance_payload_field, nullptr);
+    EXPECT_EQ(vptr_field->byte_offset, 0);
+    EXPECT_EQ(table_slot_field->byte_offset, (static_cast<std::int64_t>(selected_slot_offset)));
+    EXPECT_EQ(instance_payload_field->byte_offset, (static_cast<std::int64_t>(selected_slot_offset)));
+    EXPECT_EQ(vptr_field->access_width_bytes, 8U);
+    EXPECT_EQ(table_slot_field->access_width_bytes, 8U);
+    EXPECT_EQ(instance_payload_field->access_width_bytes, 4U);
+    EXPECT_NE(vptr_field->owner_group, table_slot_field->owner_group)
+        << "The loaded data-table pointer creates a separate storage owner from the instance's vptr slot.";
+    EXPECT_NE(table_slot_field->owner_group, instance_payload_field->owner_group)
+        << "The table's +0x20 code slot and the instance's +0x20 payload are separate physical owners.";
+
+    const auto* vptr_value = find_value(
+        *dispatcher_graph, GlobalDfgValueKind::operation_output,
+        storage("unique", dispatcher_entry + 0x100U, 8U));
+    const auto* slot_address_value = find_value(
+        *dispatcher_graph, GlobalDfgValueKind::operation_output,
+        storage("unique", dispatcher_entry + 0x108U, 8U));
+    const auto* code_slot_value = find_value(
+        *dispatcher_graph, GlobalDfgValueKind::operation_output,
+        storage("unique", dispatcher_entry + 0x110U, 8U));
+    const auto* instance_receiver = find_value(
+        *method_graph, GlobalDfgValueKind::local_entry, storage("register", 0x08U, 8U));
+    ASSERT_NE(vptr_value, nullptr);
+    ASSERT_NE(slot_address_value, nullptr);
+    ASSERT_NE(code_slot_value, nullptr);
+    ASSERT_NE(instance_receiver, nullptr);
+    const auto vptr_occurrence = model_occurrence_for(
+        dispatcher.function.key, SemanticNodeKind::value, vptr_value->id);
+    const auto slot_address_occurrence = model_occurrence_for(
+        dispatcher.function.key, SemanticNodeKind::value, slot_address_value->id);
+    const auto code_slot_occurrence = model_occurrence_for(
+        dispatcher.function.key, SemanticNodeKind::value, code_slot_value->id);
+    const auto instance_receiver_occurrence = model_occurrence_for(
+        method.function.key, SemanticNodeKind::value, instance_receiver->id);
+    ASSERT_TRUE(vptr_occurrence);
+    ASSERT_TRUE(slot_address_occurrence);
+    ASSERT_TRUE(code_slot_occurrence);
+    ASSERT_TRUE(instance_receiver_occurrence);
+    /// Checks one exact machine-use role without merging evidence across distinct pointer representations.
+    /// @param occurrence Durable value occurrence whose interpretation is being checked.
+    /// @param kind Data-address or code-address use expected from the selected instruction.
+    /// @return True when a MUST type-use fact of the requested role is attached to this occurrence.
+    /// @pre occurrence belongs to `model` and kind names a supported machine-use category.
+    const auto has_must_role = [&](std::uint32_t occurrence, SemanticTypeKind kind) {
+        return std::ranges::any_of(model.type_evidence, [&](const SemanticTypeEvidence& evidence) {
+            return evidence.subject_occurrence == occurrence && evidence.kind == kind &&
+                   evidence.strength == SemanticEvidenceStrength::must;
+        });
+    };
+    EXPECT_TRUE(has_must_role(*vptr_occurrence, SemanticTypeKind::data_pointer))
+        << "The vptr LOAD yields a data-table address, not the instance base or a method address.";
+    EXPECT_TRUE(has_must_role(*slot_address_occurrence, SemanticTypeKind::data_pointer))
+        << "The computed table-slot address remains a data address while it is read.";
+    EXPECT_TRUE(has_must_role(*code_slot_occurrence, SemanticTypeKind::code_pointer))
+        << "CALLIND consumes the selected slot contents in a code-address role.";
+    EXPECT_TRUE(has_must_role(*instance_receiver_occurrence, SemanticTypeKind::data_pointer))
+        << "The method's RCX entry is the instance base used for its own +0x20 field access.";
+    EXPECT_FALSE(has_must_role(*code_slot_occurrence, SemanticTypeKind::data_pointer));
+
+    const std::vector<SemanticReportFunction> report_functions{
+        {dispatcher, dispatcher_graph,
+         "struct InstanceImage { void **vptr; unsigned char reserved[0x18]; unsigned int payload_0x20; };\n"
+         "struct TableImage { unsigned long long unused[4]; "
+         "unsigned int (*method_0x20)(struct InstanceImage *); };\n"
+         "void dispatch(struct InstanceImage *instance) {\n"
+         "    ((TableImage *)instance->vptr)->method_0x20(instance);\n"
+         "}"},
+        {method, method_graph,
+         "unsigned int read_payload(struct InstanceImage *instance) {\n"
+         "    return instance->payload_0x20;\n"
+         "}"},
+    };
+    ASSERT_TRUE(instance_field_load->output);
+    const std::vector<GlobalDfgSliceOrigin> traversal_origins{
+        {dispatcher.function.key, vptr_value->id, false, dispatcher_graph->graph_version},
+        {dispatcher.function.key, slot_address_value->id, false, dispatcher_graph->graph_version},
+        {dispatcher.function.key, code_slot_value->id, false, dispatcher_graph->graph_version},
+        {method.function.key, *instance_field_load->output, false, method_graph->graph_version},
+    };
+    verify_semantic_reports(
+        *global_dfg, "S3_6VtableSlotOffsetDoesNotBecomeInstanceField",
+        "The indirect dispatcher reads an instance vptr, follows its table pointer to a code slot at +0x20, and "
+        "calls the resolved method. The method separately reads the instance payload at +0x20. Equal numeric "
+        "displacements must retain different physical owners and data-versus-code pointer roles.",
+        report_functions, model,
+        {"The vptr LOAD reads the instance image at +0x00 and resolves its relocation to the data table.",
+         "The +0x20 table LOAD resolves the exact method code relocation and is the sole CALLIND target candidate.",
+         "The method's +0x20/4 payload LOAD remains owned by the instance view, separate from the table slot.",
+         "The vptr/table address values, code-slot contents, and method RCX receiver retain their distinct machine-use roles."},
+        {"The exact image candidate does not close the runtime CALLIND set."},
+        {"The table's +0x20 displacement is an instance payload field.",
+         "The code-slot contents are a data pointer or instance base.",
+         "A source-language C++ virtual class is proven from the image shape alone."},
+        {}, traversal_origins,
+        {"The table slot and instance payload deliberately share the same numeric +0x20 displacement but have "
+         "different machine address roots and object groups.",
+         "Raw traversals start at the vptr value, table-slot address, code-slot value, and method payload so each "
+         "route can be reviewed independently."});
 }
 
 /// Verifies that a read-only function-pointer table can resolve a CALLIND target without being promoted to a C++ vtable.

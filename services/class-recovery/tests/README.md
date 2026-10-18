@@ -106,6 +106,11 @@ documentation-only oracles and are never passed to the analyzer.
   and three-slot image tables. Generic Low P-code names, read-only image regions, and absolute relocations drive two
   CALLIND targets; machine and semantic reports preserve the canonical image evidence without feeding source names
   or declarations into the analyzer.
+  Its S3.6 `KeepsVtableSlotOffsetOutOfInstanceFieldOwner` case deliberately uses `+0x20` for both the selected code
+  slot and the method's instance payload. Assertions require separate table/instance owner groups, data-pointer roles
+  for the table and receiver values, and a code-pointer role for the slot contents. See the paired
+  [semantic-model report](reports/semantic_model/S3_6VtableSlotOffsetDoesNotBecomeInstanceField.md) and
+  [raw Global DFG report](reports/global_dfg/control_flow/S3_6VtableSlotOffsetDoesNotBecomeInstanceField.md).
 - [class_recovery_dispatch_integration_tests.cppm](class_recovery_dispatch_integration_tests.cppm) verifies a
   covariant pointer return through a secondary-base thunk. The non-null path receives the `+0x10` view adjustment,
   the null path reaches the merge unchanged, and the caller's `+0x08` field read is traced from the thunk result.

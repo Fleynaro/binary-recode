@@ -30,6 +30,10 @@ Markdown golden snapshot comparison.
 - [Independent body-mutation snapshot](semantic_model/IndependentBodyMutationOrdersRemainCanonical.md) compares
   opposite replacement orders for two readers, verifies per-function support retraction, and compares both traces with
   a cold rebuild; the paired raw graphs show the final two machine bodies under `global_dfg/control_flow/`.
+- [Vtable slot and instance-field offset report](semantic_model/S3_6VtableSlotOffsetDoesNotBecomeInstanceField.md)
+  deliberately uses `+0x20` for both a code slot in a read-only table and a payload in the dispatched instance. The
+  model retains separate owners and data-pointer/data-pointer/code-pointer roles; the paired raw Global DFG traversal
+  report is under [global_dfg/control_flow/](global_dfg/control_flow/S3_6VtableSlotOffsetDoesNotBecomeInstanceField.md).
 - [M13 recursive support snapshots](semantic_model/M13RecursiveExternalSupportPresent.md) and
   [the post-removal model](semantic_model/M13RecursiveExternalSupportRemoved.md) show the external seed edge separately
   from the A-to-B-to-C-to-A call cycle. The final generation removes only the caller-backed support and matches a
